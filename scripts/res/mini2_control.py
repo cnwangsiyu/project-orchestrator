@@ -327,6 +327,26 @@ def stored_lease(root,resource):
     return read(root/"locks"/(resource+".d")/"lease.json",None) or read(root/"mini2-pending"/resource/"hold"/"lease.json",{})
 
 
+def pending_reconciles(root):
+    """Only a dead local holder with a matching dispatched lease can be retried."""
+    with guard(root):
+        if config(root)["maintenance"]: return []
+        candidates=[]
+        for file in sorted((root/"mini2-pending").glob("*/pending.json")):
+            slot=file.parent.name
+            if not LEASE_ID.fullmatch(slot): continue
+            try:
+                pending=read(file,{})
+                lease=stored_lease(root,slot)
+                if (pending.get("lease") != lease or lease.get("slot") != slot or lease.get("dispatch") != "bound"
+                        or lease.get("remote_cleanup_required") != "1" or not isinstance(lease.get("out"),str)
+                        or not Path(lease["out"]).is_absolute() or local_alive(lease)):
+                    continue
+                candidates.append({k:lease[k] for k in ("out","by","slot","runId","generation")})
+            except (KeyError, ValueError, OSError): continue
+        return candidates
+
+
 def resolve(root, resource):
     if not resource or not LEASE_ID.fullmatch(resource): raise ValueError("unknown mini2 lease id")
     row = registry_row(root)
@@ -649,6 +669,7 @@ def main():
     parser.add_argument("resource", nargs="?")
     for arg in ("by", "project", "task", "profile", "need", "qualification", "receipt", "note", "run-id", "generation"):
         parser.add_argument("--"+arg, default="")
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--for", dest="purpose", default="")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--disk-gib", type=float)
@@ -763,6 +784,9 @@ def main():
                 if lease.get("generation") != args.generation or not local_alive(lease): raise ValueError("lease generation or holder mismatch")
                 if str(uuid.UUID(args.run_id)) != args.run_id or lease.get("dispatch") not in ("unbound","legacy"): raise ValueError("invalid or repeated dispatch")
                 lease.update(dispatch="bound",runId=args.run_id)
+                if args.out is not None:
+                    if not args.out.is_absolute(): raise ValueError("absolute run output required")
+                    lease["out"]=str(args.out)
                 atomic(hold/"lease.json",lease)
             elif args.action == "retain-remote":
                 atomic(pending/"pending.json", dict(lease=lease, reason=args.note, at=time.time()))

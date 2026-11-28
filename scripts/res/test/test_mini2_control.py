@@ -75,6 +75,26 @@ class Mini2Tests(unittest.TestCase):
             monitor.deliver(self.root)
         self.assertEqual(m.read(self.root/"mini2-link.json")["outbox"],[])
 
+    def test_monitor_retries_only_exact_stale_leases_on_healthy_tick(self):
+        pending=self.root/"mini2-pending"/m.SLOT/"pending.json"
+        hold=self.root/"locks"/(m.SLOT+".d")/"lease.json"
+        lease=dict(slot=m.SLOT,by="fixture",out=str(self.root/"output"),runId="fixture-run",generation="fixture-gen",
+                   dispatch="bound",remote_cleanup_required="1",pid=os.getpid(),host=os.uname().nodename)
+        m.atomic(hold,lease); m.atomic(pending,dict(lease=lease))
+        self.assertEqual(m.pending_reconciles(self.root),[])
+        with patch.object(m,"local_alive",return_value=False):
+            m.atomic(pending,dict(lease={**lease,"generation":"older"}))
+            self.assertEqual(m.pending_reconciles(self.root),[])
+            m.atomic(pending,dict(lease=lease))
+            with patch.object(monitor,"observation",return_value=dict(link="UP")),\
+                 patch.object(subprocess,"run",side_effect=[subprocess.CalledProcessError(1,"fixture"),None]) as run:
+                self.assertNotIn("reconciliation", monitor.once(self.root,link_only=True))
+                self.assertEqual(monitor.once(self.root)["reconciliation"],dict(released=0,retained=1))
+                self.assertEqual(monitor.once(self.root)["reconciliation"],dict(released=1,retained=0))
+                action,candidate=run.call_args.args[0][-2:]
+                self.assertEqual(action,"auto-reconcile")
+                self.assertEqual(json.loads(candidate),{k:lease[k] for k in ("out","by","slot","runId","generation")})
+
     def test_extra_probes_cannot_shorten_five_minute_failure_window(self):
         for offset in (0,1,30,299):
             state=m.observe(self.root,dict(link="DOWN",reason="fixture"),self.now+offset)

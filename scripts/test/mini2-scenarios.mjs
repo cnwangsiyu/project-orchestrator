@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
-import { sshArgs, args, remoteSource } from '../mini2-run.mjs';
+import { sshArgs, args, remoteSource, reconcileRun } from '../mini2-run.mjs';
+import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkUploads } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
 const command=sshArgs('fe80::2%en12','true','en12');
@@ -156,6 +158,55 @@ try {
     else process.env.DEVBOX_CACHE_DIR = savedCache;
   }
 } finally { fs.rmSync(transfer, { recursive: true, force: true }); }
+
+const recovery=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-recovery-'));
+try {
+  const { directory:out, runId }=claimOutputDirectory(path.join(recovery,'output'));
+  const root=path.join(recovery,'resources');
+  const slot='mini2-exec-1', by='fixture', generation=randomUUID();
+  const candidate={out,by,runId,slot,generation};
+  const lease={...candidate,dispatch:'bound',remote_cleanup_required:'1'};
+  const pending=path.join(root,'mini2-pending',slot), hold=path.join(pending,'hold');
+  fs.mkdirSync(hold,{recursive:true});
+  fs.writeFileSync(path.join(root,'resources.tsv'),`${slot}\tremote\topen\t-\tMini2 bytedance@Bytedances-Mac-mini.local\n`);
+  const write=(file,data)=>fs.writeFileSync(file,JSON.stringify(data));
+  write(path.join(hold,'lease.json'),lease);
+  write(path.join(pending,'pending.json'),{lease});
+  write(path.join(out,'intent.json'),{runId,lease});
+  const result=path.join(out,'artifacts','result');
+  fs.mkdirSync(path.dirname(result));
+  fs.writeFileSync(result,'artifact');
+  fs.writeFileSync(path.join(out,'build.log'),'retained build log\n');
+  write(path.join(out,'summary.json'),{runId,clean:false,
+    receipt:{runId,exit:0,failure:'new-surviving-processes',remaining:[{pid:42,start:[1,2],version:3,comm:'fixture'}]},
+    artifacts:[{path:'result',sha256:createHash('sha256').update('artifact').digest('hex')}]});
+  let live=true, remoteCalls=0;
+  const runRemote=async (op,data)=>{
+    remoteCalls++;
+    assert.equal(op,'reconcile');
+    assert.deepEqual(data,{runId,artifactsVerified:true,automatic:true});
+    if (live) throw Error('recorded survivor still present');
+    return JSON.stringify({runId,clean:true,autoReconciled:true});
+  };
+  const runControl=(exe,args)=>execute(exe,args,{env:{...process.env,RES_DIR:root}});
+  await assert.rejects(reconcileRun(out,by,{candidate:{...candidate,generation:randomUUID()},runRemote,runControl}),/identity mismatch/);
+  fs.writeFileSync(result,'tampered');
+  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),/artifact retention mismatch/);
+  assert.equal(remoteCalls,0);
+  fs.writeFileSync(result,'artifact');
+  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),/survivor still present/);
+  assert.ok(fs.existsSync(hold));
+  live=false;
+  assert.equal(await reconcileRun(out,by,{candidate,runRemote,runControl}),0);
+  assert.equal(fs.existsSync(pending),false);
+  const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
+  assert.equal(summary.clean,true);
+  assert.equal(summary.autoReconciled,true);
+  assert.equal(fs.readFileSync(result,'utf8'),'artifact');
+  assert.equal(fs.readFileSync(path.join(out,'build.log'),'utf8'),'retained build log\n');
+  assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
+  assert.equal(remoteCalls,2);
+} finally { fs.rmSync(recovery,{recursive:true,force:true}); }
 
 for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
   const result=spawnSync('python3',['-B','scripts/res/test/'+file],{encoding:'utf8'});

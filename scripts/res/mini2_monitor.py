@@ -9,7 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 import time
 
-from mini2_control import root_dir, config, guard, read, atomic, observe
+from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles
 from mini2_link import observation
 
 
@@ -33,7 +33,20 @@ def deliver(root):
             atomic(root/"mini2-link.json",state)
 
 
-def once(root):
+def reconcile_retained(root):
+    node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
+    runner=Path(__file__).resolve().parents[1]/"mini2-run.mjs"
+    counts=dict(released=0, retained=0)
+    for candidate in pending_reconciles(root):
+        try:
+            subprocess.run([str(node),str(runner),"auto-reconcile",json.dumps(candidate)],
+                           env={**os.environ,"RES_DIR":str(root)},capture_output=True,timeout=155,check=True)
+        except (OSError,subprocess.SubprocessError): counts["retained"]+=1
+        else: counts["released"]+=1
+    return counts
+
+
+def once(root, *, link_only=False):
     with guard(root): cfg = config(root)
     sample = observation("maintenance" if cfg["maintenance"] else "probe")
     # A maintenance transition during the probe must discard in-flight evidence.
@@ -42,6 +55,8 @@ def once(root):
             return {"link":"UNKNOWN", "reason":"config-changed"}
     result = observe(root, sample, generation=cfg["generation"])
     deliver(root)
+    if not link_only and result.get("link") == "UP" and not result.get("maintenance"):
+        result["reconciliation"]=reconcile_retained(root)
     facts=read(root/"mini2-facts.json",{})
     if result.get("link") == "UP" and not result.get("maintenance") and not 0 <= time.time()-facts.get("at",0) < 3600:
         node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
@@ -56,6 +71,7 @@ def once(root):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--link-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--install", action="store_true")
     args=parser.parse_args()
@@ -79,7 +95,7 @@ def main():
         subprocess.run(["/bin/launchctl","bootstrap","gui/"+str(os.getuid()),str(target)],check=True)
         print(str(target))
     else:
-        print(json.dumps(once(root)))
+        print(json.dumps(once(root,link_only=args.link_only)))
 
 
 if __name__ == "__main__": main()

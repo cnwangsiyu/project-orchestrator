@@ -122,7 +122,7 @@ class ProcessInfo(ctypes.Structure):
     _fields_ = [("bsd",BSDInfo),("unique",UniqueInfo)]
 
 
-def identity(pid):
+def identity(pid, *, include_comm=False):
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     lib.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int]
     combined = ProcessInfo()
@@ -139,9 +139,11 @@ def identity(pid):
     if result == ctypes.sizeof(combined) and buf.status == 5: return None  # Confirmed zombie.
     if result != ctypes.sizeof(combined) or buf.pid != int(pid) or buf.start_sec == 0 or not combined.unique.version:
         raise RuntimeError("invalid process identity")
-    return dict(pid=buf.pid, ppid=buf.ppid, pgid=buf.pgid, uid=buf.uid,
-                start=[buf.start_sec, buf.start_usec], version=combined.unique.version,
-                originalParentVersion=combined.unique.original_parent_version)
+    row = dict(pid=buf.pid, ppid=buf.ppid, pgid=buf.pgid, uid=buf.uid,
+               start=[buf.start_sec, buf.start_usec], version=combined.unique.version,
+               originalParentVersion=combined.unique.original_parent_version)
+    if include_comm: row["comm"] = buf.comm.decode(errors="replace")
+    return row
 
 
 UNREADABLE_POLLS = 3
@@ -180,11 +182,6 @@ def processes(tolerant=False):
     return rows
 
 
-def born(before, after):
-    return {pid: row for pid, row in after.items()
-            if pid not in before or before[pid]["start"] != row["start"]}
-
-
 def attributed(current, ownership):
     """Attribute descendants by original parent generation, not process names.
 
@@ -202,17 +199,38 @@ def attributed(current, ownership):
     return {pid:row for pid,row in current.items() if ownership.get(row["version"]) is True}
 
 
-def settle(before, timeout=5, ownership=None):
-    """Wait for exiting children to disappear; never waive a surviving process."""
-    deadline=time.monotonic()+timeout
+def same_process(recorded, current):
+    return all(recorded[field] == current[field] for field in ("pid", "start", "version"))
+
+
+def describe_survivors(rows):
+    described = []
+    for row in rows:
+        try: current = identity(row["pid"], include_comm=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError): current = None
+        described.append({**row, "comm":current["comm"] if current and same_process(row,current) else None})
+    return described
+
+
+def settle(ownership, timeout=5, survivor_timeout=60):
+    """Wait for exiting owned children. Extend only when a survivor is observed."""
+    started=time.monotonic()
+    recorded={}
     empty=0
     while True:
         current=processes()
-        remaining=attributed(current,ownership) if ownership is not None else born(before,current)
+        remaining=attributed(current,ownership)
         remaining.pop(os.getpid(),None)
+        for pid,row in recorded.items():
+            live=current.get(pid) or stable_identity(pid)
+            if live is None: continue
+            if not same_process(row,live): return {**remaining, pid:row}, True
+            remaining[pid]=live
+        recorded.update(remaining)
         empty=empty+1 if not remaining else 0
-        if empty >= 2 or time.monotonic() >= deadline: return remaining
-        time.sleep(0.2)
+        left=started+(survivor_timeout if recorded else timeout)-time.monotonic()
+        if empty >= 2 or left <= 0: return remaining, False
+        time.sleep(min(0.2,left))
 
 
 def signal_owned(row, sig):
@@ -420,13 +438,15 @@ def execute_owned(data):
         try: code = child.wait(timeout=5)
         except subprocess.TimeoutExpired: code = 124; failure = "command-still-live"
     # Never kill new unrelated processes. Conservatively retain on uncertainty.
-    remaining = settle(before,ownership=ownership)
-    if remaining: failure = "new-surviving-processes"
+    remaining, changed = settle(ownership)
+    if changed: failure = "process-identity-changed"
+    elif remaining and not failure: failure = "new-surviving-processes"
     atomic(run/"tracked.json", list(tracked.values()))
     atomic(run/"ownership.json",ownership)
     receipt = dict(runId=data["runId"], commit=data["commit"], boot=boot, exit=124 if timed_out else 143 if cancelled else code,
                    wallSec=time.monotonic()-start, cleanupReady=not failure, failure=failure,
-                   cancelled=cancelled, timedOut=timed_out, samples=samples, evidenceErrors=errors, remaining=list(remaining.values()),
+                   cancelled=cancelled, timedOut=timed_out, samples=samples, evidenceErrors=errors,
+                   remaining=describe_survivors(remaining.values()),
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
     atomic(run/"receipt.json", receipt)
@@ -533,14 +553,21 @@ def clean(data, reconciled=False):
         remove_owned_scratch(run,name)
     for name in json.loads((run/"intent.json").read_text())["uploads"]:
         (run/name).unlink()
-    atomic(run/"clean.json", dict(runId=data["runId"], clean=True, at=time.time()))
-    print(json.dumps(dict(runId=data["runId"], clean=True)))
+    result=dict(runId=data["runId"], clean=True, at=time.time())
+    if data.get("automatic") is True: result["autoReconciled"]=True
+    atomic(run/"clean.json", result)
+    print(json.dumps(result))
 
 
 def reconcile(data):
     run=location(data["runId"])
     intent=json.loads((run/"intent.json").read_text())
     with execution_guard(run,intent.get("dynamic",False)):
+        if not data.get("inspect") and (run/"clean.json").exists():
+            receipt=json.loads((run/"clean.json").read_text())
+            if receipt.get("runId") != data["runId"] or receipt.get("clean") is not True:
+                raise RuntimeError("invalid cleanup receipt")
+            print(json.dumps(receipt)); return
         reconcile_owned(data)
 
 
@@ -549,6 +576,23 @@ def reconcile_owned(data):
     baseline=json.loads((run/"baseline.json").read_text())
     if baseline["boot"] != command(["/usr/sbin/sysctl","-n","kern.bootsessionuuid"]):
         raise RuntimeError("boot changed; retained")
+    if data.get("automatic") is True:
+        receipt=json.loads((run/"receipt.json").read_text())
+        survivors=receipt.get("remaining")
+        if (receipt.get("runId") != data["runId"] or receipt.get("failure") != "new-surviving-processes"
+                or not isinstance(survivors,list) or not survivors):
+            raise RuntimeError("automatic reconciliation requires recorded survivors")
+        blocked=run/"auto-reconcile-blocked.json"
+        if blocked.exists(): raise RuntimeError("recorded survivor identity changed; retained")
+        alive=False
+        for row in survivors:
+            live=stable_identity(row["pid"])
+            if live is None: continue
+            if not same_process(row,live):
+                atomic(blocked,dict(pid=row["pid"], reason="process-identity-changed"))
+                raise RuntimeError("recorded survivor identity changed; retained")
+            alive=True
+        if alive: raise RuntimeError("recorded survivor still present; retained")
     current=processes()
     if (run/"ownership.json").exists():
         ownership={int(version):owned for version,owned in json.loads((run/"ownership.json").read_text()).items()}

@@ -16,6 +16,8 @@ Builds use four workers. Every run owns a UUID directory under `~/mac-build-runn
 
 Clean completion removes the run's source workspace, uploaded bundle and cache while retaining receipts/logs. Transport loss, surviving descendants, unreadable attribution or incomplete artifact retention fail closed. The resource is not reclaimed merely because its local PID died. `reconcile` rechecks unchanged identities and open files, verifies retained artifacts, removes only owned scratch, and returns the matching lease. A changed boot or missing evidence requires investigation; do not manually delete the hold.
 
+Only observed owned survivors extend the post-exit check, up to 60 seconds total. Survivor receipts include the executable's kernel `comm`, never arguments or environment. On healthy monitor ticks, a stale bound lease with run-output evidence is retried only for recorded survivors: all must be absent on the original boot, and observed PID reuse blocks subsequent automatic attempts. The controller verifies retained local artifacts in place, returns only the matching lease, and marks the summary `autoReconciled`; a later manual `reconcile` is a no-op. Older leases without an output binding still require manual reconciliation.
+
 ## Alarm and power recovery
 
 The user measured real power-loss recovery on 2026-11-20: kernel boot at 14:39:48 PT, SSH by `.local` at 14:40:03, whole outage about 30 seconds, same host key, no local login, and intact tools/APFS. SSH should return by itself after reboot or power restoration.

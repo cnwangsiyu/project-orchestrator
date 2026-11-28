@@ -316,18 +316,58 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
         self.assertFalse(ownership[20]); self.assertTrue(ownership[21]); self.assertNotIn(22,ownership)
 
     def test_cleanup_settles_exiting_children_but_retains_survivors(self):
-        row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22])
-        with patch.object(m,"processes",side_effect=[{42:row},{},{}]),patch.object(m.time,"sleep"):
-            self.assertEqual(m.settle({}),{})
-        with patch.object(m,"processes",return_value={42:row}):
-            self.assertEqual(m.settle({},timeout=0),{42:row})
+        row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22],version=42,originalParentVersion=10)
+        for exits_at,expected in ((0,{}),(59,{}),(61,{42:row})):
+            with self.subTest(exits_at=exits_at):
+                clock=[0]
+                def processes(): return {42:row} if clock[0]<exits_at else {}
+                def sleep(seconds): clock[0]+=seconds
+                with patch.object(m,"processes",side_effect=processes),patch.object(m,"stable_identity",return_value=None),\
+                     patch.object(m.time,"monotonic",side_effect=lambda:clock[0]),patch.object(m.time,"sleep",side_effect=sleep):
+                    self.assertEqual(m.settle({10:True}),(expected,False))
+                if not exits_at: self.assertLess(clock[0],5)
+                else: self.assertGreaterEqual(clock[0],59); self.assertLessEqual(clock[0],60)
+        reused={**row,"version":43}
+        with patch.object(m,"processes",side_effect=[{42:row},{42:reused}]),patch.object(m.time,"sleep"):
+            self.assertEqual(m.settle({10:True}),({42:row},True))
+        with patch.object(m,"identity",return_value={**row,"comm":"fixture"}) as identity:
+            self.assertEqual(m.describe_survivors([row]),[{**row,"comm":"fixture"}])
+            identity.assert_called_once_with(42,include_comm=True)
+
+    def test_automatic_reconcile_requires_absence_and_retains_reused_pid(self):
+        row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22],version=42,originalParentVersion=10)
+        for reuse in (False,True):
+            with self.subTest(reuse=reuse),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+                run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir(); (run/"launched").touch()
+                m.atomic(run/"baseline.json",dict(boot="fixture",processes={}))
+                m.atomic(run/"receipt.json",dict(runId=run.name,boot="fixture",exit=0,cleanupReady=False,
+                                                 failure="new-surviving-processes",remaining=[{**row,"comm":"fixture"}]))
+                m.atomic(run/"tracked.json",[])
+                m.atomic(run/"intent.json",dict(uploads={}))
+                data=dict(runId=run.name,artifactsVerified=True,automatic=True)
+                live={**row,"version":43} if reuse else row
+                with patch.object(m,"command",return_value="fixture"),patch.object(m,"processes",return_value={}),\
+                     patch.object(m,"identity",side_effect=[live,None]),patch.object(m.os,"kill") as kill,\
+                     patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")),\
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    with self.assertRaisesRegex(RuntimeError,"identity changed" if reuse else "still present"): m.reconcile(data)
+                    self.assertTrue((run/"work").exists())
+                    self.assertFalse((run/"clean.json").exists())
+                    if reuse:
+                        with self.assertRaisesRegex(RuntimeError,"identity changed"): m.reconcile(data)
+                        self.assertTrue((run/"work").exists())
+                    else:
+                        m.reconcile(data); m.reconcile(data)
+                        self.assertFalse((run/"work").exists())
+                        self.assertTrue(all(json.loads(line)["autoReconciled"] for line in output.getvalue().splitlines()))
+                    kill.assert_not_called()
 
     def test_pid_identity_and_reuse(self):
         row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22])
         with patch.object(m,"identity",return_value={**row,"start":[10,23]}),patch.object(m.os,"kill") as kill:
             with self.assertRaises(RuntimeError): m.signal_owned(row,signal.SIGTERM)
             kill.assert_not_called()
-        self.assertEqual(m.born({42:row},{42:{**row,"start":[11,1]}}),{42:{**row,"start":[11,1]}})
+        self.assertFalse(m.same_process({**row,"version":42},{**row,"version":42,"start":[11,1]}))
         with patch.object(m,"identity",side_effect=RuntimeError("unreadable")),patch.object(m.os,"kill") as kill:
             with self.assertRaises(RuntimeError): m.signal_owned(row,signal.SIGTERM)
             kill.assert_not_called()

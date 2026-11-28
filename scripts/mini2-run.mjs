@@ -7,7 +7,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execute, snapshot, makeBundle } from './devbox-run.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
-import { prepareRunOutput, assertMaskTarget, scopeForDirectory } from './lib/masking-scope.mjs';
+import { prepareRunOutput, assertMaskTarget, checkedMaskPath, scopeForDirectory } from './lib/masking-scope.mjs';
 import { checkAllowlist, checkWorktree, checkUploads } from './lib/mini2-source.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -58,7 +58,7 @@ export async function refresh({ observeLink=true }={}) {
   const facts = JSON.parse(await remote('facts', {}));
   write(path.join(shared(), 'mini2-facts.json'), facts);
   if (observeLink) {
-    const observation = await execute('python3', ['-B', path.join(here, 'res/mini2_monitor.py'), '--once'], { timeout: 35000 });
+    const observation = await execute('python3', ['-B', path.join(here, 'res/mini2_monitor.py'), '--once', '--link-only'], { timeout: 35000 });
     if (observation.code) throw Error('mini2 link monitor refresh failed');
   }
   return { result, facts };
@@ -89,6 +89,10 @@ export function args(argv) {
 
 export async function main(argv) {
   if (argv[0] === 'reconcile') return reconcile(argv.slice(1));
+  if (argv[0] === 'auto-reconcile' && argv.length === 2) {
+    const candidate=JSON.parse(argv[1]);
+    return reconcileRun(candidate.out,candidate.by,{candidate});
+  }
   const opts = args(argv);
   if (opts.help) { console.log('mini2-run.mjs --repo PATH --allowlist JSON --project NAME --task NAME --by HOLDER --out DIR [--ref worktree] [--artifact FILE] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
@@ -152,7 +156,7 @@ export async function main(argv) {
       '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
       '--timeout',String(opts.claimTimeout),
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
-    await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId]);
+    await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0], commit: source.commit, command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
     write(path.join(opts.out, 'intent.json'), { ...data, lease });
@@ -162,7 +166,7 @@ export async function main(argv) {
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
-    try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+90)*1000 }); }
+    try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+150)*1000 }); }
     finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
     evidence.receipt = terminal.receipt;
@@ -210,29 +214,57 @@ export async function main(argv) {
 
 export async function reconcile(argv) {
   if (argv.length !== 4 || argv[0] !== '--out' || argv[2] !== '--by') throw Error('reconcile --out DIR --by HOLDER required');
-  const out=path.resolve(argv[1]), by=argv[3];
-  assertMaskTarget(out);
-  const intent=JSON.parse(fs.readFileSync(path.join(out,'intent.json'),'utf8'));
-  const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
-  scopeForDirectory(out, intent.runId);
+  return reconcileRun(argv[1],argv[3]);
+}
+
+export async function reconcileRun(directory, by, { candidate, runRemote=remote, runControl=execute }={}) {
+  const out=checkedMaskPath(directory);
+  const read = name => {
+    const file=path.join(out,name);
+    if (!fs.lstatSync(file).isFile()) throw Error('invalid reconciliation evidence file');
+    return JSON.parse(fs.readFileSync(file,'utf8'));
+  };
+  const intent=read('intent.json');
+  const scope=scopeForDirectory(out,intent.runId);
+  assertMaskTarget(out,{scope});
+  const summary=read('summary.json');
   if (intent.lease.by !== by || intent.runId !== summary.runId) throw Error('reconciliation identity mismatch');
-  const terminal=JSON.parse(await remote('collect',{runId:intent.runId,artifacts:[]}));
-  const log=path.join(out,'build.log');
-  try { await remote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log}); }
-  finally { if(fs.existsSync(log)) redactLogFile(log,{force:true}); }
-  if (terminal.receipt.exit === 0) {
+  const slot=intent.lease.slot || 'mini2-exec-1';
+  if (candidate && (candidate.slot !== slot || candidate.generation !== intent.lease.generation || candidate.runId !== intent.runId)) {
+    throw Error('retained lease identity mismatch');
+  }
+  if (summary.clean === true) return 0;
+  let terminal=summary.receipt;
+  if (candidate) {
+    if (terminal?.runId !== intent.runId || terminal.failure !== 'new-surviving-processes' || !terminal.remaining?.length) {
+      throw Error('automatic reconciliation requires recorded survivors');
+    }
+  } else {
+    terminal=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})).receipt;
+    const log=path.join(out,'build.log');
+    try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
+    finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
+  }
+  if (terminal.exit === 0) {
     if (!Array.isArray(summary.artifacts)) throw Error('artifact retention incomplete');
     for (const artifact of summary.artifacts) {
       const file=path.resolve(out,'artifacts',artifact.path);
-      if (!file.startsWith(path.join(out,'artifacts')+path.sep) || digest(file)!==artifact.sha256) throw Error('artifact retention mismatch');
+      if (!file.startsWith(path.join(out,'artifacts')+path.sep) || fs.realpathSync(file)!==file ||
+          !fs.lstatSync(file).isFile() || digest(file)!==artifact.sha256) throw Error('artifact retention mismatch');
     }
   }
-  const receipt=JSON.parse(await remote('reconcile',{runId:intent.runId,artifactsVerified:true}));
+  const receipt=JSON.parse(await runRemote('reconcile',{runId:intent.runId,artifactsVerified:true,...(candidate?{automatic:true}:{})}));
   if(receipt.runId!==intent.runId || receipt.clean!==true) throw Error('cleanup receipt mismatch');
-  const file=path.join(out,'reconciled.json'); write(file,{...receipt,generation:intent.lease.generation});
-  const result=await execute('python3',['-B',control,'return',intent.lease.slot || 'mini2-exec-1','--by',by,'--receipt',file]);
-  if(result.code) throw Error('lease return failed');
-  write(path.join(out,'summary.json'),{...summary,clean:true,reconciled:true});
+  const file=path.join(out,'reconciled.json');
+  assertMaskTarget(file,{scope});
+  write(file,{...receipt,generation:intent.lease.generation});
+  const result=await runControl('python3',['-B',control,'return',slot,'--by',by,'--receipt',file]);
+  if (result.code) {
+    // The exact generation may already have been returned by another reconcile.
+    const held=await runControl('python3',['-B',control,'holder',slot]);
+    if (held.code || JSON.parse(held.stdout).generation === intent.lease.generation) throw Error('lease return failed');
+  }
+  write(path.join(out,'summary.json'),{...summary,clean:true,reconciled:true,...(receipt.autoReconciled?{autoReconciled:true}:{})});
   return 0;
 }
 
