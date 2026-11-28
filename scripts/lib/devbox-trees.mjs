@@ -67,15 +67,44 @@ export const treeGitRetentionPython = String.raw`
 def tree_git_retention_reason(git,repo,index):
     common=subprocess.check_output(git+['rev-parse','--path-format=absolute','--git-common-dir'],text=True).strip()
     if pathlib.Path(common).resolve()!=repo: return 'foreign git worktree'
+    worktree=pathlib.Path(subprocess.check_output(git+['rev-parse','--show-toplevel'],text=True).rstrip('\n'))
+    env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':''}
+    return tree_git_local_state(git,worktree,index,env)
+
+def tree_git_local_state(git,worktree,index,env,pin=None):
     # These index flags can hide local edits from status.
     if any(entry.startswith((b'h ',b'S ',b's ')) for entry in index): return 'uncommitted edits'
-    dirty=subprocess.check_output(git+['status','--porcelain','--untracked-files=all'],text=True)
+    dirty=subprocess.check_output(git+['status','--porcelain','--untracked-files=all','--ignore-submodules=none'],env=env)
     if dirty: return 'uncommitted edits'
-    # A runner import is pinned by an explicit ref in the bare store. Local heads,
-    # tags and other refs do not establish that a commit was pushed or imported.
-    unpublished=subprocess.check_output(git+['rev-list','--max-count=1','HEAD','--branches','--not',
-        '--remotes','--glob=refs/devbox-run/*'],env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':''})
+    local=['HEAD','--glob=refs/worktree/*','--glob=refs/bisect/*']
+    if pin is None:
+        # Shared refs survive removal, unlike the worktree-specific refs above.
+        # Use a glob metacharacter to match exactly refs/stash, not refs/stash/*.
+        retained=['--branches','--tags','--remotes','--glob=refs/devbox-run/*','--glob=refs/stas[h]']
+    else:
+        # Both the submodule checkout and its local branches are per-tree. Only
+        # the gitlink pin (which the runner imported into the donor) is baseline.
+        local.append('--branches')
+        retained=[pin]
+    unpublished=subprocess.check_output(git+['rev-list','--max-count=1',*local,'--not',*retained],env=env)
     if unpublished: return 'local commits'
+    entries=subprocess.check_output(git+['ls-files','--stage','-z'],env=env).split(b'\0')
+    for entry in entries:
+        if not entry.startswith(b'160000 '): continue
+        info,rel=entry.split(b'\t',1)
+        _,oid,stage=info.split()
+        if stage!=b'0': return 'uncommitted edits'
+        child=worktree/os.fsdecode(rel)
+        if not child.is_relative_to(worktree) or child.resolve()!=child: return 'foreign git worktree'
+        marker=child/'.git'
+        if marker.is_symlink(): return 'foreign git worktree'
+        if not marker.exists(): continue  # Uninitialized gitlink, no submodule checkout to remove.
+        subgit=git+['-C',str(child)]
+        top=subprocess.check_output(subgit+['rev-parse','--show-toplevel'],env=env,text=True).rstrip('\n')
+        if top!=str(child): return 'foreign git worktree'
+        subindex=subprocess.check_output(subgit+['ls-files','-v','-z'],env=env).split(b'\0')
+        skipped=tree_git_local_state(subgit,child,subindex,env,pin=oid.decode('ascii'))
+        if skipped: return skipped
     return None
 
 def tree_gc_receipt(d, result):

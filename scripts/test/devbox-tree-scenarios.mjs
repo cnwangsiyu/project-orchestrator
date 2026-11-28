@@ -123,7 +123,9 @@ try {
   assert.ok(fs.existsSync(path.join(kept.workspace, 'source.txt')), 'eviction did not follow the ignored link');
 
   const local = coldTree('devbox-cn-24', root);
-  const inLocal = (...args) => execFileSync('git', ['-C', local.workspace, ...args]);
+  const gitAt = (at, ...args) => execFileSync('git', ['-C', at, ...args]);
+  const inLocal = (...args) => gitAt(local.workspace, ...args);
+  const retain = data => python("git=['git','--no-optional-locks','--no-replace-objects','-C',d['workspace']]\nindex=subprocess.check_output(git+['ls-files','-v','-z']).split(b'\\0')\nprint(json.dumps(tree_git_retention_reason(git,pathlib.Path(d['repository']),index)))", data);
   const evict = () => python("print(json.dumps(tree_evict(d)))", local);
   const legacyGc = () => {
     const data = Buffer.from(JSON.stringify({ ...local, days: 2 })).toString('base64');
@@ -139,24 +141,71 @@ try {
     inLocal('update-index', flag.replace('--', '--no-'), 'source.txt');
     inLocal('restore', 'source.txt');
   }
-  const commitLocal = () => {
-    inLocal('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'local work');
+  const commitLocal = (message = 'local work') => {
+    inLocal('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', message);
     return inLocal('rev-parse', 'HEAD').toString().trim();
   };
   const unpublished = commitLocal();
-  inLocal('tag', 'local-tag', unpublished);
-  assert.equal(evict().skipped, 'local commits', 'a local tag does not publish detached HEAD');
+  assert.equal(evict().skipped, 'local commits', 'detached HEAD has no shared ref');
   assert.equal(legacyGc().skipped, 'local commits');
   assert.equal(inLocal('rev-parse', 'HEAD').toString().trim(), unpublished);
+  for (const ref of ['refs/tags/local-tag','refs/stash','refs/devbox-run/nested/pin']) {
+    inLocal('update-ref', ref, unpublished);
+    assert.equal(retain(local), null, `${ref} preserves the commit in the shared store`);
+    inLocal('update-ref', '-d', ref);
+  }
   inLocal('branch', 'local-work', unpublished);
   inLocal('checkout', '-q', '--detach', original);
-  assert.equal(evict().skipped, 'local commits', 'another local branch protects the tree');
-  assert.equal(legacyGc().skipped, 'local commits');
+  const neighbor = coldTree('devbox-cn-25', root);
+  assert.equal(retain(local), null, 'detaching back leaves the shared branch intact');
+  for (const ref of ['refs/worktree/keep','refs/bisect/good-fixture']) {
+    const unique = commitLocal(ref);
+    inLocal('update-ref', ref, unique);
+    inLocal('checkout', '-q', '--detach', original);
+    assert.equal(evict().skipped, 'local commits', `${ref} protects only the owning worktree`);
+    assert.equal(legacyGc().skipped, 'local commits');
+    assert.equal(retain(neighbor), null);
+    inLocal('update-ref', '-d', ref);
+  }
+  assert.equal(python('print(json.dumps(tree_evict(d)))', neighbor).path, neighbor.workspace, 'a stray branch does not block the neighboring tree');
+  assert.equal(inLocal('rev-parse', 'local-work').toString().trim(), unpublished);
   inLocal('checkout', '-q', '--detach', unpublished);
   const pushedTip = commitLocal();
   inLocal('update-ref', 'refs/remotes/origin/published', pushedTip);
   inLocal('checkout', '-q', '--detach', unpublished);
   assert.equal(evict().path, local.workspace, 'an ancestor of a remote-tracking tip is retained by the store');
+
+  const fixtureRepo = (name) => {
+    const dir=path.join(temp,name);
+    fs.mkdirSync(dir); gitAt(dir,'init','-q');
+    gitAt(dir,'config','user.name','Fixture'); gitAt(dir,'config','user.email','fixture@example.invalid');
+    gitAt(dir,'commit','--allow-empty','-qm','fixture');
+    return dir;
+  };
+  const leafRepo=fixtureRepo('leaf'), childRepo=fixtureRepo('child'), parentRepo=fixtureRepo('parent');
+  gitAt(childRepo,'-c','protocol.file.allow=always','submodule','add','-q',leafRepo,'nested leaf');
+  gitAt(childRepo,'commit','-qm','pin nested fixture');
+  fs.writeFileSync(path.join(parentRepo,'.gitignore'),'/.devbox-run.json\n/build/\n');
+  gitAt(parentRepo,'add','.gitignore');
+  gitAt(parentRepo,'-c','protocol.file.allow=always','submodule','add','-q',childRepo,'child');
+  gitAt(parentRepo,'commit','-qm','pin module fixture');
+  const modular=coldTree('devbox-cn-26',root);
+  execFileSync('git',['--git-dir='+modular.repository,'fetch','-q',parentRepo,'HEAD:refs/heads/module-fixture']);
+  gitAt(modular.workspace,'checkout','-q','--detach','module-fixture');
+  assert.equal(retain(modular),null,'uninitialized gitlinks do not block GC');
+  gitAt(modular.workspace,'-c','protocol.file.allow=always','submodule','update','-q','--init','--recursive');
+  assert.equal(retain(modular),null,'initialized submodules pinned at shared commits do not block GC');
+  const checkModule = (modulePath) => {
+    const dir=path.join(modular.workspace,modulePath), pin=gitAt(dir,'rev-parse','HEAD').toString().trim();
+    gitAt(dir,'switch','-qc','work');
+    gitAt(dir,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','local work');
+    gitAt(dir,'checkout','-q','--detach',pin);
+    assert.equal(python('print(json.dumps(tree_evict(d)))',modular).skipped,'local commits',modulePath+' branch would be lost');
+    gitAt(dir,'branch','-D','work');
+  };
+  checkModule('child');
+  checkModule('child/nested leaf');
+  assert.equal(python('print(json.dumps(tree_evict(d)))',modular).path,modular.workspace,'only reflog entries remain after deleting the branches');
 
   const foreign = path.join(temp, 'foreign'); fs.mkdirSync(foreign); fs.writeFileSync(path.join(foreign, 'keep'), 'outside');
   const linkRoot = path.join(temp, 'linked-root'); fs.symlinkSync(foreign, linkRoot);
