@@ -334,23 +334,29 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
             self.assertEqual(m.describe_survivors([row]),[{**row,"comm":"fixture"}])
             identity.assert_called_once_with(42,include_comm=True)
 
+    def retained_run(self):
+        row=dict(pid=42,ppid=1,pgid=42,uid=os.getuid(),start=[10,22],version=42,originalParentVersion=10)
+        run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir(); (run/"launched").touch()
+        m.atomic(run/"baseline.json",dict(boot="fixture",processes={},capturedAtUsec=10_000_000))
+        m.atomic(run/"receipt.json",dict(runId=run.name,boot="fixture",exit=0,cleanupReady=False,
+                                         failure="new-surviving-processes",remaining=[{**row,"comm":"fixture"}]))
+        m.atomic(run/"tracked.json",[])
+        m.atomic(run/"ownership.json",{1:False,42:True})
+        m.atomic(run/"intent.json",dict(uploads={}))
+        return run,row,dict(runId=run.name,artifactsVerified=True,automatic=True)
+
     def test_automatic_reconcile_requires_absence_and_retains_reused_pid(self):
-        row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22],version=42,originalParentVersion=10)
         for reuse in (False,True):
             with self.subTest(reuse=reuse),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
-                run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir(); (run/"launched").touch()
-                m.atomic(run/"baseline.json",dict(boot="fixture",processes={}))
-                m.atomic(run/"receipt.json",dict(runId=run.name,boot="fixture",exit=0,cleanupReady=False,
-                                                 failure="new-surviving-processes",remaining=[{**row,"comm":"fixture"}]))
-                m.atomic(run/"tracked.json",[])
-                m.atomic(run/"intent.json",dict(uploads={}))
-                data=dict(runId=run.name,artifactsVerified=True,automatic=True)
+                run,row,data=self.retained_run()
                 live={**row,"version":43} if reuse else row
                 with patch.object(m,"command",return_value="fixture"),patch.object(m,"processes",return_value={}),\
-                     patch.object(m,"identity",side_effect=[live,None]),patch.object(m.os,"kill") as kill,\
+                     patch.object(m,"identity",side_effect=[live,None,None]),patch.object(m.os,"kill") as kill,\
+                     patch.object(m,"execution_guard",wraps=m.execution_guard) as guard,\
                      patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")),\
                      contextlib.redirect_stdout(io.StringIO()) as output:
                     with self.assertRaisesRegex(RuntimeError,"identity changed" if reuse else "still present"): m.reconcile(data)
+                    guard.assert_not_called()
                     self.assertTrue((run/"work").exists())
                     self.assertFalse((run/"clean.json").exists())
                     if reuse:
@@ -361,6 +367,47 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
                         self.assertFalse((run/"work").exists())
                         self.assertTrue(all(json.loads(line)["autoReconciled"] for line in output.getvalue().splitlines()))
                     kill.assert_not_called()
+
+    def test_automatic_reconcile_rechecks_under_execution_guard(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            run,row,data=self.retained_run()
+            locked=False
+            @contextlib.contextmanager
+            def guard(*_):
+                nonlocal locked
+                locked=True
+                try: yield
+                finally: locked=False
+            checked=[]
+            def identity(pid):
+                self.assertEqual(pid,row["pid"])
+                checked.append(locked)
+                return row if locked else None
+            with patch.object(m,"command",return_value="fixture"),patch.object(m,"execution_guard",guard),\
+                 patch.object(m,"stable_identity",side_effect=identity),patch.object(m,"processes") as processes:
+                with self.assertRaisesRegex(RuntimeError,"still present"): m.reconcile(data)
+                processes.assert_not_called()
+            self.assertEqual(checked,[False,True])
+            self.assertFalse((run/"clean.json").exists())
+
+    def test_automatic_reconcile_retains_double_fork_with_missing_parent(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            run,row,data=self.retained_run()
+            # The recorded survivor and its first child exited; the remaining
+            # child was reparented, with the intermediate generation unknown.
+            grandchild={**row,"pid":43,"version":43,"start":[11,0],"originalParentVersion":99}
+            independent={**grandchild,"pid":44,"version":44,"originalParentVersion":1}
+            before={**grandchild,"pid":45,"version":45,"start":[9,0]}
+            rows={item["pid"]:item for item in (grandchild,independent,before)}
+            with patch.object(m,"command",return_value="fixture"),patch.object(m,"identity",return_value=None),\
+                 patch.object(m,"processes",return_value=rows),\
+                 patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")),\
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError,"unresolved process ancestry"): m.reconcile(data)
+                self.assertTrue((run/"work").exists())
+                self.assertFalse((run/"clean.json").exists())
+                m.reconcile({**data,"automatic":False})
+                self.assertTrue((run/"clean.json").exists(),"manual path keeps its original rules")
 
     def test_pid_identity_and_reuse(self):
         row=dict(pid=42,ppid=1,pgid=42,uid=1,start=[10,22])

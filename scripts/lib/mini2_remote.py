@@ -366,13 +366,14 @@ def execute_owned(data):
     if "worktree.patch" in data["uploads"]:
         command(["/usr/bin/git", "-C", str(workspace), "apply", "--binary", str(run/"worktree.patch")])
     # First version accepts tracked source only; no alternate extraction path.
+    captured_at_usec = time.time_ns()//1000
     before = processes()
     # Original parents of already-existing processes also predate this run.
     # This records launchd's generation without inspecting a root-owned process.
     ownership={version:False for row in before.values() for version in (row["version"],row["originalParentVersion"])}
     ownership[before[os.getpid()]["version"]]=True
     boot = command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
-    atomic(run/"baseline.json", dict(boot=boot, processes=before))
+    atomic(run/"baseline.json", dict(boot=boot, processes=before, capturedAtUsec=captured_at_usec))
     cancelled = False
     timed_out = False
     def cancel(*_):
@@ -559,12 +560,50 @@ def clean(data, reconciled=False):
     print(json.dumps(result))
 
 
+def reconciliation_baseline(run):
+    baseline=json.loads((run/"baseline.json").read_text())
+    if baseline["boot"] != command(["/usr/sbin/sysctl","-n","kern.bootsessionuuid"]):
+        raise RuntimeError("boot changed; retained")
+    return baseline
+
+
+def survivor_state(run,run_id):
+    """Read-only check, callable before acquiring any execution lock."""
+    receipt=json.loads((run/"receipt.json").read_text())
+    survivors=receipt.get("remaining")
+    if (receipt.get("runId") != run_id or receipt.get("failure") != "new-surviving-processes"
+            or not isinstance(survivors,list) or not survivors):
+        raise RuntimeError("automatic reconciliation requires recorded survivors")
+    if (run/"auto-reconcile-blocked.json").exists(): raise RuntimeError("recorded survivor identity changed; retained")
+    alive=False
+    for row in survivors:
+        live=stable_identity(row["pid"])
+        if live is None: continue
+        if not same_process(row,live): return alive,row["pid"]
+        alive=True
+    return alive,None
+
+
+def require_survivor_absence(run,run_id):
+    alive,reused=survivor_state(run,run_id)
+    if reused is not None:
+        # Write a monotonic veto, not cleanup state. No host lock is needed to
+        # remember a PID reuse observed during preflight.
+        atomic(run/"auto-reconcile-blocked.json",dict(pid=reused,reason="process-identity-changed"))
+        raise RuntimeError("recorded survivor identity changed; retained")
+    if alive: raise RuntimeError("recorded survivor still present; retained")
+
+
 def reconcile(data):
     run=location(data["runId"])
     intent=json.loads((run/"intent.json").read_text())
+    done=run/"clean.json"
+    if data.get("automatic") is True and not done.exists():
+        reconciliation_baseline(run)  # Never compare process identity across boots.
+        require_survivor_absence(run,data["runId"])
     with execution_guard(run,intent.get("dynamic",False)):
-        if not data.get("inspect") and (run/"clean.json").exists():
-            receipt=json.loads((run/"clean.json").read_text())
+        if not data.get("inspect") and done.exists():
+            receipt=json.loads(done.read_text())
             if receipt.get("runId") != data["runId"] or receipt.get("clean") is not True:
                 raise RuntimeError("invalid cleanup receipt")
             print(json.dumps(receipt)); return
@@ -573,26 +612,9 @@ def reconcile(data):
 
 def reconcile_owned(data):
     run=location(data["runId"])
-    baseline=json.loads((run/"baseline.json").read_text())
-    if baseline["boot"] != command(["/usr/sbin/sysctl","-n","kern.bootsessionuuid"]):
-        raise RuntimeError("boot changed; retained")
-    if data.get("automatic") is True:
-        receipt=json.loads((run/"receipt.json").read_text())
-        survivors=receipt.get("remaining")
-        if (receipt.get("runId") != data["runId"] or receipt.get("failure") != "new-surviving-processes"
-                or not isinstance(survivors,list) or not survivors):
-            raise RuntimeError("automatic reconciliation requires recorded survivors")
-        blocked=run/"auto-reconcile-blocked.json"
-        if blocked.exists(): raise RuntimeError("recorded survivor identity changed; retained")
-        alive=False
-        for row in survivors:
-            live=stable_identity(row["pid"])
-            if live is None: continue
-            if not same_process(row,live):
-                atomic(blocked,dict(pid=row["pid"], reason="process-identity-changed"))
-                raise RuntimeError("recorded survivor identity changed; retained")
-            alive=True
-        if alive: raise RuntimeError("recorded survivor still present; retained")
+    baseline=reconciliation_baseline(run)
+    automatic=data.get("automatic") is True
+    if automatic: require_survivor_absence(run,data["runId"])
     current=processes()
     if (run/"ownership.json").exists():
         ownership={int(version):owned for version,owned in json.loads((run/"ownership.json").read_text()).items()}
@@ -607,7 +629,9 @@ def reconcile_owned(data):
                 ownership[current[row["pid"]]["version"]]=True
     remaining=attributed(current,ownership)
     ancestor=os.getpid()
-    while ancestor in current:
+    ancestors=set()
+    while ancestor in current and ancestor not in ancestors:
+        ancestors.add(ancestor)
         remaining.pop(ancestor,None); ancestor=current[ancestor]["ppid"]
     if data.get("inspect"):
         labels={}
@@ -618,6 +642,14 @@ def reconcile_owned(data):
                 labels[pid]=dict(name=info.name.decode(errors="replace"),comm=info.comm.decode(errors="replace"),status=info.status)
         print(json.dumps(dict(remaining=list(remaining.values()),labels=labels,receipt=json.loads((run/"receipt.json").read_text())))); return
     if remaining: raise RuntimeError("unaccounted processes remain; retained")
+    if automatic:
+        captured=baseline.get("capturedAtUsec")
+        if type(captured) is not int or captured<=0: raise RuntimeError("baseline capture time missing; retained")
+        # A double-fork can hide the intervening parent's generation. Only the
+        # manual path may proceed when newer same-uid work cannot be attributed.
+        if any(pid not in ancestors and row["uid"]==os.getuid() and row["version"] not in ownership
+               and row["start"][0]*1000000+row["start"][1]>captured for pid,row in current.items()):
+            raise RuntimeError("unresolved process ancestry; retained")
     # A lost connection may leave no tracked record only if launch never began;
     # that case is handled separately by clean, never by this reconciliation.
     if not (run/"tracked.json").exists():
