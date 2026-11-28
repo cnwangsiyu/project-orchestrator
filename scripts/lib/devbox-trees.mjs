@@ -82,9 +82,9 @@ def tree_git_local_state(git,worktree,index,env,pin=None):
         # Use a glob metacharacter to match exactly refs/stash, not refs/stash/*.
         retained=['--branches','--tags','--remotes','--glob=refs/devbox-run/*','--glob=refs/stas[h]']
     else:
-        # Both the submodule checkout and its local branches are per-tree. Only
-        # the gitlink pin (which the runner imported into the donor) is baseline.
-        local.append('--branches')
+        # The submodule gitdir is removed with the tree, including its refs.
+        # Only the gitlink pin (which the runner imported into the donor) is baseline.
+        local.extend(['--branches','--tags','--glob=refs/stas[h]','--glob=refs/notes/*'])
         retained=[pin]
     unpublished=subprocess.check_output(git+['rev-list','--max-count=1',*local,'--not',*retained],env=env)
     if unpublished: return 'local commits'
@@ -107,9 +107,16 @@ def tree_git_local_state(git,worktree,index,env,pin=None):
         if skipped: return skipped
     return None
 
+def tree_checked_out_branch(git):
+    ref=subprocess.run(git+['symbolic-ref','-q','HEAD'],text=True,capture_output=True)
+    if ref.returncode==1: return {}
+    ref.check_returncode()
+    return {'branch':ref.stdout.rstrip('\n')}
+
 def tree_gc_receipt(d, result):
     match=re.match(r'id-([a-f0-9]{12})',pathlib.Path(d['workspace']).parent.name,re.I)
     receipt={'slot':d['slot'],'tree':match[1] if match else None}
+    if 'branch' in result: receipt['branch']=result['branch']
     if 'skipped' in result: receipt['skipped']=result['skipped']
     elif 'failed' in result: receipt['failed']=result['failed']
     else: receipt.update(reason=result['reason'],reclaimedBytes=result['bytes'])
@@ -354,6 +361,7 @@ def tree_evict(d):
         if not below and not cold: return {'skipped':'warm and above floor'}
         skipped=tree_retention_reason(ws,repo)
         if skipped: return {'skipped':skipped}
+        branch=tree_checked_out_branch(['git','--no-optional-locks','--no-replace-objects','-C',str(ws)])
         size=int(subprocess.check_output(['du','-sk',str(ws)],text=True).split()[0])*1024
         record=tree_map_read(primary)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','remove','--force',str(ws)],check=True)
@@ -361,7 +369,7 @@ def tree_evict(d):
         if mapped.get(identity,{}).get('treeRoot')==str(root): mapped.pop(identity,None)
         tree_map_write(primary,record)
         after=os.statvfs(root); after=after.f_bavail*after.f_frsize/TREE_GIB
-        return {'path':str(ws),'bytes':size,'treeRoot':str(root),'lastUsed':row['lastUsed'],'freeBeforeGiB':free,'freeAfterGiB':after,'reason':'below-floor-lru' if below else 'cold'}
+        return {'path':str(ws),'bytes':size,'treeRoot':str(root),'lastUsed':row['lastUsed'],'freeBeforeGiB':free,'freeAfterGiB':after,'reason':'below-floor-lru' if below else 'cold',**branch}
 `;
 
 // Absent configuration returns the exact old script, not an equivalent rewrite.

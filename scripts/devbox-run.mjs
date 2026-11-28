@@ -1059,6 +1059,7 @@ root=pathlib.Path(d['root']); ws=pathlib.Path(d['workspace']); repo=pathlib.Path
 before=os.statvfs(root); before=before.f_bavail*before.f_frsize
 if not ws.resolve().is_relative_to((root/'wt').resolve()) or not repo.resolve().is_relative_to((root/'repos').resolve()): raise RuntimeError('GC path outside runner root')
 meta=ws/'.devbox-run.json'
+branch={}
 with open(str(repo)+'.lock','a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
     if meta.exists():
@@ -1070,13 +1071,14 @@ with open(str(repo)+'.lock','a') as lock:
         if skipped:
             tree_gc_receipt(d,{'skipped':skipped})
             sys.exit(0)
+        branch=tree_checked_out_branch(git)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','remove','--force',str(ws)],check=True)
     subprocess.run(['git','--git-dir='+str(repo),'worktree','prune'],check=True)
     subprocess.run(['git','-c','gc.autoDetach=false','--git-dir='+str(repo),'gc','--auto'],check=True)
 if d.get('docker') and shutil.which('docker'):
     subprocess.run(['docker','image','prune','--force'],check=True)
 after=os.statvfs(root)
-print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before}))
+print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before,**branch}))
 `,
   maintenance: pythonHeader + retentionPython + `import subprocess, fcntl, shutil
 root=pathlib.Path(d['root']); before=os.statvfs(root); before=before.f_bavail*before.f_frsize

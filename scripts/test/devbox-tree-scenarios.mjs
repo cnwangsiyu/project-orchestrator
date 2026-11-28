@@ -127,8 +127,8 @@ try {
   const inLocal = (...args) => gitAt(local.workspace, ...args);
   const retain = data => python("git=['git','--no-optional-locks','--no-replace-objects','-C',d['workspace']]\nindex=subprocess.check_output(git+['ls-files','-v','-z']).split(b'\\0')\nprint(json.dumps(tree_git_retention_reason(git,pathlib.Path(d['repository']),index)))", data);
   const evict = () => python("print(json.dumps(tree_evict(d)))", local);
-  const legacyGc = () => {
-    const data = Buffer.from(JSON.stringify({ ...local, days: 2 })).toString('base64');
+  const legacyGc = (tree = local) => {
+    const data = Buffer.from(JSON.stringify({ ...tree, days: 2 })).toString('base64');
     const result = spawnSync('python3', ['-c', remoteScripts.gc, data], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
@@ -175,6 +175,19 @@ try {
   inLocal('checkout', '-q', '--detach', unpublished);
   assert.equal(evict().path, local.workspace, 'an ancestor of a remote-tracking tip is retained by the store');
 
+  for (const [slot, runGc] of [
+    ['devbox-cn-27',tree => python('tree_gc_receipt(d,tree_evict(d))',tree)],
+    ['devbox-cn-28',legacyGc],
+  ]) {
+    const tree=coldTree(slot,root), branch=`fixture/${slot}`;
+    gitAt(tree.workspace,'switch','-qc',branch);
+    gitAt(tree.workspace,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm',branch);
+    const tip=gitAt(tree.workspace,'rev-parse','HEAD').toString().trim();
+    assert.equal(runGc(tree).branch,`refs/heads/${branch}`);
+    assert.ok(!fs.existsSync(tree.workspace));
+    assert.equal(execFileSync('git',['--git-dir='+tree.repository,'rev-parse',branch]).toString().trim(),tip);
+  }
+
   const fixtureRepo = (name) => {
     const dir=path.join(temp,name);
     fs.mkdirSync(dir); gitAt(dir,'init','-q');
@@ -202,6 +215,19 @@ try {
     gitAt(dir,'checkout','-q','--detach',pin);
     assert.equal(python('print(json.dumps(tree_evict(d)))',modular).skipped,'local commits',modulePath+' branch would be lost');
     gitAt(dir,'branch','-D','work');
+
+    const asFixture=(...args)=>gitAt(dir,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args);
+    fs.writeFileSync(path.join(dir,'fixture-wip.txt'),'local work\n');
+    gitAt(dir,'add','fixture-wip.txt');
+    asFixture('stash','push','-qm','fixture stash');
+    assert.equal(python('print(json.dumps(tree_evict(d)))',modular).skipped,'local commits',modulePath+' stash would be lost');
+    gitAt(dir,'stash','drop','-q');
+
+    asFixture('commit','--allow-empty','-qm','tagged local work');
+    gitAt(dir,'tag','local-tag');
+    gitAt(dir,'checkout','-q','--detach',pin);
+    assert.equal(python('print(json.dumps(tree_evict(d)))',modular).skipped,'local commits',modulePath+' tag would be lost');
+    gitAt(dir,'tag','-d','local-tag');
   };
   checkModule('child');
   checkModule('child/nested leaf');
