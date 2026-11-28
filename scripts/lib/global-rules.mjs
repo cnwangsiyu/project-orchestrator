@@ -20,10 +20,13 @@ export const parseDigest = (source) => {
 };
 export const digestFile = () => path.resolve(process.env.RULES_DIGEST || path.join(SKILL_ROOT, 'references/global-rules.md'));
 export const loadDigest = () => parseDigest(fs.readFileSync(digestFile(), 'utf8'));
-export const workerInstructions = (digest = loadDigest(), { project } = {}) => {
+export const workerInstructions = (digest = loadDigest(), { project, vendor } = {}) => {
   const profiles = JSON.parse(fs.readFileSync(path.join(SKILL_ROOT, 'references/project-risk-profiles.json'), 'utf8'));
-  const worker = profiles[project]?.workerLanding === 'ff-main'
-    ? `${digest.coreWorker}\n${fixedWorkerInstructions(profiles[project])}` : digest.worker;
+  const profile = profiles[project];
+  const core = vendor === 'claude'
+    ? digest.coreWorker.split('\n').filter(line => !line.startsWith('- Mid-turn talkback:')).join('\n') : digest.coreWorker;
+  const worker = vendor === 'claude' || profile?.workerLanding === 'ff-main'
+    ? `${core}\n${fixedWorkerInstructions({ ...profile, vendor })}` : digest.worker;
   return `Global worker rules ${digest.version}\n${worker}`;
 };
 export const readRecords = (file) => {

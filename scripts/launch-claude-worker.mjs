@@ -16,7 +16,7 @@ const row = { account: 'claude', owner, thread, name, model, effort, project, ru
 // Publish identity before Claude's SessionStart hook can run.
 if (owner) saveWorkerContext(row);
 const prompt = args.pop();
-const child = spawnSync(command, [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest), prompt],
+const child = spawnSync(command, [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt],
   { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
     env: { ...process.env, ...sharedCliEnv } });
 if (child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout ?? ''}\n${child.stderr ?? ''}`)) {

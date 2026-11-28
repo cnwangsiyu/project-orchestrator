@@ -136,9 +136,13 @@ if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify(
   assert.equal(rows().at(-1).kind, 'launch-model'); assert.equal(rows().at(-1).thread, 'fixture');
   console.log('ok   real codex-worker start preserves the worker digest, adds the outcome protocol and records launch evidence');
   const claudeEnv = path.join(tmp, 'claude-env.mjs');
-  fs.writeFileSync(claudeEnv, 'process.stdout.write(process.env.BYTEDCLI_NO_AUTO_UPGRADE ?? "unset");');
-  assert.equal(cli('launch-claude-worker.mjs', [JSON.stringify({ name: 'claude-env' }), process.execPath, claudeEnv, 'fixture'],
-    { BYTEDCLI_NO_AUTO_UPGRADE: '0' }), '1');
+  fs.writeFileSync(claudeEnv, 'process.stdout.write(JSON.stringify({upgrade:process.env.BYTEDCLI_NO_AUTO_UPGRADE,prompt:process.argv[process.argv.indexOf("--append-system-prompt")+1]}));');
+  const claude = JSON.parse(cli('launch-claude-worker.mjs', [JSON.stringify({ name: 'claude-review' }), process.execPath, claudeEnv, 'fixture'],
+    { BYTEDCLI_NO_AUTO_UPGRADE: '0' }));
+  assert.equal(claude.upgrade, '1');
+  assert.match(claude.prompt, /Write questions for the orchestrator in report\.md/);
+  assert.match(claude.prompt, /reviewer must not edit source code/);
+  assert.ok(!/codex-worker (?:ask|note)|CODEX_WORKER_|To (?:send|ask) the orchestrator/.test(claude.prompt), 'Claude launcher must not inject Codex talkback directions');
   fs.writeFileSync(claudeEnv, `process.stderr.write('error: Workspace not trusted\\nUse interactive Claude to approve.\\n'); process.exitCode = 1;`);
   const untrusted = spawnSync(process.execPath, [path.join(scripts, 'launch-claude-worker.mjs'),
     JSON.stringify({ name: 'untrusted' }), process.execPath, claudeEnv, 'fixture'], { cwd: tmp, env, encoding: 'utf8', timeout: 5000 });

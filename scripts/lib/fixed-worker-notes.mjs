@@ -42,7 +42,7 @@ export const WORKER_NOTES = Object.freeze({
   audit: 'launch audit: every launch must match its route/actual task identity; --user-ok is only a reference to a real scoped decision, never inferred from urgency.',
 });
 export const FF_MAIN_WORKER_NOTE = "full access: you may land your verified work yourself as a plain fast-forward push to main after the project's landing gate passes; never force-push, never create merge commits on main, never push other branches' work; commits carry no co-author/tool trailer";
-export const fixedWorkerInstructions = ({ workerLanding } = {}) => [
+export const fixedWorkerInstructions = ({ workerLanding, vendor } = {}) => [
   '- For interpreting routed impact: ' + WORKER_NOTES.routeImpact,
   '- For interpreting the routed tuple: ' + WORKER_NOTES.routeTuple,
   '- For unknown or unreachable hubs: ' + WORKER_NOTES.hub,
@@ -77,9 +77,11 @@ export const fixedWorkerInstructions = ({ workerLanding } = {}) => [
   '- For registered shared device work: ' + WORKER_NOTES.deviceSafety,
   '- For background work: ' + WORKER_NOTES.background,
   '- For independent reviewer sets: ' + WORKER_NOTES.reviewers,
-  '- For worker talkback: ' + WORKER_NOTES.talkback,
-  '- For worker talkback: ' + WORKER_NOTES.talkbackIdentity,
-  '- For shared global CLIs: ' + WORKER_NOTES.sharedCli,
+  ...(vendor === 'claude'
+    ? ['- Write questions for the orchestrator in report.md (or the report path named in the brief). If a decision blocks the task, end the turn BLOCKED and name the decision.']
+    : ['- For worker talkback: ' + WORKER_NOTES.talkback, '- For worker talkback: ' + WORKER_NOTES.talkbackIdentity]),
+  '- For shared global CLIs: ' + (vendor === 'claude'
+    ? WORKER_NOTES.sharedCli.replace('with codex-worker note --kind risk', 'in your report') : WORKER_NOTES.sharedCli),
   '- For worker deliverables: ' + WORKER_NOTES.output,
   '- For worker launches: ' + WORKER_NOTES.audit,
   '- For worker launches: ' + WORKER_NOTES.launch,

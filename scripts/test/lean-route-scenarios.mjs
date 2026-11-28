@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { loadDigest, parseDigest } from '../lib/global-rules.mjs';
+import { loadDigest, parseDigest, workerInstructions } from '../lib/global-rules.mjs';
 import { WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';
 const scripts = path.resolve(new URL('..', import.meta.url).pathname);
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lean-route-'));
@@ -95,9 +95,14 @@ try {
     execFileSync('/bin/sh',['-c',r.pick.command],{env:{...env,RULES_DIGEST:digestFile},encoding:'utf8',stdio:['ignore','pipe','pipe']});
     const argv=JSON.parse(fs.readFileSync(capture)),prompt=argv[argv.indexOf('--append-system-prompt')+1],digest=parseDigest(latest);
     assert.match(prompt,/Fixture launch-time marker/);
-    assert.equal(prompt,`Global worker rules ${digest.version}\n${digest.worker}`);
-    for(const clause of Object.values(WORKER_NOTES))assert.ok(prompt.includes(clause),clause);
+    assert.ok(prompt===workerInstructions(digest,{vendor:'claude'}),'Claude receives the vendor-specific launch digest');
+    for(const [name,clause] of Object.entries(WORKER_NOTES)) {
+      if(!['talkback','talkbackIdentity','sharedCli'].includes(name)) assert.ok(prompt.includes(clause),name);
+    }
+    assert.ok(!/codex-worker (?:ask|note)|CODEX_WORKER_/.test(prompt),'Claude launches omit Codex talkback directions');
+    assert.match(prompt,/Write questions for the orchestrator in report\.md/);
+    assert.match(prompt,/Report a missing module or crash in your report/);
     assert.match(prompt,/never overwrite, delete or move files outside the task's scope.*byte-for-byte/);
   }
-  console.log('PASS Claude tools and browser launches automatically receive every fixed clause');
+  console.log('PASS Claude tools and browser launches receive the latest rules and report-based talkback');
 } finally {fs.rmSync(dir,{recursive:true,force:true});}
