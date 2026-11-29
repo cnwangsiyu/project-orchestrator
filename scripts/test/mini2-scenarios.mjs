@@ -245,6 +245,42 @@ try {
   assert.equal(remoteCalls,2);
 } finally { fs.rmSync(recovery,{recursive:true,force:true}); }
 
+// VAK W1142: a run that failed during preparation (remote `git apply` 128) has no receipt; manual reconcile
+// cleans the never-launched run and returns the lease instead of failing on collect.
+const prepFail=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-prepfail-'));
+try {
+  const { directory:out, runId }=claimOutputDirectory(path.join(prepFail,'output'));
+  const root=path.join(prepFail,'resources');
+  const slot='mini2-exec-1', by='fixture', generation=randomUUID();
+  const lease={out,by,runId,slot,generation,dispatch:'bound',remote_cleanup_required:'1'};
+  const pending=path.join(root,'mini2-pending',slot), hold=path.join(pending,'hold');
+  fs.mkdirSync(hold,{recursive:true});
+  fs.writeFileSync(path.join(root,'resources.tsv'),`${slot}\tremote\topen\t-\tMini2 bytedance@Bytedances-Mac-mini.local\n`);
+  const write=(file,data)=>fs.writeFileSync(file,JSON.stringify(data));
+  write(path.join(hold,'lease.json'),lease);
+  write(path.join(pending,'pending.json'),{lease});
+  write(path.join(out,'intent.json'),{runId,lease});
+  write(path.join(out,'summary.json'),{runId,clean:false,error:'mini2 execute failed (exit 1)'});
+  const calls=[];
+  const runControl=(exe,args)=>execute(exe,args,{env:{...process.env,RES_DIR:root}});
+  let launched=true;
+  const runRemote=async (op,data)=>{
+    calls.push(op);
+    if (op==='collect') throw Error('mini2 collect failed (exit 1); inspect named masked operation log');
+    assert.equal(op,'clean'); assert.deepEqual(data,{runId,artifactsVerified:false});
+    if (launched) throw Error('retained: cleanup unproved');
+    return JSON.stringify({runId,clean:true,neverLaunched:true});
+  };
+  await assert.rejects(reconcileRun(out,by,{runRemote,runControl}),/mini2 collect failed/);
+  assert.ok(fs.existsSync(hold));
+  launched=false;
+  assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
+  assert.equal(fs.existsSync(pending),false);
+  const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
+  assert.equal(summary.clean,true); assert.equal(summary.neverLaunched,true);
+  assert.deepEqual(calls,['collect','clean','collect','clean']);
+} finally { fs.rmSync(prepFail,{recursive:true,force:true}); }
+
 for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
   const result=spawnSync('python3',['-B','scripts/res/test/'+file],{encoding:'utf8'});
   assert.equal(result.status,0,result.stdout+result.stderr);

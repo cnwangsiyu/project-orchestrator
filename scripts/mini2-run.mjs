@@ -158,8 +158,10 @@ export async function main(argv) {
     if (source.extra || source.modules.length) throw Error('Darwin qualification supports tracked source and tracked worktree patches only');
     const snapshotCommit = await squashSnapshot(source, state);
     const bundle = await makeBundle(source, [], state);
-    const uploads = { 'source.bundle': bundle, ...(source.patchFile ? { 'worktree.patch': source.patchFile } : {}) };
-    await checkUploads({ allowed, bundle, patchFile: source.patchFile, commit: snapshotCommit, temp, execute, state });
+    // An empty patch makes the remote `git apply` exit 128 before launch (VAK W1081/W1142); send none.
+    const patchFile = source.patchFile && fs.statSync(source.patchFile).size ? source.patchFile : undefined;
+    const uploads = { 'source.bundle': bundle, ...(patchFile ? { 'worktree.patch': patchFile } : {}) };
+    await checkUploads({ allowed, bundle, patchFile, commit: snapshotCommit, temp, execute, state });
     evidence.commit = snapshotCommit; evidence.sourceCommit = source.commit;
     evidence.uploads = Object.fromEntries(Object.entries(uploads).map(([name,file]) => [name, { bytes: fs.statSync(file).size, sha256: digest(file) }]));
     write(path.join(opts.out, 'upload-list.json'), evidence.uploads);
@@ -258,7 +260,18 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
       throw Error('automatic reconciliation requires recorded survivors');
     }
   } else {
-    terminal=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})).receipt;
+    let collected;
+    try { collected=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})); }
+    catch (error) {
+      // No terminal receipt: the run may have failed during preparation, before launch. Remote `clean` removes
+      // only a never-launched run's uploads and refuses a launched one, so nothing collectable is lost.
+      let receipt;
+      try { receipt=JSON.parse(await runRemote('clean',{runId:intent.runId,artifactsVerified:false})); }
+      catch { throw error; }
+      if (receipt.runId!==intent.runId || receipt.clean!==true || receipt.neverLaunched!==true) throw error;
+      return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
+    }
+    terminal=collected.receipt;
     const log=path.join(out,'build.log');
     try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
     finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
@@ -273,6 +286,10 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
   }
   const receipt=JSON.parse(await runRemote('reconcile',{runId:intent.runId,artifactsVerified:true,...(candidate?{automatic:true}:{})}));
   if(receipt.runId!==intent.runId || receipt.clean!==true) throw Error('cleanup receipt mismatch');
+  return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl);
+}
+
+async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,extra={}) {
   const file=path.join(out,'reconciled.json');
   assertMaskTarget(file,{scope});
   write(file,{...receipt,generation:intent.lease.generation});
@@ -282,7 +299,7 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
     const held=await runControl('python3',['-B',control,'holder',slot]);
     if (held.code || JSON.parse(held.stdout).generation === intent.lease.generation) throw Error('lease return failed');
   }
-  write(path.join(out,'summary.json'),{...summary,clean:true,reconciled:true,...(receipt.autoReconciled?{autoReconciled:true}:{})});
+  write(path.join(out,'summary.json'),{...summary,clean:true,reconciled:true,...extra,...(receipt.autoReconciled?{autoReconciled:true}:{})});
   return 0;
 }
 
