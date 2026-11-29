@@ -473,10 +473,10 @@ def collect(data):
     for relative in data["artifacts"]:
         parts = Path(relative).parts
         if Path(relative).is_absolute() or not parts or any(p in ("..", ".") for p in parts):
-            raise RuntimeError("unsafe artifact path")
+            raise RuntimeError("unsafe artifact path: " + json.dumps(relative))
         file = workspace/relative
         if file.is_symlink() or not file.is_file() or file.resolve() != file.absolute():
-            raise RuntimeError("artifact is not a regular owned file")
+            raise RuntimeError(("artifact missing: " if not file.exists() and not file.is_symlink() else "artifact is not a regular owned file: ") + json.dumps(relative))
         item = dict(path=relative, size=file.stat().st_size,
                     sha256=hashlib.sha256(file.read_bytes()).hexdigest())
         # Check the complete bundle on mini2, where unlisted files are visible.

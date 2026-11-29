@@ -88,6 +88,8 @@ export function args(argv) {
     if (arg === '--help') return { help: true };
     if (!['--repo', '--ref', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
+    // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
+    if (arg === '--artifact' && /[*?[\]{}]/.test(value)) throw Error('--artifact takes an exact relative path, not a glob: ' + JSON.stringify(value));
     if (arg === '--artifact') opts.artifacts.push(value);
     else opts[arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
   }
@@ -277,7 +279,8 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
     finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
   }
   if (terminal.exit === 0) {
-    if (!Array.isArray(summary.artifacts)) throw Error('artifact retention incomplete');
+    if (!Array.isArray(summary.artifacts)) throw Error('artifact retention incomplete: the run exited 0 but artifact collection failed'
+      + (summary.error ? ' (' + summary.error + ')' : '') + '; retain the named outputs under out/artifacts with summary.artifacts, then reconcile');
     for (const artifact of summary.artifacts) {
       const file=path.resolve(out,'artifacts',artifact.path);
       if (!file.startsWith(path.join(out,'artifacts')+path.sep) || fs.realpathSync(file)!==file ||
