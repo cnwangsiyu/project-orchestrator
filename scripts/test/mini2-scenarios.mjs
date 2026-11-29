@@ -77,7 +77,10 @@ checkSourceContent('ordinary.png', Buffer.alloc(100));
 
 const allowed=['src/build.cc','CMakeLists.txt'];
 checkAllowlist(allowed,[{name:'src/build.cc',mode:'100644'}],['CMakeLists.txt']);
-assert.throws(()=>checkAllowlist(allowed,[{name:'src/build.cc',mode:'120000'}],[]));
+checkAllowlist(allowed, [{ name: 'src/build.cc', mode: '120000' }], []);
+assert.throws(() => checkAllowlist(allowed, [{ name: 'src/build.cc', mode: '160000' }], []), {
+  message: 'mini2 source mode refused: "src/build.cc" (mode 160000)',
+});
 assert.throws(()=>checkAllowlist(allowed,[{name:'unlisted.cc',mode:'100644'}],[]));
 assert.throws(()=>checkAllowlist(allowed,[],['deleted-token.txt']));
 assert.throws(()=>checkAllowlist(allowed,[],[],['src/build.cc']));
@@ -90,7 +93,7 @@ try {
   assert.throws(()=>args([...runnerArgs,'--claim-timeout','-1','--','true']));
   checkWorktree(scratch,['safe.cc','deleted.cc']);
   fs.symlinkSync('safe.cc',path.join(scratch,'changed.cc'));
-  assert.throws(()=>checkWorktree(scratch,['changed.cc']));
+  checkWorktree(scratch, ['safe.cc', 'changed.cc']);
   fs.mkdirSync(path.join(scratch,'directory.cc'));
   assert.throws(()=>checkWorktree(scratch,['directory.cc']));
 } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
@@ -158,6 +161,106 @@ try {
     else process.env.DEVBOX_CACHE_DIR = savedCache;
   }
 } finally { fs.rmSync(transfer, { recursive: true, force: true }); }
+
+// Exercise the runner's full source pipeline and the remote checkout on fixture data.
+const linkTransfer = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-links-'));
+const previousCache = process.env.DEVBOX_CACHE_DIR;
+process.env.DEVBOX_CACHE_DIR = linkTransfer;
+try {
+  const repo = fs.realpathSync(fs.mkdirSync(path.join(linkTransfer, 'fixture'), { recursive: true }));
+  const git = (...argv) => execFileSync('git', ['-C', repo, ...argv], { stdio: ['ignore', 'pipe', 'ignore'] });
+  git('init', '-q');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'core.symlinks', 'true');
+  fs.mkdirSync(path.join(repo, 'src'));
+  fs.writeFileSync(path.join(repo, 'src', 'main.swift'), '// Fixture source\n');
+  fs.symlinkSync('src', path.join(repo, 'directory.swift'));
+  fs.symlinkSync('directory.swift/main.swift', path.join(repo, 'file.swift'));
+  fs.symlinkSync('./main.swift', path.join(repo, 'src', 'sibling.swift'));
+  git('add', '--all');
+  git('commit', '-qm', 'fixture with in-tree symlinks');
+  const names = ['src/main.swift', 'directory.swift', 'file.swift', 'src/sibling.swift'];
+  const state = { cancel: 0, children: new Set(), values: [] };
+  const temp = prefix => fs.mkdtempSync(path.join(linkTransfer, prefix));
+  const pack = async ref => {
+    const source = await snapshot({ repo, ref, mini2Source: true }, temp('snapshot-'), state);
+    const commit = await squashSnapshot(source, state);
+    const bundle = await makeBundle(source, [], state);
+    return { bundle, commit, patchFile: source.patchFile };
+  };
+  const verify = (source, allowed = names) => checkUploads({
+    ...source, allowed, execute, state, temp: temp('verify-'),
+  });
+  const replaceLink = (name, target) => {
+    const file = path.join(repo, name);
+    fs.unlinkSync(file);
+    fs.symlinkSync(target, file);
+  };
+  const refusal = (name, rule) => ({ message: `mini2 symlink refused: "${name}" (${rule})` });
+  const outsideAllowlist = refusal('directory.swift', 'path is unsafe or outside the allowlist');
+  assert.throws(() => checkAllowlist(['src/main.swift'], [{ name: 'directory.swift', mode: '120000' }], []), outsideAllowlist);
+  assert.throws(() => checkAllowlist(names, [], [], ['file.swift']), {
+    message: 'mini2 untracked source refused: "file.swift" (only tracked sources are allowed)',
+  });
+  checkWorktree(repo, names);
+  const committed = await pack('HEAD');
+  await verify(committed);
+  await assert.rejects(verify(committed, names.filter(name => name !== 'directory.swift')), outsideAllowlist);
+
+  replaceLink('src/sibling.swift', '../file.swift');
+  // This target is a valid path whose text would trigger a regular-file rule.
+  const pathText = 'Bearer ' + 'q'.repeat(20);
+  fs.writeFileSync(path.join(repo, pathText), '// Fixture target\n');
+  fs.symlinkSync(pathText, path.join(repo, 'staged.data'));
+  git('add', '--', 'staged.data', pathText);
+  checkWorktree(repo, [...names, 'staged.data', pathText]);
+  const patched = await pack('worktree');
+  await verify(patched, [...names, 'staged.data', pathText]);
+  const run = temp('checkout-');
+  fs.copyFileSync(patched.bundle, path.join(run, 'source.bundle'));
+  fs.copyFileSync(patched.patchFile, path.join(run, 'worktree.patch'));
+  const checkout = spawnSync('python3', ['-B', '-c', `import sys
+namespace = {'__name__': 'fixture'}
+exec(sys.stdin.read(), namespace)
+from pathlib import Path
+workspace = namespace['checkout_source'](Path(sys.argv[1]), {
+    'commit': sys.argv[2], 'uploads': {'worktree.patch': {}},
+})
+assert (workspace/'directory.swift').is_symlink() and (workspace/'directory.swift').is_dir()
+assert (workspace/'file.swift').is_symlink() and (workspace/'file.swift').is_file()
+assert (workspace/'src'/'sibling.swift').is_symlink()
+assert (workspace/'src'/'sibling.swift').readlink() == Path('../file.swift')
+assert (workspace/'staged.data').is_symlink() and (workspace/'staged.data').is_file()
+`, run, patched.commit], { input: remoteSource(), encoding: 'utf8' });
+  assert.equal(checkout.status, 0, checkout.stderr);
+  git('reset', '--hard', 'HEAD');
+
+  for (const [target, rule] of [
+    ['/fixture-outside', 'target must be relative'],
+    ['../fixture-outside', 'target escapes tree'],
+    ['src/../.env', 'unsafe resolved target path'],
+    ['src/line\nfeed', 'invalid target path'],
+  ]) {
+    replaceLink('file.swift', target);
+    assert.throws(() => checkWorktree(repo, names), refusal('file.swift', rule));
+    await assert.rejects(verify(await pack('worktree')), refusal('file.swift', rule));
+    git('add', '--', 'file.swift');
+    git('commit', '-qm', 'fixture with refused symlink');
+    await assert.rejects(verify(await pack('HEAD')), refusal('file.swift', rule));
+    git('reset', '--hard', 'HEAD^');
+  }
+
+  // The linked directory changes the meaning of the remaining path components.
+  replaceLink('src/sibling.swift', '../directory.swift');
+  replaceLink('file.swift', 'src/sibling.swift/../../file.swift');
+  assert.throws(() => checkWorktree(repo, names), refusal('file.swift', 'target escapes tree'));
+  await assert.rejects(verify(await pack('worktree')), refusal('file.swift', 'target escapes tree'));
+} finally {
+  if (previousCache === undefined) delete process.env.DEVBOX_CACHE_DIR;
+  else process.env.DEVBOX_CACHE_DIR = previousCache;
+  fs.rmSync(linkTransfer, { recursive: true, force: true });
+}
 
 // Deleted history files (W1081: a removed .cxx/hash_key.txt) are neither checked against nor shipped to mini2:
 // the upload is one parentless commit of the current tree.

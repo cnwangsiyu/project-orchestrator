@@ -156,7 +156,8 @@ export async function main(argv) {
       checkAllowlist(allowed,index,changed);
       checkWorktree(opts.repo,[...new Set([...index.map(row=>row.name),...changed])]);
     }
-    const source = await snapshot(opts, temp, state);
+    // The mini2 upload check below validates symlink targets in the finished payload.
+    const source = await snapshot({ ...opts, mini2Source: true }, temp, state);
     if (source.extra || source.modules.length) throw Error('Darwin qualification supports tracked source and tracked worktree patches only');
     const snapshotCommit = await squashSnapshot(source, state);
     const bundle = await makeBundle(source, [], state);

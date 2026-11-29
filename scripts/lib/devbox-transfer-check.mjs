@@ -267,7 +267,7 @@ function contentFindings(content, file) {
   return hits;
 }
 
-export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all', bases = [], cacheRoot, onProgress } = {}) {
+export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all', bases = [], cacheRoot, onProgress, mini2Source = false } = {}) {
   if (!['snapshot', 'history', 'all'].includes(scope)) throw Error('invalid scan scope');
   if (bases.some(oid => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid))) throw Error('invalid scan base');
   const git = args => execFileSync('git', ['-C', repo, ...args], { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -283,7 +283,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   const blob = (oid, file, type, symlinkBucket) => {
     if (!configPath(file)) return;
     if (type === '120000') {
-      if (symlinkBucket) { symlinkBucket.push({ oid, file }); symlinkOids.add(oid); }
+      if (!mini2Source && symlinkBucket) { symlinkBucket.push({ oid, file }); symlinkOids.add(oid); }
       return;
     }
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid) || seen.has(file + ':' + oid)) return;
@@ -325,7 +325,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
       const file = entry.slice(tab + 1);
       snapshotTree.set(file, { type, kind, oid });
       if (kind === 'blob') {
-        if (type === '120000') symlinkOids.add(oid);
+        if (!mini2Source && type === '120000') symlinkOids.add(oid);
         blob(oid, file, type, snapshotConfigSymlinks);
       }
     }
@@ -406,6 +406,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
       let stat;
       try { stat = fs.lstatSync(location); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
       if (stat.isSymbolicLink()) {
+        if (mini2Source) continue; // The mini2 verifier validates links in the finished patch.
         let resolved;
         try { resolved = fs.realpathSync(location); } catch { findings.push({ path: file, key: 'SYMLINK_CONFIG', count: 1 }); continue; }
         const root = fs.realpathSync(repo), relative = path.relative(root, resolved);
@@ -439,6 +440,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const value = name => { const index = args.indexOf(name); if (index === -1 || !args[index + 1]) throw Error(`missing ${name}`); return args[index + 1]; };
     const repo = value('--repo'), commit = value('--commit'), mode = value('--mode'), repoId = value('--repo-id');
     options.scope = value('--scope'); options.cacheRoot = value('--cache-dir');
+    options.mini2Source = args.includes('--mini2-source');
     for (let i = 0; i < args.length; i++) if (args[i] === '--base') options.bases.push(args[++i]);
     options.onProgress = progress => {
       lastProgress = progress;

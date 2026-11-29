@@ -5,7 +5,8 @@ import re
 import subprocess
 import sys
 
-repo, commit, mode = sys.argv[1:]
+repo, commit, mode, *options = sys.argv[1:]
+mini2_source = options == ['--mini2-source']
 os.chdir(repo)
 
 
@@ -55,7 +56,7 @@ def changes(args):
         _, new_mode, _, oid, _ = header.strip().split()
         if new_mode.startswith(b"100"):
             yield oid, path
-        elif new_mode == b"120000" and os.path.basename(path).lower() == b".npmrc":
+        elif not mini2_source and new_mode == b"120000" and os.path.basename(path).lower() == b".npmrc":
             sys.exit("symlinked npm configuration refused")
 
 
@@ -73,7 +74,7 @@ if mode == "worktree":
     changed = git("diff", "--name-only", "--no-renames", "-z", "HEAD").split(b"\0")
     extra = git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
     for path in set(changed + extra) - {b""}:
-        if os.path.islink(path) and os.path.basename(path).lower() == b".npmrc":
+        if not mini2_source and os.path.islink(path) and os.path.basename(path).lower() == b".npmrc":
             sys.exit("symlinked npm configuration refused")
         if npm_config(path) and not os.path.islink(path) and os.path.isfile(path):
             with open(path, "rb") as stream:

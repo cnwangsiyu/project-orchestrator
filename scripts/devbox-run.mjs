@@ -1700,6 +1700,7 @@ async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
   const transferChecker = fileURLToPath(new URL('./lib/devbox-transfer-check.mjs', import.meta.url));
   const args = [transferChecker, '--repo', snapshot.sourceRepo, '--commit', snapshot.commit, '--mode', snapshot.mode,
     '--repo-id', snapshot.scanId, '--scope', scope, '--cache-dir', cacheDir(), ...bases.flatMap(oid => ['--base', oid])];
+  if (snapshot.mini2Source) args.push('--mini2-source');
   const admission = await execute(process.execPath, args, { state, timeout: 300000, env });
   if (!admission.code) return;
   const progress = admission.stderr.match(/scanProgress phase=\S+ blobsDiscovered=\d+ blobsProcessed=\d+ cacheHits=\d+/g)?.at(-1);
@@ -1780,9 +1781,12 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   if ((await git(['rev-list', '--full-history', '--max-count=1', commit, '--', ...privateHistoryPaths])).trim())
     throw Error('bundle history contains credential-related paths; use a source-only history');
   const transferId = await storeIdentity(opts.repo, undefined, state);
-  await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId }, 'snapshot', [], state, gitEnv);
+  await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, mini2Source: opts.mini2Source },
+    'snapshot', [], state, gitEnv);
   const checker = fileURLToPath(new URL('./lib/devbox-source-check.py', import.meta.url));
-  const verdict = await execute('python3', [checker, opts.repo, commit, opts.ref], { state, timeout: 300000, env: gitEnv });
+  const checkerArgs = [checker, opts.repo, commit, opts.ref];
+  if (opts.mini2Source) checkerArgs.push('--mini2-source');
+  const verdict = await execute('python3', checkerArgs, { state, timeout: 300000, env: gitEnv });
   if (verdict.code && verdict.stdout.trim()) {
     const [file, key] = JSON.parse(verdict.stdout);
     throw Error('credential setting refused in ' + JSON.stringify(file) + ' (' + key + ')');
@@ -1849,7 +1853,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
     for (const file of mod.files) transferFiles.add(path.posix.join(mod.parent, mod.relative, file));
   }
   return { commit, anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
-    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, parentObjects };
+    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, parentObjects, mini2Source: opts.mini2Source };
 }
 
 function bundleDiagnostics(snapshot, args) {

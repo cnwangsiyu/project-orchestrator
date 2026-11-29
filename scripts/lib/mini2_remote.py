@@ -16,6 +16,7 @@ import resource
 import shutil
 import signal
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -353,6 +354,60 @@ def execute(data):
         execute_owned(data)
 
 
+def checkout_source(run, data):
+    workspace = run / "work"
+    command(["/usr/bin/git", "clone", "--no-checkout", str(run/"source.bundle"), str(workspace)], timeout=120)
+    git = ["/usr/bin/git", "-C", str(workspace), "-c", "core.symlinks=true"]
+    command([*git, "checkout", "--detach", data["commit"]], timeout=120)
+    if "worktree.patch" in data["uploads"]:
+        command([*git, "apply", "--index", "--binary", str(run/"worktree.patch")])
+
+    # Check the actual checkout, including filesystem aliases, before the build
+    # uses it. Resolve one component at a time without following symlinks.
+    git_dir = (workspace/".git").lstat()
+    for entry in command([*git, "ls-files", "--stage", "-z"]).split("\0"):
+        if not entry.startswith("120000 "):
+            continue
+        name = entry.split("\t", 1)[1]
+
+        def refuse(rule):
+            raise RuntimeError(f"mini2 symlink refused: {json.dumps(name)} ({rule})")
+
+        parts = []
+        pending = name.split("/")[::-1]
+        hops = 0
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    refuse("target escapes tree")
+                parts.pop()
+                continue
+            candidate = workspace.joinpath(*parts, part)
+            try:
+                info = candidate.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                break  # A dangling link cannot resolve outside the checkout.
+            if (info.st_dev, info.st_ino) == (git_dir.st_dev, git_dir.st_ino):
+                refuse("target enters Git metadata")
+            if stat.S_ISLNK(info.st_mode):
+                hops += 1
+                if hops > 32:
+                    refuse("too many symlink hops")
+                target = os.readlink(candidate)
+                if os.path.isabs(target):
+                    refuse("target must be relative")
+                pending.extend(target.split("/")[::-1])
+            else:
+                parts.append(part)
+        else:
+            if not parts:
+                refuse("unsafe resolved target path")
+    return workspace
+
+
 def execute_owned(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
@@ -360,12 +415,7 @@ def execute_owned(data):
     if (run/"launched").exists(): raise RuntimeError("launch replay")
     sample = disk_gate(data["diskGiB"],launch_limits(data)["diskFloorGiB"])
     launch_gate(sample,data)
-    workspace = run / "work"
-    command(["/usr/bin/git", "clone", "--no-checkout", str(run/"source.bundle"), str(workspace)], timeout=120)
-    command(["/usr/bin/git", "-C", str(workspace), "checkout", "--detach", data["commit"]], timeout=120)
-    if "worktree.patch" in data["uploads"]:
-        command(["/usr/bin/git", "-C", str(workspace), "apply", "--binary", str(run/"worktree.patch")])
-    # First version accepts tracked source only; no alternate extraction path.
+    workspace = checkout_source(run, data)
     captured_at_usec = time.time_ns()//1000
     before = processes()
     # Original parents of already-existing processes also predate this run.

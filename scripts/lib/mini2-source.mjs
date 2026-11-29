@@ -79,31 +79,115 @@ export function checkSourceContent(name, bytes) {
   }
 }
 
-export function checkAllowlist(allowed, entries, history, untracked = []) {
-  if (!Array.isArray(allowed) || !allowed.length || new Set(allowed).size !== allowed.length || allowed.some(name => !safeSourcePath(name)))
+function symlinkRefused(name, rule) {
+  return Error('mini2 symlink refused: ' + JSON.stringify(name) + ' (' + rule + ')');
+}
+
+function checkSymlinkTarget(name, bytes) {
+  const target = bytes.toString('utf8');
+  if (!target || !Buffer.from(target).equals(bytes) || /[\p{Cc}\\]/u.test(target))
+    throw symlinkRefused(name, 'invalid target path');
+  if (path.posix.isAbsolute(target) || /^[a-z]:/i.test(target))
+    throw symlinkRefused(name, 'target must be relative');
+  const resolved = path.posix.join(path.posix.dirname(name), target).replace(/\/$/, '');
+  checkResolvedTarget(name, resolved);
+  return target;
+}
+
+function checkResolvedTarget(name, resolved) {
+  if (resolved === '..' || resolved.startsWith('../') || path.posix.isAbsolute(resolved))
+    throw symlinkRefused(name, 'target escapes tree');
+  if (!safeSourcePath(resolved)) throw symlinkRefused(name, 'unsafe resolved target path');
+}
+
+// Darwin can look up the same name with different case or Unicode composition.
+// Keep aliases in the lookup so a later ".." uses the linked directory.
+const lookupPath = name => name.normalize('NFD').toLowerCase();
+
+function checkSymlinkTree(links) {
+  const aliases = new Map();
+  for (const [name, target] of links) {
+    const alias = lookupPath(name);
+    if (aliases.has(alias)) throw symlinkRefused(name, 'ambiguous target lookup on Darwin');
+    aliases.set(alias, target);
+  }
+  for (const [name, target] of links) {
+    const parent = path.posix.dirname(name);
+    const parts = parent === '.' ? [] : parent.split('/');
+    let pending = target.split('/'), hops = 0;
+    for (let i = 0; i < pending.length; i++) {
+      const part = pending[i];
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (!parts.length) throw symlinkRefused(name, 'target escapes tree');
+        parts.pop();
+        continue;
+      }
+      const linked = aliases.get(lookupPath([...parts, part].join('/')));
+      if (linked === undefined) {
+        parts.push(part);
+        continue;
+      }
+      if (++hops > 32) throw symlinkRefused(name, 'too many symlink hops');
+      pending = [...linked.split('/'), ...pending.slice(i + 1)];
+      i = -1;
+    }
+    checkResolvedTarget(name, parts.join('/'));
+  }
+}
+
+function checkListedPath(names, name, mode) {
+  if (!safeSourcePath(name) || !names.has(name)) {
+    if (mode === '120000') throw symlinkRefused(name, 'path is unsafe or outside the allowlist');
+    throw Error('mini2 source path is unsafe or outside the allowlist: ' + JSON.stringify(name));
+  }
+}
+
+function checkEntry(names, name, mode) {
+  checkListedPath(names, name, mode);
+  if (!['100644', '100755', '120000'].includes(mode))
+    throw Error('mini2 source mode refused: ' + JSON.stringify(name) + ' (mode ' + mode + ')');
+}
+
+function allowlistNames(allowed) {
+  if (!Array.isArray(allowed) || !allowed.length)
     throw Error('mini2 requires an exact, non-sensitive source allowlist');
-  const names = new Set(allowed);
-  for (const { name, mode } of entries) {
-    if (!names.has(name) || !safeSourcePath(name) || !['100644','100755'].includes(mode))
-      throw Error('mini2 source path is outside the regular-file allowlist: ' + name);
+  return new Set(allowed);
+}
+
+export function checkAllowlist(allowed, entries, history, untracked = []) {
+  const names = allowlistNames(allowed);
+  for (const { name, mode } of entries) checkEntry(names, name, mode);
+  for (const name of allowed) {
+    if (!safeSourcePath(name)) throw Error('mini2 unsafe allowlist path: ' + JSON.stringify(name));
   }
-  for (const name of [...history, ...untracked]) {
-    if (!names.has(name) || !safeSourcePath(name)) throw Error('mini2 history/worktree path is outside the allowlist: ' + name);
-  }
-  if (untracked.length) throw Error('mini2 requires tracked sources; untracked uploads are disabled');
+  if (names.size !== allowed.length)
+    throw Error('mini2 requires unique source allowlist paths');
+  for (const name of history) checkListedPath(names, name);
+  if (untracked.length)
+    throw Error('mini2 untracked source refused: ' + JSON.stringify(untracked[0]) + ' (only tracked sources are allowed)');
 }
 
 export function checkWorktree(repo, names) {
+  const links = new Map();
   for (const name of names) {
-    if (!safeSourcePath(name)) throw Error('mini2 worktree path refused');
-    const file=path.join(repo,name);
+    if (!safeSourcePath(name)) throw Error('mini2 unsafe worktree path: ' + JSON.stringify(name));
+    const file = path.join(repo, name);
     try {
-      const info=fs.lstatSync(file);
-      if (!info.isFile() || fs.realpathSync(file)!==file) throw Error('mini2 worktree must contain regular source files');
+      const parent = path.dirname(file);
+      if (fs.realpathSync(parent) !== parent)
+        throw Error('mini2 worktree path refused: ' + JSON.stringify(name) + ' (symlinked parent)');
+      const info = fs.lstatSync(file);
+      if (info.isSymbolicLink()) {
+        links.set(name, checkSymlinkTarget(name, fs.readlinkSync(file, { encoding: 'buffer' })));
+      } else if (!info.isFile() || fs.realpathSync(file) !== file) {
+        throw Error('mini2 worktree path refused: ' + JSON.stringify(name) + ' (expected a regular file or symlink)');
+      }
     } catch (error) {
-      if (error.code!=='ENOENT') throw error; // Tracked deletions are valid patches.
+      if (error.code !== 'ENOENT') throw error; // Tracked deletions are valid patches.
     }
   }
+  checkSymlinkTree(links);
 }
 
 // Read history from the finished bundle and apply the finished patch to its
@@ -119,14 +203,21 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
   const inRepo = args => git(['-C', repo, ...args]);
   if ((await inRepo(['rev-parse', 'HEAD'])).trim() !== commit) throw Error('mini2 bundle commit mismatch');
 
-  checkAllowlist(allowed, [], []);
-  const names = new Set(allowed);
-  const blobs = new Map();
+  const names = allowlistNames(allowed);
+  const blobs = new Map(), symlinks = new Map();
   const add = (name, mode, oid) => {
-    if (!names.has(name) || !['000000', '100644', '100755'].includes(mode))
-      throw Error('mini2 upload path is outside the regular-file allowlist: ' + JSON.stringify(name));
+    if (mode === '000000') {
+      checkListedPath(names, name);
+      return;
+    }
+    checkEntry(names, name, mode);
+    if (mode === '120000') {
+      if (!symlinks.has(oid)) symlinks.set(oid, new Set());
+      symlinks.get(oid).add(name);
+      return;
+    }
     // A shared blob must still be checked under a sensitive basename.
-    if (mode !== '000000' && (!blobs.has(oid) || sensitiveName.test(path.posix.basename(name)))) blobs.set(oid, name);
+    if (!blobs.has(oid) || sensitiveName.test(path.posix.basename(name))) blobs.set(oid, name);
   };
   const changes = (await inRepo(['log', '--full-history', '-m', '--root', '--format=', '--raw',
     '-z', '--no-renames', '--no-abbrev', commit])).split('\0');
@@ -135,15 +226,31 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
     add(changes[i + 1], mode, oid);
   }
 
+  checkAllowlist(allowed, [], []);
+  const trees = [];
+  const inventory = (records, fromIndex = false) => {
+    const links = new Map();
+    for (const record of records.split('\0').filter(Boolean)) {
+      const tab = record.indexOf('\t');
+      const fields = record.slice(0, tab).split(' ');
+      const [mode] = fields;
+      const name = record.slice(tab + 1), oid = fields[fromIndex ? 1 : 2];
+      if (fromIndex || mode === '120000') add(name, mode, oid);
+      if (mode === '120000') links.set(name, oid);
+    }
+    return links;
+  };
+  if (symlinks.size)
+    trees.push(inventory(await inRepo(['ls-tree', '-rz', '--full-tree', commit])));
   if (patchFile && fs.statSync(patchFile).size) {
     await inRepo(['read-tree', commit]);
     await inRepo(['apply', '--cached', '--binary', patchFile]);
-    const index = (await inRepo(['ls-files', '--stage', '-z'])).split('\0').filter(Boolean);
-    for (const record of index) {
-      const tab = record.indexOf('\t');
-      const [mode, oid] = record.slice(0, tab).split(' ');
-      add(record.slice(tab + 1), mode, oid);
-    }
+    trees.push(inventory(await inRepo(['ls-files', '--stage', '-z']), true));
   }
+  const targets = new Map();
+  await readBatch(repo, [...symlinks.keys()], (oid, bytes) => {
+    for (const name of symlinks.get(oid)) targets.set(oid, checkSymlinkTarget(name, bytes));
+  }, state);
+  for (const tree of trees) checkSymlinkTree(new Map([...tree].map(([name, oid]) => [name, targets.get(oid)])));
   await readBatch(repo, [...blobs.keys()], (oid, bytes) => checkSourceContent(blobs.get(oid), bytes), state);
 }
