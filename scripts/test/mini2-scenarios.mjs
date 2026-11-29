@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
-import { sshArgs, args, remoteSource, reconcileRun } from '../mini2-run.mjs';
+import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkUploads } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
@@ -158,6 +158,43 @@ try {
     else process.env.DEVBOX_CACHE_DIR = savedCache;
   }
 } finally { fs.rmSync(transfer, { recursive: true, force: true }); }
+
+// Deleted history files (W1081: a removed .cxx/hash_key.txt) are neither checked against nor shipped to mini2:
+// the upload is one parentless commit of the current tree.
+const squash = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-squash-'));
+try {
+  const repo = fs.realpathSync(fs.mkdirSync(path.join(squash, 'fixture'), { recursive: true }));
+  const env = { ...process.env, DEVBOX_CACHE_DIR: squash };
+  const savedCache = process.env.DEVBOX_CACHE_DIR;
+  process.env.DEVBOX_CACHE_DIR = squash;
+  try {
+    const git = (...input) => execFileSync('git', ['-C', repo, ...input], { env, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+    git('init', '-q'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid');
+    const removed = 'apps/android/app/.cxx/Debug/n5b5e1r2/hash_key.txt';
+    assert.equal(safeSourcePath(removed), false);
+    fs.mkdirSync(path.join(repo, path.dirname(removed)), { recursive: true });
+    fs.writeFileSync(path.join(repo, removed), 'build cache\n');
+    fs.writeFileSync(path.join(repo, 'main.swift'), '// Fixture source\n');
+    git('add', '--all'); git('commit', '-qm', 'with build cache');
+    git('rm', '-q', '--', removed); git('commit', '-qm', 'drop build cache');
+    const state = { cancel: 0, children: new Set(), values: [] };
+    const temp = fs.mkdtempSync(path.join(squash, 'snapshot-'));
+    const source = await snapshot({ repo, ref: 'HEAD' }, temp, state);
+    const commit = await squashSnapshot(source, state);
+    assert.notEqual(commit, source.commit);
+    const bundle = await makeBundle(source, [], state);
+    await checkUploads({ allowed: ['main.swift'], bundle, commit, temp: fs.mkdtempSync(path.join(squash, 'verify-')), execute, state });
+    const shipped = execFileSync('git', ['bundle', 'list-heads', bundle]).toString();
+    assert.match(shipped, new RegExp('^' + commit + ' refs/heads/export'));
+    const clone = path.join(squash, 'clone.git');
+    execFileSync('git', ['clone', '-q', '--bare', '--branch', 'export', '--', bundle, clone]);
+    assert.equal(execFileSync('git', ['-C', clone, 'rev-list', '--count', 'HEAD']).toString().trim(), '1');
+    assert.equal(execFileSync('git', ['-C', clone, 'rev-parse', 'HEAD^{tree}']).toString().trim(), git('rev-parse', 'HEAD^{tree}'));
+  } finally {
+    if (savedCache === undefined) delete process.env.DEVBOX_CACHE_DIR;
+    else process.env.DEVBOX_CACHE_DIR = savedCache;
+  }
+} finally { fs.rmSync(squash, { recursive: true, force: true }); }
 
 const recovery=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-recovery-'));
 try {

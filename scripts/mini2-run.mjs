@@ -14,6 +14,22 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const shared = () => process.env.RES_DIR || process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
+
+// Squash to one parentless commit of the same tree so deleted history files never reach mini2's unencrypted disk.
+export async function squashSnapshot(source, state) {
+  const exportGit = async (input, env) => {
+    const result = await execute('git', ['--git-dir', source.exportRepo, ...input], { state, ...(env ? { env } : {}) });
+    if (result.code) throw Error('mini2 snapshot squash failed: git ' + input[0]);
+    return result.stdout.trim();
+  };
+  const tree = await exportGit(['rev-parse', '--verify', source.commit + '^{tree}']);
+  const commit = await exportGit(['commit-tree', tree, '-m', 'mini2 snapshot of ' + source.commit],
+    { ...process.env, GIT_AUTHOR_NAME: 'mini2-run', GIT_AUTHOR_EMAIL: 'mini2-run@invalid', GIT_AUTHOR_DATE: '@0 +0000',
+      GIT_COMMITTER_NAME: 'mini2-run', GIT_COMMITTER_EMAIL: 'mini2-run@invalid', GIT_COMMITTER_DATE: '@0 +0000' });
+  await exportGit(['update-ref', 'refs/heads/export', commit]);
+  return commit;
+}
+
 export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_remote.py']
   .map(file => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 const control = path.join(here, 'res/mini2_control.py');
@@ -125,7 +141,8 @@ export async function main(argv) {
     const entries=(await git(['ls-tree','-rz','--full-tree',commit])).split('\0').filter(Boolean).map(line=>{
       const tab=line.indexOf('\t'); return {name:line.slice(tab+1),mode:line.slice(0,6)};
     });
-    const history=(await git(['log','--format=','--name-only','--no-renames','-z',commit])).split('\0').map(name=>name.replace(/^\n+/, '')).filter(Boolean);
+    // mini2 receives a parentless snapshot of this tree (below), never the repository history.
+    const history=[];
     const untracked=opts.ref==='worktree'?(await git(['ls-files','--others','--exclude-standard','-z'])).split('\0').filter(Boolean):[];
     const allowed=JSON.parse(fs.readFileSync(opts.allowlist,'utf8'));
     checkAllowlist(allowed,entries,history,untracked);
@@ -139,10 +156,11 @@ export async function main(argv) {
     }
     const source = await snapshot(opts, temp, state);
     if (source.extra || source.modules.length) throw Error('Darwin qualification supports tracked source and tracked worktree patches only');
+    const snapshotCommit = await squashSnapshot(source, state);
     const bundle = await makeBundle(source, [], state);
     const uploads = { 'source.bundle': bundle, ...(source.patchFile ? { 'worktree.patch': source.patchFile } : {}) };
-    await checkUploads({ allowed, bundle, patchFile: source.patchFile, commit: source.commit, temp, execute, state });
-    evidence.commit = source.commit;
+    await checkUploads({ allowed, bundle, patchFile: source.patchFile, commit: snapshotCommit, temp, execute, state });
+    evidence.commit = snapshotCommit; evidence.sourceCommit = source.commit;
     evidence.uploads = Object.fromEntries(Object.entries(uploads).map(([name,file]) => [name, { bytes: fs.statSync(file).size, sha256: digest(file) }]));
     write(path.join(opts.out, 'upload-list.json'), evidence.uploads);
     await refresh();
@@ -157,7 +175,7 @@ export async function main(argv) {
       '--timeout',String(opts.claimTimeout),
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
-    const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0], commit: source.commit, command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
+    const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0], commit: snapshotCommit, command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
     write(path.join(opts.out, 'intent.json'), { ...data, lease });
     const syncStart = performance.now();

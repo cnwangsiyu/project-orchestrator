@@ -148,7 +148,7 @@ main. The wrapper executes exactly one of the two commands.
 | --- | --- |
 | `HEAVY_BUILD_NEED` | One of `cmake-native`, `xcode-ios-sim-compile`, `xcode-ios-device-compile-unsigned` |
 | `HEAVY_BUILD_MINI2_REPO`, `HEAVY_BUILD_MINI2_REF` | Local repository path and explicit commit/ref, or `worktree` for tracked changes |
-| `HEAVY_BUILD_MINI2_ALLOWLIST` | Path to a JSON array of exact source paths covering tracked inputs and history. Inputs must be regular, non-sensitive files. Submodules and untracked inputs are unsupported. |
+| `HEAVY_BUILD_MINI2_ALLOWLIST` | Path to a JSON array of exact source paths covering the tracked inputs of the current tree. mini2 receives one parentless commit of that tree, so deleted history files are neither checked nor shipped. Inputs must be regular, non-sensitive files. Submodules and untracked inputs are unsupported. |
 | `HEAVY_BUILD_MINI2_COMMAND` | Equivalent unsigned shell command runnable inside the isolated checkout. Invoke Xcode through the runner's PATH wrapper. |
 | `HEAVY_BUILD_MINI2_ARTIFACT`, `HEAVY_BUILD_MINI2_OUT` | Relative artifact file path and fresh local output directory. The verified file returns to `OUT/artifacts/<relative path>`. |
 
