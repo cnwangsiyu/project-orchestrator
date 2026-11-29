@@ -9,7 +9,7 @@ import { isIncoherentFinal } from '../lib/worker-final-quality.mjs';
 import { retirementHint, recordRetirementEvidence, saveLaunch } from '../lib/worker-launch.mjs';
 import { classifyCompletion, completionEvidence, completionLeases, TRUNCATED_EXIT } from '../lib/worker-completion.mjs';
 import { resolveTurnState } from '../lib/worker-turn.mjs';
-import { terminalWorker } from '../lib/worker-running.mjs';
+import { terminalWorker, trackedWorkers } from '../lib/worker-running.mjs';
 import { readEventHistory, eventLine, hookEventLine } from '../lib/worker-events.mjs';
 
 const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -273,5 +273,18 @@ try {
   assert.ok(readEventHistory().some(row => row.status === 'TRUNCATED'));
   if (priorShared === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = priorShared;
   console.log('PASS marker checking stays opt-in; local TRUNCATED overrides hub completed and appears in quota/history');
+  {
+    // VAK W1090: a refused later turn (new runId) must not shadow the older run's newer finish, or retire never matches.
+    const base = { owner, account: 'ttadk', thread: 'w1090-thread', name: 'W1090', settled: true, mayRun: false };
+    const rows = [
+      { ...base, id: 'a1', seq: 1, runId: 'run-old', event: 'running', turn: 't1', mayRun: true, settled: false },
+      { ...base, id: 'b1', seq: 2, runId: 'run-refused', event: 'running' },
+      { ...base, id: 'b2', seq: 3, runId: 'run-refused', event: 'needs-user', reason: 'large-thread guard' },
+      { ...base, id: 'a2', seq: 4, runId: 'run-old', event: 'finished', turn: 't1', status: 'completed' },
+    ];
+    const [row] = trackedWorkers(rows, owner);
+    assert.equal(row.id, 'a2');
+    console.log('PASS retire tracks the newest row when a refused turn opened a later run');
+  }
   console.log('all pass');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

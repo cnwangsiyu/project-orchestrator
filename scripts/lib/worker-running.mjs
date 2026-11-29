@@ -11,7 +11,12 @@ export const terminalWorker = row => !row.mayRun && (row.settled
 export const trackedWorkers = (rows, owner) => {
   const own = rows.filter(row => (!owner || row.owner === owner) && !['ambiguous', 'unmatched'].includes(row.ownerResolution));
   const latest = new Map();
-  for (const { row } of workerRunStates(own).values()) latest.set(workerKey(row), row);
+  // Runs are grouped in first-seen order; keep each worker's newest row so retire matches the latest event
+  // (a refused later turn must not shadow the older run's newer finish; VAK W1090).
+  for (const { row } of workerRunStates(own).values()) {
+    const prior = latest.get(workerKey(row));
+    if (!prior || !(prior.seq > row.seq)) latest.set(workerKey(row), row);
+  }
   // A late exit from an older follower must not hide a still-running turn.
   for (const id of new Set(own.map(row => row.owner))) for (const row of inbox(own, id).running) {
     const key = workerKey(row), prior = latest.get(key);
