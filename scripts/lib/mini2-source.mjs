@@ -1,7 +1,7 @@
 // mini2 has an unencrypted disk. Only explicitly listed source files can cross.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readBatch } from './devbox-transfer-check.mjs';
+import { configContentFindings, readBatch } from './devbox-transfer-check.mjs';
 
 const sourceExtension = /\.(?:[cm]?[jt]sx?|swift|m{1,2}|[ch](?:pp|xx)?|cc|hh|py|rb|go|rs|java|kts?|sh|bash|zsh|php|cs|scala|vue|svelte)$/i;
 
@@ -32,7 +32,7 @@ const notPlaceholder = '(?!/|\\$|<|\\{|(?:replace|change|example|your|dummy|plac
 // High-confidence secret formats: applied to every uploaded blob.
 const contentRules = [
   ['private-key-block', privateKeyBlock],
-  ['npm-credential', /^[ \t]*(?:_auth(?:Token)?|\/\/[^\r\n]*?:(?:_auth(?:Token)?|_password))[ \t]*=/im],
+  ['npm-credential', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
   ['aws-access-key-id', /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/],
   ['slack-token', /xox[baprs]-/],
   ['github-token', /gh[pousr]_[A-Za-z0-9]{30,}/],
@@ -83,7 +83,13 @@ function symlinkRefused(name, rule) {
   return Error('mini2 symlink refused: ' + JSON.stringify(name) + ' (' + rule + ')');
 }
 
+function checkSymlinkName(name) {
+  if (/^\.(?:npmrc|yarnrc(?:\.yml)?)$/i.test(path.posix.basename(name)))
+    throw symlinkRefused(name, 'npm configuration must be a regular file');
+}
+
 function checkSymlinkTarget(name, bytes) {
+  checkSymlinkName(name);
   const target = bytes.toString('utf8');
   if (!target || !Buffer.from(target).equals(bytes) || /[\p{Cc}\\]/u.test(target))
     throw symlinkRefused(name, 'invalid target path');
@@ -91,6 +97,7 @@ function checkSymlinkTarget(name, bytes) {
     throw symlinkRefused(name, 'target must be relative');
   const resolved = path.posix.join(path.posix.dirname(name), target).replace(/\/$/, '');
   checkResolvedTarget(name, resolved);
+  checkSourceContent(name, bytes);
   return target;
 }
 
@@ -111,6 +118,7 @@ function checkSymlinkTree(links) {
     if (aliases.has(alias)) throw symlinkRefused(name, 'ambiguous target lookup on Darwin');
     aliases.set(alias, target);
   }
+  const resolvedPaths = new Map();
   for (const [name, target] of links) {
     const parent = path.posix.dirname(name);
     const parts = parent === '.' ? [] : parent.split('/');
@@ -132,8 +140,11 @@ function checkSymlinkTree(links) {
       pending = [...linked.split('/'), ...pending.slice(i + 1)];
       i = -1;
     }
-    checkResolvedTarget(name, parts.join('/'));
+    const resolved = parts.join('/');
+    checkResolvedTarget(name, resolved);
+    resolvedPaths.set(name, resolved);
   }
+  return resolvedPaths;
 }
 
 function checkListedPath(names, name, mode) {
@@ -145,6 +156,7 @@ function checkListedPath(names, name, mode) {
 
 function checkEntry(names, name, mode) {
   checkListedPath(names, name, mode);
+  if (mode === '120000') checkSymlinkName(name);
   if (!['100644', '100755', '120000'].includes(mode))
     throw Error('mini2 source mode refused: ' + JSON.stringify(name) + ' (mode ' + mode + ')');
 }
@@ -190,6 +202,63 @@ export function checkWorktree(repo, names) {
   checkSymlinkTree(links);
 }
 
+export function sourceTreeRows(records, fromIndex = false) {
+  return records.split('\0').filter(Boolean).map(record => {
+    const tab = record.indexOf('\t');
+    const fields = record.slice(0, tab).split(' ');
+    return { name: record.slice(tab + 1), mode: fields[0], oid: fields[fromIndex ? 1 : 2] };
+  });
+}
+
+async function scanSymlinkTargets(repo, trees, targets, state) {
+  const byOid = new Map();
+  for (const tree of trees) {
+    const links = new Map(), files = new Map();
+    for (const { name, mode, oid } of tree) {
+      if (mode === '120000') links.set(name, targets.get(oid));
+      if (mode === '100644' || mode === '100755') {
+        const alias = lookupPath(name);
+        if (!files.has(alias)) files.set(alias, new Set());
+        files.get(alias).add(oid);
+      }
+    }
+    for (const [name, resolved] of checkSymlinkTree(links)) {
+      for (const oid of files.get(lookupPath(resolved)) ?? []) {
+        if (!byOid.has(oid)) byOid.set(oid, new Set());
+        byOid.get(oid).add(name);
+      }
+    }
+  }
+  await readBatch(repo, [...byOid.keys()], (oid, bytes) => {
+    for (const name of byOid.get(oid)) {
+      checkSourceContent(name, bytes);
+      const [finding] = configContentFindings(name, bytes);
+      if (finding) throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + finding.key + ')');
+    }
+  }, state);
+}
+
+async function readLinkTargets(repo, symlinks, state) {
+  const targets = new Map();
+  await readBatch(repo, [...symlinks.keys()], (oid, bytes) => {
+    for (const name of symlinks.get(oid)) targets.set(oid, checkSymlinkTarget(name, bytes));
+  }, state);
+  return targets;
+}
+
+function addSymlink(symlinks, name, oid) {
+  if (!symlinks.has(oid)) symlinks.set(oid, new Set());
+  symlinks.get(oid).add(name);
+}
+
+export async function checkCommittedSymlinks(repo, rows) {
+  const symlinks = new Map();
+  for (const { name, mode, oid } of rows) {
+    if (mode === '120000') addSymlink(symlinks, name, oid);
+  }
+  await scanSymlinkTargets(repo, [rows], await readLinkTargets(repo, symlinks));
+}
+
 // Read history from the finished bundle and apply the finished patch to its
 // index. This checks what the remote will receive, including binary changes.
 export async function checkUploads({ allowed, bundle, patchFile, commit, temp, execute, state }) {
@@ -212,8 +281,7 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
     }
     checkEntry(names, name, mode);
     if (mode === '120000') {
-      if (!symlinks.has(oid)) symlinks.set(oid, new Set());
-      symlinks.get(oid).add(name);
+      addSymlink(symlinks, name, oid);
       return;
     }
     // A shared blob must still be checked under a sensitive basename.
@@ -228,29 +296,15 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
 
   checkAllowlist(allowed, [], []);
   const trees = [];
-  const inventory = (records, fromIndex = false) => {
-    const links = new Map();
-    for (const record of records.split('\0').filter(Boolean)) {
-      const tab = record.indexOf('\t');
-      const fields = record.slice(0, tab).split(' ');
-      const [mode] = fields;
-      const name = record.slice(tab + 1), oid = fields[fromIndex ? 1 : 2];
-      if (fromIndex || mode === '120000') add(name, mode, oid);
-      if (mode === '120000') links.set(name, oid);
-    }
-    return links;
-  };
   if (symlinks.size)
-    trees.push(inventory(await inRepo(['ls-tree', '-rz', '--full-tree', commit])));
+    trees.push(sourceTreeRows(await inRepo(['ls-tree', '-rz', '--full-tree', commit])));
   if (patchFile && fs.statSync(patchFile).size) {
     await inRepo(['read-tree', commit]);
     await inRepo(['apply', '--cached', '--binary', patchFile]);
-    trees.push(inventory(await inRepo(['ls-files', '--stage', '-z']), true));
+    const index = sourceTreeRows(await inRepo(['ls-files', '--stage', '-z']), true);
+    for (const { name, mode, oid } of index) add(name, mode, oid);
+    trees.push(index);
   }
-  const targets = new Map();
-  await readBatch(repo, [...symlinks.keys()], (oid, bytes) => {
-    for (const name of symlinks.get(oid)) targets.set(oid, checkSymlinkTarget(name, bytes));
-  }, state);
-  for (const tree of trees) checkSymlinkTree(new Map([...tree].map(([name, oid]) => [name, targets.get(oid)])));
+  await scanSymlinkTargets(repo, trees, await readLinkTargets(repo, symlinks, state), state);
   await readBatch(repo, [...blobs.keys()], (oid, bytes) => checkSourceContent(blobs.get(oid), bytes), state);
 }

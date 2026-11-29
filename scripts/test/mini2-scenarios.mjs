@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
 import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
-import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkUploads } from '../lib/mini2-source.mjs';
+import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
 const command=sshArgs('fe80::2%en12','true','en12');
 assert.ok(command.includes('-oHostname=fe80::2%%en12'));
@@ -203,14 +203,15 @@ try {
   assert.throws(() => checkAllowlist(names, [], [], ['file.swift']), {
     message: 'mini2 untracked source refused: "file.swift" (only tracked sources are allowed)',
   });
+  const treeRows = () => sourceTreeRows(git('ls-tree', '-rz', 'HEAD').toString());
   checkWorktree(repo, names);
+  await checkCommittedSymlinks(repo, treeRows());
   const committed = await pack('HEAD');
   await verify(committed);
   await assert.rejects(verify(committed, names.filter(name => name !== 'directory.swift')), outsideAllowlist);
 
   replaceLink('src/sibling.swift', '../file.swift');
-  // This target is a valid path whose text would trigger a regular-file rule.
-  const pathText = 'Bearer ' + 'q'.repeat(20);
+  const pathText = 'staged target.data';
   fs.writeFileSync(path.join(repo, pathText), '// Fixture target\n');
   fs.symlinkSync(pathText, path.join(repo, 'staged.data'));
   git('add', '--', 'staged.data', pathText);
@@ -250,6 +251,82 @@ assert (workspace/'staged.data').is_symlink() and (workspace/'staged.data').is_f
     await assert.rejects(verify(await pack('HEAD')), refusal('file.swift', rule));
     git('reset', '--hard', 'HEAD^');
   }
+
+  for (const [name, target, rule] of [
+    ['file.swift', 'missing/../../fixture', 'target escapes tree'],
+    ['src/sibling.swift', '../..', 'target escapes tree'],
+    ['file.swift', '.git', 'target enters Git metadata'],
+  ]) {
+    replaceLink(name, target);
+    const source = await pack('worktree');
+    const rejected = temp('checkout-refused-');
+    fs.copyFileSync(source.bundle, path.join(rejected, 'source.bundle'));
+    fs.copyFileSync(source.patchFile, path.join(rejected, 'worktree.patch'));
+    const result = spawnSync('python3', ['-B', '-c', `import sys
+namespace = {'__name__': 'fixture'}
+exec(sys.stdin.read(), namespace)
+from pathlib import Path
+try:
+    namespace['checkout_source'](Path(sys.argv[1]), {
+        'commit': sys.argv[2], 'uploads': {'worktree.patch': {}},
+    })
+except RuntimeError as error:
+    assert str(error) == sys.argv[3], str(error)
+else:
+    raise AssertionError('unsafe symlink accepted')
+`, rejected, source.commit, refusal(name, rule).message], { input: remoteSource(), encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    git('restore', '--', name);
+  }
+
+  const npmConfig = '.npmrc';
+  const npmFile = 'npm/npmrc';
+  fs.mkdirSync(path.join(repo, 'npm'));
+  fs.writeFileSync(path.join(repo, npmFile), '_password=fixture-only\n');
+  fs.symlinkSync(npmFile, path.join(repo, npmConfig));
+  git('add', '--', npmFile, npmConfig);
+  git('commit', '-qm', 'fixture with npm configuration link');
+  const npmNames = [...names, npmFile, npmConfig];
+  const npmRefusal = refusal(npmConfig, 'npm configuration must be a regular file');
+  for (const name of [npmConfig, '.yarnrc', '.yarnrc.yml']) {
+    assert.throws(() => checkAllowlist([...names, name], [{ name, mode: '120000' }], []),
+      refusal(name, 'npm configuration must be a regular file'));
+  }
+  assert.throws(() => checkWorktree(repo, npmNames), npmRefusal);
+  const checker = new URL('../lib/devbox-source-check.py', import.meta.url).pathname;
+  const npmScan = spawnSync('python3', ['-B', checker, repo, 'HEAD', 'HEAD', '--mini2-source'], { encoding: 'utf8' });
+  assert.equal(npmScan.status, 1);
+  assert.match(npmScan.stderr, /symlinked npm configuration refused/);
+  const invalidOption = spawnSync('python3', ['-B', checker, repo, 'HEAD', 'HEAD', '--unknown'], { encoding: 'utf8' });
+  assert.equal(invalidOption.status, 1);
+  assert.match(invalidOption.stderr, /unsupported source checker options/);
+  git('branch', 'export');
+  const npmBundle = path.join(linkTransfer, 'npm.bundle');
+  git('bundle', 'create', npmBundle, 'refs/heads/export');
+  await assert.rejects(verify({ bundle: npmBundle, commit: git('rev-parse', 'HEAD').toString().trim() }, npmNames), npmRefusal);
+  git('reset', '--hard', 'HEAD^');
+  for (const form of ['_password=fixture-only', '"_password": fixture-only', "export //registry.invalid/:'_password': fixture-only"]) {
+    assert.throws(() => checkSourceContent('config.txt', Buffer.from(form)), /npm-credential/);
+  }
+
+  const gradleFile = 'docs/props.txt';
+  fs.mkdirSync(path.join(repo, 'docs'));
+  fs.writeFileSync(path.join(repo, gradleFile), 'storePassword=fixture-only\n');
+  fs.symlinkSync(gradleFile, path.join(repo, 'gradle.properties'));
+  git('add', '--', gradleFile, 'gradle.properties');
+  const gradleNames = [...names, gradleFile, 'gradle.properties'];
+  await assert.rejects(verify(await pack('worktree'), gradleNames), /source content refused: "gradle\.properties"/);
+  git('commit', '-qm', 'fixture with Gradle configuration link');
+  const gradleRefusal = /source content refused: "gradle\.properties"/;
+  await assert.rejects(verify(await pack('HEAD'), gradleNames), gradleRefusal);
+  await assert.rejects(checkCommittedSymlinks(repo, treeRows()), gradleRefusal);
+  git('reset', '--hard', 'HEAD^');
+
+  fs.symlinkSync('Bearer ' + 'q'.repeat(20), path.join(repo, 'text.data'));
+  git('add', '--', 'text.data');
+  assert.throws(() => checkWorktree(repo, [...names, 'text.data']), /source content refused: "text\.data" \(bearer-value\)/);
+  await assert.rejects(verify(await pack('worktree'), [...names, 'text.data']), /source content refused: "text\.data" \(bearer-value\)/);
+  git('reset', '--hard', 'HEAD');
 
   // The linked directory changes the meaning of the remaining path components.
   replaceLink('src/sibling.swift', '../directory.swift');

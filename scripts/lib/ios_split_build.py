@@ -366,13 +366,13 @@ def main():
     gate = """
 import fs from 'node:fs'; import {execFileSync} from 'node:child_process';
 const [module, repo, commit, file] = process.argv.slice(1);
-const {checkAllowlist} = await import(module);
+const {checkAllowlist, checkCommittedSymlinks, sourceTreeRows} = await import(module);
 const git = args => execFileSync('git', ['-C',repo,...args], {encoding:'utf8',maxBuffer:128*1024*1024});
-const rows = git(['ls-tree','-rz',commit]).split('\\0').filter(Boolean).map(row =>
-  ({mode:row.slice(0,6),name:row.slice(row.indexOf('\\t')+1)}));
+const rows = sourceTreeRows(git(['ls-tree','-rz','--full-tree',commit]));
 const history = git(['log','--format=','--name-only','--no-renames','-z',commit])
   .split('\\0').map(name=>name.replace(/^\\n+/, '')).filter(Boolean);
 checkAllowlist(JSON.parse(fs.readFileSync(file)),rows,history);
+await checkCommittedSymlinks(repo, rows);
 """
     subprocess.run(["node", "--input-type=module", "-e", gate,
                     (SCRIPTS / "lib/mini2-source.mjs").as_uri(), args.repo, commit,

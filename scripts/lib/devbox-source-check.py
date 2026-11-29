@@ -6,7 +6,9 @@ import subprocess
 import sys
 
 repo, commit, mode, *options = sys.argv[1:]
-mini2_source = options == ['--mini2-source']
+if options not in ([], ["--mini2-source"]):
+    sys.exit("unsupported source checker options")
+mini2_source = bool(options)
 os.chdir(repo)
 
 
@@ -18,10 +20,16 @@ assignment = re.compile(rb"""^\s*(?:export\s+)?(?:[^\s=]*:)?["']?(_authToken|_au
 # Environment expansions in npm config are upper-case by convention; a JS template like `${token}` is not one.
 expansion = re.compile(rb"\$\{([A-Z_][A-Z_0-9]*TOKEN[A-Z_0-9]*|TOKEN)\}")
 NPM_CONFIG = {b".npmrc", b".yarnrc", b".yarnrc.yml"}
+NPM_LINK_REFUSALS = NPM_CONFIG if mini2_source else {b".npmrc"}
 
 
 def npm_config(path):
     return os.path.basename(path).lower() in NPM_CONFIG
+
+
+def refuse_npm_symlink(path):
+    if os.path.basename(path).lower() in NPM_LINK_REFUSALS:
+        sys.exit("symlinked npm configuration refused: " + json.dumps(os.fsdecode(path)))
 
 
 def check(stream, path):
@@ -56,13 +64,14 @@ def changes(args):
         _, new_mode, _, oid, _ = header.strip().split()
         if new_mode.startswith(b"100"):
             yield oid, path
-        elif not mini2_source and new_mode == b"120000" and os.path.basename(path).lower() == b".npmrc":
-            sys.exit("symlinked npm configuration refused")
+        elif new_mode == b"120000":
+            refuse_npm_symlink(path)
 
 
 seen = set()
 for oid, path in changes(["log", "--full-history", "-m", "--root", "--format=", "--raw", "-z",
-                          "--no-renames", "--no-abbrev", commit, "--", ":(glob,icase)**/.npmrc"]):
+                          "--no-renames", "--no-abbrev", commit, "--",
+                          *(f":(glob,icase)**/{os.fsdecode(name)}" for name in sorted(NPM_LINK_REFUSALS))]):
     if oid not in seen:
         check_blob(oid, path)
         seen.add(oid)
@@ -74,8 +83,8 @@ if mode == "worktree":
     changed = git("diff", "--name-only", "--no-renames", "-z", "HEAD").split(b"\0")
     extra = git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
     for path in set(changed + extra) - {b""}:
-        if not mini2_source and os.path.islink(path) and os.path.basename(path).lower() == b".npmrc":
-            sys.exit("symlinked npm configuration refused")
+        if os.path.islink(path):
+            refuse_npm_symlink(path)
         if npm_config(path) and not os.path.islink(path) and os.path.isfile(path):
             with open(path, "rb") as stream:
                 check(stream, path)

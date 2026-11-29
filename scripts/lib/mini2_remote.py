@@ -376,6 +376,7 @@ def checkout_source(run, data):
         parts = []
         pending = name.split("/")[::-1]
         hops = 0
+        missing_depth = None
         while pending:
             part = pending.pop()
             if part in ("", "."):
@@ -384,12 +385,19 @@ def checkout_source(run, data):
                 if not parts:
                     refuse("target escapes tree")
                 parts.pop()
+                if missing_depth is not None and len(parts) < missing_depth:
+                    missing_depth = None
+                continue
+            if missing_depth is not None:
+                parts.append(part)
                 continue
             candidate = workspace.joinpath(*parts, part)
             try:
                 info = candidate.lstat()
             except (FileNotFoundError, NotADirectoryError):
-                break  # A dangling link cannot resolve outside the checkout.
+                parts.append(part)
+                missing_depth = len(parts)
+                continue  # Keep checking confinement if this component later appears.
             if (info.st_dev, info.st_ino) == (git_dir.st_dev, git_dir.st_ino):
                 refuse("target enters Git metadata")
             if stat.S_ISLNK(info.st_mode):

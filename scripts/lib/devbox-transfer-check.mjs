@@ -267,6 +267,10 @@ function contentFindings(content, file) {
   return hits;
 }
 
+export function configContentFindings(file, bytes) {
+  return configPath(file) ? contentFindings(decodedContent(bytes), file) : [];
+}
+
 export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all', bases = [], cacheRoot, onProgress, mini2Source = false } = {}) {
   if (!['snapshot', 'history', 'all'].includes(scope)) throw Error('invalid scan scope');
   if (bases.some(oid => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid))) throw Error('invalid scan base');
@@ -364,43 +368,74 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
     progress.blobsProcessed++;
     if (progress.blobsProcessed % 1000 === 0) report(progress.phase);
   });
-  const resolveSnapshotSymlink = (file, oid) => {
-    const visited = new Set();
-    for (let depth = 0; depth < 32; depth++) {
-      const visit = `${file}:${oid}`;
-      if (visited.has(visit)) return false;
-      visited.add(visit);
-      const target = symlinkTargets.get(oid);
-      if (target === undefined || !target || target.includes('\0') || path.posix.isAbsolute(target)) return false;
-      const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), target));
-      if (resolved === '..' || resolved.startsWith('../') || resolved === '.') return false;
-      const entry = snapshotTree.get(resolved);
-      if (!entry || entry.kind !== 'blob') return false;
-      if (entry.type === '100644' || entry.type === '100755') return true;
-      if (entry.type !== '120000') return false;
-      file = resolved; oid = entry.oid;
+  const resolveSymlink = (file, oid, lookup, readTarget) => {
+    const parts = path.posix.dirname(file).split('/').filter(part => part !== '.');
+    let pending = [], hops = 0;
+    while (oid || pending.length) {
+      if (oid) {
+        const target = readTarget(oid);
+        if (!target || target.includes('\0') || path.posix.isAbsolute(target) || ++hops > 32) return;
+        const lexical = path.posix.join(...parts, target);
+        if (lexical === '..' || lexical.startsWith('../')) return;
+        pending.push(...target.split('/').reverse());
+        oid = undefined;
+      }
+      const part = pending.pop();
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (!parts.length) return;
+        parts.pop();
+        continue;
+      }
+      const entry = lookup([...parts, part].join('/'));
+      if (entry?.type === '120000') {
+        oid = entry.oid;
+      } else if (entry?.kind === 'blob') {
+        if (!pending.length && (entry.type === '100644' || entry.type === '100755')) return entry.oid;
+        return;
+      } else {
+        parts.push(part);
+      }
     }
-    return false;
   };
-  for (const entry of snapshotConfigSymlinks) if (!resolveSnapshotSymlink(entry.file, entry.oid)) findings.push({ path: entry.file, key: 'SYMLINK_CONFIG', count: 1 });
-  const resolveHistorySymlink = entry => {
-    const target = symlinkTargets.get(entry.oid);
-    if (!entry.commit || target === undefined || !target || target.includes('\0') || path.posix.isAbsolute(target)) return false;
-    const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(entry.file), target));
-    if (resolved === '..' || resolved.startsWith('../') || resolved === '.') return false;
-    const record = git(['ls-tree', '-z', entry.commit, '--', resolved]).toString('utf8').replace(/\0$/, '');
-    const tab = record.indexOf('\t');
-    if (tab === -1 || record.slice(tab + 1) !== resolved) return false;
-    const [type, kind] = record.slice(0, tab).split(' ');
-    return kind === 'blob' && (type === '100644' || type === '100755');
+  const linkedFiles = new Map();
+  const addLinkedFile = (file, oid) => {
+    if (!oid) {
+      findings.push({ path: file, key: 'SYMLINK_CONFIG', count: 1 });
+      return;
+    }
+    if (!linkedFiles.has(oid)) linkedFiles.set(oid, new Set());
+    linkedFiles.get(oid).add(file);
   };
-  for (const entry of historyConfigSymlinks) if (!resolveHistorySymlink(entry)) findings.push({ path: entry.file, key: 'SYMLINK_CONFIG', count: 1 });
+  for (const { file, oid } of snapshotConfigSymlinks) {
+    addLinkedFile(file, resolveSymlink(file, oid, name => snapshotTree.get(name), id => symlinkTargets.get(id)));
+  }
+  const historyTarget = oid => {
+    if (!symlinkTargets.has(oid)) symlinkTargets.set(oid, git(['cat-file', 'blob', oid]).toString('utf8'));
+    return symlinkTargets.get(oid);
+  };
+  for (const { file, oid, commit: linkCommit } of historyConfigSymlinks) {
+    const lookup = name => {
+      const record = git(['--literal-pathspecs', 'ls-tree', '-z', linkCommit, '--', name]).toString('utf8').replace(/\0$/, '');
+      const tab = record.indexOf('\t');
+      if (tab === -1 || record.slice(tab + 1) !== name) return;
+      const [type, kind, id] = record.slice(0, tab).split(' ');
+      return { type, kind, oid: id };
+    };
+    addLinkedFile(file, linkCommit && resolveSymlink(file, oid, lookup, historyTarget));
+  }
+  await readBatch(repo, [...linkedFiles.keys()], (oid, bytes) => {
+    const content = decodedContent(bytes);
+    for (const file of linkedFiles.get(oid)) addHits(contentFindings(content, file), file);
+  });
   appendCleanOids(cleanFile, newlyClean);
   if (scope !== 'history' && mode === 'worktree') {
     report('worktree-files');
     const changed = git(['diff', '--name-only', '--no-renames', '-z', 'HEAD']).toString('utf8').split('\0');
     const extra = git(['ls-files', '--others', '--exclude-standard', '-z']).toString('utf8').split('\0');
-    for (const file of new Set([...changed, ...extra].filter(Boolean))) {
+    // A target can change without changing the symlink's own Git entry.
+    const committedLinks = snapshotConfigSymlinks.map(({ file }) => file);
+    for (const file of new Set([...changed, ...extra, ...committedLinks].filter(Boolean))) {
       if (!configPath(file)) continue;
       const location = path.join(repo, file);
       let stat;
@@ -412,12 +447,13 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
         const root = fs.realpathSync(repo), relative = path.relative(root, resolved);
         let tracked = false;
         if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
-          try { tracked = git(['ls-files', '-z', '--error-unmatch', '--', relative]).toString('utf8') === `${relative}\0`; }
+          try { tracked = git(['--literal-pathspecs', 'ls-files', '-z', '--error-unmatch', '--', relative]).toString('utf8') === `${relative}\0`; }
           catch { /* Untracked, ignored, and absent targets are refused. */ }
         }
         let targetStat;
         try { targetStat = fs.statSync(resolved); } catch { /* handled below */ }
         if (!tracked || !targetStat?.isFile()) findings.push({ path: file, key: 'SYMLINK_CONFIG', count: 1 });
+        else addHits(configContentFindings(file, fs.readFileSync(resolved)), file);
         continue;
       }
       if (stat.isFile()) {

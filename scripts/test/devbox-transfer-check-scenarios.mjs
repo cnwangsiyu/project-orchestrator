@@ -155,6 +155,22 @@ private const val KEYFRAME_INTERVAL = "${fake}"
   const yamlFindings = await scan(yamlStructure, { scope: 'snapshot' });
   assert.deepEqual(yamlFindings.map(hit => hit.key), ['password'], 'inline YAML keys are scanned without treating code inside a quoted scalar as YAML keys');
 
+  const aliases = fixture();
+  fs.mkdirSync(path.join(aliases.repo, 'docs'));
+  const props = path.join(aliases.repo, 'docs', 'props.txt');
+  fs.writeFileSync(props, 'storePassword=fixture-only\n');
+  fs.symlinkSync('docs/props.txt', path.join(aliases.repo, 'gradle.properties'));
+  git(aliases.repo, 'add', '.'); git(aliases.repo, 'commit', '-qm', 'tracked configuration link');
+  for (const scope of ['snapshot', 'history']) {
+    const hits = await scan(aliases, { scope });
+    assert.ok(hits.some(hit => hit.path === 'gradle.properties' && /storepassword/i.test(hit.key)));
+  }
+  fs.writeFileSync(props, '# safe configuration\n');
+  git(aliases.repo, 'add', '.'); git(aliases.repo, 'commit', '-qm', 'safe target baseline');
+  fs.writeFileSync(props, 'storePassword=fixture-only\n');
+  const workingHits = await scan(aliases, { scope: 'snapshot' }, 'worktree');
+  assert.ok(workingHits.some(hit => hit.path === 'gradle.properties' && /storepassword/i.test(hit.key)));
+
   const symlinks = fixture(), schemas = path.join(symlinks.repo, 'schemas');
   fs.mkdirSync(schemas);
   fs.writeFileSync(path.join(schemas, 'material-card.schema.source.json'), '{"type":"object"}\n');
