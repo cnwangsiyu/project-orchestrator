@@ -581,6 +581,15 @@ if sys.platform == 'darwin':
   put('Pods/fixture.swift', Buffer.from('pass' + 'word="' + '0'.repeat(12) + '"'));
   await assert.rejects(prepare(), /Pods\/fixture\.swift.*content refused|content refused.*Pods\/fixture\.swift/);
   drop('Pods/fixture.swift');
+  for (const content of [
+    'https://' + 'fixture-user' + '@code.byted.org/team/repo',
+    'https://code.byted.org/team/repo?ref=develop&access_' + 'token=fixture',
+    'https://code.byted.org/team/repo?access_' + 'token=fixture',
+  ]) {
+    put('Pods/fixture.txt', content);
+    await assert.rejects(prepare(), /fixture\.txt.*code-host-/);
+    drop('Pods/fixture.txt');
+  }
   put('Pods/archive.a', Buffer.from('\0fixture\0' + marker + '\0', 'latin1'));
   await assert.rejects(prepare(), /archive\.a/);
   drop('Pods/archive.a');

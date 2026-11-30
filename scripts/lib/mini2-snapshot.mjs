@@ -48,7 +48,7 @@ export function validateSnapshotManifest(file, pin, limitGiB) {
   for (const [name, row] of Object.entries(entries)) {
     if (!safeSourcePath(name) || /[\p{Cc}]/u.test(name)
         || Buffer.from(name).toString('utf8') !== name
-        || name.split('/').some(part => /^(?:\.gitconfig|\.git-credentials|\.gitcookies|_netrc|credentials(?:\.json)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(part))) {
+        || name.split('/').some(part => /^(?:\.gitconfig|\.git-credentials|\.gitcookies|_netrc|\.?credentials(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(part))) {
       refuse(name, 'unsafe input path');
     }
     const folded = name.normalize('NFD').toLowerCase();

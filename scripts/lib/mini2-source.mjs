@@ -65,7 +65,11 @@ function scanSourceText(name, text, active, base64) {
   }
 }
 
-const snapshotRules = [...contentRules, ...dataRules];
+const snapshotRules = [
+  ...contentRules, ...dataRules,
+  ['code-host-http-userinfo', /https?:\/\/[^/\s?#@]+@code\.byted\.org(?=[:/\s?#"'<>]|$)/i],
+  ['code-host-url-query', /https?:\/\/code\.byted\.org(?=[:/\s?#"'<>]|$)[^\s"'<>?#]*\?[^\s"'<>#]*?(?:\?|&|(?<=\?))(?:[\w.-]*?(?:token|password|passwd|secret|api[_-]?key|credential)[\w.-]*)=[^\s"'<>#&]+/i],
+];
 
 export function checkSnapshotBinaryText(name, text, base64) {
   scanSourceText(name, text, snapshotRules, base64);
@@ -84,8 +88,9 @@ export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
     if (name.split('/').some(part => sensitiveName.test(part))) refuse('binary-sensitive-name');
-    scanSourceText(name, bytes.toString('utf16le'), snapshotRules, true);
-    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), snapshotRules, true);
+    const all = snapshot ? snapshotRules : [...contentRules, ...dataRules];
+    scanSourceText(name, bytes.toString('utf16le'), all, true);
+    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true);
   }
 }
 
