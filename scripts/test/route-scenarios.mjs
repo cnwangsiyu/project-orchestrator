@@ -49,6 +49,10 @@ const S = {
   unreadable: { claude: null, codex: [] },
   // TTADK (company gateway) account: no rate-limit windows; healthy = ttadk CLI + SSO + gpt-6.1-sol listed.
   ttFresh: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt()] },
+  // VAK W1176/W1179: a fresh dashboard at 99.7% (1.7M left) counts as used up; a stale reading does not.
+  ttDashOut: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt({ usage: { used: 498.28e6, limit: 500e6, remaining: 1.72e6, utilization: 99.66, resetsAt: now + 10 * h }, usageSeenAt: now })] },
+  ttDashStale: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt({ usage: { used: 498.28e6, limit: 500e6, remaining: 1.72e6, utilization: 99.66, resetsAt: now + 10 * h }, usageSeenAt: now - 2 * h })] },
+  ttDashRoom: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt({ usage: { used: 400e6, limit: 500e6, remaining: 100e6, utilization: 80, resetsAt: now + 10 * h }, usageSeenAt: now })] },
   ttNoBrowser: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt({ browser: false })] },
   ttUnhealthy: { claude: cl(10, 120), codex: [acc('main', 20, 120), tt({ healthy: false, reason: 'TTADK SSO not logged in or expired' })] },
   // TTADK's daily token quota used up (2026-11-08): personal-quota pick, gated on the user's OK (go on or wait).
@@ -123,6 +127,9 @@ const CASES = [
   ['quiet', ['docs'], 'codex gpt-6.1-sol medium @main', '!review'],
   // TTADK preferred when healthy (user, 2026-11-07); no quota notches on it; fallback via --exclude-account or ill health.
   ['ttFresh', ['implement'], 'codex gpt-6.1-sol high @ttadk', 'retry it once'],
+  ['ttDashOut', ['implement'], 'codex gpt-6.1-sol high @main'],
+  ['ttDashStale', ['implement'], 'codex gpt-6.1-sol high @ttadk'],
+  ['ttDashRoom', ['implement'], 'codex gpt-6.1-sol high @ttadk'],
   ['ttFresh', ['lookup'], 'codex gpt-5.6-terra medium @ttadk'], // light row: TTADK's light list starts at 5.6-Terra
   // Everything TTADK Sol can handle goes there first (user, 2026-11-07), Claude-strength rows included.
   ['ttFresh', ['docs'], 'codex gpt-6.1-sol high @ttadk'], // judgment rows start at high on TTADK (free)

@@ -123,6 +123,17 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       } catch { a.statusSource = 'last-good-stale'; a.observationStale=true; }
     }
   }
+  // The gateway answers 403 mid-turn once the daily quota is spent, before the proxy records a denial (VAK W1176/W1179):
+  // a fresh dashboard reading at >=99.5% counts as used up until its reset.
+  for (const a of accounts) {
+    const u=a.kind==='ttadk' && a.healthy===true && !a.quotaOut && object(a.usage) ? a.usage : null;
+    if (!u || !(u.resetsAt>now)) continue;
+    const seen=a.usageSeenAt??a.seenAt??data.checkedAt;
+    if (!nonnegative(seen) || now-seen > 1800000) continue;
+    if (!(u.utilization>=99.5)) continue;
+    a.healthy=false; a.quotaOut={kind:'daily',resetsAt:u.resetsAt,source:'dashboard'};
+    a.reason=`its daily token quota is used up (dashboard ${Math.round(u.utilization ?? 100)}%); resets ${new Date(u.resetsAt).toISOString()}`;
+  }
   // A live MCP startup failure must survive the presence-only pairing check.
   // Offline fixtures never probe the host or read pairing material.
   for(const a of accounts) if(a.kind==='trae') a.traeBrowser=traeBrowserReady() && a.traeBrowser !== false;
