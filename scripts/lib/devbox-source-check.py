@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 repo, commit, mode, *options = sys.argv[1:]
-if options not in ([], ["--mini2-source"]):
+if options not in ([], ["--mini2-source"], ["--tree-only"]):
     sys.exit("unsupported source checker options")
-mini2_source = bool(options)
+mini2_source = "--mini2-source" in options
 os.chdir(repo)
 
 
@@ -68,13 +68,26 @@ def changes(args):
             refuse_npm_symlink(path)
 
 
-seen = set()
-for oid, path in changes(["log", "--full-history", "-m", "--root", "--format=", "--raw", "-z",
-                          "--no-renames", "--no-abbrev", commit, "--",
-                          *(f":(glob,icase)**/{os.fsdecode(name)}" for name in sorted(NPM_LINK_REFUSALS))]):
-    if oid not in seen:
-        check_blob(oid, path)
-        seen.add(oid)
+if "--tree-only" in options:
+    for record in git("ls-tree", "-rz", commit).split(b"\0"):
+        if not record:
+            continue
+        header, path = record.split(b"\t", 1)
+        if os.path.basename(path).lower() not in NPM_LINK_REFUSALS:
+            continue
+        file_mode, kind, oid = header.split()
+        if file_mode == b"120000":
+            refuse_npm_symlink(path)
+        if kind == b"blob":
+            check_blob(oid, path)
+else:
+    seen = set()
+    for oid, path in changes(["log", "--full-history", "-m", "--root", "--format=", "--raw", "-z",
+                              "--no-renames", "--no-abbrev", commit, "--",
+                              *(f":(glob,icase)**/{os.fsdecode(name)}" for name in sorted(NPM_LINK_REFUSALS))]):
+        if oid not in seen:
+            check_blob(oid, path)
+            seen.add(oid)
 
 if mode == "worktree":
     for oid, path in changes(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD"]):

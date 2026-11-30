@@ -1716,49 +1716,98 @@ async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
     + '. Use a source-only export with those fields blanked, or a repo-level allow entry in references/devbox-run.md for proven non-secrets.');
 }
 
-export async function assertCompleteObjectDonors(repo, commit, state, env = process.env) {
-  const localEnv = { ...env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' };
-  const query = args => execute('git', ['-c', 'protocol.allow=never', ...args], { state, env: localEnv });
+const offlineGitEnv = env => ({ ...env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' });
+
+async function partialObjectStores(repo, state, env) {
+  const query = args => execute('git', args, { state, env: offlineGitEnv(env) });
   const markerArgs = ['config', '--local', '--no-includes', '--name-only', '--get-regexp', '^(remote\\..*\\.promisor|extensions\\.partialclone)$'];
   const primary = await query(['-C', repo, ...markerArgs]);
   if (![0, 1].includes(primary.code)) throw Error('cannot inspect Git donor configuration; refusing to borrow objects');
-  let partial = primary.code === 0;
+  let source = primary.code === 0;
+  let donor = false;
   // Git resolves relative and quoted alternates, their recursive chains and
   // GIT_ALTERNATE_OBJECT_DIRECTORIES without copying any source configuration.
   const inventory = await query(['-C', repo, 'count-objects', '-v']);
   const objects = await query(['-C', repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects']);
   if (inventory.code || objects.code) throw Error('cannot inspect Git donor object directories; refusing to borrow objects');
-  const dirs = new Set([objects.stdout.trim(), ...inventory.stdout.split('\n').filter(line => line.startsWith('alternate: ')).map(line => line.slice(11))]);
+  const sourceObjects = objects.stdout.trim();
+  const dirs = new Set([sourceObjects, ...inventory.stdout.split('\n').filter(line => line.startsWith('alternate: ')).map(line => line.slice(11))]);
   for (const dir of dirs) {
+    let marked = false;
     try {
-      if (fs.readdirSync(path.join(dir, 'pack')).some(file => file.endsWith('.promisor'))) partial = true;
+      marked = fs.readdirSync(path.join(dir, 'pack')).some(file => file.endsWith('.promisor'));
     } catch (error) { if (error.code !== 'ENOENT') throw Error('cannot inspect Git donor packs; refusing to borrow objects'); }
-    if (path.basename(dir) === 'objects') {
-      const config = await query(['--git-dir', path.dirname(dir), ...markerArgs]);
-      if (config.code === 0) partial = true;
+    if (dir === sourceObjects) source ||= marked;
+    else {
+      if (!marked && path.basename(dir) === 'objects') {
+        const config = await query(['--git-dir', path.dirname(dir), ...markerArgs]);
+        marked = config.code === 0;
+      }
+      donor ||= marked;
     }
   }
-  if (!partial) return;
+  return { source, donor };
+}
+
+async function missingObjects(repo, root, state, env) {
   let missing = 0;
-  const graph = await execute('git', ['-C', repo, '-c', 'protocol.allow=never', 'rev-list', '--objects', '--missing=print', commit], {
-    state, env: localEnv, timeout: 300000, rawCapture: false,
+  const graph = await execute('git', ['-C', repo, 'rev-list', '--objects', '--no-object-names', '--missing=print', root], {
+    state, env: offlineGitEnv(env), timeout: 300000, rawCapture: false,
     onStdoutLine: line => { if (/^\?[a-f0-9]+$/.test(line)) missing++; }, interceptStdout: () => true,
   });
-  if (graph.code || missing) {
+  return { code: graph.code, missing };
+}
+
+export async function assertCompleteObjectDonors(repo, commit, state, env = process.env) {
+  const { source, donor } = await partialObjectStores(repo, state, env);
+  if (source || donor) await assertCompleteHistory(repo, commit, state, env);
+}
+
+async function assertCompleteHistory(repo, commit, state, env) {
+  const { code, missing } = await missingObjects(repo, commit, state, env);
+  if (code || missing) {
     const error = Error(`partial clone donor has incomplete pinned objects (${missing} missing); refusing to borrow for ${commit}. Hydrate a task-owned full clone/borrower with normal Git, verify rev-list --objects --missing=print, then retry; source refs/config/objects were not changed.`);
-    error.code = graph.code || 1;
+    error.code = code || 1;
     throw error;
   }
 }
 
+export async function squashSnapshotCommit(exportRepo, sourceCommit, tree, state, runner) {
+  const identity = { ...process.env,
+    GIT_AUTHOR_NAME: runner, GIT_AUTHOR_EMAIL: runner + '@invalid', GIT_AUTHOR_DATE: '@0 +0000',
+    GIT_COMMITTER_NAME: runner, GIT_COMMITTER_EMAIL: runner + '@invalid', GIT_COMMITTER_DATE: '@0 +0000' };
+  const name = runner.replace(/-run$/, '');
+  return checked(await execute('git', ['--git-dir', exportRepo, '-c', 'commit.gpgsign=false', 'commit-tree',
+    tree, '-m', name + ' snapshot of ' + sourceCommit], { state, env: offlineGitEnv(identity) }), 'snapshot commit').trim();
+}
+
 export async function snapshot(opts, temp, state, ancestors = new Set(), parentObjects = []) {
-  const gitEnv = { ...process.env, GIT_NO_LAZY_FETCH: '1', ...(parentObjects.length ? { GIT_ALTERNATE_OBJECT_DIRECTORIES:
-    [process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...parentObjects.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) } : {}) };
+  const gitEnv = offlineGitEnv({ ...process.env, ...(parentObjects.length ? { GIT_ALTERNATE_OBJECT_DIRECTORIES:
+    [process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...parentObjects.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) } : {}) });
   const git = async args => checked(await execute('git', ['-C', opts.repo, ...args], { state, rawCapture: true, env: gitEnv }), 'git snapshot');
   const top = (await git(['rev-parse', '--show-toplevel'])).trim();
   if (fs.realpathSync(top) !== opts.repo) throw Error('--repo must be the repository root');
   const commit = (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
-  await assertCompleteObjectDonors(opts.repo, commit, state, gitEnv);
+  const shallow = (await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
+  const partial = await partialObjectStores(opts.repo, state, gitEnv);
+  // Submodules retain their gitlink IDs, and mini2 handles its own conversion.
+  const squash = !ancestors.size && !opts.mini2Source && (shallow || partial.source);
+  let tree;
+  if (squash) {
+    tree = (await git(['rev-parse', commit + '^{tree}'])).trim();
+    const { code, missing } = await missingObjects(opts.repo, tree, state, gitEnv);
+    if (code || missing) {
+      const problem = code ? 'could not enumerate all tree objects' : missing + ' missing objects';
+      const repoArg = quote(opts.repo);
+      const refetch = `git -C ${repoArg} fetch --refetch --no-filter --no-tags --no-recurse-submodules origin ${commit}`;
+      const fetchObjects = missing ? `\nIf the commit is local-only, fetch the missing object IDs on the main mini: GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 git -C ${repoArg} rev-list --objects --no-object-names --missing=print ${tree} | sed -n 's/^?//p' | xargs -n 128 git -C ${repoArg} fetch --no-write-fetch-head --no-tags --no-recurse-submodules origin` : '';
+      const error = Error(`snapshot tree for ${commit} is incomplete (${problem}). On the main mini, hydrate it locally with: ${refetch}${fetchObjects}`);
+      error.code = code || 1;
+      throw error;
+    }
+  } else if (partial.source || partial.donor) {
+    await assertCompleteHistory(opts.repo, commit, state, gitEnv);
+  }
   const storeKey = await storeIdentity(opts.repo, opts.project, state, opts.identityOrigin);
   if (ancestors.has(storeKey + commit)) throw Error('recursive submodule cycle');
   opts.project ||= storeKey;
@@ -1778,7 +1827,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   files = [...new Set(files)];
   if (files.some(name => sensitiveFile.test(name))) throw Error('snapshot contains credential-related paths; use a source-only ref/worktree');
   if (untracked.some(name => path.basename(name).toLowerCase() === '.npmrc')) throw Error('untracked .npmrc refused');
-  if ((await git(['rev-list', '--full-history', '--max-count=1', commit, '--', ...privateHistoryPaths])).trim())
+  if (!squash && (await git(['rev-list', '--full-history', '--max-count=1', commit, '--', ...privateHistoryPaths])).trim())
     throw Error('bundle history contains credential-related paths; use a source-only history');
   const transferId = await storeIdentity(opts.repo, undefined, state);
   await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, mini2Source: opts.mini2Source },
@@ -1786,14 +1835,14 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const checker = fileURLToPath(new URL('./lib/devbox-source-check.py', import.meta.url));
   const checkerArgs = [checker, opts.repo, commit, opts.ref];
   if (opts.mini2Source) checkerArgs.push('--mini2-source');
+  if (squash) checkerArgs.push('--tree-only');
   const verdict = await execute('python3', checkerArgs, { state, timeout: 300000, env: gitEnv });
   if (verdict.code && verdict.stdout.trim()) {
     const [file, key] = JSON.parse(verdict.stdout);
     throw Error('credential setting refused in ' + JSON.stringify(file) + ' (' + key + ')');
   }
   checked(verdict, 'source content check');
-  if ((await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true')
-    throw Error('a complete source history is required to create an incremental bundle');
+  if (shallow && !squash) throw Error('a complete source history is required to create an incremental bundle');
   if (files.includes('.devbox-run.json')) throw Error('reserved runner manifest path in source');
   const exportRepo = path.join(temp, 'export.git');
   checked(await execute('git', ['init', '--bare', exportRepo], { state }), 'bundle staging repository');
@@ -1802,11 +1851,12 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   // Some locally assembled module stores borrow blobs from their superproject.
   // Make that fallback explicit in staging, never by repairing the source store.
   fs.writeFileSync(path.join(exportRepo, 'objects/info/alternates'), `${objectDirs.join('\n')}\n`);
-  checked(await execute('git', ['--git-dir', exportRepo, 'update-ref', 'refs/heads/export', commit], { state }), 'bundle export ref');
+  const exportCommit = squash ? await squashSnapshotCommit(exportRepo, commit, tree, state, 'devbox-run') : commit;
+  checked(await execute('git', ['--git-dir', exportRepo, 'update-ref', 'refs/heads/export', exportCommit], { state }), 'bundle export ref');
   let patchFile, extra;
   if (opts.ref === 'worktree') {
     patchFile = path.join(temp, 'worktree.patch');
-    checked(await execute('git', ['-C', opts.repo, 'diff', '--binary', ...(opts.submodules ? ['--ignore-submodules=all'] : []), '--no-ext-diff', '--no-textconv', 'HEAD'], { outputFile: patchFile, state }), 'worktree diff');
+    checked(await execute('git', ['-C', opts.repo, 'diff', '--binary', ...(opts.submodules ? ['--ignore-submodules=all'] : []), '--no-ext-diff', '--no-textconv', 'HEAD'], { outputFile: patchFile, state, ...(squash ? { env: gitEnv } : {}) }), 'worktree diff');
     if (untracked.length) {
       const list = path.join(temp, 'untracked.list'); fs.writeFileSync(list, `${untracked.join('\0')}\0`);
       extra = path.join(temp, 'untracked.tar');
@@ -1846,13 +1896,14 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
       }
     }
   }
-  const anchors = (await git(['rev-list', '--first-parent', '--max-count=64', commit])).trim().split('\n');
+  const anchors = squash ? [exportCommit] : (await git(['rev-list', '--first-parent', '--max-count=64', commit])).trim().split('\n');
   const transferFiles = new Set(files);
   for (const mod of modules) {
     if (!mod.parent) transferFiles.delete(mod.relative);
     for (const file of mod.files) transferFiles.add(path.posix.join(mod.parent, mod.relative, file));
   }
-  return { commit, anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
+  return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
+    anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
     sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, parentObjects, mini2Source: opts.mini2Source };
 }
 
@@ -1881,9 +1932,11 @@ function bundleDiagnostics(snapshot, args) {
 }
 
 export async function makeBundle(snapshot, known, state) {
-  const git = args => execute('git', ['--git-dir', snapshot.exportRepo, ...args], { state, timeout: 300000 });
+  const git = args => execute('git', ['--git-dir', snapshot.exportRepo, ...args], {
+    state, timeout: 300000, ...(snapshot.snapshotCommit ? { env: offlineGitEnv(process.env) } : {}),
+  });
   const bases = [];
-  for (const oid of new Set(known)) {
+  for (const oid of new Set(snapshot.snapshotCommit ? [] : known)) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)) continue;
     if (state.cancel) throw Object.assign(Error('bundle cancelled'), { code: state.cancel });
     if ((await git(['cat-file', '-e', oid + '^{commit}'])).code) continue;
@@ -1898,7 +1951,9 @@ export async function makeBundle(snapshot, known, state) {
     if (snapshot.scanId) {
       const scanEnv = snapshot.parentObjects?.length ? { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES:
         [process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...snapshot.parentObjects.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) } : process.env;
-      await scanTransfer(snapshot, 'history', exclusions.map(oid => oid.slice(1)), state, scanEnv);
+      const shipped = snapshot.snapshotCommit ? { ...snapshot, sourceRepo: snapshot.exportRepo } : snapshot;
+      await scanTransfer(shipped, 'history', exclusions.map(oid => oid.slice(1)), state,
+        snapshot.snapshotCommit ? offlineGitEnv(scanEnv) : scanEnv);
     }
     const file = path.join(snapshot.temp, 'transfer-' + randomUUID() + '.bundle');
     const args = ['bundle', 'create', file, 'refs/heads/export', ...exclusions];
@@ -3569,7 +3624,9 @@ async function main(args) {
       if (state.cancel) signalChild('SIGTERM');
     })));
     let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;
-    const summary = { runId, project: opts.project, task: opts.task, commit: opts.snapshot.commit, commandHash: createHash('sha256').update(opts.command).digest('hex'),
+    const summary = { runId, project: opts.project, task: opts.task, commit: opts.snapshot.commit,
+      ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
+      commandHash: createHash('sha256').update(opts.command).digest('hex'),
       time: new Date().toISOString(), exit, outcome: exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome, commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards };
     try { await recordTimings(opts.snapshot.storeKey, commandKey, shards); }
     catch (error) { summary.timingError = error.message; summary.exit = exit ||= 74; console.error(`timing history: ${error.message}`); }

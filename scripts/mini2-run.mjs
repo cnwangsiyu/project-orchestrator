@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { execute, snapshot, makeBundle } from './devbox-run.mjs';
+import { execute, snapshot, makeBundle, squashSnapshotCommit } from './devbox-run.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, assertMaskTarget, checkedMaskPath, scopeForDirectory } from './lib/masking-scope.mjs';
 import { checkAllowlist, checkWorktree, checkUploads } from './lib/mini2-source.mjs';
@@ -28,15 +28,13 @@ const shared = () => process.env.RES_DIR || process.env.RULES_SHARED || path.joi
 
 // Squash to one parentless commit of the same tree so deleted history files never reach mini2's unencrypted disk.
 export async function squashSnapshot(source, state) {
-  const exportGit = async (input, env) => {
-    const result = await execute('git', ['--git-dir', source.exportRepo, ...input], { state, ...(env ? { env } : {}) });
+  const exportGit = async input => {
+    const result = await execute('git', ['--git-dir', source.exportRepo, ...input], { state });
     if (result.code) throw Error('mini2 snapshot squash failed: git ' + input[0]);
     return result.stdout.trim();
   };
   const tree = await exportGit(['rev-parse', '--verify', source.commit + '^{tree}']);
-  const commit = await exportGit(['commit-tree', tree, '-m', 'mini2 snapshot of ' + source.commit],
-    { ...process.env, GIT_AUTHOR_NAME: 'mini2-run', GIT_AUTHOR_EMAIL: 'mini2-run@invalid', GIT_AUTHOR_DATE: '@0 +0000',
-      GIT_COMMITTER_NAME: 'mini2-run', GIT_COMMITTER_EMAIL: 'mini2-run@invalid', GIT_COMMITTER_DATE: '@0 +0000' });
+  const commit = await squashSnapshotCommit(source.exportRepo, source.commit, tree, state, 'mini2-run');
   await exportGit(['update-ref', 'refs/heads/export', commit]);
   return commit;
 }

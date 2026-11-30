@@ -2006,6 +2006,10 @@ async function scenarios() {
     console.log('PASS short 0700 TMPDIR overrides ambient/explicit values and guarded cleanup preserves symlink targets');
     if (only === 'tmpdir') return;
   }
+  if (!only || only === 'shallow-snapshot') {
+    await shallowSnapshotScenarios();
+    if (only) return;
+  }
   if (only === 'submodule-pin') { await submodulePinScenarios(); return; }
   if (!only) await submodulePinScenarios();
   if (only === 'trees') { await treePlacementScenarios(); return; }
@@ -2368,6 +2372,84 @@ async function scenarios() {
   await placementScenarios();
   console.log('PASS jittered SSH establishment retries, bounded infra failure, no replay after remote start, no ControlMaster');
   }
+}
+
+async function shallowSnapshotScenarios() {
+  const f = fixture();
+  const full = f.repo;
+  const previous = git(full, 'rev-parse', 'HEAD');
+  fs.mkdirSync(path.join(full, 'lib'));
+  fs.writeFileSync(path.join(full, 'source.txt'), 'second\n');
+  fs.writeFileSync(path.join(full, 'lib', 'build.js'), 'console.log("fixture-built");\n');
+  git(full, 'add', '.'); git(full, 'commit', '-qm', 'build input');
+  const sourceCommit = git(full, 'rev-parse', 'HEAD');
+  const tree = git(full, 'rev-parse', 'HEAD^{tree}');
+  const command = 'node --check lib/build.js && test "$(node lib/build.js)" = fixture-built';
+  const normal = await run(f, ['--ref', 'HEAD'], command + ` && git cat-file -e ${previous}^{commit}`);
+  ok(normal);
+  assert.equal(normal.summary.commit, sourceCommit);
+  assert.equal(normal.summary.snapshotCommit, undefined);
+  returned(f);
+
+  const url = new URL('file://' + full).href;
+  const shallow = path.join(f.dir, 'shallow');
+  git(full, 'clone', '--depth', '1', '--sparse', url, shallow);
+  assert.ok(!fs.existsSync(path.join(shallow, 'lib', 'build.js')), 'fixture excludes the build input from its sparse worktree');
+  f.repo = shallow;
+  const shallowCommand = command + ` && test "$(git rev-list --count HEAD)" = 1 && test "$(git rev-parse HEAD^{tree})" = ${tree}`;
+  const shipped = await run(f, ['--ref', 'HEAD'], shallowCommand);
+  ok(shipped);
+  assert.equal(shipped.summary.sourceCommit, sourceCommit);
+  assert.equal(shipped.summary.snapshotCommit, shipped.summary.commit);
+  assert.notEqual(shipped.summary.snapshotCommit, sourceCommit);
+  assert.equal(git(shallow, 'rev-parse', 'HEAD'), sourceCommit);
+  const repeated = await run(f, ['--ref', 'HEAD'], shallowCommand);
+  ok(repeated);
+  assert.equal(repeated.summary.snapshotCommit, shipped.summary.snapshotCommit, 'snapshot commit is deterministic');
+  fs.writeFileSync(path.join(shallow, 'source.txt'), 'patched\n');
+  fs.writeFileSync(path.join(shallow, 'overlay.txt'), 'overlay\n');
+  const overlay = await run(f, ['--ref', 'worktree'], shallowCommand + ' && grep -qx patched source.txt && grep -qx overlay overlay.txt');
+  ok(overlay);
+  returned(f);
+
+  git(full, 'config', 'uploadpack.allowFilter', 'true');
+  const blobless = path.join(f.dir, 'blobless');
+  git(full, 'clone', '--no-checkout', '--filter=blob:none', url, blobless);
+  f.repo = blobless;
+  const before = f.events().length;
+  const refused = await run(f, ['--ref', 'HEAD']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /snapshot tree.*3 missing objects/);
+  assert.ok(refused.stderr.includes(`git -C '${fs.realpathSync(blobless)}' fetch --refetch --no-filter --no-tags --no-recurse-submodules origin ${sourceCommit}`));
+  assert.equal(f.events().length, before, 'an incomplete snapshot is refused before any remote operation');
+
+  const missing = ref => git(blobless, 'rev-list', '--objects', '--no-object-names', '--missing=print', ref)
+    .split('\n').filter(line => line.startsWith('?')).map(line => line.slice(1));
+  git(blobless, 'fetch', '--no-write-fetch-head', '--no-tags', '--no-recurse-submodules', 'origin', ...missing(tree));
+  assert.equal(missing('HEAD').length, 1, 'the earlier version of source.txt remains unhydrated');
+  const hydrated = await run(f, ['--ref', 'HEAD'], shallowCommand);
+  ok(hydrated);
+  assert.equal(hydrated.summary.snapshotCommit, shipped.summary.snapshotCommit);
+  returned(f);
+
+  const beforeUnsafe = f.events().length;
+  fs.writeFileSync(path.join(full, 'lib', '.env'), 'fixture-only\n');
+  git(full, 'add', '.'); git(full, 'commit', '-qm', 'unsafe tree path');
+  f.repo = path.join(f.dir, 'unsafe-shallow');
+  git(full, 'clone', '--depth', '1', '--sparse', url, f.repo);
+  assert.equal((await run(f, ['--ref', 'HEAD'])).code, 1);
+
+  git(full, 'rm', 'lib/.env');
+  fs.writeFileSync(path.join(full, 'lib', '.npmrc'), '//registry.example.invalid/:_authToken=${FIXTURE_NPM_TOKEN}\n');
+  git(full, 'add', '.'); git(full, 'commit', '-qm', 'unsafe tree configuration');
+  f.repo = path.join(f.dir, 'unsafe-npm-shallow');
+  git(full, 'clone', '--depth', '1', '--sparse', url, f.repo);
+  const npmRefused = await run(f, ['--ref', 'HEAD']);
+  assert.equal(npmRefused.code, 1);
+  assert.match(npmRefused.stderr, /lib\/\.npmrc/);
+  assert.equal(f.events().length, beforeUnsafe, 'source checks include paths and configuration outside the sparse checkout');
+  console.log('PASS shallow snapshot builds from the full sparse source tree, preserves worktree overlays, and records both commits');
+  console.log('PASS blobless source needs only the selected tree hydrated, unsafe tree is refused, and normal history is preserved');
 }
 
 try { await scenarios(); } finally { fs.rmSync(temp, { recursive: true, force: true }); }

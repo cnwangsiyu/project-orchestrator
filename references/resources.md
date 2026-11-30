@@ -109,6 +109,7 @@ active admission window. Devboxes retain pool tiers and bounded project affinity
 Prefer a remote with at least 80% of main's remaining cores. Profiles are
 heavy, medium and light. Main uses its configured profile, mini2 medium reserves
 2 cores/4 GiB/8 GiB, and the devbox heavy pool covers medium and heavy requests.
+Devbox-run sends a shallow or partial checkout as one commit after verifying that the selected tree is complete locally.
 Explicit weights override the corresponding defaults.
 
 Run `claim-any` in the long-lived owner with its PID. It enters one machine's
