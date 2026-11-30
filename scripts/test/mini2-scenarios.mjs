@@ -493,6 +493,7 @@ try {
   };
   const put = (name, bytes, mode = 0o644) => {
     fs.writeFileSync(path.join(tree, name), bytes, { mode });
+    fs.chmodSync(path.join(tree, name), mode);
     entries[name] = { kind: 'file', bytes: Buffer.byteLength(bytes), sha256: sha(bytes), mode };
   };
   const link = (name, target) => {
@@ -554,6 +555,7 @@ if sys.platform == 'darwin':
   assert.equal(remoteRefusal.status, 1);
   assert.match(remoteRefusal.stderr, /tar SHA-256 mismatch/);
 
+  assert.throws(() => validateSnapshotManifest(path.join(source, '.netrc'), pin, 12), /expected a file named snapshot.json/);
   await assert.rejects(prepare('0'.repeat(64)), /manifest SHA-256 mismatch/);
   for (const fields of [{ gaps: [{}] }, { status: 'incomplete' }]) {
     await assert.rejects(prepare(persist(fields)), /zero gaps/);

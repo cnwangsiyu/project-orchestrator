@@ -14,7 +14,16 @@ import { prepareSnapshot, snapshotPin } from './lib/mini2-snapshot.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
-const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+function digest(file) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    let bytes;
+    while ((bytes = fs.readSync(fd, buffer)) > 0) hash.update(buffer.subarray(0, bytes));
+    return hash.digest('hex');
+  } finally { fs.closeSync(fd); }
+}
 const shared = () => process.env.RES_DIR || process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
 
 // Squash to one parentless commit of the same tree so deleted history files never reach mini2's unencrypted disk.

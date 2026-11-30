@@ -32,6 +32,7 @@ function manifestFile(file, pin) {
 }
 
 export function validateSnapshotManifest(file, pin, limitGiB) {
+  if (path.basename(file) !== 'snapshot.json') refuse(file, 'expected a file named snapshot.json');
   const raw = manifestFile(file, pin);
   let doc;
   try { doc = JSON.parse(raw); } catch { refuse(file, 'invalid manifest JSON'); }
