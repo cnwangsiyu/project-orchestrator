@@ -297,9 +297,13 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       const terminalProviderDenial = denial?.account === r.from.account && denial?.code === 'usageLimitExceeded'
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
         && r.cancellationEvidenceId.startsWith('provider-quota-denied:');
+      const terminalHandoff = r.from.threadId && r.cancellationEvidenceId.startsWith(r.reason + ':')
+        && (r.reason === 'thread-too-large' || (r.reason === 'ttadk-quota-exhausted' && r.from.turnId
+          && profiles[r.from.account]?.kind === 'ttadk'));
       Object.assign(attempts[0],{
-        state:r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
+        state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
+        ...(terminalHandoff ? { terminalHandoff: true } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,
         failureKind:r.reason==='policy-block'?'policy-block':'infra'});
       const choice=r.route?.plan?.task?.queueOwnerChoice;

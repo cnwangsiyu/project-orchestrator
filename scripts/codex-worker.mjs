@@ -12,6 +12,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker turn   --thread ID --effort E --log FILE [--out FILE] [--model M] [--sandbox S [--network on|off]]      "<prompt>"
 //                       start/turn also take --browser-origins <origins/host globs>, --chrome-profile-dir <name>
 //                       and --computer-use-apps <bundle ids>, --task <board task id> (defaults to --name)
+//                       turn takes --no-auto-handoff and --force-large for oversized threads.
 //   codex-worker browser-setup [--account NAME]                           (Chrome + Computer Use config for that home)
 //   codex-worker ttadk-setup [--name ttadk] [--home DIR] [--port N] [--search-port N]   (the TTADK gateway as an account)
 //   codex-worker [--account ttadk] proxy                                   (start/check TTADK's local proxy: web search)
@@ -74,14 +75,16 @@ import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, heldTaskResource
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
   queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueChoiceSafety } from './lib/queue-decision.mjs';
 import { queuePolicy } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence } from './lib/worker-launch.mjs';
+import { sharedCliEnv, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
+import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
+import { writeJson } from './lib/shared-file.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation } from './lib/worker-launch.mjs';
 import { TRANSPORT_BACKOFF_MS, TRANSPORT_CONTINUE_MESSAGE, transportHealthBlock, transportQuotaBlock, transportSourceBlock, boundedTransportRead } from './lib/worker-transport-retry.mjs';
-import { sizeLimits, threadSize, freshThreadRoute } from './lib/worker-thread-size.mjs';
+import { sizeLimits, threadSize, freshThreadRoute, threadHandoffBrief } from './lib/worker-thread-size.mjs';
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
 import { captureMaskAudit } from './lib/worker-mask-audit.mjs';
@@ -121,7 +124,8 @@ const commands = new Set(['hub', 'start', 'turn', 'wait', 'steer', 'note', 'ask'
 const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
-  process.stdout.write(usage); process.exit(0);
+  process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
+  process.exit(0);
 }
 const commandArgs = [...argv];
 const commandAccountIndex = commandArgs.indexOf('--account');
@@ -135,7 +139,7 @@ const account = ai >= 0 ? argv.splice(ai, 2)[1] : ['note', 'ask'].includes(argv[
 // Parse and validate public launch identifiers before any tracker or hub access.
 const earlyOpts = {};
 for (let i = 1; i < argv.length; i++) if (argv[i].startsWith('--')) {
-  if (argv[i] === '--no-auto-continue') { earlyOpts['no-auto-continue'] = true; continue; }
+  if (['--no-auto-continue', '--no-auto-handoff'].includes(argv[i])) { earlyOpts[argv[i].slice(2)] = true; continue; }
   const key = argv[i].slice(2);
   earlyOpts[key] = key === 'force-large' || key === 'needs-res' || key === 'background' || key === 'no-browser-preflight' || key === 'headless-playwright' || key === 'no-headless-playwright' || (key === 'require-model' && !['on', 'off'].includes(argv[i + 1]))
     || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
@@ -290,7 +294,7 @@ for (let i = 0; i < rest.length; i++) {
   else if (rest[i] === '--force-large') opts['force-large'] = true;
   else if (rest[i] === '--needs-res') opts['needs-res'] = true;
   else if (rest[i] === '--background') opts.background = true;
-  else if (rest[i] === '--no-auto-continue') opts['no-auto-continue'] = true;
+  else if (['--no-auto-continue', '--no-auto-handoff'].includes(rest[i])) opts[rest[i].slice(2)] = true;
   else if (rest[i] === '--require-model' && !['on', 'off'].includes(rest[i + 1])) opts['require-model'] = true;
   else if (rest[i].startsWith('--')) opts[rest[i].slice(2)] = rest[i + 1]?.startsWith('--') || rest[i + 1] === undefined ? true : rest[++i];
   else pos.push(rest[i]);
@@ -306,6 +310,7 @@ if (['start', 'turn', 'wait'].includes(cmd)) {
   catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '), opts.cwd) : pos.join(' ');
+if (cmd === 'start') opts.brief ??= /^Read ([^\n]+?brief\.md) and follow it\./.exec(text)?.[1];
 // A read-only worker cannot create files: its deliverable is the final message (--out). Warn when the prompt asks for another file.
 if (cmd === 'start' && opts.sandbox === 'read-only') {
   const named = [...new Set((text.match(/\b(?:write|save|create|put|output)\b[^.\n]{0,60}?\b([\w./-]+\.(?:md|txt|json|csv|html))\b/gi) ?? [])
@@ -323,6 +328,49 @@ const largeThreadMessage = (thread, reason) => {
   tracker?.result('needs-user', { thread: thread ?? null, settled: true, mayRun: false, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
   return line;
 };
+const originalBrief = args => {
+  const brief = opts.brief ?? routeFlag(args, 'brief');
+  if (typeof brief === 'string') return brief;
+  const dir = routeFlag(args, 'task-dir');
+  if (typeof dir === 'string' && dir !== '<task dir>') return path.resolve(dir, 'brief.md');
+  return typeof opts.log === 'string' ? path.resolve(path.dirname(opts.log), 'brief.md') : null;
+};
+const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, beforeRoute } = {}) => {
+  const args = parseRouteArgs(opts['route-args']);
+  if (!allow || cmd !== 'turn' || !text || !args || opts['no-auto-handoff'] || opts.background || routeFlag(args, 'background')
+    || (opts.role ?? 'primary') !== 'primary' || routeFlag(args, 'signing')) return 9;
+  const depth = Number(opts['auto-reroute-depth'] ?? routeFlag(args, 'auto-reroute-depth') ?? 0);
+  if (!Number.isInteger(depth) || depth < 0) die('--auto-reroute-depth takes a whole number >= 0');
+  const source = account ?? 'main', runId = tracker?.metadata().runId;
+  const sourceBusy = [...workerRunStates(readEvents()).values()].some(({ row }) => row.runId !== runId
+    && row.account === source && row.thread === thread && !row.settled && !row.reporting
+    && (row.mayRun || row.event === 'running' && followerAlive(row)));
+  if (sourceBusy) {
+    console.log('reroute-skipped: another follower may still be running on the source thread');
+    return 9;
+  }
+  const brief = originalBrief(args);
+  const prompt = await threadHandoffBrief({ brief, thread, out: opts.out, message: text });
+  await beforeRoute?.();
+  const from = { vendor: 'codex', account: source, model: (opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
+    threadId: thread, turnId: turn ?? null, workStarted: workStarted ?? true };
+  return rerouteWorker({ args, depth, from, reason: 'thread-too-large', prompt,
+    opts: { ...opts, brief, name: opts.name ?? routeFlag(args, 'name'), owner: tracker?.sessionId ?? opts.owner },
+    claim: () => claimWorkerHandoff(source, thread, null, opts),
+    onHandoff: successor => {
+      outcomeSkip = true;
+      tracker?.result('re-routed', { ...successor, finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
+      tracker?.end(0);
+    } });
+};
+const guardedLargeThread = async reason => {
+  const hint = largeThreadMessage(opts.thread, reason);
+  let code = 7;
+  try { code = await largeThreadHandoff(opts.thread); }
+  catch (e) { console.error('reroute-failed: ' + e.message); }
+  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  process.exit(code);
+};
 if (cmd === 'turn' && opts.thread) {
   const hint = retirementHint(savedLaunch(account ?? 'main', opts.thread), Date.now(), null);
   if (hint) console.log(hint);
@@ -331,10 +379,10 @@ if (cmd === 'turn' && opts.thread && !opts['force-large']) {
   let limits;
   try { limits = sizeLimits(opts); } catch (e) { die(e.message, 2); }
   const exceededAt = readRequestBufferExceededAt(account ?? 'main', opts.thread);
-  if (exceededAt != null) die(largeThreadMessage(opts.thread, `provider request buffer exceeded on ${new Date(exceededAt).toISOString()}`), 9);
+  if (exceededAt != null) await guardedLargeThread(`provider request buffer exceeded on ${new Date(exceededAt).toISOString()}`);
   const size = await threadSize(PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'), opts.thread);
   if (size.bytes > limits.bytes || size.inputTokens > limits.tokens) {
-    die(largeThreadMessage(opts.thread, `${(size.bytes / 1024 / 1024).toFixed(2)} MB rollout, ${size.inputTokens} cumulative input tokens`), 9);
+    await guardedLargeThread(`${(size.bytes / 1024 / 1024).toFixed(2)} MB rollout, ${size.inputTokens} cumulative input tokens`);
   }
 }
 try { if (opts.owner !== undefined) opts.owner = resolveOwner(opts.owner); }
@@ -1275,12 +1323,26 @@ const finish = async (code) => {
   try { ws.close(); } catch {}
   process.exit(exitCode ?? code);
 };
-const rejectRequestBuffer = (thread) => {
+const rejectRequestBuffer = async (thread, evidence = {}) => {
   // Buffer rejection must not issue a recovery read of the oversized thread.
   redactionStatusOnly = true;
   const at = thread ? markRequestBufferExceeded(account ?? 'main', thread, opts) : Date.now();
-  console.error(`codex-worker: ${largeThreadMessage(thread, `provider request buffer exceeded on ${new Date(at).toISOString()}`)}`);
-  return finish(9);
+  const hint = largeThreadMessage(thread, `provider request buffer exceeded on ${new Date(at).toISOString()}`);
+  let prepared = false, code = 9;
+  try {
+    if (thread) code = await largeThreadHandoff(thread, { ...evidence, beforeRoute: async () => {
+      prepared = true;
+      printFinal(evidence.final);
+      await redactEndedTurn(thread);
+      detachHub();
+    } });
+  } catch (e) {
+    console.error('reroute-failed: ' + e.message);
+    code = 7;
+  }
+  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  if (!prepared) printFinal(evidence.final);
+  return finish(code);
 };
 const resumeFallback = (error) => {
   if (failureKind(error?.message ?? String(error)) === 'thread-too-large') throw error;
@@ -1301,10 +1363,15 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
     account: account ?? 'main', position: queue.position ?? null, waitedMin: queue.waitedMin ?? 0,
     predictedStartMin: queue.predictedStartMin ?? null,
     workStarted:!!selection?.midTurn || queue.workStarted === true,
-    threadId: cancelledTurn?.threadId ?? attemptThreadId, turnId: cancelledTurn?.turnId ?? null };
+    threadId: queue.threadId ?? cancelledTurn?.threadId ?? attemptThreadId, turnId: queue.turnId ?? cancelledTurn?.turnId ?? null };
   try {
-    const code = await rerouteWorker({ args: selection?.sourceArgs ?? ROUTE_ARGS, depth: REROUTE_DEPTH, from, reason, prompt: text,
-      opts: { ...opts, owner: tracker?.sessionId ?? opts.owner,queueSelection:selection }, policy, onHandoff: () => tracker?.end(0) });
+    const args = selection?.sourceArgs ?? ROUTE_ARGS;
+    const companyDenial = reason === 'ttadk-quota-exhausted';
+    const brief = companyDenial ? originalBrief(args) : opts.brief;
+    const prompt = text || (brief ? 'Read ' + brief + ' and follow it.' : '');
+    const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, reason, prompt,
+      claim: companyDenial ? () => claimWorkerHandoff(from.account, from.threadId, from.turnId, opts) : undefined,
+      opts: { ...opts, brief, owner: tracker?.sessionId ?? opts.owner,queueSelection:selection }, policy, onHandoff: () => tracker?.end(0) });
     if (code !== 0) selection?.onFailure?.(code);
     if (code === 8 || code === 9) tracker?.result('needs-user');
     else if (code !== 0) tracker?.result('failed');
@@ -1508,12 +1575,18 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     project: opts.project ?? tracker?.metadata().project, task: opts.task ?? tracker?.metadata().task, name: opts.name });
   const rawPolicyBlock = isPolicyBlock(turn);
   const providerError = JSON.stringify(turn.error ?? '');
+  const quota = turn.status === 'failed' ? quotaLimitMatch(providerError) : null;
+  const ttadkLimit = PROF?.kind === 'ttadk' && !rawPolicyBlock && !observation.unconfirmed ? quotaLimitRecord(quota) : null;
+  if (ttadkLimit) {
+    try { writeJson(path.join(PROF.home, 'quota-limit.json'), ttadkLimit); }
+    catch (error) { console.error('quota-limit: could not record TTADK quota: ' + error.message); }
+  }
   let personalDenied = ['main', 'b'].includes(account ?? 'main') && !observation.unconfirmed && turn.status === 'failed'
     && isUsageLimitExceeded(turn.error);
   const traeFailureModel = PROF?.kind === 'trae' ? (opts.model ?? actualModel ?? threadModel(PROF.home, threadId)) : null;
   const accessFailure = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && isModelAccessFailure(providerError);
   const familyRestricted = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && /\b983\b/.test(providerError);
-  const completion = classifyCompletion({ turn: personalDenied ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
+  const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
     final, leases: resourceState.held, ...observation });
   const truncated = completion?.status === 'TRUNCATED' ? completion : null;
   const uncertain = completion?.status === 'uncertain' ? completion : null;
@@ -1582,8 +1655,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   if (turn.status === 'failed' && failureKind(errorText) === 'thread-too-large') {
     // Do not wait for another hub read while retry/reroute timers are still armed.
     outcomeTurn = turn; outcomeFinal = final ?? lastMessage(turn.items) ?? '';
-    printFinal(outcomeFinal);
-    return rejectRequestBuffer(threadId);
+    return rejectRequestBuffer(threadId, { turn: turn.id, workStarted: workStarted || turnHasWork(turn),
+      final: outcomeFinal, allow: !observation.unconfirmed && !rawPolicyBlock });
   }
   const policyBlock = rawPolicyBlock;
   if (policyBlock) {
@@ -1596,8 +1669,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   // A rate-limited / concurrency failure (e.g. the TTADK gateway's QPM limit): retry once on the same account, then
   // re-route without it (user, 2026-11-07).
   // The TTADK token quota (daily / hourly, shared by all models) is used up: retrying or switching models can't help.
-  const quota = /(Daily|Hourly) Limits exceeded\. Resets at (\d{4}-\d\d-\d\dT[\d:.]+Z?)/i.exec(JSON.stringify(turn.error ?? ''));
-  if (turn.status === 'failed' && quota) {
+  if (quota) {
     console.log(`quota-exhausted: ${account ?? 'this account'}'s ${quota[1].toLowerCase()} token quota is used up until ${quota[2]} (all models). Don't retry: re-route with route.mjs ... --exclude-account ${account ?? '<account>'} (TRAE takes it next; if it needs personal quota, route.mjs asks the user first)`);
   } else if (turn.status === 'failed' && /rate.?limit|qpm|too many requests|429|concurren/i.test(JSON.stringify(turn.error ?? ''))) {
     console.log(`rate-limited: retry this task once on ${account ?? 'this account'} (codex-worker turn); if it fails again, re-route with route.mjs ... --exclude-account ${account ?? '<account>'}`);
@@ -1633,11 +1705,13 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   outcomeTurn = turn; outcomeFinal = final ?? '';
   printFinal(final);
   await redactEndedTurn(threadId);
-  if (personalDenied && ROUTE_ARGS && !BACKGROUND && !rejectedModel && !policyBlock) {
+  if ((personalDenied || ttadkLimit) && ROUTE_ARGS && !BACKGROUND && !rejectedModel && !policyBlock) {
     const current = await boundedTransportRead(() => call('thread/read', { threadId, includeTurns: true })).catch(() => null);
     if (current && !transportSourceBlock({ result: current, threadId, sourceTurn: turn.id })) {
       recordOutcome(1);
-      await autoReroute('provider-quota-denied', { workStarted: workStarted || turnHasWork(turn) });
+      await autoReroute(ttadkLimit ? 'ttadk-quota-exhausted' : 'provider-quota-denied', {
+        threadId, turnId: turn.id, workStarted: workStarted || turnHasWork(turn) || turnHasWork(current.thread.turns.at(-1)),
+      });
       return;
     }
     console.log('reroute-skipped: provider-denied turn terminal state is unconfirmed; reconcile before replacement');
@@ -1767,6 +1841,8 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   });
   activeTurn = { threadId, turnId };
   tracker?.update({ thread: threadId, turn: turnId, model: opts.model ?? null, mayRun: true });
+  if (cmd === 'start' && opts['reroute-hop-at'] && process.connected)
+    process.send({ kind: 'reroute-successor', thread: threadId }, () => {});
   const context = talkbackContext(threadId);
   const relay = createTalkbackRelay({ ...context.metadata, turn: turnId }, (line) => console.error(line));
   handlers.push(relay);
@@ -2376,7 +2452,8 @@ try {
   // A TRAE model that no longer resolves fails at thread/start (before any turn), so the turn recorder never sees it:
   // record it here so routing skips just that model (lib/trae-health.mjs, 2026-11-13).
   const msg = String(e?.message ?? e);
-  if (['start', 'turn'].includes(cmd) && failureKind(msg) === 'thread-too-large') await rejectRequestBuffer(attemptThreadId ?? opts.thread);
+  if (['start', 'turn'].includes(cmd) && failureKind(msg) === 'thread-too-large')
+    await rejectRequestBuffer(attemptThreadId ?? opts.thread, { allow: !isPolicyBlock({ status: 'failed', error: msg }) });
   const policy = isPolicyBlock({ status: 'failed', error: msg });
   const exactAccessModel = PROF?.kind === 'trae' && isModelAccessFailure(msg)
     ? (opts.model ?? (opts.thread ? threadModel(PROF.home, opts.thread) : null)) : null;

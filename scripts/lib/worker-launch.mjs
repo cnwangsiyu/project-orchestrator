@@ -65,7 +65,7 @@ export const claudeWorkspacePreamble = (workspace, review = false) => review
   ? `The repository under review is ${workspace}. Read it with git -C or absolute paths. Make your own worktree for tests.`
   : `The task workspace is ${workspace}. Use git -C or absolute paths to access it.`;
 
-const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'log', 'out', 'stall-min',
+const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'brief', 'log', 'out', 'stall-min',
   'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort',
   // Browser/desktop scope must survive a continuation: without it the hub answers every site approval with a decline
   // and the worker reports "The user declined approval" (VAK W304-queue-cancel-2, 2026-11-15).
@@ -81,7 +81,7 @@ const readLaunch = (file) => {
 };
 const launchDefaults = (opts, owner = opts.owner) => {
   const defaults = Object.fromEntries(keys.filter((key) => opts[key] !== undefined).map((key) => [key,
-    ['cwd', 'log', 'out'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
+    ['cwd', 'brief', 'log', 'out'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
   if (owner) defaults.owner = owner;
   return defaults;
 };
@@ -103,7 +103,21 @@ export const saveLaunch = (account, thread, opts, owner, evidence = {}) => {
       ...(record?.requestBufferExceededAt != null ? { requestBufferExceededAt: record.requestBufferExceededAt } : {}),
       ...(record?.retirement ? { retirement: record.retirement } : {}),
       ...(record?.ownerInterrupts ? { ownerInterrupts: record.ownerInterrupts } : {}),
+      ...(record?.handoffClaims ? { handoffClaims: record.handoffClaims } : {}),
       ...(record?.transportRetry ? { transportRetry: record.transportRetry } : {}) });
+  });
+};
+
+// Keep the claim across follower restarts. An uncertain successor launch must
+// be reconciled through the task's reroute.json before another launch.
+export const claimWorkerHandoff = (account, thread, turn, opts) => {
+  const file = launchFile(account, thread);
+  const key = turn ? 'turn:' + turn : 'thread-too-large';
+  return withLock(file, () => {
+    const record = readLaunch(file) ?? { account, thread, t: Date.now(), defaults: launchDefaults(opts) };
+    if (Object.hasOwn(record.handoffClaims ?? {}, key) || (turn && record.turn && record.turn !== turn)) return false;
+    writeJson(file, { ...record, handoffClaims: { ...record.handoffClaims, [key]: Date.now() } });
+    return true;
   });
 };
 // The claim is durable before backoff/RPC. Uncertain starts are never repeated.

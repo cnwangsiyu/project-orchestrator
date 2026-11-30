@@ -29,7 +29,10 @@ if (process.argv[1]?.endsWith('/route.mjs') && config.routeFailure) {
 }
 const flag = (name) => { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : null; };
 const model = flag('model')?.toLowerCase(), account = flag('account');
-const source = model === config.source && account === (config.sourceAccount ?? 'trae');
+const terminalHandoff = config.mode === 'size' || config.mode === 'quota';
+const source = model === config.source && account === (config.sourceAccount ?? 'trae')
+  && !(terminalHandoff && flag('reroute-hop-at'));
+const threadId = terminalHandoff && !source ? 'fresh-successor' : 'fixture';
 const fail = source || config.everyHop;
 globalThis.WebSocket = class {
   constructor() { setImmediate(() => this.onopen()); }
@@ -58,18 +61,23 @@ globalThis.WebSocket = class {
         turn.status='completed';turn.items.push({type:'agentMessage',text:'DONE original completed during queue choice'});
       }
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
-        : m.method === 'thread/start' ? { thread: { id: 'fixture' } }
+        : m.method === 'thread/start' ? { thread: { id: threadId } }
         : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { turns: [turn] } } : {};
       if (m.method==='thread/read' && this.readyDuringRead) { const notify=this.readyDuringRead;this.readyDuringRead=null;notify(); }
       this.onmessage({ data: JSON.stringify({ id: m.id, result }) });
       if (m.method !== 'turn/start') return;
       setTimeout(() => {
-        const notify = (method, params) => this.onmessage?.({ data: JSON.stringify({ method, params: { threadId: 'fixture', turnId: 'turn', ...params } }) });
+        const notify = (method, params) => this.onmessage?.({ data: JSON.stringify({ method, params: { threadId, turnId: 'turn', ...params } }) });
         if (!fail) {
           notify('thread/tokenUsage/updated', { context: { model } });
           notify('item/started', { item: { type: 'agentMessage' } });
           notify('turn/completed', { turn: { id: 'turn', status: config.childFails ? 'failed' : 'completed',
             items: [{ type: 'agentMessage', text: 'DONE automatic replacement completed' }] } }); return;
+        }
+        if (terminalHandoff) {
+          this.failed = true;
+          notify('turn/completed', { turn: { id: 'turn', status: 'failed', items: turn.items,
+            error: { message: config.error ?? 'exceeded request buffer limit' } } }); return;
         }
         if (config.mode === 'restriction' || config.mode === 'policy') {
           this.failed = true;

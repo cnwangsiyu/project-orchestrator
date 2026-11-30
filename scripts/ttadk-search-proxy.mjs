@@ -19,6 +19,8 @@
 // it and holds TTADK until the reset.
 // Connect latency to the gateway can exceed Node's 250 ms per-address happy-eyeballs attempt (2026-11-17: ~0.4-1 s
 // over the corporate VPN, dual-stack DNS), which made every upstream connect time out. Give each attempt 2 s.
+import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
+import { writeJson } from './lib/shared-file.mjs';
 import net from 'node:net';
 net.setDefaultAutoSelectFamilyAttemptTimeout(2000);
 import http from 'node:http';
@@ -34,12 +36,10 @@ const log = (line) => { if (typeof opt.log === 'string') try { fs.appendFileSync
 const quotaFile = typeof opt['quota-file'] === 'string' ? opt['quota-file']
   : typeof opt.log === 'string' ? opt.log.replace(/[^/]*$/, 'quota-limit.json') : null;
 const noteQuota = (text) => {
-  const m = /(Daily|Hourly) Limits exceeded\. Resets at (\d{4}-\d\d-\d\dT[\d:.]+Z?)/i.exec(text);
-  if (!m || !quotaFile) return;
-  const resetsAt = Date.parse(m[2]);
-  if (!Number.isFinite(resetsAt)) return;
-  try { fs.writeFileSync(quotaFile, JSON.stringify({ kind: m[1].toLowerCase(), resetsAt, seenAt: Date.now() })); } catch {}
-  log(`quota: ${m[1]} limit exceeded, resets at ${new Date(resetsAt).toISOString()}`);
+  const limit = quotaLimitRecord(quotaLimitMatch(text));
+  if (!limit || !quotaFile) return;
+  try { writeJson(quotaFile, limit); } catch {}
+  log(`quota: ${limit.kind} limit exceeded, resets at ${new Date(limit.resetsAt).toISOString()}`);
 };
 const HOP = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'transfer-encoding', 'keep-alive']);
 

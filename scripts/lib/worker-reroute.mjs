@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
+import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
 export const routeFlag = (args, key) => {
@@ -59,9 +60,9 @@ export const heldTaskResources = (args, name) => {
     || (project && r.project === project && r.task && [r.task, `${project}-${r.task}`].includes(name)));
   return hold ? `resource ${hold.id} is still held; exit the owning wrapper so it returns the hold before redispatch` : null;
 };
-const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn } = {}) => new Promise((resolve, reject) => {
+const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMessage } = {}) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, [...process.execArgv, script, ...args],
-    { cwd,stdio: capture ? ['ignore', 'pipe', 'inherit'] : ['ignore', 'inherit', 'inherit'] });
+    { cwd,stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit', ...(onMessage ? ['ipc'] : [])] });
   let stdout = '', signal = null;
   child.stdout?.on('data', (chunk) => { stdout += chunk; if (stdout.length > 4 * 2 ** 20) child.kill('SIGTERM'); });
   const forward = (s) => { signal = s; child.kill(s); };
@@ -71,13 +72,17 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn } = {}
   const timer = timeout ? setTimeout(() => forward('SIGTERM'), timeout) : null;
   const cleanup = () => { clearTimeout(timer); process.removeListener('SIGINT', onInt); process.removeListener('SIGTERM', onTerm); process.removeListener('SIGHUP', onHup); };
   if (onSpawn) child.once('spawn', onSpawn);
+  if (onMessage) child.on('message', onMessage);
   child.on('error', (e) => { cleanup(); reject(e); });
   child.on('close', (code, s) => { cleanup(); resolve({ code: code ?? ((s ?? signal) === 'SIGINT' ? 130 : (s ?? signal) === 'SIGHUP' ? 129 : 143), stdout }); });
 });
 
-// Automatic hops require no work; explicit owner choices may interrupt an idle queued mid-turn.
-export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, policy = false, onHandoff = () => {} }) => {
+// Queue hops require cancellation evidence. Terminal handoffs can carry completed work forward.
+export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, policy = false, claim,
+  onHandoff = () => {} }) => {
   const selection=opts.queueSelection;
+  const sizeHandoff = reason === 'thread-too-large';
+  const companyDenial = reason === 'ttadk-quota-exhausted';
   if (!args || !selection&&(routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
@@ -90,19 +95,26 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   let next = nextRouteArgs(args, from, depth, policy, alternative);
-  if (reason === 'provider-quota-denied') next = setRouteFlag(next, 'exclude-account',
+  if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
+  const usageLimit = companyDenial || reason === 'provider-quota-denied';
+  if (usageLimit) next = setRouteFlag(next, 'exclude-account',
     [...new Set([...(routeFlag(next, 'exclude-account') || '').split(',').filter(Boolean), from.account])].join(','));
   const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const taskDir = typeof routeFlag(args, 'task-dir') === 'string' ? routeFlag(args, 'task-dir')
     : path.join(path.resolve(opts.cwd ?? '.'), '.reroute', String(opts.name ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_'));
   next=setRouteFlag(next,'task-dir',taskDir);
-  const handover = `Previous attempt on ${from.model}@${from.account} ${reason === 'provider-quota-denied' ? 'ended at the provider usage limit; preserve its completed and uncommitted work' : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
+  const routeCommand = sizeHandoff ? freshThreadRoute(next, scripts, { argv: true })
+    : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial ? infraRouteArgs(next) : next)];
+  const [, routeScript, ...routeArgs] = routeCommand;
+  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${usageLimit ? 'ended at the provider usage limit; preserve its completed and uncommitted work' : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
+  const evidenceKind = sizeHandoff || usageLimit ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
-    reason, from, cancellationEvidenceId:`${reason === 'provider-quota-denied' ? 'provider-quota-denied' : 'cancelled-no-work'}:${randomUUID()}`, depth: depth + 1, routeArgs: next,
+    reason, from, cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
     alternative, status: 'routing', recovery: {
-      instructions: reason === 'provider-quota-denied' ? 'The previous turn ended at the provider usage limit. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt. Do not resume the exhausted turn.'
+      instructions: sizeHandoff ? 'Re-run the recorded route and launch a fresh thread with continuationPrompt. Verify work from the prior thread before redoing side effects.'
+        : usageLimit ? 'The previous turn ended at the provider usage limit. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt. Do not resume the exhausted turn.'
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
-      routeCommand: [process.execPath, path.join(scripts, 'route.mjs'), ...next, '--json'],
+      routeCommand: [...routeCommand, '--json'],
       continuationPrompt: handover, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
   if (selection?.midTurn) {
@@ -118,10 +130,14 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     if (current?.depth > state.depth && current.t >= state.t) return; // A followed child's later hop owns the recovery/deferral record.
     fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n'); fs.renameSync(temp, file);
   };
+  if (claim && !claim()) {
+    console.log('reroute-skipped: a handoff was already claimed or the source turn changed; reconcile the prior attempt before replacement');
+    return REROUTE_EXIT.stopped;
+  }
   let route;
   try {
     persist();
-    const routed = selection ? null : await runNode(path.join(scripts, 'route.mjs'), [...next, '--json'], { capture: true, timeout: 60000 });
+    const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000 });
     if (routed && routed.code !== 0) throw Object.assign(Error(`route exited ${routed.code}`), { exitCode: routed.code });
     route = selection ? selection.selectRoute() : JSON.parse(routed.stdout);
     if (!route || typeof route !== 'object' || Array.isArray(route) || typeof route.category !== 'string'
@@ -176,7 +192,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     from, to, reason, category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
   fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
   fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
-  onHandoff();
+  if (!sizeHandoff) onHandoff();
   console.log(`rerouted: ${from.model}@${from.account} (queued ${from.position ?? '?'}, waited ${Number(from.waitedMin ?? 0).toFixed(1)} min) → ${to.model}@${to.account}`);
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner};
@@ -199,7 +215,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     childArgs.push('--thread',from.threadId);
   }
   childArgs.push('--reroute-hop-at', String(record.t));
-  for (const key of ['owner', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
+  for (const key of ['owner', 'brief', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
     if (typeof opts[key] === 'string') {
       const i = childArgs.indexOf(`--${key}`);
       if (i >= 0) childArgs.splice(i, 2);
@@ -207,7 +223,12 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     }
   }
   state.status = 'following'; state.recovery.workerArgs = childArgs; persist();
-  const result = await runNode(path.join(scripts, 'codex-worker.mjs'), [...childArgs, handover], {onSpawn:selection?.onApplied});
+  const onMessage = sizeHandoff ? message => {
+    if (message?.kind !== 'reroute-successor' || typeof message.thread !== 'string' || state.successorThread) return;
+    state.successorThread = message.thread;
+    onHandoff({ successorThread: message.thread, successorAccount: to.account });
+  } : undefined;
+  const result = await runNode(path.join(scripts, 'codex-worker.mjs'), [...childArgs, handover], {onSpawn:selection?.onApplied,onMessage});
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.

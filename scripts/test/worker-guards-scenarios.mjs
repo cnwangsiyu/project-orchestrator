@@ -217,7 +217,7 @@ try {
     const file = path.join(dir, 'rollout-old-guard-thread.jsonl');
     fs.writeFileSync(file, ''); fs.truncateSync(file, 6 * 1024 * 1024);
     const route = ['implement', '--project', 'guards', '--name', 'large', '--impact', 'service', '--failure-kind', 'quality'];
-    let r = run(f, 'turn', {}, ['--route-args', JSON.stringify(route)]);
+    let r = run(f, 'turn', {}, ['--route-args', JSON.stringify(route), '--no-auto-handoff']);
     assert.equal(r.status, 9); assert.match(r.stderr, /fresh thread with a handoff brief/);
     assert.match(r.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/); assert.deepEqual(r.calls, []);
     assert.equal(r.events.at(-1).settled, true);
@@ -256,7 +256,7 @@ try {
       const route = ['implement', '--project', 'guards', '--name', 'buffer', '--impact', 'service', '--failure-kind', 'quality'];
       const error = cmd === 'start' ? { code: -4399, message: 'upstream rejected request' }
         : { message: 'exceeded request buffer limit while retrying upstream; model gpt-6.1-sol unavailable; 429 rate limit' };
-      const r = run(f, cmd, { failure: error, status: 'failed', hang: 'thread/read' }, ['--route-args', JSON.stringify(route), '--auto-reroute-depth', '2']);
+      const r = run(f, cmd, { failure: error, status: 'failed', hang: 'thread/read' }, ['--route-args', JSON.stringify(route), '--auto-reroute-depth', '2', '--no-auto-handoff']);
       assert.equal(r.status, 9, r.stderr + r.stdout);
       assert.match(r.stderr, /large-thread: guard-thread: provider request buffer exceeded on \d{4}-/);
       assert.match(r.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/);
@@ -273,7 +273,7 @@ try {
       assert.equal(r.events.at(-1).reason, 'thread-too-large');
       assert.equal(r.events.at(-1).phase, 'thread-size');
       assert.equal(r.events.at(-1).settled, true); assert.equal(r.events.at(-1).mayRun, false);
-      let next = run(f, 'turn');
+      let next = run(f, 'turn', {}, ['--no-auto-handoff']);
       assert.equal(next.status, 9, next.stderr + next.stdout); assert.deepEqual(next.calls, r.calls);
       assert.ok(next.stderr.includes(new Date(saved.requestBufferExceededAt).toISOString()));
       assert.match(next.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/);
@@ -281,11 +281,11 @@ try {
       assert.equal(next.status, 0, next.stderr + next.stdout);
       assert.equal(next.calls.filter(c => c.method === 'turn/start').length, 2);
       assert.equal(JSON.parse(fs.readFileSync(launch, 'utf8')).requestBufferExceededAt, saved.requestBufferExceededAt);
-      next = run(f, 'turn', { failure: error }, ['--force-large']);
+      next = run(f, 'turn', { failure: error }, ['--force-large', '--no-auto-handoff']);
       assert.equal(next.status, 9, next.stderr + next.stdout);
       assert.equal(JSON.parse(fs.readFileSync(launch, 'utf8')).requestBufferExceededAt, saved.requestBufferExceededAt);
       const afterForce = next.calls;
-      next = run(f, 'turn', {}, ['--max-rollout-mb', '100', '--max-input-tokens', '100000000']);
+      next = run(f, 'turn', {}, ['--no-auto-handoff', '--max-rollout-mb', '100', '--max-input-tokens', '100000000']);
       assert.equal(next.status, 9); assert.deepEqual(next.calls, afterForce, 'larger local limits cannot bypass the provider marker');
       next = run(f, 'turn', { thread: 'fresh-thread' }, ['--thread', 'fresh-thread']);
       assert.equal(next.status, 0, next.stderr + next.stdout);
@@ -298,12 +298,12 @@ try {
     check(`BC-75 ${cmd} RPC buffer failure at ${method} stops before retry/reroute`, () => {
       const f = fixture(`request-buffer-rpc-${cmd}-${method.replace('/', '-')}`, 'ttadk');
       const r = run(f, cmd, { rpcFailure: method, rpcError: { code: -4399, message: 'upstream rejected request' } },
-        ['--route-args', JSON.stringify(['implement', '--impact', 'service']), '--auto-reroute-depth', '2']);
+        ['--route-args', JSON.stringify(['implement', '--impact', 'service']), '--auto-reroute-depth', '2', '--no-auto-handoff']);
       assert.equal(r.status, 9, r.stderr + r.stdout); assert.match(r.stderr, /large-thread: guard-thread: provider request buffer exceeded/);
       assert.equal(r.calls.filter(c => c.method === 'turn/start').length, method === 'turn/start' ? 1 : 0);
       assert.ok(Number.isFinite(JSON.parse(fs.readFileSync(path.join(f.dir, 'worker-launches/fixture/guard-thread.json'), 'utf8')).requestBufferExceededAt));
       assert.equal(r.events.at(-1).phase, 'thread-size');
-      const next = run(f, 'turn'); assert.equal(next.status, 9); assert.deepEqual(next.calls, r.calls);
+      const next = run(f, 'turn', {}, ['--no-auto-handoff']); assert.equal(next.status, 9); assert.deepEqual(next.calls, r.calls);
       assert.match(next.stderr, /'implement' '--impact' 'service' '--failure-kind' 'infra'/);
     });
   }

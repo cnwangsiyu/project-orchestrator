@@ -21,16 +21,18 @@ const run = (label, config = {}, flags = [], options = {}) => {
   if (options.staleRecovery) fs.writeFileSync(path.join(task, 'reroute.json'),
     JSON.stringify({ t: now - min, depth: 2, status: 'deferred', from: { threadId: 'old-attempt' } }));
   const source = options.source ?? SOL;
+  const ttName = options.ttName ?? 'ttadk';
+  const sourceAccount = options.ttName ?? 'trae';
   const ttHome = path.join(home, 'tt'); fs.mkdirSync(ttHome);
   fs.writeFileSync(profiles, JSON.stringify({ trae: { kind: 'trae', home: traeHome, hub: 'ws://127.0.0.1:1' },
     ...(config.everyHop || options.peerReady ? { peer:{kind:'trae',home:ttHome,hub:'ws://127.0.0.1:1'} } : {}),
-    ...(options.companyReviews || options.canonical ? { ttadk: { kind: 'ttadk', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
+    ...(options.companyReviews || options.canonical || options.ttName ? { [ttName]: { kind: 'ttadk', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
     ...(options.authGuard ? { main: { home: path.join(home, 'personal'), hub: 'ws://127.0.0.1:1',
       id: 'public-main-id', email: 'cached@example.com', plan: 'prolite' } } : {}) }));
   const models = options.noModels ? [] : options.defer ? [SOL, ASTRA] : [SOL, ASTRA, 'gpt-5.6-sol', 'gpt-5.6-terra', 'deepseek-v4.1-flash'];
   const tr = { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, windows: [], models,
     quota: { sampledAt: now, daily: options.canonical ? { [SOL]: { depleted: true }, [ASTRA]: { depleted: true } } : {} }, load: {} };
-  const tt = { name: 'ttadk', kind: 'ttadk', home: ttHome, models: options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical ? [SOL] : [],
+  const tt = { name: ttName, kind: 'ttadk', home: ttHome, models: options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical || options.ttName ? [SOL] : [],
     healthy: !!(options.companyReviews || options.ttReady), live: true, reason: options.companyReviews || options.ttReady ? null : 'its daily token quota is used up',
     windows: [], usage: { used: options.companyReviews || options.ttReady ? 10 : 100, limit: 100, resetsAt: now + 5 * min } };
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
@@ -50,7 +52,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   fs.writeFileSync(path.join(bin, 'traecli'), '#!/bin/sh\nprintf \'Not logged in\\n\'\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache,
     ROUTE_LOG_FILE: log, RULES_SHARED: dir, PERSONAL_FALLBACK_FILE: path.join(dir, 'fallback-off.json'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(dir, 'rotation'),
-    REROUTE_FIXTURE: JSON.stringify({ source, rpc, ...(options.authGuard ? { authGuard: guard } : {}), ...config }),
+    REROUTE_FIXTURE: JSON.stringify({ sourceAccount, source, rpc, ...(options.authGuard ? { authGuard: guard } : {}), ...config }),
     ...(options.authGuard ? { NODE_OPTIONS: `--import=${transport}` } : {}) };
   fs.writeFileSync(env.PERSONAL_FALLBACK_FILE, '{"enabled":false}');
   // The accepted Sol attempt sets a real quality floor. A hard task can move to
@@ -58,22 +60,45 @@ const run = (label, config = {}, flags = [], options = {}) => {
   let routeArgs = ['implement-hard', '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
     '--failures', '0', '--exclude-account', 'main,b', ...flags];
   if (options.template) for (const key of ['cwd', 'task-dir']) routeArgs = setRouteFlag(routeArgs, key, null);
-  const r = spawnSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', 'trae',
-    'start', '--cwd', dir, '--model', source, '--effort', 'high', '--sandbox', 'workspace-write', '--name', label,
+  const priorFinal = options.turn && path.join(task, 'final.md');
+  const brief = path.join(dir, 'original', 'brief.md');
+  const fixtureValue = 'fixture-value-to-mask';
+  if (options.turn) {
+    const launchDir = path.join(dir, 'worker-launches', sourceAccount);
+    fs.mkdirSync(launchDir, { recursive: true });
+    fs.writeFileSync(path.join(launchDir, 'fixture.json'), JSON.stringify({ account: sourceAccount, thread: 'fixture',
+      defaults: { brief, ...(!options.noRouteArgs && { 'route-args': JSON.stringify(routeArgs) }) } }));
+    fs.writeFileSync(priorFinal, 'Completed the first step.\npassword=' + fixtureValue + '\n' + 'x'.repeat(6100) + '\nOmitted tail');
+    if (options.turn === 'guard') {
+      const rolloutDir = path.join(traeHome, 'sessions', '2026', '11', '29');
+      fs.mkdirSync(rolloutDir, { recursive: true });
+      const rollout = path.join(rolloutDir, 'rollout-large-fixture.jsonl');
+      fs.writeFileSync(rollout, ''); fs.truncateSync(rollout, 6 * 1024 * 1024);
+    }
+  }
+  const command = ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', sourceAccount,
+    ...(options.turn ? ['turn', '--thread', 'fixture'] : ['start']), '--cwd', dir, '--model', source,
+    '--effort', 'high', '--sandbox', 'workspace-write', '--name', label,
     '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7',
-    '--route-args', JSON.stringify(routeArgs), '--auto-reroute-depth', String(options.depth ?? 0), '--queue-patience-min', String(options.patience ?? 5),
+    ...(!options.turn ? ['--route-args', JSON.stringify(routeArgs)] : []),
+    '--auto-reroute-depth', String(options.depth ?? 0), '--queue-patience-min', String(options.patience ?? 5),
     ...(options.stallMin === undefined ? [] : ['--stall-min', String(options.stallMin)]),
     ...(options.altStart === undefined ? [] : ['--queue-alt-start-min', String(options.altStart)]),
     ...(options.canonical ? ['--queue-alternative', JSON.stringify({ model: SOL, account: 'ttadk', basis: 'reset',
       startDelayMin: 5, routeArgs: [...routeArgs, '--exclude-lane', `trae:${SOL}`] })] : []),
     '--log', path.join(task, 'worker.jsonl'), '--out', path.join(task, 'final.md'),
     ...(options.requireModel ? ['--require-model'] : []),
-    ...(options.workerBackground ? ['--background'] : []), 'Read brief.md and follow it.'],
-  { env, encoding: 'utf8', timeout: 15000 });
+    ...(options.workerBackground ? ['--background'] : []),
+    ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
+    options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.'];
+  const childOptions = { env, encoding: 'utf8', timeout: 15000 };
+  const r = spawnSync(process.execPath, command, childOptions);
   assert.equal(r.error, undefined, `${label}: ${r.error?.message}`);
   const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
-  const calls = fs.readFileSync(rpc, 'utf8').trim().split('\n').map(JSON.parse);
-  return { ...r, rows, calls, task, dir, env, routeArgs, guard, profiles, cache };
+  const readCalls = () => fs.existsSync(rpc) ? fs.readFileSync(rpc, 'utf8').trim().split('\n').map(JSON.parse) : [];
+  const calls = readCalls();
+  const repeat = () => ({ ...spawnSync(process.execPath, command, childOptions), calls: readCalls() });
+  return { ...r, rows, calls, task, dir, env, routeArgs, guard, profiles, cache, ttHome, brief, fixtureValue, repeat };
 };
 try {
   const args = ['review', '--security', '--defensive', '--failures', '2', '--exclude-model', 'gemini', '--exclude-account', 'b', '--sandbox', 'read-only'];
@@ -90,6 +115,69 @@ try {
   const hop = hopped.rows.find((r) => r.kind === 'reroute'); assert.ok(hop.automatic); assert.equal(hop.from.model, SOL);
   assert.ok(hopped.rows.some((r) => r.kind === 'launch' && r.model === hop.to.model));
   const events = (r) => fs.readFileSync(path.join(r.dir, 'worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const recovery = r => JSON.parse(fs.readFileSync(path.join(r.task, 'reroute.json'), 'utf8'));
+  for (const [kind, ttName] of [['daily', 'ttadk'], ['hourly', 'gateway']]) {
+    const resetsAt = new Date(now + 60 * min).toISOString();
+    const r = run('quota-' + kind, { mode: 'quota', readWork: true,
+      error: '403 Forbidden: quota exceeded: ' + kind + ' Limits exceeded. Resets at ' + resetsAt },
+      ['--failure-kind', 'quality'], { ttName, ttReady: true });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /quota-exhausted:/);
+    const limit = JSON.parse(fs.readFileSync(path.join(r.ttHome, 'quota-limit.json'), 'utf8'));
+    assert.deepEqual(limit, { kind, resetsAt: Date.parse(resetsAt), seenAt: limit.seenAt });
+    assert.ok(limit.seenAt >= now);
+    const state = recovery(r);
+    assert.equal(state.reason, 'ttadk-quota-exhausted');
+    assert.equal(state.from.workStarted, true);
+    assert.equal(routeFlag(state.routeArgs, 'exclude-account'), 'main,b,' + ttName);
+    assert.equal(routeFlag(state.routeArgs, 'failure-kind'), 'infra');
+    assert.equal(state.route.pick.account, 'trae');
+    assert.match(state.recovery.continuationPrompt, /preserve its completed and uncommitted work/);
+    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, 2);
+    assert.equal(r.calls.filter(c => c.method === 'turn/interrupt').length, 0);
+    console.log('ok   ' + kind + ' TTADK quota persists and hands off a worked turn');
+  }
+  const quotaUnconfirmed = run('quota-unconfirmed', { mode: 'quota', readStatus: 'inProgress',
+    error: 'Daily Limits exceeded. Resets at ' + new Date(now + 60 * min).toISOString() }, [], { ttName: 'ttadk' });
+  assert.equal(quotaUnconfirmed.status, 1, quotaUnconfirmed.stderr + quotaUnconfirmed.stdout);
+  assert.ok(fs.existsSync(path.join(quotaUnconfirmed.ttHome, 'quota-limit.json')));
+  assert.match(quotaUnconfirmed.stdout, /terminal state is unconfirmed/);
+  assert.equal(quotaUnconfirmed.calls.filter(c => c.method === 'turn/start').length, 1);
+  assert.ok(!fs.existsSync(path.join(quotaUnconfirmed.task, 'reroute.json')));
+  console.log('ok   TTADK quota updates routing even when the source cannot be replaced safely');
+  for (const turn of ['guard', 'provider']) {
+    const r = run('size-' + turn, { mode: 'size' }, ['--failure-kind=quality'], { turn });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const successor = r.calls.find(c => c.method === 'turn/start' && c.params.threadId === 'fresh-successor');
+    const prompt = successor.params.input[0].text;
+    assert.ok(prompt.includes(r.brief));
+    assert.match(prompt, /Prior thread: fixture/);
+    assert.match(prompt, /Completed the first step/);
+    assert.match(prompt, /Prior final truncated/);
+    assert.ok(!prompt.includes(r.fixtureValue) && !prompt.includes('Omitted tail'));
+    assert.match(prompt, /Verify the result of the first step/);
+    assert.match(prompt, /Verify what the prior thread already did before redoing side effects/);
+    assert.equal(routeFlag(recovery(r).routeArgs, 'failure-kind'), 'infra');
+    const handoff = events(r).find(row => row.event === 're-routed');
+    assert.deepEqual([handoff.reason, handoff.thread, handoff.successorThread], ['thread-too-large', 'fixture', 'fresh-successor']);
+    assert.match(handoff.finalLine, /thread-too-large.*successor thread=fresh-successor/);
+    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, turn === 'guard' ? 1 : 2);
+    assert.ok(!r.calls.some(c => c.method === 'thread/read' && c.params.threadId === 'fixture' && c.params.includeTurns));
+    const repeated = r.repeat();
+    assert.equal(repeated.status, 7, repeated.stderr + repeated.stdout);
+    assert.match(repeated.stdout, /already claimed/);
+    assert.deepEqual(repeated.calls, r.calls);
+    console.log('ok   ' + turn + ' size refusal routes a masked, bounded handoff and starts one successor');
+  }
+  for (const flags of [{ noAutoHandoff: true }, { noRouteArgs: true }, { workerBackground: true }]) {
+    const r = run('size-' + Object.keys(flags)[0], { mode: 'size' }, [], { turn: 'guard', ...flags });
+    assert.equal(r.status, 9, r.stderr + r.stdout);
+    assert.deepEqual(r.calls, []);
+    assert.equal(events(r).at(-1).event, 'needs-user');
+    if (flags.noRouteArgs) assert.match(r.stderr, /No saved --route-args/);
+    assert.ok(!fs.existsSync(path.join(r.task, 'reroute.json')));
+  }
+  console.log('ok   size refusal stays manual after opt-out, without route args, or in background');
   assert.ok(events(hopped).some((row) => row.event === 're-routed'));
   assert.ok(events(hopped).some((row) => row.event === 'finished'));
   assert.ok(events(hopped).every((row) => row.owner === 'c2987dae-1fac-5a84-a312-a29117f1b8c7'), 'automatic hops inherit the launcher owner');
