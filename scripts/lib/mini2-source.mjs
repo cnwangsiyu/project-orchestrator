@@ -55,30 +55,37 @@ const dataRules = [
   ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
 ];
 
-export function checkSourceContent(name, bytes) {
+function scanSourceText(name, text, active, base64) {
+  const refuse = id => { throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')'); };
+  for (const [id, pattern] of active) if (pattern.test(text)) refuse(id);
+  if (base64) for (const [encoded] of text.matchAll(/[A-Za-z0-9+/]{36,}={0,2}/g)) {
+    for (let offset = 0; offset < 4; offset++) {
+      if (privateKeyBlock.test(Buffer.from(encoded.slice(offset), 'base64').toString('latin1'))) refuse('base64-private-key-block');
+    }
+  }
+}
+
+const snapshotRules = [...contentRules, ...dataRules];
+
+export function checkSnapshotBinaryText(name, text, base64) {
+  scanSourceText(name, text, snapshotRules, base64);
+}
+
+export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
   const refuse = id => { throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')'); };
   const sample = bytes.subarray(0, 8192);
   let nuls = 0;
   for (const byte of sample) if (byte === 0) nuls++;
-  // Binary blobs (models, images): only key blocks are meaningful; random bytes would trip text heuristics.
+  // The Git gate uses its existing binary and source exceptions. Snapshots scan both rule sets.
   const binary = nuls > 0;
-  const rules = binary ? [contentRules[0]] : sourceExtension.test(path.posix.basename(name)) ? contentRules : [...contentRules, ...dataRules];
-  const scan = (text, active, base64 = true) => {
-    for (const [id, pattern] of active) if (pattern.test(text)) refuse(id);
-    if (base64) for (const [encoded] of text.matchAll(/[A-Za-z0-9+/]{36,}={0,2}/g)) {
-      for (let offset = 0; offset < 4; offset++) {
-        if (privateKeyBlock.test(Buffer.from(encoded.slice(offset), 'base64').toString('latin1'))) refuse('base64-private-key-block');
-      }
-    }
-  };
-  scan(bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary);
+  const rules = snapshot ? snapshotRules : binary ? [contentRules[0]] : sourceExtension.test(path.posix.basename(name)) ? contentRules : [...contentRules, ...dataRules];
+  scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary);
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
     if (name.split('/').some(part => sensitiveName.test(part))) refuse('binary-sensitive-name');
-    const all = [...contentRules, ...dataRules];
-    scan(bytes.toString('utf16le'), all);
-    if (bytes.length > 1) scan(Buffer.from(bytes.subarray(1)).toString('utf16le'), all);
+    scanSourceText(name, bytes.toString('utf16le'), snapshotRules, true);
+    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), snapshotRules, true);
   }
 }
 
@@ -91,7 +98,7 @@ function checkSymlinkName(name) {
     throw symlinkRefused(name, 'npm configuration must be a regular file');
 }
 
-function checkSymlinkTarget(name, bytes) {
+export function checkSymlinkTarget(name, bytes) {
   checkSymlinkName(name);
   const target = bytes.toString('utf8');
   if (!target || !Buffer.from(target).equals(bytes) || /[\p{Cc}\\]/u.test(target))
@@ -114,7 +121,7 @@ function checkResolvedTarget(name, resolved) {
 // Keep aliases in the lookup so a later ".." uses the linked directory.
 const lookupPath = name => name.normalize('NFD').toLowerCase();
 
-function checkSymlinkTree(links) {
+export function checkSymlinkTree(links) {
   const aliases = new Map();
   for (const [name, target] of links) {
     const alias = lookupPath(name);

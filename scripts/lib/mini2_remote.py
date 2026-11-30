@@ -17,6 +17,7 @@ import shutil
 import signal
 import shlex
 import stat
+import socket
 import subprocess
 import sys
 import time
@@ -29,6 +30,43 @@ if "remove_owned_tree" not in globals():
     _tree_module = importlib.util.module_from_spec(_tree_spec)
     _tree_spec.loader.exec_module(_tree_module)
     remove_owned_tree = _tree_module.remove_owned_tree
+
+if "unpack_snapshot" not in globals():
+    import importlib.util
+    _snapshot_spec = importlib.util.spec_from_file_location("mini2_snapshot", Path(__file__).with_name("mini2_snapshot.py"))
+    _snapshot_module = importlib.util.module_from_spec(_snapshot_spec)
+    _snapshot_spec.loader.exec_module(_snapshot_module)
+    unpack_snapshot = _snapshot_module.unpack_snapshot
+
+OFFLINE_PROFILE = "(version 1)(allow default)(deny network*)(allow network* (local unix-socket) (remote unix-socket))"
+OFFLINE_SANDBOX = ["/usr/bin/sandbox-exec", "-p", OFFLINE_PROFILE]
+
+
+def verify_offline():
+    # Use a live TCP listener so a connection failure can only pass on an explicit
+    # permission error. No traffic leaves this host, even without the sandbox.
+    probe = '''
+import errno, socket, sys
+with socket.socket() as sock:
+    sock.settimeout(2)
+    try:
+        sock.connect(("127.0.0.1", int(sys.argv[1])))
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EACCES):
+            sys.exit(0)
+        raise
+sys.exit(1)
+'''
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with socket.create_connection(listener.getsockname(), timeout=2):
+            pass
+        result = subprocess.run(
+            [*OFFLINE_SANDBOX, "/usr/bin/python3", "-B", "-c", probe, str(listener.getsockname()[1])],
+            capture_output=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError("mini2 offline network denial probe failed")
 
 GIB = 1024 ** 3
 ROOT = Path.home() / "mac-build-runner"
@@ -290,19 +328,29 @@ def receive(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
     if data["file"] not in intent["uploads"]: raise RuntimeError("unknown upload")
+    offline = intent.get("snapshot")
+    expected_size = None
+    if offline:
+        expected_size = {"snapshot.json": offline["manifestBytes"], "snapshot.tar": offline["tarBytes"]}[data["file"]]
     disk_gate(data["diskGiB"],launch_limits(data)["diskFloorGiB"])
     file = run / data["file"]
     digest = hashlib.sha256()
+    received = 0
     with file.open("xb") as out:
         while block := sys.stdin.buffer.read(1024*1024):
+            received += len(block)
+            if expected_size is not None and received > expected_size:
+                raise RuntimeError("snapshot upload exceeds expected size")
             out.write(block)
             digest.update(block)
+    if expected_size is not None and received != expected_size:
+        raise RuntimeError("snapshot upload size mismatch")
     if digest.hexdigest() != intent["uploads"][data["file"]]: raise RuntimeError("upload digest mismatch")
     print("received")
 
 
 
-def isolation(run, cores):
+def isolation(run, cores, offline=False):
     """All writable compiler caches and default outputs are per run UUID."""
     jobs = str(max(1,math.floor(cores)))
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
@@ -329,6 +377,11 @@ if [[ "$passthrough" == 1 || ( "$list" == 1 && "$scheme" == 0 ) ]]; then
 fi
 exec /usr/bin/xcodebuild "$@" -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$MINI2_JOBS" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"
 ''')
+    if offline:
+        # Append the settings to the real build invocation, after user arguments.
+        wrapper.write_text(wrapper.read_text().rstrip() +
+                           " CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="
+                           " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=\n")
     wrapper.chmod(0o700)
     return dict(MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
                 CCACHE_DIR=str(paths["cache"]),CCACHE_BASEDIR=str(run/"work"),
@@ -421,9 +474,21 @@ def execute_owned(data):
     intent = json.loads((run / "intent.json").read_text())
     if intent != data: raise RuntimeError("launch intent mismatch")
     if (run/"launched").exists(): raise RuntimeError("launch replay")
-    sample = disk_gate(data["diskGiB"],launch_limits(data)["diskFloorGiB"])
+    snapshot = data.get("snapshot")
+    disk = data["diskGiB"]
+    if snapshot:
+        uploaded = snapshot["tarBytes"] + snapshot["manifestBytes"]
+        if (uploaded + snapshot["bytes"]) / GIB >= disk:
+            raise RuntimeError("mini2 snapshot exceeds reserved disk space")
+        disk -= uploaded / GIB
+    sample = disk_gate(disk, launch_limits(data)["diskFloorGiB"])
     launch_gate(sample,data)
-    workspace = checkout_source(run, data)
+    if snapshot:
+        verify_offline()
+        workspace = unpack_snapshot(run, snapshot)
+        print(f"Verified relocated snapshot: {snapshot['entryCount']} entries; network probe denied", flush=True)
+    else:
+        workspace = checkout_source(run, data)
     captured_at_usec = time.time_ns()//1000
     before = processes()
     # Original parents of already-existing processes also predate this run.
@@ -444,15 +509,18 @@ def execute_owned(data):
     failure = None
     errors = []
     peak_tree_rss = 0
-    task_env = isolation(run,data.get("cores",4))
+    task_env = isolation(run,data.get("cores",4),offline=True) if snapshot else isolation(run,data.get("cores",4))
     # The account's toolchain setup may define cache/parallelism defaults. Task
     # values win after setup, including in the inherited child environment.
     launch = ('read -r ready && . "$HOME/.mini2-env.sh" && export '
               + ' '.join(name+'='+shlex.quote(value) for name,value in task_env.items())
-              + ' HOME="$MINI2_TASK_HOME" PATH="$MINI2_TASK_BIN:$PATH" && exec /bin/bash -e -c "$1"')
+              + ' HOME="$MINI2_TASK_HOME" PATH="$MINI2_TASK_BIN:$PATH" && exec "$@"')
+    shell = ["/bin/bash", "-e", "-c", data["command"]]
+    if snapshot:
+        shell = [*OFFLINE_SANDBOX, *shell]
     with (run/"build.log").open("xb") as log:
         (run/"launched").touch(exist_ok=False)
-        child = subprocess.Popen(["/bin/bash", "-c", launch, "mini2", data["command"]],
+        child = subprocess.Popen(["/bin/bash", "-c", launch, "mini2", *shell],
                                  cwd=workspace, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                  env={**os.environ, **task_env})
         leader = identity(child.pid)
@@ -502,12 +570,16 @@ def execute_owned(data):
     elif remaining and not failure: failure = "new-surviving-processes"
     atomic(run/"tracked.json", list(tracked.values()))
     atomic(run/"ownership.json",ownership)
-    receipt = dict(runId=data["runId"], commit=data["commit"], boot=boot, exit=124 if timed_out else 143 if cancelled else code,
+    receipt = dict(runId=data["runId"], boot=boot, exit=124 if timed_out else 143 if cancelled else code,
                    wallSec=time.monotonic()-start, cleanupReady=not failure, failure=failure,
                    cancelled=cancelled, timedOut=timed_out, samples=samples, evidenceErrors=errors,
                    remaining=describe_survivors(remaining.values()),
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    if snapshot:
+        receipt.update(snapshot=snapshot, offline=True)
+    else:
+        receipt["commit"] = data["commit"]
     atomic(run/"receipt.json", receipt)
     print(json.dumps(receipt))
 
@@ -540,6 +612,8 @@ def collect(data):
         # Check the complete bundle on mini2, where unlisted files are visible.
         if file.name == "Info.plist" and file.parent.suffix == ".app":
             item["unsignedApp"] = app_is_unsigned(file.parent)
+            if receipt.get("snapshot") and not item["unsignedApp"]:
+                raise RuntimeError("signed app refused: " + json.dumps(relative))
         artifacts.append(item)
     atomic(run/"artifacts.json", artifacts)
     print(json.dumps(dict(receipt=receipt, artifacts=artifacts)))

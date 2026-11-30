@@ -10,6 +10,8 @@ import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, assertMaskTarget, checkedMaskPath, scopeForDirectory } from './lib/masking-scope.mjs';
 import { checkAllowlist, checkWorktree, checkUploads } from './lib/mini2-source.mjs';
 
+import { prepareSnapshot, snapshotPin } from './lib/mini2-snapshot.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -30,7 +32,7 @@ export async function squashSnapshot(source, state) {
   return commit;
 }
 
-export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_remote.py']
+export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_remote.py']
   .map(file => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 const control = path.join(here, 'res/mini2_control.py');
 const write = (file, value) => {
@@ -81,19 +83,28 @@ export async function refresh({ observeLink=true }={}) {
 }
 
 export function args(argv) {
-  const opts = { ref: 'HEAD', profile: '', timeout: 10, claimTimeout: 0, artifacts: [], need:'cmake-native' };
+  const opts = { profile: '', timeout: 10, claimTimeout: 0, artifacts: [], need:'cmake-native' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
-    if (!['--repo', '--ref', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
+    if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
     if (arg === '--artifact' && /[*?[\]{}]/.test(value)) throw Error('--artifact takes an exact relative path, not a glob: ' + JSON.stringify(value));
     if (arg === '--artifact') opts.artifacts.push(value);
     else opts[arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
   }
-  for (const required of ['repo', 'project', 'task', 'by', 'command', 'allowlist']) if (!opts[required]) throw Error('--' + required + ' required');
+  for (const required of ['project', 'task', 'by', 'command']) if (!opts[required]) throw Error('--' + required + ' required');
+  if (opts.snapshot || opts.snapshotSha256) {
+    if (opts.repo || opts.ref || opts.allowlist) throw Error('--snapshot is exclusive with --repo, --ref and --allowlist');
+    if (!opts.snapshot || !snapshotPin.test(opts.snapshotSha256 ?? '')) {
+      throw Error('--snapshot and --snapshot-sha256 (64 lowercase hex digits) are required together');
+    }
+  } else {
+    for (const required of ['repo', 'allowlist']) if (!opts[required]) throw Error('--' + required + ' required');
+    opts.ref ??= 'HEAD';
+  }
   if (/(?:^|[\s"'])\/[^\s"']*\bxcodebuild\b/.test(opts.command) || /-derivedDataPath\b/.test(opts.command)) {
     throw Error('Xcode commands must use the task xcodebuild wrapper through PATH');
   }
@@ -101,7 +112,8 @@ export function args(argv) {
   for (const field of ['timeout', 'diskGiB', ...['cores','memGib'].filter(name=>opts[name]!==undefined)]) if (!Number.isFinite(+opts[field]) || +opts[field] <= 0) throw Error('invalid ' + field);
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
   if (!Number.isFinite(+opts.claimTimeout) || +opts.claimTimeout<0 || +opts.claimTimeout>120) throw Error('invalid claim timeout');
-  opts.repo = fs.realpathSync(opts.repo); if (opts.out) opts.out = path.resolve(opts.out);
+  if (opts.repo) opts.repo = fs.realpathSync(opts.repo);
+  if (opts.out) opts.out = path.resolve(opts.out);
   return opts;
 }
 
@@ -112,7 +124,7 @@ export async function main(argv) {
     return reconcileRun(candidate.out,candidate.by,{candidate});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs --repo PATH --allowlist JSON --project NAME --task NAME --by HOLDER --out DIR [--ref worktree] [--artifact FILE] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
@@ -133,40 +145,51 @@ export async function main(argv) {
   const evidence = { runId, at: new Date().toISOString(), host: 'Bytedances-Mac-mini.local' };
   const operation = (name, data, options={}) => remote(name,data,{maskScope,errorFile:path.join(opts.out,'operation-error.log'),...options});
   try {
-    // Reject forbidden paths before reading or packaging source.
-    const git=async arguments_ => {
-      const result=await execute('git',['-C',opts.repo,...arguments_],{state});
-      if(result.code) throw Error('mini2 source inventory failed');
-      return result.stdout;
-    };
-    const commit=(await git(['rev-parse','--verify','--end-of-options',`${opts.ref==='worktree'?'HEAD':opts.ref}^{commit}`])).trim();
-    const entries=(await git(['ls-tree','-rz','--full-tree',commit])).split('\0').filter(Boolean).map(line=>{
-      const tab=line.indexOf('\t'); return {name:line.slice(tab+1),mode:line.slice(0,6)};
-    });
-    // mini2 receives a parentless snapshot of this tree (below), never the repository history.
-    const history=[];
-    const untracked=opts.ref==='worktree'?(await git(['ls-files','--others','--exclude-standard','-z'])).split('\0').filter(Boolean):[];
-    const allowed=JSON.parse(fs.readFileSync(opts.allowlist,'utf8'));
-    checkAllowlist(allowed,entries,history,untracked);
-    if (opts.ref==='worktree') {
-      const index=(await git(['ls-files','--stage','-z'])).split('\0').filter(Boolean).map(line=>{
+    let uploads, snapshotCommit;
+    if (opts.snapshot) {
+      const staged = await prepareSnapshot(opts, temp, execute, state);
+      evidence.snapshot = staged.evidence;
+      evidence.uploads = staged.uploadList;
+      if (+opts.diskGiB <= staged.stagingDiskGiB) {
+        throw Error(`mini2 snapshot needs more than ${staged.stagingDiskGiB.toFixed(2)} GiB for staging; include build output in --disk-gib`);
+      }
+      uploads = staged.uploads;
+    } else {
+      // Reject forbidden paths before reading or packaging source.
+      const git=async arguments_ => {
+        const result=await execute('git',['-C',opts.repo,...arguments_],{state});
+        if(result.code) throw Error('mini2 source inventory failed');
+        return result.stdout;
+      };
+      const commit=(await git(['rev-parse','--verify','--end-of-options',`${opts.ref==='worktree'?'HEAD':opts.ref}^{commit}`])).trim();
+      const entries=(await git(['ls-tree','-rz','--full-tree',commit])).split('\0').filter(Boolean).map(line=>{
         const tab=line.indexOf('\t'); return {name:line.slice(tab+1),mode:line.slice(0,6)};
       });
-      const changed=(await git(['diff','--name-only','-z','--no-ext-diff','--no-textconv','HEAD'])).split('\0').filter(Boolean);
-      checkAllowlist(allowed,index,changed);
-      checkWorktree(opts.repo,[...new Set([...index.map(row=>row.name),...changed])]);
+      // mini2 receives a parentless snapshot of this tree (below), never the repository history.
+      const history=[];
+      const untracked=opts.ref==='worktree'?(await git(['ls-files','--others','--exclude-standard','-z'])).split('\0').filter(Boolean):[];
+      const allowed=JSON.parse(fs.readFileSync(opts.allowlist,'utf8'));
+      checkAllowlist(allowed,entries,history,untracked);
+      if (opts.ref==='worktree') {
+        const index=(await git(['ls-files','--stage','-z'])).split('\0').filter(Boolean).map(line=>{
+          const tab=line.indexOf('\t'); return {name:line.slice(tab+1),mode:line.slice(0,6)};
+        });
+        const changed=(await git(['diff','--name-only','-z','--no-ext-diff','--no-textconv','HEAD'])).split('\0').filter(Boolean);
+        checkAllowlist(allowed,index,changed);
+        checkWorktree(opts.repo,[...new Set([...index.map(row=>row.name),...changed])]);
+      }
+      // The mini2 upload check below validates symlink targets in the finished payload.
+      const source = await snapshot({ ...opts, mini2Source: true }, temp, state);
+      if (source.extra || source.modules.length) throw Error('Darwin qualification supports tracked source and tracked worktree patches only');
+      snapshotCommit = await squashSnapshot(source, state);
+      const bundle = await makeBundle(source, [], state);
+      // An empty patch makes the remote `git apply` exit 128 before launch (VAK W1081/W1142); send none.
+      const patchFile = source.patchFile && fs.statSync(source.patchFile).size ? source.patchFile : undefined;
+      uploads = { 'source.bundle': bundle, ...(patchFile ? { 'worktree.patch': patchFile } : {}) };
+      await checkUploads({ allowed, bundle, patchFile, commit: snapshotCommit, temp, execute, state });
+      evidence.commit = snapshotCommit; evidence.sourceCommit = source.commit;
+      evidence.uploads = Object.fromEntries(Object.entries(uploads).map(([name,file]) => [name, { bytes: fs.statSync(file).size, sha256: digest(file) }]));
     }
-    // The mini2 upload check below validates symlink targets in the finished payload.
-    const source = await snapshot({ ...opts, mini2Source: true }, temp, state);
-    if (source.extra || source.modules.length) throw Error('Darwin qualification supports tracked source and tracked worktree patches only');
-    const snapshotCommit = await squashSnapshot(source, state);
-    const bundle = await makeBundle(source, [], state);
-    // An empty patch makes the remote `git apply` exit 128 before launch (VAK W1081/W1142); send none.
-    const patchFile = source.patchFile && fs.statSync(source.patchFile).size ? source.patchFile : undefined;
-    const uploads = { 'source.bundle': bundle, ...(patchFile ? { 'worktree.patch': patchFile } : {}) };
-    await checkUploads({ allowed, bundle, patchFile, commit: snapshotCommit, temp, execute, state });
-    evidence.commit = snapshotCommit; evidence.sourceCommit = source.commit;
-    evidence.uploads = Object.fromEntries(Object.entries(uploads).map(([name,file]) => [name, { bytes: fs.statSync(file).size, sha256: digest(file) }]));
     write(path.join(opts.out, 'upload-list.json'), evidence.uploads);
     await refresh();
     if (opts.parentLease) {
@@ -180,7 +203,8 @@ export async function main(argv) {
       '--timeout',String(opts.claimTimeout),
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
-    const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0], commit: snapshotCommit, command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
+    const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
+      ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
     write(path.join(opts.out, 'intent.json'), { ...data, lease });
     const syncStart = performance.now();
@@ -189,10 +213,14 @@ export async function main(argv) {
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
-    try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+150)*1000 }); }
+    try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
     finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
     evidence.receipt = terminal.receipt;
+    if (opts.snapshot && (!terminal.receipt.offline ||
+        Object.entries(evidence.snapshot).some(([key, value]) => terminal.receipt.snapshot?.[key] !== value))) {
+      throw Error('mini2 snapshot or network isolation receipt mismatch');
+    }
     const result = terminal.receipt.exit === 0 ? JSON.parse(await operation('collect', { runId, artifacts: opts.artifacts })) : terminal;
     evidence.artifacts = result.artifacts;
     const log = path.join(opts.out, 'build.log');

@@ -149,8 +149,17 @@ main. The wrapper executes exactly one of the two commands.
 | `HEAVY_BUILD_NEED` | One of `cmake-native`, `xcode-ios-sim-compile`, `xcode-ios-device-compile-unsigned` |
 | `HEAVY_BUILD_MINI2_REPO`, `HEAVY_BUILD_MINI2_REF` | Local repository path and explicit commit/ref, or `worktree` for tracked changes |
 | `HEAVY_BUILD_MINI2_ALLOWLIST` | Path to a JSON array of exact source paths covering the tracked inputs of the current tree. mini2 receives one parentless commit of that tree, so deleted history files are neither checked nor shipped. Inputs must be regular, non-sensitive files. Submodules and untracked inputs are unsupported. |
+| `HEAVY_BUILD_MINI2_SNAPSHOT`, `HEAVY_BUILD_MINI2_SNAPSHOT_SHA256` | Path to a T358 format-1 manifest beside its `tree/` and the manifest's pinned SHA-256. Use these together in place of the repo, ref and allowlist. |
 | `HEAVY_BUILD_MINI2_COMMAND` | Equivalent unsigned shell command runnable inside the isolated checkout. Invoke Xcode through the runner's PATH wrapper. |
 | `HEAVY_BUILD_MINI2_ARTIFACT`, `HEAVY_BUILD_MINI2_OUT` | Relative artifact file path and fresh local output directory. The verified file returns to `OUT/artifacts/<relative path>`. |
+
+For a snapshot, mini2 checks a zero-gap candidate, scans every file, and allows
+only relative symlinks that resolve inside the tree. The default payload cap is
+12 GiB. Set `HEAVY_BUILD_MINI2_SNAPSHOT_MAX_GIB` to change it. Set
+`HEAVY_BUILD_DISK_GIB` to cover the tar, extracted tree, and build output. The
+runner verifies the relocated files against the manifest before starting the
+unsigned command. The command runs without IP networking. The run receipt records
+both hashes and the entry count.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
 maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default

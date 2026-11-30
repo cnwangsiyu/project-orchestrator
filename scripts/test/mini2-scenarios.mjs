@@ -475,3 +475,114 @@ console.log('PASS mini2 transport, admission, alarm, identity and cleanup contra
     scan(name, Buffer.from(text));
   assert.throws(() => scan('npm/npmrc', Buffer.from('_password=c2VjcmV0UGFzczEyMzQ=\n')), /npm-credential/);
 }
+
+// Exercise the format-1 gate, transfer bytes and relocation against the embedded remote helper.
+const offline = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-offline-'));
+try {
+  const { prepareSnapshot, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
+  const source = path.join(offline, 'source');
+  const tree = path.join(source, 'tree');
+  const manifest = path.join(source, 'snapshot.json');
+  const state = { cancel: 0, children: new Set(), values: [] };
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const entries = {};
+  const persist = (fields = {}) => {
+    const bytes = JSON.stringify({ format: 1, status: 'candidate', gaps: [], entries, ...fields });
+    fs.writeFileSync(manifest, bytes);
+    return sha(bytes);
+  };
+  const put = (name, bytes, mode = 0o644) => {
+    fs.writeFileSync(path.join(tree, name), bytes, { mode });
+    entries[name] = { kind: 'file', bytes: Buffer.byteLength(bytes), sha256: sha(bytes), mode };
+  };
+  const link = (name, target) => {
+    fs.symlinkSync(target, path.join(tree, name));
+    entries[name] = { kind: 'symlink', target, bytes: 0, sha256: sha(target) };
+  };
+  const drop = name => {
+    fs.unlinkSync(path.join(tree, name));
+    delete entries[name];
+  };
+  fs.mkdirSync(path.join(tree, 'Pods'), { recursive: true, mode: 0o700 });
+  entries.Pods = { kind: 'directory', mode: 0o700, bytes: 0 };
+  put('Pods/compile.sh', '#!/bin/sh\nprintf fixture\\n\n', 0o755);
+  put('Pods/' + 'ó'.repeat(120), '');
+  link('compile', 'Pods/compile.sh');
+  link('Pods/alias', '../compile');
+  const options = ['--by', 'fixture', '--project', 'fixture', '--task', 'fixture'];
+  const pin = persist();
+  const accepted = ['--snapshot', manifest, '--snapshot-sha256', pin];
+  assert.equal(args([...options, ...accepted, '--', 'true']).snapshotSha256, pin);
+  for (const extra of [['--repo', source], ['--ref', 'HEAD'], ['--allowlist', manifest]]) {
+    assert.throws(() => args([...options, ...accepted, ...extra, '--', 'true']), /exclusive/);
+  }
+  assert.throws(() => args([...options, '--snapshot', manifest, '--', 'true']), /required together/);
+  const prepare = (pin = persist()) => prepareSnapshot({ snapshot: manifest, snapshotSha256: pin },
+    fs.mkdtempSync(path.join(offline, 'pack-')), execute, state);
+  const staged = await prepare(pin);
+  assert.deepEqual((await prepare(pin)).evidence, staged.evidence);
+  assert.equal(staged.evidence.entryCount, 5);
+  assert.equal(staged.evidence.tarSha256, sha(fs.readFileSync(staged.uploads['snapshot.tar'])));
+  const run = fs.mkdtempSync(path.join(offline, 'relocated-'));
+  for (const [name, file] of Object.entries(staged.uploads)) fs.copyFileSync(file, path.join(run, name));
+  const remoteCheck = (body, input = staged.evidence, root = run) => spawnSync('python3', ['-B', '-c', `
+import sys, json
+from pathlib import Path
+scope = {'__name__': 'fixture'}
+exec(sys.stdin.read(), scope)
+run = Path(sys.argv[1])
+evidence = json.loads(sys.argv[2])
+${body}
+`, root, JSON.stringify(input)], { input: remoteSource(), encoding: 'utf8' });
+  const relocated = remoteCheck(`
+work = scope['unpack_snapshot'](run, evidence)
+assert (work/'compile').readlink() == Path('Pods/compile.sh')
+assert (work/'Pods'/'alias').resolve() == (work/'Pods'/'compile.sh').resolve()
+assert (work/'Pods'/'compile.sh').stat().st_mode & 0o777 == 0o755
+assert (work/'Pods'/'compile.sh').read_bytes().startswith(b'#!/bin/sh')
+if sys.platform == 'darwin':
+    scope['verify_offline']()
+`);
+  assert.equal(relocated.status, 0, relocated.stderr);
+  assert.match(fs.readFileSync(path.join(run, 'work', 'compile'), 'utf8'), /fixture/);
+  const corrupt = fs.mkdtempSync(path.join(offline, 'corrupt-'));
+  fs.copyFileSync(staged.uploads['snapshot.json'], path.join(corrupt, 'snapshot.json'));
+  const tar = fs.readFileSync(staged.uploads['snapshot.tar']);
+  tar[100] ^= 1;
+  fs.writeFileSync(path.join(corrupt, 'snapshot.tar'), tar);
+  const remoteRefusal = remoteCheck("scope['unpack_snapshot'](run, evidence)", staged.evidence, corrupt);
+  assert.equal(remoteRefusal.status, 1);
+  assert.match(remoteRefusal.stderr, /tar SHA-256 mismatch/);
+
+  await assert.rejects(prepare('0'.repeat(64)), /manifest SHA-256 mismatch/);
+  for (const fields of [{ gaps: [{}] }, { status: 'incomplete' }]) {
+    await assert.rejects(prepare(persist(fields)), /zero gaps/);
+  }
+  assert.throws(() => validateSnapshotManifest(manifest, persist(), 1e-10), /size cap/);
+  fs.writeFileSync(path.join(tree, 'extra'), '');
+  await assert.rejects(prepare(), /extra.*extra entry/);
+  fs.unlinkSync(path.join(tree, 'extra'));
+  fs.writeFileSync(path.join(tree, 'Pods', 'compile.sh'), 'x'.repeat(entries['Pods/compile.sh'].bytes));
+  await assert.rejects(prepare(), /compile\.sh.*SHA-256/);
+  put('Pods/compile.sh', '#!/bin/sh\nprintf fixture\\n\n', 0o755);
+
+  for (const [target, reason] of [
+    ['../outside', /escapes tree/],
+    ['/tmp/outside', /must be relative/],
+    ['.git/../Pods/compile.sh', /Git metadata/],
+    ['Pods/alias/../../compile', /target escapes tree|non-directory/],
+  ]) {
+    link('invalid', target);
+    await assert.rejects(prepare(), reason);
+    drop('invalid');
+  }
+  put('Pods/fixture.swift', Buffer.from('pass' + 'word="' + '0'.repeat(12) + '"'));
+  await assert.rejects(prepare(), /Pods\/fixture\.swift.*content refused|content refused.*Pods\/fixture\.swift/);
+  drop('Pods/fixture.swift');
+  put('Pods/archive.a', Buffer.from('\0fixture\0' + marker + '\0', 'latin1'));
+  await assert.rejects(prepare(), /archive\.a/);
+  drop('Pods/archive.a');
+  put('.netrc', 'fixture');
+  await assert.rejects(prepare(), /\.netrc.*unsafe input path/);
+} finally { fs.rmSync(offline, { recursive: true, force: true }); }
+console.log('PASS mini2 snapshot pin, content gates, deterministic transfer, relocation and offline TCP probe');

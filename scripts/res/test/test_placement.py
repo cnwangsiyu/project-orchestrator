@@ -124,6 +124,19 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("--artifact\nfixture.a\n",(self.root/"runner-args").read_text())
         self.assertFalse((self.root/"locks/mini2-exec-1.d").exists())
         self.assertFalse((self.root/"local-built").exists())
+        snapshot = dict(env, HEAVY_BUILD_MINI2_SNAPSHOT=str(self.root/"snapshot.json"),
+                        HEAVY_BUILD_MINI2_SNAPSHOT_SHA256="a"*64)
+        conflict = subprocess.run(cmd,env=snapshot,capture_output=True,text=True,timeout=10)
+        self.assertIn("snapshot is exclusive",conflict.stderr)
+        for field in ("REPO", "REF", "ALLOWLIST"):
+            del snapshot["HEAVY_BUILD_MINI2_"+field]
+        result = subprocess.run(cmd,env=snapshot,capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        runner_args = (self.root/"runner-args").read_text().splitlines()
+        self.assertEqual(runner_args[runner_args.index("--snapshot")+1],snapshot["HEAVY_BUILD_MINI2_SNAPSHOT"])
+        self.assertEqual(runner_args[runner_args.index("--snapshot-sha256")+1],"a"*64)
+        self.assertNotIn("--repo",runner_args)
+        self.assertFalse((self.root/"locks/mini2-exec-1.d").exists())
         self.write("sample.json",dict(self.sample,at=time.time(),load5=0))
         result = subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)

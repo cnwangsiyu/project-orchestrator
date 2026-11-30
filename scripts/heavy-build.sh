@@ -42,12 +42,22 @@ if [ -n "$build_log" ]; then
 fi
 placement="${HEAVY_BUILD_PLACE:-local}"
 remote_form=0
+mini2_input=()
 case "$placement" in
   local) ;;
   auto)
-    if [ -n "${HEAVY_BUILD_MINI2_COMMAND:-}${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}${HEAVY_BUILD_MINI2_ARTIFACT:-}${HEAVY_BUILD_MINI2_OUT:-}" ]; then
-      : "${HEAVY_BUILD_MINI2_COMMAND:?unsigned remote command required}" "${HEAVY_BUILD_MINI2_REPO:?repo required}" "${HEAVY_BUILD_MINI2_REF:?ref required}"
-      : "${HEAVY_BUILD_MINI2_ALLOWLIST:?allowlist required}" "${HEAVY_BUILD_MINI2_ARTIFACT:?artifact required}" "${HEAVY_BUILD_MINI2_OUT:?output directory required}"
+    if [ -n "${HEAVY_BUILD_MINI2_COMMAND:-}${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}${HEAVY_BUILD_MINI2_ARTIFACT:-}${HEAVY_BUILD_MINI2_OUT:-}${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
+      : "${HEAVY_BUILD_MINI2_COMMAND:?unsigned remote command required}" "${HEAVY_BUILD_MINI2_ARTIFACT:?artifact required}" "${HEAVY_BUILD_MINI2_OUT:?output directory required}"
+      if [ -n "${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
+        : "${HEAVY_BUILD_MINI2_SNAPSHOT:?snapshot manifest required}" "${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:?snapshot pin required}"
+        if [ -n "${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}" ]; then
+          echo 'heavy-build: mini2 snapshot is exclusive with the repo, ref and allowlist' >&2; exit 2
+        fi
+        mini2_input=(--snapshot "$HEAVY_BUILD_MINI2_SNAPSHOT" --snapshot-sha256 "$HEAVY_BUILD_MINI2_SNAPSHOT_SHA256")
+      else
+        : "${HEAVY_BUILD_MINI2_REPO:?repo required}" "${HEAVY_BUILD_MINI2_REF:?ref required}" "${HEAVY_BUILD_MINI2_ALLOWLIST:?allowlist required}"
+        mini2_input=(--repo "$HEAVY_BUILD_MINI2_REPO" --ref "$HEAVY_BUILD_MINI2_REF" --allowlist "$HEAVY_BUILD_MINI2_ALLOWLIST")
+      fi
       case "${HEAVY_BUILD_NEED:-}" in
         cmake-native|xcode-ios-sim-compile|xcode-ios-device-compile-unsigned) ;;
         *) echo 'heavy-build: remote form requires one qualified unsigned compile capability' >&2; exit 2 ;;
@@ -207,7 +217,7 @@ if [ "$modern" -eq 1 ]; then
     remote_running=1
     spawning=1
     node "$script_dir/mini2-run.mjs" --parent-lease "$remote_lease" --by "$by" --project "$project" --task "$task" \
-      --repo "$HEAVY_BUILD_MINI2_REPO" --ref "$HEAVY_BUILD_MINI2_REF" --allowlist "$HEAVY_BUILD_MINI2_ALLOWLIST" \
+      "${mini2_input[@]}" \
       --out "$HEAVY_BUILD_MINI2_OUT" --artifact "$HEAVY_BUILD_MINI2_ARTIFACT" --need "$HEAVY_BUILD_NEED" \
       --disk-gib "${HEAVY_BUILD_DISK_GIB:-16}" --timeout "${HEAVY_BUILD_MINI2_TIMEOUT:-10}" -- "$HEAVY_BUILD_MINI2_COMMAND" &
     child=$!; spawning=0
