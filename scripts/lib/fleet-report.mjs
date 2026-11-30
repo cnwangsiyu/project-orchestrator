@@ -26,15 +26,32 @@ function workHoursMs(start, end) {
 export function computeFleet({ log, registry, now = Date.now(), since = now - 24 * HOUR, holders = null, probes = null, health = null }) {
   if (!Number.isFinite(since) || !Number.isFinite(now) || since >= now) throw Error('report window must start before now');
   const warnings = [], resources = new Map(), active = new Map(), pending = new Map(), queues = new Map(), latestTake = new Map();
+  const hostAliases = new Map(), hostPrefixes = new Map();
   const buildDurations = { solo: [], concurrent: [] };
   const duration = now - since, workDuration = workHoursMs(since, now);
   for (const line of registry.split('\n').filter(l => l.trim() && !l.startsWith('#'))) {
     const [id, kind, policy, , ...description] = line.split('\t');
     if (!id || !kind || !policy || !description.length || resources.has(id)) throw Error('invalid or duplicate resource registry row');
-    const host = kind === 'remote' ? remoteHost(description.join('\t')) : null;
-    resources.set(id, { id, kind, policy, box: kind === 'remote' ? host ?? 'unknown-remote' : 'mini',
-      busyMs: 0, workBusyMs: 0, takes: 0, waits: [], currentHolders: [] });
+    const details = description.join('\t');
+    const host = kind === 'remote' ? remoteHost(details) : null;
+    const row = { id, kind, policy, box: kind === 'remote' ? host ?? 'unknown-remote' : 'mini',
+      busyMs: 0, workBusyMs: 0, takes: 0, waits: [], currentHolders: [] };
+    resources.set(id, row);
+    if (host && id.startsWith('devbox-host-')) {
+      row.intervals = [];
+      hostPrefixes.set('devbox-cn-' + id.slice('devbox-host-'.length), row);
+      const aliases = /(?:^|\s)aliases=(\S+)/.exec(details)?.[1];
+      for (const alias of aliases?.split(',') ?? []) hostAliases.set(alias, row);
+      if (details.split(/\s+/).includes('leases-only')) row.resolverOnly = true;
+    }
   }
+  // Match the registry namespace used by res. Explicit numbered rows take precedence.
+  const resourceFor = id => {
+    if (resources.has(id)) return resources.get(id);
+    if (hostAliases.has(id)) return hostAliases.get(id);
+    const prefix = /^(.+)-[1-9][0-9]*$/.exec(id)?.[1];
+    return hostPrefixes.get(prefix);
+  };
   let invalidLines = 0;
   const events = log.split('\n').filter(l => l.trim() && !l.startsWith('#')).flatMap(line => {
     const [time, event, resource, holder, ...detail] = line.split('\t'), t = timestamp(time);
@@ -42,19 +59,24 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
     return t <= now ? [{ t, event, resource, holder, detail: detail.join('\t') }] : [];
   }).sort((a, b) => a.t - b.t);
   const close = (id, end) => {
-    const hold = active.get(id), resource = resources.get(id);
+    const hold = active.get(id), resource = resourceFor(id);
     if (!hold) return;
     if (resource) {
       const start = Math.max(since, hold.t);
-      resource.busyMs += Math.max(0, end - start);
-      if (end > start) resource.workBusyMs += workHoursMs(start, end);
+      if (end > start) {
+        if (resource.intervals) resource.intervals.push([start, end]);
+        else {
+          resource.busyMs += end - start;
+          resource.workBusyMs += workHoursMs(start, end);
+        }
+      }
     }
     active.delete(id);
   };
   for (const e of events) {
     // Only take records append (project/task); return records contain the exact
     // holder name, which may itself end with parentheses.
-    const by = e.event === 'take' ? identity(e.holder) : e.holder, resource = resources.get(e.resource);
+    const by = e.event === 'take' ? identity(e.holder) : e.holder, resource = resourceFor(e.resource);
     if (e.event === 'take') {
       if (active.get(e.resource)?.by !== by) {
         close(e.resource, e.t); active.set(e.resource, { t: e.t, by });
@@ -82,7 +104,7 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
         queues.get(e.resource).push(minutes);
         const selected = /(?:^|\s)(?:slot|lane)=([^\s]+)/.exec(e.detail)?.[1] ??
           (resource ? e.resource : latestTake.get(e.holder)?.resource);
-        resources.get(selected)?.waits.push(minutes);
+        resourceFor(selected)?.waits.push(minutes);
         // Build waits also belong to the build mutex, but totals use lanes only.
         if (e.resource === 'heavy-build' && selected !== 'heavy-build') resources.get('heavy-build')?.waits.push(minutes);
       }
@@ -90,7 +112,18 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
   }
   const journalHolders = [...active].map(([id, hold]) => ({ id, by: hold.by, since: new Date(hold.t).toISOString() }));
   for (const id of [...active.keys()]) close(id, now);
-  for (const hold of holders ?? journalHolders) resources.get(hold.id)?.currentHolders.push(hold);
+  for (const hold of holders ?? journalHolders) resourceFor(hold.id)?.currentHolders.push(hold);
+  for (const resource of hostPrefixes.values()) {
+    // A host is busy whenever at least one of its leases is active.
+    let coveredUntil = since;
+    for (const [start, end] of resource.intervals.sort((a, b) => a[0] - b[0])) {
+      const uncovered = Math.max(start, coveredUntil);
+      if (end <= uncovered) continue;
+      resource.busyMs += end - uncovered;
+      resource.workBusyMs += workHoursMs(uncovered, end);
+      coveredUntil = end;
+    }
+  }
   if (holders == null) warnings.push('Current holders inferred from the journal; lock snapshot unavailable.');
   if (invalidLines) warnings.push(`${invalidLines} malformed journal lines skipped; occupancy may be incomplete.`);
   const summarize = (members, id) => {
@@ -103,10 +136,11 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
       takes: members.reduce((sum, r) => sum + r.takes, 0), waits: waitStats(members.flatMap(r => r.waits)),
       currentHolders: members.flatMap(r => r.currentHolders) };
   };
-  const all = [...resources.values()], open = all.filter(r => r.policy === 'open');
+  const all = [...resources.values()], open = all.filter(r => r.policy === 'open' && !r.resolverOnly);
   // The build mutex overlaps a lane; count compute slot-hours once in mini totals.
   const mini = open.filter(r => /^heavy-lane-\d+$/.test(r.id));
   const devbox = open.filter(r => r.kind === 'remote');
+  const weightedHosts = new Set(devbox.filter(r => r.intervals).map(r => r.box));
   const boxes = [...new Set(all.filter(r => r.kind === 'remote').map(r => r.box))].sort().map(host => {
     const box = summarize(devbox.filter(r => r.box === host), host);
     const probe = probes?.hosts?.[host] ?? probes?.[host];
@@ -120,12 +154,15 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
   const totals = { mini: summarize(mini, 'mini'), devbox: summarize(devbox, 'devbox') };
   const queueRows = [...queues].map(([id, values]) => ({ id, ...waitStats(values) }));
   const recommendations = [];
-  for (const box of boxes) if (box.workIdlePct > 70) recommendations.push(`${box.id}: ${box.workIdlePct}% idle in 09:00–21:00 PST; move more work to this box or reduce its slots.`);
+  for (const box of boxes) if (box.workIdlePct > 70) {
+    const action = weightedHosts.has(box.id) ? 'move more work to this box.' : 'move more work to this box or reduce its slots.';
+    recommendations.push(`${box.id}: ${box.workIdlePct}% idle in 09:00–21:00 PST; ${action}`);
+  }
   for (const queue of queueRows) if (queue.id !== 'heavy-build' && queue.p90Minutes > 10)
     recommendations.push(`${queue.id}: wait p90 ${queue.p90Minutes} min; add slots or move work to another pool.`);
   return { schema: 1, since: new Date(since).toISOString(), until: new Date(now).toISOString(),
     timezone: 'work hours: PST (UTC-08:00); unzoned journal timestamps: local collector time',
-    basis: 'Registered resources over the full window; box/totals capacity uses currently open slots. Slot-hours measure reservations, not CPU use. Mini totals exclude the overlapping heavy-build mutex.',
+    basis: 'Capacity counts currently open rows over the full window. Slot rows count reservation-hours; weighted devbox rows count host-hours with any lease active. Mini totals exclude the overlapping heavy-build mutex.',
     warnings, resources: all.map(r => ({ ...summarize([r], r.id), kind: r.kind, policy: r.policy, box: r.box })),
     boxes, totals, queues: queueRows, buildDurations: { solo: waitStats(buildDurations.solo), concurrent: waitStats(buildDurations.concurrent) }, recommendations };
 }
@@ -167,7 +204,7 @@ export function formatFleet(report) {
     const disk = box.id === 'mini' ? '-' : `${number(box.diskFreeGiB)} / ${box.diskProbedAt ?? 'unavailable'}${box.diskProbedAt && box.diskProbeStale ? ' STALE' : ''}`;
     lines.push(`${box.id}${box.quarantined ? ' QUARANTINED' : ''} | ${box.slots} | ${box.busyHours} | ${number(box.busyPct)} | ${number(box.idlePct)} | ${box.takes} | ${[box.waits.p50Minutes, box.waits.p90Minutes, box.waits.maxMinutes].map(number).join('/')} | ${box.currentHolders.map(h => `${h.id}: ${h.by}`).join(', ') || '-'} | ${disk}`);
   }
-  for (const group of Object.values(report.totals)) lines.push(`${group.id} total: ${group.busyHours}/${group.capacityHours} slot-hours busy (${number(group.busyPct)}%), ${group.takes} takes`);
+  for (const group of Object.values(report.totals)) lines.push(`${group.id} total: ${group.busyHours}/${group.capacityHours} resource-hours busy (${number(group.busyPct)}%), ${group.takes} takes`);
   for (const queue of report.queues) lines.push(`${queue.id} queue: ${queue.count} acquisitions, wait p50/p90/max ${[queue.p50Minutes, queue.p90Minutes, queue.maxMinutes].map(number).join('/')} min`);
   const duration = mode => `${mode} n=${report.buildDurations?.[mode]?.count ?? 0} p50/p90/max ${['p50Minutes', 'p90Minutes', 'maxMinutes'].map(key => number(report.buildDurations?.[mode]?.[key])).join('/')} min`;
   lines.push(`Build durations: ${duration('solo')}; ${duration('concurrent')}`);

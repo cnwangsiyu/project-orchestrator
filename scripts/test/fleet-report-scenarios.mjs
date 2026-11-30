@@ -75,6 +75,42 @@ const namedHolder = computeFleet({ registry, since, now, log: [
 assert.equal(namedHolder.boxes[0].busyHours, 1);
 assert.equal(namedHolder.boxes[0].currentHolders.length, 0);
 
+// Weighted leases share a host's timeline, including old numbered aliases.
+const migrated = [
+  'devbox-host-boe\tremote\topen\t-\trunner@192.0.2.1 aliases=devbox-cn-1,devbox-cn-light',
+  'devbox-host-boe-large\tremote\topen\t-\trunner@192.0.2.2',
+  'devbox-cn-3\tremote\topen\t-\trunner@192.0.2.3',
+].join('\n');
+const heavy = 'devbox-cn-boe-1', light = 'devbox-cn-boe-2', other = 'devbox-cn-boe-large-1';
+const weightedLog = [
+  event('08:00', 'take', 'devbox-cn-1'),
+  event('09:55', 'waiter-start', 'devbox-cn-light-any'),
+  event('10:00', 'take', light),
+  event('10:00', 'waiter-acquire', 'devbox-cn-light-any', 'owner (project/task)', 'slot=' + light),
+  event('11:00', 'return', 'devbox-cn-1', 'owner'),
+  event('12:45', 'waiter-start', 'devbox-cn-any'),
+  event('13:00', 'take', heavy),
+  event('13:00', 'waiter-acquire', 'devbox-cn-any', 'owner (project/task)', 'slot=' + heavy),
+  event('14:00', 'return', light, 'owner'),
+  event('15:00', 'return', heavy, 'owner'),
+  event('16:00', 'take', heavy, 'next (project/task)'),
+  event('17:00', 'reclaim-stale', heavy, 'next'),
+  event('19:00', 'take', other),
+  event('20:00', 'take', 'devbox-cn-3'),
+].join('\n');
+const weighted = computeFleet({ log: weightedLog, registry: migrated, since, now });
+assert.deepEqual(weighted.boxes.map(box => [box.id, box.busyHours, box.takes]), [
+  ['192.0.2.1', 7, 3], ['192.0.2.2', 2, 1], ['192.0.2.3', 1, 1],
+]);
+assert.equal(weighted.boxes[0].workIdlePct, 41.67);
+assert.equal(weighted.boxes[0].waits.count, 2);
+assert.equal(weighted.boxes[0].waits.maxMinutes, 15);
+assert.equal(weighted.boxes[0].currentHolders.length, 0);
+assert.equal(weighted.boxes[1].currentHolders[0].id, other);
+assert.equal(weighted.totals.devbox.busyHours, 10);
+assert.ok(!weighted.recommendations.some(s => s.startsWith('192.0.2.1:')));
+assert.ok(weighted.recommendations.some(s => s.startsWith('192.0.2.2:')));
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-report-'));
 try {
   fs.writeFileSync(path.join(tmp, 'resources.tsv'), registry); fs.writeFileSync(path.join(tmp, 'log.tsv'), log);
@@ -95,5 +131,11 @@ try {
   assert.equal(readFleet({ directory: tmp, now, since }).boxes[0].diskFreeGiB, null);
   fs.writeFileSync(path.join(tmp, 'devbox-hosts.json'), '{');
   assert.ok(readFleet({ directory: tmp, now, since }).warnings.some(s => s.includes('devbox-hosts.json')));
+  fs.writeFileSync(path.join(tmp, 'resources.tsv'), migrated);
+  fs.writeFileSync(path.join(tmp, 'log.tsv'), weightedLog);
+  const lock = path.join(tmp, 'locks', other + '.d');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'info'), 'by\tweighted-current\n');
+  assert.equal(readFleet({ directory: tmp, now, since }).boxes[1].currentHolders[0].by, 'weighted-current');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
-console.log('PASS fleet report: hold replay, FIFO wait durations, PST work hours, totals, disk freshness, read-only CLI');
+console.log('PASS fleet report: numbered slots, weighted host leases, queue waits, PST work hours, disk freshness, read-only CLI');
