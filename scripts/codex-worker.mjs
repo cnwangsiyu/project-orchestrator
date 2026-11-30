@@ -1421,6 +1421,7 @@ const REPLIES = {
       fs.appendFileSync(path.resolve(opts.log), JSON.stringify({ accessApproval: { server: p?.serverName ?? null, kind: isBU ? 'origin' : isCU ? 'app' : 'unknown', target: (isBU ? origin : app) ?? null,
         decision: ok ? 'accept' : 'decline', at: Date.now(), ...(isCU || isBU ? {} : { raw: blob.slice(0, 2000) }) } }) + '\n');
     } catch {}
+    if (!ok && isBU) console.error(`browser-origin declined: ${origin} is not in --browser-origins (${BU_ORIGINS.join(',') || 'none'}). A redirect to a login/SSO host usually means the site is not signed in on that domain in the user's Chrome, or the brief opened the wrong domain; not a wrong browser or machine.`);
     return ok ? { action: 'accept', content: {}, _meta: { persist: 'session' } } : { action: 'decline' };
   },
   'item/tool/call': () => ({ contentItems: [{ type: 'inputText', text: 'Not available in this session.' }], success: false }),
