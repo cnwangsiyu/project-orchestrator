@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { maskLogText } from './nightly-audit.mjs';
 import { unsafeFile } from './resource-data.mjs';
 import { assertMaskTarget } from './masking-scope.mjs';
@@ -33,6 +34,27 @@ export function readLogText(file, stat) {
   } finally { fs.closeSync(fd); }
 }
 
+// A rename leaves a still-attached writer on the unlinked inode, losing later output (VAK W1152). Refuse while any
+// process has the log open for writing; fail closed when that cannot be determined.
+export function openForWriting(file) {
+  if (process.platform === 'linux') {
+    const target = fs.statSync(file);
+    for (const pid of fs.readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+      let fds; try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { continue; }
+      for (const fd of fds) {
+        let info; try { info = fs.statSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+        if (info.dev !== target.dev || info.ino !== target.ino) continue;
+        let flags; try { flags = /^flags:\s+([0-7]+)/m.exec(fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))?.[1]; } catch { continue; }
+        if (flags === undefined || (parseInt(flags, 8) & 3) !== 0) return true;
+      }
+    }
+    return false;
+  }
+  const result = spawnSync('/usr/sbin/lsof', ['-nP', '-F', 'pa', '--', file], { encoding: 'utf8', timeout: 15000 });
+  if (result.error || ![0, 1].includes(result.status)) throw Error('cannot prove the worker log has no writer; retry after the writer exits');
+  return result.stdout.split('\n').some(line => /^a[wu]/.test(line));
+}
+
 export function redactLogFile(file, { force = false, markdown = false, expected, scope } = {}) {
   assertMaskTarget(file, { scope });
   const stat = checkedLogStat(file, { markdown });
@@ -41,6 +63,7 @@ export function redactLogFile(file, { force = false, markdown = false, expected,
     throw Error('worker log was modified in the last 120 s; wait for the turn to end or use --force');
   const result = maskLogText(readLogText(file, stat), { jsonl: file.endsWith('.jsonl') });
   if (result.masked) {
+    if (openForWriting(file)) throw Error('worker log is still open for writing; mask a copy or wait for the writer to exit');
     assertMaskTarget(file, { scope });
     const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
     let output, created = false;
