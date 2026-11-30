@@ -468,3 +468,10 @@ for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.p
 const shapes=spawnSync('node',['scripts/res/test/output-shapes.mjs'],{encoding:'utf8'});
 assert.equal(shapes.status,0,shapes.stdout+shapes.stderr);
 console.log('PASS mini2 transport, admission, alarm, identity and cleanup contracts');
+// Round-2 review SHOULD 1: ordinary source using _password/_authToken identifiers crosses; npm-style data files do not.
+{
+  const { checkSourceContent: scan } = await import('../lib/mini2-source.mjs');
+  for (const [name, text] of [['Login.swift', '    _password = State(initialValue: password)\n'], ['form.ts', '  _password: string;\n'], ['x.js', '  _authToken: token,\n']])
+    scan(name, Buffer.from(text));
+  assert.throws(() => scan('npm/npmrc', Buffer.from('_password=c2VjcmV0UGFzczEyMzQ=\n')), /npm-credential/);
+}

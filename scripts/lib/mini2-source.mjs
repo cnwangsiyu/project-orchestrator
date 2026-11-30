@@ -32,7 +32,9 @@ const notPlaceholder = '(?!/|\\$|<|\\{|(?:replace|change|example|your|dummy|plac
 // High-confidence secret formats: applied to every uploaded blob.
 const contentRules = [
   ['private-key-block', privateKeyBlock],
-  ['npm-credential', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
+  // Narrow npm form for every blob; the wide form (quoted keys, ':' separators, bare _password) is a data rule so
+  // source code such as SwiftUI `_password = State(...)` still crosses (round-2 review SHOULD 1).
+  ['npm-credential', /^[ \t]*(?:_auth(?:Token)?|\/\/[^\r\n]*?:(?:_auth(?:Token)?|_password))[ \t]*=/im],
   ['aws-access-key-id', /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/],
   ['slack-token', /xox[baprs]-/],
   ['github-token', /gh[pousr]_[A-Za-z0-9]{30,}/],
@@ -43,6 +45,7 @@ const contentRules = [
 // Generic heuristics: applied to non-source files (docs, JSON, config, data), where captured login state lives.
 // Source code is exempt because test fixtures routinely contain fake values of these shapes.
 const dataRules = [
+  ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
   ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
   ['structured-credential', new RegExp('"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?\\s*:\\s*"?' + notPlaceholder + '[^\\s"]{12,}', 'i')],
   ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
