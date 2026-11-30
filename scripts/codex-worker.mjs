@@ -1168,7 +1168,12 @@ if (cmd === 'hub') {
 }
 
 const ws = new WebSocket(hub);
-if (cmd === 'list') setTimeout(() => die(`hub list probe timed out (${hub}); tell the global-rules owner`, 1), 5000).unref();
+// Under heavy host load a healthy hub can take well over 5 s to answer a list (VAK W1201, load5 ~30): wait longer and say
+// whether the socket connected, so "slow" is not reported as "down".
+let listConnected = false;
+if (cmd === 'list') setTimeout(() => die(listConnected
+  ? `hub list probe: connected to ${hub} but no reply within 25 s (hub busy or host overloaded; not down — do not restart it)`
+  : `hub list probe timed out connecting to ${hub}; tell the global-rules owner`, 1), 25000).unref();
 let done = false, nextId = 0;
 const pending = new Map();
 const handlers = [];
@@ -1464,7 +1469,7 @@ ws.onmessage = (ev) => {
     && m.params?.threadId === (attemptThreadId ?? opts.thread) && earlyNotifications.length < 1000) earlyNotifications.push(m);
   for (const h of handlers) h(m);
 };
-await new Promise((resolve) => { ws.onopen = resolve; });
+await new Promise((resolve) => { ws.onopen = () => { listConnected = true; resolve(); }; });
 
 const init = async () => { await call('initialize', { clientInfo: { name: 'codex-worker', version: '1.1.0' } }); write({ jsonrpc: '2.0', method: 'initialized', params: {} }); };
 const waitBrowserTools = async threadId => {
