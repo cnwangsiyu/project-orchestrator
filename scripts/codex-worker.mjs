@@ -312,8 +312,8 @@ if (['start', 'turn', 'wait'].includes(cmd)) {
 }
 const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '), opts.cwd) : pos.join(' ');
 if (cmd === 'start') opts.brief ??= /^Read ([^\n]+?brief\.md) and follow it\./.exec(text)?.[1];
-// A read-only worker cannot create files: its deliverable is the final message (--out). Warn when the prompt asks for another file.
-if (cmd === 'start' && opts.sandbox === 'read-only') {
+// Ordinary read-only workers deliver through --out; res workers have bounded writable roots.
+if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res']) {
   const named = [...new Set((text.match(/\b(?:write|save|create|put|output)\b[^.\n]{0,60}?\b([\w./-]+\.(?:md|txt|json|csv|html))\b/gi) ?? [])
     .map(m => m.match(/([\w./-]+\.(?:md|txt|json|csv|html))\b$/i)?.[1]).filter(Boolean))].filter(f => !opts.out || path.basename(f) !== path.basename(String(opts.out)));
   if (named.length) process.stderr.write(`read-only-output: the prompt asks for ${named.join(', ')} but a read-only worker cannot write files; its final message goes to --out. Reword the brief or start with a writable sandbox.\n`);
@@ -652,11 +652,13 @@ if (opts['needs-res']) {
   try {
     resSandboxConfig = resWorkerSandbox(opts.sandbox, {
       directory: opts['res-state-directory'], task: opts.task ?? opts.name ?? opts.thread, cwd: opts.cwd,
+      taskDir: opts['task-dir'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir')) ?? undefined,
       network: opts.network === undefined ? (opts.sandbox === 'workspace-write' ? configNetwork() : undefined) : opts.network === 'on',
     });
-    const scratch = resSandboxConfig.shell_environment_policy.set.TMPDIR;
-    fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
-    if (fs.realpathSync.native(scratch) !== scratch) throw Error('--needs-res scratch directory changed during setup');
+    for (const root of Object.keys(resSandboxConfig.permissions.orchestrator_res.filesystem)) {
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      if (fs.realpathSync.native(root) !== root) throw Error('--needs-res writable directory changed during setup');
+    }
   } catch (error) { die(error.message); }
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;

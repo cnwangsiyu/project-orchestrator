@@ -145,6 +145,38 @@ try {
       });
     }
   });
+  check('TTADK res workers grant and retain only scratch and the task report directory', () => {
+    for (const routed of [false, true]) {
+      const f = fixture('res-report-' + routed, 'ttadk');
+      const directory = path.join(f.dir, 'state');
+      const taskDir = path.join(directory, 'tasks/report');
+      const scratch = path.join(directory, 'tmp/needs-res/report');
+      f.env.RES_DIR = directory;
+      const flags = ['--needs-res', '--name', 'report', ...(routed
+        ? ['--route-args', JSON.stringify(['lookup', '--task-dir', taskDir])]
+        : ['--task-dir', taskDir])];
+      const first = run(f, 'start', { resSandbox: 'verified' }, flags);
+      assert.equal(first.status, 0, first.stderr);
+      assert.ok(fs.statSync(taskDir).isDirectory());
+      const expected = { [scratch]: 'write', [taskDir]: 'write' };
+      assert.deepEqual(first.calls.find(c => c.method === 'thread/start').params.config.permissions.orchestrator_res.filesystem, expected);
+      fs.writeFileSync(f.rpc, '');
+      const continued = run(f, 'turn', { resSandbox: 'verified' });
+      assert.equal(continued.status, 0, continued.stderr);
+      assert.deepEqual(continued.calls.find(c => c.method === 'thread/resume').params.config.permissions.orchestrator_res.filesystem, expected);
+    }
+    const f = fixture('res-report-overlap', 'ttadk');
+    f.env.RES_DIR = path.join(f.dir, 'state');
+    fs.mkdirSync(f.env.RES_DIR);
+    const alias = path.join(f.dir, 'control-alias');
+    fs.symlinkSync(f.env.RES_DIR, alias);
+    for (const taskDir of [f.env.RES_DIR, f.dir, path.join(f.env.RES_DIR, 'locks'), alias]) {
+      const r = run(f, 'start', { resSandbox: 'verified' }, ['--needs-res', '--name', 'report', '--task-dir', taskDir]);
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /overlaps the res control directory/);
+      assert.equal(r.calls.length, 0);
+    }
+  });
   check('launch mismatch warns for model, effort and wider sandbox without holding company work',()=>{
     const f=fixture('launch-warning');
     fs.writeFileSync(f.log,JSON.stringify({t:Date.now()-1000,kind:'route',name:'launch-warning',project:'guards',category:'analysis',

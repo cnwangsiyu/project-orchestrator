@@ -596,7 +596,7 @@ def device_link(root, id, row):
                 match = re.search(r'\(UDID\)\s+(\S+)', line)
                 if match: return 'connected' if match[1].startswith('available') else match[1]
         return 'not seen'
-    cache = os.path.join(root, 'status-cache')
+    cache = os.path.join(os.environ.get('RES_QUERY_SCRATCH') or root, 'status-cache')
     file = os.path.join(cache, id + '.json')
     def cached():
         try:
@@ -1360,7 +1360,8 @@ holder_details() {
 DEVS=
 probe() {
   [ -n "$DEVS" ] && return 0
-  local t; t=$(mktemp -d)
+  # Darwin's bare mktemp ignores TMPDIR; queries must name their writable root.
+  local t; t=$(mktemp -d "${RES_QUERY_SCRATCH:-${TMPDIR:-/tmp}}/res-probe.XXXXXX")
   { if command -v idevice_id >/dev/null; then idevice_id -l 2>/dev/null | sed 's/$/ (USBMUX) device/'
     else pymobiledevice3 usbmux list 2>/dev/null | sed -nE 's/.*"Identifier": "([^"]+)".*/\1 (USBMUX) device/p'
     fi >"$t/1" || true; } &

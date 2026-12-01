@@ -71,6 +71,7 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     assert.equal(pick.launcher, 'codex-worker');
     assert.equal(pick.sandbox, 'read-only');
     assert.ok(pick.workerArgs.includes('--needs-res'));
+    assert.ok(pick.workerArgs.includes('--task-dir'));
   }
 
   const directory = path.join(fs.realpathSync(os.tmpdir()), 'fixture-res-state');
@@ -95,6 +96,15 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     assert.equal(resWorkerSandboxVerified({ sandbox }, config), null);
     assert.equal(resWorkerSandboxVerified({ sandbox: { ...sandbox, writableRoots: [directory] }, activePermissionProfile }, config), false);
     assert.equal(resWorkerSandboxVerified({ sandbox: { type: 'dangerFullAccess' }, activePermissionProfile }, config), false);
+    const taskDir = path.join(directory, 'tasks/task-1');
+    const reportConfig = resWorkerSandbox('read-only', { task: 'task-1', taskDir, network: false });
+    assert.deepEqual(reportConfig.permissions.orchestrator_res.filesystem, { [scratch]: 'write', [taskDir]: 'write' });
+    const reportSandbox = { ...sandbox, writableRoots: [taskDir, scratch] };
+    assert.equal(resWorkerSandboxVerified({ sandbox: reportSandbox, activePermissionProfile }, reportConfig), true);
+    assert.equal(resWorkerSandboxVerified({ sandbox, activePermissionProfile }, reportConfig), false);
+    assert.equal(resWorkerSandboxVerified({ sandbox: { ...reportSandbox, writableRoots: [scratch, scratch] }, activePermissionProfile }, reportConfig), false);
+    for (const taskDir of [directory, path.dirname(directory), path.join(directory, 'tasks'), path.join(directory, 'locks'), true, ''])
+      assert.throws(() => resWorkerSandbox('read-only', { task: 'task-1', taskDir }));
   } finally {
     if (prior === undefined) delete process.env.RES_DIR;
     else process.env.RES_DIR = prior;

@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const SUITE_TIMEOUTS = {
+  'query-sandbox.mjs': 60000,
   'status.mjs': 600000,
   't88/test-res.sh': 600000,
   't88/memory/test-res.sh': 600000,

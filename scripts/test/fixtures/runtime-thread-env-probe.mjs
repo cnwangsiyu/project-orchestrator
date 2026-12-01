@@ -1,5 +1,5 @@
 // Offline runtime evidence: isolated home, stdio app-server, loopback model fixture.
-// Usage: node scripts/test/fixtures/runtime-thread-env-probe.mjs /absolute/path/to/codex
+// Usage: node scripts/test/fixtures/runtime-thread-env-probe.mjs /absolute/path/to/codex [--needs-res]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +7,8 @@ import path from 'node:path';
 import http from 'node:http';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resWorkerSandbox, resWorkerSandboxVerified } from '../../lib/worker-launch.mjs';
 
 const bin = process.argv[2];
 assert.ok(bin && path.isAbsolute(bin), 'supply an absolute runtime executable path');
@@ -19,7 +21,28 @@ if (version.status !== 0) {
   fs.rmSync(tmp, { recursive: true, force: true });
   assert.equal(version.status, 0, version.stderr);
 }
-const command = 'printf \'CODEX_THREAD_ID=%s\\nTRAECLI_THREAD_ID=%s\\n\' "${CODEX_THREAD_ID-}" "${TRAECLI_THREAD_ID-}"';
+let command = 'printf \'CODEX_THREAD_ID=%s\\nTRAECLI_THREAD_ID=%s\\n\' "${CODEX_THREAD_ID-}" "${TRAECLI_THREAD_ID-}"';
+const needsRes = process.argv.includes('--needs-res');
+let resConfig;
+if (needsRes) {
+  const state = path.join(tmp, 'state'), taskDir = path.join(state, 'tasks/report'), mocks = path.join(tmp, 'bin');
+  fs.mkdirSync(taskDir, { recursive: true }); fs.mkdirSync(mocks);
+  fs.writeFileSync(path.join(state, 'resources.tsv'), 's21\tdevice\topen\tfixture-android\tfixture phone\n');
+  fs.writeFileSync(path.join(mocks, 'adb'), '#!/bin/sh\nprintf "List of devices attached\\nfixture-android\\tdevice\\n"\n', { mode: 0o700 });
+  for (const name of ['idevice_id', 'xcrun']) fs.writeFileSync(path.join(mocks, name), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const prior = process.env.RES_DIR;
+  process.env.RES_DIR = state;
+  try { resConfig = resWorkerSandbox('read-only', { cwd: tmp, task: 'runtime', taskDir, network: false }); }
+  finally { if (prior === undefined) delete process.env.RES_DIR; else process.env.RES_DIR = prior; }
+  fs.mkdirSync(resConfig.shell_environment_policy.set.TMPDIR, { recursive: true });
+  resConfig.shell_environment_policy.inherit = 'none';
+  Object.assign(resConfig.shell_environment_policy.set, { PATH: `${mocks}:${env.PATH}`, HOME: tmp });
+  const source = fileURLToPath(new URL('../../res/res', import.meta.url));
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+  command = `set -e\n${quote(source)} status s21\n${quote(source)} status\nprintf report > ${quote(path.join(taskDir, 'report.md'))}\n`
+    + `if printf unrelated > ${quote(path.join(tmp, 'unrelated.md'))} 2>/dev/null; then exit 12; fi\n`
+    + `printf 'RES_RUNTIME_PASS\\n'\n`;
+}
 let toolName, child, fixtureError;
 const server = http.createServer(async (req, res) => {
   try {
@@ -97,8 +120,13 @@ try {
     capabilities: { experimentalApi: true } });
   child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
   for (let index = 0; index < 2; index++) {
-    const { thread } = await rpc('thread/start', { cwd: tmp, approvalPolicy: 'never', sandbox: 'danger-full-access',
-      model: 'fixture', modelProvider: 'fixture', config: { shell_environment_policy: { inherit: 'none' } } });
+    const started = await rpc('thread/start', { cwd: tmp, approvalPolicy: 'never',
+      ...(needsRes ? {} : { sandbox: 'danger-full-access' }),
+      model: 'fixture', modelProvider: 'fixture', config: resConfig ?? { shell_environment_policy: { inherit: 'none' } } });
+    const { thread } = started;
+    if (needsRes) {
+      assert.equal(resWorkerSandboxVerified(started, resConfig), true);
+    }
     const { turn } = await rpc('turn/start', { threadId: thread.id,
       input: [{ type: 'text', text: 'Print only the runtime thread variables.', text_elements: [] }] });
     while (!notifications.some((message) => message.method === 'turn/completed'
@@ -115,6 +143,17 @@ try {
     assert.equal(commands.length, 1, `no completed shell execution (${stderr})`);
     const item = commands[0].params.item;
     const output = item.aggregatedOutput ?? item.rawOutput?.stdout;
+    if (needsRes) {
+      assert.equal(item.exitCode, 0, output);
+      assert.match(output, /RES_RUNTIME_PASS/);
+      assert.equal(fs.readFileSync(path.join(tmp, 'state/tasks/report/report.md'), 'utf8'), 'report');
+      assert.ok(!fs.existsSync(path.join(tmp, 'unrelated.md')));
+      assert.deepEqual(fs.readdirSync(path.join(tmp, 'state')).sort(), ['resources.tsv', 'tasks', 'tmp']);
+      const resumed = await rpc('thread/resume', { threadId: thread.id, cwd: tmp, approvalPolicy: 'never', config: resConfig });
+      assert.equal(resWorkerSandboxVerified(resumed, resConfig), true);
+      console.log(`PASS ${version.stdout.trim()}: named read-only res profile honoured on start/resume; status s21, status and report succeed; unrelated writes denied`);
+      continue;
+    }
     const variable = /traecli/i.test(version.stdout) ? 'TRAECLI_THREAD_ID' : 'CODEX_THREAD_ID';
     assert.match(output, new RegExp(`(?:^|\\n)${variable}=${thread.id}(?:\\n|$)`));
     console.log(`PASS ${version.stdout.trim().replaceAll('\n', '; ')}: ${toolName}, app-server pid=${child.pid}, cwd=${tmp}, ${variable}=${thread.id}; launcher env absent, inherit=none`);
