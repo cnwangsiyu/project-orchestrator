@@ -14,6 +14,7 @@ import { transportOutcome } from './worker-completion.mjs';
 import { RUN_USAGE_HISTORY_MS } from './pipeline/ttadk-reserve.mjs';
 import { personalBudget, weeklyProjection } from './pipeline/quota.mjs';
 import { activePersonalPriority, PERSONAL_PRIORITY_FILE } from './pipeline/personal-priority.mjs';
+import { availableTtadkModels } from './ttadk-model-access.mjs';
 import { modelLoad } from './company-load.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
@@ -298,7 +299,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
         && r.cancellationEvidenceId.startsWith('provider-quota-denied:');
       const terminalHandoff = r.from.threadId && r.cancellationEvidenceId.startsWith(r.reason + ':')
-        && (r.reason === 'thread-too-large' || (r.reason === 'ttadk-quota-exhausted' && r.from.turnId
+        && (r.reason === 'thread-too-large' || (['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(r.reason) && r.from.turnId
           && profiles[r.from.account]?.kind === 'ttadk'));
       Object.assign(attempts[0],{
         state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
@@ -406,9 +407,13 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const kind = isClaude ? 'claude' : a.kind ?? 'chatgpt', name = isClaude ? 'claude' : a.name, company = ['ttadk', 'trae'].includes(kind);
     const profile = profiles[name] ?? a, home = profile.home ?? a.home;
     const profileCatalog=company&&a.models===undefined&&(Array.isArray(profile.models)||object(profile.modelIds));
-    const catalog = (isClaude ? ['haiku', 'sonnet', 'opus', 'fable']
+    let catalog = (isClaude ? ['haiku', 'sonnet', 'opus', 'fable']
       : company ? array(a.models ?? profile.models ?? Object.keys(profile.modelIds ?? {}))
       : personalCatalog(name, home, shared, a.models ?? profile.models)).map(modelId);
+    if (kind === 'ttadk' && home) {
+      try { catalog = availableTtadkModels(home, catalog); }
+      catch { catalog = []; } // An unreadable exclusion record cannot prove model access.
+    }
     const healthRaw = home ? readHealth(path.join(home, 'worker-health.json')) : {}, h=object(healthRaw)?healthRaw:{};
     const unknownHealth = !object(healthRaw) || (h.pools !== undefined && !object(h.pools)) || (h.modelPauses !== undefined && !object(h.modelPauses))
       || Object.values(h.pools??{}).some((r)=>!object(r)) || Object.values(h.modelPauses??{}).some((r)=>!object(r));

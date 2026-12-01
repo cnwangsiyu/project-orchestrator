@@ -79,6 +79,7 @@ import { sharedCliEnv, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaun
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
+import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
 import { writeJson } from './lib/shared-file.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
@@ -813,12 +814,13 @@ if (cmd === 'ttadk-setup') {
   if (sso?.status !== 'active') die('TTADK SSO is not logged in: ask the user to run `! ttadk auth login sso`', 1);
   let models = [];
   try { models = ((j) => (Array.isArray(j) ? j : j.models ?? []))(JSON.parse(execFileSync(ttadkBin, ['models', '-f', 'json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }))).filter((m) => (m.availableAgents ?? []).includes('codex')).map((m) => m.id); } catch {}
-  const qualified=new Set(['light','normal','hard'].flatMap(tier=>modelPreference({category:'analysis',tier,contentLabels:[]},{kind:'ttadk'})).concat(modelPreference({category:'image-read',tier:'normal',contentLabels:[]},{kind:'ttadk'}),['kimi-k3']));
-  const usable=models.filter(m=>qualified.has(policyModel(m)));if(!usable.length)die('the TTADK gateway lists no usable qualified Codex model',1);
-  const gatewayDefault=newestRelease(usable, 'sol') ?? usable[0];
   const reg = readAccounts();
   reg.main ??= { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' };
   const home = path.resolve(typeof opts.home === 'string' ? opts.home : reg[name]?.home ?? path.join(os.homedir(), `.codex-${name}`));
+  models = availableTtadkModels(home, models);
+  const qualified=new Set(['light','normal','hard'].flatMap(tier=>modelPreference({category:'analysis',tier,contentLabels:[]},{kind:'ttadk'})).concat(modelPreference({category:'image-read',tier:'normal',contentLabels:[]},{kind:'ttadk'}),['kimi-k3']));
+  const usable=models.filter(m=>qualified.has(policyModel(m)));if(!usable.length)die('the TTADK gateway lists no usable qualified Codex model',1);
+  const gatewayDefault=newestRelease(usable, 'sol') ?? usable[0];
   const ports = Object.entries(reg).filter(([k]) => k !== name).map(([, a]) => Number(new URL(a.hub).port));
   const port = Number(opts.port ?? (reg[name] ? new URL(reg[name].hub).port : Math.max(...ports) + 1));
   fs.mkdirSync(home, { recursive: true });
@@ -1364,14 +1366,14 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
   tracker?.result('re-routed', { reason, mayRun: false, finalLine: '' });
   const cancelledTurn = activeTurn;
   detachHub(); exitCode = null;
-  const from = { vendor: 'codex', model: String(opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
+  const from = { vendor: 'codex', model: String(queue.model ?? opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
     account: account ?? 'main', position: queue.position ?? null, waitedMin: queue.waitedMin ?? 0,
     predictedStartMin: queue.predictedStartMin ?? null,
     workStarted:!!selection?.midTurn || queue.workStarted === true,
     threadId: queue.threadId ?? cancelledTurn?.threadId ?? attemptThreadId, turnId: queue.turnId ?? cancelledTurn?.turnId ?? null };
   try {
     const args = selection?.sourceArgs ?? ROUTE_ARGS;
-    const companyDenial = reason === 'ttadk-quota-exhausted';
+    const companyDenial = ['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(reason);
     const brief = companyDenial ? originalBrief(args) : opts.brief;
     const prompt = text || (brief ? 'Read ' + brief + ' and follow it.' : '');
     const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, reason, prompt,
@@ -1581,7 +1583,9 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     project: opts.project ?? tracker?.metadata().project, task: opts.task ?? tracker?.metadata().task, name: opts.name });
   const rawPolicyBlock = isPolicyBlock(turn);
   const providerError = JSON.stringify(turn.error ?? '');
-  const quota = turn.status === 'failed' ? quotaLimitMatch(providerError) : null;
+  const ttadkDenial = PROF?.kind === 'ttadk' && !rawPolicyBlock && !observation.unconfirmed && turn.status === 'failed'
+    ? ttadkModelDenial(turn.error) : null;
+  const quota = turn.status === 'failed' && !ttadkDenial ? quotaLimitMatch(providerError) : null;
   const ttadkLimit = PROF?.kind === 'ttadk' && !rawPolicyBlock && !observation.unconfirmed ? quotaLimitRecord(quota) : null;
   if (ttadkLimit) {
     try { writeJson(path.join(PROF.home, 'quota-limit.json'), ttadkLimit); }
@@ -1592,7 +1596,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   const traeFailureModel = PROF?.kind === 'trae' ? (opts.model ?? actualModel ?? threadModel(PROF.home, threadId)) : null;
   const accessFailure = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && isModelAccessFailure(providerError);
   const familyRestricted = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && /\b983\b/.test(providerError);
-  const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
+  const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit || ttadkDenial) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
     final, leases: resourceState.held, ...observation });
   const truncated = completion?.status === 'TRUNCATED' ? completion : null;
   const uncertain = completion?.status === 'uncertain' ? completion : null;
@@ -1602,6 +1606,13 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   if (PROF?.kind === 'trae' && !observation.unconfirmed) saveQueue(PROF.home, threadId, { state: 'ready', turnId: turn.id, at: Date.now() });
   if (!actualModel || PROF?.kind === 'ttadk') observeModel(rolloutTurnModel(PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'),
     sessionPath, threadId, turn.id), threadId, turn.id);
+  const deniedModel = ttadkDenial
+    ? modelId(opts.model ?? actualModel ?? savedLaunch(account, threadId)?.defaults?.model) : null;
+  if (deniedModel) {
+    console.log(`ttadk-model-expired: ${account}/${deniedModel} model permission ${ttadkDenial.reason}`);
+    try { recordTtadkModelDenial(PROF.home, deniedModel, ttadkDenial); }
+    catch (error) { console.error('model-unavailable: could not record TTADK model: ' + error.message); }
+  }
   // A family mismatch (or a cross-family sub-agent) fails a review; missing evidence only warns, so a hub that exposes no
   // model for its turns cannot turn every finished review into a failure. An explicit --require-model stays strict.
   const explicitStrict = opts['require-model'] === true || opts['require-model'] === 'on';
@@ -1705,18 +1716,21 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
       else if (model) console.log(`trae-failed: a ${model} turn failed on TRAE (not paused yet); for an infrastructure error re-route this task with route.mjs ... --exclude-model ${model.toLowerCase()} (not a --failures step)`);
     }
   }
-  if(PROF?.kind==='ttadk'&&turn.status==='failed'&&!policyBlock&&failureKind(JSON.stringify(turn.error??''))==='unavailable'){const p=noteFailure(PROF.home,JSON.stringify(turn.error),Date.now(),opts.model??actualModel);if(p?.modelPause)console.log(unavailableHint(p));}
+  if (PROF?.kind === 'ttadk' && turn.status === 'failed' && !policyBlock && !ttadkDenial && failureKind(errorText) === 'unavailable') {
+    const p = noteFailure(PROF.home, errorText, Date.now(), opts.model ?? actualModel);
+    if (p?.modelPause) console.log(unavailableHint(p));
+  }
   if (usage) console.log(`usage (thread total) input=${usage.inputTokens} cached=${usage.cachedInputTokens} output=${usage.outputTokens}`);
   if (!final && turn.status === 'failed') final = lastMessage((await readTurns(threadId).catch(() => [])).find(t => t.id === turn.id)?.items);
   outcomeTurn = turn; outcomeFinal = final ?? '';
   printFinal(final);
   await redactEndedTurn(threadId);
-  if ((personalDenied || ttadkLimit) && ROUTE_ARGS && !BACKGROUND && !rejectedModel && !policyBlock) {
+  if ((personalDenied || ttadkLimit || deniedModel) && ROUTE_ARGS && !BACKGROUND && !rejectedModel && !policyBlock) {
     const current = await boundedTransportRead(() => call('thread/read', { threadId, includeTurns: true })).catch(() => null);
     if (current && !transportSourceBlock({ result: current, threadId, sourceTurn: turn.id })) {
       recordOutcome(1);
-      await autoReroute(ttadkLimit ? 'ttadk-quota-exhausted' : 'provider-quota-denied', {
-        threadId, turnId: turn.id, workStarted: workStarted || turnHasWork(turn) || turnHasWork(current.thread.turns.at(-1)),
+      await autoReroute(deniedModel ? 'ttadk-model-expired' : ttadkLimit ? 'ttadk-quota-exhausted' : 'provider-quota-denied', {
+        model: deniedModel, threadId, turnId: turn.id, workStarted: workStarted || turnHasWork(turn) || turnHasWork(current.thread.turns.at(-1)),
       });
       return;
     }
@@ -1810,7 +1824,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
       reason: completion ? completion.reasons.join('; ') : rejectedModel ? 'review model rejected' : turn.status === 'completed' ? null : JSON.stringify(turn.error ?? turn.status),
       finalLine: [maskPasswordStyleValues(final?.split('\n').find((line) => line.trim()) ?? '').text,
         ageHint ? 'consider retiring this thread' : ''].filter(Boolean).join(' — ') });
-  const infrastructureMiss = (['trae','ttadk'].includes(PROF?.kind)&&failureKind(errorText)==='unavailable')||(PROF?.kind==='trae'&&/access (temporarily )?restricted|\b983\b/i.test(errorText));
+  const infrastructureMiss = (!ttadkDenial && ['trae', 'ttadk'].includes(PROF?.kind) && failureKind(errorText) === 'unavailable')
+    || (PROF?.kind === 'trae' && /access (temporarily )?restricted|\b983\b/i.test(errorText));
   if (!(strictReviewModel && modelMismatch) && turn.status === 'failed' && ROUTE_ARGS && !BACKGROUND && !workStarted && !turnHasWork(turn) && !final
     && (infrastructureMiss || (policyBlock && (routeFlag(ROUTE_ARGS, 'security') || routeFlag(ROUTE_ARGS, 'adversarial'))))) {
     const observed = (await readTurns(threadId).catch(() => [])).find((t) => t.id === turn.id);

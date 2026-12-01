@@ -690,3 +690,8 @@ The turn guard checks rollout size and cumulative input against `--max-rollout-m
 A refused or buffer-rejected `turn` with saved route arguments can route a fresh company thread with `--failure-kind infra`. Its handoff includes the original brief path, prior thread ID, a redacted excerpt from the saved final message when available, and the new turn request. The source lifecycle records `re-routed` with the successor thread once the hub acknowledges its turn. Use `--no-auto-handoff` to keep the manual guidance. The guard also keeps that guidance when there are no saved arguments or the worker is detached with `--background`.
 
 On a TTADK daily or hourly provider quota rejection, the worker records the reset time in the account’s `quota-limit.json`. After confirming the source turn has ended, it can route an infrastructure continuation with the exhausted account excluded. The successor brief directs it to preserve completed and uncommitted work.
+
+A TTADK 401 or 403 that reports expired or denied model permission records the model in the account’s
+`model-unavailable.json`. Routing and `ttadk-setup` filter recorded models, even if the gateway still advertises them.
+After verifying that access has been restored, remove the model’s entry and rerun `ttadk-setup` to refresh the catalog.
+A confirmed failed turn can hand off with the affected account and model combination excluded.

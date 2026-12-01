@@ -328,7 +328,8 @@ export function pLaunchMatches(t, s, c, context = {}) {
     const confirmed = a => a.cancellationEvidenceId && (a.state === 'cancelled-no-work' && a.usefulWork === false
       || ownerInterruption && a.id === t.queueOwnerChoice.previousAttemptId && a.state === 'interrupted' && a.usefulWork === true
       || a.terminalHandoff === true && a.state === 'failed' && a.failureKind === 'infra' && company(candidateParts(s,c).account)
-        && (a.rerouteReason === 'thread-too-large' || a.rerouteReason === 'ttadk-quota-exhausted' && a.actual?.accountId !== c.accountId)
+        && (a.rerouteReason === 'thread-too-large' || a.rerouteReason === 'ttadk-quota-exhausted' && a.actual?.accountId !== c.accountId
+          || a.rerouteReason === 'ttadk-model-expired' && (a.actual?.accountId !== c.accountId || a.actual?.modelId !== c.modelId))
       || a.terminalProviderDenial === true && a.rerouteReason === 'provider-quota-denied' && a.state === 'failed'
         && personalAccount(a.actual?.accountId) && a.failureKind === 'infra' && (company(candidateParts(s,c).account) || denialHandoff));
     if (!checked.length || checked.some(a => !confirmed(a)))

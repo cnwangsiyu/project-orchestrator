@@ -32,7 +32,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   const models = options.noModels ? [] : options.defer ? [SOL, ASTRA] : [SOL, ASTRA, 'gpt-5.6-sol', 'gpt-5.6-terra', 'deepseek-v4.1-flash'];
   const tr = { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, windows: [], models,
     quota: { sampledAt: now, daily: options.canonical ? { [SOL]: { depleted: true }, [ASTRA]: { depleted: true } } : {} }, load: {} };
-  const tt = { name: ttName, kind: 'ttadk', home: ttHome, models: options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical || options.ttName ? [SOL] : [],
+  const tt = { name: ttName, kind: 'ttadk', home: ttHome, models: options.ttModels ?? (options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical || options.ttName ? [SOL] : []),
     healthy: !!(options.companyReviews || options.ttReady), live: true, reason: options.companyReviews || options.ttReady ? null : 'its daily token quota is used up',
     windows: [], usage: { used: options.companyReviews || options.ttReady ? 10 : 100, limit: 100, resetsAt: now + 5 * min } };
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
@@ -145,6 +145,55 @@ try {
   assert.equal(quotaUnconfirmed.calls.filter(c => c.method === 'turn/start').length, 1);
   assert.ok(!fs.existsSync(path.join(quotaUnconfirmed.task, 'reroute.json')));
   console.log('ok   TTADK quota updates routing even when the source cannot be replaced safely');
+  for (const [error, reason, expiredAt, account, model] of [
+    ['unexpected status 401 Unauthorized: ak-model permission expired at 2026-07-17 12:30:00 +0000 UTC', 'expired', Date.UTC(2026, 6, 17, 12, 30), 'gateway', ASTRA],
+    [{ statusCode: 403, message: 'Model permission was denied' }, 'denied', undefined, 'trae', SOL],
+  ]) {
+    const label = 'model-' + reason;
+    const r = run(label, { mode: 'model-denial', error, readWork: reason === 'denied' },
+      ['--failure-kind', 'quality', '--exclude-model', 'gemini'], {
+        ttName: 'gateway', ttReady: true, ttModels: account === 'gateway' ? [SOL, ASTRA] : [SOL],
+      });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /ttadk-model-expired:/);
+    const { models } = JSON.parse(fs.readFileSync(path.join(r.ttHome, 'model-unavailable.json'), 'utf8'));
+    assert.deepEqual(models, { [SOL]: { reason, seenAt: models[SOL].seenAt, ...(expiredAt === undefined ? {} : { expiredAt }) } });
+    assert.ok(models[SOL].seenAt >= now);
+    assert.ok(!fs.existsSync(path.join(r.ttHome, 'quota-limit.json')));
+    const state = recovery(r);
+    assert.equal(state.reason, 'ttadk-model-expired');
+    assert.equal(state.from.workStarted, reason === 'denied');
+    assert.equal(routeFlag(state.routeArgs, 'exclude-account'), 'main,b');
+    assert.equal(routeFlag(state.routeArgs, 'exclude-model'), 'gemini');
+    assert.equal(routeFlag(state.routeArgs, 'exclude-lane'), 'gateway:' + SOL);
+    assert.equal(routeFlag(state.routeArgs, 'failure-kind'), 'infra');
+    assert.equal(state.route.pick.account, account);
+    assert.equal(state.route.pick.model, model);
+    assert.match(state.recovery.continuationPrompt, /preserve its completed and uncommitted work/);
+    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, 2);
+    assert.equal(r.calls.filter(c => c.method === 'turn/interrupt').length, 0);
+    console.log('ok   TTADK model ' + reason + ' persists and hands off only the affected lane');
+  }
+  const modelUnconfirmed = run('model-unconfirmed', { mode: 'model-denial', readStatus: 'inProgress',
+    error: '403 Forbidden: model access denied' }, [], { ttName: 'ttadk' });
+  assert.equal(modelUnconfirmed.status, 1, modelUnconfirmed.stderr + modelUnconfirmed.stdout);
+  assert.ok(fs.existsSync(path.join(modelUnconfirmed.ttHome, 'model-unavailable.json')));
+  assert.match(modelUnconfirmed.stdout, /terminal state is unconfirmed/);
+  assert.equal(modelUnconfirmed.calls.filter(c => c.method === 'turn/start').length, 1);
+  assert.ok(!fs.existsSync(path.join(modelUnconfirmed.task, 'reroute.json')));
+  console.log('ok   TTADK model denial persists even when the source cannot be replaced safely');
+  for (const [label, error] of [
+    ['ordinary-401', '401 Unauthorized: session expired'],
+    ['ordinary-403', '403 Forbidden: access denied'],
+    ['other-status', '404 Not Found: model permission denied'],
+    ['policy', { message: '403 Forbidden: model permission denied', codexErrorInfo: 'cyberPolicy' }],
+  ]) {
+    const r = run(label, { mode: 'model-denial', error }, [], { ttName: 'ttadk', ttReady: true });
+    assert.equal(r.status, 1, r.stderr + r.stdout);
+    assert.ok(!fs.existsSync(path.join(r.ttHome, 'model-unavailable.json')));
+    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, 1);
+  }
+  console.log('ok   unrelated HTTP failures and policy blocks leave the TTADK model catalog intact');
   for (const turn of ['guard', 'provider']) {
     const r = run('size-' + turn, { mode: 'size' }, ['--failure-kind=quality'], { turn });
     assert.equal(r.status, 0, r.stderr + r.stdout);

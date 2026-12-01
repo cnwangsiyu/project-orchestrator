@@ -29,7 +29,7 @@ if (process.argv[1]?.endsWith('/route.mjs') && config.routeFailure) {
 }
 const flag = (name) => { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : null; };
 const model = flag('model')?.toLowerCase(), account = flag('account');
-const terminalHandoff = config.mode === 'size' || config.mode === 'quota';
+const terminalHandoff = ['size', 'quota', 'model-denial'].includes(config.mode);
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
 const threadId = terminalHandoff && !source ? 'fresh-successor' : 'fixture';
@@ -77,7 +77,7 @@ globalThis.WebSocket = class {
         if (terminalHandoff) {
           this.failed = true;
           notify('turn/completed', { turn: { id: 'turn', status: 'failed', items: turn.items,
-            error: { message: config.error ?? 'exceeded request buffer limit' } } }); return;
+            error: typeof config.error === 'object' ? config.error : { message: config.error ?? 'exceeded request buffer limit' } } }); return;
         }
         if (config.mode === 'restriction' || config.mode === 'policy') {
           this.failed = true;

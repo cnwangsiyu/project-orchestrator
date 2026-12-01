@@ -287,6 +287,32 @@ const run = (sc, args0, overrides = {}) => {
   return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env,dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
 };
 {
+  const deniedHome = path.join(tmp, 'model-denied');
+  fs.mkdirSync(deniedHome);
+  const record = path.join(deniedHome, 'model-unavailable.json');
+  const sol = 'gpt-6.1-sol', terra = 'gpt-5.6-terra';
+  S.modelDenial = { claude: [], codex: [
+    tt({ home: deniedHome, models: [sol, terra] }),
+    tt({ name: 'ttadk-peer', home: path.join(tmp, 'ttadk-peer'), models: [sol] }),
+  ] };
+  const pick = (...args) => parseRouteJSON(run('modelDenial', ['lookup', '--dry', ...args])).pick;
+  try {
+    assert.equal(pick('--exclude-account', 'ttadk-peer', '--exclude-model', terra)?.model, sol);
+    fs.writeFileSync(record, JSON.stringify({ models: {
+      'GPT-6.1-Sol': { reason: 'expired', seenAt: now - 365 * 24 * h, expiredAt: now - 366 * 24 * h },
+    } }));
+    assert.equal(pick('--exclude-account', 'ttadk-peer')?.model, terra);
+    assert.notEqual(pick('--exclude-account', 'ttadk-peer', '--exclude-model', terra)?.model, sol);
+    assert.equal(pick('--exclude-account', 'ttadk')?.model, sol);
+    assert.equal(pick('--exclude-account', 'ttadk')?.account, 'ttadk-peer');
+    console.log('ok   an old TTADK denial removes just that account model from a fresh catalog');
+  } catch (error) {
+    fail++;
+    console.log('FAIL TTADK model denial: ' + error.stack);
+  }
+}
+
+{
   const shared = path.join(tmp, 'priority-window');
   const env = { RULES_SHARED: shared, ROUTE_REQUEST_ID: 'window-fixture' };
   const noWindow = { ...env, RULES_SHARED: tmp };

@@ -83,6 +83,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   const selection=opts.queueSelection;
   const sizeHandoff = reason === 'thread-too-large';
   const companyDenial = reason === 'ttadk-quota-exhausted';
+  const modelDenial = reason === 'ttadk-model-expired';
   if (!args || !selection&&(routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
@@ -104,15 +105,17 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     : path.join(path.resolve(opts.cwd ?? '.'), '.reroute', String(opts.name ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_'));
   next=setRouteFlag(next,'task-dir',taskDir);
   const routeCommand = sizeHandoff ? freshThreadRoute(next, scripts, { argv: true })
-    : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial ? infraRouteArgs(next) : next)];
+    : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial || modelDenial ? infraRouteArgs(next) : next)];
   const [, routeScript, ...routeArgs] = routeCommand;
-  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${usageLimit ? 'ended at the provider usage limit; preserve its completed and uncommitted work' : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
-  const evidenceKind = sizeHandoff || usageLimit ? reason : 'cancelled-no-work';
+  const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
+  const terminalDenial = usageLimit || modelDenial;
+  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
+  const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     reason, from, cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
     alternative, status: 'routing', recovery: {
       instructions: sizeHandoff ? 'Re-run the recorded route and launch a fresh thread with continuationPrompt. Verify work from the prior thread before redoing side effects.'
-        : usageLimit ? 'The previous turn ended at the provider usage limit. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt. Do not resume the exhausted turn.'
+        : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
       continuationPrompt: handover, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
