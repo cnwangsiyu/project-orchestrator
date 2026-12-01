@@ -20,7 +20,7 @@ import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
 import { readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
 import { routePure } from './pipeline/index.mjs';
-import { modelPreference, policyEffort } from './pipeline/policy.mjs';
+import { modelPreference, policyEffort, traeStrongDecision, traeStrongModels, traeStrongPatienceMin } from './pipeline/policy.mjs';
 import { readQueue } from './worker-queue.mjs';
 import { readLeases } from './resource-data.mjs';
 import { publishPersonalQuota, readRoutingObservations, saveRoutingObservations } from './routing-observations.mjs';
@@ -305,6 +305,10 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
+        ...(r.decision === traeStrongDecision && r.reason === 'queue-too-slow' && r.from.workStarted === false
+          && r.from.waitedMin >= traeStrongPatienceMin && r.cancellationEvidenceId.startsWith('cancelled-no-work:')
+          && profiles[r.from.account]?.kind === 'trae' && Object.hasOwn(traeStrongModels, r.from.model)
+          ? { rerouteDecision: traeStrongDecision } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,
         failureKind:r.reason==='policy-block'?'policy-block':'infra'});
       const choice=r.route?.plan?.task?.queueOwnerChoice;

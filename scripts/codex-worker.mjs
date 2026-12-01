@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
-import {modelPreference} from './lib/pipeline/policy.mjs';
+import {modelPreference, traeStrongDecision, traeStrongModels, traeStrongPatienceMin} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // codex-worker: run and steer Codex workers through a shared Codex app-server ("hub") over WebSocket.
 //
@@ -627,6 +627,9 @@ const REROUTE_DEPTH = Number(opts['auto-reroute-depth'] ?? (ROUTE_ARGS && routeF
 if (!Number.isInteger(REROUTE_DEPTH) || REROUTE_DEPTH < 0) die('--auto-reroute-depth takes a whole number >= 0');
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
+const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision && PROF?.kind === 'trae'
+  && Object.hasOwn(traeStrongModels, String(opts.model).toLowerCase())
+  && PATIENCE_MIN === traeStrongPatienceMin && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
 if (cmd === 'start') tracker?.warning();
@@ -1903,8 +1906,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   quotaAlarm.unref(); cleanups.add(() => clearInterval(quotaAlarm));
   void pollWorkerQuota({ owner: tracker?.owner });
   let runningSince = Date.now(), completedItems = 0;
-  const noticePolicyAtFollow=queuePolicy()?.enabled;
-  let queueSince = !noticePolicyAtFollow&&PATIENCE_MIN!=null&&!BACKGROUND?Date.now():null, queuePosition = null, lastPrintedQueue = null, queuePrinted = null;
+  const noticePolicyAtFollow = !STRONG_QUEUE && queuePolicy()?.enabled;
+  let queueSince = !noticePolicyAtFollow && PATIENCE_MIN != null && !BACKGROUND
+    ? (STRONG_QUEUE ? submittedAt : null) ?? Date.now() : null;
+  let queuePosition = null, lastPrintedQueue = null, queuePrinted = null;
   const previousQueue = PROF?.home ? readQueue(PROF.home, threadId) : null;
   if (turnHasWork({items}) || previousQueue?.turnId === turnId && previousQueue.workStarted
     && ['ready','waiting','queued'].includes(previousQueue.state)) {
@@ -1913,7 +1918,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   let observedQueueSince = previousQueue?.turnId === turnId && ['waiting', 'queued'].includes(previousQueue.state)
     ? previousQueue.since : null;
   if (previousQueue?.turnId === turnId && previousQueue.state === 'tool-active') observedQueueSince=previousQueue.since;
-  if (noticePolicyAtFollow&&Number.isFinite(observedQueueSince) && observedQueueSince >= 0 && observedQueueSince <= Date.now()) queueSince = observedQueueSince;
+  if ((noticePolicyAtFollow || STRONG_QUEUE)&&Number.isFinite(observedQueueSince) && observedQueueSince >= 0 && observedQueueSince <= Date.now()) queueSince = observedQueueSince;
   if (previousQueue?.turnId === turnId && queueWaiting(previousQueue)) queuePosition=previousQueue.position;
   let lastActivityAt=previousQueue?.turnId===turnId ? previousQueue.lastActivityAt ?? 0 : 0;
   let lastAdvanceAt=previousQueue?.turnId===turnId ? previousQueue.lastAdvanceAt ?? observedQueueSince : null;
@@ -2060,7 +2065,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const drain = spanMin >= 2 && last.pos < first.pos ? (first.pos - last.pos) / spanMin : null;
     const predicted = drain > 0 && pos != null && pos > 0 ? pos / drain : null;
     const waitedMin = Math.max(0, (t - queueSince) / 60000);
-    const policy=queuePolicy(t);
+    const policy = STRONG_QUEUE ? null : queuePolicy(t);
     if(policy?.enabled) {
       const queue=currentQueue();
       if (!ownerRow.owner || noticeCheck || runningTools.size || !queueWaiting(queue) || !sameQueueEpisode(queue,ownerRow,queueSince)) return false;
@@ -2092,9 +2097,11 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       return false;
     }
     if(workStarted||BACKGROUND||PATIENCE_MIN==null)return false;
-    const deadlineMin = Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
+    const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
     const elapsed = waitedMin >= deadlineMin;
-    if (!elapsed && (predicted == null || predicted + waitedMin <= deadlineMin)) return false;
+    if (!elapsed && (STRONG_QUEUE || predicted == null || predicted + waitedMin <= deadlineMin)) return false;
+    if (STRONG_QUEUE && (!ROUTE_ARGS || REROUTE_DEPTH >= 2 || routeFlag(ROUTE_ARGS, 'signing')
+      || heldTaskResources(ROUTE_ARGS, opts.name))) return false;
     // Latch before printing or sending the RPC: further queue/completion notifications must not race this handoff.
     handingOff = true; exitCode = 7;
     const alt = QUEUE_ALT ?? `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} and the same --failures`;
@@ -2120,6 +2127,15 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
               await report(threadId, before, final, usage); return;
             }
             console.log('reroute-skipped: turn has started or produced work; continue following it'); return;
+          }
+        }
+        if (STRONG_QUEUE) {
+          if (heldTaskResources(ROUTE_ARGS, opts.name)) {
+            handingOff = false; exitCode = null; clearTimeout(deadline); return;
+          }
+          if (!claimWorkerHandoff(account, threadId, turnId, opts)) {
+            console.log('reroute-skipped: automatic queue handoff already claimed or source turn changed');
+            finish(7); return;
           }
         }
         await call('turn/interrupt', { threadId, turnId });
@@ -2179,7 +2195,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   };
   if (queuePolicy()?.enabled || PATIENCE_MIN != null && !BACKGROUND) {
     const patienceAlarm = setInterval(() => checkPatience(Date.now(), queuePosition, false),
-      queuePolicy()?.enabled ? 1000 : Math.min(60000, Math.max(1000, PATIENCE_MIN * 6000)));
+      STRONG_QUEUE || queuePolicy()?.enabled ? 1000 : Math.min(60000, Math.max(1000, PATIENCE_MIN * 6000)));
     patienceAlarm.unref(); cleanups.add(() => clearInterval(patienceAlarm));
   }
   if (STALL_MIN > 0) {

@@ -10,6 +10,15 @@ export const companyDowngrade = model => TIERS.light.includes(policyModel(model)
 export const normalTierOverflow = task => ['normal', 'hard'].includes(task.tier)
   && task.contentLabels.includes('ordinary') && !task.reviewClass && !task.flags.signing
   && !task.flags['allow-low-priority-queue'] && (!task.queueOwnerChoice || task.queueOwnerChoice.requireFloor) && !task.requirements.resetRedemption;
+export const traeStrongSince = '2026-12-01';
+export const traeStrongDecision = 'C-20261201-25';
+export const traeStrongPatienceMin = 10;
+export const traeStrongModels = Object.freeze({
+  'gpt-6.2-sol': 'gpt-6.2-sol',
+  'gpt-6-astra': 'gpt-6.2-astra',
+});
+export const traeStrongRetry = task => task.previousAttempts.find(a => a.rerouteDecision === traeStrongDecision
+  && a.taskId === task.taskId && (a.role ?? 'primary') === task.role);
 export const tierApprovalRef = 'standing:normal-tier-main-2026-11-24';
 export const tierDecision = '2026-11-24 “可以按照路由规则走个人的几个模型，不需要授权”';
 export const mandatoryClaudeApprovalRef = 'standing:codex-mandatory-review-2026-11-24';

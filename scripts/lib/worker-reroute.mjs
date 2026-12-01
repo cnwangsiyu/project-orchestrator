@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
+import { traeStrongDecision, traeStrongModels, traeStrongPatienceMin } from './pipeline/policy.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
@@ -95,6 +96,9 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   const held = heldTaskResources(args, opts.name);
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
+  const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
+    && Object.hasOwn(traeStrongModels, from.model) && from.waitedMin >= traeStrongPatienceMin
+    && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
   const usageLimit = companyDenial || reason === 'provider-quota-denied';
@@ -112,7 +116,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
-    reason, from, cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
+    reason, from, ...(strongHandoff ? { decision: traeStrongDecision } : {}), cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
     alternative, status: 'routing', recovery: {
       instructions: sizeHandoff ? 'Re-run the recorded route and launch a fresh thread with continuationPrompt. Verify work from the prior thread before redoing side effects.'
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
@@ -181,7 +185,12 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
     && from.waitedMin >= fallback.queueWaitMinutes && p.personalFallback?.quotaApproved
     && p.approvalRef === p.personalFallback.approvalRef
     && (p.approvalRef === fallback.userDecisionRef || p.approvalRef?.startsWith('standing:personal-priority-'));
-  if (picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && denialReplacement) && !(selection&&p.approvalRef))
+  const strongPersonal = strongHandoff && route.plan?.kind === 'launch'
+    && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
+    && route.plan.primary?.candidate.accountId === pick.account
+    && ['main', 'b'].includes(pick.account) && pick.model === traeStrongModels[from.model] && !pick.company;
+  if (strongHandoff && !strongPersonal
+    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser; persist();
@@ -190,9 +199,10 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
   if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
+    :strongPersonal ? `why: ${traeStrongDecision}: TRAE did not start in ${traeStrongPatienceMin} min → personal ${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
-    from, to, reason, category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
+    from, to, reason, ...(strongPersonal ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
   fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
   fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
   if (!sizeHandoff) onHandoff();

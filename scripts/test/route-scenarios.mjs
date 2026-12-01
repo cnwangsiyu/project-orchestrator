@@ -2130,6 +2130,52 @@ for (const [sc, args] of ERRORS) {
     console.log('ok   BC-172 hard Astra fallback, lower-class alternative, unchanged non-hard/absent/ready-company cases and task/start-wait wording');
   } catch(e) {fail++;console.log(`FAIL BC-172 hard Astra fallback: ${e.stack}`);}
 }
+// C-20261201-25: a fresh strong TRAE bucket can replace a ready personal pick.
+{
+  try {
+    const SOL = 'gpt-6.2-sol', ASTRA = 'gpt-6-astra', personalAstra = 'gpt-6.2-astra';
+    const home = fs.mkdtempSync(path.join(tmp, 'trae-strong-first-'));
+    const bucket = (used, limit) => ({ used, limit, remaining: limit - used, depleted: used === limit, resetsAt: now + 6 * h });
+    const daily = { [SOL]: bucket(79, 80), [ASTRA]: bucket(1, 58) };
+    const trae = tr({ home, models: [SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
+      [SOL]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now },
+    } });
+    const main = acc('main', 20, 120, [], { models: [SOL, personalAstra] });
+    S.traeStrong = { claude: cl(10, 120), codex: [main, trae] };
+    const enabled = { PERSONAL_FALLBACK_FILE: path.join(path.dirname(ROUTE), '../references/personal-fallback.json') };
+    const route = (...args) => parseRouteJSON(run('traeStrong', [...args, '--dry'], enabled));
+    for (const category of ['implement', 'review']) {
+      const r = route(category);
+      assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin], ['trae', SOL, 10], category);
+      assert.equal(r.eta.find(row => row.account === 'trae' && row.model === SOL).confidence, 'UNKNOWN');
+      assert.match(r.why.join(' '), /TRAE gpt-6.2-sol first under user decision 2026-12-01 \(C-20261201-25\); reroute to main if not started in 10 min/);
+      assert.equal(r.queueMode, 'automatic');
+      assert.equal(r.pick.launcher, 'codex-worker');
+      assert.equal(r.pick.workerArgs.includes('--queue-alt-start-min'), false);
+      assert.equal(r.queueAlternative.account, 'main');
+    }
+    fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
+      [ASTRA]: { t: now, state: 'queued', position: 40, drainPerMin: 2 },
+    }));
+    const hard = route('implement-hard');
+    assert.deepEqual([hard.pick.account, hard.pick.model, hard.queuePatienceMin], ['trae', ASTRA, 10]);
+    assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['main', personalAstra]);
+    assert.equal(route('implement', '--exclude-account', 'trae').pick.account, 'main');
+    daily[SOL] = bucket(80, 80);
+    const depleted = route('implement');
+    assert.deepEqual([depleted.pick.account, depleted.pick.model], ['main', SOL]);
+    assert.equal(depleted.queuePatienceMin, null);
+    daily[SOL] = bucket(17, 80);
+    const escalation = route('debug', '--failures', '2', '--actual', `codex:${SOL}:xhigh@main`);
+    assert.deepEqual([escalation.pick.account, escalation.pick.model], ['main', personalAstra]);
+    assert.equal(escalation.queuePatienceMin, null);
+    trae.healthy = trae.live = false;
+    const down = route('implement');
+    assert.deepEqual([down.pick.account, down.pick.model], ['main', SOL]);
+    assert.equal(down.queuePatienceMin, null);
+    console.log('ok   TRAE strong first: normal/review overload, hard Astra, depleted, quality escalation, hub down and explicit exclusion');
+  } catch (e) { fail++; console.log(`FAIL TRAE strong first: ${e.stack}`); }
+}
 fs.rmSync(tmp, { recursive: true, force: true });
 // Reports are opt-in so fixture runs do not overwrite another task's temporary report.
 if(process.env.ROUTE_EXPECTATION_REPORT)fs.writeFileSync(process.env.ROUTE_EXPECTATION_REPORT,JSON.stringify(expectationChanges,null,2));

@@ -21,6 +21,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   if (options.staleRecovery) fs.writeFileSync(path.join(task, 'reroute.json'),
     JSON.stringify({ t: now - min, depth: 2, status: 'deferred', from: { threadId: 'old-attempt' } }));
   const source = options.source ?? SOL;
+  const hardStrong = options.strong && source === ASTRA;
   const ttName = options.ttName ?? 'ttadk';
   const sourceAccount = options.ttName ?? 'trae';
   const ttHome = path.join(home, 'tt'); fs.mkdirSync(ttHome);
@@ -29,14 +30,34 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.companyReviews || options.canonical || options.ttName ? { [ttName]: { kind: 'ttadk', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
     ...(options.authGuard ? { main: { home: path.join(home, 'personal'), hub: 'ws://127.0.0.1:1',
       id: 'public-main-id', email: 'cached@example.com', plan: 'prolite' } } : {}) }));
+  const mainHome = path.join(home, 'main');
+  if (options.strong) {
+    fs.mkdirSync(mainHome);
+    const existing = JSON.parse(fs.readFileSync(profiles, 'utf8'));
+    fs.writeFileSync(profiles, JSON.stringify({ ...existing, main: {
+      kind: 'chatgpt', home: mainHome, hub: 'ws://127.0.0.1:1', id: 'public-main-id',
+      email: 'cached@example.com', plan: 'prolite',
+    } }));
+  }
   const models = options.noModels ? [] : options.defer ? [SOL, ASTRA] : [SOL, ASTRA, 'gpt-5.6-sol', 'gpt-5.6-terra', 'deepseek-v4.1-flash'];
   const tr = { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, windows: [], models,
     quota: { sampledAt: now, daily: options.canonical ? { [SOL]: { depleted: true }, [ASTRA]: { depleted: true } } : {} }, load: {} };
   const tt = { name: ttName, kind: 'ttadk', home: ttHome, models: options.ttModels ?? (options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical || options.ttName ? [SOL] : []),
     healthy: !!(options.companyReviews || options.ttReady), live: true, reason: options.companyReviews || options.ttReady ? null : 'its daily token quota is used up',
     windows: [], usage: { used: options.companyReviews || options.ttReady ? 10 : 100, limit: 100, resetsAt: now + 5 * min } };
+  const personal = options.strong ? [{ name: 'main', live: true, email: 'cached@example.com',
+    home: mainHome, plan: 'prolite', seenAt: now, models: [hardStrong ? 'gpt-6.2-astra' : source],
+    windows: [{ label: 'week', used: 20, resetsAt: now + 120 * 60 * min, windowMins: 10080 }] }] : [];
+  if (options.strong) {
+    tr.models = [source, 'gpt-5.6-terra'];
+    tr.quota.daily[source] = { used: 17, limit: 80, remaining: 63, depleted: false, resetsAt: now + 360 * min };
+    tr.load = { [source]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now } };
+  }
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
-    codexAccounts: [tt, tr, ...(config.everyHop || options.peerReady ? [{...tt,name:'peer',kind:'trae',models:[ASTRA],healthy:true,live:true,reason:null,usage:{used:10,limit:100,resetsAt:now+3600000}}] : [])], errors: {}, history: {} }));
+    codexAccounts: [...personal, tt, tr, ...(config.everyHop || options.peerReady ? [{...tt,name:'peer',kind:'trae',models:[ASTRA],healthy:true,live:true,reason:null,usage:{used:10,limit:100,resetsAt:now+3600000}}] : [])], errors: {}, history: {} }));
+  if (hardStrong) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
+    [source]: { t: now, state: 'queued', position: 40, drainPerMin: 2 },
+  }));
   if (options.defer) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({ [SOL]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
   if (options.canonical) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     [ASTRA]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
@@ -54,11 +75,13 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ROUTE_LOG_FILE: log, RULES_SHARED: dir, PERSONAL_FALLBACK_FILE: path.join(dir, 'fallback-off.json'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(dir, 'rotation'),
     REROUTE_FIXTURE: JSON.stringify({ sourceAccount, source, rpc, ...(options.authGuard ? { authGuard: guard } : {}), ...config }),
     ...(options.authGuard ? { NODE_OPTIONS: `--import=${transport}` } : {}) };
-  fs.writeFileSync(env.PERSONAL_FALLBACK_FILE, '{"enabled":false}');
+  fs.writeFileSync(env.PERSONAL_FALLBACK_FILE, options.strong
+    ? fs.readFileSync(path.join(scripts, '../references/personal-fallback.json'))
+    : '{"enabled":false}');
   // The accepted Sol attempt sets a real quality floor. A hard task can move to
   // company Astra; ordinary analysis cannot silently fall to 5.6-Sol or Flash.
-  let routeArgs = ['implement-hard', '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
-    '--failures', '0', '--exclude-account', 'main,b', ...flags];
+  let routeArgs = [options.strong && !hardStrong ? 'implement' : 'implement-hard', '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
+    '--failures', '0', ...(!options.strong ? ['--exclude-account', 'main,b'] : []), ...flags];
   if (options.template) for (const key of ['cwd', 'task-dir']) routeArgs = setRouteFlag(routeArgs, key, null);
   const priorFinal = options.turn && path.join(task, 'final.md');
   const brief = path.join(dir, 'original', 'brief.md');
@@ -92,6 +115,13 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
     options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.'];
   const childOptions = { env, encoding: 'utf8', timeout: 15000 };
+  if (options.strong) {
+    const routed = JSON.parse(execFileSync(process.execPath, [path.join(scripts, 'route.mjs'),
+      ...routeArgs, '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7', '--json'], { env, encoding: 'utf8' }));
+    assert.equal(routed.queuePatienceMin, 10, JSON.stringify(routed.shortWhy));
+    assert.equal(routed.pick.account, 'trae');
+    command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
+  }
   const r = spawnSync(process.execPath, command, childOptions);
   assert.equal(r.error, undefined, `${label}: ${r.error?.message}`);
   const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
@@ -114,6 +144,38 @@ try {
   assert.equal(hopped.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
   const hop = hopped.rows.find((r) => r.kind === 'reroute'); assert.ok(hop.automatic); assert.equal(hop.from.model, SOL);
   assert.ok(hopped.rows.some((r) => r.kind === 'launch' && r.model === hop.to.model));
+  const strongOptions = { strong: true, source: 'gpt-6.2-sol' };
+  const strong = run('strong-10-minutes', { queueAgeMin: 10, samples: [[0, 100], [10 * min, 100]] }, [], strongOptions);
+  assert.equal(strong.status, 0, strong.stderr + strong.stdout);
+  const strongHop = strong.rows.find(row => row.kind === 'reroute');
+  assert.equal(strongHop.automatic, true);
+  assert.equal(strongHop.decision, 'C-20261201-25');
+  assert.equal(strongHop.from.waitedMin, 10);
+  assert.equal(strongHop.from.workStarted, false);
+  assert.deepEqual([strongHop.to.account, strongHop.to.model], ['main', strongOptions.source]);
+  assert.equal(strong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
+  const repeatedStrong = strong.repeat();
+  assert.equal(repeatedStrong.status, 7, repeatedStrong.stderr + repeatedStrong.stdout);
+  assert.match(repeatedStrong.stdout, /automatic queue handoff already claimed/);
+  assert.equal(repeatedStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
+  const strongRecovery = JSON.parse(fs.readFileSync(path.join(strong.task, 'reroute.json'), 'utf8'));
+  assert.equal(routeFlag(strongRecovery.routeArgs, 'failures'), '0');
+  assert.equal(routeFlag(strongRecovery.routeArgs, 'exclude-lane'), `trae:${strongOptions.source}`);
+  const hard = run('strong-hard-10-minutes', { queueAgeMin: 10, samples: [[0, 100], [10 * min, 100]] }, [],
+    { strong: true, source: ASTRA });
+  assert.equal(hard.status, 0, hard.stderr + hard.stdout);
+  const hardHop = hard.rows.find(row => row.kind === 'reroute');
+  assert.deepEqual([hardHop.from.model, hardHop.to.account, hardHop.to.model], [ASTRA, 'main', 'gpt-6.2-astra']);
+  const beforeDeadline = run('strong-before-deadline', {
+    queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
+  }, [], strongOptions);
+  assert.equal(beforeDeadline.status, 0, beforeDeadline.stderr + beforeDeadline.stdout);
+  assert.equal(beforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
+  const started = run('strong-started', {
+    queueAgeMin: 11, samples: [[0, 100], [11 * min, 100]], readWork: true, complete: true,
+  }, [], strongOptions);
+  assert.equal(started.status, 0, started.stderr + started.stdout);
+  assert.equal(started.calls.some(call => call.method === 'turn/interrupt'), false);
   const events = (r) => fs.readFileSync(path.join(r.dir, 'worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   const recovery = r => JSON.parse(fs.readFileSync(path.join(r.task, 'reroute.json'), 'utf8'));
   for (const [kind, ttName] of [['daily', 'ttadk'], ['hourly', 'gateway']]) {

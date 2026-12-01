@@ -11,7 +11,7 @@ import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
-  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef } from './policy.mjs';
+  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, traeStrongPatienceMin, traeStrongRetry } from './policy.mjs';
 import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
@@ -41,7 +41,16 @@ export function presentRoute(plan, view, context) {
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
-  if(snapshot.personalFallback?.enabled) {
+  const strongFallback = plan.kind === 'launch' && plan.trace?.comparator?.traeStrongFallback;
+  const ownerQueue = !strongFallback && snapshot.personalFallback?.enabled;
+  if (strongFallback) {
+    const i = notes.findIndex(line => line.startsWith('Queue patience:'));
+    if (i >= 0) notes.splice(i, 1);
+    why.push(`TRAE ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); reroute to ${strongFallback.accountId} if not started in ${traeStrongPatienceMin} min`);
+  }
+  if (plan.kind === 'launch' && traeStrongRetry(t))
+    why.push(`TRAE did not start within ${traeStrongPatienceMin} min; personal fallback under user decision ${traeStrongDecision}.`);
+  if(ownerQueue) {
     const i=notes.findIndex(line=>line.startsWith('Queue patience:'));
     if(i>=0) {
       const count=snapshot.personalFallback.queueAutoChoiceAfterNotices;
@@ -155,18 +164,21 @@ export function presentRoute(plan, view, context) {
         unknown:estimate.confidence==='UNKNOWN', lane:{position:known(lane.position),drainPerMin:known(lane.drainPerMin)} };
     });
   const chosenEstimate = seat && displayEstimate(seat.estimate);
-  const low = c && company(candidateParts(snapshot,c).account) && (seat.estimate.patienceMin!==null);
-  let patience = low ? seat.estimate.patienceMin ?? 30 : null;
+  const low = !!strongFallback || c && company(candidateParts(snapshot,c).account) && seat.estimate.patienceMin!==null;
+  let patience = strongFallback ? traeStrongPatienceMin : low ? seat.estimate.patienceMin ?? 30 : null;
   const altRows = estimatedRows.filter((r)=>r.candidate.accountId!==c?.accountId || r.candidate.modelId!==c?.modelId)
     .filter((r)=>company(candidateParts(snapshot,r.candidate).account) && r.predicates.every((p)=>p.ok || p.reason?.code==='PROVIDER_QUOTA_DENIED'));
-  const alternative = altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
+  const alternative = strongFallback
+    ? estimatedRows.find(row => row.candidate.id === strongFallback.id)
+    : altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
     || (a.estimate.completionMin??Infinity)-(b.estimate.completionMin??Infinity))[0];
-  if(low&&alternative?.estimate.startDelayMin>0) patience=Math.min(patience,alternative.estimate.startDelayMin*.25);
+  if(!strongFallback&&low&&alternative?.estimate.startDelayMin>0) patience=Math.min(patience,alternative.estimate.startDelayMin*.25);
   const altArgs = [...routeArgs];
   for(const key of ['--fresh','--exclude-lane']) { const i=altArgs.indexOf(key); if(i>=0) altArgs.splice(i,key==='--fresh'?1:2); }
   if(c) altArgs.push('--exclude-lane',[f['exclude-lane'],`${c.accountId}:${c.modelId}`].filter(Boolean).join(','));
   const queueAlternative = low ? { model:alternative?.candidate.modelId??null,account:alternative?.candidate.accountId??null,
-    basis:alternative?.estimate.basis??null,startDelayMin:alternative?.estimate.startDelayMin??null,routeArgs:altArgs } : null;
+    basis:alternative?.estimate.basis??null,startDelayMin:alternative?.estimate.startDelayMin??null,routeArgs:altArgs,
+    ...(strongFallback ? { decision: traeStrongDecision } : {}) } : null;
   const listedCandidates = [c, ...(plan.reviewers ?? []).map(row => row.candidate),
     ...(plan.reviewerProposals ?? []).map(row => row.candidate), ...(plan.suggestions ?? []),
     ...(plan.gatedAlternatives ?? []).map(row => row.candidate), ...(low ? [alternative?.candidate] : [])];
@@ -181,7 +193,7 @@ export function presentRoute(plan, view, context) {
     const outputBase=`${taskDir}/codex${suffix}`;
     const paths=context.launchPaths?.[s.role]??{brief:`${taskDir}/brief.md`,out:`${outputBase}-last.md`,log:`${outputBase}.jsonl`};
     const seatLow=company(a)&&s.estimate.patienceMin!==null;
-    const seatPatience=seatLow?s.estimate.patienceMin??30:null;
+    const seatPatience=primary && strongFallback ? patience : seatLow ? s.estimate.patienceMin??30 : null;
     const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:task.sandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
@@ -215,7 +227,7 @@ export function presentRoute(plan, view, context) {
     if(task.needsRes) args.push('--needs-res');
     if(task.flags.network) args.push('--network',task.flags.network);
     if(seatPatience!==null) args.push('--queue-patience-min',String(seatPatience),'--alt',primary?queueAlt:'Return this result to the owner and replan the required reviewer set, preserving artifact and family independence.',...(primary?['--queue-alternative',JSON.stringify(queueAlternative)]:[]));
-    if(primary&&queueAlternative?.startDelayMin!==null && queueAlternative?.startDelayMin!==undefined) args.push('--queue-alt-start-min',String(queueAlternative.startDelayMin));
+    if(primary&&!strongFallback&&queueAlternative?.startDelayMin!==null && queueAlternative?.startDelayMin!==undefined) args.push('--queue-alt-start-min',String(queueAlternative.startDelayMin));
     if(task.category==='computer-use') args.push('--computer-use-apps',task.allowedApps.join(','));
     if(['browser','ui-browser'].includes(task.category)) args.push('--browser-origins',task.allowedOrigins.join(','));
     if(task.flags['no-browser-preflight']) args.push('--no-browser-preflight');
@@ -378,7 +390,7 @@ export function presentRoute(plan, view, context) {
     background:t.background,tier:t.tier,kind:plan.kind,blocked,executable:plan.kind==='launch',routeId:plan.routeId,planHash:plan.planHash,
     deferred:plan.kind==='defer'?plan.reason.text:(!pick&&blocked?plan.reasons.map((r)=>r.text).join('; '):null),
     deferUntil:plan.deferUntil??null,deferReason:plan.reason?.text??null,deferRunnerUp:plan.runnerUp?{model:plan.runnerUp.modelId,account:plan.runnerUp.accountId}:null,
-    eta,queuePatienceMin:patience,queueMode:snapshot.personalFallback?.enabled?'owner':'legacy',queueNoticeAfterMin:snapshot.personalFallback?.enabled?0:null,
+    eta,queuePatienceMin:patience,queueMode:strongFallback?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
     queueAlt,queueAlternative,pick,queueFallbackPolicy:snapshot.personalFallback?.enabled?snapshot.personalFallback:null,secondOpinion:plan.reviewers[0]?launch(plan.reviewers[0],plan.kind==='launch'):plan.reviewerProposals?.[0]?launch(plan.reviewerProposals[0],false):null,
     needsUserOK:[...new Set(needsUserOK)],tellUser:[...new Set(tellUser)],why,shortWhy,notes,shortNotes,fixedNotes,workerRulesVersion:sourceDigest.version,
     redeemFirst:card ? { ...card, account:c.accountId, message:redemption.reason.text } : null,balance,quota,quotaSummary,plan };

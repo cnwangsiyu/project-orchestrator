@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable } from
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { personalAccount } from './personal-priority.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -14,8 +14,9 @@ export function companyWouldDowngrade(task, snapshot, companyRows) {
   if (!normalTierOverflow(task)) return false;
   // A light company lane can justify the standing personal grant even when the
   // current queue's actual floor rules that lane out as a replacement.
+  const queuedFallback = task.queueOwnerChoice?.requireFloor || traeStrongRetry(task);
   const eligible = companyRows.filter(row => row.predicates.every(predicate => predicate.ok
-    || task.queueOwnerChoice?.requireFloor && companyDowngrade(row.candidate.modelId)
+    || queuedFallback && companyDowngrade(row.candidate.modelId)
       && predicate.reason?.code === 'RETRY_BELOW_ACTUAL_FLOOR'));
   if (!eligible.some(row => companyDowngrade(row.candidate.modelId))) return false;
   const best = orderCandidates(task, snapshot, eligible.map(row => ({ ...row, ok: true }))).winner;
@@ -262,5 +263,41 @@ export function orderCandidates(task, snapshot, rows) {
       personalLaunchWhy:personalLaunchExplanation(launch,launch.open.find(r=>r.id===decorated[0]?.candidate.accountId)??null),
       policyLock: adversarial(task) ? 'kimi-deepseek-scoped-opus' : null, background: task.background } });
 }
+// Apply the standing preference only where it replaces a proper-tier personal pick.
+export function orderDispatch(task, snapshot, rows) {
+  const fallback = traeStrongRetry(task);
+  if (fallback) {
+    const personal = rows.filter(r => personalAccount(r.candidate.accountId)
+      && r.candidate.modelId === traeStrongModels[fallback.actual?.modelId]
+      && !r.estimate.stalled && r.estimate.startDelayMin === 0);
+    return orderCandidates(task, snapshot, personal);
+  }
+
+  const baseline = orderCandidates(task, snapshot, rows);
+  const personal = baseline.winner?.candidate;
+  const flags = task.flags;
+  if (snapshot.decisionAt < Date.parse(traeStrongSince) || !personalAccount(personal?.accountId)
+    || !['normal', 'hard'].includes(task.tier)
+    || !task.contentLabels.includes('ordinary') || task.qualityFailures
+    || task.selectionCause === 'quality-escalation' || task.background || flags.signing
+    || task.deviceId || flags['device-lease'] || flags['shared-lock'] || flags.account
+    || flags['allow-low-priority-queue'] || task.queueOwnerChoice || task.previousAttempts.at(-1)?.terminalProviderDenial
+    || snapshot.personalPriority?.mode === 'prefer-first') return baseline;
+
+  const strong = rows.filter(r => {
+    const c = r.candidate, { account, lane } = candidateParts(snapshot, c);
+    if (!r.ok || account.kind !== 'trae' || traeStrongModels[c.modelId] !== personal.modelId
+      || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true
+      || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
+      || laneTransportDemoted(snapshot, c)) return false;
+    const usage = known(account.quota.find(q => q.bucketId === c.modelId)?.usage);
+    return usage && usage.resetsAt > snapshot.decisionAt && usage.used < usage.limit
+      && !usage.depleted && (usage.remaining == null || usage.remaining > 0);
+  });
+  if (!strong.length) return baseline;
+  const preferred = orderCandidates(task, snapshot, strong);
+  return freeze({ ...preferred, terms: { ...preferred.terms, traeStrongFallback: personal } });
+}
+
 export const choose = (task, snapshot, rows) => orderCandidates(task, snapshot, rows).winner;
 function tolerateClaude(t,b) { return !b||t.category==='claude-tools'||b.status==='spare'||b.status==='near'&&(t.category==='design'||t.stakes==='high'||t.category==='review-high'); }

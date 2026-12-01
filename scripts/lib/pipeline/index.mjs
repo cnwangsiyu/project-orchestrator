@@ -4,12 +4,12 @@ import { enumerateCandidates, candidateParts } from './candidates.mjs';
 import { evaluateCandidate, needsReviewer, pReviewerSet } from './filters.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
-import { companyWouldDowngrade, orderCandidates, prefersPersonalCodex } from './choose.mjs';
+import { companyWouldDowngrade, orderCandidates, orderDispatch, prefersPersonalCodex } from './choose.mjs';
 import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
 import { isAstra, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
-import { mandatoryClaudeReview } from './policy.mjs';
+import { mandatoryClaudeReview, traeStrongModels, traeStrongRetry } from './policy.mjs';
 
 function assess(task, snapshot, context = {}) {
   const { candidates, diagnostics } = enumerateCandidates(task, snapshot);
@@ -81,7 +81,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     const { account, lane } = candidateParts(snapshot, row.candidate);
     return unavailableDayQuota(account, lane, snapshot);
   };
-  const rankedNow = orderCandidates(task, snapshot, complete);
+  const rankedNow = orderDispatch(task, snapshot, complete);
   const optedQueue = task.flags['allow-low-priority-queue'] && rankedNow.winner && depleted(rankedNow.winner);
   const startable = rankedNow.winner && (!rankedNow.winner.estimate.stalled || optedQueue);
   // Only explicit quota denial may project recovery. All other hard predicates
@@ -102,9 +102,12 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     && r.predicates.every(p => p.ok || ['ATTEMPT_RECONCILIATION_REQUIRED','PREVIOUS_ATTEMPT_UNKNOWN'].includes(p.reason?.code)));
   if (reconciliation) return makePlan('defer', task, snapshot, { ...fields, deferUntil: null, trigger: 'attempt-reconciliation',
     reason: reconciliation.predicates.find(p => p.reason?.code === 'ATTEMPT_RECONCILIATION_REQUIRED').reason });
+  const strongRetry = traeStrongRetry(task);
   if(!startable) {
     const personalRows=assessment.rows.filter(r=>!company(candidateParts(snapshot,r.candidate).account)&&!r.estimate.stalled
-      &&r.estimate.startDelayMin===0&&r.predicates.filter(p=>!p.ok).every(p=>p.gate));
+      && r.estimate.startDelayMin === 0 && r.predicates.filter(p => !p.ok).every(p => p.gate)
+      && (!strongRetry || r.candidate.modelId === traeStrongModels[strongRetry.actual?.modelId]
+        && ['main', 'b'].includes(r.candidate.accountId)));
     const personal=orderCandidates(task,snapshot,personalRows).winner;
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
       suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});
