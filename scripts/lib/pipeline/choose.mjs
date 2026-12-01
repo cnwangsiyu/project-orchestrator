@@ -45,7 +45,7 @@ function finishLeaders(rows) {
     ...(start(ownAnchor) === start(fallback[0]) ? fallback : [])] };
 }
 
-export function orderCandidates(task, snapshot, rows) {
+export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } = {}) {
   // Effort is an approved quality stage, not a speed/expiry bidding dimension.
   const minimum = new Map();
   const stageKey=(c)=>`${c.accountId}:${c.modelId}`;
@@ -168,7 +168,7 @@ export function orderCandidates(task, snapshot, rows) {
   const first=models.find(id=>companyRows.some(r=>policyModel(r.candidate.modelId)===id&&ready(r)));
   if(first) {
     const same=companyRows.filter(r=>policyModel(r.candidate.modelId)===first&&ready(r));
-    const freeTrae=same.filter(r=>parts(r).account.kind==='trae');
+    const freeTrae=preferFreeTrae?same.filter(r=>parts(r).account.kind==='trae'):[];
     const chosen=freeTrae.length?freeTrae:same;
     cohort=cohort.filter(r=>!company(parts(r).account)||chosen.includes(r));
   } else if(cohort.some(r=>!company(parts(r).account)&&r.ok===true&&ready(r))) {
@@ -290,11 +290,12 @@ export function orderDispatch(task, snapshot, rows) {
     const solRung = modelPreference(task, account, snapshot).includes(SOL);
     const equivalent = traeStrongModels[c.modelId] === personal.modelId;
     const solFallback = c.modelId === traeStrongFallbackModel && solRung;
-    const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
-    if (!r.ok || account.kind !== 'trae' || !(equivalent || solFallback || hardSol)
-      || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true
-      || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
+    if (!r.ok || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
       || laneTransportDemoted(snapshot, c)) return false;
+    if (account.kind === 'ttadk') return solFallback && !account.fallbackUnavailable;
+    const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
+    if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol)
+      || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true) return false;
     const usage = known(account.quota.find(q => q.bucketId === c.modelId)?.usage);
     return usage && usage.resetsAt > snapshot.decisionAt && usage.used < usage.limit
       && !usage.depleted && (usage.remaining == null || usage.remaining > 0);
@@ -302,7 +303,10 @@ export function orderDispatch(task, snapshot, rows) {
   if (!strong.length) return baseline;
   const equivalent = strong.filter(r => traeStrongModels[r.candidate.modelId] === personal.modelId);
   const currentSol = strong.filter(r => r.candidate.modelId === 'gpt-6.2-sol');
-  const preferred = orderCandidates(task, snapshot, equivalent.length ? equivalent : currentSol.length ? currentSol : strong);
+  const traeStrong = equivalent.length ? equivalent : currentSol;
+  // On the shared 6.1 rung, use the company comparator without the free-TRAE shortcut.
+  const preferred = traeStrong.length ? orderCandidates(task, snapshot, traeStrong)
+    : orderCandidates(task, snapshot, strong, { preferFreeTrae: false });
   return freeze({ ...preferred, terms: { ...preferred.terms, traeStrongFallback: personal } });
 }
 

@@ -2107,18 +2107,19 @@ for (const [sc, args] of ERRORS) {
 {
   try {
     const home=fs.mkdtempSync(path.join(tmp,'bc172-'));
-    const ASTRA='gpt-6-astra',personalAstra='gpt-6.2-astra',SOL='gpt-6.1-sol';
+    const ASTRA='gpt-6-astra',personalAstra='gpt-6.2-astra',SOL='gpt-6.1-sol',ttSol='gpt-6.2-sol';
     const daily={[ASTRA]:{used:58,limit:58,remaining:0,depleted:true,resetsAt:now+6*h}};
     fs.writeFileSync(path.join(home,'lane-state.json'),JSON.stringify({[ASTRA]:{t:now,state:'queued',position:501,drainPerMin:0}}));
-    S.bc172={claude:cl(10,120),codex:[acc('main',20,120,[],{models:[personalAstra,'gpt-6.2-sol']}),
-      tt(),tr({home,models:[SOL,ASTRA],modelIds:{[SOL]:SOL,[ASTRA]:ASTRA},quota:{daily}})]};
+    // Use the lower hard-tier model outside the scoped TTADK 6.1 override to exercise baseline BC-172.
+    S.bc172={claude:cl(10,120),codex:[acc('main',20,120,[],{models:[personalAstra,ttSol]}),
+      tt({models:[ttSol]}),tr({home,models:[SOL,ASTRA],modelIds:{[SOL]:SOL,[ASTRA]:ASTRA},quota:{daily}})]};
     const enabled={PERSONAL_FALLBACK_FILE:path.join(path.dirname(ROUTE),'../references/personal-fallback.json')};
     const hard=parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled));
     assert.equal(hard.pick.account,'main');assert.equal(hard.pick.model,personalAstra);assert.equal(hard.pick.effort,'xhigh');
     assert.equal(hard.pick.approvalRef,'standing:personal-fallback-2026-11-17');assert.deepEqual(hard.needsUserOK,[]);
-    assert.match(hard.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.1-sol available as lower-class alternative/);
+    assert.match(hard.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.2-sol available as lower-class alternative/);
     assert.match(hard.why.join('\n'),/task estimate.*chosen lane: personal.*start now/);
-    assert.match(hard.why.join('\n'),/alternatives:.*gpt-6-astra@trae stalled.*gpt-6.1-sol@ttadk start now/);
+    assert.match(hard.why.join('\n'),/alternatives:.*gpt-6-astra@trae stalled.*gpt-6.2-sol@ttadk start now/);
     assert.equal(parseRouteJSON(run('bc172',['implement','--dry'],enabled)).pick.account,'ttadk');
     assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'])).pick.account,'ttadk','disabled policy keeps the company choice');
     daily[ASTRA]={...daily[ASTRA],used:20,remaining:38,depleted:false};
@@ -2190,6 +2191,52 @@ for (const [sc, args] of ERRORS) {
     assert.deepEqual([down.pick.account, down.pick.model], ['main', SOL]);
     assert.equal(down.queuePatienceMin, null);
     console.log('ok   TRAE strong first: normal and hard 6.2/6.1 ordering, baseline personal fallback, quality escalation, hub down and explicit exclusion');
+
+    const ttHome = fs.mkdtempSync(path.join(tmp, 'ttadk-strong-first-'));
+    const usage = (used) => ({ used, limit: 100, utilization: used, resetsAt: now + 6 * h });
+    const ttadk = tt({ home: ttHome, models: [FALLBACK_SOL], usage: usage(80), usageSeenAt: now });
+    S.traeStrong.codex.push(ttadk);
+    trae.healthy = trae.live = true;
+    daily[SOL] = bucket(80, 80);
+    const setLane = (dir, state, position, drainPerMin) => fs.writeFileSync(path.join(dir, 'lane-state.json'),
+      JSON.stringify({ [FALLBACK_SOL]: { t: now, state, position, drainPerMin } }));
+    // Personal wins the ordinary queue comparison; the decision gives both company 6.1 lanes a chance.
+    setLane(ttHome, 'queued', 6, 1);
+    setLane(home, 'queued', 20, 1);
+    const check = (category, pickAccount, baselineModel, ...args) => {
+      const r = route(category, ...args);
+      assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin],
+        pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 10], category);
+      if (pickAccount !== 'main') {
+        assert.deepEqual([r.queueAlternative.account, r.queueAlternative.model, r.queueAlternative.decision],
+          ['main', baselineModel, 'C-20261201-25'], category);
+        assert.match(r.why.join(' '), new RegExp(`${pickAccount.toUpperCase()} gpt-6.1-sol first`));
+      }
+    };
+    for (const [category, baselineModel] of [['implement', SOL], ['implement-hard', personalAstra]]) {
+      ttadk.usage = usage(80);
+      daily[FALLBACK_SOL] = bucket(1, 80);
+      check(category, 'ttadk', baselineModel);
+      check(category, 'trae', baselineModel, '--exclude-account', 'ttadk');
+      ttadk.healthy = false;
+      check(category, 'trae', baselineModel);
+      ttadk.healthy = true;
+      ttadk.quotaOut = { kind: 'daily', resetsAt: now + 6 * h };
+      check(category, 'trae', baselineModel);
+      delete ttadk.quotaOut;
+      ttadk.usage = usage(99.5);
+      check(category, 'trae', baselineModel);
+      daily[FALLBACK_SOL] = bucket(80, 80);
+      check(category, 'main', baselineModel);
+    }
+    // On a ready hard-tier tie, TTADK's company account rank precedes even free TRAE.
+    ttadk.usage = usage(80);
+    daily[FALLBACK_SOL] = bucket(1, 80);
+    trae.load[FALLBACK_SOL] = { percent: 30, t: now };
+    setLane(ttHome, 'ready', 0, 1);
+    setLane(home, 'ready', 0, 1);
+    check('implement-hard', 'ttadk', personalAstra);
+    console.log('ok   company 6.1 Sol before personal: TTADK, TRAE fallback, exhausted, excluded, unhealthy and provider denial; normal and hard');
   } catch (e) { fail++; console.log(`FAIL TRAE strong first: ${e.stack}`); }
 }
 fs.rmSync(tmp, { recursive: true, force: true });

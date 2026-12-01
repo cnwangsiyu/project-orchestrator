@@ -54,6 +54,15 @@ const run = (label, config = {}, flags = [], options = {}) => {
     tr.quota.daily[source] = { used: 17, limit: 80, remaining: 63, depleted: false, resetsAt: now + 360 * min };
     tr.load = { [source]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now } };
   }
+  if (options.strong && options.ttName) {
+    assert.equal(source, SOL);
+    fs.writeFileSync(path.join(ttHome, 'lane-state.json'), JSON.stringify({
+      [source]: { t: now, state: 'queued', position: 6, drainPerMin: 1 },
+    }));
+    fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
+      [source]: { t: now, state: 'queued', position: 20, drainPerMin: 1 },
+    }));
+  }
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
     codexAccounts: [...personal, tt, tr, ...(config.everyHop || options.peerReady ? [{...tt,name:'peer',kind:'trae',models:[ASTRA],healthy:true,live:true,reason:null,usage:{used:10,limit:100,resetsAt:now+3600000}}] : [])], errors: {}, history: {} }));
   if (hardStrong) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
@@ -120,7 +129,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     const routed = JSON.parse(execFileSync(process.execPath, [path.join(scripts, 'route.mjs'),
       ...routeArgs, '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7', '--json'], { env, encoding: 'utf8' }));
     assert.equal(routed.queuePatienceMin, 10, JSON.stringify(routed.shortWhy));
-    assert.equal(routed.pick.account, 'trae');
+    assert.deepEqual([routed.pick.account, routed.pick.model], [sourceAccount, source]);
     command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
   }
   const r = spawnSync(process.execPath, command, childOptions);
@@ -172,6 +181,21 @@ try {
   assert.equal(fallbackSol.status, 0, fallbackSol.stderr + fallbackSol.stdout);
   const fallbackSolHop = fallbackSol.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([fallbackSolHop.from.model, fallbackSolHop.to.account, fallbackSolHop.to.model], ['gpt-6.1-sol', 'main', 'gpt-6.2-sol']);
+  const ttOptions = { strong: true, source: SOL, ttName: 'ttadk-strong', ttReady: true };
+  const ttBeforeDeadline = run('strong-ttadk-before-deadline', {
+    queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
+  }, [], ttOptions);
+  assert.equal(ttBeforeDeadline.status, 0, ttBeforeDeadline.stderr + ttBeforeDeadline.stdout);
+  assert.equal(ttBeforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
+  const ttStrong = run('strong-ttadk-10-minutes', { queueAgeMin: 10, samples: [[0, 100], [10 * min, 100]] }, [], ttOptions);
+  assert.equal(ttStrong.status, 0, ttStrong.stderr + ttStrong.stdout);
+  assert.match(ttStrong.stdout, /C-20261201-25: TTADK did not start in 10 min/);
+  const ttStrongHop = ttStrong.rows.find(row => row.kind === 'reroute');
+  assert.deepEqual([ttStrongHop.from.account, ttStrongHop.from.model, ttStrongHop.from.waitedMin, ttStrongHop.from.workStarted],
+    [ttOptions.ttName, SOL, 10, false]);
+  assert.deepEqual([ttStrongHop.to.account, ttStrongHop.to.model, ttStrongHop.decision, ttStrongHop.automatic],
+    ['main', 'gpt-6.2-sol', 'C-20261201-25', true]);
+  assert.equal(ttStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
   const beforeDeadline = run('strong-before-deadline', {
     queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
   }, [], strongOptions);

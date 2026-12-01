@@ -627,8 +627,8 @@ const REROUTE_DEPTH = Number(opts['auto-reroute-depth'] ?? (ROUTE_ARGS && routeF
 if (!Number.isInteger(REROUTE_DEPTH) || REROUTE_DEPTH < 0) die('--auto-reroute-depth takes a whole number >= 0');
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
-const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision && PROF?.kind === 'trae'
-  && traeStrongSource(String(opts.model).toLowerCase())
+const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
+  && traeStrongSource(PROF?.kind, String(opts.model).toLowerCase())
   && PATIENCE_MIN === traeStrongPatienceMin && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
@@ -1379,7 +1379,7 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
     const companyDenial = ['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(reason);
     const brief = companyDenial ? originalBrief(args) : opts.brief;
     const prompt = text || (brief ? 'Read ' + brief + ' and follow it.' : '');
-    const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, reason, prompt,
+    const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, sourceKind: PROF?.kind, reason, prompt,
       claim: companyDenial ? () => claimWorkerHandoff(from.account, from.threadId, from.turnId, opts) : undefined,
       opts: { ...opts, brief, owner: tracker?.sessionId ?? opts.owner,queueSelection:selection }, policy, onHandoff: () => tracker?.end(0) });
     if (code !== 0) selection?.onFailure?.(code);

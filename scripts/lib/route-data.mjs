@@ -307,7 +307,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
         ...(r.decision === traeStrongDecision && r.reason === 'queue-too-slow' && r.from.workStarted === false
           && r.from.waitedMin >= traeStrongPatienceMin && r.cancellationEvidenceId.startsWith('cancelled-no-work:')
-          && profiles[r.from.account]?.kind === 'trae' && traeStrongSource(r.from.model)
+          && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           && typeof r.alternative?.model === 'string'
           ? { rerouteDecision: traeStrongDecision, traeStrongPersonalModel: r.alternative.model } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,

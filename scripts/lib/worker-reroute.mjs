@@ -79,7 +79,7 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
 });
 
 // Queue hops require cancellation evidence. Terminal handoffs can carry completed work forward.
-export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, policy = false, claim,
+export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, prompt, opts, policy = false, claim,
   onHandoff = () => {} }) => {
   const selection=opts.queueSelection;
   const sizeHandoff = reason === 'thread-too-large';
@@ -97,7 +97,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
-    && traeStrongSource(from.model) && typeof alternative.model === 'string' && from.waitedMin >= traeStrongPatienceMin
+    && traeStrongSource(sourceKind, from.model) && typeof alternative.model === 'string' && from.waitedMin >= traeStrongPatienceMin
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
@@ -199,7 +199,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
   if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
-    :strongPersonal ? `why: ${traeStrongDecision}: TRAE did not start in ${traeStrongPatienceMin} min → personal ${pick.account}`
+    :strongPersonal ? `why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} did not start in ${traeStrongPatienceMin} min → personal ${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
     from, to, reason, ...(strongPersonal ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };

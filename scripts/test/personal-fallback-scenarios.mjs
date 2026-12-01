@@ -22,8 +22,8 @@ for (const [configured, expected] of [[undefined,1],[0,0],[3,3],[-1,0],[1.5,0]])
 const ref = 'standing:personal-fallback-2026-11-17';
 const caps = { search: true, vision: true };
 const task = extra => createTaskSpec({ category: 'analysis', taskId: 'pfb', requestId: 'pfb-request', project: 'fixture', ...extra });
-function fixture(personalModels = [SOL], personalKind = 'chatgpt') {
-  const accounts = [['ttadk', 'ttadk', [SOL]], ['trae', 'trae', [SOL]], ['main', personalKind, personalModels]];
+function fixture(personalModels = [SOL], personalKind = 'chatgpt', companySol = SOL) {
+  const accounts = [['ttadk', 'ttadk', [companySol]], ['trae', 'trae', [companySol]], ['main', personalKind, personalModels]];
   return { schemaVersion: VERSION, collectedFrom: NOW, collectedThrough: NOW, decisionAt: NOW,
     personalFallback: policy, health: [], approvals: [], dependencies: [], resources: { held: false, ownedReturned: true },
     accounts: accounts.map(([id, kind, catalog]) => ({ id, kind, catalog, auth: true, transport: true, health: true,
@@ -101,7 +101,8 @@ try {
     assert.equal(run(raw, task({ category: 'implement-hard', impact: 'service' })).primary.candidate.accountId, 'ttadk');
   });
   for(const condition of ['stalled','late','exhausted','restricted'])check(`hard Astra fallback beats ready lower-class company Sol: ${condition}`,()=>{
-    const raw=fixture([SOL,ASTRA]),lane=companyAstra(raw);
+    // Keep this baseline fallback test outside the TTADK 6.1 exception.
+    const raw=fixture([SOL,ASTRA],'chatgpt','gpt-6.2-sol'),lane=companyAstra(raw);
     if(condition==='late')lane.drainPerMin=10;
     if(condition==='exhausted') {
       Object.assign(lane,{readyAt:NOW,queueState:'ready',position:0});
@@ -110,7 +111,7 @@ try {
     if(condition==='restricted')raw.health=[{accountId:'trae',modelId:lane.modelId,restricted:true,generation:'astra-only',until:NOW+3600000}];
     const {p,v}=launchesPersonal(raw,task({category:'implement-hard',impact:'service'}));
     assert.equal(p.primary.candidate.modelId,ASTRA);assert.equal(p.primary.personalFallback.preferOverLowerCompany,true);
-    assert.match(v.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.1-sol available as lower-class alternative/);
+    assert.match(v.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.2-sol available as lower-class alternative/);
     assert.match(v.why.join('\n'),/task estimate.*chosen lane: personal.*start now.*alternatives:.*start now/);
     assert.ok(v.notes.some(s=>/task estimate.*lane: start now/.test(s)));
     assert.ok(!v.why.some(s=>/est\. ~|estimated completion/.test(s)));

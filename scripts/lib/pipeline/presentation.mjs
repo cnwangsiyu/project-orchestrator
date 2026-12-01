@@ -46,10 +46,13 @@ export function presentRoute(plan, view, context) {
   if (strongFallback) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
-    why.push(`TRAE ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); reroute to ${strongFallback.accountId} if not started in ${traeStrongPatienceMin} min`);
+    why.push(`${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); reroute to ${strongFallback.accountId} if not started in ${traeStrongPatienceMin} min`);
   }
-  if (plan.kind === 'launch' && traeStrongRetry(t))
-    why.push(`TRAE did not start within ${traeStrongPatienceMin} min; personal fallback under user decision ${traeStrongDecision}.`);
+  const strongRetry = plan.kind === 'launch' && traeStrongRetry(t);
+  if (strongRetry) {
+    const source = snapshot.accounts.find(a => a.id === strongRetry.actual?.accountId)?.kind.toUpperCase() ?? strongRetry.actual?.accountId;
+    why.push(`${source} did not start within ${traeStrongPatienceMin} min; personal fallback under user decision ${traeStrongDecision}.`);
+  }
   if(ownerQueue) {
     const i=notes.findIndex(line=>line.startsWith('Queue patience:'));
     if(i>=0) {

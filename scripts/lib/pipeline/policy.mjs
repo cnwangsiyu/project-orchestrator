@@ -18,7 +18,9 @@ export const traeStrongModels = Object.freeze({
   'gpt-6-astra': 'gpt-6.2-astra',
 });
 export const traeStrongFallbackModel = 'gpt-6.1-sol';
-export const traeStrongSource = model => Object.hasOwn(traeStrongModels, model) || model === traeStrongFallbackModel;
+export const traeStrongSource = (kind, model) => kind === 'trae'
+  ? Object.hasOwn(traeStrongModels, model) || model === traeStrongFallbackModel
+  : kind === 'ttadk' && model === traeStrongFallbackModel;
 export const traeStrongPersonalModel = attempt => attempt?.traeStrongPersonalModel
   ?? traeStrongModels[attempt?.actual?.modelId ?? attempt?.actual?.model];
 export const traeStrongRetry = task => task.previousAttempts.find(a => a.rerouteDecision === traeStrongDecision
