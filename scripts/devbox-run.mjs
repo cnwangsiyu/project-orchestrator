@@ -1681,19 +1681,24 @@ export function submoduleOrigin(raw, parentOrigin, repo) {
     : path.resolve(repo, parentOrigin, raw);
 }
 
-export async function storeIdentity(repo, project, state, originOverride) {
-  let identity;
-  if (project) identity = 'project:' + project;
-  else if (originOverride !== undefined) identity = 'origin:' + normalizedOrigin(originOverride, repo);
-  else {
-    const result = await execute('git', ['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { state });
-    const common = fs.realpathSync(checked(result, 'Git common directory').trim());
-    const origin = await execute('git', ['-C', repo, 'config', '--get', 'remote.origin.url'], { state, rawCapture: true });
-    if (origin.code === 0) identity = 'origin:' + normalizedOrigin(origin.stdout.trim(), path.dirname(common));
-    else if (origin.code === 1) identity = 'local:' + common;
-    else throw Error('cannot resolve repository identity');
-  }
+function repositoryId(identity) {
   return 'id-' + createHash('sha256').update(identity).digest('hex');
+}
+
+async function checkoutIdentity(repo, state) {
+  const result = await execute('git', ['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { state });
+  const common = fs.realpathSync(checked(result, 'Git common directory').trim());
+  const origin = await execute('git', ['-C', repo, 'config', '--get', 'remote.origin.url'], { state, rawCapture: true });
+  if (origin.code === 1) return { id: repositoryId('local:' + common), normalized: null };
+  if (origin.code !== 0) throw Error('cannot resolve repository identity');
+  const normalized = normalizedOrigin(origin.stdout.trim(), path.dirname(common));
+  return { id: repositoryId('origin:' + normalized), normalized };
+}
+
+export async function storeIdentity(repo, project, state, originOverride) {
+  if (project) return repositoryId('project:' + project);
+  if (originOverride !== undefined) return repositoryId('origin:' + normalizedOrigin(originOverride, repo));
+  return (await checkoutIdentity(repo, state)).id;
 }
 
 async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
@@ -1711,7 +1716,13 @@ async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
   let findings;
   try { findings = JSON.parse(admission.stdout); }
   catch { findings = [{ path: '[source scan]', key: 'SCAN_UNAVAILABLE', count: 1 }]; }
-  throw Error('pre-transfer credential gate refused: ' + findings.map(hit => `${JSON.stringify(hit.path)} key=${hit.key} count=${hit.count}`).join('; ')
+  const details = findings.map(hit => {
+    const finding = `${JSON.stringify(hit.path)} key=${hit.key} count=${hit.count}`;
+    if (!hit.allowRepoIds?.length) return finding;
+    const origin = snapshot.scanOrigin == null ? 'no origin configured' : `origin ${JSON.stringify(snapshot.scanOrigin)}`;
+    return `${finding} (repo identity mismatch: allow entry is for ${hit.allowRepoIds.join(', ')}; this run is ${snapshot.scanId} with ${origin}. Fix the clone's origin)`;
+  });
+  throw Error('pre-transfer credential gate refused: ' + details.join('; ')
     + `${progress && findings.some(hit => hit.key === 'SCAN_UNAVAILABLE') ? ` (${progress})` : ''}`
     + '. Use a source-only export with those fields blanked, or a repo-level allow entry in references/devbox-run.md for proven non-secrets.');
 }
@@ -1834,8 +1845,8 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   if (untracked.some(name => path.basename(name).toLowerCase() === '.npmrc')) throw Error('untracked .npmrc refused');
   if (!squash && (await git(['rev-list', '--full-history', '--max-count=1', commit, '--', ...privateHistoryPaths])).trim())
     throw Error('bundle history contains credential-related paths; use a source-only history');
-  const transferId = await storeIdentity(opts.repo, undefined, state);
-  await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, mini2Source: opts.mini2Source },
+  const { id: transferId, normalized: scanOrigin } = await checkoutIdentity(opts.repo, state);
+  await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, scanOrigin, mini2Source: opts.mini2Source },
     'snapshot', [], state, gitEnv);
   const checker = fileURLToPath(new URL('./lib/devbox-source-check.py', import.meta.url));
   const checkerArgs = [checker, opts.repo, commit, opts.ref];
@@ -1909,7 +1920,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   }
   return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
     anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
-    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, parentObjects, mini2Source: opts.mini2Source };
+    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, parentObjects, mini2Source: opts.mini2Source };
 }
 
 function bundleDiagnostics(snapshot, args) {

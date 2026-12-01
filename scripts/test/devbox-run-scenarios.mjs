@@ -2006,6 +2006,10 @@ async function scenarios() {
     console.log('PASS short 0700 TMPDIR overrides ambient/explicit values and guarded cleanup preserves symlink targets');
     if (only === 'tmpdir') return;
   }
+  if (!only || only === 'repo-identity-mismatch') {
+    await repositoryIdentityMismatchScenario();
+    if (only) return;
+  }
   if (!only || only === 'shallow-snapshot') {
     await shallowSnapshotScenarios();
     await shallowSnapshotSubmoduleScenarios();
@@ -2373,6 +2377,55 @@ async function scenarios() {
   await placementScenarios();
   console.log('PASS jittered SSH establishment retries, bounded infra failure, no replay after remote start, no ControlMaster');
   }
+}
+
+async function repositoryIdentityMismatchScenario() {
+  const f = fixture({ canonical: true });
+  const wrongOrigin = 'https://fixture-user@example.invalid/wrong.git?fixture=query';
+  const expectedOrigin = 'https://example.invalid/expected.git';
+  const repoId = await storeIdentity(f.repo, undefined, undefined, expectedOrigin);
+  const runRepoId = await storeIdentity(f.repo, undefined, undefined, wrongOrigin);
+  const file = 'fixture.properties';
+  const key = 'ACCESS_KEY';
+  const marker = 'fixtureValue123456789';
+  git(f.repo, 'config', 'remote.origin.url', wrongOrigin);
+  fs.writeFileSync(path.join(f.repo, file), `${key}=${marker}\n`);
+  git(f.repo, 'add', file);
+  git(f.repo, 'commit', '-qm', 'synthetic config');
+
+  // Isolate the scanner's bundled allowlist without changing the live entries.
+  const layout = path.join(f.dir, 'runner');
+  const scripts = path.join(layout, 'scripts');
+  const lib = path.join(scripts, 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  f.runner = path.join(scripts, 'devbox-run.mjs');
+  fs.copyFileSync(script, f.runner);
+  fs.symlinkSync(path.join(path.dirname(script), 'res'), path.join(scripts, 'res'), 'dir');
+  const originalLib = path.join(path.dirname(script), 'lib');
+  for (const name of fs.readdirSync(originalLib)) {
+    const from = path.join(originalLib, name), to = path.join(lib, name);
+    if (name === 'devbox-transfer-check.mjs') fs.copyFileSync(from, to);
+    else fs.symlinkSync(from, to);
+  }
+  const references = path.join(layout, 'references');
+  fs.mkdirSync(references);
+  fs.writeFileSync(path.join(references, 'devbox-run.md'), [
+    '<!-- devbox-nonsecret-allow -->', '```json',
+    JSON.stringify([{ repoId, path: file, key, reason: 'Synthetic public fixture' }]),
+    '```', '<!-- /devbox-nonsecret-allow -->',
+  ].join('\n'));
+
+  const refused = await run(f, ['--ref', 'HEAD']);
+  assert.equal(refused.code, 1, refused.stdout + refused.stderr);
+  assert.ok(refused.stderr.includes(`repo identity mismatch: allow entry is for ${repoId}; this run is ${runRepoId} with origin "example.invalid/wrong"`), refused.stderr);
+  assert.match(refused.stderr, /Fix the clone's origin/);
+  for (const value of ['fixture-user', 'fixture=query', marker]) assert.ok(!refused.stderr.includes(value));
+  assert.deepEqual(f.events(), [], 'gate refuses before any remote operation');
+
+  git(f.repo, 'config', 'remote.origin.url', expectedOrigin);
+  ok(await run(f, ['--ref', 'HEAD']));
+  returned(f);
+  console.log('PASS repo identity mismatch reports the allow entry and the normalized origin');
 }
 
 async function shallowSnapshotScenarios() {

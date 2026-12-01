@@ -280,7 +280,10 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   const report = phase => { progress.phase = phase; onProgress?.({ ...progress }); };
   const addHits = (hits, file) => {
     for (const hit of hits) {
-      if (!allow.some(entry => entry.repoId === repoId && entry.path === file && entry.key.toLowerCase() === hit.key.toLowerCase())) findings.push({ path: file, ...hit });
+      const matching = allow.filter(entry => entry.path === file && entry.key.toLowerCase() === hit.key.toLowerCase());
+      if (matching.some(entry => entry.repoId === repoId)) continue;
+      const allowRepoIds = [...new Set(matching.map(entry => entry.repoId))];
+      findings.push({ path: file, ...hit, ...(allowRepoIds.length ? { allowRepoIds } : {}) });
     }
   };
   const entries = [], snapshotTree = new Map(), snapshotConfigSymlinks = [], historyConfigSymlinks = [], symlinkOids = new Set();
