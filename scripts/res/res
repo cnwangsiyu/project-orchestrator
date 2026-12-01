@@ -9,6 +9,13 @@
 # Heavy slots additionally support a gated wait and recovery of old, dead-PID holds.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
+# Workers on a minimal PATH (e.g. signing lanes) may lack node; fall back to the newest nvm install.
+if ! command -v node >/dev/null 2>&1; then
+  for res_node_dir in $(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V -r); do
+    [ -x "$res_node_dir/node" ] && { PATH="$res_node_dir:$PATH"; export PATH; break; }
+  done
+  unset res_node_dir
+fi
 
 # A bounded worker's query scratch is also its working directory on macOS:
 # the system Bash creates here-document files in the working directory.
