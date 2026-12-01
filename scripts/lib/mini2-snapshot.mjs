@@ -110,45 +110,82 @@ function binaryTextScanner(name, encoding) {
 
 async function scanArchive(tar, index, entries, state) {
   const fd = fs.openSync(tar, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  const read = (name, offset, size) => {
-    const bytes = Buffer.allocUnsafe(size);
-    let read = 0;
-    while (read < size) {
-      const count = fs.readSync(fd, bytes, read, size - read, offset + read);
-      if (!count) refuse(name, 'short read from staged tar');
-      read += count;
-    }
-    return bytes;
-  };
   try {
+    const tarBytes = fs.fstatSync(fd).size;
+    const hash = createHash('sha256');
+    let cursor = 0;
+    const read = (name, size) => {
+      const bytes = Buffer.allocUnsafe(size);
+      let filled = 0;
+      while (filled < size) {
+        const count = fs.readSync(fd, bytes, filled, size - filled, null);
+        if (!count) refuse(name, 'short read from staged tar');
+        filled += count;
+      }
+      cursor += size;
+      hash.update(bytes);
+      return bytes;
+    };
     const checkpoint = async () => {
       await new Promise(resolve => setImmediate(resolve));
       if (state.cancel) throw Error('mini2 snapshot preparation cancelled');
     };
+    const readThrough = async end => {
+      while (cursor < end) {
+        read(tar, Math.min(WINDOW, end - cursor));
+        if (cursor < end) await checkpoint();
+      }
+    };
+    const files = Object.entries(entries).filter(([, row]) => row.kind === 'file')
+      .sort(([a], [b]) => index[a] - index[b]);
     let processed = 0;
-    for (const [name, { kind, bytes }] of Object.entries(entries)) {
-      if (kind !== 'file') continue;
+    for (const [name, { bytes, sha256 }] of files) {
       if (++processed % 128 === 0) await checkpoint();
       const offset = index[name];
+      if (!Number.isSafeInteger(offset) || offset < cursor || bytes > tarBytes - offset) {
+        refuse(name, 'invalid file offset in staged tar');
+      }
+      await readThrough(offset);
+      const payloadHash = createHash('sha256');
+      const payload = size => {
+        const block = read(name, size);
+        payloadHash.update(block);
+        return block;
+      };
       if (bytes <= MAX_TEXT) {
-        scan(name, read(name, offset, bytes));
-        continue;
-      }
-      const sample = read(name, offset, 8192);
-      const nuls = sample.reduce((count, value) => count + (value === 0 ? 1 : 0), 0);
-      if (!nuls) refuse(name, 'text exceeds scanner size limit');
-      scan(name, sample);
-      const encodings = [{ encoding: 'latin1', shift: 0 }];
-      if (nuls > sample.length / 10) encodings.push({ encoding: 'utf16le', shift: 0 }, { encoding: 'utf16le', shift: 1 });
-      for (const { encoding, shift } of encodings) {
-        const scanner = binaryTextScanner(name, encoding);
-        for (let position = shift; position < bytes; position += WINDOW) {
-          scanner.add(read(name, offset + position, Math.min(WINDOW, bytes - position)));
+        scan(name, payload(bytes));
+      } else {
+        const first = payload(WINDOW);
+        const sample = first.subarray(0, 8192);
+        const nuls = sample.reduce((count, value) => count + (value === 0 ? 1 : 0), 0);
+        if (!nuls) refuse(name, 'text exceeds scanner size limit');
+        scan(name, sample);
+        const latin = binaryTextScanner(name, 'latin1');
+        const utf16 = nuls > sample.length / 10 ? binaryTextScanner(name, 'utf16le') : null;
+        const shifted = utf16 ? binaryTextScanner(name, 'utf16le') : null;
+        let trailing = null;
+        const add = block => {
+          latin.add(block);
+          if (utf16) {
+            utf16.add(block);
+            shifted.add(trailing ? Buffer.concat([trailing, block]) : block.subarray(1));
+            trailing = block.subarray(-1);
+          }
+        };
+        add(first);
+        while (cursor < offset + bytes) {
           await checkpoint();
+          add(payload(Math.min(WINDOW, offset + bytes - cursor)));
         }
-        scanner.finish();
+        latin.finish();
+        utf16?.finish();
+        shifted?.finish();
       }
+      if (payloadHash.digest('hex') !== sha256) refuse(name, 'file SHA-256 mismatch in staged tar');
     }
+    await readThrough(tarBytes);
+    if (state.cancel) throw Error('mini2 snapshot preparation cancelled');
+    return { tarBytes, tarSha256: hash.digest('hex') };
   } finally { fs.closeSync(fd); }
 }
 
@@ -176,14 +213,7 @@ export async function prepareSnapshot(opts, temp, execute, state) {
     const message = result.stderr.trim().split('\n').at(-1);
     throw Error(message || 'mini2 snapshot packing failed');
   }
-  await scanArchive(tar, JSON.parse(fs.readFileSync(index)), entries, state);
-  const tarBytes = fs.statSync(tar).size;
-  const hash = createHash('sha256');
-  for await (const block of fs.createReadStream(tar)) {
-    if (state.cancel) throw Error('mini2 snapshot preparation cancelled');
-    hash.update(block);
-  }
-  const tarSha256 = hash.digest('hex');
+  const { tarBytes, tarSha256 } = await scanArchive(tar, JSON.parse(fs.readFileSync(index)), entries, state);
   const evidence = { manifestSha256: opts.snapshotSha256, manifestBytes: raw.length, tarSha256, tarBytes, bytes, entryCount };
   return {
     evidence,
