@@ -2008,6 +2008,7 @@ async function scenarios() {
   }
   if (!only || only === 'shallow-snapshot') {
     await shallowSnapshotScenarios();
+    await shallowSnapshotSubmoduleScenarios();
     if (only) return;
   }
   if (only === 'submodule-pin') { await submodulePinScenarios(); return; }
@@ -2454,6 +2455,46 @@ async function shallowSnapshotScenarios() {
   assert.equal(f.events().length, beforeUnsafe, 'source checks include paths and configuration outside the sparse checkout');
   console.log('PASS shallow snapshot builds from the full sparse source tree, preserves worktree overlays, and records both commits');
   console.log('PASS blobless source needs only the selected tree hydrated, unsafe tree is refused, and normal history is preserved');
+}
+
+async function shallowSnapshotSubmoduleScenarios() {
+  const f = fixture();
+  const module = fixture().repo;
+  const moduleParent = git(module, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(module, 'source.txt'), 'engine version\n');
+  git(module, 'commit', '-qam', 'engine pin');
+  const pin = git(module, 'rev-parse', 'HEAD');
+  const full = f.repo;
+  git(full, '-c', 'protocol.file.allow=always', 'submodule', 'add', new URL('file://' + module).href, 'engine');
+  git(full, 'commit', '-qam', 'pin engine');
+  const sourceCommit = git(full, 'rev-parse', 'HEAD');
+  const url = new URL('file://' + full).href;
+  const clone = (name, ...args) => {
+    const repo = path.join(f.dir, name);
+    git(full, 'clone', '--depth', '1', url, repo);
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', ...args);
+    return repo;
+  };
+
+  f.repo = clone('full-module');
+  const shipped = await run(f, ['--ref', 'HEAD', '--submodules'],
+    `test "$(git rev-parse HEAD:engine)" = ${pin} && test "$(git -C engine rev-parse HEAD)" = ${pin}`
+    + ` && git -C engine cat-file -e ${moduleParent}^{commit} && grep -qx 'engine version' engine/source.txt`);
+  ok(shipped);
+  assert.equal(shipped.summary.sourceCommit, sourceCommit);
+  assert.notEqual(shipped.summary.snapshotCommit, sourceCommit);
+  returned(f);
+
+  f.repo = clone('shallow-module', '--depth', '1');
+  const shallowModule = fs.realpathSync(path.join(f.repo, 'engine'));
+  assert.equal(git(shallowModule, 'rev-parse', '--is-shallow-repository'), 'true');
+  const before = f.events().length;
+  const refused = await run(f, ['--ref', 'HEAD', '--submodules']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /shallow submodule.*engine/);
+  assert.ok(refused.stderr.includes(`git -C '${shallowModule}' fetch --unshallow`));
+  assert.equal(f.events().length, before, 'shallow submodule is refused before remote operations');
+  console.log('PASS shallow superproject snapshots preserve complete submodule history and diagnose shallow submodules');
 }
 
 try { await scenarios(); } finally { fs.rmSync(temp, { recursive: true, force: true }); }
