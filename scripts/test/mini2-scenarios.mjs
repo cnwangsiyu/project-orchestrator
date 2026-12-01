@@ -616,6 +616,26 @@ if snapshot:
   assert.equal(remoteRefusal.status, 1);
   assert.match(remoteRefusal.stderr, /tar SHA-256 mismatch/);
 
+  const hardLinkTar = fs.mkdtempSync(path.join(offline, 'hard-link-tar-'));
+  fs.copyFileSync(staged.uploads['snapshot.json'], path.join(hardLinkTar, 'snapshot.json'));
+  fs.copyFileSync(staged.uploads['snapshot.tar'], path.join(hardLinkTar, 'original.tar'));
+  const hardLinkRefusal = remoteCheck(`
+import hashlib, tarfile
+with tarfile.open(run/'original.tar') as original, tarfile.open(run/'snapshot.tar', 'x') as archive:
+    for item in original:
+        if item.isfile() and item.size == 0:
+            item.type = tarfile.LNKTYPE
+            item.linkname = 'Pods/compile.sh'
+            archive.addfile(item)
+        else:
+            archive.addfile(item, original.extractfile(item) if item.isfile() else None)
+raw = (run/'snapshot.tar').read_bytes()
+evidence.update(tarBytes=len(raw), tarSha256=hashlib.sha256(raw).hexdigest())
+scope['unpack_snapshot'](run, evidence)
+`, staged.evidence, hardLinkTar);
+  assert.equal(hardLinkRefusal.status, 1);
+  assert.match(hardLinkRefusal.stderr, /tar entry type, mode or target mismatch/);
+
   assert.throws(() => validateSnapshotManifest(path.join(source, '.netrc'), pin, 12), /expected a file named snapshot.json/);
   await assert.rejects(prepare('0'.repeat(64)), /manifest SHA-256 mismatch/);
   for (const fields of [{ gaps: [{}] }, { status: 'incomplete' }]) {
@@ -639,6 +659,38 @@ if snapshot:
     await assert.rejects(prepare(), reason);
     drop('invalid');
   }
+  const fifo = 'Pods/fifo';
+  put(fifo, '');
+  fs.unlinkSync(path.join(tree, fifo));
+  execFileSync('mkfifo', [path.join(tree, fifo)]);
+  await assert.rejects(prepare(), /Pods\/fifo.*type or mode mismatch/);
+  drop(fifo);
+
+  const hardLink = 'Pods/hard-link.sh';
+  fs.linkSync(path.join(tree, 'Pods/compile.sh'), path.join(tree, hardLink));
+  entries[hardLink] = { ...entries['Pods/compile.sh'] };
+  const hardLinkStage = await prepare();
+  const hardLinkRun = fs.mkdtempSync(path.join(offline, 'hard-link-source-'));
+  for (const [name, file] of Object.entries(hardLinkStage.uploads)) fs.copyFileSync(file, path.join(hardLinkRun, name));
+  const hardLinkRelocated = remoteCheck(`
+work = scope['unpack_snapshot'](run, evidence)
+original, duplicate = work/'Pods/compile.sh', work/'Pods/hard-link.sh'
+assert original.read_bytes() == duplicate.read_bytes()
+assert original.stat().st_ino != duplicate.stat().st_ino
+`, hardLinkStage.evidence, hardLinkRun);
+  assert.equal(hardLinkRelocated.status, 0, hardLinkRelocated.stderr);
+  drop(hardLink);
+
+  link('intermediate', '.GIT/hidden');
+  link('through-intermediate', 'intermediate');
+  const linkRefusal = remoteCheck(`
+scope['snapshot_link'](Path(evidence), 'through-intermediate')
+`, tree);
+  assert.equal(linkRefusal.status, 1);
+  assert.match(linkRefusal.stderr, /through-intermediate.*symlink enters Git metadata/);
+  drop('through-intermediate');
+  drop('intermediate');
+
   put('Pods/fixture.swift', Buffer.from('pass' + 'word="' + '0'.repeat(12) + '"'));
   await assert.rejects(prepare(), /Pods\/fixture\.swift.*content refused|content refused.*Pods\/fixture\.swift/);
   drop('Pods/fixture.swift');
