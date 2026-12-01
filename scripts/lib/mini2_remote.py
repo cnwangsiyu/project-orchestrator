@@ -539,7 +539,8 @@ def execute_owned(data):
     task_env = isolation(run,data.get("cores",4),offline=True) if snapshot else isolation(run,data.get("cores",4))
     # The account's toolchain setup may define cache/parallelism defaults. Task
     # values win after setup, including in the inherited child environment.
-    launch = ('read -r ready && . "$HOME/.mini2-env.sh" && export '
+    setup = shlex.quote(str(Path.home()/".mini2-env.sh"))
+    launch = (f'read -r ready && . {setup} && export '
               + ' '.join(name+'='+shlex.quote(value) for name,value in task_env.items())
               + ' HOME="$MINI2_TASK_HOME" PATH="$MINI2_TASK_BIN:$PATH" && exec "$@"')
     shell = ["/bin/bash", "-e", "-c", data["command"]]

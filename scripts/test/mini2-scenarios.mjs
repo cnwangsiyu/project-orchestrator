@@ -547,11 +547,66 @@ assert (work/'compile').readlink() == Path('Pods/compile.sh')
 assert (work/'Pods'/'alias').resolve() == (work/'Pods'/'compile.sh').resolve()
 assert (work/'Pods'/'compile.sh').stat().st_mode & 0o777 == 0o755
 assert (work/'Pods'/'compile.sh').read_bytes().startswith(b'#!/bin/sh')
-if sys.platform == 'darwin':
-    scope['verify_offline']()
 `);
   assert.equal(relocated.status, 0, relocated.stderr);
   assert.match(fs.readFileSync(path.join(run, 'work', 'compile'), 'utf8'), /fixture/);
+  if (process.platform === 'darwin') {
+    const checkedLaunch = remoteCheck(`
+import errno, os, shlex, shutil, socket, subprocess
+from unittest.mock import patch
+
+fixture_home = run/'setup path'
+fixture_home.mkdir()
+(fixture_home/'.mini2-env.sh').write_text('export MINI2_FIXTURE_SETUP=ready\\n')
+scope['metrics'] = lambda: dict(load5=0, availableGiB=32, pressure=1, freeGiB=100)
+scope['checkout_source'] = lambda root, _data: root/'work'
+with socket.socket() as listener, patch.object(Path, 'home', return_value=fixture_home):
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    probe = """
+import errno, os, socket, subprocess, sys
+assert os.environ['MINI2_FIXTURE_SETUP'] == 'ready'
+snapshot = sys.argv[1] == 'snapshot'
+try:
+    with socket.create_connection(('127.0.0.1', PORT), timeout=2):
+        connected = True
+except OSError as error:
+    assert error.errno in (errno.EACCES, errno.EPERM), error
+    connected = False
+assert connected != snapshot, 'unexpected TCP result'
+try:
+    resolved = bool(socket.getaddrinfo('example.com.', 443))
+except socket.gaierror:
+    resolved = False
+assert resolved != snapshot, 'unexpected DNS result'
+if snapshot:
+    result = subprocess.run(['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)', '/usr/bin/true'])
+    assert result.returncode != 0, 'nested sandbox unexpectedly succeeded'
+""".replace('PORT', str(listener.getsockname()[1]))
+    for source in ('git', 'snapshot'):
+        target = run/source
+        target.mkdir()
+        if source == 'git':
+            (target/'work').mkdir()
+        else:
+            for file in ('snapshot.json', 'snapshot.tar'):
+                shutil.copyfile(run/file, target/file)
+        scope['location'] = lambda _run_id: target
+        data = dict(runId=source, diskGiB=2, timeoutSec=20,
+                    command=shlex.join(['/usr/bin/python3', '-B', '-c', probe, source]))
+        data.update(dict(commit='fixture') if source == 'git' else dict(snapshot=evidence))
+        (target/'intent.json').write_text(json.dumps(data))
+        scope['execute_owned'](data)
+        receipt = json.loads((target/'receipt.json').read_text())
+        assert receipt['exit'] == 0, (target/'build.log').read_text()
+        if source == 'snapshot':
+            assert receipt['networkProbes'] == dict(tcp='denied', dns='denied')
+            assert receipt['nestedSandboxDenied'] is True
+        else:
+            assert 'networkProbes' not in receipt
+`);
+    assert.equal(checkedLaunch.status, 0, checkedLaunch.stderr);
+  }
   const corrupt = fs.mkdtempSync(path.join(offline, 'corrupt-'));
   fs.copyFileSync(staged.uploads['snapshot.json'], path.join(corrupt, 'snapshot.json'));
   const tar = fs.readFileSync(staged.uploads['snapshot.tar']);
@@ -602,4 +657,4 @@ if sys.platform == 'darwin':
   put('.netrc', 'fixture');
   await assert.rejects(prepare(), /\.netrc.*unsafe input path/);
 } finally { fs.rmSync(offline, { recursive: true, force: true }); }
-console.log('PASS mini2 snapshot pin, content gates, deterministic transfer, relocation and offline TCP probe');
+console.log('PASS mini2 snapshot pin, content gates, deterministic transfer, relocation and real launch TCP/DNS isolation');
