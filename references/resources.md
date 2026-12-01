@@ -156,8 +156,9 @@ main. The wrapper executes exactly one of the two commands.
 
 For a snapshot, mini2 checks a zero-gap candidate, scans every file, and allows
 only relative symlinks that resolve inside the tree. The default payload cap is
-12 GiB. Set `HEAVY_BUILD_MINI2_SNAPSHOT_MAX_GIB` to change it. Set
-`HEAVY_BUILD_DISK_GIB` to cover the tar, extracted tree, and build output. The
+12 GiB. Set `HEAVY_BUILD_MINI2_SNAPSHOT_MAX_GIB` to change it. Local tar
+packing allows three minutes per started GiB of estimated archive size, with
+a ten-minute minimum. Set `HEAVY_BUILD_DISK_GIB` to cover the tar, extracted tree, and build output. The
 runner verifies the relocated files against the manifest before starting the
 unsigned command. The sandbox denies IP sockets and access to the mDNSResponder
 socket and the dnssd and nsurlsessiond Mach services. Before launch, a loopback

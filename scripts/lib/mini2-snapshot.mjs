@@ -208,7 +208,7 @@ export async function prepareSnapshot(opts, temp, execute, state) {
   const result = await execute('/usr/bin/python3', ['-B', '-c',
     helper + '\nimport sys\npack_snapshot(Path(sys.argv[1]), *sys.argv[2:])',
     path.join(root, 'tree'), manifest, opts.snapshotSha256, tar, index],
-  { state, timeout: 600000 });
+  { state, timeout: Math.max(600000, Math.ceil((bytes + overhead) / GIB) * 180000) });
   if (result.code) {
     const message = result.stderr.trim().split('\n').at(-1);
     throw Error(message || 'mini2 snapshot packing failed');
