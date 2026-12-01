@@ -24,7 +24,11 @@ const cleanNames = ['session.ts', 'employee-auth.test.ts', 'fixture-token.mjs',
   'snapshot-key.mjs', 'private-key.ts', '.npmrc',
   'infra/deploy/sg/employee-auth/README.md', 'Fixtures/server-session-events.json',
   'services/employee-auth/package.mjs', 'adapter/v6-fixture/authority.json'];
-for (const name of cleanNames) assert.equal(safeSourcePath(name), true, name);
+const benignNames = ['processor', 'Accessor', 'monkeys', 'keyboard', 'NLEPlatform/core/processor', 'TokenizerKit'];
+const refusedNames = ['sso/data', 'auth_token', 'api-keys/data', 'oauth/data', 'Session data', 'sessionStore.json',
+  'fixtureSSOConfig.dat', 'fixtureToken.dat', 'fixtureOAuthConfig.dat'];
+for (const name of [...cleanNames, ...benignNames]) assert.equal(safeSourcePath(name), true, name);
+for (const name of refusedNames) assert.equal(safeSourcePath(name), false, name);
 for (const name of ['.env', 'nested/.envrc', '.git/config', 'id_rsa', 'nested/id_ed25519.pub',
   'foo.p12', 'private-key.txt', 'Fixture.keychain-db', 'app.local.plist', 'nested/.docker/config.json',
   '.git-credentials', 'cookies.txt', 'token.txt', 'session.har', 'cookies.sqlite', '.binarycookies',
@@ -479,7 +483,9 @@ console.log('PASS mini2 transport, admission, alarm, identity and cleanup contra
 // Exercise the format-1 gate, transfer bytes and relocation against the embedded remote helper.
 const offline = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-offline-'));
 try {
-  const { prepareSnapshot, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
+  const { prepareSnapshot, snapshotNameFinding, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
+  for (const name of benignNames) assert.equal(snapshotNameFinding(name), undefined, name);
+  for (const name of refusedNames) assert.ok(snapshotNameFinding(name), name);
   const source = path.join(offline, 'source');
   const tree = path.join(source, 'tree');
   const manifest = path.join(source, 'snapshot.json');

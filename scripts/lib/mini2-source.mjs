@@ -5,26 +5,43 @@ import { configContentFindings, readBatch } from './devbox-transfer-check.mjs';
 
 const sourceExtension = /\.(?:[cm]?[jt]sx?|swift|m{1,2}|[ch](?:pp|xx)?|cc|hh|py|rb|go|rs|java|kts?|sh|bash|zsh|php|cs|scala|vue|svelte)$/i;
 
-const sensitiveName = /session|sso|o?auth(?!or|ori|ent|ic)|tokens?|keys?|credentials?|cookies?|secret|password|passwd|signing|keystore|keychain/i;
+const sensitiveSubstring = /credential|cookie|secret|password|passwd|signing|keystore|keychain/i;
+const sensitiveWord = /^(?:session|sso|o?auth|tokens?|keys?)$/i;
+
+function nameWords(name) {
+  return name.replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .replace(/([\p{Ll}\p{Lt}])(\p{Lu})/gu, '$1 $2')
+    .split(/[^\p{L}]+/u);
+}
+
+function sensitiveName(name) {
+  return sensitiveSubstring.test(name) || nameWords(name).some(word => sensitiveWord.test(word));
+}
 // Text formats that may sit under a sensitive name only after the content scan (which covers cookie jars and session/token values).
 const scannedTextExtension = /\.(?:md|json)$/i;
 const privateKeyBlock = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 
-export function safeSourcePath(name) {
+export function sourcePathNameFinding(name) {
   if (typeof name !== 'string' || !name || /[\x00-\x1f\x7f\\]/.test(name)
-      || /^(?:\/|[a-z]:)/i.test(name)) return false;
+      || /^(?:\/|[a-z]:)/i.test(name)) return 'invalid path syntax';
   const filename = path.posix.basename(name);
-  if (/cookie/i.test(filename) || /^(?:\.git-credentials|credentials|\.pgpass)$/i.test(filename)) return false;
-  if (/private.*key/i.test(filename) && !sourceExtension.test(filename)) return false;
+  if (/cookie/i.test(filename) || /^(?:\.git-credentials|credentials|\.pgpass)$/i.test(filename)) return 'cookie or credential filename';
+  if (/private.*key/i.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
+  if (/\.json$/i.test(filename) && /\bsession store\b/i.test(nameWords(filename).join(' '))) return 'session store JSON';
   // A sensitive word anywhere in the path (directory or file name) is allowed only for source-code files and
   // .md/.json text, all content-scanned. Other data/config under such names, HAR files and anything inside an
   // `auth`/`.auth` directory (Playwright storage state) never cross.
-  if (name.split('/').some(part => sensitiveName.test(part)) && !sourceExtension.test(filename)
-      && !(scannedTextExtension.test(filename) && !/\.har\.json$/i.test(filename) && !name.split('/').some(part => /^\.?auth$/i.test(part)))) return false;
-  return name.split('/').every(part => part && part !== '.' && part !== '..'
-    && !/^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git|id_rsa.*|id_ed25519.*)$/i.test(part)
-    && !/\.local\.(?:plist|json|xcconfig|ya?ml|toml|ini)$/i.test(part)
-    && !/\.(?:pem|p12|pfx|jks|key|keystore|mobileprovision|provisionprofile|p8|cer|der|keychain.*)$/i.test(part));
+  if (name.split('/').some(sensitiveName) && !sourceExtension.test(filename)
+      && !(scannedTextExtension.test(filename) && !/\.har\.json$/i.test(filename) && !name.split('/').some(part => /^\.?auth$/i.test(part)))) return 'sensitive name requires source or approved text format';
+  const parts = name.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return 'invalid path component';
+  if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git|id_rsa.*|id_ed25519.*)$/i.test(part))) return 'reserved path component';
+  if (parts.some(part => /\.local\.(?:plist|json|xcconfig|ya?ml|toml|ini)$/i.test(part))) return 'local configuration extension';
+  if (parts.some(part => /\.(?:pem|p12|pfx|jks|key|keystore|mobileprovision|provisionprofile|p8|cer|der|keychain.*)$/i.test(part))) return 'key or signing extension';
+}
+
+export function safeSourcePath(name) {
+  return sourcePathNameFinding(name) === undefined;
 }
 
 // Obvious placeholders (example configs, docs, fixtures) and file paths are not secrets.
@@ -87,7 +104,7 @@ export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
-    if (name.split('/').some(part => sensitiveName.test(part))) refuse('binary-sensitive-name');
+    if (name.split('/').some(sensitiveName)) refuse('binary-sensitive-name');
     const all = snapshot ? snapshotRules : [...contentRules, ...dataRules];
     scanSourceText(name, bytes.toString('utf16le'), all, true);
     if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true);
@@ -299,8 +316,8 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
       addSymlink(symlinks, name, oid);
       return;
     }
-    // A shared blob must still be checked under a sensitive basename.
-    if (!blobs.has(oid) || sensitiveName.test(path.posix.basename(name))) blobs.set(oid, name);
+    // A shared blob must still be checked under a sensitive name.
+    if (!blobs.has(oid) || name.split('/').some(sensitiveName)) blobs.set(oid, name);
   };
   const changes = (await inRepo(['log', '--full-history', '-m', '--root', '--format=', '--raw',
     '-z', '--no-renames', '--no-abbrev', commit])).split('\0');

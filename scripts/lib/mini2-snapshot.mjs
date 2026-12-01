@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configContentFindings } from './devbox-transfer-check.mjs';
-import { checkSnapshotBinaryText, checkSourceContent, checkSymlinkTarget, checkSymlinkTree, safeSourcePath } from './mini2-source.mjs';
+import { checkSnapshotBinaryText, checkSourceContent, checkSymlinkTarget, checkSymlinkTree, sourcePathNameFinding } from './mini2-source.mjs';
 
 const GIB = 2 ** 30;
 const MIB = 2 ** 20;
@@ -31,6 +31,13 @@ function manifestFile(file, pin) {
   } finally { fs.closeSync(fd); }
 }
 
+export function snapshotNameFinding(name) {
+  const finding = sourcePathNameFinding(name);
+  if (finding) return finding;
+  if (/[\p{Cc}]/u.test(name) || Buffer.from(name).toString('utf8') !== name) return 'invalid path encoding';
+  if (name.split('/').some(part => /^(?:\.gitconfig|\.git-credentials|\.gitcookies|_netrc|\.?credentials(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(part))) return 'snapshot configuration name';
+}
+
 export function validateSnapshotManifest(file, pin, limitGiB) {
   if (path.basename(file) !== 'snapshot.json') refuse(file, 'expected a file named snapshot.json');
   const raw = manifestFile(file, pin);
@@ -46,11 +53,8 @@ export function validateSnapshotManifest(file, pin, limitGiB) {
   const names = new Set(), links = new Map();
   let bytes = 0;
   for (const [name, row] of Object.entries(entries)) {
-    if (!safeSourcePath(name) || /[\p{Cc}]/u.test(name)
-        || Buffer.from(name).toString('utf8') !== name
-        || name.split('/').some(part => /^(?:\.gitconfig|\.git-credentials|\.gitcookies|_netrc|\.?credentials(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(part))) {
-      refuse(name, 'unsafe input path');
-    }
+    const finding = snapshotNameFinding(name);
+    if (finding) refuse(name, 'unsafe input path: ' + finding);
     const folded = name.normalize('NFD').toLowerCase();
     if (names.has(folded)) refuse(name, 'case or Unicode path collision');
     names.add(folded);
