@@ -6,6 +6,8 @@ import subprocess
 import sys
 
 repo, commit, mode, *options = sys.argv[1:]
+if "--mini2-source" in options and "--tree-only" in options:
+    sys.exit("--tree-only is for devbox snapshots. For mini2, use --mini2-source alone to check the pinned Git history.")
 if options not in ([], ["--mini2-source"], ["--tree-only"]):
     sys.exit("unsupported source checker options")
 mini2_source = "--mini2-source" in options
