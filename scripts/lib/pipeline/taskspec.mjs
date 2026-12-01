@@ -110,12 +110,14 @@ export function createTaskSpec(input) {
   if (execution === 'remote' && f['shared-lock']) fail('EXECUTION_CONFLICT', 'Remote work cannot acquire local shared locks.');
   const needsCli = unique(list(f['needs-cli']));
   if (needsCli.some(cli => !/^[a-z][a-z0-9-]*$/.test(cli))) fail('INVALID_CLI', 'needs-cli takes comma-separated CLI names, e.g. lark,bytedcli.');
-  const needsRes = f['needs-res'] === true;
+  const resRequested = f['needs-res'] === true;
   const writes = f['read-only'] ? false : (f.writes ?? input.writes ?? ['implement', 'implement-hard', 'debug', 'science', 'docs', 'draft', 'ui-browser', 'build-run', 'computer-use', 'claude-tools', 'image-gen'].includes(cat));
-  if (needsRes && needsCli.length) fail('CONFLICTING_FLAGS', '--needs-res and --needs-cli require different sandbox policies.');
+  const fullAccess = f.signing || (input.sandbox === 'danger-full-access' && !f['read-only']);
   const sandbox = needsCli.length ? 'danger-full-access' : f.sandbox ??
-    (needsRes ? (f['read-only'] || (!writes && !(f['runs-tests'] ?? input.runsTests)) ? 'read-only' : 'workspace-write')
+    (fullAccess ? 'danger-full-access'
+      : resRequested ? (f['read-only'] || (!writes && !(f['runs-tests'] ?? input.runsTests)) ? 'read-only' : 'workspace-write')
       : input.sandbox ?? 'workspace-write');
+  const needsRes = resRequested && sandbox !== 'danger-full-access';
   const ceiling = input.sandboxCeiling ?? 'workspace-write';
   if(f.network==='off'&&sandbox==='danger-full-access') fail('INVALID_NETWORK_SANDBOX','Network off requires a read-only or workspace-write sandbox.');
   if (![sandbox, ceiling].every((s) => ['danger-full-access', 'workspace-write', 'read-only'].includes(s))) fail('INVALID_SANDBOX', 'Unsupported sandbox.');

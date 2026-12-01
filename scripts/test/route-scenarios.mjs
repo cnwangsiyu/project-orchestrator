@@ -501,6 +501,12 @@ for (const [sc,args,oldWant,oldNote] of CASES) {
       assert.equal(signing.blocked,true); assert.equal(signing.pick,null);
       assert.equal(signing.signing, true);
       assert.ok(signing.plan.reasons.some(r=>r.code==='SIGNING_FULL_ACCESS_REQUIRED'));
+      const signingWithRes = routed(sc, ['build-run', '--needs-res', '--signing']);
+      assert.equal(signingWithRes.kind, 'launch');
+      assert.equal(signingWithRes.pick.account, account);
+      assert.equal(signingWithRes.pick.sandbox, 'danger-full-access');
+      assert.ok(!signingWithRes.pick.workerArgs.includes('--needs-res'));
+      assert.ok(signingWithRes.allNotes.includes('The full-access worker uses res directly.'));
     }
     const narrower = routed('quiet', ['implement', '--impact', 'service', '--sandbox', 'workspace-write']);
     assert.equal(narrower.pick.sandbox, 'workspace-write'); assert.match(narrower.pick?.command, /(?:--sandbox|-s) workspace-write/);

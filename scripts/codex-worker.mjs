@@ -220,7 +220,7 @@ const resTaskName = ({ name, role }) => {
 let tracker = null;
 try {
   canonicalPathOptions(earlyOpts);
-  if (earlyOpts['needs-res']) {
+  if (earlyOpts['needs-res'] && earlyOpts.sandbox !== 'danger-full-access') {
     const args = parseRouteArgs(earlyOpts['route-args']);
     earlyOpts['task-dir'] ??= args ? routeFlag(args, 'task-dir') ?? undefined : undefined;
     if (earlyOpts['task-dir'] !== undefined) validateResTaskDir(earlyOpts['task-dir'], resTaskName(earlyOpts));
@@ -317,6 +317,10 @@ const REQUESTED_MODEL = typeof opts.model === 'string' ? opts.model : null;
 if (PROF?.kind === 'trae' && typeof opts.model === 'string') opts.model = PROF.modelIds?.[opts.model.toLowerCase()] ?? opts.model;
 tracker?.set({ model: opts.model ?? null, requestedModel: REQUESTED_MODEL, effectiveModel: opts.model ?? null,
   actualModel: null, actualModelSource: null, delegatedModels: [] });
+if (opts['needs-res'] && opts.sandbox === 'danger-full-access') {
+  delete opts['needs-res'];
+  console.log('The full-access worker uses res directly.');
+}
 if (opts['needs-res']) for (const field of ['task-dir', 'out', 'log']) opts[field] = earlyOpts[field];
 try { canonicalPathOptions(opts); } catch (e) { process.stderr.write(`codex-worker: ${e.message}\n`); process.exit(2); }
 if (['start', 'turn', 'wait'].includes(cmd)) {

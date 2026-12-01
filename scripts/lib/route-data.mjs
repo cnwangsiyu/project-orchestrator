@@ -359,10 +359,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       Object.assign(a, { queueState: queue.state, queueSince: queue.since, queueWaitMinutes: (now-queue.since)/60000 });
   }
   const writes = parsed.writes || !!flags.signing;
-  const sandbox = flags.sandbox ?? (writes ? 'danger-full-access' : parsed.runsTests ? 'workspace-write' : 'read-only');
+  const sandbox = flags['needs-res'] ? parsed.sandbox
+    : flags.sandbox ?? (writes ? 'danger-full-access' : parsed.runsTests ? 'workspace-write' : 'read-only');
   let task = createTaskSpec({ ...parsed, taskId: id, writes, sandbox, sandboxCeiling: 'danger-full-access', previousAttempts: attempts,
     ...(savedQueueChoice?{queueOwnerChoice:savedQueueChoice}:{}),
-    flags:canonicalPathOptions({...flags}),
+    flags:canonicalPathOptions({...flags}, parsed.needsRes === true),
     projectProfiles,
     allowedOrigins: ['browser', 'ui-browser'].includes(parsed.category) ? [...BROWSER_ORIGINS, ...array(projectConfig.browserOrigins), ...(parsed.category === 'ui-browser' ? ['localhost', '127.0.0.1'] : []), ...parsed.allowedOrigins] : parsed.allowedOrigins,
     floor: { profileIds: [], previousAttemptIds: [], relationVersion: VERSION, historyStatus: attempts.length || !parsed.failures ? 'KNOWN' : 'UNKNOWN' } });

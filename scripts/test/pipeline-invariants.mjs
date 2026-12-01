@@ -57,7 +57,6 @@ test('res checks preserve the bounded sandbox through routing and worker configu
   assert.equal(check.sandbox, 'read-only');
   assert.equal(check.writes, false);
   assert.equal(parseTaskSpec(['build-run', '--needs-res'], context).sandbox, 'workspace-write');
-  assert.throws(() => parseTaskSpec(['lookup', '--needs-res', '--needs-cli', 'adb'], context), {code: 'CONFLICTING_FLAGS'});
 
   for (const [kind, modelId] of [['chatgpt', 'gpt-6-luna'], ['ttadk', SOL], ['trae', 'gpt-5.6-terra']]) {
     const raw = fixture([['fixture-account', kind, [modelId]]]);
@@ -128,6 +127,29 @@ test('personal Luna image generation keeps its standing exception on a company d
 
 test('B2 ordinary full-access company signing works on both roles', () => {
   for (const role of ['primary', 'second']) { const p = run(task('build-run', { flags: { signing: true }, role, sandbox:'danger-full-access',sandboxCeiling:'danger-full-access' }), fixture()); assert.equal(p.kind,'launch'); assert.equal(p.primary.candidate.accountId,'company-a'); }
+});
+test('full-access res routes use res directly without the bounded launcher profile', () => {
+  const context = { taskId: 'task-1', requestId: 'request-1', sandboxCeiling: 'danger-full-access' };
+  for (const [args, extra] of [
+    [['build-run', '--needs-res', '--signing'], {}],
+    [['lookup', '--needs-res', '--needs-cli', 'ssh'], {}],
+    [['lookup', '--needs-res'], {sandbox: 'danger-full-access'}],
+  ]) {
+    const spec = parseTaskSpec(args, { ...context, ...extra });
+    const snapshot = createSnapshot(fixture());
+    const plan = routePure(spec, snapshot);
+    const view = renderPlan(plan, { snapshot, root: '/fixture' });
+    assert.equal(plan.kind, 'launch');
+    assert.equal(view.pick.sandbox, 'danger-full-access');
+    assert.ok(!plan.primary.argv.includes('--needs-res'));
+    assert.ok(!view.pick.workerArgs.includes('--needs-res'));
+    assert.ok(view.notes.includes('The full-access worker uses res directly.'));
+    assert.ok(validatePlan(plan, snapshot).ok);
+  }
+
+  const narrowed = parseTaskSpec(['build-run', '--signing', '--needs-res', '--sandbox', 'read-only'], context);
+  assert.equal(narrowed.sandbox, 'read-only');
+  assert.ok(hasCode(run(narrowed, fixture()), 'SIGNING_FULL_ACCESS_REQUIRED'));
 });
 test('V02 hidden hard company witness survives exclusions', () => {
   const p = run(task('debug', { flags: { 'exclude-model': SOL } }), fixture([['a', 'ttadk', [SOL, FLASH]], ['b-company', 'trae', [ASTRA]]]));

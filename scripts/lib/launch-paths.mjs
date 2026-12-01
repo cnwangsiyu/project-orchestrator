@@ -19,10 +19,10 @@ export function canonicalPath(value, cwd = process.cwd()) {
 }
 
 const optionKeys = ['cwd', 'task-dir', 'out', 'log', 'brief', 'trusted-cwd'];
-export function canonicalPathOptions(opts) {
+export function canonicalPathOptions(opts, boundedRes = opts['needs-res'] && opts.sandbox !== 'danger-full-access') {
   for (const key of optionKeys) {
     // The bounded launcher must validate these inputs before resolving aliases.
-    if (opts['needs-res'] && ['task-dir', 'out', 'log'].includes(key)) continue;
+    if (boundedRes && ['task-dir', 'out', 'log'].includes(key)) continue;
     if (typeof opts[key] === 'string') opts[key] = canonicalPath(opts[key]);
   }
   return opts;

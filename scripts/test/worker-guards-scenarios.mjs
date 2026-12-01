@@ -146,6 +146,17 @@ try {
       });
     }
   });
+  check('direct full-access res launch skips the bounded permission profile', () => {
+    const f = fixture('res-full-access', 'ttadk');
+    f.env.RES_DIR = path.join(f.dir, 'res');
+    const r = run(f, 'start', {}, ['--needs-res', '--sandbox', 'danger-full-access']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /full-access worker uses res directly/);
+    const start = r.calls.find(c => c.method === 'thread/start').params;
+    assert.equal(start.sandbox, 'danger-full-access');
+    assert.equal(start.config?.default_permissions, undefined);
+    assert.ok(!fs.existsSync(f.env.RES_DIR));
+  });
   check('TTADK res workers grant and retain only scratch and the task report directory', () => {
     for (const routed of [false, true]) {
       const f = fixture('res-report-' + routed, 'ttadk');
