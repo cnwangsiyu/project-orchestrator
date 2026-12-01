@@ -1803,8 +1803,10 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
       const problem = code ? 'could not enumerate all tree objects' : missing + ' missing objects';
       const repoArg = quote(opts.repo);
       const refetch = `git -C ${repoArg} fetch --refetch --no-filter --no-tags --no-recurse-submodules origin ${commit}`;
-      const fetchObjects = missing ? `\nIf the commit is local-only, fetch the missing object IDs on the main mini: GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 git -C ${repoArg} rev-list --objects --no-object-names --missing=print ${tree} | sed -n 's/^?//p' | xargs -n 128 git -C ${repoArg} fetch --no-write-fetch-head --no-tags --no-recurse-submodules origin` : '';
-      const error = Error(`snapshot tree for ${commit} is incomplete (${problem}). On the main mini, hydrate it locally with: ${refetch}${fetchObjects}`);
+      const fetchObjects = `GIT_ALLOW_PROTOCOL= GIT_NO_LAZY_FETCH=1 git -C ${repoArg} rev-list --objects --no-object-names --missing=print ${tree} | sed -n 's/^?//p' | xargs -n 128 git -C ${repoArg} fetch --no-write-fetch-head --no-tags --no-recurse-submodules origin`;
+      const hint = missing ? `Fetch the missing object IDs on the main mini: ${fetchObjects}\nIf the origin rejects object-ID fetches, try refetching the selected commit: ${refetch}`
+        : `On the main mini, try refetching the selected commit: ${refetch}`;
+      const error = Error(`snapshot tree for ${commit} is incomplete (${problem}). ${hint}`);
       error.code = code || 1;
       throw error;
     }

@@ -2420,7 +2420,11 @@ async function shallowSnapshotScenarios() {
   const refused = await run(f, ['--ref', 'HEAD']);
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /snapshot tree.*3 missing objects/);
-  assert.ok(refused.stderr.includes(`git -C '${fs.realpathSync(blobless)}' fetch --refetch --no-filter --no-tags --no-recurse-submodules origin ${sourceCommit}`));
+  const primaryHint = refused.stderr.indexOf('Fetch the missing object IDs');
+  const fallbackHint = refused.stderr.indexOf('If the origin rejects object-ID fetches');
+  assert.ok(primaryHint > -1 && fallbackHint > primaryHint, refused.stderr);
+  assert.match(refused.stderr.slice(primaryHint, fallbackHint), /rev-list --objects --no-object-names --missing=print/);
+  assert.ok(refused.stderr.slice(fallbackHint).includes(`git -C '${fs.realpathSync(blobless)}' fetch --refetch --no-filter --no-tags --no-recurse-submodules origin ${sourceCommit}`));
   assert.equal(f.events().length, before, 'an incomplete snapshot is refused before any remote operation');
 
   const missing = ref => git(blobless, 'rev-list', '--objects', '--no-object-names', '--missing=print', ref)
