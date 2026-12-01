@@ -11,6 +11,7 @@ import { inbox } from '../lib/worker-events.mjs';
 import { WORKER_NOTES, FF_MAIN_WORKER_NOTE } from '../lib/fixed-worker-notes.mjs';
 import { modelFamily, modelObservation, rolloutTurnModel } from '../lib/worker-model.mjs';
 import { failureKind, pauseDecision, noteFailure } from '../lib/trae-health.mjs';
+import { taskLaunchPaths } from '../lib/launch-paths.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'worker-guards-')));
@@ -152,6 +153,7 @@ try {
       const taskDir = path.join(directory, 'tasks/report');
       const scratch = path.join(directory, 'tmp/needs-res/report');
       f.env.RES_DIR = directory;
+      fs.mkdirSync(taskDir, { recursive: true });
       const flags = ['--needs-res', '--name', 'report', ...(routed
         ? ['--route-args', JSON.stringify(['lookup', '--task-dir', taskDir])]
         : ['--task-dir', taskDir])];
@@ -167,15 +169,51 @@ try {
     }
     const f = fixture('res-report-overlap', 'ttadk');
     f.env.RES_DIR = path.join(f.dir, 'state');
-    fs.mkdirSync(f.env.RES_DIR);
-    const alias = path.join(f.dir, 'control-alias');
-    fs.symlinkSync(f.env.RES_DIR, alias);
-    for (const taskDir of [f.env.RES_DIR, f.dir, path.join(f.env.RES_DIR, 'locks'), alias]) {
+    const tasks = path.join(f.env.RES_DIR, 'tasks'), alias = path.join(tasks, 'report');
+    const other = path.join(tasks, 'other'), missing = path.join(f.dir, 'tasks/report');
+    const privatePaths = ['.ssh', '.codex', '.agents/skills', 'Library/LaunchAgents']
+      .map(dir => path.join(f.env.HOME, dir, 'tasks/report'));
+    for (const dir of [other, ...privatePaths]) fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(other, alias);
+    for (const taskDir of [f.env.HOME, f.dir, path.join(f.env.RES_DIR, 'locks'), alias, other,
+      missing, '/etc/tasks/report', 'tasks/report', `${tasks}/other/../report`, ...privatePaths]) {
       const r = run(f, 'start', { resSandbox: 'verified' }, ['--needs-res', '--name', 'report', '--task-dir', taskDir]);
       assert.notEqual(r.status, 0);
-      assert.match(r.stderr, /overlaps the res control directory/);
+      assert.match(r.stderr, /--needs-res --task-dir/);
       assert.equal(r.calls.length, 0);
     }
+    assert.ok(!fs.existsSync(missing), 'the launcher must never create a missing task directory');
+  });
+  check('bounded launcher keeps outputs outside writable roots and refuses planted links', () => {
+    const f = fixture('res-output-links', 'ttadk');
+    const directory = f.env.RES_DIR = path.join(f.dir, 'state');
+    const taskDir = path.join(directory, 'tasks/report');
+    fs.mkdirSync(taskDir, { recursive: true });
+    const { out, log } = taskLaunchPaths(taskDir, 'primary', true);
+    const target = path.join(directory, 'fixture-canary.txt');
+    fs.writeFileSync(target, 'unchanged\n');
+    const insideOut = path.join(taskDir, 'codex-last.md'), insideLog = path.join(taskDir, 'codex.jsonl');
+    const flags = ['--needs-res', '--name', 'report', '--task-dir', taskDir];
+    const inside = run(f, 'start', {}, [...flags, '--out', insideOut, '--log', insideLog]);
+    assert.equal(inside.status, 2, inside.stderr);
+    assert.match(inside.stderr, /outside worker-writable roots/);
+    assert.equal(inside.calls.length, 0);
+    for (const file of [insideOut, insideLog]) fs.symlinkSync(target, file);
+    const outside = run(f, 'start', { resSandbox: 'verified' }, [...flags, '--out', out, '--log', log]);
+    assert.equal(outside.status, 0, outside.stderr);
+    assert.match(fs.readFileSync(out, 'utf8'), /DONE guard fixture/);
+    assert.ok(rows(log).length);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'unchanged\n');
+
+    // Exercise the atomic write guard separately by swapping the protected
+    // files after launch in the unsandboxed mock transport.
+    fs.writeFileSync(f.rpc, '');
+    const replaced = run(f, 'start', { resSandbox: 'verified',
+      replaceWithSymlink: [out, log].map(file => ({ file, target })) }, [...flags, '--out', out, '--log', log]);
+    assert.equal(replaced.status, 0, replaced.stderr);
+    assert.match(replaced.stderr, /output-conflict: --out changed/);
+    assert.match(replaced.stderr, /log-write-refused/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'unchanged\n');
   });
   check('launch mismatch warns for model, effort and wider sandbox without holding company work',()=>{
     const f=fixture('launch-warning');

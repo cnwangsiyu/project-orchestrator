@@ -75,12 +75,12 @@ import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, heldTaskResource
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
   queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueChoiceSafety } from './lib/queue-decision.mjs';
 import { queuePolicy } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
+import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
 import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
-import { writeJson } from './lib/shared-file.mjs';
+import { writeJson, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation } from './lib/worker-launch.mjs';
@@ -89,7 +89,7 @@ import { sizeLimits, threadSize, freshThreadRoute, threadHandoffBrief } from './
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
 import { captureMaskAudit } from './lib/worker-mask-audit.mjs';
-import { assertMaskTarget, safeTempRoot } from './lib/masking-scope.mjs';
+import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
@@ -213,9 +213,21 @@ if (['turn','wait'].includes(argv[0]) && typeof earlyOpts.thread === 'string') {
   } catch (e) { process.stderr.write(`codex-worker: launch inheritance failed: ${e.message}\n`); process.exit(2); }
 }
 // Validate before lifecycle can append an event, including inherited turn owners.
+const resTaskName = ({ name, role }) => {
+  const suffix = role && role !== 'primary' ? `-${role}` : '';
+  return suffix && name?.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+};
 let tracker = null;
 try {
   canonicalPathOptions(earlyOpts);
+  if (earlyOpts['needs-res']) {
+    const args = parseRouteArgs(earlyOpts['route-args']);
+    earlyOpts['task-dir'] ??= args ? routeFlag(args, 'task-dir') ?? undefined : undefined;
+    if (earlyOpts['task-dir'] !== undefined) validateResTaskDir(earlyOpts['task-dir'], resTaskName(earlyOpts));
+    for (const field of ['out', 'log']) {
+      if (typeof earlyOpts[field] === 'string') earlyOpts[field] = checkedMaskPath(earlyOpts[field]);
+    }
+  }
   if (earlyOpts.owner !== undefined) earlyOpts.owner = resolveOwner(earlyOpts.owner);
   let routeArgs = []; try { routeArgs = JSON.parse(earlyOpts['route-args'] ?? '[]'); } catch {}
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
@@ -305,6 +317,7 @@ const REQUESTED_MODEL = typeof opts.model === 'string' ? opts.model : null;
 if (PROF?.kind === 'trae' && typeof opts.model === 'string') opts.model = PROF.modelIds?.[opts.model.toLowerCase()] ?? opts.model;
 tracker?.set({ model: opts.model ?? null, requestedModel: REQUESTED_MODEL, effectiveModel: opts.model ?? null,
   actualModel: null, actualModelSource: null, delegatedModels: [] });
+if (opts['needs-res']) for (const field of ['task-dir', 'out', 'log']) opts[field] = earlyOpts[field];
 try { canonicalPathOptions(opts); } catch (e) { process.stderr.write(`codex-worker: ${e.message}\n`); process.exit(2); }
 if (['start', 'turn', 'wait'].includes(cmd)) {
   try { for (const file of [opts.log, opts.out].filter(value => typeof value === 'string')) assertMaskTarget(file); }
@@ -334,6 +347,7 @@ const originalBrief = args => {
   if (typeof brief === 'string') return brief;
   const dir = routeFlag(args, 'task-dir');
   if (typeof dir === 'string' && dir !== '<task dir>') return path.resolve(dir, 'brief.md');
+  if (typeof opts['task-dir'] === 'string') return path.join(opts['task-dir'], 'brief.md');
   return typeof opts.log === 'string' ? path.resolve(path.dirname(opts.log), 'brief.md') : null;
 };
 const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, beforeRoute } = {}) => {
@@ -615,7 +629,7 @@ const talkbackContext = (thread) => {
 // Check metadata only: --out is a final-message destination, sometimes also mistakenly
 // named as a worker deliverable. Never inspect the contents to decide whether it changed.
 let outBaseline;
-const outputStat = () => { try { const s = fs.statSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
+const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
 const launchDecision = cmd === 'start' ? auditStart() : null;
 if (!ROUTE_ARGS && launchDecision?.routeArgs && (opts.role ?? 'primary') === 'primary'
@@ -650,15 +664,27 @@ const sandboxPolicy = (mode) => mode === 'workspace-write'
 let resSandboxConfig;
 if (opts['needs-res']) {
   try {
+    const taskDir = opts['task-dir'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir')) ?? undefined;
     resSandboxConfig = resWorkerSandbox(opts.sandbox, {
-      directory: opts['res-state-directory'], task: opts.task ?? opts.name ?? opts.thread, cwd: opts.cwd,
-      taskDir: opts['task-dir'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir')) ?? undefined,
+      directory: opts['res-state-directory'], task: opts.task ?? opts.name ?? opts.thread, cwd: opts.cwd ?? process.cwd(),
+      taskDir, name: resTaskName(opts), queryPython: resQueryPython(),
       network: opts.network === undefined ? (opts.sandbox === 'workspace-write' ? configNetwork() : undefined) : opts.network === 'on',
     });
-    for (const root of Object.keys(resSandboxConfig.permissions.orchestrator_res.filesystem)) {
-      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-      if (fs.realpathSync.native(root) !== root) throw Error('--needs-res writable directory changed during setup');
+    const scratch = resSandboxConfig.shell_environment_policy.set.RES_QUERY_SCRATCH;
+    const roots = [scratch, taskDir].filter(Boolean);
+    if (opts.sandbox === 'workspace-write') {
+      roots.push(opts.cwd ?? process.cwd(), fs.realpathSync.native('/tmp'), fs.realpathSync.native(os.tmpdir()));
     }
+    for (const file of [opts.out, opts.log].filter(Boolean)) {
+      if (roots.some(root => containsPath(root, file)))
+        throw Error('--needs-res requires --out and --log outside worker-writable roots');
+      const parent = path.dirname(file);
+      fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+      if (fs.realpathSync.native(parent) !== parent) throw Error('--needs-res launcher output directory changed during setup');
+    }
+    fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    if (fs.realpathSync.native(scratch) !== scratch) throw Error('--needs-res scratch directory changed during setup');
+    if (taskDir !== undefined) opts['task-dir'] = taskDir;
   } catch (error) { die(error.message); }
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
@@ -1241,6 +1267,15 @@ const markWorkStarted = () => {
   }
 };
 const logFile = opts.log ? path.resolve(opts.log) : null;
+let logWriteFailed = false;
+const appendWorkerLog = line => {
+  if (!logFile || logWriteFailed) return;
+  try { withLock(logFile, () => replaceRegularFile(logFile, line, { append: true })); }
+  catch {
+    logWriteFailed = true;
+    console.error('log-write-refused: --log is unavailable or unsafe');
+  }
+};
 let setupPhase = 'websocket/open';
 const setupStarted = Date.now();
 const controlCommand = ['interrupt', 'steer', 'status', 'browser-health'].includes(cmd);
@@ -1253,7 +1288,7 @@ const setupAlarm = setupMs ? setTimeout(() => {
   const line = `${controlCommand ? `${cmd}-timeout` : 'stalled'}: setup deadline after ${Math.round((Date.now() - setupStarted) / 1000)}s; waiting for ${setupPhase}; thread=${thread ?? '?'}; hub state/cancellation unconfirmed`;
   fs.writeSync(controlCommand ? 2 : 1, line + '\n');
   tracker?.result('stalled', { phase: setupPhase, thread, mayRun: !!thread, finalLine: line });
-  if (logFile) try { fs.appendFileSync(logFile, JSON.stringify({ stalled: true, phase: setupPhase,
+  if (logFile) try { appendWorkerLog(JSON.stringify({ stalled: true, phase: setupPhase,
     threadId: thread, at: Date.now(), mayRun: !!thread }) + '\n'); } catch {}
   if (tracker && ['start', 'turn'].includes(cmd) && thread) {
     settleSetup(thread).finally(() => finish(controlCommand ? 7 : 4));
@@ -1269,7 +1304,7 @@ const write = (obj) => ws.send(JSON.stringify(obj));
 const call = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
   const id = ++nextId; setupPhase = method;
   const timer = timeoutMs ? setTimeout(() => { pending.delete(id); reject(Error(`${method} timed out`)); }, timeoutMs) : null;
-  if (logFile && audit) try { fs.appendFileSync(logFile, JSON.stringify({ rpc: 'sent', id, method,
+  if (logFile && audit) try { appendWorkerLog(JSON.stringify({ rpc: 'sent', id, method,
     threadId: params?.threadId ?? null, at: Date.now() }) + '\n'); } catch {}
   pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); }, method, audit }); write({ jsonrpc: '2.0', id, method, params });
 });
@@ -1425,7 +1460,7 @@ const REPLIES = {
     const isBU = fromRepl && /"connector_id":"browser-use"|browser.?use|origin/i.test(blob) && !!origin;
     const ok = (isCU && CU_APPS.includes(app)) || (isBU && originAllowed(origin));
     if (opts.log) try {
-      fs.appendFileSync(path.resolve(opts.log), JSON.stringify({ accessApproval: { server: p?.serverName ?? null, kind: isBU ? 'origin' : isCU ? 'app' : 'unknown', target: (isBU ? origin : app) ?? null,
+      appendWorkerLog(JSON.stringify({ accessApproval: { server: p?.serverName ?? null, kind: isBU ? 'origin' : isCU ? 'app' : 'unknown', target: (isBU ? origin : app) ?? null,
         decision: ok ? 'accept' : 'decline', at: Date.now(), ...(isCU || isBU ? {} : { raw: blob.slice(0, 2000) }) } }) + '\n');
     } catch {}
     if (!ok && isBU) console.error(`browser-origin declined: ${origin} is not in --browser-origins (${BU_ORIGINS.join(',') || 'none'}). A redirect to a login/SSO host usually means the site is not signed in on that domain in the user's Chrome, or the brief opened the wrong domain; not a wrong browser or machine.`);
@@ -1455,12 +1490,12 @@ ws.onmessage = (ev) => {
   browserStartup.observe(m);
   if (m.id !== undefined && pending.has(m.id) && !m.method) {
     const p = pending.get(m.id); pending.delete(m.id);
-    if (logFile && p.audit) try { fs.appendFileSync(logFile, JSON.stringify({ rpc: 'reply', id: m.id,
+    if (logFile && p.audit) try { appendWorkerLog(JSON.stringify({ rpc: 'reply', id: m.id,
       method: p.method, ok: !m.error, at: Date.now() }) + '\n'); } catch {}
     m.error ? p.reject(new Error(`${m.error.code}: ${m.error.message}`)) : p.resolve(m.result); return;
   }
   if (done) return; // During cancellation only the interrupt RPC reply is still relevant.
-  if (logFile) fs.appendFileSync(logFile, line + '\n');
+  appendWorkerLog(line + '\n');
   if (m.id !== undefined && m.method) {
     if (activeTurn && m.method.startsWith('item/') && (m.params?.threadId === activeTurn.threadId || m.params?.turnId === activeTurn.turnId)) {
       markWorkStarted();
@@ -1503,9 +1538,12 @@ const lastMessage = (items) => (items ?? []).filter((i) => i.type === 'agentMess
 const printFinal = (final) => {
   if (!final) return;
   if (opts.out) {
-    if (outBaseline !== undefined && outputStat() !== outBaseline)
+    if (outBaseline !== undefined && outputStat() !== outBaseline) {
       console.error('output-conflict: --out changed during the turn; it may be a worker-written file. Use a separate final-message destination.');
-    fs.writeFileSync(path.resolve(opts.out), final + '\n');
+    } else {
+      try { replaceRegularFile(path.resolve(opts.out), final + '\n'); }
+      catch { console.error('output-conflict: --out is unavailable or unsafe'); }
+    }
   }
   console.log(`final: ${maskPasswordStyleValues(final.split('\n').find((l) => l.trim()) ?? '').text}`);
 };
@@ -1514,7 +1552,7 @@ const quarantineFinal = (final, base) => {
   if (!final) return null;
   const save = file => {
     const target = assertMaskTarget(file);
-    fs.writeFileSync(target, final + '\n', { flag: 'wx', mode: 0o600 });
+    replaceRegularFile(target, final + '\n', { exclusive: true });
     return target;
   };
   if (base) {
@@ -1538,12 +1576,8 @@ const replaceFinalWithNotice = notice => {
   if (!opts.out) return true;
   try {
     const target = assertMaskTarget(opts.out);
-    const dir = fs.mkdtempSync(path.join(path.dirname(target), '.final-notice-'));
-    try {
-      const temporary = path.join(dir, 'notice');
-      fs.writeFileSync(temporary, notice + '\n', { mode: 0o600 });
-      fs.renameSync(temporary, target);
-    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    if (outBaseline !== undefined && outputStat() !== outBaseline) throw Error('--out changed during the turn');
+    replaceRegularFile(target, notice + '\n');
     return true;
   } catch {
     console.error('incoherent-final: could not replace --out; treat its contents as stale');
@@ -2110,7 +2144,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const limit = deadlineMin < PATIENCE_MIN ? `alternative start ${deadlineMin} (patience ${PATIENCE_MIN})` : `patience ${PATIENCE_MIN}`;
     const line = `queue-too-slow: position ${pos ?? '?'}, drain ${drain == null ? 'unknown' : drain.toFixed(1)}/min, ${elapsed ? `elapsed wait ${waitedMin.toFixed(1)} min >=` : `predicted start in ${Math.round(predicted)} min >`} ${limit} — re-route: ${alt}`;
     try { fs.writeSync(1, `${line}\n`); } catch { console.log(line); }
-    if (opts.log) try { fs.appendFileSync(path.resolve(opts.log), JSON.stringify({ queueTooSlow: { position: pos, drainPerMin: drain,
+    if (opts.log) try { appendWorkerLog(JSON.stringify({ queueTooSlow: { position: pos, drainPerMin: drain,
       predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin: PATIENCE_MIN, alt, at: t } }) + '\n'); } catch {}
     // Stop the queued turn cleanly before exiting so the provider does not keep it pending after the re-route.
     // Keep the deadline referenced: a hub that never acknowledges cancellation must not leave the wrapper hanging.
@@ -2218,7 +2252,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const line = `stalled: no events for ${idle < 1 ? `${Math.round(idle * 60)}s` : `${Math.round(idle)}m`} on turn ${turnId} (thread ${threadId}); the turn is still running on the hub — check the actual turn and progress, then wait again, steer or interrupt; never delegate or request a model switch`;
     console.log(line);
     tracker?.result('stalled', { thread: threadId, turn: turnId, phase: 'follow', mayRun: true, finalLine: line });
-    if (opts.log) try { fs.appendFileSync(path.resolve(opts.log), JSON.stringify({ stalled: true, idleMin: Math.round(idle), at: Date.now() }) + '\n'); } catch {}
+    if (opts.log) try { appendWorkerLog(JSON.stringify({ stalled: true, idleMin: Math.round(idle), at: Date.now() }) + '\n'); } catch {}
     recordQueue?.({state:'waiting',position:queuePosition,progress:false},Date.now());
     if (PROF?.kind === 'trae') noteFailure(PROF.home, `stalled ${Math.round(idle)} min (queued for capacity?)`, Date.now(), opts.model ?? threadModel(PROF.home, threadId));
     finish(4);

@@ -20,7 +20,11 @@ export function canonicalPath(value, cwd = process.cwd()) {
 
 const optionKeys = ['cwd', 'task-dir', 'out', 'log', 'brief', 'trusted-cwd'];
 export function canonicalPathOptions(opts) {
-  for (const key of optionKeys) if (typeof opts[key] === 'string') opts[key] = canonicalPath(opts[key]);
+  for (const key of optionKeys) {
+    // The bounded launcher must validate these inputs before resolving aliases.
+    if (opts['needs-res'] && ['task-dir', 'out', 'log'].includes(key)) continue;
+    if (typeof opts[key] === 'string') opts[key] = canonicalPath(opts[key]);
+  }
   return opts;
 }
 
@@ -44,9 +48,13 @@ export function canonicalLaunchArgv(args, cwd = process.cwd()) {
   return next.map(arg => canonicalBriefPrompt(arg, promptCwd));
 }
 
-export function taskLaunchPaths(taskDir, role) {
+export const resLaunchOutputDir = taskDir => path.join(path.dirname(taskDir), '.launcher', path.basename(taskDir));
+
+export function taskLaunchPaths(taskDir, role, boundedRes = false) {
   const suffix = role === 'primary' ? '' : `-${role}`;
+  const outputDir = boundedRes ? resLaunchOutputDir(taskDir) : taskDir;
+  const output = file => boundedRes ? path.join(outputDir, file) : canonicalPath(path.join(outputDir, file));
   return { brief: canonicalPath(path.join(taskDir, 'brief.md')),
-    out: canonicalPath(path.join(taskDir, `codex${suffix}-last.md`)),
-    log: canonicalPath(path.join(taskDir, `codex${suffix}.jsonl`)) };
+    out: output(`codex${suffix}-last.md`),
+    log: output(`codex${suffix}.jsonl`) };
 }

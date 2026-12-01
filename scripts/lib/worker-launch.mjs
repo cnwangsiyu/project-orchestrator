@@ -1,15 +1,47 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { rulesShared } from './global-rules.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { canonicalPath } from './launch-paths.mjs';
 
 export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1' });
+const resStateRoot = () => canonicalPath(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
+export const containsPath = (root, file) => file === root || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
-export function resWorkerSandbox(mode, { directory, task, network, cwd, taskDir } = {}) {
+export function validateResTaskDir(dir, name) {
+  const validName = typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*$/.test(name) && !name.includes('..');
+  if (!validName || typeof dir !== 'string' || !path.isAbsolute(dir)
+      || path.basename(dir) !== name || path.basename(path.dirname(dir)) !== 'tasks')
+    throw Error('--needs-res --task-dir must be an absolute tasks/<name> directory matching --name');
+
+  const tasks = path.dirname(dir), projectRoot = path.dirname(tasks);
+  const home = canonicalPath(os.homedir());
+  const orchestrators = [path.join(home, '.claude/orchestrator'), path.join(home, 'code/.claude-data/orchestrator'),
+    process.env.ORCH_ROOT].filter(Boolean).map(root => canonicalPath(root));
+  const sharedRoots = [resStateRoot(), canonicalPath(rulesShared())];
+  if (!sharedRoots.includes(projectRoot) && !orchestrators.includes(path.dirname(projectRoot)))
+    throw Error('--needs-res --task-dir must be in an orchestrator tasks tree');
+  if (canonicalPath(dir) !== dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+    throw Error('--needs-res --task-dir must already exist as a canonical directory');
+  return dir;
+}
+
+// Resolve the actual interpreter outside the sandbox. Darwin's /usr/bin/python3
+// shim otherwise tries to update xcrun's per-user cache even with TMPDIR set.
+export function resQueryPython() {
+  if (process.platform !== 'darwin') return undefined;
+  try {
+    const file = execFileSync('/usr/bin/xcrun', ['--find', 'python3'],
+      { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (path.isAbsolute(file) && file !== '/usr/bin/python3') return file;
+  } catch { /* Other installations can still supply python3 on PATH. */ }
+}
+
+export function resWorkerSandbox(mode, { directory, task, name = task, network, cwd, taskDir, queryPython } = {}) {
   if (!['read-only', 'workspace-write'].includes(mode)) throw Error('--needs-res requires a bounded sandbox');
-  const root = canonicalPath(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
+  const root = resStateRoot();
   if (root === path.parse(root).root) throw Error('--needs-res requires a res state directory below the filesystem root');
   if (directory !== undefined && (typeof directory !== 'string' || canonicalPath(directory) !== root))
     throw Error('--res-state-directory must match RES_DIR or the default res directory');
@@ -27,10 +59,7 @@ export function resWorkerSandbox(mode, { directory, task, network, cwd, taskDir 
   };
   if (mode === 'workspace-write' && cwd) boundedWorkspace(cwd);
   const filesystem = { [scratch]: 'write' };
-  if (taskDir !== undefined) {
-    if (typeof taskDir !== 'string' || !taskDir.trim()) throw Error('--needs-res requires a valid --task-dir');
-    filesystem[boundedWorkspace(taskDir)] = 'write';
-  }
+  if (taskDir !== undefined) filesystem[boundedWorkspace(validateResTaskDir(taskDir, name))] = 'write';
   const profile = 'orchestrator_res';
   return {
     default_permissions: profile,
@@ -41,7 +70,8 @@ export function resWorkerSandbox(mode, { directory, task, network, cwd, taskDir 
         ...(network === undefined ? {} : { network: { enabled: network } }),
       },
     },
-    shell_environment_policy: { set: { ...sharedCliEnv, RES_DIR: root, RES_QUERY_SCRATCH: scratch, TMPDIR: scratch } },
+    shell_environment_policy: { set: { ...sharedCliEnv, RES_DIR: root, RES_QUERY_SCRATCH: scratch, TMPDIR: scratch,
+      ...(queryPython ? { RES_QUERY_PYTHON: queryPython } : {}) } },
   };
 }
 

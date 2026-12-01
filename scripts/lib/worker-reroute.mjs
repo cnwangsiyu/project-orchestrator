@@ -8,6 +8,9 @@ import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
 import { traeStrongDecision, traeStrongPatienceMin, traeStrongSource } from './pipeline/policy.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
+import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
+import { checkedMaskPath } from './masking-scope.mjs';
+import { resLaunchOutputDir } from './launch-paths.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
 export const routeFlag = (args, key) => {
@@ -89,8 +92,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
   if (typeof opts.owner === 'string') args = setRouteFlag(args, 'owner', opts.owner);
-  if ((!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') && typeof opts.log === 'string')
-    args = setRouteFlag(args, 'task-dir', path.dirname(path.resolve(opts.log)));
+  if (!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') {
+    if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
+    else if (typeof opts.log === 'string') args = setRouteFlag(args, 'task-dir', path.dirname(path.resolve(opts.log)));
+  }
   if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return REROUTE_EXIT.limit; }
   if (policy && !routeFlag(args, 'security') && !routeFlag(args, 'adversarial')) return REROUTE_EXIT.stopped;
   const held = heldTaskResources(args, opts.name);
@@ -130,12 +135,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     state.recovery.instructions = 'The owner interrupted a mid-turn queue after confirming no tool call was running. Uncommitted changes remain in the worktree. Revalidate the selected tuple and inspect git status/diff before continuing from the recorded continuationPrompt.';
   }
   const persist = () => {
-    fs.mkdirSync(taskDir, { recursive: true });
-    const file = path.join(taskDir, 'reroute.json'), temp = `${file}.${process.pid}`;
+    const directory = checkedMaskPath(taskDir);
+    if (!opts['needs-res'] || !opts['task-dir']) fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, 'reroute.json');
     let current;
-    try { current = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    try { current = JSON.parse(readRegularFile(file).toString('utf8')); } catch {}
     if (current?.depth > state.depth && current.t >= state.t) return; // A followed child's later hop owns the recovery/deferral record.
-    fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n'); fs.renameSync(temp, file);
+    replaceRegularFile(file, JSON.stringify(state, null, 2) + '\n');
   };
   if (claim && !claim()) {
     console.log('reroute-skipped: a handoff was already claimed or the source turn changed; reconcile the prior attempt before replacement');
@@ -247,8 +253,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     // Required company second opinions stay separate, read-only, and never restart the primary task.
     let reviewArgs = [...route.secondOpinion.workerArgs];
     for (const key of ['route-args', 'auto-reroute-depth']) reviewArgs = setRouteFlag(reviewArgs, key, null);
-    reviewArgs = setRouteFlag(reviewArgs, 'name', `${opts.name}-R${depth + 1}`);
-    const reviewDir = typeof taskDir === 'string' ? taskDir : path.dirname(path.resolve(opts.log ?? 'codex.jsonl'));
+    if (!routeFlag(reviewArgs, 'needs-res')) reviewArgs = setRouteFlag(reviewArgs, 'name', `${opts.name}-R${depth + 1}`);
+    const bounded = opts['needs-res'] && opts['task-dir'];
+    const reviewDir = bounded ? resLaunchOutputDir(taskDir) : taskDir;
+    if (bounded) fs.mkdirSync(checkedMaskPath(reviewDir), { recursive: true, mode: 0o700 });
     reviewArgs = setRouteFlag(reviewArgs, 'log', path.join(reviewDir, `reroute-review-${depth + 1}.jsonl`));
     reviewArgs = setRouteFlag(reviewArgs, 'out', path.join(reviewDir, `reroute-review-${depth + 1}.md`));
     const reviewed = await runNode(path.join(scripts, 'codex-worker.mjs'), [...reviewArgs,

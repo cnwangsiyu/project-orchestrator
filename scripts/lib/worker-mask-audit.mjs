@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { findMaskArtifacts } from '../find-mask-artifacts.mjs';
 import { assertMaskTarget, checkedMaskPath, worktreeFor, prepareRunOutput } from './masking-scope.mjs';
+import { replaceRegularFile } from './shared-file.mjs';
 
 const bounds = { allUntrackedText: true, maxDurationMs: 3000, maxBytes: 32 * 2 ** 20, maxFiles: 10000 };
 const id = item => `${item.kind}:${item.file}`;
@@ -68,11 +69,12 @@ export function finishMaskAudit(audit, { paths = [], note = () => {}, warn = () 
       if (!added.length) continue;
       const files = [...new Set(added.map(item => item.file))];
       let directory = audit.taskDirectory;
-      if (!directory || worktreeFor(directory)) directory = prepareRunOutput(undefined, { prefix: 'mask-artifact-audit-' }).directory;
-      directory = checkedMaskPath(directory); fs.mkdirSync(directory, { recursive: true });
+      if (!directory || !fs.existsSync(directory) || worktreeFor(directory))
+        directory = prepareRunOutput(undefined, { prefix: 'mask-artifact-audit-' }).directory;
+      directory = checkedMaskPath(directory);
       const report = path.join(directory, `mask-artifact-audit-${randomUUID()}.txt`);
       assertMaskTarget(report);
-      fs.writeFileSync(report, files.map(file => JSON.stringify(file)).join('\n') + '\n', { flag: 'wx', mode: 0o600 });
+      replaceRegularFile(report, files.map(file => JSON.stringify(file)).join('\n') + '\n', { exclusive: true });
       const prefix = `New mask markers: repo=${repo}; files=${files.length}; `, suffix = `; inventory=${report}`;
       let preview = '';
       for (const file of files) {

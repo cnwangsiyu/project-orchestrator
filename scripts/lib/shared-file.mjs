@@ -1,5 +1,39 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+export function readRegularFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('Expected a single-link regular file');
+    return fs.readFileSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
+// Publish a complete file without opening the destination for writing. Only
+// clean up a temporary path after this process has successfully created it.
+export function replaceRegularFile(file, data, { append = false, exclusive = false } = {}) {
+  const dir = path.dirname(file);
+  if (fs.realpathSync.native(dir) !== dir) throw Error('Output directory is not canonical');
+  const prior = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (prior && (exclusive || !prior.isFile() || prior.nlink !== 1))
+    throw Error('Output destination is already in use or is not a single-link regular file');
+  const tmp = path.join(dir, `.${path.basename(file)}.${randomUUID()}.tmp`);
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  let renamed = false;
+  try {
+    try {
+      if (append && prior) fs.writeFileSync(fd, readRegularFile(file));
+      fs.writeFileSync(fd, data);
+    } finally { fs.closeSync(fd); }
+    // link publishes a new file without replacing an existing directory entry.
+    if (exclusive) fs.linkSync(tmp, file);
+    else { fs.renameSync(tmp, file); renamed = true; }
+  } finally {
+    if (!renamed) fs.unlinkSync(tmp);
+  }
+}
 
 // mkdir serializes shared read-modify-write operations; recover locks left by a dead writer.
 export const acquireLock = (file, { timeoutMs = 10000, retryMs = 100, ownerPid = false } = {}) => {

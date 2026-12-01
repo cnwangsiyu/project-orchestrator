@@ -193,7 +193,8 @@ export function presentRoute(plan, view, context) {
     const launchModel=a.kind==='trae'?(profiles[c.accountId]?.modelIds?.[c.modelId]??c.modelId):c.modelId;
     const primary=s.role==='primary', suffix=primary?'':`-${s.role}`;
     const vendor=c.family==='claude'?'claude':'codex', an=c.accountId, name=`${task.flags.name??task.taskId}${suffix}`;
-    const outputBase=`${taskDir}/codex${suffix}`;
+    const outputDir = task.needsRes ? `${taskDir}/../.launcher/${task.flags.name ?? task.taskId}` : taskDir;
+    const outputBase=`${outputDir}/codex${suffix}`;
     const paths=context.launchPaths?.[s.role]??{brief:`${taskDir}/brief.md`,out:`${outputBase}-last.md`,log:`${outputBase}.jsonl`};
     const seatLow=company(a)&&s.estimate.patienceMin!==null;
     const seatPatience=primary && strongFallback ? patience : seatLow ? s.estimate.patienceMin??30 : null;

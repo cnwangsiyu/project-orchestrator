@@ -11,6 +11,7 @@ import { acquireRoute, taskContext } from './lib/route-data.mjs';
 import { loadDigest } from './lib/global-rules.mjs';
 import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
+import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -35,6 +36,7 @@ try {
     const table = task.categories.map(category => ({ category, engine: 'candidate-pipeline', note: ['implement','implement-hard','debug','science'].includes(category)?WORKER_NOTES.routeImpact:WORKER_NOTES.routeTuple }));
     console.log(process.argv.includes('--json') ? JSON.stringify(table) : table.map(r => `${r.category}  ${r.note}`).join('\n'));
   } else {
+    if (task.needsRes && task.flags['task-dir']) validateResTaskDir(task.taskDir, task.flags.name);
     if (['browser', 'ui-browser'].includes(task.category) && !task.flags['browser-origins'] && !task.flags.origins)
       throw Object.assign(Error(`usage: route.mjs ${task.category} --browser-origins <comma list> [options]; name the allowed sites explicitly`), { code: 'BROWSER_ORIGINS_REQUIRED', exitCode: 2 });
     if (task.flags.owner !== undefined && !validOwner(task.flags.owner)) throw Error('--owner needs a public session ID');
@@ -54,7 +56,7 @@ try {
       return selected;
     });
     const launchPaths = Object.fromEntries([plan.primary ?? plan.primaryProposal, ...plan.reviewers, ...(plan.reviewerProposals ?? [])]
-      .filter(s => s?.task.flags['task-dir']).map(s => [s.role, taskLaunchPaths(s.task.taskDir, s.role)]));
+      .filter(s => s?.task.flags['task-dir']).map(s => [s.role, taskLaunchPaths(s.task.taskDir, s.role, s.task.needsRes)]));
     const view = renderPlan(plan, {...context, launchPaths, owner, digest: loadDigest()});
     const approvalHints = approvalMismatchHints(plan, context.snapshot, root, process.env.ORCHESTRATOR_OWNER);
     const out = approvalHints.length ? { ...view, approvalMismatchHints: approvalHints,

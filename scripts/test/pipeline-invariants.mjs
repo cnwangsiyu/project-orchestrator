@@ -74,7 +74,7 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     assert.ok(pick.workerArgs.includes('--task-dir'));
   }
 
-  const directory = path.join(fs.realpathSync(os.tmpdir()), 'fixture-res-state');
+  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fixture-res-state-'));
   const scratch = path.join(directory, 'tmp/needs-res/task-1');
   const prior = process.env.RES_DIR;
   process.env.RES_DIR = directory;
@@ -97,6 +97,7 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     assert.equal(resWorkerSandboxVerified({ sandbox: { ...sandbox, writableRoots: [directory] }, activePermissionProfile }, config), false);
     assert.equal(resWorkerSandboxVerified({ sandbox: { type: 'dangerFullAccess' }, activePermissionProfile }, config), false);
     const taskDir = path.join(directory, 'tasks/task-1');
+    fs.mkdirSync(taskDir, { recursive: true });
     const reportConfig = resWorkerSandbox('read-only', { task: 'task-1', taskDir, network: false });
     assert.deepEqual(reportConfig.permissions.orchestrator_res.filesystem, { [scratch]: 'write', [taskDir]: 'write' });
     const reportSandbox = { ...sandbox, writableRoots: [taskDir, scratch] };
@@ -106,6 +107,7 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     for (const taskDir of [directory, path.dirname(directory), path.join(directory, 'tasks'), path.join(directory, 'locks'), true, ''])
       assert.throws(() => resWorkerSandbox('read-only', { task: 'task-1', taskDir }));
   } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
     if (prior === undefined) delete process.env.RES_DIR;
     else process.env.RES_DIR = prior;
   }
@@ -208,7 +210,7 @@ test('V15 required release review preserves content, scopes and exclusions', () 
   assert.deepEqual(p.followups[0].allowedOrigins, p.task.allowedOrigins); assert.ok(p.gates.some((g) => g.phase === 'preaction'));
 });
 test('real CLI uses the same immutable pipeline and never launches a blocked proposal', () => {
-  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'pipeline-cli-'));
+  const tmp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'pipeline-cli-'));
   try {
     const file=path.join(tmp,'snapshot.json'), route=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../route.mjs');
     const env={...process.env,HOME:tmp,RULES_SHARED:tmp,CODEX_ACCOUNTS:path.join(tmp,'registry.json'),QUOTA_CACHE:path.join(tmp,'cache.json'),
@@ -218,6 +220,15 @@ test('real CLI uses the same immutable pipeline and never launches a blocked pro
       const raw=fixture(),o=cli(args,raw),p=routePure(o.plan.task,createSnapshot(raw));
       assert.equal(o.plan.planHash,p.planHash);assert.equal(o.kind,'launch');assert.ok(o.pick.command);assert.ok(o.why.length);
     }
+    const taskDir = path.join(tmp, 'tasks/res-task');
+    fs.mkdirSync(taskDir, { recursive: true });
+    const bounded = cli(['lookup', '--needs-res', '--name', 'res-task', '--task-dir', taskDir], fixture());
+    assert.equal(bounded.kind, 'launch');
+    assert.ok(bounded.pick.workerArgs.includes(taskDir));
+    for (const file of ['codex-last.md', 'codex.jsonl'])
+      assert.ok(bounded.pick.workerArgs.includes(path.join(tmp, 'tasks/.launcher/res-task', file)));
+    assert.throws(() => execFileSync(process.execPath, [route, 'lookup', '--needs-res', '--name', 'other',
+      '--task-dir', taskDir], { env, stdio: 'pipe' }), {status: 2});
     const companyUnavailable=fixture([['p','chatgpt',[SOL]],['company','ttadk',[SOL]]]);companyUnavailable.accounts[1].auth=false;
     for(const [args,raw,code] of [
       [['build-run','--signing','--sandbox','read-only'],fixture(),'SIGNING_FULL_ACCESS_REQUIRED'],

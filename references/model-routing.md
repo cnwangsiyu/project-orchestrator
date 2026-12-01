@@ -242,7 +242,10 @@ The hub supervisor preserves a live hub after a slow probe, and generated launch
 accounts retain their render-hub-launchd configuration.
 
 Printed commands use `<workspace>` and `<task dir>` unless `--cwd`/`--task-dir`
-provide absolute resolved paths. One-shot exec always includes
+provide absolute resolved paths. For bounded `--needs-res` workers, supply an
+existing canonical orchestrator `tasks/<name>` directory matching `--name`.
+The worker can write its report there. The launcher stores its final message
+and JSONL in `tasks/.launcher/<name>/`. One-shot exec always includes
 `--skip-git-repo-check`; failed startup prints the stderr tail and records a failed
 worker event. `--network on|off` carries the requested access without widening
 filesystem permissions, including read-only workers. Device/account notes follow

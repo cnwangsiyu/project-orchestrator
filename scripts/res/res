@@ -17,11 +17,14 @@ if ! command -v node >/dev/null 2>&1; then
   unset res_node_dir
 fi
 
+RES_PYTHON=python3
+
 # A bounded worker's query scratch is also its working directory on macOS:
 # the system Bash creates here-document files in the working directory.
 if [ -n "${RES_QUERY_SCRATCH:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}:${2:-}" in
     status:*|holder:*|audit:*|slot-host:*|device-app:check|device-app:list)
+      RES_PYTHON="${RES_QUERY_PYTHON:-python3}"
       if [ "$PWD" != "$RES_QUERY_SCRATCH" ]; then
         case "$0" in /*) query_res="$0" ;; *) query_res="$PWD/$0" ;; esac
         cd -P -- "$RES_QUERY_SCRATCH"
@@ -48,9 +51,9 @@ fi
 # waits and returns on that same guard instead of treating the row as generic.
 mini2_controller() {
   local resolved
-  resolved=$(python3 -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"mini2_control.py"))' "${BASH_SOURCE[0]}")
+  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"mini2_control.py"))' "${BASH_SOURCE[0]}")
   [ -f "$resolved" ] || { echo 'res: mini2 controller unavailable' >&2; return 2; }
-  python3 -B "$resolved" "$@"
+  "$RES_PYTHON" -B "$resolved" "$@"
 }
 case "${1:-}:${2:-}" in
   mini2:*) shift; mini2_controller "$@"; exit $? ;;
@@ -783,10 +786,10 @@ WAITER_STALE_SECONDS="${RES_WAITER_STALE_SECONDS:-300}"  # 45 s expired the FIFO
 export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
 local_controller() {
   local resolved
-  resolved=$(python3 -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"local_control.py"))' "${BASH_SOURCE[0]}")
+  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"local_control.py"))' "${BASH_SOURCE[0]}")
   [ -f "$resolved" ] || return 1
-  if [ "${LOCAL_EXEC_CHILD:-0}" = 1 ]; then exec python3 -B "$resolved" "$@"; fi
-  python3 -B "$resolved" "$@"
+  if [ "${LOCAL_EXEC_CHILD:-0}" = 1 ]; then exec "$RES_PYTHON" -B "$resolved" "$@"; fi
+  "$RES_PYTHON" -B "$resolved" "$@"
 }
 local_mode=0
 case "${1:-}:${2:-}" in
@@ -826,7 +829,7 @@ elif [ "${1:-}" = status ] && [ "$#" -eq 2 ] && [ -r "$REG" ] && [[ "$2" != heav
   done <"$REG"
 fi
 if [ -n "$fast_observer" ]; then
-  exec python3 -B -c "$RES_OBSERVATION_SOURCE
+  exec "$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
 import sys
 try:
     observation_cli(*sys.argv[1:])
@@ -925,7 +928,7 @@ hold_pid_stale() {
 # A dead wrapper does not establish that its orphaned build has exited.
 hold_stale() {
   hold_pid_stale "$1" || return 1
-  case "$1" in heavy-*) python3 -B -c "$RES_BUILD_PROCESS_SOURCE" "$LOCKS/$1.d/info" >/dev/null ;; *) return 0 ;; esac
+  case "$1" in heavy-*) "$RES_PYTHON" -B -c "$RES_BUILD_PROCESS_SOURCE" "$LOCKS/$1.d/info" >/dev/null ;; *) return 0 ;; esac
 }
 
 hold_old() {
@@ -959,7 +962,7 @@ machine_thresholds() {
     previous=$(cat "$WAIT_CONFIG_FILE")
     warned=$(printf '%s\n' "$previous" | awk -F'\t' '$1=="UNKNOWN_KEYS_WARNED" {print $2}')
   fi
-  snapshot=$(python3 -B -c "$RES_MACHINE_SOURCE
+  snapshot=$("$RES_PYTHON" -B -c "$RES_MACHINE_SOURCE
 import sys
 try:
     config = machine_config(sys.argv[1])
@@ -992,7 +995,7 @@ except (OSError, ValueError) as error:
 
 cmd_check_config() {
   [ "$#" -le 1 ] || die 'check-config accepts at most one candidate file'
-  python3 -B -c "$RES_MACHINE_SOURCE
+  "$RES_PYTHON" -B -c "$RES_MACHINE_SOURCE
 import sys
 try:
     parse_config(regular_config(sys.argv[1]))
@@ -1622,7 +1625,7 @@ lane_waiter_blocks() {
 # Kept inline so the installed standalone res needs no companion deployment.
 # A kernel lock serializes writers; atomic replacement gives readers a whole snapshot.
 box_health() {
-  python3 -B - "$RES_DIR" "$@" <<'PY'
+  "$RES_PYTHON" -B - "$RES_DIR" "$@" <<'PY'
 import fcntl, json, math, os, re, sys, tempfile, time
 root, action, *args = sys.argv[1:]
 state_path = os.path.join(root, 'box-health.json')
@@ -4174,7 +4177,7 @@ registry_record() {
   if [[ "$wanted" = devbox-cn-* ]]; then
     local resolved
     resolved=$(pool_report slot-host "$wanted" 2>/dev/null) || return 1
-    IFS=$'\t' read -r REG_KIND REG_POLICY REG_DEVICE REG_DESCRIPTION < <(python3 -B -c 'import json,sys; v=json.loads(sys.argv[1]); print(v["kind"]+"\t"+v["policy"]+"\t-\t"+v["target"])' "$resolved")
+    IFS=$'\t' read -r REG_KIND REG_POLICY REG_DEVICE REG_DESCRIPTION < <("$RES_PYTHON" -B -c 'import json,sys; v=json.loads(sys.argv[1]); print(v["kind"]+"\t"+v["policy"]+"\t-\t"+v["target"])' "$resolved")
     return 0
   fi
   return 1
@@ -4219,7 +4222,7 @@ pool_report() {
 }
 
 observe_resource() {
-  RES_STATUS_DEVS="$DEVS" python3 -B -c "$RES_OBSERVATION_SOURCE
+  RES_STATUS_DEVS="$DEVS" "$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
 import sys
 try:
     observation_main(*sys.argv[1:])
@@ -4591,7 +4594,7 @@ case "${1:-}" in
     shift
     [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --json ]; } || die 'audit accepts only --json'
     if [ "${1:-}" = --json ] && [ -f "$RES_DIR/mini2-config.json" ]; then
-      pool_report audit --json | python3 -B -c 'import json,sys; value=json.load(sys.stdin); value["mini2"]=json.loads(sys.argv[1]); print(json.dumps(value,indent=2))' "$(mini2_controller status --json)"
+      pool_report audit --json | "$RES_PYTHON" -B -c 'import json,sys; value=json.load(sys.stdin); value["mini2"]=json.loads(sys.argv[1]); print(json.dumps(value,indent=2))' "$(mini2_controller status --json)"
     else
       pool_report audit "${1:-}"
       if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi

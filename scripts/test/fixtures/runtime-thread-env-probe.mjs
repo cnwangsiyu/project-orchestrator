@@ -8,12 +8,13 @@ import http from 'node:http';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resWorkerSandbox, resWorkerSandboxVerified } from '../../lib/worker-launch.mjs';
+import { resQueryPython, resWorkerSandbox, resWorkerSandboxVerified } from '../../lib/worker-launch.mjs';
+import { taskLaunchPaths } from '../../lib/launch-paths.mjs';
 
 const bin = process.argv[2];
 assert.ok(bin && path.isAbsolute(bin), 'supply an absolute runtime executable path');
 fs.accessSync(bin, fs.constants.X_OK);
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-thread-env-'));
+const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'runtime-thread-env-'));
 const env = { PATH: process.env.PATH, HOME: tmp, CODEX_HOME: tmp, TRAE_HOME: tmp, TRAECLI_HOME: tmp,
   TMPDIR: tmp, XDG_CONFIG_HOME: tmp, XDG_DATA_HOME: tmp, XDG_CACHE_HOME: tmp };
 const version = spawnSync(bin, ['--version'], { env, encoding: 'utf8', timeout: 10000 });
@@ -26,13 +27,15 @@ const needsRes = process.argv.includes('--needs-res');
 let resConfig;
 if (needsRes) {
   const state = path.join(tmp, 'state'), taskDir = path.join(state, 'tasks/report'), mocks = path.join(tmp, 'bin');
+  const { out } = taskLaunchPaths(taskDir, 'primary', true);
   fs.mkdirSync(taskDir, { recursive: true }); fs.mkdirSync(mocks);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(path.join(state, 'resources.tsv'), 's21\tdevice\topen\tfixture-android\tfixture phone\n');
   fs.writeFileSync(path.join(mocks, 'adb'), '#!/bin/sh\nprintf "List of devices attached\\nfixture-android\\tdevice\\n"\n', { mode: 0o700 });
   for (const name of ['idevice_id', 'xcrun']) fs.writeFileSync(path.join(mocks, name), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   const prior = process.env.RES_DIR;
   process.env.RES_DIR = state;
-  try { resConfig = resWorkerSandbox('read-only', { cwd: tmp, task: 'runtime', taskDir, network: false }); }
+  try { resConfig = resWorkerSandbox('read-only', { cwd: tmp, task: 'runtime', name: 'report', taskDir, network: false, queryPython: resQueryPython() }); }
   finally { if (prior === undefined) delete process.env.RES_DIR; else process.env.RES_DIR = prior; }
   fs.mkdirSync(resConfig.shell_environment_policy.set.TMPDIR, { recursive: true });
   resConfig.shell_environment_policy.inherit = 'none';
@@ -41,6 +44,7 @@ if (needsRes) {
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   command = `set -e\n${quote(source)} status s21\n${quote(source)} status\nprintf report > ${quote(path.join(taskDir, 'report.md'))}\n`
     + `if printf unrelated > ${quote(path.join(tmp, 'unrelated.md'))} 2>/dev/null; then exit 12; fi\n`
+    + `if printf unrelated > ${quote(out)} 2>/dev/null; then exit 13; fi\n`
     + `printf 'RES_RUNTIME_PASS\\n'\n`;
 }
 let toolName, child, fixtureError;

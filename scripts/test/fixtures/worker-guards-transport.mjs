@@ -34,6 +34,10 @@ globalThis.WebSocket = class {
       this.notify({ id: m.id, result });
       if (m.method !== 'turn/start') return;
       setTimeout(() => {
+        for (const { file, target } of config.replaceWithSymlink ?? []) {
+          fs.rmSync(file, { force: true });
+          fs.symlinkSync(target, file);
+        }
         if (!config.beforeReply) for (const message of config.messages ?? []) this.notify(message);
         if (config.unrelatedChatter) this.chatter = setInterval(() => this.notify({ method: 'thread/tokenUsage/updated',
           params: { threadId: 'other-thread', turnId: 'other-turn', context: { model: 'DeepSeek-V4.1-Flash' } } }), 10);
