@@ -3629,6 +3629,7 @@ async function main(args) {
       if (state.cancel) signalChild('SIGTERM');
     })));
     let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;
+    // The shipped commit may be synthetic. Use sourceCommit for the original pin when present.
     const summary = { runId, project: opts.project, task: opts.task, commit: opts.snapshot.commit,
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
