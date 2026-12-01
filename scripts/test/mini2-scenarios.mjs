@@ -484,8 +484,29 @@ console.log('PASS mini2 transport, admission, alarm, identity and cleanup contra
 const offline = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-offline-'));
 try {
   const { prepareSnapshot, snapshotNameFinding, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
-  for (const name of benignNames) assert.equal(snapshotNameFinding(name), undefined, name);
-  for (const name of refusedNames) assert.ok(snapshotNameFinding(name), name);
+  for (const name of benignNames) assert.equal(snapshotNameFinding(name, 'file'), undefined, name);
+  for (const name of ['auth_token', 'Session data', 'sessionStore.json', 'sso.data']) {
+    assert.ok(snapshotNameFinding(name, 'file'), name);
+  }
+  for (const name of ['sso', 'oauth', 'api-keys', 'CookieDirectory', '.env', 'Session.bundle']) {
+    assert.equal(snapshotNameFinding(name, 'directory'), undefined, name);
+    assert.equal(snapshotNameFinding(name + '/ordinary.data', 'file'), undefined, name);
+  }
+  for (const name of ['LensOneKeyHDR.model', 'HMDSession.model', 'VESession.backup', 'VEScanSession.a']) {
+    assert.equal(snapshotNameFinding(name, 'file'), undefined, name);
+    assert.ok(snapshotNameFinding(name, 'symlink'), name);
+    assert.equal(safeSourcePath(name), false, name);
+  }
+  for (const ext of ['h', 'm', 'mm', 'swift', 'c', 'cc', 'cpp', 'js', 'ts', 'java', 'kt']) {
+    assert.equal(snapshotNameFinding('CookieJar.' + ext, 'file'), undefined);
+  }
+  assert.equal(snapshotNameFinding('CookieJar.h', 'symlink'), undefined);
+  assert.equal(safeSourcePath('CookieJar.h'), false);
+  for (const name of ['.netrc', '.npmrc', '.yarnrc', '.yarnrc.yml', '.yarnrc.fixture', '.pypirc', '.git-credentials',
+    'test.p12', 'test.pfx', 'test.mobileprovision', 'test.keychain-db', 'id_rsa.pub', 'id_ed25519.fixture',
+    'test.pem', 'test.key', 'private-key.txt', '.env.local', 'CookieJar.data', '.ssh/config', '.git/config']) {
+    assert.ok(snapshotNameFinding('ordinary/' + name, 'file'), name);
+  }
   const source = path.join(offline, 'source');
   const tree = path.join(source, 'tree');
   const manifest = path.join(source, 'snapshot.json');
@@ -706,6 +727,17 @@ scope['snapshot_link'](Path(evidence), 'through-intermediate')
   put('Pods/archive.a', Buffer.from('\0fixture\0' + marker + '\0', 'latin1'));
   await assert.rejects(prepare(), /archive\.a/);
   drop('Pods/archive.a');
+  fs.mkdirSync(path.join(tree, 'CookieDirectory'), { mode: 0o700 });
+  entries.CookieDirectory = { kind: 'directory', mode: 0o700, bytes: 0 };
+  put('CookieDirectory/CookieJar.h', '/* fixture source */');
+  link('CookieAlias.h', 'CookieDirectory/CookieJar.h');
+  await prepare();
+  for (const name of ['CookieDirectory/CookieJar.h', 'HMDSession.model']) {
+    put(name, Buffer.from('pass' + 'word="' + '0'.repeat(12) + '"'));
+    await assert.rejects(prepare(), /content refused/);
+    if (name === 'CookieDirectory/CookieJar.h') put(name, '/* fixture source */');
+    else drop(name);
+  }
   put('.netrc', 'fixture');
   await assert.rejects(prepare(), /\.netrc.*unsafe input path/);
 } finally { fs.rmSync(offline, { recursive: true, force: true }); }

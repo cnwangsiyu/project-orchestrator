@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configContentFindings } from './devbox-transfer-check.mjs';
-import { checkSnapshotBinaryText, checkSourceContent, checkSymlinkTarget, checkSymlinkTree, sourcePathNameFinding } from './mini2-source.mjs';
+import { checkSnapshotBinaryText, checkSourceContent, checkSymlinkTarget, checkSymlinkTree, snapshotNameFinding } from './mini2-source.mjs';
 
 const GIB = 2 ** 30;
 const MIB = 2 ** 20;
@@ -31,12 +31,7 @@ function manifestFile(file, pin) {
   } finally { fs.closeSync(fd); }
 }
 
-export function snapshotNameFinding(name) {
-  const finding = sourcePathNameFinding(name);
-  if (finding) return finding;
-  if (/[\p{Cc}]/u.test(name) || Buffer.from(name).toString('utf8') !== name) return 'invalid path encoding';
-  if (name.split('/').some(part => /^(?:\.gitconfig|\.git-credentials|\.gitcookies|_netrc|\.?credentials(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?)$/i.test(part))) return 'snapshot configuration name';
-}
+export { snapshotNameFinding };
 
 export function validateSnapshotManifest(file, pin, limitGiB) {
   if (path.basename(file) !== 'snapshot.json') refuse(file, 'expected a file named snapshot.json');
@@ -51,11 +46,14 @@ export function validateSnapshotManifest(file, pin, limitGiB) {
     refuse(file, 'missing manifest entries');
   }
   const names = new Set(), links = new Map();
+  const foldedName = name => name.normalize('NFD').toLowerCase();
+  const kinds = new Map(Object.entries(entries).map(([name, row]) => [foldedName(name), row?.kind]));
+  const targetAllowed = name => !snapshotNameFinding(name, kinds.get(foldedName(name)));
   let bytes = 0;
   for (const [name, row] of Object.entries(entries)) {
-    const finding = snapshotNameFinding(name);
+    const finding = snapshotNameFinding(name, row?.kind);
     if (finding) refuse(name, 'unsafe input path: ' + finding);
-    const folded = name.normalize('NFD').toLowerCase();
+    const folded = foldedName(name);
     if (names.has(folded)) refuse(name, 'case or Unicode path collision');
     names.add(folded);
     const parent = path.posix.dirname(name);
@@ -78,13 +76,13 @@ export function validateSnapshotManifest(file, pin, limitGiB) {
       const target = Buffer.from(row.target);
       if (target.toString('utf8') !== row.target || digest(target) !== row.sha256) refuse(name, 'symlink SHA-256 mismatch');
       if (row.target.split('/').some(part => part.toLowerCase() === '.git')) refuse(name, 'symlink enters Git metadata');
-      links.set(name, checkSymlinkTarget(name, target));
+      links.set(name, checkSymlinkTarget(name, target, targetAllowed));
       scan(name, target);
     }
     bytes += row.bytes;
     if (bytes > limitGiB * GIB) refuse(name, `snapshot exceeds ${limitGiB} GiB size cap`);
   }
-  checkSymlinkTree(links);
+  checkSymlinkTree(links, targetAllowed);
   scan('snapshot.json', raw);
   return { raw, entries, bytes, entryCount: names.size };
 }

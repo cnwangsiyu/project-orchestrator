@@ -18,16 +18,26 @@ function sensitiveName(name) {
   return sensitiveSubstring.test(name) || nameWords(name).some(word => sensitiveWord.test(word));
 }
 // Text formats that may sit under a sensitive name only after the content scan (which covers cookie jars and session/token values).
+const privateKeyName = /private.*key/i;
+const localConfigurationExtension = /\.local\.(?:plist|json|xcconfig|ya?ml|toml|ini)$/i;
+const signingExtension = /\.(?:pem|p12|pfx|jks|key|keystore|mobileprovision|provisionprofile|p8|cer|der|keychain.*)$/i;
 const scannedTextExtension = /\.(?:md|json)$/i;
 const privateKeyBlock = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 
+function sessionStoreJson(filename) {
+  return /\.json$/i.test(filename) && /\bsession store\b/i.test(nameWords(filename).join(' '));
+}
+
+function invalidSourcePathSyntax(name) {
+  return typeof name !== 'string' || !name || /[\x00-\x1f\x7f\\]/.test(name) || /^(?:\/|[a-z]:)/i.test(name);
+}
+
 export function sourcePathNameFinding(name) {
-  if (typeof name !== 'string' || !name || /[\x00-\x1f\x7f\\]/.test(name)
-      || /^(?:\/|[a-z]:)/i.test(name)) return 'invalid path syntax';
+  if (invalidSourcePathSyntax(name)) return 'invalid path syntax';
   const filename = path.posix.basename(name);
   if (/cookie/i.test(filename) || /^(?:\.git-credentials|credentials|\.pgpass)$/i.test(filename)) return 'cookie or credential filename';
-  if (/private.*key/i.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
-  if (/\.json$/i.test(filename) && /\bsession store\b/i.test(nameWords(filename).join(' '))) return 'session store JSON';
+  if (privateKeyName.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
+  if (sessionStoreJson(filename)) return 'session store JSON';
   // A sensitive word anywhere in the path (directory or file name) is allowed only for source-code files and
   // .md/.json text, all content-scanned. Other data/config under such names, HAR files and anything inside an
   // `auth`/`.auth` directory (Playwright storage state) never cross.
@@ -36,8 +46,39 @@ export function sourcePathNameFinding(name) {
   const parts = name.split('/');
   if (parts.some(part => !part || part === '.' || part === '..')) return 'invalid path component';
   if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git|id_rsa.*|id_ed25519.*)$/i.test(part))) return 'reserved path component';
-  if (parts.some(part => /\.local\.(?:plist|json|xcconfig|ya?ml|toml|ini)$/i.test(part))) return 'local configuration extension';
-  if (parts.some(part => /\.(?:pem|p12|pfx|jks|key|keystore|mobileprovision|provisionprofile|p8|cer|der|keychain.*)$/i.test(part))) return 'key or signing extension';
+  if (parts.some(part => localConfigurationExtension.test(part))) return 'local configuration extension';
+  if (parts.some(part => signingExtension.test(part))) return 'key or signing extension';
+}
+
+const cookieSourceExtension = /\.(?:h|m|mm|swift|c|cc|cpp|js|ts|java|kt)$/i;
+
+export function snapshotNameFinding(name, kind) {
+  if (invalidSourcePathSyntax(name)) return 'invalid path syntax';
+  if (/[\p{Cc}]/u.test(name) || Buffer.from(name).toString('utf8') !== name) return 'invalid path encoding';
+  const parts = name.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return 'invalid path component';
+  if (parts.some(part => /^\.git$/i.test(part))) return 'Git metadata path';
+  if (kind === 'directory') return;
+
+  const filename = parts.at(-1);
+  if (parts.slice(0, -1).some(part => /^\.(?:ssh|aws|kube|docker)$/i.test(part))) return 'restricted configuration directory';
+  if (/^(?:\.env.*|\.?netrc|_netrc|\.pypirc|\.npmrc|\.yarnrc.*|\.gitconfig|\.git-credentials|\.gitcookies|\.?credentials(?:\..+)?|\.pgpass|\.ssh|\.aws|\.kube|\.docker|id_rsa.*|id_ed25519.*)$/i.test(filename)) {
+    return 'reserved configuration filename';
+  }
+  if (signingExtension.test(filename)) return 'key or signing extension';
+  if (localConfigurationExtension.test(filename)) return 'local configuration extension';
+  if (/cookie/i.test(filename) && !cookieSourceExtension.test(filename)) return 'cookie filename';
+  if (privateKeyName.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
+  if (sessionStoreJson(filename)) return 'session store JSON';
+
+  // Keep the stricter name rule for links. Regular files still undergo the full scan.
+  const sensitive = kind === 'file'
+    ? sensitiveSubstring.test(filename) || filename.split(/[^\p{L}]+/u).some(word => sensitiveWord.test(word))
+    : sensitiveName(filename);
+  if (sensitive && !sourceExtension.test(filename)
+      && !(scannedTextExtension.test(filename) && !/\.har\.json$/i.test(filename))) {
+    return 'sensitive name requires source or approved text format';
+  }
 }
 
 export function safeSourcePath(name) {
@@ -120,7 +161,7 @@ function checkSymlinkName(name) {
     throw symlinkRefused(name, 'npm configuration must be a regular file');
 }
 
-export function checkSymlinkTarget(name, bytes) {
+export function checkSymlinkTarget(name, bytes, targetAllowed = safeSourcePath) {
   checkSymlinkName(name);
   const target = bytes.toString('utf8');
   if (!target || !Buffer.from(target).equals(bytes) || /[\p{Cc}\\]/u.test(target))
@@ -128,22 +169,22 @@ export function checkSymlinkTarget(name, bytes) {
   if (path.posix.isAbsolute(target) || /^[a-z]:/i.test(target))
     throw symlinkRefused(name, 'target must be relative');
   const resolved = path.posix.join(path.posix.dirname(name), target).replace(/\/$/, '');
-  checkResolvedTarget(name, resolved);
+  checkResolvedTarget(name, resolved, targetAllowed);
   checkSourceContent(name, bytes);
   return target;
 }
 
-function checkResolvedTarget(name, resolved) {
+function checkResolvedTarget(name, resolved, targetAllowed) {
   if (resolved === '..' || resolved.startsWith('../') || path.posix.isAbsolute(resolved))
     throw symlinkRefused(name, 'target escapes tree');
-  if (!safeSourcePath(resolved)) throw symlinkRefused(name, 'unsafe resolved target path');
+  if (!targetAllowed(resolved)) throw symlinkRefused(name, 'unsafe resolved target path');
 }
 
 // Darwin can look up the same name with different case or Unicode composition.
 // Keep aliases in the lookup so a later ".." uses the linked directory.
 const lookupPath = name => name.normalize('NFD').toLowerCase();
 
-export function checkSymlinkTree(links) {
+export function checkSymlinkTree(links, targetAllowed = safeSourcePath) {
   const aliases = new Map();
   for (const [name, target] of links) {
     const alias = lookupPath(name);
@@ -173,7 +214,7 @@ export function checkSymlinkTree(links) {
       i = -1;
     }
     const resolved = parts.join('/');
-    checkResolvedTarget(name, resolved);
+    checkResolvedTarget(name, resolved, targetAllowed);
     resolvedPaths.set(name, resolved);
   }
   return resolvedPaths;
