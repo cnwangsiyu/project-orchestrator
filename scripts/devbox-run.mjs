@@ -1789,6 +1789,9 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   if (fs.realpathSync(top) !== opts.repo) throw Error('--repo must be the repository root');
   const commit = (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
   const shallow = (await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
+  if (shallow && ancestors.size) {
+    throw Error(`shallow submodule at ${JSON.stringify(opts.repo)}. On the main mini, complete its history with: git -C ${quote(opts.repo)} fetch --unshallow`);
+  }
   const partial = await partialObjectStores(opts.repo, state, gitEnv);
   // Submodules retain their gitlink IDs, and mini2 handles its own conversion.
   const squash = !ancestors.size && !opts.mini2Source && (shallow || partial.source);
