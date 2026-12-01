@@ -159,8 +159,10 @@ only relative symlinks that resolve inside the tree. The default payload cap is
 12 GiB. Set `HEAVY_BUILD_MINI2_SNAPSHOT_MAX_GIB` to change it. Set
 `HEAVY_BUILD_DISK_GIB` to cover the tar, extracted tree, and build output. The
 runner verifies the relocated files against the manifest before starting the
-unsigned command. The command runs without IP networking. The run receipt records
-both hashes and the entry count.
+unsigned command. The sandbox denies IP sockets and access to the mDNSResponder
+socket and the dnssd and nsurlsessiond Mach services. Before launch, a loopback
+TCP connection and a DNS lookup must both fail inside the sandbox. The run
+receipt records both hashes, the entry count, and the probe results.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
 maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default

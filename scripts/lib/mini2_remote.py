@@ -38,7 +38,13 @@ if "unpack_snapshot" not in globals():
     _snapshot_spec.loader.exec_module(_snapshot_module)
     unpack_snapshot = _snapshot_module.unpack_snapshot
 
-OFFLINE_PROFILE = "(version 1)(allow default)(deny network*)(allow network* (local unix-socket) (remote unix-socket))"
+OFFLINE_PROFILE = """(version 1)
+(allow default)
+(deny network*)
+(allow network* (local unix-socket) (remote unix-socket))
+(deny network* (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(deny mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.nsurlsessiond"))
+"""
 OFFLINE_SANDBOX = ["/usr/bin/sandbox-exec", "-p", OFFLINE_PROFILE]
 
 
@@ -53,9 +59,17 @@ with socket.socket() as sock:
         sock.connect(("127.0.0.1", int(sys.argv[1])))
     except OSError as exc:
         if exc.errno in (errno.EPERM, errno.EACCES):
-            sys.exit(0)
-        raise
-sys.exit(1)
+            pass
+        else:
+            raise
+    else:
+        sys.exit("TCP connection succeeded")
+try:
+    socket.getaddrinfo("example.com.", 443)
+except socket.gaierror:
+    pass
+else:
+    sys.exit("DNS resolution succeeded")
 '''
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -66,7 +80,8 @@ sys.exit(1)
             [*OFFLINE_SANDBOX, "/usr/bin/python3", "-B", "-c", probe, str(listener.getsockname()[1])],
             capture_output=True, timeout=10)
     if result.returncode:
-        raise RuntimeError("mini2 offline network denial probe failed")
+        detail = result.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError("mini2 TCP or DNS denial probe failed" + (": " + detail[-1] if detail else ""))
 
 GIB = 1024 ** 3
 ROOT = Path.home() / "mac-build-runner"
@@ -486,7 +501,7 @@ def execute_owned(data):
     if snapshot:
         verify_offline()
         workspace = unpack_snapshot(run, snapshot)
-        print(f"Verified relocated snapshot: {snapshot['entryCount']} entries; network probe denied", flush=True)
+        print(f"Verified relocated snapshot: {snapshot['entryCount']} entries; TCP and DNS probes denied", flush=True)
     else:
         workspace = checkout_source(run, data)
     captured_at_usec = time.time_ns()//1000
@@ -577,7 +592,7 @@ def execute_owned(data):
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
     if snapshot:
-        receipt.update(snapshot=snapshot, offline=True)
+        receipt.update(snapshot=snapshot, offline=True, networkProbes={"tcp": "denied", "dns": "denied"})
     else:
         receipt["commit"] = data["commit"]
     atomic(run/"receipt.json", receipt)
