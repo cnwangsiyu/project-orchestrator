@@ -2133,11 +2133,11 @@ for (const [sc, args] of ERRORS) {
 // C-20261201-25: a fresh strong TRAE bucket can replace a ready personal pick.
 {
   try {
-    const SOL = 'gpt-6.2-sol', ASTRA = 'gpt-6-astra', personalAstra = 'gpt-6.2-astra';
+    const SOL = 'gpt-6.2-sol', FALLBACK_SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', personalAstra = 'gpt-6.2-astra';
     const home = fs.mkdtempSync(path.join(tmp, 'trae-strong-first-'));
     const bucket = (used, limit) => ({ used, limit, remaining: limit - used, depleted: used === limit, resetsAt: now + 6 * h });
-    const daily = { [SOL]: bucket(79, 80), [ASTRA]: bucket(1, 58) };
-    const trae = tr({ home, models: [SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
+    const daily = { [SOL]: bucket(79, 80), [FALLBACK_SOL]: bucket(1, 80), [ASTRA]: bucket(1, 58) };
+    const trae = tr({ home, models: [SOL, FALLBACK_SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
       [SOL]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now },
     } });
     const main = acc('main', 20, 120, [], { models: [SOL, personalAstra] });
@@ -2162,9 +2162,25 @@ for (const [sc, args] of ERRORS) {
     assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['main', personalAstra]);
     assert.equal(route('implement', '--exclude-account', 'trae').pick.account, 'main');
     daily[SOL] = bucket(80, 80);
-    const depleted = route('implement');
-    assert.deepEqual([depleted.pick.account, depleted.pick.model], ['main', SOL]);
-    assert.equal(depleted.queuePatienceMin, null);
+    const normalFallback = route('implement');
+    assert.deepEqual([normalFallback.pick.account, normalFallback.pick.model, normalFallback.queuePatienceMin], ['trae', FALLBACK_SOL, 10]);
+    assert.deepEqual([normalFallback.queueAlternative.account, normalFallback.queueAlternative.model], ['main', SOL]);
+    daily[FALLBACK_SOL] = bucket(80, 80);
+    const normalPersonal = route('implement');
+    assert.deepEqual([normalPersonal.pick.account, normalPersonal.pick.model], ['main', SOL]);
+    assert.equal(normalPersonal.queuePatienceMin, null);
+    daily[SOL] = bucket(17, 80);
+    daily[FALLBACK_SOL] = bucket(1, 80);
+    daily[ASTRA] = bucket(58, 58);
+    const hardCurrentSol = route('implement-hard');
+    assert.deepEqual([hardCurrentSol.pick.account, hardCurrentSol.pick.model, hardCurrentSol.queuePatienceMin], ['trae', SOL, 10]);
+    daily[SOL] = bucket(80, 80);
+    const hardFallbackSol = route('implement-hard');
+    assert.deepEqual([hardFallbackSol.pick.account, hardFallbackSol.pick.model, hardFallbackSol.queuePatienceMin], ['trae', FALLBACK_SOL, 10]);
+    assert.deepEqual([hardFallbackSol.queueAlternative.account, hardFallbackSol.queueAlternative.model], ['main', personalAstra]);
+    daily[FALLBACK_SOL] = bucket(80, 80);
+    const hardPersonal = route('implement-hard');
+    assert.deepEqual([hardPersonal.pick.account, hardPersonal.pick.model], ['main', personalAstra]);
     daily[SOL] = bucket(17, 80);
     const escalation = route('debug', '--failures', '2', '--actual', `codex:${SOL}:xhigh@main`);
     assert.deepEqual([escalation.pick.account, escalation.pick.model], ['main', personalAstra]);
@@ -2173,7 +2189,7 @@ for (const [sc, args] of ERRORS) {
     const down = route('implement');
     assert.deepEqual([down.pick.account, down.pick.model], ['main', SOL]);
     assert.equal(down.queuePatienceMin, null);
-    console.log('ok   TRAE strong first: normal/review overload, hard Astra, depleted, quality escalation, hub down and explicit exclusion');
+    console.log('ok   TRAE strong first: normal and hard 6.2/6.1 ordering, baseline personal fallback, quality escalation, hub down and explicit exclusion');
   } catch (e) { fail++; console.log(`FAIL TRAE strong first: ${e.stack}`); }
 }
 fs.rmSync(tmp, { recursive: true, force: true });

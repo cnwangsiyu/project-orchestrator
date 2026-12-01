@@ -22,6 +22,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     JSON.stringify({ t: now - min, depth: 2, status: 'deferred', from: { threadId: 'old-attempt' } }));
   const source = options.source ?? SOL;
   const hardStrong = options.strong && source === ASTRA;
+  const fallbackStrong = options.strong && source === 'gpt-6.1-sol';
   const ttName = options.ttName ?? 'ttadk';
   const sourceAccount = options.ttName ?? 'trae';
   const ttHome = path.join(home, 'tt'); fs.mkdirSync(ttHome);
@@ -46,7 +47,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     healthy: !!(options.companyReviews || options.ttReady), live: true, reason: options.companyReviews || options.ttReady ? null : 'its daily token quota is used up',
     windows: [], usage: { used: options.companyReviews || options.ttReady ? 10 : 100, limit: 100, resetsAt: now + 5 * min } };
   const personal = options.strong ? [{ name: 'main', live: true, email: 'cached@example.com',
-    home: mainHome, plan: 'prolite', seenAt: now, models: [hardStrong ? 'gpt-6.2-astra' : source],
+    home: mainHome, plan: 'prolite', seenAt: now, models: [hardStrong ? 'gpt-6.2-astra' : fallbackStrong ? 'gpt-6.2-sol' : source],
     windows: [{ label: 'week', used: 20, resetsAt: now + 120 * 60 * min, windowMins: 10080 }] }] : [];
   if (options.strong) {
     tr.models = [source, 'gpt-5.6-terra'];
@@ -166,6 +167,11 @@ try {
   assert.equal(hard.status, 0, hard.stderr + hard.stdout);
   const hardHop = hard.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([hardHop.from.model, hardHop.to.account, hardHop.to.model], [ASTRA, 'main', 'gpt-6.2-astra']);
+  const fallbackSol = run('strong-61-sol-10-minutes', { queueAgeMin: 10, samples: [[0, 100], [10 * min, 100]] }, [],
+    { strong: true, source: 'gpt-6.1-sol' });
+  assert.equal(fallbackSol.status, 0, fallbackSol.stderr + fallbackSol.stdout);
+  const fallbackSolHop = fallbackSol.rows.find(row => row.kind === 'reroute');
+  assert.deepEqual([fallbackSolHop.from.model, fallbackSolHop.to.account, fallbackSolHop.to.model], ['gpt-6.1-sol', 'main', 'gpt-6.2-sol']);
   const beforeDeadline = run('strong-before-deadline', {
     queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
   }, [], strongOptions);

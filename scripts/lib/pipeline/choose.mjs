@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable } from
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeStrongPersonalModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { personalAccount } from './personal-priority.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -267,8 +267,9 @@ export function orderCandidates(task, snapshot, rows) {
 export function orderDispatch(task, snapshot, rows) {
   const fallback = traeStrongRetry(task);
   if (fallback) {
+    const fallbackModel = traeStrongPersonalModel(fallback);
     const personal = rows.filter(r => personalAccount(r.candidate.accountId)
-      && r.candidate.modelId === traeStrongModels[fallback.actual?.modelId]
+      && r.candidate.modelId === fallbackModel
       && !r.estimate.stalled && r.estimate.startDelayMin === 0);
     return orderCandidates(task, snapshot, personal);
   }
@@ -286,7 +287,11 @@ export function orderDispatch(task, snapshot, rows) {
 
   const strong = rows.filter(r => {
     const c = r.candidate, { account, lane } = candidateParts(snapshot, c);
-    if (!r.ok || account.kind !== 'trae' || traeStrongModels[c.modelId] !== personal.modelId
+    const solRung = modelPreference(task, account, snapshot).includes(SOL);
+    const equivalent = traeStrongModels[c.modelId] === personal.modelId;
+    const solFallback = c.modelId === traeStrongFallbackModel && solRung;
+    const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
+    if (!r.ok || account.kind !== 'trae' || !(equivalent || solFallback || hardSol)
       || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true
       || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
       || laneTransportDemoted(snapshot, c)) return false;
@@ -295,7 +300,9 @@ export function orderDispatch(task, snapshot, rows) {
       && !usage.depleted && (usage.remaining == null || usage.remaining > 0);
   });
   if (!strong.length) return baseline;
-  const preferred = orderCandidates(task, snapshot, strong);
+  const equivalent = strong.filter(r => traeStrongModels[r.candidate.modelId] === personal.modelId);
+  const currentSol = strong.filter(r => r.candidate.modelId === 'gpt-6.2-sol');
+  const preferred = orderCandidates(task, snapshot, equivalent.length ? equivalent : currentSol.length ? currentSol : strong);
   return freeze({ ...preferred, terms: { ...preferred.terms, traeStrongFallback: personal } });
 }
 

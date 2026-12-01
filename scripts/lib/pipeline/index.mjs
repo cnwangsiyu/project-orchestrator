@@ -9,7 +9,7 @@ import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
 import { isAstra, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
-import { mandatoryClaudeReview, traeStrongModels, traeStrongRetry } from './policy.mjs';
+import { mandatoryClaudeReview, traeStrongPersonalModel, traeStrongRetry } from './policy.mjs';
 
 function assess(task, snapshot, context = {}) {
   const { candidates, diagnostics } = enumerateCandidates(task, snapshot);
@@ -106,7 +106,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   if(!startable) {
     const personalRows=assessment.rows.filter(r=>!company(candidateParts(snapshot,r.candidate).account)&&!r.estimate.stalled
       && r.estimate.startDelayMin === 0 && r.predicates.filter(p => !p.ok).every(p => p.gate)
-      && (!strongRetry || r.candidate.modelId === traeStrongModels[strongRetry.actual?.modelId]
+      && (!strongRetry || r.candidate.modelId === traeStrongPersonalModel(strongRetry)
         && ['main', 'b'].includes(r.candidate.accountId)));
     const personal=orderCandidates(task,snapshot,personalRows).winner;
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),

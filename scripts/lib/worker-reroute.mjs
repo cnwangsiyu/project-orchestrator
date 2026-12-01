@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
-import { traeStrongDecision, traeStrongModels, traeStrongPatienceMin } from './pipeline/policy.mjs';
+import { traeStrongDecision, traeStrongPatienceMin, traeStrongSource } from './pipeline/policy.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
@@ -97,7 +97,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
-    && Object.hasOwn(traeStrongModels, from.model) && from.waitedMin >= traeStrongPatienceMin
+    && traeStrongSource(from.model) && typeof alternative.model === 'string' && from.waitedMin >= traeStrongPatienceMin
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
@@ -188,7 +188,7 @@ export const rerouteWorker = async ({ args, depth, from, reason, prompt, opts, p
   const strongPersonal = strongHandoff && route.plan?.kind === 'launch'
     && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
     && route.plan.primary?.candidate.accountId === pick.account
-    && ['main', 'b'].includes(pick.account) && pick.model === traeStrongModels[from.model] && !pick.company;
+    && ['main', 'b'].includes(pick.account) && pick.model === alternative.model && !pick.company;
   if (strongHandoff && !strongPersonal
     || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
