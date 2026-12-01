@@ -224,6 +224,7 @@ export async function main(argv) {
     finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
     evidence.receipt = terminal.receipt;
+    printNestedSandboxHint(terminal.receipt);
     if (opts.snapshot && (!terminal.receipt.offline ||
         Object.entries(evidence.snapshot).some(([key, value]) => terminal.receipt.snapshot?.[key] !== value))) {
       throw Error('mini2 snapshot or network isolation receipt mismatch');
@@ -310,6 +311,7 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
       return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
     }
     terminal=collected.receipt;
+    printNestedSandboxHint(terminal);
     const log=path.join(out,'build.log');
     try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
     finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
@@ -326,6 +328,12 @@ export async function reconcileRun(directory, by, { candidate, runRemote=remote,
   const receipt=JSON.parse(await runRemote('reconcile',{runId:intent.runId,artifactsVerified:true,...(candidate?{automatic:true}:{})}));
   if(receipt.runId!==intent.runId || receipt.clean!==true) throw Error('cleanup receipt mismatch');
   return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl);
+}
+
+function printNestedSandboxHint(receipt) {
+  if (receipt.nestedSandboxDenied) {
+    console.error('mini2 snapshot: macOS blocked a nested sandbox. For an Xcode script phase, set ENABLE_USER_SCRIPT_SANDBOXING=NO if the project permits it.');
+  }
 }
 
 async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,extra={}) {

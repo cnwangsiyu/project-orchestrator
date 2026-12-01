@@ -162,7 +162,11 @@ runner verifies the relocated files against the manifest before starting the
 unsigned command. The sandbox denies IP sockets and access to the mDNSResponder
 socket and the dnssd and nsurlsessiond Mach services. Before launch, a loopback
 TCP connection and a DNS lookup must both fail inside the sandbox. The run
-receipt records both hashes, the entry count, and the probe results.
+receipt records both hashes, the entry count, and the probe results. macOS
+blocks nested `sandbox-exec` calls inside this sandbox. For an Xcode script
+phase that needs a nested sandbox, set `ENABLE_USER_SCRIPT_SANDBOXING=NO` if
+the project permits it. Other nested sandbox users require a different build
+workflow.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
 maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default

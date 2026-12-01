@@ -484,6 +484,18 @@ def checkout_source(run, data):
     return workspace
 
 
+def nested_sandbox_failed(file):
+    marker = b"sandbox_apply: Operation not permitted"
+    tail = b""
+    with file.open("rb") as stream:
+        while block := stream.read(65536):
+            block = tail + block
+            if marker in block:
+                return True
+            tail = block[1-len(marker):]
+    return False
+
+
 def execute_owned(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
@@ -593,6 +605,8 @@ def execute_owned(data):
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
     if snapshot:
         receipt.update(snapshot=snapshot, offline=True, networkProbes={"tcp": "denied", "dns": "denied"})
+        if nested_sandbox_failed(run/"build.log"):
+            receipt["nestedSandboxDenied"] = True
     else:
         receipt["commit"] = data["commit"]
     atomic(run/"receipt.json", receipt)
