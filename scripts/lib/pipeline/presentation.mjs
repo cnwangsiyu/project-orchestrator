@@ -93,7 +93,7 @@ export function presentRoute(plan, view, context) {
   if (t.needsCli.length) notes.push('signed-in CLIs need the full-access sandbox (keychain); stay read-only by instruction: queries only, no writes');
   if (t.needsRes) notes.push('The hub worker sandbox adds a per-task res scratch directory as a writable root.');
   else if (t.flags['needs-res']) notes.push('The full-access worker uses res directly.');
-  else if (f['read-only']) notes.push('read-only sandbox: keychain-backed CLIs (lark-cli, bytedcli) will not work; add --needs-cli if the task must use them');
+  else if (f['read-only'] && t.sandbox === 'read-only') notes.push('read-only sandbox: keychain-backed CLIs (lark-cli, bytedcli) will not work; add --needs-cli if the task must use them');
   if(['implement','implement-hard','build-run','debug','ui-browser'].includes(t.category))fixedNotes.push(sourceDigest.worker.split('\n').find(line=>line.startsWith('- Project dependencies'))??'');
   const noReview=projectReviewPolicy(t.project,snapshot.projectProfiles).profile==='no-review'&&!mandatoryReview(t);
   if(noReview)notes.push('no review (project profile no-review): accept on tests/build');

@@ -190,12 +190,16 @@ try {
 
   const out = path.join(tmp, 'deliverable.md');
   const conflict = launch('chatgpt', 'conflict-thread', 'f9f8f505-5092-54e4-81e7-5efcff2be6b8', { writeOut: out }, ['--out', out]);
-  const overwritten = run(conflict.args, conflict.extra);
-  assert.equal(overwritten.status, 0, overwritten.stderr);
-  assert.equal(overwritten.stderr.split('\n').filter((line) => line.startsWith('output-conflict:')).length, 1);
-  assert.match(fs.readFileSync(out, 'utf8'), /DONE fixture/);
+  const conflicted = run(conflict.args, conflict.extra);
+  assert.equal(conflicted.status, 0, conflicted.stderr);
+  assert.equal(conflicted.stderr.split('\n').filter((line) => line.startsWith('output-conflict:')).length, 1);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'worker deliverable\n');
+  assert.match(conflicted.stdout, /DONE fixture completed/);
   const clean = launch('chatgpt', 'clean-thread', '6bba0c2f-f1db-511f-adfc-a7164b298411', {}, ['--out', out]);
-  assert.doesNotMatch(run(clean.args, clean.extra).stderr, /output-conflict:/);
+  const completed = run(clean.args, clean.extra);
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.doesNotMatch(completed.stderr, /output-conflict:/);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'DONE fixture completed\nsecond line\n');
   await import('./worker-talkback-relay-scenarios.mjs');
   console.log('PASS worker talkback: identity/config for TRAE, TTADK, ChatGPT; owner isolation, notes/limits/compaction, hook lines, ask/reply/timeouts, steer fallback, deterministic command stall guard, BC-44');
 } finally {
