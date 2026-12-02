@@ -133,10 +133,13 @@ class ObservationTests(unittest.TestCase):
                            "-oStrictHostKeyChecking=yes", "-oProxyCommand=none", "-oControlPath=none"]:
                 self.assertIn(option, args)
             self.assertEqual(run.call_args.kwargs["timeout"], 12)
-            # Validate client option compatibility without connecting.
-        config = subprocess.run([args[0], "-G", *args[1:]], capture_output=True)
+        # Inspect only the fixture arguments, without loading SSH config or connecting.
+        config = subprocess.run([args[0], "-G", "-F", "/dev/null", *args[1:]], capture_output=True)
         self.assertEqual(config.returncode, 0)
-        self.assertIn(b"hostname fe80::c%en7\n", config.stdout)
+        hostname = next((line for line in config.stdout.splitlines() if line.startswith(b"hostname ")), None)
+        # Darwin can omit a scope for an interface absent on the fixture host.
+        # The assertion above still checks the exact escaped scope passed to SSH.
+        self.assertIn(hostname, (b"hostname fe80::c%en7", b"hostname fe80::c"))
 
     def test_ssh_timeout_identity_failure_and_bad_reply(self):
         for response, reason in [
