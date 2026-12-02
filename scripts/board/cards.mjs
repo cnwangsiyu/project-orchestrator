@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { readCards, sanitize } from './sources.mjs';
+import { readCardLog, summarizeCards } from './card-log.mjs';
+import { sanitize } from './sources.mjs';
 
 async function main() {
   const { values } = parseArgs({ options: { data: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
@@ -8,7 +9,8 @@ async function main() {
     console.log('usage: cards.mjs [--data DIR]\nList open decision cards from cards.ndjson as JSON.');
     return;
   }
-  const { open, malformed } = await readCards(values.data);
+  const now = Date.now();
+  const { open, malformed } = summarizeCards(await readCardLog(values.data, now), now);
   const cards = open.map(({ id, project, at, title }) => ({
     id: sanitize(String(id)), project: sanitize(project), at, title: sanitize(title),
   }));

@@ -8,6 +8,8 @@ import { validOwner, readInboxAsync, deliverAsync, hasWatcherAsync, hookEventLin
 import { captureStopTasks, stopBackgroundState } from './lib/worker-background.mjs';
 import { deliverAnswers, answerLine } from './lib/user-queue.mjs';
 import { projectForOwner } from './lib/task-board.mjs';
+import { continuationProject } from './lib/continuation-context.mjs';
+import { nudgeContinuation } from './lib/continuation.mjs';
 import { pushWorkerRules } from './lib/worker-rules-push.mjs';
 
 process.on('uncaughtException', () => process.exit(0));
@@ -76,7 +78,17 @@ try {
     if (delivery.failed || visible) return;
     if (await outputWithAnswers('', true)) return;
     if (rules) { await output(rulesReason); return; }
+    const continueBoard = async () => {
+      if (start) return;
+      const project = continuationProject(input, seen);
+      if (!project) return;
+      const reason = await nudgeContinuation(project);
+      if (!reason) return;
+      await new Promise((resolve, reject) => process.stderr.write(reason + '\n', error => error ? reject(error) : resolve()));
+      process.exitCode = 2;
+    };
     const running = snapshot.running.filter((row) => !row.stale);
+    if (!running.length) return continueBoard();
     const questions = snapshot.questions;
     const ownerPattern = owner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     // Any registered task whose command runs this owner's watcher counts, whatever the task type label or node path; a watcher
@@ -86,10 +98,10 @@ try {
     const registered = !watchTasks || watchTasks.some((task) => !/--owner\b/.test(task.command)
       || new RegExp(`--owner[\\s=]+(?:'${ownerPattern}'|"${ownerPattern}"|${ownerPattern})(?=[\\s;&|)]|$)`).test(task.command));
     const claimed = await hasWatcherAsync(owner);
-    if (!running.length || (registered && claimed)) return;
+    if (registered && claimed) return continueBoard();
     const open = questions.filter((ask) => running.some((row) => row.account === ask.account && row.thread === ask.thread));
     const uncovered = running.filter((row) => !background.covered.has(row.runId));
-    if (!open.length && !uncovered.length) return;
+    if (!open.length && !uncovered.length) return continueBoard();
     const workers = [...new Set([...uncovered.map((row) => `${row.name ?? row.thread ?? row.runId} (account=${row.account}, thread=${row.thread ?? '-'}: ${!Array.isArray(input.background_tasks) ? 'background_tasks missing; tracked launch cannot be verified' : !followerAlive(row) ? 'follower PID not live' : 'no matching tracked start/turn/exec follower'})`),
       ...open.map((ask) => `${ask.name ?? ask.thread} (account=${ask.account}, thread=${ask.thread}: open ask ${ask.questionId})`)])].join('; ');
     const why = `watcher claim ${claimed ? 'live' : 'absent or stale'}; background tasks ${watchTasks ? `${input.background_tasks.length} listed, ${watchTasks.length} run a watcher, owner ${registered ? 'matched' : 'not matched'}` : 'not listed'}`;

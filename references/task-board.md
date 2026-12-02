@@ -10,7 +10,7 @@ own ledger contains only its unique items, never copies of project tasks or the 
 - Tools write `auto`: worker identity, activity, progress and results. No model turn is needed.
 - The orchestrator writes title, next action, blocker, dependencies, deadline, note and state judgement.
 - The secretary writes queue card/answer/close events; answers preserve the user's words verbatim.
-- The board is passive. Existing worker watchers/inboxes and wake rules are unchanged.
+- Stop hooks use the board to surface work the orchestrator needs to advance. Worker inbox delivery remains the first priority.
 
 Set `ORCH_ROOT` to replace `~/.claude/orchestrator`; shared storage defaults to `<root>/_shared`.
 Existing `RULES_SHARED` overrides are honored. With a standalone scratch `RULES_SHARED` directory,
@@ -114,7 +114,7 @@ values are masked. Progress is the latest info/progress note. Final results use 
 separate `--out`/`codex-last.md` summary, commit hash and pass/fail counts, when present.
 
 A newer running event moves the row to running, finished to review, failed/stalled to blocked
-with a worker blocker. A newer orchestrator state wins, including blocked/waiting-user; editing
+with a provisional worker blocker. The orchestrator reconciles that blocker when processing the result. Parked rows stay parked until the orchestrator changes their state. A newer orchestrator state wins, including blocked/waiting-user; editing
 only `next` or `note` does not suppress later lifecycle transitions. Done is an orchestrator
 acceptance decision, never inferred from a completed worker. Local PID/activity observations
 use `running-workers.mjs`; passive reads never contact hubs, and missing evidence is UNKNOWN.
@@ -142,6 +142,41 @@ items to `raisedBy`, or to the project owner if no owner was supplied. Only reco
 orchestrator sessions receive them; the Stop-cycle guard still applies. Successful output is
 followed by acknowledgement and restoration of linked task state using the latest worker facts
 or its prior state. Lock contention leaves delivery pending; no extra daemon is installed.
+
+## Stop And Idle Continuation
+
+At Stop, the hook reads the recognized orchestrator's board. It asks the session to process
+finished worker results newer than its last edit, dispatch independent ready tasks in parallel,
+complete missing board fields, and card the user for decisions that are due. Project resolution
+uses explicit hook project/session metadata or `ORCHESTRATOR_PROJECT`, an exact project title or
+board directory match, or the owner's saved worker launches. A session without a project
+association can set `ORCHESTRATOR_PROJECT` in its own launch metadata or environment.
+
+Keep a specific next action or a typed blocker for every open task. Use `user`, `device:<id>`,
+`dep:<task id>`, `external:<who or what>`, or `time:<ISO timestamp with timezone>`.
+A free-text blocker does not stop dispatch. A dependency must be done, including if it has
+been archived, and all other dependencies must also be done before dispatch. A time blocker
+expires at its timestamp. To intentionally defer a task, set `--state parked --note "reason"`.
+`board show` and `status` show the reason. The follow-up Stop after a hook interruption passes
+through so the session can finish responding without a Stop loop.
+
+Send user decisions with Chinese AskUserQuestion cards that include the unanswered default and
+when it starts. Log the send with `user-queue.mjs card <id>` or an `asked` event in
+`_shared/board/cards.ndjson` with `id`, `event`, `at`, `project`, `task`, `title`, `default`
+and `defaultAt`. Use `queueId` when a native card represents a shared queue item.
+Existing cards without a task id match only on an exact unique title within the project.
+Registering a queue item by itself doesn't count as sending a card. The default re-ask interval
+is 12 hours. Set `board.mjs set <task> --reask-hours <hours>` for a different interval.
+At most four sends in a rolling 24 hours are requested per decision.
+
+The existing async re-wake hook checks the board every 25 minutes, even with no active workers,
+and returns a single wake with all the selected items. Stop re-arms it after every wake or
+session restart. The synchronous Stop hook and async hook share a project-level nudge budget
+of two per item in a rolling hour, at least 25 minutes apart. After three reminders for an
+unchanged issue, the guard appends one owner-readable event to
+`_shared/board/continuation-escalations.jsonl`. No message is sent to the user by the hook.
+The counts in `status.mjs` and the mini duty board include items awaiting dispatch, result
+processing or a card, and nudges still awaiting progress.
 
 ## Status And Migration
 

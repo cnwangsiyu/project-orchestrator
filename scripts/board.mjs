@@ -5,15 +5,16 @@ import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoa
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 
 export async function main(argv = process.argv.slice(2)) {
-  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
+  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note] [--reask-hours N]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
   const { opts, pos } = parseOptions(argv, { values: ['project', 'task', 'title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note',
-    'done-older-than', 'thread', 'account'], booleans: ['json', 'force', 'background'] });
+    'done-older-than', 'thread', 'account', 'reask-hours'], booleans: ['json', 'force', 'background'] });
   const [cmd, id, ...extra] = pos;
   if (extra.length || !['set', 'show', 'archive', 'link', 'remove', 'refresh'].includes(cmd)) throw Error('usage: board.mjs set|show|archive|link|remove|refresh [task] [--project p]');
   const project = resolveProject(opts.project);
   if (cmd === 'set') {
     if (!id) throw Error('set needs a task');
     const fields = Object.fromEntries(['title', 'state', 'next', 'blocker', 'deadline', 'note'].filter(key => opts[key] !== undefined).map(key => [key, opts[key]]));
+    if (opts['reask-hours'] !== undefined) fields.reaskHours = Number(opts['reask-hours']);
     if (opts.deps !== undefined) fields.deps = opts.deps ? opts.deps.split(',').map(dep => dep.trim()) : [];
     console.log(JSON.stringify(setTask(project, id, fields))); return;
   }

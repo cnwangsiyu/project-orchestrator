@@ -10,7 +10,12 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { defaultBoardData, readCardLog, summarizeCards } from './card-log.mjs';
+import { iso, ndjson } from './read-data.mjs';
+import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
+
+export { defaultBoardData, iso };
 
 const projectSettings = JSON.parse(await fs.readFile(new URL('./projects.json', import.meta.url), 'utf8'));
 export const projects = Object.fromEntries(Object.entries(projectSettings).map(([id, row]) => [id, row.label]));
@@ -18,7 +23,6 @@ const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
 const exec = promisify(execFile);
 const sharedDirectory = () => process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
-export const defaultBoardData = path.join(os.homedir(), '.claude/orchestrator/_shared/board');
 const personalFor = shared => configuredPersonalAccounts(accountRegistryPath({ ...process.env, RULES_SHARED: shared }));
 const QUOTA_REFRESH_TIMEOUT = 5 * 60_000;
 export const pools = ['devbox-cn', 'devbox-cn-light', 'local', 'local-light', 'local-build', 'mini2'];
@@ -32,12 +36,6 @@ const nameKey = ({ project, name }) => key(project, name);
 export const ticket = (value) => /^([WT]\d+[a-z]?)(?=$|[-_\s])/.exec(value ?? '')?.[1];
 const rows = (value, label) => { if (!Array.isArray(value)) throw boardError(`${label} 格式无法识别`); return value; };
 const record = (value, label) => { if (!object(value)) throw boardError(`${label} 格式无法识别`); return value; };
-
-export function iso(value) {
-  if (typeof value === 'number' && value > 0 && value < 1e11) value *= 1000;
-  const date = new Date(value ?? NaN);
-  return Number.isFinite(+date) ? date.toISOString() : null;
-}
 
 export function sanitize(text) {
   return maskLogText(text).text
@@ -62,22 +60,6 @@ async function jsonFile(file, signal, { optional = false } = {}) {
   try { return JSON.parse(await fs.readFile(file, { encoding: 'utf8', signal })); }
   catch (error) { if (optional && error.code === 'ENOENT') return null; throw error; }
 }
-async function ndjson(file, signal, visit, { optional = false, strict = false, invalid } = {}) {
-  const input = createReadStream(file, { signal, encoding: 'utf8' });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      if (!line.trim()) continue;
-      let row;
-      try { row = JSON.parse(line); } catch (error) { if (invalid) { invalid(); continue; } if (strict) throw error; continue; }
-      if (object(row)) visit(row);
-      else if (invalid) invalid();
-      else if (strict) throw boardError('记录格式无法识别');
-    }
-  } catch (error) { if (!optional || error.code !== 'ENOENT') throw error; }
-  finally { lines.close(); input.destroy(); }
-}
-
 function worker(row, state, startedAt = row.startedAt) {
   const project = string(row.project) || 'general';
   const task = string(row.task) || string(row.name) || '未命名任务';
@@ -217,49 +199,6 @@ export function parseStatus(text) {
       ...(claim ? { profile: claim[1], cores: Number(claim[2]), memGiB: Number(claim[3]) } : {}) });
   }
   return result;
-}
-
-export function parseCards(events, now, malformed = 0) {
-  const cards = new Map();
-  for (const row of events) {
-    const terminal = row.event === 'answered' || row.event === 'withdrawn';
-    if (!row.id || (!terminal && row.event !== 'asked')) continue;
-    const at = iso(row.at);
-    if (!at && (!terminal || row.at != null)) continue;
-    if (at && Date.parse(at) > now) continue;
-    const state = cards.get(row.id) ?? { asked: null, latest: null };
-    const event = { ...row, at };
-    if (!terminal && (!state.asked || state.asked.at <= at)) state.asked = event;
-    // File order breaks ties and orders legacy events without a timestamp.
-    // At the same timestamp, a close wins even if the ask was appended later.
-    const latest = state.latest;
-    if (!latest || !at || !latest.at || latest.at < at ||
-        (latest.at === at && (terminal || latest.event === 'asked'))) state.latest = event;
-    cards.set(row.id, state);
-  }
-  const detail = ({ asked, latest }) => ({ id: latest.id, title: string(asked?.title) || '待确认事项', project: string(asked?.project),
-    at: asked?.at ?? latest.at, default: string(asked?.default), defaultAt: iso(asked?.defaultAt),
-    answeredAt: latest.event === 'answered' ? latest.at ?? asked?.at ?? null : null,
-    answer: latest.event === 'answered' ? string(latest.answer) : '' });
-  const open = [...cards.values()].filter((row) => row.latest?.event === 'asked').map(detail).sort((a, b) => a.at.localeCompare(b.at));
-  const recent = [...cards.values()].filter((row) => row.latest?.event === 'answered').map(detail)
-    .sort((a, b) => (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).slice(0, 3);
-  const timeline = [...cards.values()].flatMap(({ asked, latest }) => {
-    const rows = [];
-    if (asked && now - Date.parse(asked.at) <= 12 * 3600_000) rows.push({ at: asked.at, project: string(asked.project), text: `提出待确认事项：${string(asked.title) || '未命名事项'}` });
-    const answerAt = latest.at ?? asked?.at;
-    if (latest.event === 'answered' && answerAt && now - Date.parse(answerAt) <= 12 * 3600_000) rows.push({ at: answerAt,
-      project: string(asked?.project), text: `已回答：${string(asked?.title) || '待确认事项'}` });
-    return rows;
-  });
-  return { open, recent, timeline, malformed };
-}
-
-export async function readCards(data = defaultBoardData, now = Date.now(), signal) {
-  const events = [];
-  let malformed = 0;
-  await ndjson(path.join(data, 'cards.ndjson'), signal, (row) => events.push(row), { optional: true, invalid: () => malformed++ });
-  return parseCards(events, now, malformed);
 }
 
 function hostAliases(registry, labels) {
@@ -469,6 +408,27 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     }
   })();
   const sources = {
+    continuation: async (signal) => {
+      const root = path.join(home, '.claude/orchestrator');
+      const entries = await fs.readdir(root, { withFileTypes: true }).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      const ids = new Set([...Object.keys(projects), ...entries.filter(entry => entry.isDirectory() &&
+        /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => entry.name)]);
+      let cardLog;
+      const rows = await Promise.all([...ids].map(async project => {
+        const file = path.join(root, project, 'board.json');
+        try {
+          await fs.access(file);
+          cardLog ??= readCardLog(data, now, signal);
+          return { project, ...continuationCounts(await readContinuation(project, { shared, now, file, signal, cardLog })) };
+        } catch (error) {
+          return error.code === 'ENOENT' && !Object.hasOwn(projects, project) ? null : { project, unavailable: true };
+        }
+      }));
+      return rows.filter(Boolean);
+    },
     workers: (signal) => quota(signal, '--running', '--json').then(parseWorkers),
     quota: (signal) => quotaSource(signal, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
@@ -529,7 +489,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         .map((row) => ({ ...row, host: row.id.startsWith('mini2') ? labels['mini2-exec-1'] : labels.local,
           label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },
-    cards: (signal) => readCards(data, now, signal),
+    cards: async (signal) => summarizeCards(await readCardLog(data, now, signal), now),
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {

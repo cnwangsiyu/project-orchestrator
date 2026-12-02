@@ -106,6 +106,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
   <div class="grid">
     <div class="pane">
       <section class="block" aria-labelledby="cardsTitle"><h2 class="sec" id="cardsTitle">等你处理 <span id="cardCount">—</span></h2><div id="cardsNotice"></div><div id="cards"></div></section>
+      <section class="block" aria-labelledby="continuationTitle"><h2 class="sec" id="continuationTitle">项目跟进</h2><div id="continuationNotice"></div><div id="continuation"></div></section>
       <div id="tasksNotice"></div><div id="lanes"></div>
     </div>
     <div class="pane">
@@ -122,7 +123,7 @@ const $ = (id) => document.getElementById(id);
 const projects = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view': 'Lynx', orchestrator: '全局规则' };
 const accountLabel = id => id === 'trae' || id === 'ttadk' ? id.toUpperCase() : id === 'claude' ? 'Claude'
   : snapshot?.quota.items.some(q => q.id === id && Object.hasOwn(q, 'resetCards')) ? `个人 ${id}` : id;
-const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
+const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
 const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算', 'local-light': '轻型', 'local-build': '完整构建', mini2: '轻型' };
 const order = ['开发机 9', '开发机 8', '开发机 1', '主 mini', 'mini2'];
 const signatures = new WeakMap();
@@ -338,6 +339,17 @@ function renderCards(cards, recent, missing) {
     ...recent.map((card) => el('div', 'q', `${projects[card.project] ?? '其他'}：${card.title}`, el('small', '', `${time(card.answeredAt, fullClock)} · ${card.answer || '已回答'}`)))));
   return rows;
 }
+function renderContinuation(rows) {
+  const visible = rows.filter(row => selected === 'all' || row.project === selected);
+  if (!visible.length) return [el('small', 'empty', '暂无项目任务板数据')];
+  return visible.map(row => {
+    const label = Object.hasOwn(projects, row.project) ? projects[row.project] : row.project;
+    if (row.unavailable) return el('p', 'notice', label, ' · 任务板数据不可用');
+    const counts = `待启动 ${row.readyNotStarted} · 结果待处理 ${row.resultsUnprocessed} · 待发卡 ${row.waitingUserUncarded} · 提醒 ${row.nudgedWithoutProgress} 次未推进`;
+    return el('p', '', label, ' · ', counts);
+  });
+}
+
 function renderEvents(events) {
   const visible = events.filter((event) => selected === 'all' || event.project === selected);
   if (!visible.length) return [el('small', 'empty', '最近 12 小时没有匹配的事件')];
@@ -375,7 +387,7 @@ function quotaSample(quota, block) {
 }
 function render() {
   if (!snapshot) return;
-  const { at, tasks, machines, devices, cards, recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], blocks } = snapshot;
+  const { at, tasks, machines, devices, cards, recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
   const old = historyTarget == null ? age(at) : 0, severity = old > 300_000 ? 'bad' : old > 90_000 ? 'warn' : '';
   const running = tasks.filter((t) => t.state === 'running').length;
   const stalled = tasks.filter((t) => t.state === 'stalled' || t.queueStalled).length;
@@ -398,6 +410,8 @@ function render() {
     : `正在回看 · ${time(at, fullClock)} 的快照${unavailable ? ' · 读取失败' : ''}`;
   $('cardCount').textContent = count('cards', cards.length);
   update($('cards'), [cards, recentCards, blocks.cards?.stale && !blocks.cards.updatedAt], ([open, recent, missing]) => renderCards(open, recent, missing));
+  update($('continuation'), [continuation, selected], ([rows]) => renderContinuation(rows));
+  notices('continuationNotice', ['continuation']);
   renderTasks(tasks, releases);
   update($('machines'), [machines, selected], ([m]) => m.length ? renderMachines(m) : [el('small', 'empty', '暂无机器数据')]);
   update($('devices'), [devices, selected], ([d]) => d.length ? renderDevices(d) : [el('small', 'empty', '暂无设备数据')]);

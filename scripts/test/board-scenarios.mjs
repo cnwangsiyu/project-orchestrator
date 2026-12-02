@@ -106,7 +106,15 @@ try {
   await fs.writeFile(path.join(shared, 'devbox-metrics', `${fakeHost}.json`), JSON.stringify(freshMetric()));
   await fs.writeFile(path.join(shared, 'mini2-metrics.json'), JSON.stringify({ at: (now - 4 * 60_000) / 1000,
     cores: 10, load5: 1.1, availableGiB: 12, freeGiB: 100 }));
-  await fs.writeFile(path.join(boardRoot, 'board.json'), JSON.stringify({ tasks: [{ id: 'W746', title: '编辑后画面检查', next: '检查第 3 组' }] }));
+  await fs.writeFile(path.join(boardRoot, 'board.json'), JSON.stringify({ project, schemaVersion: 1, tasks: [
+    { id: 'W746', title: '编辑后画面检查', state: 'running', next: '检查第 3 组', auto: { workers: [{ state: 'running' }] } },
+    { id: 'ready', state: 'queued', next: 'dispatch' },
+    { id: 'decision', state: 'waiting-user' },
+    { id: 'open-card', state: 'waiting-user' },
+    { id: 'legacy-answer', state: 'waiting-user' },
+    { id: 'legacy-withdrawal', state: 'waiting-user' },
+    { id: 'review', state: 'review', auto: { workers: [{ state: 'finished', finishedAt: new Date(now - 500).toISOString() }] } },
+  ] }));
   await fs.writeFile(path.join(briefRoot, 'brief.md'), '# 旧任务标题\n\n正文不可见\n');
   await fs.writeFile(path.join(vakRoot, 'ppe-state.json'), JSON.stringify({
     mainPpe: { version: '1.0.0.201', scm: 176799342, deployedAt: new Date(now - 30 * 60_000).toISOString() },
@@ -155,7 +163,7 @@ try {
   const asked = { event: 'asked', at: new Date(now - 40 * 60_000).toISOString(), title: '确认出包', project };
   const futureCardAt = '2099-01-01T00:00:00.000Z';
   await putLines(path.join(data, 'cards.ndjson'), [
-    { ...asked, id: 'open', default: '继续走公司通道', defaultAt: new Date(now - 10 * 60_000).toISOString() },
+    { ...asked, task: 'open-card', id: 'open', default: '继续走公司通道', defaultAt: new Date(now - 10 * 60_000).toISOString() },
     { id: 'open', event: 'answered', at: new Date(now - 45 * 60_000).toISOString() },
     { id: 'open', event: 'answered', at: futureCardAt },
     { ...asked, id: 'future', at: futureCardAt },
@@ -163,10 +171,10 @@ try {
     { id: 'closed', event: 'answered', at: asked.at, answer: '旧回答' },
     { id: 'closed', event: 'answered', at: asked.at, answer: '先不出包' },
     { ...asked, id: 'closed' },
-    { ...asked, id: 'legacy' }, { id: 'legacy', event: 'answered', answer: '已经确认' },
+    { ...asked, task: 'legacy-answer', id: 'legacy' }, { id: 'legacy', event: 'answered', answer: '已经确认' },
     { id: 'orphan', event: 'answered' },
     { ...asked, id: 'withdrawn' }, { id: 'withdrawn', event: 'withdrawn', at: asked.at },
-    { ...asked, id: 'legacy-withdrawn' }, { id: 'legacy-withdrawn', event: 'withdrawn' },
+    { ...asked, task: 'legacy-withdrawal', id: 'legacy-withdrawn' }, { id: 'legacy-withdrawn', event: 'withdrawn' },
   ]);
   await fs.appendFile(path.join(data, 'cards.ndjson'), '{malformed\n');
   const history = path.join(data, 'history');
@@ -214,6 +222,9 @@ try {
     ['legacy', '已经确认', asked.at],
     ['orphan', '', null],
   ]);
+  assert.deepEqual(first.continuation.find(row => row.project === project), {
+    project, readyNotStarted: 1, resultsUnprocessed: 1, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
+  });
   assert.equal(first.cardMalformed, 1);
   const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));
   const listed = JSON.parse(execFileSync(process.execPath, [cardsCli, '--data', data], { encoding: 'utf8' }));

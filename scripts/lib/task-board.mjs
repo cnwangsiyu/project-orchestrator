@@ -10,7 +10,7 @@ import { orchRoot, sharedDir, projectDir, publicId, iso, timeOf, oneLine, maskSe
 export const BOARD_VERSION = 1;
 export const TASK_STATES = ['queued', 'running', 'blocked', 'waiting-user', 'review', 'done', 'parked', 'cancelled'];
 export const boardFile = project => path.join(projectDir(project), 'board.json');
-const archiveFile = project => path.join(projectDir(project), 'board-archive.jsonl');
+export const archiveFile = (project, file = boardFile(project)) => path.join(path.dirname(file), 'board-archive.jsonl');
 const emptyBoard = project => ({ schemaVersion: BOARD_VERSION, project, tasks: [], updatedAt: null });
 export const readBoard = project => {
   const board = readJson(boardFile(project), emptyBoard(project));
@@ -46,8 +46,9 @@ const ensureTask = (board, id, title, now) => {
 };
 export const setTask = (project, id, fields, now = Date.now()) => {
   publicId(id, 'task');
-  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note'];
+  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours'];
   for (const key of Object.keys(fields)) if (!allowed.includes(key)) throw Error(`not an orchestrator field: ${key}`);
+  if (fields.reaskHours !== undefined && (!Number.isFinite(fields.reaskHours) || fields.reaskHours <= 0)) throw Error('re-ask interval needs positive hours');
   if (fields.state !== undefined && !TASK_STATES.includes(fields.state)) throw Error('invalid task state');
   if (fields.deps !== undefined && (!Array.isArray(fields.deps) || fields.deps.some(dep => { publicId(dep, 'dependency'); return dep === id; }))) throw Error('invalid dependencies');
   if (fields.deadline && (!/^\d{4}-\d\d-\d\dT/.test(fields.deadline) || !Number.isFinite(Date.parse(fields.deadline)))) throw Error('deadline needs an ISO timestamp');
@@ -55,12 +56,17 @@ export const setTask = (project, id, fields, now = Date.now()) => {
     const alias = board.tasks.find(row => row.id === id);
     if (alias?.aliasOf) throw Error(`${id} is an alias; use board.mjs set ${canonicalTask(board, id).id} instead`);
     const task = ensureTask(board, id);
+    const wasWaiting = task.state === 'waiting-user' || task.blocker.trim() === 'user';
+    const priorWait = task.userWaitSince ?? task.stateUpdatedAt ?? task.orchestratorUpdatedAt ?? task.updatedAt;
     for (const [key, value] of Object.entries(fields)) task[key] = typeof value === 'string' ? maskSecrets(value) : value;
+    if (task.state === 'waiting-user' || task.blocker.trim() === 'user' || fields.state === 'waiting-user')
+      task.userWaitSince = wasWaiting ? priorWait : iso(now);
     task.orchestratorUpdatedAt = task.updatedAt = iso(now);
     if (fields.state !== undefined) {
       task.stateUpdatedAt = iso(now); task.stateSource = 'orchestrator';
       if (fields.state !== 'waiting-user') delete task.queueWait;
     }
+    if (task.state !== 'waiting-user' && task.blocker.trim() !== 'user') delete task.userWaitSince;
     return task;
   });
 };
@@ -309,7 +315,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       task.updatedAt = iso(Math.max(timeOf(task.orchestratorUpdatedAt), timeOf(task.auto.updatedAt)));
     }
     for (const task of board.tasks) {
-      if (task.aliasOf) continue;
+      if (task.aliasOf || task.state === 'parked') continue;
       const workers = task.auto.workers.filter(worker => !['rerouted', 'interrupted'].includes(worker.state)), recent = [...workers].sort((a, b) => b.eventAt - a.eventAt)[0];
       if (task.state === 'waiting-user' && task.queueWait) continue;
       if (!recent || recent.eventAt <= timeOf(task.stateUpdatedAt)) continue;

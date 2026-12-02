@@ -245,18 +245,22 @@ try {
   const clock = path.join(tmp, 'hook-clock.mjs');
   fs.writeFileSync(clock, 'const timeout = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);\n');
   const hookQuestion = addQuestion({ ...questionArgs, task: 'Q-hook' }); updateQuestion(hookQuestion, 'answer', { choice: 'Hook answer' });
-  const hookInput = { session_id: owner, hook_event_name: 'Stop', session_title: 'Board Fixture 主对话', cwd: tmp, stop_hook_active: false };
-  const runHook = input => {
+  const hookInput = { session_id: owner, hook_event_name: 'Stop', session_title: 'Board Fixture 主对话', project: 'queue-project', cwd: tmp, stop_hook_active: false };
+  const runHook = (input, exit = 0) => {
     const result = spawnSync(process.execPath, ['--import', clock, path.join(scripts, 'worker-inbox-hook.mjs')], { env,
       input: JSON.stringify(input), encoding: 'utf8', timeout: 15000 });
-    assert.equal(result.status, 0, result.stderr); return result.stdout ? JSON.parse(result.stdout) : null;
+    assert.equal(result.status, exit, result.stderr);
+    return exit === 2 ? result.stderr : result.stdout ? JSON.parse(result.stdout) : null;
   };
   assert.equal(runHook({ ...hookInput, stop_hook_active: true }), null); assert.equal(readQueue().find(item => item.id === hookQuestion).acknowledgedAt, undefined);
   assert.match(runHook(hookInput).reason, /User answered: Hook answer/);
-  assert.equal(runHook(hookInput), null); assert.equal(taskOf('queue-project', 'Q-hook').state, 'queued');
+  assert.match(runHook(hookInput, 2), /Q-hook.*start it now/);
+  assert.equal(runHook(hookInput), null);
+  assert.equal(taskOf('queue-project', 'Q-hook').state, 'queued');
   const startQuestion = addQuestion({ ...questionArgs, task: 'Q-session' }); updateQuestion(startQuestion, 'answer', { choice: 'SessionStart answer' });
   const startResult = runHook({ ...hookInput, hook_event_name: 'SessionStart', source: 'resume' });
   assert.match(startResult.hookSpecificOutput.additionalContext, /SessionStart answer/);
+  assert.match(runHook(hookInput, 2), /Q-session.*start it now/);
   assert.equal(runHook(hookInput), null);
   console.log('PASS Stop/SessionStart hook delivery once, output format and stop-cycle guard');
 
@@ -275,6 +279,8 @@ try {
   const page = await projectStatus('status-project', { facts: facts([], [], []), queue: [], resources: { state: 'KNOWN', holds: parseResourceHolds(holdText, 'status-project') }, now });
   assert.equal(page.mismatches.length, 4); assert.equal(page.resources.holds[0].id, 'heavy-lane-1');
   const status = JSON.parse(cli('status.mjs', ['--project', 'status-project', '--json']));
+  assert.equal(status.continuation.readyNotStarted, 1);
+  assert.equal(status.continuation.waitingUserUncarded, 1);
   assert.equal(status.project, 'status-project'); assert.equal(status.resources.state, 'UNKNOWN'); assert.equal(status.mismatches.length, 4);
   assert.match(cli('status.mjs', ['--project', 'status-project']), /Live Workers:[\s\S]*User Queue:[\s\S]*Resource Holds[\s\S]*Mismatches:/);
   const resBin = path.join(tmp, 'res-fixture'), calls = path.join(tmp, 'res-calls');

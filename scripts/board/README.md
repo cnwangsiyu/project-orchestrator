@@ -85,6 +85,7 @@ done
 - 每个来源最多等 10 秒；失败只让自己的 block 进入 stale，并保留该 block 上一份可用数据。页面在对应区块标出采集时间和原因，其他来源继续更新。
 - 额度先等 `quota.mjs --json` 1 秒；冷读在 collector 后台继续（同一时间只运行一次，最多 5 分钟）。等待期间比较最近成功值和共享 `quota.json` 的采样时间，取较新的；缓存超过 3 分钟才提示。额度显示个人 main 和 b 的 5 小时、本周和重置卡；Claude 有 5 小时数据时才显示该行。
 - 任务基本状态来自 `quota.mjs --running --json`；项目 `board.json`/任务 `brief.md` 补标题和下一步。`worker-events.jsonl` 提供最近三条进展、近 30 分钟失败任务、生命周期事件和未确认的 `queue-stalled` owner 通知；`route-log.jsonl` 提供路由理由以及改派事件。任务详情展示队列位置、等待时间、是否卡住、owner 通知、最近三条进展、路由理由和本地“复制给秘书”文本。
+- “项目跟进”按项目显示待启动、结果待处理、待发卡，以及提醒后仍未推进的次数。
 - 各项目主对话按[卡片日志流程](#card-event-logging)写入 `cards.ndjson`。最新事件为 `asked` 的卡保持开放，超过 `defaultAt` 后仍显示并标为默认已经生效，直到 `answered` 或 `withdrawn`。采集器跳过未来事件，时间相同时优先取关闭事件，其余按追加顺序取最后一条。旧的无时间戳关闭事件按追加位置处理，显示提出时间或未知。开放卡显示项目、标题、提出时间、等待时长、默认动作和生效时间。没有开放卡时显示“没有等你的事”和折叠的最近回答三张。无法解析的行被忽略，并在 block 提示中计数。
 - 用 `node scripts/board/cards.mjs [--data DIR]` 只读列出开放卡片。命令和采集器使用同一套判定逻辑，默认读取 `~/.claude/orchestrator/_shared/board/cards.ndjson`。
 - 机器实时读数优先来自调度与板面共用的 `_shared/host-samples/latest.json`。共享采样器每分钟维护它，host 键与 `res devbox-registry` 一致；成功样本不到 3 分钟时采用并标“共享采样”和年龄，`errorClass: "auth"` 标为“需要登录（Kerberos 票据过期）”。文件缺失或没有可用的新样本时回退到 runner 按任务申请写下的 `_shared/devbox-metrics/<host>.json` 和 `_shared/mini2-metrics.json`，并标“调度器样本”和年龄。board collector 只读，绝不写任何机器样本文件。

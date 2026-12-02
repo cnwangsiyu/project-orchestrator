@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { CONTINUATION_POLL_MS as POLL, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
+  typedBlocker, waitForContinuation } from '../lib/continuation.mjs';
+import { readBoard, setTask } from '../lib/task-board.mjs';
+import { addQuestion, updateQuestion } from '../lib/user-queue.mjs';
+
+const HOUR = 3_600_000, now = Date.parse('2026-12-02T12:00:00Z');
+const iso = time => new Date(time).toISOString();
+const task = (id, fields = {}) => ({
+  id, title: id, state: 'queued', next: 'dispatch', blocker: '', deps: [], stateUpdatedAt: iso(now - HOUR),
+  orchestratorUpdatedAt: iso(now - HOUR), auto: { workers: [] }, ...fields,
+});
+const issues = (tasks, options = {}) => continuationIssues({ project: 'test', tasks }, { now, ...options });
+const run = (state, at = now - 1) => ({ state, finishedAt: iso(at) });
+const active = { auto: { workers: [run('running')] } };
+const card = (at, fields = {}) => ({ id: 'card', event: 'asked', at: iso(at), project: 'test', task: 'ask', ...fields });
+const wait = task('ask', { state: 'waiting-user', next: '', stateUpdatedAt: iso(now - 48 * HOUR) });
+
+for (const type of ['user', 'device:iphone11', 'dep:build.1', 'external:QA approval', 'time:2026-12-02T12:00:00Z'])
+  assert.ok(typedBlocker(type), type);
+for (const type of ['', 'waiting for previous step', 'dep:', 'dep:no id', 'device: ', 'external:', 'time:tomorrow', 'time:2026-12-02'])
+  assert.equal(typedBlocker(type), null, type);
+
+assert.deepEqual(issues([
+  task('queued', { next: '' }), task('manual', { state: 'review' }), task('free-text', { state: 'blocked', blocker: 'previous step' }),
+  task('running', active), task('unmet', { deps: ['missing'] }), task('device', { blocker: 'device:iphone11' }),
+  task('external', { blocker: 'external:QA approval' }),
+]).filter(row => row.ready).map(row => row.task), ['queued', 'manual', 'free-text']);
+assert.equal(issues([task('incomplete', { ...active, state: 'running', next: '' })])[0].incomplete, true);
+assert.deepEqual(issues([task('parked', { state: 'parked', note: 'deferred by owner' })]), []);
+assert.equal(issues([task('parked', { state: 'parked' })])[0].parkedReasonMissing, true);
+
+assert.deepEqual(issues([
+  task('review', { state: 'review', auto: { workers: [run('finished')] } }),
+  task('failed', { state: 'blocked', auto: { workers: [run('failed')] } }),
+  task('peer', { ...active, state: 'running', auto: { workers: [run('running'), run('finished')] } }),
+  task('ack', { auto: { workers: [run('finished')] }, orchestratorUpdatedAt: iso(now) }),
+]).filter(row => row.pendingResult).map(row => row.task), ['review', 'failed', 'peer']);
+
+const released = issues([
+  task('done', { state: 'done' }), task('dependency', { state: 'blocked', blocker: 'dep:done' }),
+  task('unmet-dep', { state: 'blocked', blocker: 'dep:worker' }), task('worker', active),
+  task('other-deps', { blocker: 'dep:done', deps: ['worker'] }), task('elapsed', { blocker: `time:${iso(now)}` }),
+  task('future', { blocker: `time:${iso(now + 1)}` }), task('archived', { state: 'blocked', blocker: 'dep:archived-done' }),
+  task('removed', { state: 'blocked', blocker: 'dep:removed-done' }),
+], { archive: [{ task: { id: 'archived-done', state: 'done' } }, { action: 'remove', task: { id: 'removed-done', state: 'done' } }] });
+assert.deepEqual(released.map(row => row.task), ['dependency', 'elapsed', 'archived']);
+assert.ok(released.every(row => row.ready && row.released));
+assert.deepEqual(issues([task('cancelled', { state: 'cancelled' }), task('done', { state: 'done' }),
+  task('device', { state: 'blocked', blocker: 'device:s21' }), task('live', active)]), []);
+
+assert.deepEqual(issues([wait])[0].items, [null]);
+assert.deepEqual(issues([task('ask', { state: 'blocked', blocker: 'user' })])[0].items, [null]);
+assert.deepEqual(issues([wait], { cards: [card(now - 12 * HOUR + 1)] }), []);
+assert.deepEqual(issues([wait], { cards: [card(now - 12 * HOUR)] })[0].items, [null]);
+assert.deepEqual(issues([wait], { cards: [card(now - 49 * HOUR)] })[0].items, [null]);
+assert.deepEqual(issues([wait], { cards: [card(now - HOUR, { task: undefined, title: 'ask' })] }), []);
+assert.deepEqual(issues([wait], { cards: [card(now - HOUR, { project: 'other' })] })[0].items, [null]);
+assert.deepEqual(issues([wait], { cards: [card(now - HOUR), card(now - 1, { event: 'withdrawn' })] })[0].items, [null]);
+assert.deepEqual(issues([wait], { cards: [card(now - HOUR), card(now - 1, { event: 'answered' })] }), []);
+
+const askSoon = { ...wait, reaskHours: 1 };
+const fourCards = Array.from({ length: 4 }, (_, i) => card(now - (i + 2) * HOUR, { id: `sent-${i}` }));
+assert.deepEqual(issues([askSoon], { cards: fourCards }), []);
+assert.deepEqual(issues([askSoon], { cards: fourCards, now: now + 22 * HOUR })[0].items, [null]);
+const queue = [
+  { id: 'q1', event: 'add', t: iso(now - 2 * HOUR), project: 'test', task: 'ask' },
+  { id: 'q2', event: 'add', t: iso(now - 2 * HOUR), project: 'test', task: 'ask' },
+  { id: 'q1', event: 'card', t: iso(now - HOUR) },
+];
+assert.deepEqual(issues([wait], { queueRows: queue })[0].items, ['q2']);
+assert.deepEqual(issues([wait], { queueRows: [...queue, { id: 'q2', event: 'answer', t: iso(now) }] }), []);
+const duplicateCard = card(now - HOUR + 1, { queueId: 'q1' });
+assert.deepEqual(issues([askSoon], { queueRows: queue, cards: [duplicateCard] })[0].items, ['q2']);
+assert.deepEqual(issues([wait], { queueRows: [queue[0]], cards: [card(now - HOUR)] }), []);
+
+let clock = now;
+let ticks = 0;
+const intervals = [];
+const wake = await waitForContinuation({
+  clock: () => clock,
+  sleep: async ms => { clock += ms; },
+  queueTick: async () => { ticks++; return Infinity; },
+  check: async () => {
+    intervals.push(clock - now);
+    return issues([task('timer', { blocker: `time:${iso(now + POLL + 1)}` })], { now: clock }).some(row => row.ready) ? 'timer released' : '';
+  },
+});
+assert.deepEqual(wake, { reason: 'timer released' });
+assert.deepEqual(intervals, [POLL, 2 * POLL]);
+assert.equal(ticks, 3);
+assert.deepEqual(await waitForContinuation({ check: null, queueTick: async () => Infinity }), {});
+assert.deepEqual(await waitForContinuation({ check: () => assert.fail('board won over queue'), queueTick: async () => 0 }), { queueWake: true });
+
+const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'continuation-fixture-'));
+const previous = { RULES_SHARED: process.env.RULES_SHARED, ORCH_ROOT: process.env.ORCH_ROOT, ORCHESTRATOR_PROJECT: process.env.ORCHESTRATOR_PROJECT };
+process.env.RULES_SHARED = path.join(scratch, '_shared');
+process.env.ORCH_ROOT = scratch;
+delete process.env.ORCHESTRATOR_PROJECT;
+try {
+  const project = 'test', taskId = 'ready';
+  setTask(project, taskId, { next: 'dispatch' }, now);
+  const concurrent = await Promise.all([nudgeContinuation(project, now), nudgeContinuation(project, now)]);
+  assert.equal(concurrent.filter(Boolean).length, 1, 'simultaneous stop and idle checks coalesce');
+  assert.match(concurrent.find(Boolean), /ready.*start it now/);
+  assert.equal(await nudgeContinuation(project, now + POLL - 1), '');
+  assert.match(await nudgeContinuation(project, now + POLL), /start it now/);
+  assert.equal(await nudgeContinuation(project, now + 2 * POLL), '', 'two per rolling hour');
+  assert.match(await nudgeContinuation(project, now + HOUR), /start it now/);
+  assert.equal(continuationCounts(await readContinuation(project, { now: now + HOUR })).nudgedWithoutProgress, 3);
+  const escalations = path.join(process.env.RULES_SHARED, 'board/continuation-escalations.jsonl');
+  const eventLog = await fs.readFile(escalations, 'utf8');
+  const escalation = JSON.parse(eventLog);
+  assert.equal(escalation.task, 'ready');
+  assert.equal(escalation.nudges, 3);
+  await nudgeContinuation(project, now + 2 * HOUR);
+  assert.equal(await fs.readFile(escalations, 'utf8'), eventLog, 'escalation emitted once');
+  setTask(project, taskId, { next: 'a new action' }, now + 2 * HOUR + 1);
+  assert.equal(continuationCounts(await readContinuation(project, { now: now + 2 * HOUR + 1 })).nudgedWithoutProgress, 0);
+  assert.equal(await nudgeContinuation(project, now + 2 * HOUR + 1), '', 'editing does not bypass the cooldown');
+  setTask(project, taskId, { state: 'parked', note: 'deferred by owner' }, now + 2 * HOUR + 2);
+  assert.equal(await nudgeContinuation(project, now + 3 * HOUR), '', 'parked with reason stops reminders');
+
+  setTask(project, 'decision', { state: 'waiting-user', blocker: 'user', reaskHours: 1 }, now);
+  setTask(project, 'decision', { state: 'waiting-user', next: 'await response' }, now + HOUR);
+  assert.equal(readBoard(project).tasks.find(row => row.id === 'decision').userWaitSince, iso(now));
+  const id = addQuestion({ project, task: 'decision', question: '选哪项？', options: ['甲', '乙'], default: '甲', deadline: iso(now + HOUR) }, now);
+  updateQuestion(id, 'card', {}, now + 1);
+  assert.deepEqual((await readContinuation(project, { now: now + HOUR })).issues, []);
+  assert.match(await nudgeContinuation(project, now + HOUR + 1), /AskUserQuestion/);
+  updateQuestion(id, 'close', {}, now + HOUR + 2);
+  assert.equal(readBoard(project).tasks.find(row => row.id === 'decision').blocker, '');
+
+  setTask('hook', 'dispatch', { next: 'start testing' }, now);
+  // Keep the behavioral check independent of host load, like the inbox fixtures.
+  const preload = path.join(scratch, 'relax-deadline.mjs');
+  await fs.writeFile(preload, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 220 ? 10000 : ms, ...args);');
+  const hook = input => spawnSync(process.execPath, [`--import=${preload}`, fileURLToPath(new URL('../worker-inbox-hook.mjs', import.meta.url))],
+    { encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'continuation-suite', session_title: 'hook 主对话', ...input }) });
+  assert.equal(hook({ agent_id: 'worker' }).status, 0);
+  assert.equal(hook({ stop_hook_active: true }).status, 0, 'do not re-block a follow-up Stop');
+  const foreground = hook({});
+  assert.equal(foreground.status, 2, foreground.stderr);
+  assert.match(foreground.stderr, /dispatch.*start it now/);
+  assert.equal(hook({}).status, 0, 'immediate repeated Stop is capped');
+} finally {
+  for (const [name, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  await fs.rm(scratch, { recursive: true, force: true });
+}
+console.log('ok continuation activation, card history, cooldown, escalation, parked escape and idle polling');

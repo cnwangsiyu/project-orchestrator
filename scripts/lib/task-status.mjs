@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { workerFacts, refreshBoard, visibleBoard, boardProjects, launchProject } from './task-board.mjs';
+import { continuationCounts, readContinuation } from './continuation.mjs';
 import { readQueue, queueOpen } from './user-queue.mjs';
 import { sharedDir, iso, timeOf, oneLine } from './task-storage.mjs';
 import { workerKey } from './worker-events.mjs';
@@ -66,14 +67,19 @@ export const projectStatus = async (project, { facts, queue = readQueue(), resou
     return { ...worker, model: auto?.model ?? worker.model, effort: auto?.effort ?? worker.effort ?? null, currentStep: auto?.currentStep ?? '',
       lastActivityAt: Math.max(worker.lastActivityAt, timeOf(auto?.lastActivityAt)) };
   }), items = queue.filter(item => item.project === project);
-  return { schemaVersion: 1, project, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs),
+  const continuation = await readContinuation(project, { board, now }).then(continuationCounts).catch(() => null);
+  return { schemaVersion: 1, project, continuation, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs),
     userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, queue: items, now }) };
 };
 export const allStatusProjects = (facts, queue) => [...new Set([...boardProjects(), ...facts.launches.map(launchProject),
   ...facts.events.map(event => event.project), ...queue.filter(queueOpen).map(item => item.project)].filter(Boolean))].sort();
 export const statusText = pages => pages.map(page => {
   const lines = [`${page.project} | ${page.board.tasks.length} tasks | ${page.liveWorkers.length} live | ${page.userQueue.length} user item(s)`];
-  for (const task of page.board.tasks) lines.push(`${task.id.padEnd(22)} ${task.state.padEnd(12)} ${oneLine(task.title, 80)}${task.next ? ` | next: ${oneLine(task.next, 80)}` : ''}${task.blocker ? ` | blocker: ${oneLine(task.blocker, 80)}` : ''}`);
+  const guard = page.continuation;
+  lines.push(guard ? `Continuation | ready-not-started ${guard.readyNotStarted} | results-unprocessed ${guard.resultsUnprocessed} | waiting-user-uncarded ${guard.waitingUserUncarded} | nudged ${guard.nudgedWithoutProgress} times without progress`
+    : 'Continuation | UNKNOWN');
+  for (const { task, count } of guard?.nudged ?? []) lines.push(`  ${task}: nudged ${count} times without progress`);
+  for (const task of page.board.tasks) lines.push(`${task.id.padEnd(22)} ${task.state.padEnd(12)} ${oneLine(task.title, 80)}${task.next ? ` | next: ${oneLine(task.next, 80)}` : ''}${task.blocker ? ` | blocker: ${oneLine(task.blocker, 80)}` : ''}${task.state === 'parked' && task.note ? ` | parked reason: ${oneLine(task.note, 160)}` : ''}`);
   lines.push('Live Workers:');
   for (const worker of page.liveWorkers) {
     const auto = page.board.tasks.flatMap(task => task.auto.workers).find(row => workerKey(row) === workerKey(worker));

@@ -218,7 +218,7 @@ function derive(blocks, now) {
     .sort((a, b) => b.at.localeCompare(a.at)).filter((row, index, all) => index === all.findIndex((other) =>
       other.at === row.at && other.project === row.project && other.text === row.text)).slice(0, 40);
   return { tasks, machines, devices, quota, cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
-    releases, events };
+    continuation: get('continuation'), releases, events };
 }
 
 async function atomic(file, content) {

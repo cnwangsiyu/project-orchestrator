@@ -35,6 +35,8 @@ const waitTask = (board, item, now) => {
 const resumeTask = (board, item, items, now) => {
   const task = board.tasks.find(row => row.id === item.task);
   if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && row.project === item.project && row.task === item.task && queueOpen(row))) return;
+  if (task.blocker?.trim() === 'user') task.blocker = '';
+  delete task.userWaitSince;
   const workers = task.auto.workers.filter(worker => worker.state !== 'rerouted');
   task.state = workers.some(worker => worker.state === 'running') ? 'running'
     : workers.some(worker => ['failed', 'stalled', 'blocked'].includes(worker.state)) ? 'blocked'

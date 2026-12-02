@@ -1,0 +1,235 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { cardSends, foldCardLog, readCardLog } from '../board/card-log.mjs';
+import { acquireLock } from './shared-file.mjs';
+import { boardFile, archiveFile } from './task-board.mjs';
+import { appendLogLocked, atomicJson, iso, jsonLines, oneLine, readJson, readText, sharedDir, timeOf } from './task-storage.mjs';
+import { foldQueue, queueOpen } from './user-queue.mjs';
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+export const CONTINUATION_POLL_MS = 25 * 60_000;
+const terminal = new Set(['done', 'cancelled']);
+const publicId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
+const signature = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const stateFile = (project, shared = sharedDir()) => path.join(shared, 'board', 'continuation', `${project}.json`);
+
+export function typedBlocker(value) {
+  const text = value?.trim() ?? '';
+  if (text === 'user') return { type: 'user' };
+  const [, type, detail] = /^(device|dep|external|time):(.+)$/.exec(text) ?? [];
+  const target = detail?.trim();
+  if (!target) return null;
+  if (type === 'time' && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(target) || !Number.isFinite(Date.parse(target)))) return null;
+  if (['device', 'dep'].includes(type) && !publicId.test(target)) return null;
+  return { type, target };
+}
+
+// Both logs are append-only. A native card can refer to the queue item by queueId or its id.
+// The two log records of a single send count once when associated within the same minute.
+function cardEvidence(cardStates, queueRows, now, board) {
+  const sent = [], queueTasks = new Map();
+  for (const row of queueRows) {
+    if (row.event === 'add') queueTasks.set(row.id, row);
+    if (row.event !== 'card' || !queueTasks.has(row.id)) continue;
+    const { project, task } = queueTasks.get(row.id);
+    sent.push({ id: row.id, project, task, at: timeOf(row.t), source: 'queue' });
+  }
+  const native = [], titles = new Map();
+  for (const task of board.tasks.filter(row => !row.aliasOf && row.title)) {
+    titles.set(task.title, titles.has(task.title) ? null : task.id);
+  }
+  for (const row of cardSends(cardStates)) {
+    const id = row.queueId ?? row.id, item = queueTasks.get(id);
+    const project = row.project ?? item?.project;
+    const task = row.task ?? item?.task ?? (project === board.project ? titles.get(row.title) : null);
+    native.push({ id, project, task, at: timeOf(row.at), resolution: row.resolution, source: 'native' });
+  }
+  for (const card of native) {
+    const twin = sent.findIndex(row => row.source === 'queue' && row.id === card.id && row.project === card.project &&
+      row.task === card.task && Math.floor(row.at / 60_000) === Math.floor(card.at / 60_000));
+    if (twin !== -1) sent.splice(twin, 1);
+    sent.push(card);
+  }
+  return sent.filter(row => row.at && row.at <= now);
+}
+
+function dueCards(task, queue, sent, now) {
+  const since = timeOf(task.queueWait?.since ?? task.userWaitSince ?? task.stateUpdatedAt ?? task.orchestratorUpdatedAt ?? task.updatedAt);
+  const active = queue.filter(queueOpen);
+  const interval = (task.reaskHours > 0 ? task.reaskHours : 12) * HOUR;
+  const due = (item) => {
+    if (item?.status === 'answered') return false; // The inbox delivers it through its normal acknowledgement path.
+    const matching = sent.filter(row => !item || row.id === item.id ||
+      (active.length === 1 && row.source === 'native' && !queue.some(question => question.id === row.id)));
+    if (matching.filter(row => row.at > now - DAY).length >= 4) return false;
+    const evidence = matching.filter(row => row.at >= Math.max(since, timeOf(item?.t)));
+    const recent = evidence.filter(row => row.resolution !== 'withdrawn');
+    if (recent.some(row => row.resolution === 'answered')) return false;
+    return !recent.length || now - Math.max(...recent.map(row => row.at)) >= interval;
+  };
+  if (!active.length) return due(null) ? [null] : [];
+  return active.filter(due).map(item => item.id);
+}
+
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now) } = {}) {
+  const tasks = new Map(board.tasks.map(task => [task.id, task]));
+  const history = new Map(archive.map(row => [row.task?.id, row]));
+  const done = id => {
+    const task = tasks.get(id);
+    if (task) return (task.aliasOf ? tasks.get(task.aliasOf) : task)?.state === 'done';
+    const past = history.get(id);
+    return past?.action !== 'remove' && past?.task?.state === 'done';
+  };
+  const queue = foldQueue(queueRows).filter(row => row.project === board.project);
+  const sent = cardEvidence(cardStates, queueRows, now, board).filter(row => row.project === board.project);
+  const issues = [];
+  for (const task of board.tasks) {
+    if (task.aliasOf || terminal.has(task.state)) continue;
+    if (task.state === 'parked') {
+      if (!task.note?.trim()) issues.push({ task: task.id, items: [], parkedReasonMissing: true,
+        revision: signature([task.state, task.note?.trim()]) });
+      continue;
+    }
+    const workers = task.auto?.workers ?? [];
+    const active = workers.some(worker => worker.state === 'running');
+    const resultAt = Math.max(0, ...workers.filter(worker => ['finished', 'failed', 'blocked', 'interrupted'].includes(worker.state))
+      .map(worker => timeOf(worker.finishedAt)));
+    const pendingResult = resultAt > timeOf(task.orchestratorUpdatedAt);
+    const blocker = typedBlocker(task.blocker);
+    const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
+    const deps = task.deps ?? [];
+    const missingDeps = deps.filter(id => !done(id));
+    const released = blocker?.type === 'dep' && done(blocker.target) ||
+      blocker?.type === 'time' && timeOf(blocker.target) <= now;
+    const next = task.next?.trim();
+    const ready = !waiting && !active && !missingDeps.length && (!blocker || released) &&
+      Boolean(next || ['queued', 'blocked'].includes(task.state) || released);
+    const taskCards = waiting ? sent.filter(row => row.task === task.id) : [];
+    const items = waiting ? dueCards(task, queue.filter(row => row.task === task.id), taskCards, now) : [];
+    const incomplete = !next && !blocker && !waiting;
+    const invalidBlocker = !blocker && !waiting && (task.state === 'blocked' || Boolean(task.blocker?.trim()));
+    if (ready || pendingResult || items.length || incomplete || invalidBlocker) {
+      const revision = signature([
+        task.state, task.next, task.blocker, deps, pendingResult, task.userWaitSince,
+        missingDeps, active, resultAt, released, items, Math.max(0, ...taskCards.map(row => row.at)),
+      ]);
+      issues.push({ task: task.id, ready, pendingResult, items, incomplete, revision, released,
+        invalidBlocker });
+    }
+  }
+  return issues;
+}
+
+const readOptional = async (file, signal) => {
+  try { return await fs.readFile(file, { encoding: 'utf8', signal }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+};
+export async function readContinuation(project, { board, now = Date.now(), shared = sharedDir(),
+  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog } = {}) {
+  const [boardText, archive, nativeCards, queue, nudgeText] = await Promise.all([
+    board ? '' : readOptional(file, signal), readOptional(archiveFile(project, file), signal),
+    cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
+    readOptional(stateFile(project, shared), signal),
+  ]);
+  board ??= boardText ? JSON.parse(boardText) : { project, schemaVersion: 1, tasks: [] };
+  if (board.project !== project || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
+  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now });
+  return { issues, nudges: nudgeText ? JSON.parse(nudgeText) : {} };
+}
+
+export function continuationCounts({ issues, nudges }) {
+  const nudged = issues.flatMap(({ task, revision }) => {
+    const entry = nudges[task];
+    return entry?.revision === revision && entry.count > 0 ? [{ task, count: entry.count }] : [];
+  });
+  return {
+    readyNotStarted: issues.filter(issue => issue.ready).length,
+    resultsUnprocessed: issues.filter(issue => issue.pendingResult).length,
+    waitingUserUncarded: issues.filter(issue => issue.items.length).length,
+    nudgedWithoutProgress: nudged.reduce((sum, entry) => sum + entry.count, 0),
+    nudged,
+  };
+}
+
+const recentNudges = (entry, now) => (entry?.recent ?? []).filter(at => at > now - HOUR);
+const canNudge = (entry, now) => {
+  const recent = recentNudges(entry, now);
+  return recent.length < 2 && (recent.at(-1) ?? -Infinity) <= now - CONTINUATION_POLL_MS;
+};
+
+export function continuationReason(issues) {
+  return ['Task board continuation. Handle results first and advance independent ready tasks in parallel.',
+    ...issues.map(issue => {
+      const actions = [];
+      if (issue.pendingResult) actions.push('process the finished worker result and update the task');
+      if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now (dispatch a worker) or record a concrete typed blocker`);
+      if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
+      if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
+      if (issue.invalidBlocker) actions.push('replace the free-text or missing blocker with a typed blocker if still blocked');
+      else if (issue.incomplete) actions.push('record a next action or typed blocker');
+      return `- ${oneLine(issue.task, 200)} — ${actions.join(' | ')}`;
+    }),
+    'For deliberately deferred work, set parked with a reason in the board note.',
+  ].join('\n');
+}
+
+export async function nudgeContinuation(project, now = Date.now()) {
+  const snapshot = await readContinuation(project, { now });
+  if (!snapshot.issues.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';
+  const file = stateFile(project), release = acquireLock(file, { timeoutMs: 0 });
+  if (!release) return '';
+  try {
+    const prior = readJson(file, {});
+    const eligible = snapshot.issues.filter(issue => canNudge(prior[issue.task], now))
+      .sort((a, b) => (prior[a.task]?.recent?.at(-1) ?? 0) - (prior[b.task]?.recent?.at(-1) ?? 0)).slice(0, 12);
+    if (!eligible.length) return '';
+    const current = Object.fromEntries(Object.entries(prior).filter(([, entry]) => recentNudges(entry, now).length));
+    const escalations = [];
+    for (const { task, revision } of eligible) {
+      const entry = prior[task], same = entry?.revision === revision;
+      const count = same ? entry.count + 1 : 1;
+      const firstAt = same ? entry.firstAt : now;
+      current[task] = { revision, count, firstAt, recent: [...recentNudges(entry, now), now] };
+      if (count === 3) escalations.push({
+        id: signature([project, task, revision, firstAt]), event: 'continuation-escalated', at: iso(now), project, task, nudges: count,
+      });
+    }
+    // Keep the streak after a quiet hour if that same issue is still open.
+    for (const { task, revision } of snapshot.issues) {
+      if (!Object.hasOwn(current, task) && Object.hasOwn(prior, task) && prior[task].revision === revision)
+        current[task] = { ...prior[task], recent: [] };
+    }
+    if (escalations.length) {
+      const events = path.join(sharedDir(), 'board', 'continuation-escalations.jsonl');
+      const unlock = acquireLock(events, { timeoutMs: 0 });
+      if (!unlock) return '';
+      try {
+        const ids = new Set(jsonLines(readText(events)).map(row => row.id));
+        const fresh = escalations.filter(row => !ids.has(row.id));
+        if (fresh.length) appendLogLocked(events, fresh);
+      } finally { unlock(); }
+    }
+    atomicJson(file, current);
+    return continuationReason(eligible);
+  } finally { release(); }
+}
+
+// Queue notices keep their fast cadence while a worker is active. Board checks
+// run on their own schedule even with no workers.
+export async function waitForContinuation({ check, queueTick, clock = Date.now, sleep = delay }) {
+  let dueAt = check ? clock() + CONTINUATION_POLL_MS : Infinity;
+  for (;;) {
+    const queueDelay = await queueTick();
+    if (queueDelay === 0) return { queueWake: true };
+    if (clock() >= dueAt) {
+      const reason = await check();
+      if (reason) return { reason };
+      dueAt = clock() + CONTINUATION_POLL_MS;
+    }
+    const wait = Math.min(queueDelay, dueAt - clock());
+    if (wait === Infinity) return {};
+    await sleep(Math.max(0, wait));
+  }
+}
