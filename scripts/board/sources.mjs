@@ -18,6 +18,7 @@ const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
 const exec = promisify(execFile);
 const sharedDirectory = () => process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
+export const defaultBoardData = path.join(os.homedir(), '.claude/orchestrator/_shared/board');
 const personalFor = shared => configuredPersonalAccounts(accountRegistryPath({ ...process.env, RULES_SHARED: shared }));
 const QUOTA_REFRESH_TIMEOUT = 5 * 60_000;
 export const pools = ['devbox-cn', 'devbox-cn-light', 'local', 'local-light', 'local-build', 'mini2'];
@@ -221,28 +222,44 @@ export function parseStatus(text) {
 export function parseCards(events, now, malformed = 0) {
   const cards = new Map();
   for (const row of events) {
-    if (!row.id || !iso(row.at)) continue;
+    const terminal = row.event === 'answered' || row.event === 'withdrawn';
+    if (!row.id || (!terminal && row.event !== 'asked')) continue;
     const at = iso(row.at);
-    if (Date.parse(at) > now || !['asked', 'answered', 'withdrawn'].includes(row.event)) continue;
+    if (!at && (!terminal || row.at != null)) continue;
+    if (at && Date.parse(at) > now) continue;
     const state = cards.get(row.id) ?? { asked: null, latest: null };
-    if (row.event === 'asked' && (!state.asked || state.asked.at < at)) state.asked = { ...row, at };
-    if (!state.latest || state.latest.at < at) state.latest = { ...row, at };
+    const event = { ...row, at };
+    if (!terminal && (!state.asked || state.asked.at <= at)) state.asked = event;
+    // File order breaks ties and orders legacy events without a timestamp.
+    // At the same timestamp, a close wins even if the ask was appended later.
+    const latest = state.latest;
+    if (!latest || !at || !latest.at || latest.at < at ||
+        (latest.at === at && (terminal || latest.event === 'asked'))) state.latest = event;
     cards.set(row.id, state);
   }
-  const detail = ({ asked, latest }) => ({ title: string(asked?.title) || '待确认事项', project: string(asked?.project),
+  const detail = ({ asked, latest }) => ({ id: latest.id, title: string(asked?.title) || '待确认事项', project: string(asked?.project),
     at: asked?.at ?? latest.at, default: string(asked?.default), defaultAt: iso(asked?.defaultAt),
-    answeredAt: latest.event === 'answered' ? latest.at : null, answer: latest.event === 'answered' ? string(latest.answer) : '' });
+    answeredAt: latest.event === 'answered' ? latest.at ?? asked?.at ?? null : null,
+    answer: latest.event === 'answered' ? string(latest.answer) : '' });
   const open = [...cards.values()].filter((row) => row.latest?.event === 'asked').map(detail).sort((a, b) => a.at.localeCompare(b.at));
   const recent = [...cards.values()].filter((row) => row.latest?.event === 'answered').map(detail)
-    .sort((a, b) => b.answeredAt.localeCompare(a.answeredAt)).slice(0, 3);
+    .sort((a, b) => (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).slice(0, 3);
   const timeline = [...cards.values()].flatMap(({ asked, latest }) => {
     const rows = [];
     if (asked && now - Date.parse(asked.at) <= 12 * 3600_000) rows.push({ at: asked.at, project: string(asked.project), text: `提出待确认事项：${string(asked.title) || '未命名事项'}` });
-    if (latest?.event === 'answered' && now - Date.parse(latest.at) <= 12 * 3600_000) rows.push({ at: latest.at,
+    const answerAt = latest.at ?? asked?.at;
+    if (latest.event === 'answered' && answerAt && now - Date.parse(answerAt) <= 12 * 3600_000) rows.push({ at: answerAt,
       project: string(asked?.project), text: `已回答：${string(asked?.title) || '待确认事项'}` });
     return rows;
   });
   return { open, recent, timeline, malformed };
+}
+
+export async function readCards(data = defaultBoardData, now = Date.now(), signal) {
+  const events = [];
+  let malformed = 0;
+  await ndjson(path.join(data, 'cards.ndjson'), signal, (row) => events.push(row), { optional: true, invalid: () => malformed++ });
+  return parseCards(events, now, malformed);
 }
 
 function hostAliases(registry, labels) {
@@ -512,11 +529,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         .map((row) => ({ ...row, host: row.id.startsWith('mini2') ? labels['mini2-exec-1'] : labels.local,
           label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },
-    cards: async (signal) => {
-      const events = []; let malformed = 0;
-      await ndjson(path.join(data, 'cards.ndjson'), signal, (row) => events.push(row), { optional: true, invalid: () => malformed++ });
-      return parseCards(events, now, malformed);
-    },
+    cards: (signal) => readCards(data, now, signal),
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {

@@ -7,6 +7,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, parseQuota } from '../board/sources.mjs';
@@ -152,10 +153,20 @@ try {
     { ...w, t: now - 14_000, kind: 'launch-model', state: 'running', account: 'trae' },
   ]);
   const asked = { event: 'asked', at: new Date(now - 40 * 60_000).toISOString(), title: '确认出包', project };
+  const futureCardAt = '2099-01-01T00:00:00.000Z';
   await putLines(path.join(data, 'cards.ndjson'), [
     { ...asked, id: 'open', default: '继续走公司通道', defaultAt: new Date(now - 10 * 60_000).toISOString() },
-    { ...asked, id: 'closed' }, { id: 'closed', event: 'answered', at: new Date(now - 100).toISOString(), answer: '先不出包' },
-    { ...asked, id: 'withdrawn' }, { id: 'withdrawn', event: 'withdrawn', at: new Date(now - 100).toISOString() },
+    { id: 'open', event: 'answered', at: new Date(now - 45 * 60_000).toISOString() },
+    { id: 'open', event: 'answered', at: futureCardAt },
+    { ...asked, id: 'future', at: futureCardAt },
+    { ...asked, id: 'closed' },
+    { id: 'closed', event: 'answered', at: asked.at, answer: '旧回答' },
+    { id: 'closed', event: 'answered', at: asked.at, answer: '先不出包' },
+    { ...asked, id: 'closed' },
+    { ...asked, id: 'legacy' }, { id: 'legacy', event: 'answered', answer: '已经确认' },
+    { id: 'orphan', event: 'answered' },
+    { ...asked, id: 'withdrawn' }, { id: 'withdrawn', event: 'withdrawn', at: asked.at },
+    { ...asked, id: 'legacy-withdrawn' }, { id: 'legacy-withdrawn', event: 'withdrawn' },
   ]);
   await fs.appendFile(path.join(data, 'cards.ndjson'), '{malformed\n');
   const history = path.join(data, 'history');
@@ -195,9 +206,19 @@ try {
   assert.equal(first.machines.find((m) => m.name === 'mini2').claims.mini2.gate, 'metrics-stale-or-foreign');
   assert.deepEqual(task.resources.map((r) => r.host ?? r.label), ['开发机 9', '主 mini', 'mini2', 'iPhone 11']);
   assert.equal(Date.parse(first.devices[0].until) - Date.parse(first.devices[0].since), 120 * 60_000);
-  assert.equal(first.devices.length, 3); assert.equal(first.cards.length, 1); assert.equal(first.cards[0].title, '确认出包');
+  assert.equal(first.devices.length, 3); assert.deepEqual(first.cards.map(card => card.id), ['open']);
+  assert.equal(first.cards[0].title, '确认出包');
   assert.equal(first.cards[0].default, '继续走公司通道'); assert.ok(Date.parse(first.cards[0].defaultAt) < now);
-  assert.equal(first.recentCards.length, 1); assert.equal(first.recentCards[0].answer, '先不出包'); assert.equal(first.cardMalformed, 1);
+  assert.deepEqual(first.recentCards.map(({ id, answer, answeredAt }) => [id, answer, answeredAt]), [
+    ['closed', '先不出包', asked.at],
+    ['legacy', '已经确认', asked.at],
+    ['orphan', '', null],
+  ]);
+  assert.equal(first.cardMalformed, 1);
+  const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));
+  const listed = JSON.parse(execFileSync(process.execPath, [cardsCli, '--data', data], { encoding: 'utf8' }));
+  assert.deepEqual(listed.open.map(card => card.id), first.cards.map(card => card.id));
+  assert.equal(listed.malformed, first.cardMalformed);
   assert.deepEqual(first.releases.ppe, { version: '1.0.0.201', build: '176799342', at: new Date(now - 30 * 60_000).toISOString() });
   assert.deepEqual(first.releases.production, { version: '1.0.0.196', build: '176785077', commit: 'abcdef1', at: null,
     atPt: '2026-11-23 11:45', ticket: 'TCE-2', evidence: 'receipt', note: 'current', fallback: false });

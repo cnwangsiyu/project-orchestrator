@@ -2,18 +2,16 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
+import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-const defaultData = path.join(os.homedir(), '.claude/orchestrator/_shared/board');
 const hostMap = new URL('./hosts.json', import.meta.url);
 const emptySource = (id) => id === 'notes' ? { latest: {}, notes: {}, notices: {}, rerouted: {}, failed: [] }
   : id === 'devboxLeases' ? { holds: [], load: {} }
@@ -258,7 +256,7 @@ async function pruneHistory(dir, now) {
   }
 }
 
-export async function collect({ data = defaultData, now = Date.now(), timeout = 10_000, command, shared, home,
+export async function collect({ data = defaultBoardData, now = Date.now(), timeout = 10_000, command, shared, home,
   labels, sampleFile, sourcePaths, quotaSource, prune = true } = {}) {
   const at = new Date(now).toISOString();
   labels ??= JSON.parse(await fs.readFile(hostMap, 'utf8'));
