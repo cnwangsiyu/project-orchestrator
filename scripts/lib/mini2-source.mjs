@@ -126,27 +126,49 @@ const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$
 // source files can use the expression exemption; data and docs are always strict.
 const sessionAssignment = '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*';
 const sessionValue = '[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}';
-const dataRules = source => [
+// Objective-C dictionary values can be zero-argument message sends. Recognize
+// only a complete unquoted send in Objective-C source, before the optional quote.
+const objcMessage = String.raw`\[[A-Za-z_]\w*[ \t]+[A-Za-z_]\w*\](?=[ \t]*(?:[,;}\]\r\n]|$))`;
+// Restrict bare C++ member expressions to a complete typed declaration.
+// Plain assignments and literals still use the regular opaque-value rule.
+const cppMemberReference = String.raw`(?!(?<=(?:^|\n)[ \t]*const[ \t]+auto[ \t]+)session[ \t]*=[ \t]*[a-z][A-Za-z0-9]*_[ \t]*;(?=[ \t]*(?:\r?\n|$)))`;
+const dataRules = (source, language) => [
   ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
   ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
-  ['structured-credential', new RegExp('"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?\\s*:\\s*"?' + notPlaceholder + '[^\\s"]{12,}', 'i')],
+  ['structured-credential', new RegExp('"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?\\s*:\\s*' + (language === 'objc' ? '(?!' + objcMessage + ')' : '') + '"?' + notPlaceholder + '[^\\s"]{12,}', 'i')],
   ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
   ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
   ['cookie-jar-json', /"cookies"\s*:\s*\[/],
   // Calls in data are refused even when the identifier is shorter than the opaque value minimum.
-  ['session-token-value', new RegExp(sessionAssignment + (source
+  ['session-token-value', new RegExp((language === 'cpp' ? cppMemberReference : '') + sessionAssignment + (source
     ? `(?!${sessionExpression})${sessionValue}` : `(?:${sessionValue}|${sessionCall})`), 'i')],
   ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
 ];
 const dataScanRules = [...contentRules, ...dataRules(false)];
 const sourceScanRules = [...contentRules, ...dataRules(true)];
 
-function scanSourceText(name, text, active, base64) {
-  const refuse = id => { throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')'); };
-  for (const [id, pattern] of active) if (pattern.test(text)) refuse(id);
-  if (base64) for (const [encoded] of text.matchAll(/[A-Za-z0-9+/]{36,}={0,2}/g)) {
+function contentRefusal(name, id) {
+  throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')');
+}
+
+function scanSourceText(name, text, active, base64, collect, lineNumbers = true) {
+  const report = (id, index) => {
+    if (!collect) contentRefusal(name, id);
+    collect(name, id, lineNumbers ? text.slice(0, index).split('\n').length : undefined);
+  };
+  for (const [id, pattern] of active) {
+    if (collect) {
+      for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) report(id, match.index);
+    } else if (pattern.test(text)) {
+      contentRefusal(name, id);
+    }
+  }
+  if (base64) for (const { 0: encoded, index } of text.matchAll(/[A-Za-z0-9+/]{36,}={0,2}/g)) {
     for (let offset = 0; offset < 4; offset++) {
-      if (privateKeyBlock.test(Buffer.from(encoded.slice(offset), 'base64').toString('latin1'))) refuse('base64-private-key-block');
+      if (privateKeyBlock.test(Buffer.from(encoded.slice(offset), 'base64').toString('latin1'))) {
+        report('base64-private-key-block', index);
+        break;
+      }
     }
   }
 }
@@ -163,29 +185,35 @@ const snapshotExtraRules = [
 ];
 const snapshotDataRules = [...dataScanRules, ...snapshotExtraRules];
 const snapshotSourceRules = [...sourceScanRules, ...snapshotExtraRules];
-const snapshotRules = source => source ? snapshotSourceRules : snapshotDataRules;
+const snapshotObjcRules = [...contentRules, ...dataRules(true, 'objc'), ...snapshotExtraRules];
+const snapshotCppRules = [...contentRules, ...dataRules(true, 'cpp'), ...snapshotExtraRules];
+const snapshotRules = name => /\.mm?$/i.test(name) ? snapshotObjcRules
+  : /\.(?:cpp|cc|cxx)$/i.test(name) ? snapshotCppRules
+  : isSourcePath(name) ? snapshotSourceRules : snapshotDataRules;
 
-export function checkSnapshotBinaryText(name, text, base64) {
-  scanSourceText(name, text, snapshotRules(isSourcePath(name)), base64);
+export function checkSnapshotBinaryText(name, text, base64, collect) {
+  scanSourceText(name, text, snapshotRules(name), base64, collect, false);
 }
 
-export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
-  const refuse = id => { throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')'); };
+export function checkSourceContent(name, bytes, { snapshot = false, collect } = {}) {
   const sample = bytes.subarray(0, 8192);
   let nuls = 0;
   for (const byte of sample) if (byte === 0) nuls++;
   // The Git gate uses its existing binary and source exceptions. Snapshots scan both rule sets.
   const binary = nuls > 0;
   const source = isSourcePath(name);
-  const all = snapshot ? snapshotRules(source) : source ? sourceScanRules : dataScanRules;
+  const all = snapshot ? snapshotRules(name) : source ? sourceScanRules : dataScanRules;
   const rules = snapshot ? all : binary ? [contentRules[0]] : source ? contentRules : all;
-  scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary);
+  scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary, collect, !binary);
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
-    if (name.split('/').some(sensitiveName)) refuse('binary-sensitive-name');
-    scanSourceText(name, bytes.toString('utf16le'), all, true);
-    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true);
+    if (name.split('/').some(sensitiveName)) {
+      if (!collect) contentRefusal(name, 'binary-sensitive-name');
+      collect(name, 'binary-sensitive-name');
+    }
+    scanSourceText(name, bytes.toString('utf16le'), all, true, collect);
+    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true, collect);
   }
 }
 
@@ -198,7 +226,7 @@ function checkSymlinkName(name) {
     throw symlinkRefused(name, 'npm configuration must be a regular file');
 }
 
-export function checkSymlinkTarget(name, bytes, targetAllowed = safeSourcePath) {
+export function checkSymlinkTarget(name, bytes, targetAllowed = safeSourcePath, collect) {
   checkSymlinkName(name);
   const target = bytes.toString('utf8');
   if (!target || !Buffer.from(target).equals(bytes) || /[\p{Cc}\\]/u.test(target))
@@ -207,7 +235,7 @@ export function checkSymlinkTarget(name, bytes, targetAllowed = safeSourcePath) 
     throw symlinkRefused(name, 'target must be relative');
   const resolved = path.posix.join(path.posix.dirname(name), target).replace(/\/$/, '');
   checkResolvedTarget(name, resolved, targetAllowed);
-  checkSourceContent(name, bytes);
+  checkSourceContent(name, bytes, { collect });
   return target;
 }
 

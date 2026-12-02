@@ -14,10 +14,12 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const snapshotPin = /^[a-f0-9]{64}$/;
 const refuse = (name, reason) => { throw Error(`mini2 snapshot refused: ${JSON.stringify(name)} (${reason})`); };
 
-function scan(name, bytes) {
-  checkSourceContent(name, bytes, { snapshot: true });
-  const [finding] = configContentFindings(name, bytes);
-  if (finding) refuse(name, finding.key);
+function scan(name, bytes, collect) {
+  checkSourceContent(name, bytes, { snapshot: true, collect });
+  for (const { key, count } of configContentFindings(name, bytes)) {
+    if (!collect) refuse(name, key);
+    collect(name, key, undefined, count);
+  }
 }
 
 function manifestFile(file, pin) {
@@ -33,7 +35,7 @@ function manifestFile(file, pin) {
 
 export { snapshotNameFinding };
 
-export function validateSnapshotManifest(file, pin, limitGiB) {
+function inspectSnapshotManifest(file, pin, limitGiB, collect) {
   if (path.basename(file) !== 'snapshot.json') refuse(file, 'expected a file named snapshot.json');
   const raw = manifestFile(file, pin);
   let doc;
@@ -76,20 +78,24 @@ export function validateSnapshotManifest(file, pin, limitGiB) {
       const target = Buffer.from(row.target);
       if (target.toString('utf8') !== row.target || digest(target) !== row.sha256) refuse(name, 'symlink SHA-256 mismatch');
       if (row.target.split('/').some(part => part.toLowerCase() === '.git')) refuse(name, 'symlink enters Git metadata');
-      links.set(name, checkSymlinkTarget(name, target, targetAllowed));
-      scan(name, target);
+      links.set(name, checkSymlinkTarget(name, target, targetAllowed, collect));
+      scan(name, target, collect);
     }
     bytes += row.bytes;
     if (bytes > limitGiB * GIB) refuse(name, `snapshot exceeds ${limitGiB} GiB size cap`);
   }
   checkSymlinkTree(links, targetAllowed);
-  scan('snapshot.json', raw);
+  scan('snapshot.json', raw, collect);
   return { raw, entries, bytes, entryCount: names.size };
+}
+
+export function validateSnapshotManifest(file, pin, limitGiB) {
+  return inspectSnapshotManifest(file, pin, limitGiB);
 }
 
 // Scan complete runs of text inside large binaries. Carry the last run to
 // the next block, so a marker cannot straddle two independently scanned blocks.
-function binaryTextScanner(name, encoding) {
+function binaryTextScanner(name, encoding, collect) {
   const base64 = encoding === 'utf16le';
   let carry = '';
   return {
@@ -98,12 +104,49 @@ function binaryTextScanner(name, encoding) {
       // (including newlines) and a non-whitespace separator between runs.
       const text = carry + bytes.toString(encoding).replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]+/g, '\n\0\n');
       const separator = text.lastIndexOf('\0');
-      if (separator >= 0) checkSnapshotBinaryText(name, text.slice(0, separator + 2), base64);
+      if (separator >= 0) checkSnapshotBinaryText(name, text.slice(0, separator + 2), base64, collect);
       carry = separator >= 0 ? text.slice(separator + 2) : text;
       if (carry.length > MAX_TEXT) refuse(name, 'unbroken binary text exceeds scanner size limit');
     },
-    finish() { checkSnapshotBinaryText(name, carry, base64); },
+    finish() { checkSnapshotBinaryText(name, carry, base64, collect); },
   };
+}
+
+async function scanSnapshotFile(name, bytes, payload, checkpoint, collect) {
+  let remaining = bytes;
+  const read = size => {
+    remaining -= size;
+    return payload(size);
+  };
+  if (bytes <= MAX_TEXT) {
+    scan(name, read(bytes), collect);
+  } else {
+    const first = read(WINDOW);
+    const sample = first.subarray(0, 8192);
+    const nuls = sample.reduce((count, value) => count + (value === 0 ? 1 : 0), 0);
+    if (!nuls) refuse(name, 'text exceeds scanner size limit');
+    scan(name, sample, collect);
+    const latin = binaryTextScanner(name, 'latin1', collect);
+    const utf16 = nuls > sample.length / 10 ? binaryTextScanner(name, 'utf16le', collect) : null;
+    const shifted = utf16 ? binaryTextScanner(name, 'utf16le', collect) : null;
+    let trailing = null;
+    const add = block => {
+      latin.add(block);
+      if (utf16) {
+        utf16.add(block);
+        shifted.add(trailing ? Buffer.concat([trailing, block]) : block.subarray(1));
+        trailing = block.subarray(-1);
+      }
+    };
+    add(first);
+    while (remaining > 0) {
+      await checkpoint();
+      add(read(Math.min(WINDOW, remaining)));
+    }
+    latin.finish();
+    utf16?.finish();
+    shifted?.finish();
+  }
 }
 
 async function scanArchive(tar, index, entries, state) {
@@ -150,41 +193,74 @@ async function scanArchive(tar, index, entries, state) {
         payloadHash.update(block);
         return block;
       };
-      if (bytes <= MAX_TEXT) {
-        scan(name, payload(bytes));
-      } else {
-        const first = payload(WINDOW);
-        const sample = first.subarray(0, 8192);
-        const nuls = sample.reduce((count, value) => count + (value === 0 ? 1 : 0), 0);
-        if (!nuls) refuse(name, 'text exceeds scanner size limit');
-        scan(name, sample);
-        const latin = binaryTextScanner(name, 'latin1');
-        const utf16 = nuls > sample.length / 10 ? binaryTextScanner(name, 'utf16le') : null;
-        const shifted = utf16 ? binaryTextScanner(name, 'utf16le') : null;
-        let trailing = null;
-        const add = block => {
-          latin.add(block);
-          if (utf16) {
-            utf16.add(block);
-            shifted.add(trailing ? Buffer.concat([trailing, block]) : block.subarray(1));
-            trailing = block.subarray(-1);
-          }
-        };
-        add(first);
-        while (cursor < offset + bytes) {
-          await checkpoint();
-          add(payload(Math.min(WINDOW, offset + bytes - cursor)));
-        }
-        latin.finish();
-        utf16?.finish();
-        shifted?.finish();
-      }
+      await scanSnapshotFile(name, bytes, payload, checkpoint);
       if (payloadHash.digest('hex') !== sha256) refuse(name, 'file SHA-256 mismatch in staged tar');
     }
     await readThrough(tarBytes);
     if (state.cancel) throw Error('mini2 snapshot preparation cancelled');
     return { tarBytes, tarSha256: hash.digest('hex') };
   } finally { fs.closeSync(fd); }
+}
+
+// Diagnostic only. Read the pinned tree in place using the same payload scanner
+// as relocation, without staging an archive or returning any upload artifacts.
+export async function sweepSnapshot(file, pin, limitGiB, collect) {
+  if (typeof collect !== 'function') throw TypeError('snapshot sweep requires a findings callback');
+  const { entries, bytes, entryCount } = inspectSnapshotManifest(file, pin, limitGiB, collect);
+  const tree = path.join(fs.realpathSync(path.dirname(file)), 'tree');
+  const rows = Object.entries(entries);
+  const directories = new Map([['.', new Set()]]);
+  for (const [name, { kind }] of rows) {
+    if (kind === 'directory') directories.set(name, new Set());
+  }
+  for (const [name] of rows) directories.get(path.posix.dirname(name)).add(path.posix.basename(name));
+  for (const [name, children] of directories) {
+    const directory = path.join(tree, name);
+    if (fs.realpathSync(directory) !== directory) refuse(name, 'symlinked directory');
+    const actual = fs.readdirSync(directory);
+    if (actual.length !== children.size || actual.some(child => !children.has(child)))
+      refuse(name, 'snapshot directory entries differ from manifest');
+  }
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+  for (const [name, row] of rows) {
+    if (row.kind === 'file') continue;
+    const entry = path.join(tree, name);
+    if (fs.realpathSync(path.dirname(entry)) !== path.dirname(entry)) refuse(name, 'symlinked parent');
+    const info = fs.lstatSync(entry);
+    if (row.kind === 'directory') {
+      if (!info.isDirectory() || (info.mode & 0o777) !== row.mode) refuse(name, 'directory type or mode mismatch');
+    } else if (!info.isSymbolicLink() || !fs.readlinkSync(entry, { encoding: 'buffer' }).equals(Buffer.from(row.target))) {
+      refuse(name, 'symlink target mismatch');
+    }
+  }
+  const checkpoint = () => new Promise(resolve => setImmediate(resolve));
+  for (const [name, row] of rows) {
+    if (row.kind !== 'file') continue;
+    const entry = path.join(tree, name);
+    if (fs.realpathSync(path.dirname(entry)) !== path.dirname(entry)) refuse(name, 'symlinked parent');
+    const fd = fs.openSync(entry, flags);
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile() || (info.mode & 0o777) !== row.mode || info.size !== row.bytes)
+        refuse(name, 'file type, size or mode mismatch');
+      const hash = createHash('sha256');
+      const payload = size => {
+        const block = Buffer.allocUnsafe(size);
+        let filled = 0;
+        while (filled < size) {
+          const count = fs.readSync(fd, block, filled, size - filled, null);
+          if (!count) refuse(name, 'short read from snapshot file');
+          filled += count;
+        }
+        hash.update(block);
+        return block;
+      };
+      await scanSnapshotFile(name, row.bytes, payload, checkpoint, collect);
+      if (hash.digest('hex') !== row.sha256 || fs.readSync(fd, Buffer.alloc(1), 0, 1, null))
+        refuse(name, 'file SHA-256 or size mismatch');
+    } finally { fs.closeSync(fd); }
+  }
+  return { bytes, entryCount };
 }
 
 export async function prepareSnapshot(opts, temp, execute, state) {

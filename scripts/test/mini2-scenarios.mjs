@@ -576,7 +576,7 @@ console.log('PASS mini2 transport, admission, alarm, identity and cleanup contra
 // Exercise the format-1 gate, transfer bytes and relocation against the embedded remote helper.
 const offline = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-offline-'));
 try {
-  const { prepareSnapshot, snapshotNameFinding, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
+  const { prepareSnapshot, snapshotNameFinding, sweepSnapshot, validateSnapshotManifest } = await import('../lib/mini2-snapshot.mjs');
   for (const name of benignNames) assert.equal(snapshotNameFinding(name, 'file'), undefined, name);
   for (const name of ['auth_token', 'Session data', 'sessionStore.json', 'sso.data']) {
     assert.ok(snapshotNameFinding(name, 'file'), name);
@@ -912,6 +912,50 @@ scope['snapshot_link'](Path(evidence), 'through-intermediate')
   put('VECloudEditService.cpp', 'body->session_token = request.SessionToken;\nbody->session_token = readSessionIdentifierFromRequest ();\n');
   await prepare();
   drop('VECloudEditService.cpp');
+
+  const objcMessage = 'RowDescriptorPassword: [FixtureViewController class],';
+  for (const name of ['Dictionary.m', 'Dictionary.mm']) put(name, objcMessage);
+  await prepare();
+  // Only unquoted, complete Objective-C expressions qualify. Keep the data
+  // rule unchanged and ensure later literals still produce findings.
+  put('Dictionary.json', objcMessage);
+  put('Dictionary.m', objcMessage + '\npassword: ' + synthetic + '\n' + marker);
+  const findings = [];
+  const sweep = await sweepSnapshot(manifest, persist(), 12, (name, rule, line, count) => {
+    findings.push([name, rule, line, count]);
+  });
+  assert.equal(sweep.entryCount, Object.keys(entries).length);
+  assert.ok(findings.some(([name, rule, line]) =>
+    name === 'Dictionary.json' && rule === 'structured-credential' && line === 1));
+  assert.deepEqual(findings.filter(([name]) => name === 'Dictionary.m'), [
+    ['Dictionary.m', 'private-key-block', 3, undefined],
+    ['Dictionary.m', 'structured-credential', 2, undefined],
+    ['Dictionary.m', 'PRIVATE_KEY_BLOCK', undefined, 1],
+  ]);
+  assert.ok(!findings.some(([name]) => name === 'Dictionary.mm'));
+  drop('Dictionary.json');
+  await assert.rejects(prepare(), /Dictionary\.m.*private-key-block/);
+  put('Dictionary.m', 'RowDescriptorPassword: "[FixtureViewController class]",');
+  await assert.rejects(prepare(), /Dictionary\.m.*structured-credential/);
+  for (const name of ['Dictionary.m', 'Dictionary.mm']) drop(name);
+
+  const member = 'recordingPipelineContext_';
+  const declaration = `    const auto session = ${member};`;
+  put('Reference.cpp', declaration + '\n');
+  await prepare();
+  put('Reference.json', declaration);
+  await assert.rejects(prepare(), /Reference\.json.*session-token-value/);
+  drop('Reference.json');
+  for (const body of [
+    `session = ${member};`,
+    `const auto session = "${member}";`,
+    'const auto session = ' + letters + ';',
+    'auto source = "' + declaration + '";',
+  ]) {
+    put('Reference.cpp', body);
+    await assert.rejects(prepare(), /Reference\.cpp.*session-token-value/);
+  }
+  drop('Reference.cpp');
 
   put('.netrc', 'fixture');
   await assert.rejects(prepare(), /\.netrc.*unsafe input path/);
