@@ -187,9 +187,10 @@ Exec rows printed by route retain the wrapper and use `run-tracked.sh`; the wrap
 Exec child commands have a private, supervised process group (no unref): signals/exit clean only that group,
 with bounded TERM/KILL fallback, not a detached daemon or another task's children.
 
-Launch every worker with Bash `run_in_background: true`, never `(command &)` or `nohup` inside a foreground call.
-Record the owner alongside account/thread in the ledger. For asks/risk notes or workers without verified live
-tracked start/turn followers, run this as another tracked background task:
+Use [the detached launcher](worker-operations.md#identity-launch-and-follow) for new routed
+workers. Arm the watch first with Bash `run_in_background: true`. For manual launches and
+follow-up turns, use a harness-tracked background task. Record the owner alongside
+account/thread in the ledger. Start or re-arm the watch as a tracked background task:
 
 ```bash
 node "$HOME/.agents/skills/project-orchestrator/scripts/codex-worker.mjs" watch --owner <session-id>

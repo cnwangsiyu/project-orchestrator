@@ -3,7 +3,7 @@ import { sharedCliEnv } from './lib/worker-launch.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
-import { appendEvent, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
+import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 
 const [metadata, command, ...args] = process.argv.slice(2);
 const { name, model, effort, project, owner: explicitOwner } = JSON.parse(metadata);
@@ -12,7 +12,7 @@ const thread = randomUUID();
 const digest = loadDigest();
 const rulesVersion = digest.version;
 const row = { account: 'claude', owner, thread, name, model, effort, project, rulesVersion, followerCommand: 'claude',
-  runId: randomUUID(), cwd: process.cwd() };
+  runId: randomUUID(), cwd: process.cwd(), launcher: launcherIdentity(owner) };
 // Publish identity before Claude's SessionStart hook can run.
 if (owner) saveWorkerContext(row);
 const prompt = args.pop();

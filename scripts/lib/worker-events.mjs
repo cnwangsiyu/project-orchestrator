@@ -114,7 +114,7 @@ const prepareTransaction = (ack, rows) => ({ ...nextAck(ack, []), transaction: {
 export const launcherIdentity = (override, env = process.env, cwd = process.cwd()) => {
   const sessionId = resolveOwner(override, env);
   const jobId = typeof env.CLAUDE_JOB_DIR === 'string' ? path.basename(env.CLAUDE_JOB_DIR) : null;
-  return { sessionId, jobId, cwd, env: Object.fromEntries(['CLAUDE_SESSION_ID', 'CLAUDE_JOB_DIR', 'CLAUDECODE', 'CLAUDE_CODE_TASK_ID']
+  return { sessionId, jobId, cwd, env: Object.fromEntries(['CLAUDE_SESSION_ID', 'CLAUDE_JOB_DIR', 'CLAUDECODE', 'CLAUDE_CODE_TASK_ID', 'ORCHESTRATOR_LAUNCH_ID']
     .filter((key) => typeof env[key] === 'string').map((key) => [key, env[key]])) };
 };
 export const resolveOwner = (override, env = process.env) => {

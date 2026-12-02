@@ -1,0 +1,16 @@
+#!/bin/sh
+# Match res on hosts that have nvm installed but have not sourced it.
+if ! command -v node >/dev/null 2>&1; then
+  launch_node_dir=$(
+    for launch_bin in "$HOME"/.nvm/versions/node/*/bin; do
+      [ ! -x "$launch_bin/node" ] || printf '%s\n' "$launch_bin"
+    done | sort -V | tail -n 1
+  )
+  if [ -z "$launch_node_dir" ]; then
+    printf '%s\n' 'launch: node is missing from PATH and nvm' >&2
+    exit 127
+  fi
+  PATH="$launch_node_dir:$PATH"
+  export PATH
+fi
+exec node "$(dirname "$0")/launch.mjs" "$@"

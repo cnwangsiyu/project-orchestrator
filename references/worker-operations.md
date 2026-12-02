@@ -29,8 +29,35 @@ Pass project/name/cwd/task-dir/owner and task facts so the command is executable
 Browser and ui-browser routes require `--browser-origins <comma list>` (`--origins`
 is an alias); computer-use accepts `--computer-use-apps <bundle IDs>` (`--apps`
 is an alias). These scope flags survive the worker launch and saved route args.
-Dry output is only a preview; route again without `--dry` before launching. Preserve the printed `run-tracked.sh` wrapper.
-Launch through a tracked background tool (`run_in_background`), never detach with inner `&`.
+Arm `node scripts/codex-worker.mjs watch --owner "$ORCHESTRATOR_OWNER"` through a
+harness-tracked background task (`run_in_background`). Use the same owner for routing and watch.
+
+For one task, use the detached launcher from the skill directory with the normal route flags.
+
+```bash
+scripts/launch --route implement --impact service --project "$project" \
+  --name "$task" --cwd "$workspace" --task-dir "$task_dir" --owner "$ORCHESTRATOR_OWNER"
+```
+
+For a batch, save each live `route.mjs CATEGORY ... --json` result as its task directory's
+`route.out`, then pass all the prepared directories to the launcher.
+
+```bash
+scripts/launch "$first_task_dir" "$second_task_dir" "$third_task_dir"
+```
+
+Each task launches independently. The launcher saves the routed command in `launch.sh` and
+appends diagnostics to `launch.log`. It prints `LAUNCH` with the detached supervisor PID and
+`THREAD` when worker events identify a hub thread within 30 seconds. After startup, check board
+and `codex-worker mine` for outcomes, including threads that take longer to appear. On
+restart, re-arm the watch for the same owner and reconcile those records. The launcher
+protects a task directory against a second launch while an earlier attempt may still be active.
+Use `--relaunch` only after checking the existing worker and its output paths. This override
+can start another attempt against the same outputs. Use separately routed task directories
+for independent reviewer seats.
+
+Dry output is a preview. For a manual harness-tracked launch, use the live route's
+printed `launch:` command, keeping its wrappers and arguments intact.
 
 For Claude-in-Chrome, the launcher starts `node scripts/browser-identity.mjs serve --once` on the
 target machine and gives the URL/expected token to the worker. It proves the machine in a new tab
@@ -57,9 +84,10 @@ notes into briefs. Lean output retains model/effort/account, why, actionable not
 saved launch context. [Rules enforcement](rules-enforcement.md) documents audit limits and provenance.
 
 Subscribe to Claude idle notifications with `SendMessage(to=<worker>, message="", notify_when_idle=true)`;
-renew while the task stays open. For Codex/TRAE, attach the printed start/turn/wait follower. Reconcile
-after an orchestrator restart because its own background followers were lost. An armed owner-scoped
-`codex-worker watch` covers untracked workers and pending asks/risk notes; re-arm after wakes and handle
+renew while the task stays open. For Codex/TRAE, reconcile worker events after an
+orchestrator restart. Detached followers remain attached. Reattach a start/turn/wait follower
+only when the prior follower is gone and the hub evidence calls for it. An armed owner-scoped
+`codex-worker watch` covers detached workers and pending asks/risk notes; re-arm after wakes and handle
 finished workers first. Info/progress notes do not wake, risk/scope/ask do; default debounce is 45 s.
 Use [worker inbox](worker-inbox.md) for identity, `mine`, reply and durable recovery.
 

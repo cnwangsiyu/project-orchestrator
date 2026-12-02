@@ -54,8 +54,11 @@ build, device or user answer, dispatch every other ready independent task. A pen
 blocks only its dependants. Company accounts have no concurrency cap; TRAE queueing is not a
 reason to lower our concurrency (user, 2026-11-11).
 
-**Wake on notifications.** Launch every worker as a harness-tracked background task
-(`run_in_background`, never inner `&`), or cover it with an armed owner-scoped `codex-worker watch`.
+**Launch and wake on notifications.** Arm the owner-scoped `codex-worker watch` as a tracked
+background task, then dispatch ready routes with `scripts/launch`. Pass several prepared task
+directories to launch them concurrently. The launcher and worker survive a caller restart.
+Use harness-tracked background tasks for manual launches and follow-up turns. See
+[launch commands](references/worker-operations.md#identity-launch-and-follow).
 Handle finished workers first and answer pending asks promptly. Info/progress notes wait for a
 natural wake; risk/scope notes and asks wake. Watch debounces for 45 seconds. Re-arm for asks/risk
 or workers without verified live tracked start/turn followers. End the turn when covered; use

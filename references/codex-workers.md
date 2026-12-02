@@ -36,7 +36,9 @@ After the first notice, the follower revalidates a faster company option, the so
 
 If a personal-quota gate finds a current approval for the same account, task and project with different route arguments, the router prints the closest approval ID, the argument differences and a corrected `approval.mjs add` command. Use it only when the underlying user decision covers those arguments. New TTADK routes preserve a daily reserve equal to the larger of 5% of the daily limit or the median cumulative input of finished same-category runs from the last 14 days. With fresh usage below the reserve, the router looks for company capacity and then applies the standing fallback policy. This admission check leaves running turns alone.
 
-- **Launch** from the worker's workspace as a harness background task (Bash with `run_in_background`):
+- **Launch** new routed tasks with [the detached launcher](worker-operations.md#identity-launch-and-follow)
+  and an armed owner watch. For a manual harness-tracked launch from the worker's workspace
+  (Bash with `run_in_background`), use the routed command. The underlying exec shape is:
   `CODEX_HOME=<account home> codex exec -C <workspace> -s <sandbox> -m <model> -c model_reasoning_effort='"<effort>"' --json -o <task dir>/codex-last.md "<one line pointing at the brief>" < /dev/null > <task dir>/codex.jsonl 2>&1`
   - `CODEX_HOME` picks the account (see Several Codex accounts); without it the run spends `main`.
   - Never launch it with a trailing `&` inside a normal Bash call. That run gives no exit notification, so a failure goes unnoticed. In one case a usage-limit stop sat unseen until the user asked.
