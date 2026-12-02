@@ -595,18 +595,20 @@ worktree changes and garbage collection. No remote Git login is needed.
 Temporary export alternates use canonical absolute paths. Recursive module
 exports also include their ancestor repositories' object directories: locally
 assembled module stores can have missing blobs that exist in a superproject's
-packed objects. This fallback changes staging only, not source alternates,
-refs or configuration, and exports only the selected commit's reachable graph.
-It does not fetch missing source objects or consult unrelated repositories.
-An object missing from all these stores remains a bundle failure.
+packed objects. This fallback adds those stores to staging and exports only
+the selected commit's reachable graph. Source alternates, refs and
+configuration stay untouched.
 
 Before staging alternates, the runner detects partial-clone markers in the source
 and in Git's recursively resolved alternate stores (`remote.*.promisor`,
 `extensions.partialClone`, or `.promisor` packs). For a partial donor it checks
 `rev-list --objects --missing=print <pin>` with lazy fetching and network
-protocols disabled. Missing pinned objects stop preparation before scanning or
-borrowing; the source's refs, configuration and objects stay untouched. Use a
-task-owned full clone/borrower to hydrate and recheck the pin before retrying.
+protocols disabled. If a submodule pin is incomplete, the main mini fetches the
+pin without a filter from the local submodule checkout's origin into a
+temporary bare repository. It checks that repository offline before using its
+objects for the scan and bundle. The source's refs, configuration and objects
+stay untouched. If hydration fails, use a task-owned full clone/borrower to
+hydrate and recheck the pin before retrying.
 Submodule reference stores also require a complete pinned graph before cloning.
 The bundle repro helper applies the same guard, and remote worktree preparation
 checks its bare donor before modifying or creating a checkout.

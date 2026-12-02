@@ -1729,6 +1729,12 @@ async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
 
 const offlineGitEnv = env => ({ ...env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0' });
 
+function withObjectAlternates(env, dirs) {
+  if (!dirs.length) return env;
+  return { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES:
+    [env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...dirs.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) };
+}
+
 async function partialObjectStores(repo, state, env) {
   const query = args => execute('git', args, { state, env: offlineGitEnv(env) });
   const markerArgs = ['config', '--local', '--no-includes', '--name-only', '--get-regexp', '^(remote\\..*\\.promisor|extensions\\.partialclone)$'];
@@ -1783,6 +1789,45 @@ async function assertCompleteHistory(repo, commit, state, env) {
   }
 }
 
+async function hydrateSubmodulePin(repo, commit, temp, state, env) {
+  // Resolve the checkout's normal remote without copying its config into the
+  // borrower. An explicit, unfiltered fetch into an empty store also works
+  // when the server will not serve individual missing blob IDs.
+  const local = args => execute('git', ['-C', repo, ...args], { state, env });
+  const origin = await local(['remote', 'get-url', 'origin']);
+  const url = origin.stdout.trim();
+  if (origin.code || !url || /[\r\n]/.test(url)) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+    let parsed;
+    try { parsed = new URL(url); } catch { return null; }
+    if (parsed.password || (parsed.protocol !== 'ssh:' && parsed.username) || parsed.search || parsed.hash) return null;
+  }
+  const source = /^[^/]+:/.test(url) ? url : path.resolve(repo, url);
+  const localVars = await local(['rev-parse', '--local-env-vars']);
+  if (localVars.code) return null;
+  const isolated = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
+  for (const name of localVars.stdout.trim().split('\n')) delete isolated[name];
+  const allowed = ['file', 'ssh', 'https', 'http', 'git'].filter(protocol =>
+    process.env.GIT_ALLOW_PROTOCOL === undefined || process.env.GIT_ALLOW_PROTOCOL.split(':').includes(protocol));
+  isolated.GIT_ALLOW_PROTOCOL = allowed.join(':');
+
+  const borrower = path.join(temp, 'hydrated.git');
+  const init = await execute('git', ['init', '--bare', '--template=',
+    '--object-format=' + (commit.length === 64 ? 'sha256' : 'sha1'), borrower],
+    { state, env: offlineGitEnv(isolated) });
+  if (init.code) return null;
+  const fetch = await execute('git', ['--git-dir', borrower, 'fetch', '--no-filter', '--no-tags',
+    '--no-recurse-submodules', '--no-auto-maintenance', '--no-write-fetch-head', '--', source, commit],
+    { state, env: isolated, timeout: 300000 });
+  if (fetch.code) {
+    if (/authentication failed|permission denied \(publickey|could not read (username|password)|http.*(?:401|403)/i.test(fetch.stderr))
+      throw Error('BLOCKED: Git authentication failed while hydrating the pinned submodule on the main mini.');
+    return null;
+  }
+  const graph = await missingObjects(borrower, commit, state, isolated);
+  return graph.code || graph.missing ? null : path.join(borrower, 'objects');
+}
+
 export async function squashSnapshotCommit(exportRepo, sourceCommit, tree, state, runner) {
   const identity = { ...process.env,
     GIT_AUTHOR_NAME: runner, GIT_AUTHOR_EMAIL: runner + '@invalid', GIT_AUTHOR_DATE: '@0 +0000',
@@ -1793,12 +1838,14 @@ export async function squashSnapshotCommit(exportRepo, sourceCommit, tree, state
 }
 
 export async function snapshot(opts, temp, state, ancestors = new Set(), parentObjects = []) {
-  const gitEnv = offlineGitEnv({ ...process.env, ...(parentObjects.length ? { GIT_ALTERNATE_OBJECT_DIRECTORIES:
-    [process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...parentObjects.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) } : {}) });
+  const pinnedSubmodule = ancestors.size > 0 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.ref);
+  let scanAlternates = parentObjects;
+  let gitEnv = offlineGitEnv(withObjectAlternates(process.env, scanAlternates));
   const git = async args => checked(await execute('git', ['-C', opts.repo, ...args], { state, rawCapture: true, env: gitEnv }), 'git snapshot');
   const top = (await git(['rev-parse', '--show-toplevel'])).trim();
   if (fs.realpathSync(top) !== opts.repo) throw Error('--repo must be the repository root');
-  const commit = (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
+  const commit = pinnedSubmodule ? opts.ref
+    : (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
   const shallow = (await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
   if (shallow && ancestors.size) {
     throw Error(`shallow submodule at ${JSON.stringify(opts.repo)}. On the main mini, complete its history with: git -C ${quote(opts.repo)} fetch --unshallow`);
@@ -1822,8 +1869,19 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
       throw error;
     }
   } else if (partial.source || partial.donor) {
-    await assertCompleteHistory(opts.repo, commit, state, gitEnv);
+    try {
+      await assertCompleteHistory(opts.repo, commit, state, gitEnv);
+    } catch (error) {
+      if (!pinnedSubmodule || opts.mini2Source || state.cancel) throw error;
+      const hydrated = await hydrateSubmodulePin(opts.repo, commit, temp, state, gitEnv);
+      if (!hydrated) throw error;
+      scanAlternates = [...parentObjects, hydrated];
+      gitEnv = offlineGitEnv(withObjectAlternates(process.env, scanAlternates));
+      await assertCompleteHistory(opts.repo, commit, state, gitEnv);
+    }
   }
+  if (pinnedSubmodule && (await git(['rev-parse', '--verify', commit + '^{commit}'])).trim() !== commit)
+    throw Error('submodule pin is not a commit: ' + commit);
   const storeKey = await storeIdentity(opts.repo, opts.project, state, opts.identityOrigin);
   if (ancestors.has(storeKey + commit)) throw Error('recursive submodule cycle');
   opts.project ||= storeKey;
@@ -1863,7 +1921,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const exportRepo = path.join(temp, 'export.git');
   checked(await execute('git', ['init', '--bare', exportRepo], { state }), 'bundle staging repository');
   const objects = fs.realpathSync((await git(['rev-parse', '--path-format=absolute', '--git-path', 'objects'])).trim());
-  const objectDirs = [...new Set([objects, ...parentObjects])];
+  const objectDirs = [...new Set([objects, ...scanAlternates])];
   // Some locally assembled module stores borrow blobs from their superproject.
   // Make that fallback explicit in staging, never by repairing the source store.
   fs.writeFileSync(path.join(exportRepo, 'objects/info/alternates'), `${objectDirs.join('\n')}\n`);
@@ -1920,7 +1978,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   }
   return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
     anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
-    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, parentObjects, mini2Source: opts.mini2Source };
+    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source };
 }
 
 function bundleDiagnostics(snapshot, args) {
@@ -1965,8 +2023,7 @@ export async function makeBundle(snapshot, known, state) {
   plans.push([]);
   for (const exclusions of plans) {
     if (snapshot.scanId) {
-      const scanEnv = snapshot.parentObjects?.length ? { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES:
-        [process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES, ...snapshot.parentObjects.map(dir => JSON.stringify(dir))].filter(Boolean).join(path.delimiter) } : process.env;
+      const scanEnv = withObjectAlternates(process.env, snapshot.scanAlternates || []);
       const shipped = snapshot.snapshotCommit ? { ...snapshot, sourceRepo: snapshot.exportRepo } : snapshot;
       await scanTransfer(shipped, 'history', exclusions.map(oid => oid.slice(1)), state,
         snapshot.snapshotCommit ? offlineGitEnv(scanEnv) : scanEnv);

@@ -2558,6 +2558,39 @@ async function shallowSnapshotSubmoduleScenarios() {
   assert.ok(refused.stderr.includes(`git -C '${shallowModule}' fetch --unshallow`));
   assert.equal(f.events().length, before, 'shallow submodule is refused before remote operations');
   console.log('PASS shallow superproject snapshots preserve complete submodule history and diagnose shallow submodules');
+
+  git(module, 'config', 'uploadpack.allowFilter', 'true');
+  f.repo = path.join(f.dir, 'partial-module');
+  git(full, 'clone', '--depth', '1', url, f.repo);
+  const donor = path.join(f.repo, 'engine');
+  const moduleUrl = new URL('file://' + module).href;
+  git(f.repo, 'clone', '--no-checkout', '--filter=blob:none', moduleUrl, donor);
+  const inventory = () => ({
+    config: fs.readFileSync(path.join(donor, '.git/config'), 'utf8'),
+    refs: git(donor, 'show-ref'),
+    packs: fs.readdirSync(path.join(donor, '.git/objects/pack')).sort(),
+    missing: git(donor, '-c', 'protocol.allow=never', 'rev-list', '--objects', '--missing=print', pin)
+      .split('\n').filter(line => line.startsWith('?')),
+  });
+  git(donor, 'remote', 'set-url', 'origin', path.join(f.dir, 'unavailable.git'));
+  const unreachable = inventory();
+  assert.ok(unreachable.missing.length > 0, 'fixture must be a genuinely incomplete promisor donor');
+  const beforeHydration = f.events().length;
+  const hydrationFailed = await run(f, ['--ref', 'HEAD', '--submodules']);
+  assert.equal(hydrationFailed.code, 1);
+  assert.match(hydrationFailed.stderr, /partial clone donor has incomplete pinned objects.*Hydrate a task-owned full clone\/borrower/);
+  assert.equal(f.events().length, beforeHydration, 'failed hydration is refused before any devbox operation');
+  assert.deepEqual(inventory(), unreachable);
+
+  git(donor, 'remote', 'set-url', 'origin', moduleUrl);
+  const incomplete = inventory();
+  const hydrated = await run(f, ['--ref', 'HEAD', '--submodules'],
+    `test "$(git -C engine rev-parse HEAD)" = ${pin} && grep -qx 'engine version' engine/source.txt`
+    + ` && test "$(git -C engine show ${moduleParent}:source.txt)" = first`);
+  ok(hydrated);
+  assert.deepEqual(inventory(), incomplete, 'hydration leaves source refs, config, packs and missing objects unchanged');
+  returned(f);
+  console.log('PASS incomplete pinned submodule hydrates before transfer and preserves history; failed hydration retains the refusal');
 }
 
 try { await scenarios(); } finally { fs.rmSync(temp, { recursive: true, force: true }); }
