@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { maskLogText } from '../lib/nightly-audit.mjs';
@@ -15,6 +16,9 @@ export const projects = Object.fromEntries(Object.entries(projectSettings).map((
 const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
 const exec = promisify(execFile);
+const sharedDirectory = () => process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
+const hubAccounts = ['ttadk', 'trae', 'main', 'b'];
+const QUOTA_REFRESH_TIMEOUT = 5 * 60_000;
 export const pools = ['devbox-cn', 'devbox-cn-light', 'local', 'local-light', 'local-build', 'mini2'];
 export const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const boardError = (message) => Object.assign(new Error(message), { boardMessage: message });
@@ -48,8 +52,8 @@ export function sanitize(text) {
 
 // Run only fixed read commands. Capture stderr without publishing it; many
 // status diagnostics contain machine addresses or local filesystem paths.
-async function run(command, args, signal) {
-  const { stdout } = await exec(command, args, { signal, timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
+async function run(command, args, signal, timeout = 10_000) {
+  const { stdout } = await exec(command, args, { signal, timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
   return stdout;
 }
 async function jsonFile(file, signal, { optional = false } = {}) {
@@ -99,13 +103,11 @@ export function parseWorkers(data) {
 export function parseQuota(data, fallback = false, now = Date.now()) {
   record(data, '额度');
   const account = (name) => data.codexAccounts?.find((a) => a.name === name);
-  const main = fallback ? account('main') : data.codex?.find((a) => a.name === 'main');
   const trae = fallback ? account('trae') : data.trae;
   const ttadk = fallback ? account('ttadk') : data.ttadk;
   const weekly = (list) => (list ?? []).filter((w) => !w.scoped && w.windowMins >= 7 * 24 * 60)
     .sort((a, b) => b.windowMins - a.windowMins)[0];
-  const mainWeek = fallback ? weekly(main?.windows) : main?.week;
-  const claudeWeek = fallback ? weekly(data.claude) : data.claude?.week;
+  const fiveHour = (list) => list?.find((w) => !w.scoped && w.windowMins === 300);
   const meter = (id, label, row, extra = {}) => {
     const resetsAt = iso(row?.resetsAt);
     const expired = resetsAt && Date.parse(resetsAt) <= now;
@@ -121,14 +123,59 @@ export function parseQuota(data, fallback = false, now = Date.now()) {
     items.push(meter(`trae-${label}`, `TRAE ${label} 今日高优先级`, { ...bucket,
       percent: number(bucket.used) !== null && bucket.limit > 0 ? 100 * bucket.used / bucket.limit : null }));
   }
-  items.push(meter('main', '个人 main 本周', { ...mainWeek, percent: mainWeek?.used }, { resetCards: number(main?.resets?.count) }));
-  items.push(meter('claude', 'Claude 本周', { ...claudeWeek, percent: claudeWeek?.used }));
-  if (items.every((row) => row.percent === null && !row.resetsAt) && !data.hubs?.length) throw boardError('没有可读的额度数据');
-  const hubs = ['ttadk', 'trae', 'main', 'b'].map((name) => {
-    const state = fallback ? account(name)?.healthState : data.hubs?.find((h) => h.account === name)?.state;
+  const windowMeter = (id, label, window, extra) => meter(id, label, { ...window, percent: window?.used }, extra);
+  for (const name of ['main', 'b']) {
+    const personal = fallback ? account(name) : data.codex?.find((a) => a.name === name);
+    const cards = { resetCards: number(personal?.resets?.count) };
+    items.push(windowMeter(`${name}-5h`, `个人 ${name} 5小时`, fiveHour(personal?.windows), cards),
+      windowMeter(name, `个人 ${name} 本周`, fallback ? weekly(personal?.windows) : personal?.week, cards));
+  }
+  const claudeWindows = fallback ? data.claude : data.claude?.windows;
+  const claude5h = fiveHour(claudeWindows);
+  if (claude5h) items.push(windowMeter('claude-5h', 'Claude 5小时', claude5h));
+  items.push(windowMeter('claude', 'Claude 本周', fallback ? weekly(claudeWindows) : data.claude?.week));
+  const hubs = hubAccounts.map((name) => {
+    const cached = account(name);
+    const state = fallback ? cached?.live === true ? (cached.hubBroken ? 'degraded' : 'up') : cached?.live === false ? 'down' : null
+      : data.hubs?.find((h) => h.account === name)?.state;
+    if (state === 'slow-probe') return { name, state: 'degraded' };
     return { name, state: ['up', 'down', 'degraded'].includes(state) ? state : 'unknown' };
   });
+  if (items.every((row) => row.percent === null && !row.resetsAt) && hubs.every((hub) => hub.state === 'unknown'))
+    throw boardError('没有可读的额度数据');
   return { items, hubs, checkedAt: iso(data.checkedAt), fallback };
+}
+
+export function makeQuotaSource({ shared = sharedDirectory(), command = run, waitMs = 1_000 } = {}) {
+  let pending, lastLive, lastFailed = false;
+  return async (signal, now) => {
+    // A cold read can run through multiple provider timeouts. The collector
+    // only waits briefly for the warm path and never cancels the refresh.
+    const refresh = pending ??= Promise.resolve()
+      .then(() => command(process.execPath, [quotaScript, '--json'], AbortSignal.timeout(QUOTA_REFRESH_TIMEOUT), QUOTA_REFRESH_TIMEOUT))
+      .then(JSON.parse)
+      .then((raw) => {
+        parseQuota(raw, false, now);
+        lastFailed = false;
+        return (lastLive = raw);
+      })
+      .catch(() => { lastFailed = true; return null; })
+      .finally(() => { pending = null; });
+    const wait = new AbortController();
+    const live = await Promise.race([refresh, sleep(waitMs, null, { signal: AbortSignal.any([signal, wait.signal]) })])
+      .finally(() => wait.abort());
+    if (live) return parseQuota(live, false, now);
+
+    let cached;
+    try { cached = parseQuota(await jsonFile(path.join(shared, 'quota.json'), signal), true, now); }
+    catch (error) { if (!lastLive || signal.aborted) throw error; }
+    if (lastLive) {
+      const recent = parseQuota(lastLive, false, now);
+      const sampled = (value) => Date.parse(value.checkedAt) || -Infinity;
+      if (!cached || sampled(recent) >= sampled(cached)) return { ...recent, fallback: lastFailed };
+    }
+    return cached;
+  };
 }
 
 function lease(id, row) {
@@ -381,8 +428,8 @@ async function activityState(shared, rulesFile, signal, now) {
   return events;
 }
 
-export function makeSources({ data, shared = process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'),
-  home = os.homedir(), command = run, labels, now, sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {} }) {
+export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
+  sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }) }) {
   const res = (...args) => command(path.join(shared, 'res'), args.slice(1), args[0]);
   const quota = (signal, ...args) => command(process.execPath, [quotaScript, ...args], signal).then(JSON.parse);
   // Share these subprocesses across sources; each consumer still has its own
@@ -400,12 +447,7 @@ export function makeSources({ data, shared = process.env.RULES_SHARED || path.jo
   })();
   const sources = {
     workers: (signal) => quota(signal, '--running', '--json').then(parseWorkers),
-    quota: async (signal) => {
-      // Keep the live attempt below the source deadline so a cache read still
-      // has time to complete if a hub did not answer.
-      try { return parseQuota(await quota(AbortSignal.any([signal, AbortSignal.timeout(8_500)]), '--json'), false, now); }
-      catch { return parseQuota(await jsonFile(path.join(shared, 'quota.json'), signal), true, now); }
-    },
+    quota: (signal) => quotaSource(signal, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
       .map((row) => row.policy === 'open' ? { ...row, label: deviceNames[row.id] } : { label: '不可用', state: 'unavailable' }),
     audit: async (signal) => {

@@ -76,6 +76,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
 .host small,.q small,.empty{font-size:12px;color:var(--muted);display:block;overflow-wrap:anywhere}
 .host .match,.q .match{color:var(--accent);font-weight:600}
 .notice{font-size:12px;color:var(--warn);margin:0 0 6px;overflow-wrap:anywhere}
+.quota-sample{font-size:12px;color:var(--muted);margin:0 0 6px}
 .events{margin:0;padding:0;list-style:none}.event-hour{margin:8px 0 0}.event-hour h3{font:12px var(--mono);color:var(--muted);margin:0}
 .event-hour ul{list-style:none;margin:0;padding:0}.event-hour li{display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;border-top:1px solid var(--line);padding:5px 0;font-size:12.5px}
 .event-hour time{font:12px var(--mono);color:var(--muted)}.event-hour .bad{color:var(--bad)}.event-hour .warn{color:var(--warn)}
@@ -313,7 +314,8 @@ function renderQuota({ items, hubs }) {
   const lanes = items.map((q) => {
     const label = Number.isFinite(q.percent) ? `${decimal(q.percent)}%` : '—';
     const tone = q.exhausted ? 'bad' : q.expired || q.percent >= 65 ? 'warn' : '';
-    const sub = [q.exhausted ? '用完了' : q.expired ? '已到重置时间，等待新数据' : '', q.id === 'main' ? `只作溢出 · 重置卡 ${q.resetCards ?? '—'} 张` : ''];
+    const sub = [q.exhausted ? '用完了' : q.expired ? '已到重置时间，等待新数据' : '', q.id === 'main' ? '只作溢出' : '',
+      q.resetCards !== undefined ? `重置卡 ${q.resetCards ?? '—'} 张` : ''];
     return el('div', 'q', el('div', 'h', q.label, el('span', '', `${label} · ${time(q.resetsAt, fullClock)}`)), meter(q.percent, q.label, tone), el('small', '', sub.filter(Boolean).join(' · ')));
   });
   if (hubs.length) lanes.push(el('div', 'q', el('small', '', 'Hub：', hubs.map((h) => `${accounts[h.name] ?? h.name} ${h.state === 'up' ? '正常' : h.state === 'down' ? '离线' : h.state === 'degraded' ? '异常' : '未知'}`).join(' · '))));
@@ -357,6 +359,18 @@ function notices(target, ids, extra = '') {
   if (extra) messages.push(extra);
   update($(target), messages, (messages) => messages.map((message) => el('p', 'notice', message)));
 }
+function quotaSample(quota, block) {
+  const cached = quota.fallback === true || block?.stale === true;
+  if (!Number.isFinite(Date.parse(quota.checkedAt))) {
+    if (block?.stale && !block.updatedAt) return { text: `额度：暂无数据（${block.error}）`, warn: true };
+    return cached ? { text: '本地额度缓存 · 采样时间未知', warn: false } : null;
+  }
+  const elapsed = age(quota.checkedAt);
+  const warn = cached && elapsed > 3 * 60_000;
+  const label = warn ? '实时额度未更新，显示本地缓存' : cached ? '本地额度缓存' : '额度采样';
+  const ago = elapsed < 60_000 ? `${Math.floor(elapsed / 1000)} 秒` : duration(elapsed);
+  return { text: `${label} · ${time(quota.checkedAt, fullClock)} · ${ago}前`, warn };
+}
 function render() {
   if (!snapshot) return;
   const { at, tasks, machines, devices, cards, recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], blocks } = snapshot;
@@ -391,7 +405,7 @@ function render() {
   notices('tasksNotice', ['workers', 'notes', 'routes', ...Object.keys(projects).filter((p) => selected === 'all' || selected === p).map((p) => `tasks:${p}`)]);
   notices('machinesNotice', ['audit', 'hostMetrics', 'hostSamples', 'devboxLeases', 'localLeases', ...Object.keys(poolLabels).map((p) => `pool:${p}`)]);
   notices('devicesNotice', ['devices']);
-  notices('quotaNotice', ['quota'], quota.fallback ? '实时额度不可读，显示本地缓存 · ' + time(quota.checkedAt, fullClock) : '');
+  update($('quotaNotice'), quotaSample(quota, blocks.quota), (row) => row ? [el('p', row.warn ? 'notice' : 'quota-sample', row.text)] : []);
   notices('eventsNotice', ['activity', 'quotaHistory', 'releases'], releases.productionMalformed ? `生产发布记录：忽略了 ${releases.productionMalformed} 行格式错误的记录` : '');
 }
 $('tabs').addEventListener('click', (event) => {

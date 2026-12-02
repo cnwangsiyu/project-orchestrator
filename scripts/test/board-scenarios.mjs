@@ -9,6 +9,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
+import { makeQuotaSource, parseQuota } from '../board/sources.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'duty-board-'));
 const data = path.join(root, 'data');
@@ -47,14 +48,23 @@ const registry = [{ slot: 'devbox-cn-66', host: fakeHost, kind: 'remote', policy
   { slot: 'heavy-build-4', host: 'main.local', kind: 'slot', policy: 'open' },
   { slot: 'mini2-exec-1', host: 'mini2.local', kind: 'remote', policy: 'open' }];
 let fault, remote = heldRemote, auditHeld = 2, devboxLink, ttadkUsed = 1000;
+const quotaWindow = (windowMins, used, resetsAt, scoped = false) => ({ windowMins, used, resetsAt, scoped });
+function liveQuota(checkedAt = now) {
+  return { checkedAt, trae: { quota: { daily: { gpt_6_2: { used: 1, limit: 100, resetsAt: reset } } } },
+    ttadk: { usage: { used: ttadkUsed, limit: 1000, resetsAt: reset } },
+    claude: { week: { used: 66, resetsAt: reset }, windows: [quotaWindow(300, 31, reset - 2000)] },
+    codex: [
+      { name: 'main', email: 'private@example.invalid', week: { used: 40, resetsAt: reset }, resets: { count: 3 },
+        windows: [quotaWindow(300, 99, reset, true), quotaWindow(300, 16, reset - 1000)] },
+      { name: 'b', week: { used: 43, resetsAt: reset + 2000 }, resets: { count: 0 }, windows: [quotaWindow(300, 24, reset + 1000)] },
+    ], hubs: [{ account: 'trae', state: 'up' }, { account: 'b', state: 'slow-probe' }] };
+}
 async function command(bin, args, signal) {
   assert.ok(signal instanceof AbortSignal);
   if (bin === process.execPath) {
     if (args.includes('--running')) return JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew] });
     if (fault === 'quota') throw Error('fixture: quota unavailable');
-    return JSON.stringify({ checkedAt: now, trae: { quota: { daily: { gpt_6_2: { used: 1, limit: 100, resetsAt: reset } } } },
-      ttadk: { usage: { used: ttadkUsed, limit: 1000, resetsAt: reset } }, claude: { week: { used: 66, resetsAt: reset } },
-      codex: [{ name: 'main', email: 'private@example.invalid', week: { used: 40, resetsAt: reset }, resets: { count: 3 } }], hubs: [{ account: 'trae', state: 'up' }] });
+    return JSON.stringify(liveQuota());
   }
   switch (args.join(' ')) {
     case 'status --json': throw Object.assign(new Error('unsupported'), { stderr: "res: unknown resource '--json'" });
@@ -204,7 +214,15 @@ try {
   assert.ok(first.events.some((row) => row.text === '提出待确认事项：确认出包'));
   assert.ok(first.events.some((row) => row.text === 'TTADK 今日 额度用完'));
   assert.equal(first.quota.items.find((q) => q.id === 'ttadk').exhausted, true);
-  assert.equal(first.quota.items.find((q) => q.id === 'main').resetCards, 3);
+  const quotaRows = (quota) => quota.items.slice(2).map((q) => [q.id, q.label, q.percent, q.resetsAt, q.resetCards]);
+  const at = (ms) => new Date(ms).toISOString();
+  assert.deepEqual(first.quota.items.slice(0, 2).map((q) => q.id), ['ttadk', 'trae-gpt-6.2-sol']);
+  assert.deepEqual(quotaRows(first.quota), [
+    ['main-5h', '个人 main 5小时', 16, at(reset - 1000), 3], ['main', '个人 main 本周', 40, at(reset), 3],
+    ['b-5h', '个人 b 5小时', 24, at(reset + 1000), 0], ['b', '个人 b 本周', 43, at(reset + 2000), 0],
+    ['claude-5h', 'Claude 5小时', 31, at(reset - 2000), undefined], ['claude', 'Claude 本周', 66, at(reset), undefined],
+  ]);
+  assert.equal(first.quota.hubs.find((hub) => hub.name === 'b').state, 'degraded');
 
   // A loop-mode collector calls collect() repeatedly in one process. Capacity
   // results and host aliases must be rebuilt for every call, not merged with a
@@ -327,13 +345,57 @@ try {
   const third = await collect({ ...options, now: now + 100_000, timeout: 180 });
   assert.equal(third.blocks[pool].since, second.at);
   fault = 'quota';
-  await fs.writeFile(path.join(shared, 'quota.json'), JSON.stringify({ checkedAt: now, codexAccounts: [
-    { name: 'main', windows: [{ windowMins: 10080, used: 21, resetsAt: reset }], resets: { count: 2 } }],
-    claude: [{ windowMins: 10080, used: 33, resetsAt: reset }] }));
+  const quotaFile = path.join(shared, 'quota.json');
+  const diskQuota = { checkedAt: now, codexAccounts: [
+    { name: 'ttadk', live: true, usage: { used: 4, limit: 1000, resetsAt: reset } },
+    { name: 'trae', live: true, healthState: 'UNKNOWN', quota: liveQuota().trae.quota },
+    { name: 'main', live: true, windows: [quotaWindow(10080, 21, reset), quotaWindow(300, 11, reset - 1000)], resets: { count: 2 } },
+    { name: 'b', live: false, windows: [quotaWindow(10080, 22, reset + 4000), quotaWindow(300, 12, reset + 3000)], resets: { count: 4 } },
+  ], claude: [quotaWindow(300, 13, reset - 3000), quotaWindow(10080, 33, reset), quotaWindow(10080, 99, reset, true)] };
+  await fs.writeFile(quotaFile, JSON.stringify(diskQuota));
   const fallback = await collect({ ...options, now: now + 130_000 });
   assert.equal(fallback.quota.fallback, true);
-  assert.equal(fallback.quota.items.find((q) => q.id === 'main').percent, 21);
+  assert.equal(fallback.quota.checkedAt, at(now));
+  assert.deepEqual(fallback.quota.hubs.map(({ name, state }) => [name, state]), [['ttadk', 'up'], ['trae', 'up'], ['main', 'up'], ['b', 'down']]);
+  assert.deepEqual(quotaRows(fallback.quota), [
+    ['main-5h', '个人 main 5小时', 11, at(reset - 1000), 2], ['main', '个人 main 本周', 21, at(reset), 2],
+    ['b-5h', '个人 b 5小时', 12, at(reset + 3000), 4], ['b', '个人 b 本周', 22, at(reset + 4000), 4],
+    ['claude-5h', 'Claude 5小时', 13, at(reset - 3000), undefined], ['claude', 'Claude 本周', 33, at(reset), undefined],
+  ]);
+  assert.ok(!parseQuota({ ...diskQuota, claude: diskQuota.claude.slice(1) }, true, now).items.some((q) => q.id === 'claude-5h'));
   assert.equal(fallback.blocks[pool].stale, false);
+
+  // Keep a slow read pending across several snapshots without using wall-clock sleep for the child.
+  let calls = 0, refreshSignal, finishRefresh, failRefresh;
+  const quotaSource = makeQuotaSource({ shared, waitMs: 5, command: (_bin, _args, signal) => {
+    refreshSignal = signal;
+    if (++calls === 1) return new Promise((resolve) => { finishRefresh = resolve; });
+    if (calls === 2) return new Promise((_, reject) => { failRefresh = reject; });
+    throw Error('fixture: later refresh failed');
+  } });
+  const cancelled = new AbortController();
+  const waiting = quotaSource(cancelled.signal, now);
+  cancelled.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  const during = await collect({ ...options, quotaSource, now: now + 140_000 });
+  const stillDuring = await collect({ ...options, quotaSource, now: now + 150_000 });
+  assert.deepEqual(during.quota, fallback.quota);
+  assert.deepEqual(stillDuring.quota, fallback.quota);
+  assert.equal(calls, 1);
+  assert.equal(refreshSignal.aborted, false, 'neither cancellation nor fallback aborts the live read');
+  finishRefresh(JSON.stringify(liveQuota(now + 155_000)));
+  const completed = await collect({ ...options, quotaSource, now: now + 160_000 });
+  assert.equal(calls, 2);
+  assert.equal(completed.quota.fallback, false);
+  assert.equal(completed.quota.checkedAt, at(now + 155_000));
+  failRefresh(Error('fixture: second refresh failed'));
+  const held = await collect({ ...options, quotaSource, now: now + 170_000 });
+  assert.deepEqual(held.quota, { ...completed.quota, fallback: true });
+  await fs.writeFile(quotaFile, JSON.stringify({ ...diskQuota, checkedAt: now + 171_000 }));
+  const newerDisk = await collect({ ...options, quotaSource, now: now + 175_000 });
+  assert.deepEqual(newerDisk.quota, { ...fallback.quota, checkedAt: at(now + 171_000) });
+  await fs.writeFile(quotaFile, JSON.stringify(diskQuota));
+  const latest = await collect({ ...options, now: now + 176_000 });
 
   const tokenFile = path.join(root, 'fixture-access');
   const access = randomBytes(16).toString('hex');
@@ -374,7 +436,7 @@ try {
     assert.equal((await request(url, { cookie })).status, 404);
   }
   const result = await request('/snapshot.json', { cookie });
-  assert.deepEqual(JSON.parse(result.body), JSON.parse(JSON.stringify(fallback)));
+  assert.deepEqual(JSON.parse(result.body), JSON.parse(JSON.stringify(latest)));
   const head = await request('/snapshot.json', { cookie, method: 'HEAD' });
   assert.equal(head.body, ''); assert.equal(head.headers['content-length'], result.headers['content-length']);
   const page = await request('/', { cookie });
@@ -401,6 +463,19 @@ try {
   assert.match(page.body, /申请时计算/);
   assert.match(page.body, /持有者未知/);
   assert.match(page.body, /需要登录（Kerberos 票据过期）/);
+  const [, script] = /<script>([\s\S]*?)<\/script>/.exec(page.body);
+  const context = vm.createContext({ checkedAt: fallback.quota.checkedAt });
+  vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  const sampleAt = (elapsed, cached = true) => {
+    context.at = at(now + elapsed);
+    context.cached = cached;
+    return vm.runInContext('snapshot = { at }; historyTarget = at; quotaSample({ checkedAt, fallback: cached })', context);
+  };
+  assert.match(sampleAt(40_000).text, /^本地额度缓存 · .+ · 40 秒前$/);
+  assert.equal(sampleAt(3 * 60_000).warn, false);
+  assert.equal(sampleAt(3 * 60_000 + 1).warn, true);
+  assert.match(sampleAt(25 * 60_000).text, /^实时额度未更新，显示本地缓存 · .+ · 25 分前$/);
+  assert.equal(sampleAt(25 * 60_000, false).warn, false);
   execFileSync('python3', ['-c', `
 from html.parser import HTMLParser
 import sys

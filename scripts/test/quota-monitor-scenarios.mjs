@@ -74,12 +74,14 @@ try {
 
   fs.copyFileSync(path.join(scripts, 'quota.mjs'), path.join(skill, 'scripts/quota.mjs'));
   const stale = { label: 'week', used: 10, windowMins: 10080, resetsAt: Date.now() + 86400000 };
-  fs.writeFileSync(profiles, JSON.stringify({ main: { home: path.join(tmp, 'account'), hub, windows: [stale], seenAt: Date.now() - 2 * 86400000 } }));
-  fs.writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), claude: [], codexAccounts: [{ name: 'main', live: false, windows: [stale] }], errors: {}, history: {} }));
+  const fiveHour = { label: '5h', used: 17, windowMins: 300, resetsAt: Date.now() + 3600000, scoped: false };
+  fs.writeFileSync(profiles, JSON.stringify({ main: { home: path.join(tmp, 'account'), hub, windows: [fiveHour, stale], seenAt: Date.now() - 2 * 86400000 } }));
+  fs.writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), claude: [], codexAccounts: [{ name: 'main', live: false, windows: [fiveHour, stale] }], errors: {}, history: {} }));
   const liveEvent = { id: 'active', runId: 'active', event: 'running', t: Date.now(), account: 'main', thread: 'active-thread', pid: process.pid, owner: 'quota-owner', model: 'fixture-model' };
   fs.writeFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify(liveEvent) + '\n');
   const panel = JSON.parse((await promisify(execFile)(process.execPath, [path.join(skill, 'scripts/quota.mjs'), '--json'], { env: { ...env, USAGE_FAIL: '1' }, encoding: 'utf8' })).stdout);
   assert.equal(panel.hubs[0].state, 'up'); assert.equal(panel.codex[0].live, true); assert.equal(panel.codex[0].usageLive, false);
+  assert.deepEqual(panel.codex[0].windows, [fiveHour, stale]);
   assert.equal(panel.running.byAccount.main.length, 1);
   assert.equal(typeof panel.browserReadiness.main.ready,'boolean');
   assert.match(panel.browserReadiness.main.why,/main browser runtime/);

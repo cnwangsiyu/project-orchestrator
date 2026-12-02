@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
+import { makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 
 const DAY = 86_400_000;
@@ -259,11 +259,11 @@ async function pruneHistory(dir, now) {
 }
 
 export async function collect({ data = defaultData, now = Date.now(), timeout = 10_000, command, shared, home,
-  labels, sampleFile, sourcePaths, prune = true } = {}) {
+  labels, sampleFile, sourcePaths, quotaSource, prune = true } = {}) {
   const at = new Date(now).toISOString();
   labels ??= JSON.parse(await fs.readFile(hostMap, 'utf8'));
   const before = await readPrevious(data);
-  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths });
+  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths, quotaSource });
   const fetch = (id, workers) => block(id, sources[id], before.blocks?.[id], at, timeout, workers);
   const independent = Object.keys(sources).filter((id) => !['routes', 'notes'].includes(id) && !id.startsWith('tasks:'));
   const pending = Object.fromEntries(independent.map((id) => [id, fetch(id)]));
@@ -287,12 +287,13 @@ async function main() {
   const { values } = parseArgs({ options: { data: { type: 'string' }, loop: { type: 'string' } } });
   const interval = values.loop === undefined ? 0 : Number(values.loop) * 1000;
   if (values.loop !== undefined && (!Number.isFinite(interval) || interval < 1000)) throw new Error('invalid interval');
+  const quotaSource = makeQuotaSource();
   let prunedAt = -Infinity;
   do {
     const started = Date.now();
     const prune = started - prunedAt >= HOUR;
     try {
-      await collect({ data: values.data, now: started, prune });
+      await collect({ data: values.data, now: started, prune, quotaSource });
       if (prune) prunedAt = started;
     } catch {
       console.error('board collector: could not publish snapshot or maintain history');
