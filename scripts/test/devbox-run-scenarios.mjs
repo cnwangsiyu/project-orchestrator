@@ -2565,32 +2565,46 @@ async function shallowSnapshotSubmoduleScenarios() {
   const donor = path.join(f.repo, 'engine');
   const moduleUrl = new URL('file://' + module).href;
   git(f.repo, 'clone', '--no-checkout', '--filter=blob:none', moduleUrl, donor);
-  const inventory = () => ({
-    config: fs.readFileSync(path.join(donor, '.git/config'), 'utf8'),
-    refs: git(donor, 'show-ref'),
-    packs: fs.readdirSync(path.join(donor, '.git/objects/pack')).sort(),
-    missing: git(donor, '-c', 'protocol.allow=never', 'rev-list', '--objects', '--missing=print', pin)
+  const localOrigin = path.join(f.dir, 'partial-origin.git');
+  git(f.repo, 'clone', '--bare', '--filter=blob:none', '--origin', 'upstream', moduleUrl, localOrigin);
+  git(donor, 'remote', 'set-url', 'origin', '../../partial-origin.git');
+  const inventory = (repo, gitDir) => ({
+    config: fs.readFileSync(path.join(gitDir, 'config'), 'utf8'),
+    refs: git(repo, 'show-ref'),
+    packs: fs.readdirSync(path.join(gitDir, 'objects/pack')).sort(),
+    missing: git(repo, '-c', 'protocol.allow=never', 'rev-list', '--objects', '--missing=print', pin)
       .split('\n').filter(line => line.startsWith('?')),
   });
-  git(donor, 'remote', 'set-url', 'origin', path.join(f.dir, 'unavailable.git'));
-  const unreachable = inventory();
-  assert.ok(unreachable.missing.length > 0, 'fixture must be a genuinely incomplete promisor donor');
-  const beforeHydration = f.events().length;
-  const hydrationFailed = await run(f, ['--ref', 'HEAD', '--submodules']);
-  assert.equal(hydrationFailed.code, 1);
-  assert.match(hydrationFailed.stderr, /partial clone donor has incomplete pinned objects.*Hydrate a task-owned full clone\/borrower/);
-  assert.equal(f.events().length, beforeHydration, 'failed hydration is refused before any devbox operation');
-  assert.deepEqual(inventory(), unreachable);
+  const donorInventory = () => inventory(donor, path.join(donor, '.git'));
+  const originInventory = () => inventory(localOrigin, localOrigin);
+  const checkout = donorInventory();
+  const incomplete = originInventory();
+  assert.ok(checkout.missing.length > 0, 'checkout must be an incomplete promisor donor');
+  assert.deepEqual(incomplete.missing, checkout.missing, 'local origin must lack the same pinned objects');
 
-  git(donor, 'remote', 'set-url', 'origin', moduleUrl);
-  const incomplete = inventory();
+  const beforeHydration = f.events().length;
+  const localOriginAlias = path.join(f.dir, 'partial-origin-alias.git');
+  fs.symlinkSync(localOrigin, localOriginAlias);
+  for (const unavailable of [path.join(f.dir, 'unavailable.git'), localOriginAlias]) {
+    git(localOrigin, 'remote', 'set-url', 'upstream', unavailable);
+    const unreachable = originInventory();
+    const hydrationFailed = await run(f, ['--ref', 'HEAD', '--submodules']);
+    assert.equal(hydrationFailed.code, 1);
+    assert.match(hydrationFailed.stderr, /partial clone donor has incomplete pinned objects.*Hydrate a task-owned full clone\/borrower/);
+    assert.equal(f.events().length, beforeHydration, 'failed hydration is refused before any devbox operation');
+    assert.deepEqual(donorInventory(), checkout);
+    assert.deepEqual(originInventory(), unreachable);
+  }
+
+  git(localOrigin, 'remote', 'set-url', 'upstream', moduleUrl);
   const hydrated = await run(f, ['--ref', 'HEAD', '--submodules'],
-    `test "$(git -C engine rev-parse HEAD)" = ${pin} && grep -qx 'engine version' engine/source.txt`
-    + ` && test "$(git -C engine show ${moduleParent}:source.txt)" = first`);
+    'test "$(git -C engine rev-parse HEAD)" = ' + pin + " && grep -qx 'engine version' engine/source.txt"
+    + ' && test "$(git -C engine show ' + moduleParent + ':source.txt)" = first');
   ok(hydrated);
-  assert.deepEqual(inventory(), incomplete, 'hydration leaves source refs, config, packs and missing objects unchanged');
+  assert.deepEqual(donorInventory(), checkout, 'hydration leaves the checkout unchanged');
+  assert.deepEqual(originInventory(), incomplete, 'hydration leaves the local partial origin unchanged');
   returned(f);
-  console.log('PASS incomplete pinned submodule hydrates before transfer and preserves history; failed hydration retains the refusal');
+  console.log('PASS pinned submodule follows a local partial origin, preserves history, and refuses unavailable and cyclic origins');
 }
 
 try { await scenarios(); } finally { fs.rmSync(temp, { recursive: true, force: true }); }

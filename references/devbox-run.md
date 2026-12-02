@@ -604,9 +604,11 @@ and in Git's recursively resolved alternate stores (`remote.*.promisor`,
 `extensions.partialClone`, or `.promisor` packs). For a partial donor it checks
 `rev-list --objects --missing=print <pin>` with lazy fetching and network
 protocols disabled. If a submodule pin is incomplete, the main mini fetches the
-pin without a filter from the local submodule checkout's origin into a
-temporary bare repository. It checks that repository offline before using its
-objects for the scan and bundle. The source's refs, configuration and objects
+pin without a filter into a temporary bare repository. It uses a local origin
+only after verifying the pin's complete history offline. If a local origin is
+itself a partial clone with incomplete history, the runner follows its promisor
+remote, up to three local repositories, and stops on cycles. It checks the
+fetched objects offline before using them for the scan and bundle. The source's refs, configuration and objects
 stay untouched. If hydration fails, use a task-owned full clone/borrower to
 hydrate and recheck the pin before retrying.
 Submodule reference stores also require a complete pinned graph before cloning.

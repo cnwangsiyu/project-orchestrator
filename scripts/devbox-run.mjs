@@ -1789,20 +1789,63 @@ async function assertCompleteHistory(repo, commit, state, env) {
   }
 }
 
-async function hydrateSubmodulePin(repo, commit, temp, state, env) {
-  // Resolve the checkout's normal remote without copying its config into the
-  // borrower. An explicit, unfiltered fetch into an empty store also works
-  // when the server will not serve individual missing blob IDs.
-  const local = args => execute('git', ['-C', repo, ...args], { state, env });
-  const origin = await local(['remote', 'get-url', 'origin']);
-  const url = origin.stdout.trim();
-  if (origin.code || !url || /[\r\n]/.test(url)) return null;
+function hydrationSource(url, repo) {
+  if (!url || /[\r\n]/.test(url)) return null;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
-    let parsed;
-    try { parsed = new URL(url); } catch { return null; }
-    if (parsed.password || (parsed.protocol !== 'ssh:' && parsed.username) || parsed.search || parsed.hash) return null;
+    try {
+      const parsed = new URL(url);
+      if (parsed.password || (parsed.protocol !== 'ssh:' && parsed.username) || parsed.search || parsed.hash) return null;
+      if (parsed.protocol === 'file:') return { local: fileURLToPath(parsed) };
+    } catch { return null; }
   }
-  const source = /^[^/]+:/.test(url) ? url : path.resolve(repo, url);
+  return /^[^/]+:/.test(url) ? { remote: url } : { local: path.resolve(repo, url) };
+}
+
+async function resolveHydrationSource(repo, commit, state, env, sourceGit) {
+  const readURL = async (git, remote) => {
+    const result = await git(['remote', 'get-url', '--', remote]);
+    return result.code ? '' : result.stdout.trim();
+  };
+  let url = await readURL(sourceGit, 'origin');
+  const visited = new Set();
+  const offline = offlineGitEnv(env);
+  // Follow at most three local repositories. Use Git to resolve .git files
+  // and bare repositories without accidentally discovering a parent checkout.
+  for (let depth = 0; depth <= 3 && !state?.cancel; depth++) {
+    const source = hydrationSource(url, repo);
+    if (!source || source.remote) return source;
+    if (depth === 3) return null;
+    repo = source.local;
+    const resolve = candidate => execute('git', ['rev-parse', '--resolve-git-dir', candidate], { state, env: offline });
+    let dir = await resolve(path.join(repo, '.git'));
+    if (dir.code) dir = await resolve(repo);
+    if (dir.code) return null;
+    const gitDir = fs.realpathSync(dir.stdout.trim());
+    if (visited.has(gitDir)) return null;
+    visited.add(gitDir);
+
+    const localGit = args => execute('git', ['--git-dir', gitDir, ...args], { state, env: offline });
+    const shallow = await localGit(['rev-parse', '--is-shallow-repository']);
+    if (shallow.code) return null;
+    if (shallow.stdout.trim() === 'false') {
+      const graph = await missingObjects(gitDir, commit, state, offline);
+      if (!graph.code && !graph.missing) return source;
+    }
+    const config = ['config', '--local', '--no-includes'];
+    const promisors = await localGit([...config, '--type=bool', '--get-regexp', '^remote\\..*\\.promisor$']);
+    const extension = await localGit([...config, '--get', 'extensions.partialClone']);
+    if (![0, 1].includes(promisors.code) || ![0, 1].includes(extension.code)) return null;
+    const promisor = /^remote\.(.+)\.promisor true$/m.exec(promisors.stdout)?.[1] || extension.stdout.trim();
+    if (!promisor && !(await partialObjectStores(gitDir, state, offline)).source) return null;
+    url = await readURL(localGit, promisor || 'origin');
+  }
+  return null;
+}
+
+async function hydrateSubmodulePin(repo, commit, temp, state, env) {
+  // An unfiltered fetch into an empty store works even when the server will
+  // not serve individual missing blob IDs.
+  const local = args => execute('git', ['-C', repo, ...args], { state, env });
   const localVars = await local(['rev-parse', '--local-env-vars']);
   if (localVars.code) return null;
   const isolated = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
@@ -1811,14 +1854,17 @@ async function hydrateSubmodulePin(repo, commit, temp, state, env) {
     process.env.GIT_ALLOW_PROTOCOL === undefined || process.env.GIT_ALLOW_PROTOCOL.split(':').includes(protocol));
   isolated.GIT_ALLOW_PROTOCOL = allowed.join(':');
 
+  const source = await resolveHydrationSource(repo, commit, state, isolated, local);
+  if (!source || (source.local && !allowed.includes('file'))) return null;
+
   const borrower = path.join(temp, 'hydrated.git');
   const init = await execute('git', ['init', '--bare', '--template=',
     '--object-format=' + (commit.length === 64 ? 'sha256' : 'sha1'), borrower],
     { state, env: offlineGitEnv(isolated) });
   if (init.code) return null;
   const fetch = await execute('git', ['--git-dir', borrower, 'fetch', '--no-filter', '--no-tags',
-    '--no-recurse-submodules', '--no-auto-maintenance', '--no-write-fetch-head', '--', source, commit],
-    { state, env: isolated, timeout: 300000 });
+    '--no-recurse-submodules', '--no-auto-maintenance', '--no-write-fetch-head', '--', source.local ?? source.remote, commit],
+    { state, env: source.local ? { ...isolated, GIT_ALLOW_PROTOCOL: 'file' } : isolated, timeout: 300000 });
   if (fetch.code) {
     if (/authentication failed|permission denied \(publickey|could not read (username|password)|http.*(?:401|403)/i.test(fetch.stderr))
       throw Error('BLOCKED: Git authentication failed while hydrating the pinned submodule on the main mini.');
