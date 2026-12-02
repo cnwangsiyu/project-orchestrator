@@ -124,7 +124,7 @@ const sessionCall = '[A-Za-z_$][\\w$]*[ \\t]*\\(';
 const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|' + sessionCall + ')';
 // Generic heuristics also apply to snapshot source files and UTF-16 text. Only
 // source files can use the expression exemption; data and docs are always strict.
-const sessionAssignment = '"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*';
+const sessionAssignment = '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*';
 const sessionValue = '[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}';
 const dataRules = source => [
   ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],

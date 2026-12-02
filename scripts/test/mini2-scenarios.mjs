@@ -140,6 +140,26 @@ for (const snapshot of [false, true]) {
     /session-token-value/);
 }
 checkSnapshotBinaryText('src/ordinary.cpp', memberExpression, false);
+
+const objcSelectors = [
+  '[self setPositionInSession:AVCaptureDevicePositionBack];',
+  '[self setPositionInSession:AVCaptureDevicePositionFront];',
+].join('\n');
+checkSourceContent('src/Multicam.m', Buffer.from(objcSelectors), { snapshot: true });
+
+for (const content of [
+  `session: "${mixed}"`,
+  JSON.stringify({ token: mixed }),
+  `sid=${mixed}`,
+  `session_id: "${mixed}"`,
+  `session-id: "${mixed}"`,
+]) {
+  for (const name of ['data/session.cfg', 'src/Multicam.m']) {
+    assert.throws(() => checkSourceContent(name, Buffer.from(content), { snapshot: true }), {
+      message: 'mini2 source content refused: ' + JSON.stringify(name) + ' (session-token-value)',
+    });
+  }
+}
 assert.throws(() => checkSnapshotBinaryText('src.cpp/data.txt', memberExpression, false), /session-token-value/);
 
 const allowed=['src/build.cc','CMakeLists.txt'];
