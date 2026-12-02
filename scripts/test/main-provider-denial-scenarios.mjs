@@ -61,14 +61,17 @@ try {
     assert.ok(activePersonalProviderDenial({ shared, observation: { ...low, seenAt: now + 2 }, now: now + 2 }));
     assert.equal(activePersonalProviderDenial({ shared, observation: { ...low, seenAt: now + 2, windows: [{ ...low.windows[0], used: 0 }] }, now: now + 2 }), null);
   });
-  for (const [unknownHub, bothDenied] of [[false,false],[false,true],[true,false]]) check(`main terminal denial ${unknownHub ? 'does not duplicate an unconfirmed turn' : 'hands completed work to a qualified replacement'}`, () => {
-    const dir = path.join(tmp, `worker-${unknownHub}-${bothDenied}`), bin = path.join(dir, 'bin'); fs.mkdirSync(bin, { recursive: true });
+  for (const [unknownHub, bothDenied, extra = null, source = 'main', target = bothDenied ? 'trae' : 'b'] of [
+    [false, false], [false, true], [true, false], [false, true, 'c', 'main', 'c'], [false, false, 'c', 'c', 'b'],
+  ]) check(`${source} terminal denial ${unknownHub ? 'does not duplicate an unconfirmed turn' : `hands completed work to ${target}`}`, () => {
+    const dir = path.join(tmp, `worker-${unknownHub}-${bothDenied}-${extra}-${source}`), bin = path.join(dir, 'bin'); fs.mkdirSync(bin, { recursive: true });
     for (const executable of ['codex', 'claude']) fs.writeFileSync(path.join(bin, executable), '#!/bin/sh\nprintf \'%s\\n\' \'{"models":[]}\'\n', { mode: 0o755 });
     const profiles = {}, accounts = [{ ...main, home: path.join(dir, 'main') },
       { name: 'trae', kind: 'trae', live: true, healthy: true, models: ['gpt-6.2-sol'], seenAt: now,
         home: path.join(dir, 'trae'), windows: [], load: { 'gpt-6.2-sol': { percent: 10, t: now } },
         quota: { sampledAt: now, daily: { 'gpt-6.2-sol': { used: 1, limit: 80, remaining: 79, depleted: false, resetsAt: now + 3600000 } } } },
       { ...main, name: 'b', home: path.join(dir, 'b'), windows: [{ ...main.windows[0], used: 0 }] }];
+    if (extra) accounts.push({ ...main, name: extra, home: path.join(dir, extra) });
     for (const account of accounts) { fs.mkdirSync(account.home); profiles[account.name] = { kind: account.kind, home: account.home, hub: 'ws://127.0.0.1:1' }; }
     const cache = path.join(dir, 'quota.json'), registry = path.join(dir, 'accounts.json'), rpc = path.join(dir, 'rpc.jsonl');
     fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, codexAccounts: accounts, history: {}, errors: {}, claude: null }));
@@ -76,30 +79,30 @@ try {
     fs.writeFileSync(path.join(dir,'personal-priority-window.json'), JSON.stringify({ account:'by-quota', mode:'exclusive',
       from:new Date(now-1000).toISOString(), until:null, userDecisionRef:'standing:personal-priority-fixture',
       quote:'fixture account selection', revoked:false }));
-    if (bothDenied) recordPersonalProviderDenial({ shared:dir, account:'b', observation:accounts[2], error:denied, now });
+    if (bothDenied) recordPersonalProviderDenial({ shared:dir, account:'b', personalAccounts: accounts.filter(a => a.kind === 'chatgpt').map(a => a.name), observation:accounts[2], error:denied, now });
     const routeArgs = ['implement', '--impact', 'service', '--project', 'p', '--name', 'denial', '--cwd', dir, '--task-dir', dir, '--no-local-build'];
     const env = { ...process.env, HOME: dir, CODEX_HOME: accounts[0].home, CODEX_ACCOUNTS: registry, CODEX_HUB: 'ws://127.0.0.1:1',
       RULES_SHARED: dir, QUOTA_CACHE: cache, ROUTE_LOG_FILE: path.join(dir, 'routes.jsonl'), QUOTA_LOG_FILE: path.join(dir, 'empty-quota'),
       ROUTE_NOW: String(now + 1), QUOTA_LOG: '0', ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', NODE_OPTIONS: '',
       ORCHESTRATOR_OWNER: '', CLAUDE_SESSION_ID: '', CLAUDE_JOB_DIR: '', CLAUDECODE: '', PATH: `${bin}:${process.env.PATH}`,
-      MAIN_DENIAL_FIXTURE: JSON.stringify({ rpc, unknownHub }) };
+      MAIN_DENIAL_FIXTURE: JSON.stringify({ rpc, unknownHub, deniedAccount: source }) };
     const result = spawnSync(process.execPath, ['--import', path.join(scripts, 'test/fixtures/main-provider-denial-transport.mjs'),
-      path.join(scripts, 'codex-worker.mjs'), '--account', 'main', 'start', '--cwd', dir, '--project', 'p', '--name', 'denial',
+      path.join(scripts, 'codex-worker.mjs'), '--account', source, 'start', '--cwd', dir, '--project', 'p', '--name', 'denial',
       '--sandbox', 'read-only', '--model', 'gpt-6.2-sol', '--effort', 'high', '--route-args', JSON.stringify(routeArgs),
       '--owner', '053283ad-1bc8-5a31-ad44-d68e6b199eb6', '--out', path.join(dir, 'final.md'), 'Continue scoped fixture work.'],
     { encoding: 'utf8', env, timeout: 20000 });
     assert.equal(result.error, undefined, result.stderr + result.stdout);
-    assert.match(result.stdout, /main provider usageLimitExceeded denial/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'main-provider-denial.json'))).code, 'usageLimitExceeded');
+    assert.match(result.stdout, new RegExp(`${source} provider usageLimitExceeded denial`));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${source}-provider-denial.json`))).code, 'usageLimitExceeded');
     const starts = readRows(rpc).filter(row => row.method === 'turn/start');
-    assert.deepEqual(starts.map(row => row.account), unknownHub ? ['main'] : ['main', bothDenied ? 'trae' : 'b'], `worker exit=${result.status}`);
+    assert.deepEqual(starts.map(row => row.account), unknownHub ? [source] : [source, target], `worker exit=${result.status}`);
     if (!unknownHub) {
       assert.equal(result.status, 0, result.stderr + result.stdout);
       const recovery = JSON.parse(fs.readFileSync(path.join(dir, 'reroute.json')));
-      assert.equal(recovery.route.pick.company, bothDenied);
+      assert.equal(recovery.route.pick.company, target === 'trae');
       assert.equal(recovery.route.plan.task.qualityFailures, 0);
       assert.match(recovery.recovery.continuationPrompt, /preserve its completed and uncommitted work/);
-      assert.ok(recovery.routeArgs.includes('main'));
+      assert.ok(recovery.routeArgs.includes(source));
     } else assert.equal(result.status, 1);
   });
   console.log(`${count} scenarios passed`);

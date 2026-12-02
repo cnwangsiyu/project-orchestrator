@@ -1,3 +1,4 @@
+import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
@@ -5,7 +6,7 @@ import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, ti
   mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
-import { standingPersonalPriority, personalAccount, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
+import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
 import { unavailableDayQuota, previousReleaseFallback } from './release-fallback.mjs';
 import { rejectedQualityAttempt } from '../worker-result.mjs';
@@ -20,9 +21,10 @@ export function approvalScope(t, c, action) {
 }
 export function matchingApproval(t, s, c, action, bypass = false) {
   if (action === 'personal-quota' && (['image-gen','claude-tools'].includes(t.category))) return true;
-  return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && !(action === 'reset-redemption' && a.consumed)
+  return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && (action !== 'reset-redemption' || !a.consumed && resetApprovalRef(a.id) && resetApprovalRef(a.userDecisionRef))
     && a.grantedAt <= s.decisionAt && s.decisionAt < a.expiresAt && a.scopes.some((p) => p.taskId === t.taskId && p.constraintHash === t.constraintHash
       && p.roles.includes(t.role) && p.action === action && p.accounts.includes(c.accountId)
+      && (action !== 'reset-redemption' || p.cardId === known(candidateParts(s,c).account.budget)?.redemption?.cardId)
       && p.models.some(id => matchesModel(id, c.modelId) || action === 'astra' && isAstra(id) && isAstra(c.modelId))
       && p.efforts.includes(c.effort)
       && p.artifactHash === t.artifactRevision && sameSet(p.origins, t.allowedOrigins) && sameSet(p.apps, t.allowedApps) && (!bypass || p.allowPersonalWithCompany)));
@@ -40,7 +42,7 @@ export function pUserRules(t, s, c) {
 export function pExclusions(t, s, c) {
   const { account } = candidateParts(s, c);
   if (s.personalPriority?.mode === 'exclusive' && (!company(account) && account.kind !== 'claude'
-    && (!windowIncludes(s.personalPriority, account.id) || account.kind !== 'chatgpt')
+    && (!windowIncludes(s.personalPriority, account.id, s.personalAccounts) || account.kind !== 'chatgpt')
     || account.kind === 'claude' && exclusiveCodexTask(t, s) && !mandatoryClaudeSeat(t, c, account)))
     return deny('pExclusions', 'PERSONAL_EXCLUSIVE_ACCOUNT', 'The standing window does not include this account.', c);
   const toolChannelFailed = ['browser','ui-browser','computer-use'].includes(t.category) && t.previousAttempts.some(a =>
@@ -65,9 +67,16 @@ export function pAvailable(t, s, c) {
     && (h.restricted || h.recovery === 'awaiting-probe'))) return deny('pAvailable', 'ACTIVE_RESTRICTION', 'Restriction generation requires explicit matching recovery.', c);
   // Q1/Q2: only explicit provider denial is authoritative. Dashboard disagreement
   // and undocumented weekly semantics affect uncertainty, not account admission.
-  if (known(a.providerDenied) === true && !company(a) && known(a.budget)?.redemption && !t.flags['no-redeem'])
-    return deny('pAvailable','RESET_REDEMPTION_OK_REQUIRED',`The secretary redeems the soonest-expiring card on ${a.id} under the standing approval of 2026-11-24. Refresh quota before launch.`,c,
-      {gate:approvalGate(t,c,'reset-redemption','RESET_REDEMPTION_OK_REQUIRED',`Await secretary reset-card redemption for ${a.id} under the standing approval of 2026-11-24 and refreshed quota.`)});
+  const card = known(a.budget)?.redemption;
+  if (known(a.providerDenied) === true && a.kind === 'chatgpt' && card?.cardId && !t.flags['no-redeem']) {
+    const approval = matchingApproval(t, s, c, 'reset-redemption');
+    const code = 'RESET_REDEMPTION_OK_REQUIRED';
+    const text = approval ? `Reset-card approval ${approval.id} on ${a.id}; redeem the approved card separately and refresh quota before launch.`
+      : `Reset card due on ${a.id}: ask the user (card). If unanswered, do not redeem. Refresh quota after approved redemption.`;
+    const gate = approvalGate(t, c, 'reset-redemption', code, text);
+    return deny('pAvailable', code, text, c, { gate: { ...gate, scope: { ...gate.scope, cardId: card.cardId },
+      ...(approval ? { state: 'wait', approvalRef: approval.id } : {}) } });
+  }
   if (known(a.providerDenied) === true) return deny('pAvailable', 'PROVIDER_QUOTA_DENIED', 'Provider explicitly denied quota capacity.', c,
     { reconsiderAt: known(a.denialResetAt) > s.decisionAt ? known(a.denialResetAt) : null });
   const exhausted = unavailableDayQuota(a, l, s);
@@ -250,7 +259,7 @@ export function pScopedApproval(t, s, c, context = {}) {
     approvalRef: mandatoryClaudeApprovalRef, quotaApproved: true,
     text: `Codex-authored mandatory class ${t.reviewClass} review uses Claude Opus 5.5 medium under the standing user decision of ${mandatoryClaudeDecision}.`
   } : standingPersonalPriority(t, s, c, a);
-  const tierPersonal = context.tierDowngrade && personalAccount(a.id) && a.kind === 'chatgpt' && policyModel(c.modelId) === 'sol'
+  const tierPersonal = context.tierDowngrade && s.personalAccounts.includes(a.id) && a.kind === 'chatgpt' && policyModel(c.modelId) === 'sol'
     && c.effort !== 'max';
   let personalFallback = personalPriority ?? (a.kind === 'chatgpt' && s.personalFallback?.enabled ? standingPersonalFallback(t, s, c,
     context.companyRows ?? enumerateCandidates(t, s).candidates.filter(p => company(candidateParts(s, p).account))
@@ -266,7 +275,7 @@ export function pScopedApproval(t, s, c, context = {}) {
   if (isAstra(c.modelId) && a?.kind==='chatgpt' && !personalFallback?.astraApprovalRef) requirements.push(['astra','PERSONAL_ASTRA_OK_REQUIRED',`use ${c.modelId} on personal account ${a.id}?`]);
   if (c.effort === 'max' && !company(a)) requirements.push(['max-effort', 'MAX_EFFORT_OK_REQUIRED', 'Max effort on a personal account requires its own scoped approval.']);
   if (c.modelId === 'fable') requirements.push(['fable', 'FABLE_OK_REQUIRED', 'Fable requires a separate scoped decision.']);
-  if (t.requirements.resetRedemption) requirements.push(['reset-redemption', 'RESET_REDEMPTION_OK_REQUIRED', 'Each reset redemption needs unused scoped approval.']);
+  if (t.requirements.resetRedemption) requirements.push(['reset-redemption', 'RESET_REDEMPTION_OK_REQUIRED', 'Ask the user (card): each reset redemption needs unused scoped approval.']);
   const missing = requirements.filter(([action, , , bypass]) => !matchingApproval(t, s, c, action, bypass));
   if (missing.length) {
     const gates = missing.map(([action, code, text]) => approvalGate(t, c, action, code, text));
@@ -320,7 +329,7 @@ export function pLaunchMatches(t, s, c, context = {}) {
       && pScopedApproval(t,s,c,context).personalFallback?.quotaApproved;
     const previous = prior.at(-1);
     const denialHandoff = previous?.terminalProviderDenial === true && previous.actual?.accountId !== c.accountId
-      && personalAccount(c.accountId) && candidateParts(s,c).account.kind === 'chatgpt';
+      && s.personalAccounts.includes(c.accountId) && candidateParts(s,c).account.kind === 'chatgpt';
     const ownerChoice=t.queueOwnerChoice?.candidateId===c.id&&t.queueOwnerChoice.owner&&t.queueOwnerChoice.decisionId;
     if (t.autoRerouteDepth > 2 || t.background&&!ownerChoice || t.flags.signing || (!company(candidateParts(s,c).account) && !personalQueue&&!denialHandoff&&!ownerChoice)) return deny('pLaunchMatches', 'AUTO_REROUTE_FORBIDDEN', 'Automatic hop limit or task scope forbids replacement.', c);
     const checked = (ownerChoice || t.queueOwnerChoice?.requireFloor) ? prior.filter(a=>a.id === t.queueOwnerChoice.previousAttemptId) : prior;
@@ -331,7 +340,7 @@ export function pLaunchMatches(t, s, c, context = {}) {
         && (a.rerouteReason === 'thread-too-large' || a.rerouteReason === 'ttadk-quota-exhausted' && a.actual?.accountId !== c.accountId
           || a.rerouteReason === 'ttadk-model-expired' && (a.actual?.accountId !== c.accountId || a.actual?.modelId !== c.modelId))
       || a.terminalProviderDenial === true && a.rerouteReason === 'provider-quota-denied' && a.state === 'failed'
-        && personalAccount(a.actual?.accountId) && a.failureKind === 'infra' && (company(candidateParts(s,c).account) || denialHandoff));
+        && s.personalAccounts.includes(a.actual?.accountId) && a.failureKind === 'infra' && (company(candidateParts(s,c).account) || denialHandoff));
     if (!checked.length || checked.some(a => !confirmed(a)))
       return deny('pLaunchMatches', 'CANCELLATION_UNCONFIRMED', 'Automatic replacement requires terminal no-work cancellation evidence.', c);
   }

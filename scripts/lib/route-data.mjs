@@ -1,5 +1,6 @@
 // Effectful acquisition boundary: refresh account status through authenticated
 // read-only interfaces, then pass immutable observations to the pure pipeline.
+import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,10 +84,12 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   if (!nonnegative(now)) throw Error('ROUTE_NOW must be a finite epoch timestamp');
   const shared = env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
   const cachePath = env.QUOTA_CACHE || path.join(shared, 'quota.json'), routeLog = env.ROUTE_LOG_FILE || path.join(shared, 'route-log.jsonl');
-  const registryPath=env.CODEX_ACCOUNTS || path.join(shared, 'codex-accounts.json');
-  let registry, registryInvalid=false;
-  try { registry=JSON.parse(fs.readFileSync(registryPath,'utf8')); registryInvalid=!object(registry); }
-  catch(e) { registryInvalid=e.code!=='ENOENT'; registry={}; }
+  const registryPath = accountRegistryPath(env);
+  let registry, registryInvalid = false;
+  try { registry = readAccountRegistry(registryPath, { strict: false }); }
+  catch (e) { registryInvalid = e.code !== 'ENOENT'; }
+  // An empty registry is the unconfigured state (readProfiles defaults to main).
+  const personalAccounts = personalAccountIds(registry && Object.keys(registry).length ? registry : null);
   const collectedFrom = now;
   const cached = readRoutingObservations(cachePath,now);
   const data = object(cached) ? {...cached} : {};
@@ -118,7 +121,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
           a.usage = previous?.usage;a.usageSeenAt=previous?.usageSeenAt??data.checkedAt;
         } else if(a.kind==='ttadk') a.usageSeenAt=a.seenAt;
         profiles[a.name] = {...p, modelIds: observed.modelIds ?? p.modelIds};
-        if (['main', 'b'].includes(a.name) && (a.kind === 'chatgpt' || a.kind === undefined)) {
+        if (personalAccounts.includes(a.name) && (a.kind === 'chatgpt' || a.kind === undefined)) {
           try { publishPersonalQuota(cachePath, a); } catch { /* launch admission can refresh if the cache is busy */ }
         }
       } catch { a.statusSource = 'last-good-stale'; a.observationStale=true; }
@@ -294,7 +297,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       && r.from && attempts.length===1
       && attempts[0].actual.accountId===r.from.account && attempts[0].actual.modelId===modelId(r.from.model)
       && attempts[0].actual.effort===r.from.effort) {
-      const denial = r.reason === 'provider-quota-denied' && ['main','b'].includes(r.from.account) ? metadata(denialFile(shared, r.from.account)) : null;
+      const denial = r.reason === 'provider-quota-denied' && personalAccounts.includes(r.from.account) ? metadata(denialFile(shared, r.from.account, personalAccounts)) : null;
       const terminalProviderDenial = denial?.account === r.from.account && denial?.code === 'usageLimitExceeded'
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
         && r.cancellationEvidenceId.startsWith('provider-quota-denied:');
@@ -402,7 +405,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     transportFailures: [...array(injectedSnapshot.transportFailures), ...rows.filter(r => r.kind === 'outcome' && transportOutcome(r))] }, { now }));
   const fallbackFile = env.PERSONAL_FALLBACK_FILE || path.join(shared, 'personal-fallback.json');
   const personalFallback = read(fallbackFile, fs.existsSync(fallbackFile) ? null : read(path.join(root, 'references/personal-fallback.json')));
-  const personalPriority = activePersonalPriority(read(path.join(shared, PERSONAL_PRIORITY_FILE)), now);
+  const personalPriority = activePersonalPriority(read(path.join(shared, PERSONAL_PRIORITY_FILE)), now, personalAccounts);
   const at = data?.checkedAt, globalStamp = (value, sampledAt = at, maxAgeMs = 600000) => ({ status: 'KNOWN', value, sampledAt, receivedAt: now, maxAgeMs, source: 'public-status-cache' });
   const baseCaps = (vision = true) => ({ search: true, browser: vision, 'signed-in-browser': vision, 'desktop-tool': vision, vision, 'image-generation': true, 'claude-tools': true });
   const models = new Map(), normalized = [], lanes = [], health = [];
@@ -424,7 +427,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const unknownHealth = !object(healthRaw) || (h.pools !== undefined && !object(h.pools)) || (h.modelPauses !== undefined && !object(h.modelPauses))
       || Object.values(h.pools??{}).some((r)=>!object(r)) || Object.values(h.modelPauses??{}).some((r)=>!object(r));
     const currentLimit=kind==='ttadk'&&home?read(path.join(home,'quota-limit.json')):null;
-    const personalLimit = kind === 'chatgpt' && ['main','b'].includes(name) ? activePersonalProviderDenial({ shared, account: name, observation: { ...a, seenAt: accountAt }, now }) : null;
+    const personalLimit = kind === 'chatgpt' && personalAccounts.includes(name) ? activePersonalProviderDenial({ shared, account: name, personalAccounts, observation: { ...a, seenAt: accountAt }, now }) : null;
     const quotaDenied = currentLimit?.resetsAt>now || !!(a.quotaOut && (!a.quotaOut.resetsAt || a.quotaOut.resetsAt>now)) || (!a.healthy && /quota|daily token/i.test(a.reason ?? ''));
     const windows = array(isClaude ? data.claude : a.windows), badWindows = (isClaude ? data.claude : a.windows) !== undefined
       && (!Array.isArray(isClaude ? data.claude : a.windows) || windows.some((w)=>!object(w)));
@@ -446,9 +449,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       projectedAtReset: a.usage.used + (a.usage.used - prior.ttadk.used) / (at - prior.t) * (a.usage.resetsAt - at) };
     const declared=(value)=>isClaude||profileCatalog?{...globalStamp(value,now),source:'declared-harness'}:stamp(value);
     const history = data.history?.[isClaude ? 'claude' : `codex:${name}`];
-    const standing = kind === 'chatgpt' && ['main','b'].includes(name);
+    const personal = kind === 'chatgpt' && personalAccounts.includes(name);
     const budget = personalBudget(windows, a.resets, history, now, isClaude);
-    if (standing) {
+    if (personal) {
       const card = array(a.resets?.credits).filter(c => c?.id && (c.expiresAt == null || c.expiresAt > now))
         .sort((a,b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))[0];
       budget.redemption = card && (personalLimit || quotaDenied || a.allowed === false)
@@ -459,7 +462,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       transport: stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? a.healthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
-      providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && ['main','b'].includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
+      providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
       resets: a.resets, workerClass: a.workerClass,
       budget:stamp(budget) });
     const appendPause = (r, extra = {}) => {
@@ -513,7 +516,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     resources: { held:false, ownedReturned:true, registeredResources:readLeases(shared).registered,
       signingRegistry:fs.existsSync(path.join(shared,'user-signing/registry.json'))&&fs.existsSync(path.join(shared,'user-signing/identities.json')) },
     dependencies:[], approvals: array(read(env.ROUTE_APPROVAL_FILE || path.join(shared,'route-approvals.json'),[])),
-    personalFallback, personalPriority, projectProfiles, reviewHistory:rows.filter((r)=>
+    personalFallback, personalPriority, personalAccounts, projectProfiles, reviewHistory:rows.filter((r)=>
       !voidedRoutes.has(r.routeId)&&(r.kind==='route'||!r.kind)&&r.pick&&r.executable!==false&&!r.deferred&&(r.executable===true||!r.needsOK?.length))
       .flatMap((r)=>[r,...(r.second&&r.secondExecutable!==false?[{...r,category:'second-opinion',role:'second'}]:[])]),
     outcomes:outcomes.map((r)=>({...r,modelId:r.actual?.[0]?.model??r.first?.model})), runUsage: [...runUsage.values()],

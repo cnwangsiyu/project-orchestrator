@@ -23,7 +23,7 @@ const cli=(args,raw=base,dry=true)=>{
     args = [...args, '--browser-origins', '*.bytedance.net'];
   if(['implement','implement-hard','debug','science'].includes(args[0])&&!args.includes('--impact')) args=[...args,'--impact','service'];
   fs.writeFileSync(env.QUOTA_CACHE,JSON.stringify(raw));
-  fs.writeFileSync(env.CODEX_ACCOUNTS,JSON.stringify(Object.fromEntries(raw.codexAccounts.map(a=>[a.name,{kind:a.kind,home:a.home,browser:a.browser,desktop:a.desktop}]))));
+  fs.writeFileSync(env.CODEX_ACCOUNTS,JSON.stringify(Object.fromEntries(raw.codexAccounts.map(a=>[a.name,{kind:a.name==='alt'?undefined:a.kind,home:a.home,browser:a.browser,desktop:a.desktop}]))));
   return JSON.parse(execFileSync(process.execPath,[route,...args,...(dry?['--dry']:[]),'--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 const checkFit=o=>{

@@ -146,6 +146,6 @@ for (const [family, q] of Object.entries(TRA?.queue ?? {})) console.log(`  trae 
 if (TRA && !Object.keys(TRA.load).length) console.log('  trae   load unknown (missing or older than 30m)');
 if (TRA && !Object.keys(TRA.queue).length) console.log('  trae   queue unknown (missing or older than 30m)');
 console.log(`budget: claude ${st.claude.status} (now: spare ≤${st.claude.spareLine}%, cap ${st.claude.cap}%, ${st.claude.reserve ?? '?'}% kept for orchestration until the reset); `
-  + `codex ${st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ redeem a card on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
+  + `codex ${st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ ask the user (card) before redeeming on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
   + `${st.codex.cardsHeld ? `, ${st.codex.cardsHeld} reset card(s)` : ''}`);
 for (const l of lean) console.log(`lean: ${l}`);

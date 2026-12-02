@@ -1,3 +1,5 @@
+import { configuredPersonalAccounts } from './personal-accounts.mjs';
+
 // Personal launch cost is measured in percentage points of the weekly quota.
 // Current history has no attributable per-run weekly costs, so use the policy margin.
 export const PERSONAL_LAUNCH_HEADROOM = 5;
@@ -21,32 +23,33 @@ function deadlineOrder(rows, tieHours) {
 }
 
 // Input contains only usable accounts. Headroom precedes deadline tie ordering.
-export function personalLaunchChoice(rows, headroom = PERSONAL_LAUNCH_HEADROOM, tieHours = PERSONAL_DEADLINE_TIE_H) {
-  // For the two standing accounts quota is spendable weekly percentage per hour
-  // until reset. Unknown readings sort last and equal scores prefer main.
-  let lowerRankedPeer = null;
-  const standing = rows.filter(r => r.id === 'main' || r.id === 'b');
+export function personalLaunchChoice(rows, headroom = PERSONAL_LAUNCH_HEADROOM, tieHours = PERSONAL_DEADLINE_TIE_H, accounts = configuredPersonalAccounts()) {
+  // For configured personal accounts quota is spendable weekly percentage per hour
+  // until reset. Unknown readings sort last and equal scores follow registry order (main first).
+  const rank = new Map(accounts.map((id, i) => [id, i]));
+  let lowerRankedPeers = [];
+  const standing = rows.filter(r => rank.has(r.id));
   if (standing.length) {
     const score = r => Number.isFinite(r.used) && r.used >= 0 && Number.isFinite(r.hoursLeft) && r.hoursLeft > 0
       ? Math.max(0, 100 - r.used) / r.hoursLeft : -1;
-    const ordered = standing.sort((a, b) => score(b) - score(a) || Number(b.id === 'main') - Number(a.id === 'main'));
-    lowerRankedPeer = ordered[1]?.id ?? null;
+    const ordered = standing.sort((a, b) => score(b) - score(a) || rank.get(a.id) - rank.get(b.id));
+    lowerRankedPeers = ordered.slice(1).map(r => r.id);
     if (standing.length === rows.length) return { open: ordered, pick: ordered[0], below: [], groups: [], hasHeadroom: true,
-      lowerRankedPeer, why: lowerRankedPeer ? `weekly quota remaining per hour until reset favors ${ordered[0].id}` : null };
-    if (lowerRankedPeer) rows = rows.filter(r => r.id !== lowerRankedPeer);
+      lowerRankedPeers, why: lowerRankedPeers.length ? `weekly quota remaining per hour until reset favors ${ordered[0].id}` : null };
+    rows = rows.filter(r => !lowerRankedPeers.includes(r.id));
   }
-  const below = rows.filter(r => !['main','b'].includes(r.id) && Number.isFinite(r.used) && 100 - r.used < headroom);
+  const below = rows.filter(r => !rank.has(r.id) && Number.isFinite(r.used) && 100 - r.used < headroom);
   const open = rows.filter(r => !below.includes(r));
   const hasHeadroom = open.length > 0;
   const { ordered, groups } = deadlineOrder(hasHeadroom ? open : rows, tieHours);
   const eligible = hasHeadroom ? ordered : ordered.sort((a, b) => (b.remaining ?? 100 - b.used) - (a.remaining ?? 100 - a.used));
   const pick = eligible[0] ?? null;
-  const choice = { lowerRankedPeer, open: eligible, pick, below, hasHeadroom, groups, headroom, tieHours };
+  const choice = { lowerRankedPeers, open: eligible, pick, below, hasHeadroom, groups, headroom, tieHours };
   return { ...choice, why: personalLaunchExplanation(choice) };
 }
 
 export function personalLaunchExplanation(choice, pick = choice.pick) {
-  if (choice.lowerRankedPeer && !choice.groups.length) return choice.why;
+  if (choice.lowerRankedPeers.length && !choice.groups.length) return choice.why;
   const { below, hasHeadroom, groups, headroom, tieHours } = choice, messages = [];
   if (pick && below.length) messages.push(`${below.map(r => `${r.id} ${r.used}% used: below launch headroom ${headroom}%`).join('; ')}${hasHeadroom ? '' : '; no usable account has launch headroom, using most remaining'} -> ${pick.id}`);
   const tied = groups.find(group => group.some(r => r.id === pick?.id));

@@ -7,7 +7,7 @@ import { PERSONAL_PRIORITY_FILE, personalPriorityWindow, activePersonalPriority 
 
 const shared = process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
 const file = path.join(shared, PERSONAL_PRIORITY_FILE);
-const usage = `usage: personal-priority.mjs add <from UTC> <until UTC|none> <standing:personal-priority-ref> <verbatim quote> [--mode prefer-first|exclusive] [--exhaust-at-used 90..100] [--replace]
+const usage = `usage: personal-priority.mjs add <from UTC> <until UTC|none> <standing:personal-priority-ref> <verbatim quote> [--mode prefer-first|exclusive] [--account <id>] [--exhaust-at-used 90..100] [--replace]
        personal-priority.mjs inspect
        personal-priority.mjs revoke <standing:personal-priority-ref>`;
 
@@ -29,26 +29,28 @@ function run([command, ...args]) {
     return { file, active: !!activePersonalPriority(window, Date.now()), window };
   }
   if (command === 'add') {
-    let mode = 'prefer-first', exhaustAtUsed, replace = false;
+    let mode = 'prefer-first', account, exhaustAtUsed, replace = false;
     const positional = [], seen = new Set();
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--replace') {
         if (seen.has(args[i])) throw Error('duplicate option');
         seen.add(args[i]); replace = true;
-      } else if (['--mode', '--exhaust-at-used'].includes(args[i])) {
+      } else if (['--mode', '--account', '--exhaust-at-used'].includes(args[i])) {
         const flag = args[i];
         if (seen.has(flag) || args[i + 1] === undefined) throw Error('invalid or duplicate option');
         seen.add(flag);
-        if (flag === '--mode') mode = args[++i]; else exhaustAtUsed = Number(args[++i]);
+        if (flag === '--mode') mode = args[++i];
+        else if (flag === '--account') account = args[++i];
+        else exhaustAtUsed = Number(args[++i]);
       } else if (args[i].startsWith('--')) throw Error('unknown option'); else positional.push(args[i]);
     }
     if (positional.length !== 4) throw Error(usage);
     args = positional;
     const [from, until, userDecisionRef, quote] = args;
     if (replace && mode !== 'exclusive') throw Error('--replace requires exclusive mode');
-    const window = personalPriorityWindow({ account: mode === 'exclusive' ? 'by-quota' : 'main', mode, from, until: until === 'none' ? null : until,
+    const window = personalPriorityWindow({ account: account ?? (mode === 'exclusive' ? 'by-quota' : 'main'), mode, from, until: until === 'none' ? null : until,
       userDecisionRef, quote, revoked: false, ...(exhaustAtUsed === undefined ? {} : { exhaustAtUsed }) });
-    if (!window) throw Error('invalid window bounds, decision reference, or quote');
+    if (!window) throw Error('invalid window account, bounds, decision reference, or quote');
     return withLock(file, () => {
       const now = Date.now();
       if (window.until !== null && Date.parse(window.until) <= now) throw Error('window expiry is in the past');

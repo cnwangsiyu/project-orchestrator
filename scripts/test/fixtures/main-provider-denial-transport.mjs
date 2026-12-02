@@ -27,9 +27,10 @@ globalThis.WebSocket = class {
     if (['thread/start', 'thread/resume', 'thread/read'].includes(call.method))
       result = { thread: { id: threadId, turns: this.turns, ...(config.unknownHub && this.turns.length ? { status: { type: 'unknown' } } : {}) } };
     if (call.method === 'thread/list') result = { data: [{ id: threadId, status: { type: 'idle' } }], nextCursor: null };
+    if (call.method === 'account/rateLimitResetCredit/consume') result = { outcome: 'reset' };
     let turn;
     if (call.method === 'turn/start') {
-      const denied = account === 'main';
+      const denied = account === (config.deniedAccount ?? 'main');
       turn = { id: `${account}-denial-turn`, status: denied ? 'failed' : 'completed',
         ...(denied ? { error: { codexErrorInfo: 'usageLimitExceeded', message: 'stream disconnected before completion: usage limit exceeded' } } : {}),
         items: [{ type: 'agentMessage', phase: denied ? 'commentary' : 'final_answer', text: denied ? 'Completed a scoped edit before the limit.' : 'DONE company fallback fixture' }] };

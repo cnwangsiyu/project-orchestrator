@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { claimResetRedemption, resetApprovalRef } from './lib/reset-redemption.mjs';
+import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
 import {modelPreference, traeStrongDecision, traeStrongPatienceMin, traeStrongSource} from './lib/pipeline/policy.mjs';
@@ -33,7 +35,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker quota                                                     (the account's rate-limit windows, JSON)
 //   codex-worker usage                                                     (account id, windows and reset cards, JSON; TRAE: daily buckets + weekly pool)
 //   codex-worker reset-credits                                             (reset cards: count and expiries, JSON)
-//   codex-worker reset-credit-use --key UUID [--credit ID]                 (redeem one reset card; irreversible)
+//   codex-worker reset-credit-use --key UUID --credit ID --user-ok REF                 (redeem one reset card; irreversible)
 //
 // `start` and `turn` follow the turn until it ends: every notification is appended to --log as JSONL, the first stdout
 // line is `thread=<id> turn=<id>`, and the process exits 0 on completed, 1 on failed/interrupted, 4 when the turn has
@@ -111,8 +113,8 @@ const unavailableHint = (p) => `model-unavailable: ${p.model} isn't available on
 
 // --account NAME (anywhere on the line) picks a profile from the accounts file: its own CODEX_HOME, so its own login,
 // and its own hub. Without it: CODEX_HOME / CODEX_HUB from the environment, else ~/.codex and the default hub.
-const ACCOUNTS = process.env.CODEX_ACCOUNTS || path.join(os.homedir(), '.claude', 'orchestrator', '_shared', 'codex-accounts.json');
-const readAccounts = () => { try { return JSON.parse(fs.readFileSync(ACCOUNTS, 'utf8')); } catch { return {}; } };
+const ACCOUNTS = accountRegistryPath();
+const readAccounts = () => { try { return readAccountRegistry(ACCOUNTS); } catch { return {}; } };
 const writeAccounts = (reg) => {
   fs.mkdirSync(path.dirname(ACCOUNTS), { recursive: true });
   const t = `${ACCOUNTS}.${process.pid}`; fs.writeFileSync(t, JSON.stringify(reg, null, 1)); fs.renameSync(t, ACCOUNTS);
@@ -144,6 +146,10 @@ for (let i = 1; i < argv.length; i++) if (argv[i].startsWith('--')) {
   const key = argv[i].slice(2);
   earlyOpts[key] = key === 'force-large' || key === 'needs-res' || key === 'background' || key === 'no-browser-preflight' || key === 'headless-playwright' || key === 'no-headless-playwright' || (key === 'require-model' && !['on', 'off'].includes(argv[i + 1]))
     || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
+}
+if (argv[0] === 'reset-credit-use' && (!resetApprovalRef(earlyOpts['user-ok']) || typeof earlyOpts.key !== 'string' || typeof earlyOpts.credit !== 'string')) {
+  process.stderr.write('reset-credit-use: ask the user (card); pass --user-ok <approval ref>, --credit <id> and --key <uuid>\n');
+  process.exit(2);
 }
 if (argv[0] === 'queue-choice') {
   const {requestQueueChoice,noticeRow}=await import('./lib/queue-decision.mjs');
@@ -1028,7 +1034,7 @@ if (cmd === 'account-add') {
     const src = path.join(main, f), dst = path.join(home, f);
     if (fs.existsSync(src) && !fs.existsSync(dst)) fs.symlinkSync(src, dst);
   }
-  reg[name] = { home, hub: `ws://127.0.0.1:${port}` };
+  reg[name] = { kind: 'chatgpt', home, hub: `ws://127.0.0.1:${port}` };
   writeAccounts(reg);
   console.log(`account ${name}: ${home}, hub ws://127.0.0.1:${port}`);
   console.log(`log it in once:  CODEX_HOME=${home} codex login`);
@@ -1634,7 +1640,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     try { writeJson(path.join(PROF.home, 'quota-limit.json'), ttadkLimit); }
     catch (error) { console.error('quota-limit: could not record TTADK quota: ' + error.message); }
   }
-  let personalDenied = ['main', 'b'].includes(account ?? 'main') && !observation.unconfirmed && turn.status === 'failed'
+  let personalDenied = configuredPersonalAccounts(ACCOUNTS).includes(account ?? 'main') && !observation.unconfirmed && turn.status === 'failed'
     && isUsageLimitExceeded(turn.error);
   const traeFailureModel = PROF?.kind === 'trae' ? (opts.model ?? actualModel ?? threadModel(PROF.home, threadId)) : null;
   const accessFailure = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && isModelAccessFailure(providerError);
@@ -1702,11 +1708,11 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   const errorText = JSON.stringify(turn.error ?? '');
   if (personalDenied) {
     const cached = readQuotaCache(process.env.QUOTA_CACHE || path.join(rulesShared(), 'quota.json'));
-    const main = cached?.codexAccounts?.find(row => row.name === (account ?? 'main'));
-    const mainObservation = main && { ...main, seenAt: main.seenAt ?? cached.checkedAt };
+    const row = cached?.codexAccounts?.find(row => row.name === (account ?? 'main'));
+    const denialObservation = row && { ...row, seenAt: row.seenAt ?? cached.checkedAt };
     recordPersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main', error: turn.error, thread: threadId, turn: turn.id,
-      observation: mainObservation });
-    personalDenied = !!activePersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main', observation: mainObservation });
+      observation: denialObservation });
+    personalDenied = !!activePersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main', observation: denialObservation });
     const message = `${account ?? 'main'} provider usageLimitExceeded denial. Route new work to an eligible account. The secretary handles reset cards under the standing approval of 2026-11-24.`;
     if (personalDenied) console.log(message);
     if (personalDenied && tracker?.owner) appendWorkerAlert({ ...tracker.metadata(), thread: threadId, turn: turn.id,
@@ -1790,7 +1796,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
       return line;
     };
     const quotaBlock = async () => {
-      if (['main', 'b'].includes(account ?? 'main') && activePersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main',
+      if (configuredPersonalAccounts(ACCOUNTS).includes(account ?? 'main') && activePersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main',
         observation: readQuotaCache(process.env.QUOTA_CACHE || path.join(rulesShared(), 'quota.json'))?.codexAccounts?.find(row => row.name === (account ?? 'main')) }))
         return `${account ?? 'main'} provider quota denial is active; reroute`;
       const health = transportHealthBlock({home:PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(),'.codex'),model:opts.model ?? actualModel});
@@ -2520,8 +2526,11 @@ try {
   } else if (cmd === 'reset-credit-use') {
     // Redeems one reset credit: the eligible windows go back to 0% and their reset clock restarts now. Irreversible;
     // --key makes a retry of the same attempt safe (the backend answers alreadyRedeemed instead of spending another).
-    if (typeof opts.key !== 'string') die('reset-credit-use needs --key <uuid> (reuse it when retrying the same attempt)');
-    const r = await call('account/rateLimitResetCredit/consume', { idempotencyKey: opts.key, creditId: typeof opts.credit === 'string' ? opts.credit : null });
+    const name = account ?? 'main';
+    if (!configuredPersonalAccounts(ACCOUNTS).includes(name)) die('reset-credit-use requires a personal account');
+    claimResetRedemption(process.env.ROUTE_APPROVAL_FILE || path.join(rulesShared(), 'route-approvals.json'),
+      { approvalRef: opts['user-ok'], account: name, cardId: opts.credit, key: opts.key });
+    const r = await call('account/rateLimitResetCredit/consume', { idempotencyKey: opts.key, creditId: opts.credit });
     console.log(JSON.stringify(r));
     finish(r.outcome === 'reset' || r.outcome === 'alreadyRedeemed' ? 0 : 1);
   } else die(`unknown command ${cmd}`);

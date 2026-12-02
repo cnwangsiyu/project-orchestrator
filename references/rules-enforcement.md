@@ -104,7 +104,7 @@ or an unlisted identity report BLOCKED. Nightly receipts must match allowlisted 
 
 ## Opt-In launchd Hubs
 
-Templates exist for ttadk (including its proxy), trae, main and b. Each runs `codex-worker hub --foreground` with
+Templates cover ttadk (including its proxy), trae, and configured personal accounts. Each runs `codex-worker hub --foreground` with
 RunAtLoad/KeepAlive, 10-second launchd throttling, an explicit Node PATH, HOME cwd and separate logs. Foreground
 supervisors additionally use persistent exponential backoff and BLOCKED standby after five consecutive failures;
 their 8 MiB rotating logs/state are checked in the nightly resource review (see resources.md). Foreground
@@ -122,9 +122,9 @@ skill="$HOME/.agents/skills/project-orchestrator"
 node "$skill/scripts/render-hub-launchd.mjs" --out /tmp/po-hub-launchd --skill "$skill"
 plutil -lint /tmp/po-hub-launchd/*.plist
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.claude/orchestrator/_shared/hub-launchd"
-for account in ttadk trae main b; do
-  label="dev.project-orchestrator.hub.$account"
-  cp "/tmp/po-hub-launchd/$label.plist" "$HOME/Library/LaunchAgents/$label.plist"
+for template in /tmp/po-hub-launchd/dev.project-orchestrator.hub.*.plist; do
+  label="$(basename "$template" .plist)"
+  cp "$template" "$HOME/Library/LaunchAgents/$label.plist"
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
   launchctl print "gui/$(id -u)/$label"
 done

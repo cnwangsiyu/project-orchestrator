@@ -1,15 +1,15 @@
+import { configuredPersonalAccounts } from '../personal-accounts.mjs';
 import { idOK, isAstra, known, nonnegative, object } from './common.mjs';
 import { modelPreference } from './policy.mjs';
 
 export const PERSONAL_PRIORITY_FILE = 'personal-priority-window.json';
 const utc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 
-export const personalAccount = id => id === 'main' || id === 'b';
-export const windowIncludes = (window, id) => window?.account === 'by-quota'
-  ? personalAccount(id) : window?.account === id;
+export const windowIncludes = (window, id, accounts = configuredPersonalAccounts()) => window?.account === 'by-quota'
+  ? accounts.includes(id) : window?.account === id;
 
-export function personalPriorityWindow(raw) {
-  if (!object(raw) || !(personalAccount(raw.account) || raw.mode === 'exclusive' && raw.account === 'by-quota') || !['prefer-first', 'exclusive'].includes(raw.mode)
+export function personalPriorityWindow(raw, accounts = configuredPersonalAccounts()) {
+  if (!object(raw) || !(accounts.includes(raw.account) || raw.mode === 'exclusive' && raw.account === 'by-quota') || !['prefer-first', 'exclusive'].includes(raw.mode)
     || !idOK(raw.userDecisionRef) || !raw.userDecisionRef.startsWith('standing:personal-priority-')
     || typeof raw.quote !== 'string' || !raw.quote.trim() || typeof raw.revoked !== 'boolean'
     || !utc.test(raw.from) || !(utc.test(raw.until) || raw.mode === 'exclusive' && raw.until == null)) return null;
@@ -24,8 +24,8 @@ export function personalPriorityWindow(raw) {
     ...(exhaust === undefined ? {} : { exhaustAtUsed: exhaust }) };
 }
 
-export function activePersonalPriority(raw, now) {
-  const window = personalPriorityWindow(raw);
+export function activePersonalPriority(raw, now, accounts) {
+  const window = personalPriorityWindow(raw, accounts);
   return window && !window.revoked && Date.parse(window.from) <= now && (window.until === null || now < Date.parse(window.until)) ? window : null;
 }
 
@@ -49,7 +49,7 @@ export const exclusiveCodexTask = (task, snapshot) => snapshot.personalPriority?
 
 export function standingPersonalPriority(task, snapshot, candidate, account) {
   const window = snapshot.personalPriority;
-  if (!window || !windowIncludes(window, account.id) || account.kind !== 'chatgpt' || candidate.family !== 'gpt'
+  if (!window || !windowIncludes(window, account.id, snapshot.personalAccounts) || account.kind !== 'chatgpt' || candidate.family !== 'gpt'
     || candidate.effort === 'max' || task.requirements.resetRedemption || task.reviewClass
     || task.contentLabels.some(l => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(l))) return null;
   const fallback = snapshot.personalFallback;

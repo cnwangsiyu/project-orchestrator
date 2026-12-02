@@ -107,7 +107,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     const personalRows=assessment.rows.filter(r=>!company(candidateParts(snapshot,r.candidate).account)&&!r.estimate.stalled
       && r.estimate.startDelayMin === 0 && r.predicates.filter(p => !p.ok).every(p => p.gate)
       && (!strongRetry || r.candidate.modelId === traeStrongPersonalModel(strongRetry)
-        && ['main', 'b'].includes(r.candidate.accountId)));
+        && snapshot.personalAccounts.includes(r.candidate.accountId)));
     const personal=orderCandidates(task,snapshot,personalRows).winner;
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
       suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});

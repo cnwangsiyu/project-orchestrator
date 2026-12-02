@@ -78,11 +78,11 @@ export function presentRoute(plan, view, context) {
     if (reviewer.personalFallback?.approvalRef === snapshot.personalPriority.userDecisionRef)
       why.push(`second reviewer: ${reviewer.personalFallback.text}`);
   }
-  if (plan.kind === 'launch' && plan.trace?.comparator?.tierOverflow && ['main','b'].includes(c.accountId)
+  if (plan.kind === 'launch' && plan.trace?.comparator?.tierOverflow && snapshot.personalAccounts.includes(c.accountId)
     && !seat.personalFallback?.text.includes(tierDecision))
     why.push(`Ready ${c.accountId} ${c.modelId} takes precedence over the lower-tier company lane under the user decision of ${tierDecision}.`);
   if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)) {
-    const unavailable = snapshot.accounts.filter(a => a.kind === 'chatgpt' && ['main','b'].includes(a.id))
+    const unavailable = snapshot.accounts.filter(a => a.kind === 'chatgpt' && snapshot.personalAccounts.includes(a.id))
       .map(a => known(a.providerDenied) === true ? `${a.id} quota denied by provider`
         : t.exclusions.some(e => e.scope === 'account' && e.value === a.id) ? `${a.id} excluded` : null).filter(Boolean);
     const cause = unavailable.join(', ') || 'no eligible proper-tier personal lane can start';
@@ -398,5 +398,5 @@ export function presentRoute(plan, view, context) {
     eta,queuePatienceMin:patience,queueMode:strongFallback?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
     queueAlt,queueAlternative,pick,queueFallbackPolicy:snapshot.personalFallback?.enabled?snapshot.personalFallback:null,secondOpinion:plan.reviewers[0]?launch(plan.reviewers[0],plan.kind==='launch'):plan.reviewerProposals?.[0]?launch(plan.reviewerProposals[0],false):null,
     needsUserOK:[...new Set(needsUserOK)],tellUser:[...new Set(tellUser)],why,shortWhy,notes,shortNotes,fixedNotes,workerRulesVersion:sourceDigest.version,
-    redeemFirst:card ? { ...card, account:c.accountId, message:redemption.reason.text } : null,balance,quota,quotaSummary,plan };
+    redeemFirst:card ? { ...card, account:c.accountId, approvalRef:redemption.approvalRef ?? null, message:redemption.reason.text } : null,balance,quota,quotaSummary,plan };
 }

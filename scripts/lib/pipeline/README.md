@@ -35,9 +35,9 @@ an eligible company primary, and remain required before acceptance.
 On devices without company accounts, personal ChatGPT is the normal lane with
 standing permission. A provider denial removes the affected account. Rank main and b by remaining weekly percentage per hour until reset. Known weekly readings precede unknown, with main first on ties. The secretary handles reset cards after provider denial under the standing approval of 2026-11-24.
 
-The by-quota exclusive window covers main and b. Compare qualified lanes by expected finish, with a three-minute company tie band. Measured starts take precedence over unknown starts. Confirm an infrastructure interruption before rerouting the original task.
+The by-quota exclusive window covers all configured personal accounts. Compare qualified lanes by expected finish, with a three-minute company tie band. Measured starts take precedence over unknown starts. Confirm an infrastructure interruption before rerouting the original task.
 The window stays active across card resets until its explicit expiry or revocation.
-`personal-priority.mjs add FROM none REF QUOTE --mode exclusive` creates the open-ended by-quota window.
+`personal-priority.mjs add FROM none REF QUOTE --mode exclusive` creates the open-ended by-quota window. Use `--account <id>` with `--mode prefer-first` to name a configured personal account.
 Existing single-account files and prefer-first windows retain their original scope.
 New Codex threads recheck account availability at launch audit and immediately before `thread/start`.
 

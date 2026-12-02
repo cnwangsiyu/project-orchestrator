@@ -5,7 +5,6 @@ import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
 import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeStrongPersonalModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
-import { personalAccount } from './personal-priority.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
 // Use the existing company ladder to scope the new grant. A Flash entry in the
@@ -76,7 +75,7 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   const parts=r=>candidateParts(snapshot,r.candidate);
   const deniedSource = task.previousAttempts.at(-1);
   if (deniedSource?.terminalProviderDenial && deniedSource.rerouteReason === 'provider-quota-denied') {
-    const sibling = cohort.filter(r => r.ok && personalAccount(r.candidate.accountId)
+    const sibling = cohort.filter(r => r.ok && snapshot.personalAccounts.includes(r.candidate.accountId)
       && r.candidate.accountId !== deniedSource.actual?.accountId && !stalled(r) && !r.estimate.capacityReset);
     if (sibling.length) cohort = sibling;
   }
@@ -84,7 +83,7 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     &&(parts(r).account.kind!=='trae'||r.estimate.balance?.freeNow===true);
   // Remove light fallback rungs before computing the fastest finish and company tie band.
   const readyPersonal = r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
-    && personalAccount(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
+    && snapshot.personalAccounts.includes(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
   const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId);
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
@@ -106,9 +105,9 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     // Once personal wins the finish race, quota chooses between ready accounts
     // offering the same model and effort. Keep the company tie band intact.
     if (!companyTies.length) {
-      const winningSeats = new Set(leaders.filter(r => personalAccount(r.candidate.accountId) && ready(r))
+      const winningSeats = new Set(leaders.filter(r => snapshot.personalAccounts.includes(r.candidate.accountId) && ready(r))
         .map(r => `${r.candidate.modelId}:${r.candidate.effort}`));
-      cohort = timed.filter(r => leaders.includes(r) || personalAccount(r.candidate.accountId) && ready(r)
+      cohort = timed.filter(r => leaders.includes(r) || snapshot.personalAccounts.includes(r.candidate.accountId) && ready(r)
         && winningSeats.has(`${r.candidate.modelId}:${r.candidate.effort}`));
     }
     if (timed.length > 1) {
@@ -146,7 +145,7 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     const infraOverflow = usesExclusiveInfraOverflow(task, snapshot);
     const measuredCompany = infraOverflow ? usableCompany.filter(r => companyServesInfraRetry(snapshot, r)) : [];
     const personalOverflow = infraOverflow && !measuredCompany.length ? cohort.filter(r => r.ok && ready(r)
-      && personalAccount(r.candidate.accountId) && r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef)) : [];
+      && snapshot.personalAccounts.includes(r.candidate.accountId) && r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef)) : [];
     const companyServing = usableCompany.filter(r => r.estimate.confidence === 'UNKNOWN'
       || r.estimate.startDelayMin <= (snapshot.personalFallback?.queueWaitMinutes ?? 5));
     if (measuredCompany.length) cohort = measuredCompany;
@@ -214,8 +213,8 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     const used = weekly?.used ?? null;
     const hoursLeft = (weekly?.resetsAt - snapshot.decisionAt) / 3600000;
     return {id,used,hoursLeft,deadline:known(account.budget)?.deadline,live:known(account.transport)===true};
-  }));
-  if (launch.lowerRankedPeer) cohort = cohort.filter(r => r.candidate.accountId !== launch.lowerRankedPeer);
+  }), undefined, undefined, snapshot.personalAccounts);
+  if (launch.lowerRankedPeers.length) cohort = cohort.filter(r => !launch.lowerRankedPeers.includes(r.candidate.accountId));
   const personalAccounts=launch.open.map(r=>r.id);
   const personalOrder=new Map(personalAccounts.map((id,i)=>[id,i]));
   if(launch.below.length) cohort=cohort.filter(r=>candidateParts(snapshot,r.candidate).account.kind!=='chatgpt'
@@ -268,7 +267,7 @@ export function orderDispatch(task, snapshot, rows) {
   const fallback = traeStrongRetry(task);
   if (fallback) {
     const fallbackModel = traeStrongPersonalModel(fallback);
-    const personal = rows.filter(r => personalAccount(r.candidate.accountId)
+    const personal = rows.filter(r => snapshot.personalAccounts.includes(r.candidate.accountId)
       && r.candidate.modelId === fallbackModel
       && !r.estimate.stalled && r.estimate.startDelayMin === 0);
     return orderCandidates(task, snapshot, personal);
@@ -277,7 +276,7 @@ export function orderDispatch(task, snapshot, rows) {
   const baseline = orderCandidates(task, snapshot, rows);
   const personal = baseline.winner?.candidate;
   const flags = task.flags;
-  if (snapshot.decisionAt < Date.parse(traeStrongSince) || !personalAccount(personal?.accountId)
+  if (snapshot.decisionAt < Date.parse(traeStrongSince) || !snapshot.personalAccounts.includes(personal?.accountId)
     || !['normal', 'hard'].includes(task.tier)
     || !task.contentLabels.includes('ordinary') || task.qualityFailures
     || task.selectionCause === 'quality-escalation' || task.background || flags.signing

@@ -1,3 +1,4 @@
+import { accountRegistryPath, configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -17,7 +18,7 @@ const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
 const exec = promisify(execFile);
 const sharedDirectory = () => process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
-const hubAccounts = ['ttadk', 'trae', 'main', 'b'];
+const personalFor = shared => configuredPersonalAccounts(accountRegistryPath({ ...process.env, RULES_SHARED: shared }));
 const QUOTA_REFRESH_TIMEOUT = 5 * 60_000;
 export const pools = ['devbox-cn', 'devbox-cn-light', 'local', 'local-light', 'local-build', 'mini2'];
 export const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
@@ -100,7 +101,7 @@ export function parseWorkers(data) {
     row.queueStalled ? 'stalled' : ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running'));
 }
 
-export function parseQuota(data, fallback = false, now = Date.now()) {
+export function parseQuota(data, fallback = false, now = Date.now(), personal = configuredPersonalAccounts()) {
   record(data, '额度');
   const account = (name) => data.codexAccounts?.find((a) => a.name === name);
   const trae = fallback ? account('trae') : data.trae;
@@ -124,17 +125,17 @@ export function parseQuota(data, fallback = false, now = Date.now()) {
       percent: number(bucket.used) !== null && bucket.limit > 0 ? 100 * bucket.used / bucket.limit : null }));
   }
   const windowMeter = (id, label, window, extra) => meter(id, label, { ...window, percent: window?.used }, extra);
-  for (const name of ['main', 'b']) {
-    const personal = fallback ? account(name) : data.codex?.find((a) => a.name === name);
-    const cards = { resetCards: number(personal?.resets?.count) };
-    items.push(windowMeter(`${name}-5h`, `个人 ${name} 5小时`, fiveHour(personal?.windows), cards),
-      windowMeter(name, `个人 ${name} 本周`, fallback ? weekly(personal?.windows) : personal?.week, cards));
+  for (const name of personal) {
+    const row = fallback ? account(name) : data.codex?.find((a) => a.name === name);
+    const cards = { resetCards: number(row?.resets?.count) };
+    items.push(windowMeter(`${name}-5h`, `个人 ${name} 5小时`, fiveHour(row?.windows), cards),
+      windowMeter(name, `个人 ${name} 本周`, fallback ? weekly(row?.windows) : row?.week, cards));
   }
   const claudeWindows = fallback ? data.claude : data.claude?.windows;
   const claude5h = fiveHour(claudeWindows);
   if (claude5h) items.push(windowMeter('claude-5h', 'Claude 5小时', claude5h));
   items.push(windowMeter('claude', 'Claude 本周', fallback ? weekly(claudeWindows) : data.claude?.week));
-  const hubs = hubAccounts.map((name) => {
+  const hubs = ['ttadk', 'trae', ...personal].map((name) => {
     const cached = account(name);
     const state = fallback ? cached?.live === true ? (cached.hubBroken ? 'degraded' : 'up') : cached?.live === false ? 'down' : null
       : data.hubs?.find((h) => h.account === name)?.state;
@@ -149,13 +150,14 @@ export function parseQuota(data, fallback = false, now = Date.now()) {
 export function makeQuotaSource({ shared = sharedDirectory(), command = run, waitMs = 1_000 } = {}) {
   let pending, lastLive, lastFailed = false;
   return async (signal, now) => {
+    const personal = personalFor(shared);
     // A cold read can run through multiple provider timeouts. The collector
     // only waits briefly for the warm path and never cancels the refresh.
     const refresh = pending ??= Promise.resolve()
       .then(() => command(process.execPath, [quotaScript, '--json'], AbortSignal.timeout(QUOTA_REFRESH_TIMEOUT), QUOTA_REFRESH_TIMEOUT))
       .then(JSON.parse)
       .then((raw) => {
-        parseQuota(raw, false, now);
+        parseQuota(raw, false, now, personal);
         lastFailed = false;
         return (lastLive = raw);
       })
@@ -164,13 +166,13 @@ export function makeQuotaSource({ shared = sharedDirectory(), command = run, wai
     const wait = new AbortController();
     const live = await Promise.race([refresh, sleep(waitMs, null, { signal: AbortSignal.any([signal, wait.signal]) })])
       .finally(() => wait.abort());
-    if (live) return parseQuota(live, false, now);
+    if (live) return parseQuota(live, false, now, personal);
 
     let cached;
-    try { cached = parseQuota(await jsonFile(path.join(shared, 'quota.json'), signal), true, now); }
+    try { cached = parseQuota(await jsonFile(path.join(shared, 'quota.json'), signal), true, now, personal); }
     catch (error) { if (!lastLive || signal.aborted) throw error; }
     if (lastLive) {
-      const recent = parseQuota(lastLive, false, now);
+      const recent = parseQuota(lastLive, false, now, personal);
       const sampled = (value) => Date.parse(value.checkedAt) || -Infinity;
       if (!cached || sampled(recent) >= sampled(cached)) return { ...recent, fallback: lastFailed };
     }
@@ -392,6 +394,8 @@ async function quotaHistory(data, signal, now) {
 }
 
 async function activityState(shared, rulesFile, signal, now) {
+  const personal = personalFor(shared);
+  const laneLabel = id => id === 'ttadk' || id === 'trae' ? id.toUpperCase() : personal.includes(id) ? `个人 ${id}` : string(id) || '其他通道';
   const cutoff = now - 12 * 3600_000;
   const events = [];
   const rerouted = new Set();
@@ -403,7 +407,7 @@ async function activityState(shared, rulesFile, signal, now) {
     else if (row.event === 'failed') events.push({ at, project: string(row.project),
       text: row.status === 'interrupted' ? `${task} 已中断` : `${task} 失败`, tone: row.status === 'interrupted' ? 'warn' : 'bad' });
     else if (row.event === 're-routed') {
-      const lane = { trae: 'TRAE', ttadk: 'TTADK', main: '个人 main', b: '个人 b' }[row.account] ?? (string(row.account) || '其他通道');
+      const lane = laneLabel(row.account);
       events.push({ at, project: string(row.project), text: `${task} 已改派到 ${lane}`, tone: 'warn' });
       rerouted.add(`${row.project}\0${task}`);
     }
@@ -415,7 +419,7 @@ async function activityState(shared, rulesFile, signal, now) {
     const id = `${row.project}\0${row.name}`;
     const before = route.get(id);
     if (row.state === 'running' && before?.account && before.account !== row.account && before.state !== 'completed') {
-      const lane = { trae: 'TRAE', ttadk: 'TTADK', main: '个人 main', b: '个人 b' }[row.account] ?? (string(row.account) || '其他通道');
+      const lane = laneLabel(row.account);
       if (!rerouted.has(id)) events.push({ at, project: string(row.project), text: `${string(row.name)} 已改派到 ${lane}`, tone: 'warn' });
     }
     if (row.actualStatus === 'KNOWN' || row.state !== 'running') route.set(id, { account: string(row.account), state: string(row.state) });

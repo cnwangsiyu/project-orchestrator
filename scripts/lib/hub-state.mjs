@@ -1,3 +1,4 @@
+import { accountRegistryPath, configuredPersonalAccounts } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { rulesShared } from './global-rules.mjs';
@@ -114,7 +115,7 @@ export function writeHubLog(home, account, chunk, error = false, limit = HUB_LOG
 }
 
 // Metadata only: never read hub/proxy log contents or account/login files.
-export function readHubDiagnostics(home, accounts = ['ttadk', 'trae', 'main', 'b']) {
+export function readHubDiagnostics(home, accounts = ['ttadk', 'trae', ...configuredPersonalAccounts(accountRegistryPath(process.env, home))]) {
   const errors = [];
   const entries = accounts.map((account) => {
     let state = null;

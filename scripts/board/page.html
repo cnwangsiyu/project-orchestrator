@@ -120,7 +120,8 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
 'use strict';
 const $ = (id) => document.getElementById(id);
 const projects = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view': 'Lynx', orchestrator: '全局规则' };
-const accounts = { trae: 'TRAE', ttadk: 'TTADK', main: '个人 main', b: '个人 b', claude: 'Claude' };
+const accountLabel = id => id === 'trae' || id === 'ttadk' ? id.toUpperCase() : id === 'claude' ? 'Claude'
+  : snapshot?.quota.items.some(q => q.id === id && Object.hasOwn(q, 'resetCards')) ? `个人 ${id}` : id;
 const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
 const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '通道', 'local-light': '轻型', 'local-build': '完整构建', mini2: '轻型' };
 const order = ['开发机 9', '开发机 8', '开发机 1', '主 mini', 'mini2'];
@@ -209,7 +210,7 @@ function taskNode(task) {
     ? task.title : `${task.task} ${task.title}`;
   row.desc.textContent = [task.stateReason, task.summary].filter(Boolean).join(' · ');
   const held = resources(task);
-  const lane = [accounts[task.account] ?? task.account, task.model || '模型未知', task.effort || '强度未知'].filter(Boolean).join(' · ');
+  const lane = [accountLabel(task.account), task.model || '模型未知', task.effort || '强度未知'].filter(Boolean).join(' · ');
   update(row.meta, [lane, ...held], ([label, ...items]) => [el('span', 'pill acc', label), ...items.map((item) => el('span', 'pill', item))]);
   const queue = task.queueSince || task.queueState || task.queueStalled ? [task.queueStalled || task.state === 'stalled' ? '卡住' : task.state === 'queued' ? '排队中' : task.queueState || '运行中',
     task.queuePosition != null ? `位置 ${task.queuePosition}` : '', Number.isFinite(task.queueWaitMinutes) ? `已等 ${duration(task.queueWaitMinutes * 60_000)}` : ''].filter(Boolean).join(' · ') : '未排队';
@@ -314,11 +315,11 @@ function renderQuota({ items, hubs }) {
   const lanes = items.map((q) => {
     const label = Number.isFinite(q.percent) ? `${decimal(q.percent)}%` : '—';
     const tone = q.exhausted ? 'bad' : q.expired || q.percent >= 65 ? 'warn' : '';
-    const sub = [q.exhausted ? '用完了' : q.expired ? '已到重置时间，等待新数据' : '', q.id === 'main' ? '只作溢出' : '',
+    const sub = [q.exhausted ? '用完了' : q.expired ? '已到重置时间，等待新数据' : '',
       q.resetCards !== undefined ? `重置卡 ${q.resetCards ?? '—'} 张` : ''];
     return el('div', 'q', el('div', 'h', q.label, el('span', '', `${label} · ${time(q.resetsAt, fullClock)}`)), meter(q.percent, q.label, tone), el('small', '', sub.filter(Boolean).join(' · ')));
   });
-  if (hubs.length) lanes.push(el('div', 'q', el('small', '', 'Hub：', hubs.map((h) => `${accounts[h.name] ?? h.name} ${h.state === 'up' ? '正常' : h.state === 'down' ? '离线' : h.state === 'degraded' ? '异常' : '未知'}`).join(' · '))));
+  if (hubs.length) lanes.push(el('div', 'q', el('small', '', 'Hub：', hubs.map((h) => `${accountLabel(h.name)} ${h.state === 'up' ? '正常' : h.state === 'down' ? '离线' : h.state === 'degraded' ? '异常' : '未知'}`).join(' · '))));
   return lanes;
 }
 function renderCards(cards, recent, missing) {

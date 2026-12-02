@@ -1,3 +1,4 @@
+import { personalAccountIds } from '../personal-accounts.mjs';
 import { VERSION, EFFORTS, array, object, idOK, modelSelector, isAstra, stable, modelId, familyOf, compare, unique, nonnegative, finite, clone, freeze, fingerprint, reason } from './common.mjs';
 import { normalizeTraeDaily } from '../trae-quota-aliases.mjs';
 import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback.mjs';
@@ -157,12 +158,15 @@ export function createSnapshot(raw, options = {}) {
       ...(h.modelAccess === true ? { modelAccess: true, probeInFlight: h.probeInFlight === true } : {}), evidence };
   }).sort((a, b) => compare(fingerprint(a), fingerprint(b)));
   const approvals = rows(raw.approvals ?? [], 'approvals').map(cloneApproval).filter(Boolean).sort((a, b) => compare(a.id, b.id));
-  const personalPriority = !unsupported && !invalidTime && activePersonalPriority(raw.personalPriority, decisionAt);
+  const personalAccounts = Array.isArray(raw.personalAccounts)
+    ? personalAccountIds(Object.fromEntries(raw.personalAccounts.filter(idOK).map(id => [id, { kind: 'chatgpt' }])))
+    : personalAccountIds(null);
+  const personalPriority = !unsupported && !invalidTime && activePersonalPriority(raw.personalPriority, decisionAt, personalAccounts);
   const snapshot = { schemaVersion: VERSION, collectedFrom, collectedThrough, decisionAt: nonnegative(decisionAt) ? decisionAt : null,
     policyVersion: raw.policyVersion ?? VERSION, policyHash: raw.policyHash ?? VERSION, catalogVersion: raw.catalogVersion ?? VERSION,
     capabilityVersion: raw.capabilityVersion ?? VERSION, qualityRelationVersion: raw.qualityRelationVersion ?? VERSION,
     qualityRelations: rows(raw.qualityRelations ?? [], 'qualityRelations').map((r) => ({ from: r.from, to: r.to, version: r.version, evidenceId: r.evidenceId })),
-    accounts, models, lanes, approvals, health,
+    accounts, models, lanes, approvals, health, personalAccounts,
     personalFallback: personalFallbackPolicy(raw.personalFallback, decisionAt),
     ...(personalPriority ? { personalPriority } : {}),
     resources: obs(raw.resources, 'resources', object), dependencies: obs(raw.dependencies, 'dependencies', strings),
@@ -190,7 +194,8 @@ function cloneApproval(a) {
     && ['roles', 'accounts', 'models', 'efforts', 'origins', 'apps'].every((k) => Array.isArray(s[k]) && s[k].every((v) => typeof v === 'string')))
     .map((s) => ({ taskId: s.taskId, constraintHash: s.constraintHash, action: s.action, roles: unique(s.roles), accounts: unique(s.accounts),
       models: unique(s.models.map(modelSelector)), efforts: unique(s.efforts), artifactHash: s.artifactHash ?? null, origins: unique(s.origins), apps: unique(s.apps),
-      allowPersonalWithCompany: s.allowPersonalWithCompany === true }));
+      allowPersonalWithCompany: s.allowPersonalWithCompany === true,
+      ...(s.action === 'reset-redemption' && typeof s.cardId === 'string' ? { cardId: s.cardId } : {}) }));
   // Older --astra records store identical quota and Astra scopes with a concrete
   // version. Upgrade just that paired permission, preserving every other limit.
   const astraScopes = new Set(scopes.filter(p => p.action === 'astra').map(stable));

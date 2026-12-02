@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Record a user's scoped personal-quota approval for one routed task (BC-86).
-//   approval.mjs add --account <id> --ref <user decision ref> --until <ISO time> [--note "..."] -- <route.mjs args>
+//   approval.mjs add --account <id> --ref <user decision ref> --until <ISO time> [--reset-redemption] [--note "..."] -- <route.mjs args>
 //   approval.mjs list [--all]
 //   approval.mjs revoke <id>
 // `add` runs route.mjs with the given args, takes the personal-quota gate scope for that account
 // from the plan, and appends an approval entry that expires at --until. It prints the id to pass
 // back to route.mjs as --user-ok. Only record approvals the user actually gave (verbatim ref).
+import { resetApprovalRef } from './lib/reset-redemption.mjs';
 import { fingerprint, isAstra } from './lib/pipeline/common.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,7 +27,7 @@ const idSafe = (s) => String(s).replace(/[^a-zA-Z0-9_.:@/-]+/g, '-').replace(/\.
 const argv = process.argv.slice(2);
 const cmd = argv[0];
 if (!cmd || cmd === '--help' || cmd === '-h') {
-  console.log('usage: approval.mjs add --account <id> --ref <user decision ref> --until <ISO> [--astra] [--note "..."] -- <route.mjs args>\n       approval.mjs list [--all]\n       approval.mjs revoke <id>');
+  console.log('usage: approval.mjs add --account <id> --ref <user decision ref> --until <ISO> [--astra] [--reset-redemption] [--note "..."] -- <route.mjs args>\n       approval.mjs list [--all]\n       approval.mjs revoke <id>');
   process.exit(cmd ? 0 : 2);
 }
 if (cmd === 'list') {
@@ -53,6 +54,8 @@ const own = argv.slice(1, sep), routeArgs = argv.slice(sep + 1);
 const opt = (k) => { const i = own.indexOf(`--${k}`); return i >= 0 ? own[i + 1] : undefined; };
 const account = opt('account'), ref = opt('ref'), until = Date.parse(opt('until') ?? '');
 if (!account || !ref || !Number.isFinite(until)) die('add needs --account, --ref and --until <ISO time>');
+const reset = own.includes('--reset-redemption');
+if (reset && !resetApprovalRef(ref)) die('reset redemption needs an explicit user card reference');
 if (until <= Date.now()) die('--until is in the past');
 let plan;
 if(opt('queue-notice')) {
@@ -67,12 +70,12 @@ if(opt('queue-notice')) {
   try { plan = JSON.parse(r.stdout).plan; } catch { die(`route.mjs did not return a plan: ${(r.stderr || r.stdout).slice(0, 400)}`, 1); }
 }
 // --astra also records the personal Astra family gate (only when the user's decision covers Astra).
-const kinds = ['personal-quota',...(own.includes('--astra')?['astra']:[]),...(own.includes('--max')?['max-effort']:[]),...(own.includes('--fable')?['fable']:[])];
-const gates = (plan?.gates ?? []).filter((g) => kinds.includes(g.kind) && g.scope?.accounts?.includes(account));
+const kinds = reset ? ['reset-redemption'] : ['personal-quota',...(own.includes('--astra')?['astra']:[]),...(own.includes('--max')?['max-effort']:[]),...(own.includes('--fable')?['fable']:[])];
+const gates = (plan?.gates ?? []).filter((g) => kinds.includes(g.kind) && g.scope?.accounts?.includes(account) && (!reset || g.scope.cardId));
 if (!gates.length) {
   const asked = (plan?.gates ?? []).map((g) => g.scope?.accounts?.join(',')).filter(Boolean);
   die(asked.length ? `the route asks for ${asked.join(' / ')}, not ${account}; add --exclude-account for the others to the route args`
-    : `the route needs no personal-quota approval for ${account} (it may already run on company quota)`, 1);
+    : `the route needs no ${reset ? 'reset-redemption' : 'personal-quota'} approval for ${account}`, 1);
 }
 // allowPersonalWithCompany: the user chose this personal account explicitly; without it the gate
 // still blocks whenever company lane status is UNKNOWN or stale.
@@ -82,6 +85,8 @@ const scopes = gates.map((g) => ({ ...g.scope,
 const taskId = scopes[0].taskId, baseId = idSafe(`user-${account}-${taskId}-${new Date(until).toISOString().slice(0, 13)}`);
 const id = withLock(file, () => {
   const scopeHash = fingerprint(scopes), existing = read();
+  if (reset && existing.some(a => a.userDecisionRef === idSafe(ref) && a.scopes?.some(s => s.action === 'reset-redemption')))
+    throw Error('this user card already has a reset-redemption approval');
   // A correction with the same expiry can coexist with the original grant.
   const conflict = existing.some(a => a.id === baseId && fingerprint(a.scopes) !== scopeHash);
   const id = conflict ? `${baseId.slice(0, 100)}-${scopeHash}` : baseId;
@@ -92,4 +97,4 @@ const id = withLock(file, () => {
   return id;
 });
 console.log(id);
-console.error(`approval: recorded ${id} (${account}, task ${taskId}, until ${new Date(until).toISOString()}); route again with --user-ok ${id}`);
+console.error(`approval: recorded ${id} (${account}, task ${taskId}, until ${new Date(until).toISOString()}); ${reset ? `approved credit ${scopes[0].cardId}; pass --user-ok ${id} and --credit to reset-credit-use` : `route again with --user-ok ${id}`}`);

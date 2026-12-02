@@ -1,3 +1,4 @@
+import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble } from './worker-launch.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -184,7 +185,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const pick = route.pick;
   const picks = [pick, route.secondOpinion].filter(Boolean);
   const fallback = route.queueFallbackPolicy;
-  const denialReplacement = reason === 'provider-quota-denied' && !policy && ['main','b'].includes(pick.account)
+  const personalAccounts = configuredPersonalAccounts();
+  const denialReplacement = reason === 'provider-quota-denied' && !policy && personalAccounts.includes(pick.account)
     && pick.account !== from.account && route.plan?.kind === 'launch'
     && route.plan.primary?.candidate.accountId === pick.account && !pick.company;
   const standingPersonal = (p) => p === pick && reason === 'queue-too-slow' && !policy && fallback?.enabled
@@ -194,7 +196,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const strongPersonal = strongHandoff && route.plan?.kind === 'launch'
     && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
     && route.plan.primary?.candidate.accountId === pick.account
-    && ['main', 'b'].includes(pick.account) && pick.model === alternative.model && !pick.company;
+    && personalAccounts.includes(pick.account) && pick.model === alternative.model && !pick.company;
   if (strongHandoff && !strongPersonal
     || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)

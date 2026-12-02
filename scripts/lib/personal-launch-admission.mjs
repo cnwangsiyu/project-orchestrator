@@ -1,8 +1,9 @@
 // Read current public policy/quota metadata at each new-thread boundary.
+import { accountRegistryPath, configuredPersonalAccounts } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { company } from './pipeline/common.mjs';
-import { PERSONAL_PRIORITY_FILE, personalAccount, windowIncludes, personalPriorityWindow, activePersonalPriority } from './pipeline/personal-priority.mjs';
+import { PERSONAL_PRIORITY_FILE, windowIncludes, personalPriorityWindow, activePersonalPriority } from './pipeline/personal-priority.mjs';
 import { publishPersonalQuota, readQuotaCache } from './routing-observations.mjs';
 import { readPersonalCodexQuota } from './codex-quota.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
@@ -16,16 +17,17 @@ export function assertExclusiveNewThread({ account = 'main', vendor = 'codex', c
   const cacheFile = cache ?? process.env.QUOTA_CACHE ?? path.join(shared, 'quota.json');
   const data = readQuotaCache(cacheFile);
   const row = Array.isArray(data?.codexAccounts) ? data.codexAccounts.find(a => a?.name === account) : null;
-  if (personalAccount(account) && activePersonalProviderDenial({ shared, account, observation: row && { ...row, seenAt: row.seenAt ?? data.checkedAt }, now: time }))
+  const personalAccounts = configuredPersonalAccounts(accountRegistryPath({ ...process.env, RULES_SHARED: shared }));
+  if (personalAccounts.includes(account) && activePersonalProviderDenial({ shared, account, personalAccounts, observation: row && { ...row, seenAt: row.seenAt ?? data.checkedAt }, now: time }))
     refuse(`${account} provider usageLimitExceeded denial is still active; reroute`);
   let raw;
   try { raw = JSON.parse(fs.readFileSync(path.join(shared, PERSONAL_PRIORITY_FILE), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return; refuse('current personal priority window is unreadable'); }
-  const valid = personalPriorityWindow(raw);
+  const valid = personalPriorityWindow(raw, personalAccounts);
   if (!valid) refuse('current personal priority window is invalid');
-  const window = activePersonalPriority(valid, time);
+  const window = activePersonalPriority(valid, time, personalAccounts);
   if (window?.mode !== 'exclusive') return;
-  if (!windowIncludes(window, account)) refuse(`exclusive personal window is active: ${account} is ineligible`);
+  if (!windowIncludes(window, account, personalAccounts)) refuse(`exclusive personal window is active: ${account} is ineligible`);
   if (profiles[account]?.kind !== undefined && profiles[account].kind !== 'chatgpt') refuse(`personal account metadata for ${account} is unavailable`);
   const at = row?.seenAt ?? data?.checkedAt;
   const available = row?.live === true && !row.stateUnknown && !row.statusReadFailed

@@ -116,8 +116,8 @@ try {
   });
   check('equal-usage ties prefer live hub, then name; tie groups do not chain past six hours', () => {
     const a = { id: 'b', used: 0, deadline: 100, live: false }, b = { id: 'main', used: 0, deadline: 100.01, live: true };
-    assert.equal(personalLaunchChoice([a, b]).pick.id, 'main');
-    a.live = true; assert.equal(personalLaunchChoice([b, a]).pick.id, 'main');
+    assert.equal(personalLaunchChoice([a, b], undefined, undefined, ['main', 'b']).pick.id, 'main');
+    a.live = true; assert.equal(personalLaunchChoice([b, a], undefined, undefined, ['main', 'b']).pick.id, 'main');
     const rows = [{ id: 'a', used: 80, deadline: 100, live: true }, { id: 'b', used: 20, deadline: 105, live: true },
       { id: 'c', used: 0, deadline: 110, live: true }];
     for (const input of [rows, [...rows].reverse(), [rows[1], rows[2], rows[0]]]) assert.equal(personalLaunchChoice(input).pick.id, 'b');
@@ -148,6 +148,7 @@ try {
   check('quota comparison explains why main wins', () => {
     const d = data();
     d.codexAccounts[0] = account('b', 98, 110);
+    fs.writeFileSync(registry, JSON.stringify(Object.fromEntries(d.codexAccounts.map(a => [a.name, { home: a.home, hub, models: a.models }]))));
     const r = route(d);
     assert.equal(r.kind, 'launch'); assert.equal(r.pick.account, 'main');
     assert.match(r.why.join('\n'), /weekly quota remaining per hour until reset favors main/);

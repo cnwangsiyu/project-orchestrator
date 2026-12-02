@@ -62,7 +62,7 @@ If a personal-quota gate finds a current approval for the same account, task and
 **Hub recovery / persistence (user, 2026-11-13):** probe `codex-worker --account <name> list --limit 1` first;
 start with `codex-worker --account <name> hub` only if unreachable, and tell the global-rules owner. An empty
 successful list is reachable, not a restart signal. [KeepAlive templates and owner-only install commands](rules-enforcement.md#opt-in-launchd-hubs)
-cover ttadk including its proxy, trae, main and b; `hub --foreground` owns children under launchd, not Claude.
+cover ttadk including its proxy, trae, and configured personal accounts; `hub --foreground` owns children under launchd, not Claude.
 
 `codex exec` can't be steered mid-run, but the app-server protocol can: `turn/steer` injects a message into the running turn (taken
 into account in that same turn), and `turn/interrupt` stops it. `scripts/codex-worker.mjs` wraps this. Every command connects to its account's
@@ -138,9 +138,9 @@ card gains about `used + time-left/window − 1` windows:
   - every account is at ≥99%, or
   - a card would otherwise expire. A card that expires before its window resets sets a deadline to spend that
     account by, with a break-even usage below which the card isn't worth redeeming.
-- Redeem with `codex-worker.mjs [--account <name>] reset-credit-use --key <new uuid>`. Reuse the same key if you retry
+- Redeem with `codex-worker.mjs [--account <name>] reset-credit-use --key <new uuid> --credit <id> --user-ok <approval-id>`. Reuse the same key if you retry
   the same attempt. Redeeming is irreversible: ask the user every time and redeem only after an explicit yes; there is no
-  standing approval (user, 2026-11-03).
+  standing approval (user, 2026-12-01). Record the user’s card approval with `approval.mjs add --reset-redemption`; if unanswered, do not redeem.
 - After redeeming, run `quota.mjs --fresh`.
 
 ## TTADK (company gateway) as a Codex account (user, 2026-11-07)

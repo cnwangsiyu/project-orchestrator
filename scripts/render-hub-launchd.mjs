@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Render templates only. Never copy to LaunchAgents or call launchctl.
+import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './lib/personal-accounts.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,14 +22,12 @@ const skill = path.resolve(opts.skill ?? SKILL_ROOT);
 let accounts;
 if (opts.accounts !== undefined) accounts = opts.accounts.split(',').map((name) => name.trim());
 else {
-  const registry = process.env.CODEX_ACCOUNTS ?? path.join(home, '.claude/orchestrator/_shared/codex-accounts.json');
+  const registry = accountRegistryPath(process.env, home);
   try {
-    const registered = JSON.parse(fs.readFileSync(registry, 'utf8'));
-    if (!registered || typeof registered !== 'object' || Array.isArray(registered)) throw Error('invalid account registry');
-    accounts = Object.keys(registered);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    accounts = ['ttadk', 'trae', 'main', 'b'];
+    const registered = readAccountRegistry(registry), personal = personalAccountIds(registered);
+    accounts = [...Object.keys(registered).filter(id => !personal.includes(id)), ...personal];
+  } catch {
+    accounts = ['ttadk', 'trae', ...personalAccountIds(null)];
   }
 }
 if (accounts.some((name) => !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(name))) throw Error('invalid account name');

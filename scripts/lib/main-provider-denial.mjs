@@ -1,9 +1,10 @@
+import { accountRegistryPath, configuredPersonalAccounts } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { withLock, writeJson } from './shared-file.mjs';
 
-export const denialFile = (shared, account) => {
-  if (!['main', 'b'].includes(account)) throw Error('unknown personal account');
+export const denialFile = (shared, account, personalAccounts = configuredPersonalAccounts(accountRegistryPath({ ...process.env, RULES_SHARED: shared }))) => {
+  if (!personalAccounts.includes(account)) throw Error('unknown personal account');
   return path.join(shared, `${account}-provider-denial.json`);
 };
 const finite = value => Number.isFinite(value) && value >= 0;
@@ -13,7 +14,7 @@ export function isUsageLimitExceeded(error) {
   return ['code', 'type', 'codexErrorInfo', 'errorCode', 'message', 'error', 'data'].some(field => isUsageLimitExceeded(error[field]));
 }
 
-export function recordPersonalProviderDenial({ shared, account = 'main', error, thread, turn, observation, now = Date.now() }) {
+export function recordPersonalProviderDenial({ shared, account = 'main', error, thread, turn, observation, personalAccounts, now = Date.now() }) {
   if (!isUsageLimitExceeded(error)) return null;
   const windows = (observation?.windows ?? []).filter(window => finite(window.used) && finite(window.resetsAt))
     .map(({ used, resetsAt, windowMins }) => ({ used, resetsAt, windowMins }));
@@ -21,9 +22,9 @@ export function recordPersonalProviderDenial({ shared, account = 'main', error, 
   const resetsAt = limiting.length ? Math.min(...limiting.map(window => window.resetsAt)) : null;
   const denial = { account, code: 'usageLimitExceeded', at: now, resetsAt, thread, turn, windows };
   let recorded = denial;
-  withLock(denialFile(shared, account), () => {
+  withLock(denialFile(shared, account, personalAccounts), () => {
     let previous;
-    try { previous = JSON.parse(fs.readFileSync(denialFile(shared, account), 'utf8')); }
+    try { previous = JSON.parse(fs.readFileSync(denialFile(shared, account, personalAccounts), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     if (thread && turn && previous?.receipts?.some(receipt => receipt.thread === thread && receipt.turn === turn)) {
       recorded = previous;
@@ -32,14 +33,14 @@ export function recordPersonalProviderDenial({ shared, account = 'main', error, 
     const receipts = (previous?.receipts ?? (previous ? [previous] : []))
       .filter(receipt => receipt.thread !== thread || receipt.turn !== turn);
     receipts.push({ thread, turn, code: denial.code, at: now });
-    writeJson(denialFile(shared, account), { ...denial, receipts: receipts.slice(-128) });
+    writeJson(denialFile(shared, account, personalAccounts), { ...denial, receipts: receipts.slice(-128) });
   }, { timeoutMs: 0 });
   return recorded;
 }
 
-export function activePersonalProviderDenial({ shared, account = 'main', observation, now = Date.now() }) {
+export function activePersonalProviderDenial({ shared, account = 'main', observation, personalAccounts, now = Date.now() }) {
   let denial;
-  try { denial = JSON.parse(fs.readFileSync(denialFile(shared, account), 'utf8')); }
+  try { denial = JSON.parse(fs.readFileSync(denialFile(shared, account, personalAccounts), 'utf8')); }
   catch (error) {
     if (error.code === 'ENOENT') return null;
     return { code: 'usageLimitExceeded', at: now, resetsAt: null, unreadable: true };

@@ -1,5 +1,6 @@
 // state: read Claude's and every Codex account's usage, and derive the quota state that quota.mjs prints and route.mjs
 // routes on. All quota policy lives here (POLICY, analyze, leanLines), so both scripts and the docs agree.
+import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './personal-accounts.mjs';
 import { policyModel } from './pipeline/common.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,7 +15,7 @@ import { withLock, writeJson as atomicJson } from './shared-file.mjs';
 import { readHubState } from './hub-state.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { PERSONAL_LAUNCH_HEADROOM, PERSONAL_DEADLINE_TIE_H, personalLaunchChoice } from './personal-launch.mjs';
-import { activePersonalPriority, personalPriorityGuard, personalAccount, windowIncludes } from './pipeline/personal-priority.mjs';
+import { activePersonalPriority, personalPriorityGuard, windowIncludes } from './pipeline/personal-priority.mjs';
 import { weeklyProjection } from './pipeline/quota.mjs';
 import { hubBroken, readCodexUsage, readPersonalCodexQuota } from './codex-quota.mjs';
 export { hubBroken, PANIC_WINDOW_MIN, recentPanic } from './codex-quota.mjs';
@@ -75,7 +76,7 @@ const readClaude = () => {
 // side. Without the file there is one profile, `main` (~/.codex, the default hub). The file also keeps each account's
 // last reading; an account whose hub is down is projected from it (windows roll over at their reset).
 export const SHARED = path.join(os.homedir(), '.claude', 'orchestrator', '_shared');
-export const ACCOUNTS = process.env.CODEX_ACCOUNTS || path.join(SHARED, 'codex-accounts.json');
+export const ACCOUNTS = accountRegistryPath();
 const WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'codex-worker.mjs');
 export const MAIN_PROFILE = { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' };
 
@@ -85,9 +86,7 @@ export const readProfiles = () => {
   // A corrupt registry is not an unconfigured device. Retry a racing replacement, but never overwrite it with main.
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const reg = JSON.parse(fs.readFileSync(ACCOUNTS, 'utf8'));
-      if (!reg || Array.isArray(reg) || typeof reg !== 'object'
-        || Object.values(reg).some((p) => !p || typeof p !== 'object' || Array.isArray(p))) throw Error('invalid registry');
+      const reg = readAccountRegistry(ACCOUNTS);
       if (!Object.keys(reg).length) reg.main = { ...MAIN_PROFILE };
       return reg;
     } catch (e) {
@@ -692,7 +691,7 @@ export const POLICY = {
 // weeks: a full new week, minus the unused share forfeited, minus the delay to the next natural reset (the clock
 // restarts). So redeem once the week is spent (gain ≈ d/T): the earlier in a cycle, the more it gains. A card that
 // expires before the natural reset sets a deadline for spending the account.
-const cardPlan = (s, resets, spent, standing) => {
+const cardPlan = (s, resets, spent, providerGated) => {
   if (!s || s.left == null || !resets?.count) return null;
   const card = [...(resets.credits ?? [])].filter(c => !c.expiresAt || c.expiresAt > now)
     .sort((a,b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))[0] ?? null;
@@ -702,7 +701,7 @@ const cardPlan = (s, resets, spent, standing) => {
   const beforeReset = expH != null && expH < s.left;
   const p = { count: resets.count, card, txt, expH, redeem: false, urgent: false, lapse: false, gain: 0, deadlineH: null, breakEven: null, line: '',
     beforeResetCount: resets.credits.filter((c) => c.expiresAt && (c.expiresAt - now) / 3600000 < s.left).length };
-  if (standing) return { ...p, redeem: spent && !!card, urgent: spent && !!card,
+  if (providerGated) return { ...p, redeem: spent && !!card, urgent: spent && !!card,
     line: spent ? `provider denied usage; soonest-expiring card ${txt}` : `card ${txt} held until provider denial` };
   if (beforeReset) p.breakEven = Math.max(0, Math.ceil(100 * (1 - (s.left - expH) / s.windowH)));
   if (spent) {
@@ -718,8 +717,8 @@ const cardPlan = (s, resets, spent, standing) => {
   } else if (beforeReset) {
     p.deadlineH = expH;
     p.line = `card ${txt}, before the week resets: spend this account to ${POLICY.redeemAt}% by then `
-      + `(needs ${((100 - s.used) / expH * 24).toFixed(0)}%/day, running ${((s.rate ?? 0) * 24).toFixed(0)}%/day), then redeem; below ${p.breakEven}% let it lapse`;
-  } else p.line = `${resets.count} card${resets.count > 1 ? 's' : ''} (soonest ${txt}): front-load this account and redeem at ${POLICY.redeemAt}%`;
+      + `(needs ${((100 - s.used) / expH * 24).toFixed(0)}%/day, running ${((s.rate ?? 0) * 24).toFixed(0)}%/day), then ask the user (card); below ${p.breakEven}% let it lapse`;
+  } else p.line = `${resets.count} card${resets.count > 1 ? 's' : ''} (soonest ${txt}): front-load this account and ask the user (card) at ${POLICY.redeemAt}%`;
   if (p.beforeResetCount > 1) p.line += ` — ${p.beforeResetCount} cards expire before this week resets and each needs a spent week, so front-load hard`;
   return p;
 };
@@ -776,18 +775,20 @@ export const analyze = (data) => {
     load: freshLoad(tr.load), queue: readQueueState(tr.home),
     modelIds: tr.modelIds ?? {}, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, search: true, searchLive: true } : null;
   if (trae) trae.usable = trae.healthy && trae.models.length > 0;
+  const personalAccounts = configuredPersonalAccounts();
   const rows = (data.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae').map((a) => {
     const w = weekly(a.windows), s = winState(w, hist[`codex:${a.name}`]), w5 = shortWin(a.windows);
     const unconstrained = !!a.windows && !w; // read fine, but no limit window (or unlimited credits)
-    const spent = personalAccount(a.name) ? a.allowed === false || !!activePersonalProviderDenial({
-      shared: process.env.RULES_SHARED || SHARED, account: a.name, observation: { ...a, seenAt: a.seenAt ?? data.checkedAt }, now }) : !unconstrained && !!s && (s.used >= P.redeemAt || (a.allowed === false && !(w5 && w5.used >= P.throttle5h)));
-    const throttledUntil = !personalAccount(a.name) && w5 && w5.used >= P.throttle5h && w5.resetsAt && !spent ? w5.resetsAt : null;
-    const cp = cardPlan(s, a.resets, spent, personalAccount(a.name));
+    const personal = personalAccounts.includes(a.name);
+    const spent = personal ? a.allowed === false || !!activePersonalProviderDenial({
+      shared: process.env.RULES_SHARED || SHARED, account: a.name, personalAccounts, observation: { ...a, seenAt: a.seenAt ?? data.checkedAt }, now }) : !unconstrained && !!s && (s.used >= P.redeemAt || (a.allowed === false && !(w5 && w5.used >= P.throttle5h)));
+    const throttledUntil = !personal && w5 && w5.used >= P.throttle5h && w5.resetsAt && !spent ? w5.resetsAt : null;
+    const cp = cardPlan(s, a.resets, spent, personal);
     const deadline = unconstrained ? Infinity : Math.min(s?.left ?? Infinity, cp?.deadlineH ?? Infinity);
     return { a, s, unconstrained, spent, throttledUntil, cp, deadline, known: unconstrained || !!s };
   });
   const usable = (r) => r.known && !r.spent && !r.throttledUntil;
-  const personalPriority = activePersonalPriority(data.personalPriority, now);
+  const personalPriority = activePersonalPriority(data.personalPriority, now, personalAccounts);
   const prioritySnapshot = { personalPriority, decisionAt: now, accounts: rows.map(r => {
     const at = r.a.seenAt ?? data.checkedAt;
     const fresh = Number.isFinite(at) && at <= now && now - at <= TTL_MS && !r.a.observationStale && r.a.usageLive !== false;
@@ -798,23 +799,23 @@ export const analyze = (data) => {
   // Stale readings still consume headroom and retain their quota deadline.
   let available = rows.filter(usable);
   const exclusive = personalPriority?.mode === 'exclusive';
-  if (exclusive) available = priorityGuard ? [] : available.filter(r => windowIncludes(personalPriority, r.a.name) && r.a.live === true);
-  else if (personalPriority && !priorityGuard && available.some(r => windowIncludes(personalPriority, r.a.name) && r.a.live === true))
-    available = available.filter(r => windowIncludes(personalPriority, r.a.name));
+  if (exclusive) available = priorityGuard ? [] : available.filter(r => windowIncludes(personalPriority, r.a.name, personalAccounts) && r.a.live === true);
+  else if (personalPriority && !priorityGuard && available.some(r => windowIncludes(personalPriority, r.a.name, personalAccounts) && r.a.live === true))
+    available = available.filter(r => windowIncludes(personalPriority, r.a.name, personalAccounts));
   // A reachable hub must be able to take the choice. Keep last-good readings
   // when every hub is down, as before, for the quota diagnostic.
   const reachable = available.filter(r => r.a.live);
   const launch = personalLaunchChoice((reachable.length ? reachable : available)
     .map(r => ({ id: r.a.name, used: r.s?.used ?? null,
       hoursLeft: (prioritySnapshot.accounts.find(a => a.id === r.a.name && a.budget.status === 'KNOWN')?.budget.value.weekly?.resetsAt - now) / 3600000, deadline: r.deadline, live: r.a.live,
-      remaining: r.unconstrained ? Infinity : 100 - r.s.used, row: r })), P.launchHeadroom, P.deadlineTieH);
+      remaining: r.unconstrained ? Infinity : 100 - r.s.used, row: r })), P.launchHeadroom, P.deadlineTieH, personalAccounts);
   const open = launch.open.map(r => r.row);
   const pick = launch.pick?.row ?? null;
   // Several accounts that must all be spent within two days: rotate launches across them instead of piling onto one.
   // Each six-hour tie group contributes its least-used account to rotation.
   const expiring = launch.groups.map(group => group[0].row).filter(r => r.deadline <= 48);
   const rotate = launch.hasHeadroom && expiring.length >= 2 ? expiring : null;
-  const cardRows = exclusive ? rows.filter(r => windowIncludes(personalPriority, r.a.name)) : rows;
+  const cardRows = exclusive ? rows.filter(r => windowIncludes(personalPriority, r.a.name, personalAccounts)) : rows;
   const urgent = cardRows.filter((r) => r.cp?.urgent);
   const redeemable = cardRows.filter((r) => r.spent && r.cp?.redeem).sort((x, y) => y.cp.gain - x.cp.gain);
   const redeem = urgent[0] ?? (!pick ? redeemable[0] ?? null : null);
@@ -891,7 +892,7 @@ export const leanLines = (st, data) => {
       out.push(`TRAE ${model}'s daily high-priority quota is used up${q.resetsAt ? ` until ${fmt(q.resetsAt)}` : ''}: its requests use low priority; depletion alone does not prove a queue, and fresh ready/progress telemetry can show immediate capacity`);
     if (TR.healthy && !TR.live) out.push(`TRAE hub down — probe codex-worker.mjs --account ${TR.name} list --limit 1; only if unreachable, start with codex-worker.mjs --account ${TR.name} hub; tell the global-rules owner (traecli exec runs don't need it)`);
   }
-  if (X.redeem) out.push(`Reset card due on ${X.redeem.a.name}. The secretary redeems its soonest-expiring card under the standing approval of 2026-11-24.`);
+  if (X.redeem) out.push(`Reset card due on ${X.redeem.a.name}. Ask the user (card) before redeeming; if unanswered, do not redeem.`);
   if (X.rotate) out.push(`${companyDevice ? 'approved ChatGPT-account work' : 'new Codex work'} → rotate across ${X.rotate.map((r) => r.a.name).join(', ')} (each must be spent within ${hours(Math.max(...X.rotate.map((r) => r.deadline)))}); route.mjs alternates per launch`);
   else if (X.pick && multi) out.push(`${companyDevice ? 'approved ChatGPT-account work (images, company capability fallback)' : 'new Codex work'} → account ${who(X.pick)} (week ${X.pick.s?.used ?? '-'}%, quota deadline in ${hours(X.pick.deadline)})${X.pickStale ? ' — from a stale reading' : ''}`);
   if (X.exclusiveWait) out.push('New personal Codex work waits for personal capacity; qualified company lanes remain available through route.mjs.');

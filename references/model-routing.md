@@ -115,7 +115,7 @@ model/effort floor. Max effort outside company accounts (TTADK and TRAE), Fable 
 authorization. An eligible company primary launches while a gated personal
 second reviewer awaits the user's answer before acceptance.
 
-The exclusive window with `account: "by-quota"` admits main and b. Among otherwise qualified personal lanes, prefer the larger remaining weekly percentage divided by hours until reset. Known weekly headroom precedes unknown, and main wins equal scores. Infrastructure retries retain confirmed execution floors and require terminal evidence before starting another worker.
+The exclusive window with `account: "by-quota"` admits all configured personal accounts. Among otherwise qualified personal lanes, prefer the larger remaining weekly percentage divided by hours until reset. Known weekly headroom precedes unknown, and equal scores prefer main, then registry order. Infrastructure retries retain confirmed execution floors and require terminal evidence before starting another worker.
 Claude-only tools retain their route. Hard-tier Astra on either account uses its separate enabled
 standing decision; max effort, reset redemption and explicit review approvals
 retain their separate gates.
