@@ -23,6 +23,7 @@ if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const home = path.join(tmp, 'fixture-home'); fs.mkdirSync(home, { recursive: true });
 const env = { ...process.env, HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, PYTHONDONTWRITEBYTECODE: '1',
+  PATH: [process.env.PATH, ...(process.platform === 'darwin' ? ['/usr/sbin', '/sbin'] : [])].filter(Boolean).join(path.delimiter),
   RULES_SHARED: path.join(home, '.claude/orchestrator/_shared'), ORCHESTRATOR_OWNER: '' };
 // Clear caller overrides rather than inventing a new default route-log name:
 // suites must be able to exercise their own RULES_SHARED defaults.

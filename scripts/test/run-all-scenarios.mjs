@@ -187,7 +187,7 @@ assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
 result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_UNAVAILABLE: '1' });
 assert.notEqual(result.status, 0);
 assert.match(result.stderr, /mini2 suite run failed before returning results/);
-for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ file: 'mini2-scenarios.mjs', pass: true, durationSec: null }], Array(2).fill({ file: 'mini2-scenarios.mjs', pass: true, durationSec: 1 })]) {
+for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ file: 'mini2-scenarios.mjs', pass: true, durationSec: null }], Array(2).fill({ file: 'mini2-scenarios.mjs', pass: true, exit: 0, error: null, durationSec: 1 })]) {
   result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_RESULTS: JSON.stringify(rows) });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /mini2 suite returned duplicate, invalid or incomplete results/);

@@ -5,6 +5,9 @@ through `devbox-run.mjs`, then the Darwin-only suite through `mini2-run.mjs`.
 The existing `--on devbox` option explicitly requests this remote placement;
 `--on local` remains an operator override. Small selections still default to
 local execution. Remote children cannot dispatch another remote batch.
+The isolated Darwin fixture environment retains native `/usr/sbin` and `/sbin`
+tools even when its non-login parent PATH omits them. Caller PATH entries and
+test-specific shims still take precedence; the caller environment is unchanged.
 
 | Suite formerly kept local | Default destination | Reason |
 | --- | --- | --- |
