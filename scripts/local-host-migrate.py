@@ -2,6 +2,7 @@
 """Owner-only local lane migration; independent of mini2 registry/config."""
 import argparse
 import difflib
+import getpass
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ sys.dont_write_bytecode = True
 
 sys.path.insert(0,str(Path(__file__).resolve().parent/"res"))
 from mini2_control import guard, allocator_switch, refuse_legacy_allocators
+from local_control import log
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from importlib.util import spec_from_file_location,module_from_spec
 spec=spec_from_file_location("mini2_migration",Path(__file__).with_name("mini2-host-migrate.py"))
@@ -44,6 +46,10 @@ def configure(content):
 LEGACY_LANES = {b"heavy-lane-1", b"heavy-lane-2", b"heavy-lane-3"}
 
 
+def legacy_lane_ids(content):
+    return LEGACY_LANES.intersection(line.partition(b"\t")[0] for line in content.splitlines() if b"\t" in line)
+
+
 def prune_legacy_lanes(file,backup,apply):
     root=file.parent
     with allocator_switch(root,"local"),guard(root),guard(root,"local-capacity.guard"):
@@ -72,6 +78,7 @@ def prune_legacy_lanes(file,backup,apply):
             print("Would remove only "+names+"; backup: "+str(backup))
             return
         refuse_legacy_allocators(root,"local")
+        owner=getpass.getuser()
         if file.read_bytes()!=current: raise ValueError("registry changed; retry with writers quiesced")
         with os.fdopen(os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as stream:
             stream.write(current); stream.flush(); os.fsync(stream.fileno())
@@ -80,6 +87,9 @@ def prune_legacy_lanes(file,backup,apply):
         proposal=b"".join(remaining)
         m.atomic(file,proposal,stat.S_IMODE(file_stat.st_mode))
         if file.read_bytes()!=proposal: raise ValueError("registry readback differs; exact backup: "+str(backup))
+        try: log(root,"registry-prune","heavy-lane-1..3",owner,"removed="+names)
+        except OSError as error:
+            raise ValueError(f"registry pruned but log.tsv append failed: {error}; exact backup: {backup}") from error
         print("Verified removed only "+names+"; exact backup: "+str(backup))
 
 
@@ -92,10 +102,10 @@ def main():
     action.add_argument("--apply",action="store_true")
     action.add_argument("--rollback",action="store_true")
     args=parser.parse_args(); file=args.registry.absolute()
+    prune_backup=file.with_name(file.name+".pre-local-lane-prune")
     if args.prune_legacy_lanes:
         if args.rollback: parser.error("--prune-legacy-lanes does not accept --rollback")
-        backup=args.backup or file.with_name(file.name+".pre-local-lane-prune")
-        prune_legacy_lanes(file,backup,args.apply)
+        prune_legacy_lanes(file,args.backup or prune_backup,args.apply)
         return
     backup=args.backup or file.with_name(file.name+".pre-local-dynamic")
     config=file.parent/"machine.conf"; config_backup=backup.with_name(backup.name+".machine")
@@ -108,7 +118,15 @@ def main():
         config_current=config.read_bytes() if config.exists() else b""
         config_mode=config.stat().st_mode & 0o777 if config.exists() else 0o600
         if args.rollback:
+            lanes=legacy_lane_ids(current)
+            has_prune_backup=os.path.lexists(prune_backup)
+            if has_prune_backup and not lanes:
+                raise ValueError(f"rollback would leave legacy lane rows missing; restore the missing rows from {prune_backup} before retrying")
             original,config_original,was_present=m.local_backup_set(backup,config_backup,existed)
+            # Also catch a custom prune backup or a partial restoration.
+            if legacy_lane_ids(original)-lanes:
+                source=str(prune_backup) if has_prune_backup else f"the prune backup (default: {prune_backup}; otherwise the prune's --backup path)"
+                raise ValueError("rollback would leave legacy lane rows missing; restore the missing rows from "+source+" before retrying")
             restored=m.restore_row(current,original,migrate(original),"heavy-build")
             is_original=config.exists()==was_present and config_current==config_original
             is_migrated=config.exists() and config_current==configure(config_original)

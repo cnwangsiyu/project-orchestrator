@@ -814,7 +814,12 @@ case "${1:-}:${2:-}" in
     local_controller enabled && local_mode=1 ;;
   return-build:*)
     local_controller has-owned "${@:2}" && local_mode=1 ;;
-  return:heavy-build*|return:heavy-lane-*|bind:heavy-build*|bind:heavy-lane-*|holder:heavy-build*|holder:heavy-lane-*)
+  return:heavy-lane-*)
+    local_hold="$LOCKS/${2}.d"
+    if [ -f "$local_hold/lease.json" ] || { [ -d "$local_hold" ] && [ ! -e "$local_hold/info" ] && local_registry_dynamic; }; then
+      local_mode=1
+    fi ;;
+  return:heavy-build*|bind:heavy-build*|bind:heavy-lane-*|holder:heavy-build*|holder:heavy-lane-*)
     [ ! -f "$LOCKS/${2:-}.d/lease.json" ] || local_mode=1 ;;
   status:heavy-build*|status:heavy-lane-*)
     local_controller enabled && local_mode=1 ;;

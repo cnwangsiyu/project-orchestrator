@@ -171,6 +171,17 @@ def remove_claim(root,hold,lease):
     log(root,"return",hold.name[:-2],journal_holder(lease))
 
 
+def reclaim_incomplete_lane(root,hold,args):
+    if not args.by or not args.note: raise ValueError("incomplete lane reclaim needs --by and --note")
+    if hold.is_symlink() or not hold.is_dir() or any(os.path.lexists(path) for path in (hold/"lease.json",hold/"info")):
+        raise ValueError("not an unpublished local lane hold")
+    if any(lease.get("lane")==args.resource for _,lease in claims(root)):
+        raise ValueError("incomplete local lane belongs to a build pair")
+    shutil.rmtree(hold)
+    log(root,"reclaim",args.resource,args.by,"incomplete lane hold: "+args.note)
+    print("returned "+args.resource)
+
+
 def reap(root):
     namespace={"__name__":"res_local_build_probe"}
     exec(os.environ["RES_BUILD_PROCESS_SOURCE"],namespace)
@@ -422,6 +433,10 @@ def main():
     parser.add_argument("--wrapper",action="store_true")
     parser.add_argument("--force",action="store_true")
     parser.add_argument("--json",action="store_true")
+    # Compatibility only: the dynamic heavy-check always reports its own gate.
+    parser.add_argument("--memory-details",action="store_true",help=argparse.SUPPRESS)
+    parser.add_argument("--admission",choices=("lane","build","build-concurrent"),help=argparse.SUPPRESS)
+    parser.add_argument("--load-override",action="store_true",help=argparse.SUPPRESS)
     args=parser.parse_args(); root=root_dir()
     if args.action=="enabled":
         text=(root/"resources.tsv").read_text() if (root/"resources.tsv").exists() else ""
@@ -458,6 +473,8 @@ def main():
             else:
                 if not ID.fullmatch(args.resource): raise ValueError("unknown local lease")
                 hold=root/"locks"/(args.resource+".d"); lease=read(hold/"lease.json",{})
+                if not lease and args.action=="return" and args.force and args.resource.startswith("heavy-lane-") and activated(root):
+                    reclaim_incomplete_lane(root,hold,args); return
                 if not lease: raise ValueError("local hold missing")
                 if args.action=="holder": print(json.dumps(lease)); return
                 if lease.get("by")!=args.by: raise ValueError("local hold owned by another wrapper")

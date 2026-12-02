@@ -128,6 +128,7 @@ class LocalCapacityTests(unittest.TestCase):
         original=host+self.original.split(b"\n",1)[1]+unrelated
         registry.write_bytes(original); registry.chmod(0o640)
         backup=self.root/"backup.tsv"
+        journal=self.root/"log.tsv"
         def migrate(*args):
             return subprocess.run([sys.executable,"-B",str(Path(__file__).with_name("migration_fixture.py")),
                 str(self.source/"local-host-migrate.py"),"--registry",str(registry),"--backup",str(backup),
@@ -135,6 +136,7 @@ class LocalCapacityTests(unittest.TestCase):
         preview=migrate(); self.assertEqual(preview.returncode,0,preview.stderr)
         self.assertIn("Would remove only heavy-lane-1, heavy-lane-2, heavy-lane-3",preview.stdout)
         self.assertFalse(backup.exists()); self.assertEqual(registry.read_bytes(),original)
+        self.assertFalse(journal.exists())
         with (self.root/".local-allocator-switch.guard").open("a") as allocator:
             fcntl.flock(allocator,fcntl.LOCK_SH)
             busy=migrate("--apply"); self.assertEqual(busy.returncode,2,busy.stderr)
@@ -162,6 +164,7 @@ class LocalCapacityTests(unittest.TestCase):
         registry.write_bytes(original.replace(b" dynamic-local",b""))
         self.assertIn("must already be dynamic",migrate("--apply").stderr)
         registry.write_bytes(original)
+        journal_before=journal.read_bytes()
         applied=migrate("--apply"); self.assertEqual(applied.returncode,0,applied.stderr)
         self.assertIn("Verified removed only",applied.stdout)
         self.assertEqual(backup.read_bytes(),original)
@@ -171,6 +174,12 @@ class LocalCapacityTests(unittest.TestCase):
         inode=registry.stat().st_ino
         self.assertIn("no legacy local lane rows remain",migrate("--apply").stdout)
         self.assertEqual(registry.stat().st_ino,inode)
+        self.assertTrue(journal.read_bytes().startswith(journal_before))
+        rows=journal.read_bytes()[len(journal_before):].decode().splitlines()
+        self.assertEqual(len(rows),1)
+        _,event,resource,owner,detail=rows[0].split("\t")
+        self.assertEqual((event,resource,detail),("registry-prune","heavy-lane-1..3","removed=heavy-lane-1, heavy-lane-2, heavy-lane-3"))
+        self.assertTrue(owner)
         self.write("sample.json",{**self.sample,"at":time.time()})
         build=self.take("after-migration","light","--wrapper")
         self.assertEqual(build["build-lane"],"heavy-lane-1")
@@ -180,6 +189,61 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertEqual(self.cli("bind",build["build-lane"],"--by","after-migration").returncode,0)
         self.assertEqual(self.cli("return",build["build-lane"],"--by","after-migration").returncode,0)
         self.release("after-migration")
+
+    def test_local_rollback_refuses_pruned_lanes_until_restored(self):
+        for custom in (False,True):
+            with self.subTest(custom_prune_backup=custom):
+                root=self.root/str(custom); root.mkdir()
+                registry=root/"resources.tsv"; registry.write_bytes(self.original)
+                config=root/"machine.conf"; config.write_bytes(b"# fixture\n")
+                prune_backup=root/("custom-lanes.tsv" if custom else "resources.tsv.pre-local-lane-prune")
+                def migrate(*args):
+                    return subprocess.run([sys.executable,"-B",str(Path(__file__).with_name("migration_fixture.py")),
+                        str(self.source/"local-host-migrate.py"),"--registry",str(registry),*args],
+                        env=self.env,capture_output=True,text=True,timeout=10)
+                result=migrate("--apply"); self.assertEqual(result.returncode,0,result.stderr)
+                migrated=registry.read_bytes(); migrated_config=config.read_bytes()
+                extra=["--backup",str(prune_backup)] if custom else []
+                result=migrate("--prune-legacy-lanes","--apply",*extra); self.assertEqual(result.returncode,0,result.stderr)
+                pruned=registry.read_bytes()
+                if not custom:
+                    result=migrate("--rollback","--backup",str(root/"absent-migration-backup"))
+                    self.assertEqual(result.returncode,2,result.stderr)
+                    self.assertIn(str(prune_backup),result.stderr)
+                for current in (pruned,pruned+self.original.splitlines(keepends=True)[1]):
+                    registry.write_bytes(current)
+                    result=migrate("--rollback"); self.assertEqual(result.returncode,2,result.stderr)
+                    self.assertIn("rollback would leave legacy lane rows missing",result.stderr)
+                    self.assertIn("the prune's --backup path" if custom else str(prune_backup),result.stderr)
+                    self.assertEqual(registry.read_bytes(),current)
+                    self.assertEqual(config.read_bytes(),migrated_config)
+                self.assertEqual(prune_backup.read_bytes(),migrated)
+                registry.write_bytes(migrated)
+                result=migrate("--rollback"); self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(registry.read_bytes(),self.original)
+                self.assertEqual(config.read_bytes(),b"# fixture\n")
+
+    def test_force_return_only_reclaims_an_unpublished_unpaired_dynamic_lane(self):
+        registry=self.root/"resources.tsv"
+        registry.write_bytes(registry.read_bytes().splitlines(keepends=True)[0])
+        hold=self.root/"locks/heavy-lane-1.d"; hold.mkdir(parents=True)
+        args=("return","heavy-lane-1","--by","owner")
+        force=("--force","--note","interrupted publication")
+        for flags in ((),("--force",)):
+            result=self.cli(*args,*flags); self.assertEqual(result.returncode,2,result.stderr)
+            self.assertTrue(hold.is_dir())
+        self.assertEqual(self.capacity()["gate"],"legacy-or-incomplete-hold")
+        result=self.cli(*args,*force); self.assertEqual(result.returncode,0,result.stderr)
+        self.assertFalse(hold.exists())
+        self.assertEqual(self.capacity()["gate"],"headroom")
+        self.assertIn("\treclaim\theavy-lane-1\towner\tincomplete lane hold: interrupted publication\n",(self.root/"log.tsv").read_text())
+
+        build=self.take("builder","light")
+        self.assertEqual(build["build-lane"],"heavy-lane-1")
+        result=self.cli(*args,*force); self.assertIn("owned by another wrapper",result.stderr)
+        for name in ("lease.json","info"): (hold/name).unlink()
+        result=self.cli(*args,*force); self.assertIn("belongs to a build pair",result.stderr)
+        self.assertTrue(hold.is_dir())
 
     def test_invalid_config_never_uses_last_good_for_admission(self):
         (self.root/"machine.conf").write_text("LOCAL_MIN_AVAILABLE_GIB=40\n")
