@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
 import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
-import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
+import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkSnapshotBinaryText, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
 const command=sshArgs('fe80::2%en12','true','en12');
 assert.ok(command.includes('-oHostname=fe80::2%%en12'));
@@ -35,6 +35,7 @@ for (const name of ['.env', 'nested/.envrc', '.git/config', 'id_rsa', 'nested/id
   'session.sqlite3', 'auth.db', 'session.cookies', 'key', 'cookie-fixture.ts', 'credentials', '.pgpass',
   'cookies/session-fixtures/ordinary.txt', 'secrets/prod.txt', 'auth/staging', 'playwright/.auth/user.json',
   'tests/.auth/admin.json', 'config/token.yml', 'auth.plist', 'session.har.json',
+  'nested/.gnupg/ordinary.ts', '.GNUPG/pubring.gpg', 'Default/Login Data', 'nested/WEB DATA',
   '../safe.cc', '/safe.cc', 'C:/safe.cc', 'safe\x7f.cc']) assert.equal(safeSourcePath(name), false, name);
 const marker = '-----BEGIN ' + 'OPENSSH PRIVATE' + ' KEY-----';
 for (const name of cleanNames) {
@@ -81,6 +82,66 @@ for (const [name, id, bytes] of [
 checkSourceContent('session.ts', Buffer.from('\0'.repeat(8) + 'a'.repeat(72)));
 checkSourceContent('ordinary.png', Buffer.alloc(100));
 
+// Replay the synthetic reviewer matrix against both content paths. Even code-like
+// expressions must be refused in docs, data and config files.
+const mixed = 'Zk3qP9xLmN2vB7wRtY5uHcJd';
+const lettersOnly = 'ZkqPxLmNvBwRtYuHcJdAbCdE';
+const sessionMatrix = {
+  'quoted-dq': `session = "${lettersOnly}"`,
+  'quoted-sq': `session = '${lettersOnly}'`,
+  'quoted-dotted': `session = "a.${mixed}"`,
+  'unq-plain': `session = ${mixed}`,
+  'unq-a.b-random': `session = a.${mixed}`,
+  'unq-a.b-random-nodigit': `session = s.${lettersOnly}`,
+  'unq-x.y.z-random': `token=v1.${mixed}.${lettersOnly}`,
+  'unq-a.b-then-paren': `token=a.${mixed}(`,
+  'unq-call': `token=${mixed}(`,
+  'unq-call-space': `token=${mixed} (expires 2027)`,
+  'json-unq-a.b': `{"token": a.${mixed}}`,
+  'sid-a.b-eol': `sid=x.${mixed}\nother=1`,
+  'cookie-a.b': `cookie: s.${mixed}`,
+  'a.b-trailing-dash': `session = a.${mixed}-x`,
+  'yaml-token-a.b': `token: abc.${mixed}`,
+  'sessionid-a.b': `sessionid=a.${mixed};`,
+  'kube-a.b(bootstrap)': `token: abcdef.${mixed}`,
+  'code-member': `session = self.sessionManager.currentSession`,
+  'code-call': `token = getToken(user)`,
+};
+const sessionFormats = {
+  'vault-hvs': 'VAULT token=hvs.CAESIJlWh3Kq9xLmN2vB7wRtY5uHcJdZk3qP9xLmN2vB7wRt',
+  'vault-yaml': 'token: hvs.CAESIJlWh3Kq9xLmN2vB7wRtY5uHcJdZk3qP9',
+  'flask-session': 'session=eyJfcGVybWFuZW50Ijp0cnVlfQ.Zk3qP9.aBcDeFgHiJkLmNoPqRsTuVwXyZ0',
+  'sid-a.b': 'sid=x.Zk3qP9xLmN2vB7wRtY5uHcJd',
+  'cookie-a.b': 'cookie: s.Zk3qP9xLmN2vB7wRtY5uHcJd',
+  'k8s-bootstrap-txt': 'token: abcdef.0123456789abcdef1234',
+};
+for (const [cases, names] of [
+  [sessionMatrix, ['data/x.txt', 'data/x.yaml', 'data/x.json', 'data/x.cfg']],
+  [sessionFormats, ['data/notes.txt']],
+]) {
+  for (const [label, text] of Object.entries(cases)) {
+    for (const name of names) {
+      for (const snapshot of [false, true]) {
+        assert.throws(() => checkSourceContent(name, Buffer.from(text), { snapshot }), {
+          message: `mini2 source content refused: ${JSON.stringify(name)} (session-token-value)`,
+        }, label);
+      }
+    }
+  }
+}
+const memberExpression = sessionMatrix['code-member'];
+for (const snapshot of [false, true]) {
+  for (const expression of [memberExpression, sessionMatrix['code-call']]) {
+    for (const encoding of ['utf8', 'utf16le']) {
+      checkSourceContent('src/ordinary.cpp', Buffer.from(expression, encoding), { snapshot });
+    }
+  }
+  assert.throws(() => checkSourceContent('src.cpp/data.txt', Buffer.from(memberExpression, 'utf16le'), { snapshot }),
+    /session-token-value/);
+}
+checkSnapshotBinaryText('src/ordinary.cpp', memberExpression, false);
+assert.throws(() => checkSnapshotBinaryText('src.cpp/data.txt', memberExpression, false), /session-token-value/);
+
 const allowed=['src/build.cc','CMakeLists.txt'];
 checkAllowlist(allowed,[{name:'src/build.cc',mode:'100644'}],['CMakeLists.txt']);
 checkAllowlist(allowed, [{ name: 'src/build.cc', mode: '120000' }], []);
@@ -114,6 +175,7 @@ try {
     git('init', '-q');
     git('config', 'user.name', 'Fixture');
     git('config', 'user.email', 'fixture@example.invalid');
+    cleanNames.push('a.cc', 'z.txt');
     for (const name of cleanNames) {
       const file = path.join(repo, name);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -141,6 +203,15 @@ try {
       message: 'mini2 source content refused: "session.ts" (binary-sensitive-name)',
     });
     git('restore', '--', 'session.ts');
+
+    // Identical bytes under a source name must not exempt the data file.
+    for (const name of ['a.cc', 'z.txt']) fs.writeFileSync(path.join(repo, name), memberExpression);
+    const sharedBlobPatch = path.join(transfer, 'shared-blob.patch');
+    fs.writeFileSync(sharedBlobPatch, git('diff', '--binary', 'HEAD'));
+    await assert.rejects(verify(source.commit, bundle, sharedBlobPatch), {
+      message: 'mini2 source content refused: "z.txt" (session-token-value)',
+    });
+    git('restore', '--', 'a.cc', 'z.txt');
 
     // Scan the saved patch, even if the current source was cleaned afterward.
     const target = path.join(repo, 'session.ts');
@@ -791,6 +862,9 @@ scope['snapshot_link'](Path(evidence), 'through-intermediate')
     ['data/payload', netrc, 'netrc-password'],
     ['data/payload', `machine service.invalid\n  login fixture\n  password ${synthetic}\n`, 'netrc-password'],
     ['data/payload', 'machine other.invalid login fixture ' + netrc, 'netrc-password'],
+    ['data/payload', `default login fixture password ${synthetic}`, 'netrc-password'],
+    ['data/payload', `  signing.password = ${synthetic}`, 'gradle-signing-property'],
+    ['data/payload', `  signing.secretKeyRingFile: ${synthetic}`, 'gradle-signing-property'],
     ['data/payload', cookieHeader, 'netscape-cookie-jar'],
     ['data/payload', cookieRow, 'netscape-cookie-row'],
     ['data/payload', '#HttpOnly_' + cookieRow, 'netscape-cookie-row'],

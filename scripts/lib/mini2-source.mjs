@@ -4,6 +4,7 @@ import path from 'node:path';
 import { configContentFindings, readBatch } from './devbox-transfer-check.mjs';
 
 const sourceExtension = /\.(?:[cm]?[jt]sx?|swift|m{1,2}|[ch](?:pp|xx)?|cc|hh|py|rb|go|rs|java|kts?|sh|bash|zsh|php|cs|scala|vue|svelte)$/i;
+const isSourcePath = name => sourceExtension.test(path.posix.basename(name));
 
 const sensitiveSubstring = /credential|cookie|secret|password|passwd|signing|keystore|keychain/i;
 const sensitiveWord = /^(?:session|sso|o?auth|tokens?|keys?)$/i;
@@ -38,11 +39,14 @@ function invalidSourcePathSyntax(name) {
   return typeof name !== 'string' || !name || /[\x00-\x1f\x7f\\]/.test(name) || /^(?:\/|[a-z]:)/i.test(name);
 }
 
+const browserStoreFilename = /^(?:Login Data|Cookies|Web Data)$/i;
+
 export function sourcePathNameFinding(name) {
   if (invalidSourcePathSyntax(name)) return 'invalid path syntax';
   const filename = path.posix.basename(name);
   if (/cookie/i.test(filename) || /^(?:\.git-credentials|credentials|\.pgpass)$/i.test(filename)) return 'cookie or credential filename';
   if (privateKeyName.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
+  if (browserStoreFilename.test(filename)) return 'browser profile filename';
   if (sessionStoreJson(filename)) return 'session store JSON';
   // A sensitive word anywhere in the path (directory or file name) is allowed only for source-code files and
   // .md/.json text, all content-scanned. Other data/config under such names, HAR files and anything inside an
@@ -51,7 +55,7 @@ export function sourcePathNameFinding(name) {
       && !(scannedTextExtension.test(filename) && !/\.har\.json$/i.test(filename) && !name.split('/').some(part => /^\.?auth$/i.test(part)))) return 'sensitive name requires source or approved text format';
   const parts = name.split('/');
   if (parts.some(part => !part || part === '.' || part === '..')) return 'invalid path component';
-  if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git)$/i.test(part)
+  if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git|\.gnupg)$/i.test(part)
       || sshIdentityName.test(part))) return 'reserved path component';
   if (hasSensitiveSuffix(filename)) return 'sensitive filename suffix';
   if (parts.some(part => localConfigurationExtension.test(part))) return 'local configuration extension';
@@ -60,7 +64,6 @@ export function sourcePathNameFinding(name) {
 
 const cookieSourceExtension = /\.(?:h|m|mm|swift|c|cc|cpp|js|ts|java|kt)$/i;
 const restrictedSnapshotParent = /^(?:\.env(?:\..*)?|\.?auth|\.gnupg|\.netrc|\.npmrc|Session Storage|Local Storage|IndexedDB|Cookies|Login Data)$/i;
-const browserStoreFilename = /^(?:Login Data|Cookies|Web Data)$/i;
 
 export function snapshotNameFinding(name, kind) {
   if (invalidSourcePathSyntax(name)) return 'invalid path syntax';
@@ -117,19 +120,26 @@ const contentRules = [
   ['url-credentials', new RegExp('[a-z][a-z0-9+.-]*://[^/\\s:@$]+:' + notPlaceholder + '[^/\\s@${}]{6,}@', 'i')],
 ];
 // Only unquoted member references and calls are treated as expressions, not quoted or partially matching values.
-const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|[A-Za-z_$][\\w$]*[ \\t]*\\()';
-// Generic heuristics: applied to non-source files (docs, JSON, config, data), where captured login state lives.
-// Source code is exempt because test fixtures routinely contain fake values of these shapes.
-const dataRules = [
+const sessionCall = '[A-Za-z_$][\\w$]*[ \\t]*\\(';
+const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|' + sessionCall + ')';
+// Generic heuristics also apply to snapshot source files and UTF-16 text. Only
+// source files can use the expression exemption; data and docs are always strict.
+const sessionAssignment = '"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*';
+const sessionValue = '[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}';
+const dataRules = source => [
   ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
   ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
   ['structured-credential', new RegExp('"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?\\s*:\\s*"?' + notPlaceholder + '[^\\s"]{12,}', 'i')],
   ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
   ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
   ['cookie-jar-json', /"cookies"\s*:\s*\[/],
-  ['session-token-value', new RegExp('"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*(?!' + sessionExpression + ')[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}', 'i')],
+  // Calls in data are refused even when the identifier is shorter than the opaque value minimum.
+  ['session-token-value', new RegExp(sessionAssignment + (source
+    ? `(?!${sessionExpression})${sessionValue}` : `(?:${sessionValue}|${sessionCall})`), 'i')],
   ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
 ];
+const dataScanRules = [...contentRules, ...dataRules(false)];
+const sourceScanRules = [...contentRules, ...dataRules(true)];
 
 function scanSourceText(name, text, active, base64) {
   const refuse = id => { throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')'); };
@@ -141,19 +151,22 @@ function scanSourceText(name, text, active, base64) {
   }
 }
 
-const snapshotRules = [
-  ...contentRules, ...dataRules,
+const snapshotExtraRules = [
   ['aws-shared-credentials', /^[ \t]*aws_(?:access_key_id|secret_access_key|session_token)[ \t]*=/im],
-  ['netrc-password', /(?:^|\s)machine\s+[^\s#]+(?:\s+(?:(?:login|account)\s+[^\s#]+|#[^\r\n]*))*\s+password\s+\S+/i],
+  ['netrc-password', /(?:^|\s)(?:machine\s+[^\s#]+|default\b)(?:\s+(?:(?:login|account)\s+[^\s#]+|#[^\r\n]*))*\s+password\s+\S+/i],
   ['netscape-cookie-jar', /^#[ \t]*(?:Netscape[ \t]+)?HTTP[ \t]+Cookie[ \t]+File\b/im],
   ['netscape-cookie-row', /^(?:#HttpOnly_)?[^\s#]+\t(?:TRUE|FALSE)\t\/[^\t\r\n]*\t(?:TRUE|FALSE)\t-?\d+\t[^\t\r\n]+\t[^\t\r\n]*\r?$/im],
   ['gradle-signing-password', /^[ \t]*(?:store|key)Password[ \t]*[:=]/im],
+  ['gradle-signing-property', /^\s*signing\.(?:password|secretKeyRingFile)\s*[:=]/im],
   ['code-host-http-userinfo', /https?:\/\/[^/\s?#@]+@code\.byted\.org(?=[:/\s?#"'<>]|$)/i],
   ['code-host-url-query', /https?:\/\/code\.byted\.org(?=[:/\s?#"'<>]|$)[^\s"'<>?#]*\?[^\s"'<>#]*?(?:\?|&|(?<=\?))(?:[\w.-]*?(?:token|password|passwd|secret|api[_-]?key|credential)[\w.-]*)=[^\s"'<>#&]+/i],
 ];
+const snapshotDataRules = [...dataScanRules, ...snapshotExtraRules];
+const snapshotSourceRules = [...sourceScanRules, ...snapshotExtraRules];
+const snapshotRules = source => source ? snapshotSourceRules : snapshotDataRules;
 
 export function checkSnapshotBinaryText(name, text, base64) {
-  scanSourceText(name, text, snapshotRules, base64);
+  scanSourceText(name, text, snapshotRules(isSourcePath(name)), base64);
 }
 
 export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
@@ -163,13 +176,14 @@ export function checkSourceContent(name, bytes, { snapshot = false } = {}) {
   for (const byte of sample) if (byte === 0) nuls++;
   // The Git gate uses its existing binary and source exceptions. Snapshots scan both rule sets.
   const binary = nuls > 0;
-  const rules = snapshot ? snapshotRules : binary ? [contentRules[0]] : sourceExtension.test(path.posix.basename(name)) ? contentRules : [...contentRules, ...dataRules];
+  const source = isSourcePath(name);
+  const all = snapshot ? snapshotRules(source) : source ? sourceScanRules : dataScanRules;
+  const rules = snapshot ? all : binary ? [contentRules[0]] : source ? contentRules : all;
   scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary);
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
     if (name.split('/').some(sensitiveName)) refuse('binary-sensitive-name');
-    const all = snapshot ? snapshotRules : [...contentRules, ...dataRules];
     scanSourceText(name, bytes.toString('utf16le'), all, true);
     if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true);
   }
@@ -380,8 +394,12 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
       addSymlink(symlinks, name, oid);
       return;
     }
-    // A shared blob must still be checked under a sensitive name.
-    if (!blobs.has(oid) || name.split('/').some(sensitiveName)) blobs.set(oid, name);
+    // A shared blob must still be checked in both source and data contexts.
+    // Within each context prefer a sensitive name for the UTF-16 check.
+    if (!blobs.has(oid)) blobs.set(oid, new Map());
+    const namesByType = blobs.get(oid);
+    const source = isSourcePath(name);
+    if (!namesByType.has(source) || name.split('/').some(sensitiveName)) namesByType.set(source, name);
   };
   const changes = (await inRepo(['log', '--full-history', '-m', '--root', '--format=', '--raw',
     '-z', '--no-renames', '--no-abbrev', commit])).split('\0');
@@ -402,5 +420,7 @@ export async function checkUploads({ allowed, bundle, patchFile, commit, temp, e
     trees.push(index);
   }
   await scanSymlinkTargets(repo, trees, await readLinkTargets(repo, symlinks, state), state);
-  await readBatch(repo, [...blobs.keys()], (oid, bytes) => checkSourceContent(blobs.get(oid), bytes), state);
+  await readBatch(repo, [...blobs.keys()], (oid, bytes) => {
+    for (const name of blobs.get(oid).values()) checkSourceContent(name, bytes);
+  }, state);
 }
