@@ -109,7 +109,7 @@ const dataRules = [
   ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
   ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
   ['cookie-jar-json', /"cookies"\s*:\s*\[/],
-  ['session-token-value', new RegExp('"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*"?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}', 'i')],
+  ['session-token-value', new RegExp('"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*"?' + notPlaceholder + '(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}', 'i')],
   ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
 ];
 

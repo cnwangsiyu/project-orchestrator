@@ -64,6 +64,8 @@ for (const [rule, content] of [
   message: 'mini2 source content refused: "data.json" (' + rule + ')',
 });
 checkSourceContent('example.env', Buffer.from('API_' + 'TOKEN=replace-with-real-token-value\nSECRET_FILE=/run/secrets/x'));
+// A code expression assigned to a token field is not a credential value (T358 VECloudEditService.cpp).
+checkSourceContent('VECloudEditService.cpp', Buffer.from('body->session_' + 'token = request.SessionToken;\n'), { snapshot: true });
 for (const [name, id, bytes] of [
   ['key.py', 'base64-private-key-block', Buffer.from(Buffer.from(marker + '\nfixture').toString('base64'))],
   ['session.ts', 'binary-sensitive-name', Buffer.from(marker, 'utf16le')],
