@@ -1738,7 +1738,17 @@ async function submodulePinScenarios() {
   const registry = path.join(f.shared, 'resources.tsv');
   fs.writeFileSync(registry, fs.readFileSync(registry, 'utf8').replaceAll('bob@192.0.2.2', 'alice@192.0.2.1'));
   const args = ['--submodules', '--shards', '2'];
-  const initial = await run(f, args, initialCommand); ok(initial); returned(f);
+  async function runOnBothSlots(phase, command) {
+    // A fast warm shard can return its slot before the second shard acquires.
+    // Keep both leases until both commands have checked their pins.
+    const prefix = "'" + path.join(f.dir, phase).replaceAll("'", "'\\''") + "'";
+    const rendezvous = `touch ${prefix}-{shard} && i=0; while [ ! -f ${prefix}-1 ] || [ ! -f ${prefix}-2 ]; do i=$((i+1)); [ "$i" -lt 600 ] || exit 9; sleep 0.05; done`;
+    const result = await run(f, args, `${command} && { ${rendezvous}; }`);
+    ok(result); returned(f);
+    assert.equal(new Set(result.summary.shards.map(shard => shard.slot)).size, 2);
+    return result;
+  }
+  await runOnBothSlots('initial', initialCommand);
   const roots = f.events().filter(event => event.op === 'checkout').map(event => event.workspace);
   assert.equal(new Set(roots).size, 2);
   const sources = [path.join(pins.repo, 'engine'), path.join(pins.repo, 'engine/nested')];
@@ -1773,7 +1783,7 @@ async function submodulePinScenarios() {
     git(f.dir, '--git-dir=' + stores.get(relative), 'fetch', '--no-write-fetch-head', sources[index], pin + ':refs/devbox-run/' + pin);
     for (const root of roots) assert.throws(() => git(path.join(root, relative), 'cat-file', '-e', pin + '^{commit}'));
   }
-  const cached = await run(f, args, command); ok(cached); returned(f);
+  const cached = await runOnBothSlots('cached', command);
   assert.ok(cached.summary.shards.every(shard => !(shard.attempts[0].submoduleBundleBytes || 0)), 'cached store pins need no bundle upload');
   for (const root of roots) for (const [index, relative] of ['engine', 'engine/nested'].entries()) {
     assert.equal(git(path.join(root, relative), 'rev-parse', 'HEAD'), git(sources[index], 'rev-parse', 'HEAD'));
