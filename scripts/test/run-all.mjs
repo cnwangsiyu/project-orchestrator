@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS } from '../res/test/run.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
@@ -14,17 +15,31 @@ const noClaim = args.includes('--no-claim');
 const filesAt = args.indexOf('--files'), selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
 const onAt = args.indexOf('--on'), onArg = onAt < 0 ? null : args[onAt + 1];
+const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel');
+const positiveLimit = (at, flag) => {
+  if (at < 0) return null;
+  const value = args[at + 1];
+  if (!/^[1-9]\d*$/.test(value || '') || Number(value) > 64) throw Error(`${flag} needs 1..64`);
+  return Number(value);
+};
+const requestedShards = positiveLimit(shardsAt, '--shards');
+const requestedParallel = positiveLimit(parallelAt, '--parallel');
 if (filesAt >= 0 && (!selected?.length || selected.some(name => !name))) throw Error('--files needs comma-separated suite names');
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--files', '--report', '--on'].includes(arg) && ![filesAt, reportAt, onAt].some(at => at >= 0 && index === at + 1))) throw Error('usage: run-all.mjs [--list-failing] [--stop-on-failure] [--no-claim] [--on local|devbox] [--files NAME,...] [--report FILE]');
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--files', '--report', '--on', '--shards', '--parallel'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt].some(at => at >= 0 && index === at + 1))) throw Error('usage: run-all.mjs [--list-failing] [--stop-on-failure] [--no-claim] [--on local|devbox] [--files NAME,...] [--report FILE] [--shards N] [--parallel N]');
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
-const home = path.join(tmp, 'fixture-home'); fs.mkdirSync(home, { recursive: true });
-const env = { ...process.env, HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, PYTHONDONTWRITEBYTECODE: '1',
+const fixtureEnv = directory => {
+  const home = path.join(directory, 'fixture-home');
+  fs.mkdirSync(home, { recursive: true });
+  return { ...env, HOME: home, TMPDIR: directory, TMP: directory, TEMP: directory,
+    RULES_SHARED: path.join(home, '.claude/orchestrator/_shared') };
+};
+const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1',
   PATH: [process.env.PATH, ...(process.platform === 'darwin' ? ['/usr/sbin', '/sbin'] : [])].filter(Boolean).join(path.delimiter),
-  RULES_SHARED: path.join(home, '.claude/orchestrator/_shared'), ORCHESTRATOR_OWNER: '' };
+  ORCHESTRATOR_OWNER: '' };
 // Clear caller overrides rather than inventing a new default route-log name:
 // suites must be able to exercise their own RULES_SHARED defaults.
 for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['CODEX_THREAD_ID', 'TRAECLI_THREAD_ID', 'CODEX_HOME', 'CODEX_HUB', 'RULES_DIGEST',
@@ -35,6 +50,24 @@ let suites = fs.readdirSync(base).filter(f => f.endsWith('-scenarios.mjs') || f 
 // Fail visibly if a partial checkout accidentally omits the pure pipeline tests.
 if (!suites.some((s) => s.name === 'pipeline-invariants.mjs')) throw Error('pipeline invariant suite is missing');
 suites.push({ name: 'cleanup-python', exe: 'python3', args: ['-B', '-m', 'unittest', 'discover', '-s', 'scripts/resource-cleanup', '-p', 'test*.py', '-v'] });
+const resName = 'res-scenarios.mjs';
+const resParts = {
+  'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
+  'res-scenarios.mjs:rest': { RES_TEST_EXCLUDE_SUITES: 'build.mjs' },
+};
+if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
+  const resSuite = suites.find(suite => suite.name === resName);
+  for (const [name, overrides] of Object.entries(resParts)) {
+    if (selected?.includes(name)) suites.push({ ...resSuite, name, overrides });
+  }
+}
+const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.json'), 'utf8'));
+// Estimates for the split, seeded from the original res suite's combined time.
+durations['res-scenarios.mjs:build'] = durations[resName] * 0.4;
+durations['res-scenarios.mjs:rest'] = durations[resName] * 0.6;
+const ordered = names => names.every(name => durations[name] > 0)
+  ? names.toSorted((a, b) => durations[b] - durations[a])
+  : names;
 if (selected) {
   for (const name of selected) if (!suites.some(suite => suite.name === name)) throw Error(`unknown suite: ${name}`);
   suites = suites.filter(suite => selected.includes(suite.name));
@@ -58,72 +91,148 @@ const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL') => {
   console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
   if (!result.pass && !listFailing) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
 };
-if (chosenOn === 'devbox' && suites.length) {
-  remoteHead = git('rev-parse', '--verify', 'HEAD');
-  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
-  const localSuites = [];
-  for (const place of ['devbox', 'mini2']) {
-    const remoteSuites = suites.filter(suite => suiteTarget(suite.name) === place);
-    if (!remoteSuites.length) continue;
-    // Shard failures remain provisional until the pinned local retries finish.
-    const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--files', remoteSuites.map(suite => suite.name).join(',')];
-    if (listFailing) remoteArgs.push('--list-failing');
-    const command = `SUITE_REMOTE_CHILD=1 SUITE_LOCATION=${place} SUITE_RESULT_STDOUT=1 SUITE_NO_CLAIM_REASON=${quote(place + ' lease owns remote resources')} ${['node', ...remoteArgs].map(quote).join(' ')}`;
-    const out = path.join(tmp, place + '-run');
-    let run, output;
-    try {
-      let transportArgs;
-      if (place === 'devbox') {
-        const bin = process.env.SUITE_DEVBOX_RUN_BIN || path.join(root, 'scripts/devbox-run.mjs');
-        transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
-          '--pool', 'devbox-cn', '--need', 'node', '--cores', '1', '--mem-gib', '2', '--disk-gib', '2', '--out', out,
-          '--timeout', '120', '--queue-timeout', '30', '--watch-pid', String(process.pid), '--', command];
-      } else {
-        const source = await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
-        const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(root, 'scripts/mini2-run.mjs');
-        transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', `suite-mini2-${process.pid}-${Date.now()}`,
-          '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', out,
-          '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', '2', '--disk-gib', '2',
-          '--timeout', '120', '--claim-timeout', String(Math.min(120, Number(claimTimeout))), '--watch-pid', String(process.pid), '--', command];
-      }
-      run = spawnSync(process.execPath, transportArgs, { cwd: root, env: process.env, encoding: 'utf8', timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 });
-      output = run.stdout ?? '';
-      const log = path.join(out, 'build.log');
-      if (place === 'mini2' && fs.existsSync(log)) {
-        redactLogFile(log, { force: true });
-        output += fs.readFileSync(log, 'utf8');
-      }
-    } catch (error) {
-      run = { error, status: null };
-      output = '';
-    }
-    const marker = output.match(/^SUITE_RESULT_JSON=([A-Za-z0-9+/=]+)$/m)?.[1];
-    let shardResults = [];
-    if (marker) {
-      shardResults = JSON.parse(Buffer.from(marker, 'base64').toString('utf8'));
-      const expected = new Set(remoteSuites.map(suite => suite.name));
-      if (!Array.isArray(shardResults) ||
-          shardResults.some(result => typeof result?.pass !== 'boolean' || !Number.isFinite(result.durationSec) || result.durationSec < 0 ||
-            (result.exit !== null && !Number.isInteger(result.exit)) || (result.error !== null && !/^[A-Z_]+$/.test(result.error)) || !expected.delete(result.file)) ||
-          expected.size) throw Error(`${place} suite returned duplicate, invalid or incomplete results`);
-      if (run.status !== 0 && shardResults.every(result => result.pass)) throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
-      remoteResults.push(...shardResults.map(result => ({ ...result, place })));
-    }
-    process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
-      !shardResults.some(result => line.startsWith(`${result.pass ? 'PASS' : 'FAIL'} [${place}] ` + result.file + ':'))).join('\n'));
-    // The strict transport masker may hide PASS lines. Render only validated,
-    // expected suite names and numeric verdict fields, never untrusted log text.
-    for (const result of shardResults.filter(result => result.pass)) printResult(result, place);
-    process.stderr.write(run.stderr ?? '');
-    if (!marker) {
-      if (explicitOn === 'devbox') throw Error(`${place} suite run failed before returning results (${run.error?.message || `exit ${run.status}`})`);
-      console.warn(`WARNING: ${place} suite unavailable; falling back to local (${run.error?.message || `exit ${run.status}`})`);
-      localSuites.push(...remoteSuites);
+const res = process.env.SUITE_RES_BIN || path.join(root, 'scripts/res/res');
+const execute = (exe, argv, options) => new Promise(resolve => {
+  execFile(exe, argv, { encoding: 'utf8', killSignal: 'SIGKILL', ...options },
+    (error, stdout, stderr) => resolve({ status: error ? Number.isInteger(error.code) ? error.code : null : 0,
+      error: error && !Number.isInteger(error.code) ? error : null, stdout, stderr }));
+});
+
+function devboxLayout(count) {
+  const workers = requestedParallel ?? (selected ? 1 : 6);
+  let shards = Math.min(requestedShards ?? 1, count);
+  let parallel = requestedParallel ?? Math.max(1, Math.ceil(workers / shards));
+  if (!selected && !requestedShards && !requestedParallel && workers > 1) {
+    // A single admitted host is preferable. Split only when the current
+    // placement snapshot can fit two smaller claims across eligible hosts.
+    const open = cores => {
+      const probe = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
+        '--cores', String(cores), '--mem-gib', String(2 * cores), '--disk-gib', '2',
+        '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
+      if (probe.status !== 0) return null;
+      try { return JSON.parse(probe.stdout).candidates.filter(row => row.eligible && row.reason === 'open').length; }
+      catch { return null; }
+    };
+    if (open(workers) === 0 && open(Math.ceil(workers / 2)) >= 2) {
+      shards = 2;
+      parallel = Math.ceil(workers / 2);
     }
   }
-  suites = localSuites;
+  return { shards, parallel };
 }
-const res = process.env.SUITE_RES_BIN || path.join(root, 'scripts/res/res');
+
+const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+const remoteCommand = (place, names, parallel) => {
+  const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--files', names.join(',')];
+  if (listFailing) remoteArgs.push('--list-failing');
+  if (parallel > 1) remoteArgs.push('--parallel', String(parallel));
+  return `SUITE_REMOTE_CHILD=1 SUITE_LOCATION=${place} SUITE_RESULT_STDOUT=1 SUITE_NO_CLAIM_REASON=${quote(place + ' lease owns remote resources')} ${['node', ...remoteArgs].map(quote).join(' ')}`;
+};
+
+function readRemoteBatch(place, names, output, status) {
+  const markers = [...output.matchAll(/^SUITE_RESULT_JSON=([A-Za-z0-9+/=]+)$/gm)];
+  if (!markers.length) return null;
+  let rows;
+  try {
+    const payload = markers[0][1];
+    const decoded = /^0x(?:[0-9a-f]{2})+$/.test(payload)
+      ? Buffer.from(payload.slice(2), 'hex') : Buffer.from(payload, 'base64');
+    rows = JSON.parse(decoded.toString('utf8'));
+  } catch { /* Invalid receipt. */ }
+  const expected = new Set(names);
+  if (markers.length !== 1 || !Array.isArray(rows) ||
+      rows.some(result => typeof result?.pass !== 'boolean' || !Number.isFinite(result.durationSec) || result.durationSec < 0 ||
+        (result.exit !== null && !Number.isInteger(result.exit)) || (result.error !== null && !/^[A-Z_]+$/.test(result.error)) || !expected.delete(result.file)) ||
+      expected.size) throw Error(`${place} suite returned duplicate, invalid or incomplete results`);
+  if (status !== 0 && rows.every(result => result.pass)) throw Error(`${place} suite transport failed after passing results (exit ${status})`);
+  return rows.map(result => ({ ...result, place }));
+}
+
+async function runRemote(place, remoteSuites) {
+  const names = remoteSuites.map(suite => suite.name);
+  const { shards, parallel } = place === 'devbox' ? devboxLayout(names.length) : { shards: 1, parallel: 1 };
+  const splitRes = shards * parallel > 1 && names.includes(resName);
+  const units = splitRes ? names.flatMap(name => name === resName ? Object.keys(resParts) : [name]) : names;
+  const groups = shards === 1 ? [units] : assignUnits(units, shards, Object.fromEntries(
+    units.map(name => [name, { durationSec: durations[name] }]))).groups;
+  const commands = groups.map(group => remoteCommand(place, group, Math.min(parallel, group.length)));
+  const command = shards === 1 ? commands[0] : `case '{shard}' in ${commands.map((entry, index) => `${index + 1}) ${entry} ;;`).join(' ')} *) exit 2 ;; esac`;
+  const out = path.join(tmp, place + '-run');
+  let run;
+  try {
+    let transportArgs;
+    if (place === 'devbox') {
+      const bin = process.env.SUITE_DEVBOX_RUN_BIN || path.join(root, 'scripts/devbox-run.mjs');
+      const cores = Math.min(parallel, Math.max(...groups.map(group => group.length)));
+      console.log(`Devbox fixture plan: ${shards} slot(s), up to ${cores} worker(s) per slot`);
+      transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
+        '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
+        '--mem-gib', String(2 * cores), '--disk-gib', '2', '--out', out,
+        '--timeout', '120', '--queue-timeout', '30', '--watch-pid', String(process.pid), '--', command];
+    } else {
+      const source = await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
+      const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(root, 'scripts/mini2-run.mjs');
+      transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', `suite-mini2-${process.pid}-${Date.now()}`,
+        '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', out,
+        '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', '2', '--disk-gib', '2',
+        '--timeout', '120', '--claim-timeout', String(Math.min(120, Number(claimTimeout))), '--watch-pid', String(process.pid), '--', command];
+    }
+    run = await execute(process.execPath, transportArgs, { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20, killSignal: 'SIGTERM' });
+  } catch (error) {
+    run = { error, status: null };
+  }
+  const readLog = log => {
+    if (!fs.existsSync(log)) return '';
+    redactLogFile(log, { force: true });
+    return fs.readFileSync(log, 'utf8');
+  };
+  const details = path.join(out, 'summary.json');
+  const receipts = shards > 1 && fs.existsSync(details) ? JSON.parse(fs.readFileSync(details, 'utf8')).shards : [];
+  const results = new Map();
+  const missing = new Set();
+  for (const [index, group] of groups.entries()) {
+    const receipt = receipts.find(row => row.shard === index + 1);
+    const output = shards > 1 ? readLog(path.join(out, `shard-${index + 1}.log`))
+      : (run.stdout ?? '') + (place === 'mini2' ? readLog(path.join(out, 'build.log')) : '');
+    const status = shards > 1 ? receipt?.exit ?? null : run.status;
+    const rows = readRemoteBatch(place, group, output, status);
+    if (!rows) {
+      if (explicitOn === 'devbox' || status === 0) throw Error(`${place} suite run failed before returning results (${run.error?.message || `exit ${status}`})`);
+      console.warn(`WARNING: ${place} suite unavailable; falling back to local (${run.error?.message || `exit ${status}`})`);
+      for (const name of group) missing.add(name);
+    }
+    for (const result of rows ?? []) results.set(result.file, result);
+    process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
+      !(rows ?? []).some(result => line.startsWith(`${result.pass ? 'PASS' : 'FAIL'} [${place}] ${result.file}:`))).join('\n'));
+  }
+  process.stderr.write(run.stderr ?? '');
+  if (shards > 1 && run.status !== 0 && receipts.length === shards && receipts.every(row => row.exit === 0)) {
+    throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
+  }
+  if (splitRes && Object.keys(resParts).every(name => results.has(name))) {
+    const parts = Object.keys(resParts).map(name => results.get(name));
+    const verdict = parts.find(part => !part.pass) ?? parts[0];
+    results.set(resName, { ...verdict, file: resName,
+      durationSec: parts.reduce((sum, part) => sum + part.durationSec, 0), parts });
+  }
+  const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (splitRes && name === resName && !results.has(name)));
+  const finished = names.filter(name => results.has(name)).map(name => results.get(name));
+  for (const result of finished.filter(result => result.pass)) printResult(result, place);
+  return { finished, fallback };
+}
+
+if (chosenOn === 'devbox' && suites.length) {
+  remoteHead = git('rev-parse', '--verify', 'HEAD');
+  const places = ['devbox', 'mini2'].map(place => [place, suites.filter(suite => suiteTarget(suite.name) === place)]);
+  const batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
+    .map(([place, batch]) => runRemote(place, batch)));
+  suites = [];
+  for (const batch of batches) {
+    if (batch.status === 'rejected') throw batch.reason;
+    remoteResults.push(...batch.value.finished);
+    suites.push(...batch.value.fallback);
+  }
+}
 let claim = null;
 const releaseClaim = () => {
   if (!claim) return;
@@ -171,21 +280,21 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
     }
   }
 }
-const runSuite = (suite, cwd = root) => {
-  // Six res suites run sequentially, including v1.5 fairness, the build/signal matrix and real backoff.
-  // The runner file includes all sixteen selector groups. Keep its individual
-  // fixture watchdogs unchanged; macOS process startup makes the full set longer.
-  const timeout = suite.name === 'res-scenarios.mjs' ? RES_TEST_BUDGET_MS
+const runSuite = async (suite, cwd = root) => {
+  const timeout = suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
     : suite.name === 'devbox-run-scenarios.mjs' ? 3600000 : 300000;
   const started = performance.now();
-  const r = spawnSync(suite.exe, suite.args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 16 * 2 ** 20 });
+  const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
+  const options = { cwd, env: { ...fixtureEnv(directory), ...suite.overrides }, encoding: 'utf8', timeout, maxBuffer: 16 * 2 ** 20 };
+  const r = concurrent ? await execute(suite.exe, suite.args, options) : spawnSync(suite.exe, suite.args, options);
   const output = `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ? '\n' + r.error.message : ''}`;
-  const log = path.join(tmp, `${suite.name}.log`);
+  const log = path.join(directory, `${suite.name}.log`);
   fs.writeFileSync(log, output, { mode: 0o600 });
   redactLogFile(log, { force: true });
   return { file: suite.name, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
     durationSec: (performance.now() - started) / 1000, log };
 };
+const concurrent = process.env.SUITE_REMOTE_CHILD && location === 'devbox' && (requestedParallel ?? 1) > 1;
 const results = [...remoteResults];
 if (shardFailures.length) {
   // Use a detached checkout so edits or a branch switch during the shard run
@@ -195,7 +304,7 @@ if (shardFailures.length) {
   try {
     for (const shard of shardFailures) {
       const suite = originalSuites.find(suite => suite.name === shard.file);
-      const retry = runSuite(suite, retryTree);
+      const retry = await runSuite(suite, retryTree);
       const status = retry.pass ? 'FLAKY-SHARD' : 'FAIL';
       results[results.indexOf(shard)] = { ...retry, place: location, status, shard };
       printResult(retry, shard.place, status);
@@ -210,16 +319,30 @@ const writeResults = () => {
 };
 let failed = results.filter(result => !result.pass).length;
 if (results.length) writeResults();
-for (const suite of suites) {
-  if (failed && stopOnFailure) break;
-  const result = runSuite(suite);
+const record = result => {
   result.place = location;
   results.push(result);
   if (!result.pass) failed++;
   writeResults();
   printResult(result, location);
+};
+if (concurrent) {
+  const byName = new Map(suites.map(suite => [suite.name, suite]));
+  const queue = ordered([...byName.keys()]);
+  let next = 0;
+  const worker = async () => {
+    while (next < queue.length) record(await runSuite(byName.get(queue[next++])));
+  };
+  await Promise.all(Array.from({ length: Math.min(requestedParallel, queue.length) }, worker));
+} else {
+  for (const suite of suites) {
+    if (failed && stopOnFailure) break;
+    record(await runSuite(suite));
+  }
 }
-if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=${Buffer.from(JSON.stringify(results)).toString('base64')}`);
+// The strict transport redactor scans receipt lines, too. Hex avoids
+// accidental credential words that can appear in an opaque base64 payload.
+if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=0x${Buffer.from(JSON.stringify(results)).toString('hex')}`);
 const flaky = results.filter(result => result.status === 'FLAKY-SHARD').length;
 if (!process.env.SUITE_REMOTE_CHILD) console.log(`Full suite: ${results.length - failed}/${originalSuites.length} passed; attempted=${results.length}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
 process.exitCode = failed ? 1 : 0;

@@ -22,7 +22,9 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const at = process.argv.indexOf('--');
 fs.appendFileSync(${JSON.stringify(devboxCalls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-if (process.env.FAKE_SHARD_PASSES) {
+if (process.env.FAKE_SHARD_EMPTY) {
+  process.exitCode = 0;
+} else if (process.env.FAKE_SHARD_PASSES) {
   const results = process.env.FAKE_SHARD_PASSES.split(',').map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log' }));
   for (const result of results) console.log('PASS [devbox] ' + result.file + ': duration=0.100s exit=0');
   console.log('SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64'));
@@ -36,10 +38,20 @@ if (process.env.FAKE_SHARD_PASSES) {
   console.log('SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64'));
   process.exitCode = 1;
 } else {
-  const run = spawnSync('/bin/bash', ['-c', process.argv[at + 1]], { encoding: 'utf8' });
-  process.stdout.write(run.stdout || '');
-  process.stderr.write(run.stderr || '');
-  process.exitCode = run.status;
+  const flag = name => process.argv[process.argv.indexOf(name) + 1];
+  const count = Number(flag('--shards')), out = flag('--out');
+  const summary = { shards: [] };
+  if (count > 1) fs.mkdirSync(out);
+  for (let shard = 1; shard <= count; shard++) {
+    const command = process.argv[at + 1].replaceAll('{shard}', String(shard));
+    const run = spawnSync('/bin/bash', ['-c', command], { encoding: 'utf8' });
+    if (count > 1) fs.writeFileSync(out + '/shard-' + shard + '.log', run.stdout || '');
+    process.stdout.write(run.stdout || '');
+    process.stderr.write(run.stderr || '');
+    process.exitCode ||= run.status;
+    summary.shards.push({ shard, exit: run.status });
+  }
+  if (count > 1) fs.writeFileSync(out + '/summary.json', JSON.stringify(summary));
 }
 `);
 fs.writeFileSync(fakeMini2, `
@@ -96,6 +108,29 @@ assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /PASS \[(?:devbox|local)\] resource-scenarios\.mjs/);
 assert.equal((result.stdout.match(/Full suite:/g) || []).length, 1);
 assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=/);
+
+const parallelFiles = 'resource-scenarios.mjs,cleanup-python';
+for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]]) {
+  const report = path.join(tmp, `parallel-${cores}.json`);
+  result = run(['--on', 'devbox', '--files', parallelFiles, '--report', report, ...options],
+    { SUITE_DEVBOX_RUN_BIN: fakeDevbox });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Full suite: 2\/2 passed; attempted=2/);
+  assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=/);
+  const rows = JSON.parse(fs.readFileSync(report, 'utf8')).results;
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => row.pass && row.place === 'devbox'));
+  if (cores > 1) assert.equal(new Set(rows.map(row => path.dirname(row.log))).size, 2);
+  const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+  assert.equal(launch[launch.indexOf('--cores') + 1], String(cores));
+  assert.equal(launch[launch.indexOf('--mem-gib') + 1], String(2 * cores));
+}
+
+result = run(['--files', repeated, '--list-failing'],
+  { SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1' });
+assert.notEqual(result.status, 0);
+assert.match(result.stderr, /devbox suite run failed before returning results \(exit 0\)/);
+assert.doesNotMatch(result.stdout, /suite slot:/);
 
 const shardHead = path.join(tmp, 'shard-head');
 const retryHeads = path.join(tmp, 'retry-heads');
