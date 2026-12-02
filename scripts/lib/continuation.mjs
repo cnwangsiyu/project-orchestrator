@@ -218,11 +218,12 @@ export async function nudgeContinuation(project, now = Date.now()) {
 
 // Queue notices keep their fast cadence while a worker is active. Board checks
 // run on their own schedule even with no workers.
-export async function waitForContinuation({ check, queueTick, clock = Date.now, sleep = delay }) {
+export async function waitForContinuation({ check, queueTick, cancelled = () => false, clock = Date.now, sleep = delay }) {
   let dueAt = check ? clock() + CONTINUATION_POLL_MS : Infinity;
-  for (;;) {
+  while (!cancelled()) {
     const queueDelay = await queueTick();
     if (queueDelay === 0) return { queueWake: true };
+    if (cancelled()) break;
     if (clock() >= dueAt) {
       const reason = await check();
       if (reason) return { reason };
@@ -232,4 +233,5 @@ export async function waitForContinuation({ check, queueTick, clock = Date.now, 
     if (wait === Infinity) return {};
     await sleep(Math.max(0, wait));
   }
+  return {};
 }

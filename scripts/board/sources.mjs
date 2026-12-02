@@ -429,6 +429,16 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       }));
       return rows.filter(Boolean);
     },
+    sessionHealth: async (signal) => {
+      const file = path.join(data, 'session-health.json');
+      let raw;
+      try { raw = await fs.readFile(file, { encoding: 'utf8', signal }); }
+      catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+      const { at, sessions } = record(JSON.parse(raw), '主对话健康');
+      const age = now - Date.parse(at);
+      if (!Number.isFinite(age) || age < 0 || age > 12 * 60_000) throw boardError('健康检查超过 12 分钟未更新');
+      return rows(sessions, '主对话健康');
+    },
     workers: (signal) => quota(signal, '--running', '--json').then(parseWorkers),
     quota: (signal) => quotaSource(signal, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))

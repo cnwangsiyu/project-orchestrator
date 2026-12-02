@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orchestrator } from './lib/hook-context.mjs';
+import { writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
 import { validOwner, readInboxAsync, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
 import { captureStopTasks, stopBackgroundState } from './lib/worker-background.mjs';
@@ -28,9 +29,11 @@ try {
   const input = JSON.parse(raw);
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
     || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);
-  await captureStopTasks(input).catch(() => {});
   const seen = await readSeen();
-  if (!await orchestrator(input, seen)) process.exit(0);
+  const isOrchestrator = await orchestrator(input, seen);
+  if (isOrchestrator) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+  await captureStopTasks(input).catch(() => {});
+  if (!isOrchestrator) process.exit(0);
   const owner = input.session_id, start = input.hook_event_name === 'SessionStart';
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
@@ -109,4 +112,8 @@ try {
     const reason = `arm the watcher: run ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} watch --owner ${owner} as a background task (run_in_background), never detach with &. Coverage required for ${workers}. ${running.length} worker(s) may still be running; reconcile with codex-worker mine --owner ${owner}. (${why})`;
     await output(reason);
   });
-} catch {} finally { clearTimeout(deadline); }
+} catch {} finally {
+  // Let a completed hook exit naturally, while keeping the deadline armed if
+  // an abandoned heartbeat filesystem request is still holding the event loop.
+  deadline.unref();
+}

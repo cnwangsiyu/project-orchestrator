@@ -107,6 +107,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
     <div class="pane">
       <section class="block" aria-labelledby="cardsTitle"><h2 class="sec" id="cardsTitle">等你处理 <span id="cardCount">—</span></h2><div id="cardsNotice"></div><div id="cards"></div></section>
       <section class="block" aria-labelledby="continuationTitle"><h2 class="sec" id="continuationTitle">项目跟进</h2><div id="continuationNotice"></div><div id="continuation"></div></section>
+      <section class="block" aria-labelledby="sessionHealthTitle"><h2 class="sec" id="sessionHealthTitle">主对话健康</h2><div id="sessionHealthNotice"></div><div id="sessionHealth"></div></section>
       <div id="tasksNotice"></div><div id="lanes"></div>
     </div>
     <div class="pane">
@@ -123,7 +124,7 @@ const $ = (id) => document.getElementById(id);
 const projects = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view': 'Lynx', orchestrator: '全局规则' };
 const accountLabel = id => id === 'trae' || id === 'ttadk' ? id.toUpperCase() : id === 'claude' ? 'Claude'
   : snapshot?.quota.items.some(q => q.id === id && Object.hasOwn(q, 'resetCards')) ? `个人 ${id}` : id;
-const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
+const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进', sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
 const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算', 'local-light': '轻型', 'local-build': '完整构建', mini2: '轻型' };
 const order = ['开发机 9', '开发机 8', '开发机 1', '主 mini', 'mini2'];
 const signatures = new WeakMap();
@@ -324,6 +325,19 @@ function renderQuota({ items, hubs }) {
   if (hubs.length) lanes.push(el('div', 'q', el('small', '', 'Hub：', hubs.map((h) => `${accountLabel(h.name)} ${h.state === 'up' ? '正常' : h.state === 'down' ? '离线' : h.state === 'degraded' ? '异常' : '未知'}`).join(' · '))));
   return lanes;
 }
+function renderSessionHealth(rows) {
+  if (!rows.length) return [el('small', 'empty', '暂无主对话健康数据')];
+  return [...rows].sort((a, b) => Number(b.needsAttention) - Number(a.needsAttention)).map(row => {
+    const hooks = row.hooksDead ? `Hook 自 ${time(row.hooksDeadSince, fullClock)} 起未运行`
+      : row.lastHeartbeat ? 'Hook 正常' : '等待首个 Hook 心跳';
+    const workers = [...new Set([...(row.overdueWorkers ?? []), ...(row.recoveryWorkers ?? [])])];
+    return el('div', `ask${row.needsAttention ? ' urgent' : ''}`,
+      el('b', '', `${row.title}${row.needsAttention ? ' · 需要处理' : ''}`),
+      el('span', '', `${hooks} · 逾期 worker 结果 ${row.overdue}`),
+      row.recoveryPending ? el('span', '', '等待重启后的对话轮次完成') : null,
+      workers.length ? el('span', '', workers.join('、')) : null);
+  });
+}
 function renderCards(cards, recent, missing) {
   if (cards.length) return cards.map((card) => {
     const until = card.defaultAt ? Date.parse(card.defaultAt) - Date.now() : null;
@@ -387,24 +401,25 @@ function quotaSample(quota, block) {
 }
 function render() {
   if (!snapshot) return;
-  const { at, tasks, machines, devices, cards, recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
+  const { at, tasks, machines, devices, cards, sessionHealth = [], recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
   const old = historyTarget == null ? age(at) : 0, severity = old > 300_000 ? 'bad' : old > 90_000 ? 'warn' : '';
   const running = tasks.filter((t) => t.state === 'running').length;
   const stalled = tasks.filter((t) => t.state === 'stalled' || t.queueStalled).length;
   const failed = tasks.filter((t) => t.state === 'failed').length;
   const spent = quota.items.filter((q) => q.exhausted && (!q.resetsAt || Date.parse(q.resetsAt) > viewNow())).length;
   const stale = Object.values(blocks).filter((b) => b.stale).length;
+  const sessionFaults = sessionHealth.filter(row => row.needsAttention).length;
   const machineFaults = machines.filter((m) => m.fault).length;
   const nightlyFailed = releases.nightly?.failed === true;
   const red = severity === 'bad' || failed || nightlyFailed;
-  const amber = severity === 'warn' || stalled || cards.length || spent || stale || machineFaults || unavailable;
+  const amber = severity === 'warn' || stalled || cards.length || spent || stale || machineFaults || sessionFaults || unavailable;
   $('bar').className = `bar ${red ? 'bad' : amber ? 'warn' : ''}`;
   $('verdictDot').className = `dot ${red ? 'bad' : amber ? 'warn' : ''}`;
   const count = (key, value) => blocks[key]?.stale && !blocks[key]?.updatedAt ? '—' : value;
   $('verdict').textContent = [`${count('cards', cards.length)} 件事等你`, `${count('workers', running)} 个任务在跑`,
     stalled ? `${stalled} 个队列卡住` : '', failed ? `${failed} 个任务失败` : '', nightlyFailed ? '夜间回归有失败' : '',
     spent ? `${spent} 条通道额度用完` : '', machineFaults ? `${machineFaults} 台机器需留意` : '',
-    stale ? `${stale} 项数据未更新` : ''].filter(Boolean).join(' · ');
+    sessionFaults ? `${sessionFaults} 个主对话需要处理` : '', stale ? `${stale} 项数据未更新` : ''].filter(Boolean).join(' · ');
   $('fresh').textContent = historyTarget == null
     ? `${time(at, fullClock)} · ${old < 60_000 ? `${Math.floor(old / 1000)} 秒` : duration(old)}前更新${unavailable ? ' · 连接中断' : ''}`
     : `正在回看 · ${time(at, fullClock)} 的快照${unavailable ? ' · 读取失败' : ''}`;
@@ -412,6 +427,8 @@ function render() {
   update($('cards'), [cards, recentCards, blocks.cards?.stale && !blocks.cards.updatedAt], ([open, recent, missing]) => renderCards(open, recent, missing));
   update($('continuation'), [continuation, selected], ([rows]) => renderContinuation(rows));
   notices('continuationNotice', ['continuation']);
+  update($('sessionHealth'), sessionHealth, renderSessionHealth);
+  notices('sessionHealthNotice', ['sessionHealth']);
   renderTasks(tasks, releases);
   update($('machines'), [machines, selected], ([m]) => m.length ? renderMachines(m) : [el('small', 'empty', '暂无机器数据')]);
   update($('devices'), [devices, selected], ([d]) => d.length ? renderDevices(d) : [el('small', 'empty', '暂无设备数据')]);

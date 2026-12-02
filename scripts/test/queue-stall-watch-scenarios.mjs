@@ -6,10 +6,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createPoolStallMonitor, createQueueStallMonitor, fallbackRouteArgs, queueStallText } from '../lib/queue-stall-watch.mjs';
-import { appendEvent, readEvents, deliver, watch } from '../lib/worker-events.mjs';
+import { appendEvent, readEvents, readInboxAsync, deliver, watch } from '../lib/worker-events.mjs';
 import { saveQueue } from '../lib/worker-queue.mjs';
 import { queueDecisionFile, notifyQueueOwner, requestQueueChoice, settleQueueChoice } from '../lib/queue-decision.mjs';
 import { saveLaunch } from '../lib/worker-launch.mjs';
+import { wakeRequestFile } from '../lib/session-health-paths.mjs';
 import { parseTaskSpec } from '../lib/pipeline/taskspec.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-stall-'));
@@ -58,6 +59,38 @@ try {
     assert.match(reminder, /queue-stalled notice 1 for queue-probe/);
     assert.doesNotMatch(reminder, /other-owner/);
   } finally { listener.kill(); process.env.RULES_SHARED = tmp; }
+  const recoveringOwner = 'abc12345-99c4-5443-b024-020342e6b320';
+  process.env.RULES_SHARED = path.join(tmp, 'rewake-fixture');
+  const recoveryRow = { ...row, owner: recoveringOwner, thread: 'recovering-thread', runId: 'recovering-run' };
+  appendEvent({ ...recoveryRow, event: 'running' });
+  const launchHook = (name, input) => {
+    const child = spawn(process.execPath, [path.join(scripts, name + '.mjs')]);
+    const closed = new Promise(resolve => child.once('close', resolve));
+    child.stdin.end(JSON.stringify(input));
+    return { child, closed };
+  };
+  const stopInput = { hook_event_name: 'Stop', session_id: recoveringOwner };
+  const older = launchHook('queue-rewake-hook', stopInput);
+  const olderLock = path.join(process.env.RULES_SHARED, 'queue-rewake', recoveringOwner + '.lock');
+  try {
+    for (let i = 0; i < 200 && !fs.existsSync(olderLock); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(olderLock), 'old Stop listener armed');
+    const request = wakeRequestFile(recoveringOwner);
+    fs.mkdirSync(path.dirname(request), { recursive: true });
+    fs.writeFileSync(request, JSON.stringify({ sessionId: recoveringOwner, at: new Date().toISOString() }));
+    const notice = notifyQueueOwner(recoveryRow, queue, launch, { now, policy });
+    const resume = { hook_event_name: 'SessionStart', source: 'resume', session_id: recoveringOwner };
+    const codes = await Promise.all([launchHook('session-health-rewake-hook', resume).closed,
+      launchHook('session-health-rewake-hook', resume).closed]);
+    assert.deepEqual(codes.sort(), [0, 2], 'only one resume claims the request');
+    assert.ok((await readInboxAsync(recoveringOwner)).pending.some(event => event.noticeId === notice.noticeId));
+    const next = launchHook('queue-rewake-hook', stopInput);
+    const [nextExit, oldExit] = await Promise.all([next.closed, older.closed]);
+    assert.equal(oldExit, 0, 'the superseded Stop hook does not wake or advance the cursor');
+    assert.equal(nextExit, 2, 'the next Stop can wake while the old listener is still winding down');
+    assert.ok(!(await readInboxAsync(recoveringOwner)).pending.some(event => event.noticeId === notice.noticeId));
+  } finally { older.child.kill(); process.env.RULES_SHARED = tmp; }
+
   const [first] = await monitor().poll([row], [], now);
   assert.equal(first.kind, 'queue-stalled'); assert.equal(first.severity, 'risk'); assert.equal(first.wake, true);
   assert.match(first.text, /task=queue-probe thread=thread-1 turn=turn-1.*queued 6.0 min position=244/);

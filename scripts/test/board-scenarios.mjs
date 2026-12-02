@@ -185,7 +185,12 @@ try {
   const sampleFile = path.join(root, 'latest.json');
   const sourcePaths = { vakRoot, nightlyRoot, rulesFile, productionReleases };
   const options = { data, home: root, shared, sampleFile, sourcePaths, command, now };
+  const healthFile = path.join(data, 'session-health.json');
+  const healthRows = [{ title: 'Fixture 主对话', hooksDead: true, hooksDeadSince: new Date(now - 1800_000).toISOString(),
+    overdue: 1, overdueWorkers: ['Fixture worker'], recoveryWorkers: [], needsAttention: true }];
+  await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
   const first = await collect(options);
+  assert.deepEqual(first.sessionHealth, healthRows);
   assert.deepEqual(Object.values(first.blocks).filter((b) => b.stale), []);
   const task = first.tasks.find((row) => row.task === w.task);
   assert.equal(task.model, 'gpt-6.2-sol'); assert.equal(task.state, 'stalled'); assert.equal(task.queuePosition, 3);
@@ -396,6 +401,12 @@ try {
   ]);
   assert.ok(!parseQuota({ ...diskQuota, claude: diskQuota.claude.slice(1) }, true, now).items.some((q) => q.id === 'claude-5h'));
   assert.equal(fallback.blocks[pool].stale, false);
+
+  await fs.writeFile(healthFile, JSON.stringify({ at: at(now - 13 * 60_000), sessions: [] }));
+  const staleHealth = await collect(options);
+  assert.equal(staleHealth.blocks.sessionHealth.stale, true);
+  assert.deepEqual(staleHealth.sessionHealth, healthRows, 'stale scans retain the last visible attention item');
+  await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
 
   // Keep a slow read pending across several snapshots without using wall-clock sleep for the child.
   let calls = 0, refreshSignal, finishRefresh, failRefresh;

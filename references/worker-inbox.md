@@ -276,3 +276,50 @@ is claimed. The user still must arm the watcher as requested; the loop guard int
 Unattended background time limits can stop a watcher; re-arm after that notification.
 
 Stop-hook follower coverage uses the live follower's public record: thread, launching owner, background task ID (`CLAUDE_CODE_TASK_ID`) or recorded process ancestry matched to the background registry. Wrapper commands such as `bash <task>/launch.sh` and direct `turn` commands count when that identity is established. Command text alone is insufficient; missing identity still blocks. A watcher silently skips events acknowledged by the Stop hook or another consumer, stays armed, and waits for a fresh undelivered event.
+
+## Out-of-band session health
+
+The worker inbox hooks record a heartbeat for each recognized orchestrator. A separate
+per-user launchd job checks live sessions every five minutes. It reads pending inbox
+notices without acknowledging them. A background session can be respawned if its hooks
+have stopped running or priority notices are more than 15 minutes overdue. A completed
+turn at least 20 minutes after the last heartbeat marks the hooks as stopped. A live
+session with no heartbeat crosses the same threshold 20 minutes after startup. The check
+verifies that Claude reports the session idle with no active or queued tasks immediately
+before requesting the respawn, and journals one attempt per session per two hours.
+
+The duty board shows hook status and the overdue notice count for each orchestrator.
+An issue still open after 30 minutes appears as needing attention, with the affected
+worker names. A respawn remains pending on the board until a subsequent turn reaches
+Stop. The scan also records respawn attempts and outcomes in
+`_shared/session-health/actions.jsonl` and outcomes in `_shared/rules-owner-ledger.md`.
+
+### Owner installation on macOS
+
+Run from the installed skill with the same Node 22 binary used for the hub LaunchAgents.
+
+```sh
+skill="$HOME/.agents/skills/project-orchestrator"
+node "$skill/scripts/install-session-health-launchd.mjs" --install
+plist="$HOME/Library/LaunchAgents/dev.project-orchestrator.session-health.plist"
+plutil -lint "$plist"
+```
+
+The installer prints a hook group. Append it to `hooks.SessionStart` in Claude's
+settings, keeping the existing worker inbox hook groups. The group matches `resume`
+and uses `asyncRewake`. It consumes a short-lived request for the exact session from
+the health check and starts a turn. The continuation guard and queue notice hook
+share the request lock. A recovery request supersedes older Stop listeners, and
+the Stop after the recovery turn can arm a fresh listener. On Claude Code 2.1.334, `claude respawn` alone
+ran SessionStart and returned to idle without taking a turn. The additional hook made
+the session take a turn. The installer also supports `--stage <directory>` to preview
+the plist and hook group.
+
+After the settings change, the owner can load or unload the job explicitly.
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$plist"
+launchctl print "gui/$(id -u)/dev.project-orchestrator.session-health"
+# To unload
+launchctl bootout "gui/$(id -u)/dev.project-orchestrator.session-health"
+```

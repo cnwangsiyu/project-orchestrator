@@ -10,6 +10,9 @@ import { readSeen } from './lib/rules-delivery.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 import { nudgeContinuation, waitForContinuation } from './lib/continuation.mjs';
 
+import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
+
+const startedAt = Date.now();
 const writeReason = reason => new Promise((resolve, reject) => process.stderr.write(reason + '\n', error => error ? reject(error) : resolve()));
 
 async function listen(input) {
@@ -20,10 +23,24 @@ async function listen(input) {
   const resolveProject = () => {
     try { return continuationProject(input, seen); } catch { return null; }
   };
+  const recovery = () => recoveryForStop(owner, startedAt);
+  const cancelled = () => recovery()?.claimed === true;
+  const withWake = async (emit, skipped) => {
+    if (recovery()) return skipped;
+    const release = lockWakeRequest(owner);
+    if (!release) return skipped;
+    try { return recovery() ? skipped : await emit(); }
+    finally { release(); }
+  };
   let project = boardOwner ? resolveProject() : null;
   const check = boardOwner ? async () => {
     project ??= resolveProject();
-    return project ? nudgeContinuation(project).catch(() => '') : '';
+    if (!project) return '';
+    return withWake(async () => {
+      const reason = await nudgeContinuation(project).catch(() => '');
+      if (reason) await writeReason(reason);
+      return reason;
+    }, '');
   } : null;
 
   const tail = createEventTail(owner);
@@ -34,14 +51,19 @@ async function listen(input) {
   const hasNotice = state => state.pending.some(row => ['queue-stalled', 'queue-choice-failed'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
   const initial = await snapshot();
   if (!check && !hasNotice(initial) && !initial.running.some(row => !row.stale)) return;
-  const release = acquireLock(path.join(rulesShared(), 'queue-rewake', owner), { timeoutMs: 0, ownerPid: true });
+  const lastRecovery = readWakeRequest(owner);
+  const recoveryAt = Date.parse(lastRecovery?.at);
+  // A fresh Stop can arm while the old generation is still sleeping.
+  const listener = lastRecovery?.claimed && recoveryAt < startedAt ? `${owner}.${recoveryAt}` : owner;
+  const release = acquireLock(path.join(rulesShared(), 'queue-rewake', listener), { timeoutMs: 0, ownerPid: true });
   if (!release) return;
   try {
     const { reason, queueWake } = await waitForContinuation({
-      check,
+      check, cancelled,
       queueTick: async () => {
+        if (recovery()) return 2000;
         const state = await snapshot();
-        if (hasNotice(state)) {
+        if (hasNotice(state)) return withWake(async () => {
           // Deliver the pending prefix together, preserving the shared inbox cursor.
           let woke = false;
           await deliverAsync(owner, async rows => {
@@ -51,13 +73,12 @@ async function listen(input) {
           }, Infinity, { rows: tail.rows() });
           if (woke) return 0;
           return 2000;
-        }
+        }, 2000);
         const running = state.running.some(row => !row.stale);
         if (!check && !running) return Infinity;
         return running ? 2000 : 30_000;
       },
     });
-    if (reason) await writeReason(reason);
     if (reason || queueWake) process.exitCode = 2;
   } finally { release(); }
 }

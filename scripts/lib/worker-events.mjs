@@ -21,7 +21,7 @@ const historyDir = () => path.join(rulesShared(), 'worker-event-history');
 export const validOwner = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(value);
 export const validWorkerIdentifier = value => validOwner(value) && !/^(?:true|false|undefined|null)$/i.test(value);
 export const signalExit = (signal) => ({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })[signal] ?? 1;
-const ownerKey = (owner) => createHash('sha256').update(owner).digest('hex');
+export const ownerKey = (owner) => createHash('sha256').update(owner).digest('hex');
 export const ackFile = (owner) => path.join(rulesShared(), 'worker-acks', `${ownerKey(owner)}.json`);
 const receiptFile = (owner) => path.join(rulesShared(), 'worker-ack-history', `${ownerKey(owner)}.jsonl`);
 const watcherFile = (owner) => path.join(rulesShared(), 'worker-watchers', `${ownerKey(owner)}.claim`);

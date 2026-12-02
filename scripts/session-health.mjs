@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { rulesShared } from './lib/global-rules.mjs';
+import { heartbeatFile } from './lib/hook-heartbeat.mjs';
+import { orchestratorRoster, orchestratorTitle, registeredWorker } from './lib/hook-context.mjs';
+import { validRulesSession } from './lib/rules-delivery.mjs';
+import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
+import { acquireLock, writeJson } from './lib/shared-file.mjs';
+import { readInboxAsync } from './lib/worker-events.mjs';
+
+const MINUTE = 60_000;
+const OVERDUE = 15 * MINUTE, DEAD = 20 * MINUTE, ESCALATE = 30 * MINUTE, COOLDOWN = 120 * MINUTE;
+const time = value => typeof value === 'number' ? value : Date.parse(value);
+const iso = value => Number.isFinite(value) ? new Date(value).toISOString() : null;
+const terminal = state => ['done', 'blocked'].includes(state);
+const shortId = id => typeof id === 'string' && /^[a-f0-9]{8}$/i.test(id);
+const sameJob = (agent, state) => state?.sessionId === agent.sessionId;
+const idle = (agent, state) => agent.kind === 'background' && agent.status === 'idle' && terminal(agent.state)
+  && terminal(state.state) && state.inFlight?.tasks === 0 && state.inFlight?.queued === 0;
+
+const runClaude = async args => (await promisify(execFile)('claude', args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 })).stdout;
+const listAgents = async run => {
+  const result = JSON.parse(await run(['agents', '--json']));
+  if (!Array.isArray(result) || result.some(row => !row || typeof row !== 'object')) throw Error('invalid agent list');
+  return result;
+};
+const read = async file => {
+  try { return await fs.readFile(file, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return ''; }
+};
+const json = async file => {
+  const raw = await read(file);
+  return raw ? JSON.parse(raw) : null;
+};
+const records = raw => raw.split('\n').flatMap(line => {
+  try { return [JSON.parse(line)]; } catch { return []; } // A writer can be partway through the last line.
+});
+
+async function jobActivity(job, claudeDir, state, now) {
+  let lastActivity, lastEnd;
+  for (const row of records(await read(path.join(job, 'timeline.jsonl')))) {
+    const at = time(row?.at);
+    if (!Number.isFinite(at) || at > now) continue;
+    lastActivity = at;
+    if (terminal(row.state)) lastEnd = at;
+  }
+  if (lastActivity === undefined && typeof state.linkScanPath === 'string' && state.linkScanPath.endsWith('.jsonl')) {
+    // Claude's public job state points to the transcript. Only use its mtime.
+    const [root, file] = await Promise.all([path.join(claudeDir, 'projects'), state.linkScanPath]
+      .map(candidate => fs.realpath(candidate).catch(() => null)));
+    if (root && file?.startsWith(root + path.sep)) {
+      const at = (await fs.stat(file).catch(() => null))?.mtimeMs;
+      if (at <= now) lastActivity = at;
+    }
+  }
+  if (lastEnd === undefined && terminal(state.state)) {
+    const at = time(state.firstTerminalAt);
+    if (at <= now) lastEnd = at;
+  }
+  return { lastActivity, lastEnd };
+}
+
+const priority = row => ['finished', 'failed', 'question'].includes(row.event)
+  || row.event === 'message' && ['risk', 'scope'].includes(row.kind);
+const workerName = row => row.name || row.thread || row.runId || 'unknown worker';
+const logAction = (file, row) => fs.appendFile(file, JSON.stringify(row) + '\n', { mode: 0o600, flush: true });
+
+export async function scanSessionHealth({ run = runClaude, clock = Date.now,
+  claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') } = {}) {
+  const shared = rulesShared(), now = clock(), at = iso(now);
+  const dir = path.join(shared, 'session-health'), actionsFile = path.join(dir, 'actions.jsonl');
+  const boardFile = path.join(shared, 'board', 'session-health.json');
+  const release = acquireLock(actionsFile, { timeoutMs: 0, ownerPid: true });
+  if (!release) return null;
+  try {
+    const [agents, roster, prior, actions] = await Promise.all([
+      listAgents(run), orchestratorRoster(shared), json(boardFile), read(actionsFile).then(records),
+    ]);
+    const lastAttempts = new Map(actions.filter(row => row?.action === 'respawn-attempt')
+      .map(row => [row.sessionId, row]));
+    const previous = new Map((prior?.sessions ?? []).map(row => [row.sessionId, row]));
+    const sessions = [];
+    for (const agent of agents) {
+      const { id, sessionId, pid } = agent;
+      if (!shortId(id) || !validRulesSession(sessionId) || !Number.isSafeInteger(pid) || pid <= 0
+        || !['background', 'interactive'].includes(agent.kind)) continue;
+      const job = path.join(claudeDir, 'jobs', id), stateFile = path.join(job, 'state.json');
+      const state = await json(stateFile);
+      if (!sameJob(agent, state)) continue;
+      const title = state.title || state.name || agent.title || agent.name;
+      if (!orchestratorTitle(title, roster) || await registeredWorker(sessionId, shared)) continue;
+      const [{ lastActivity, lastEnd }, heartbeat, inbox] = await Promise.all([
+        jobActivity(job, claudeDir, state, now), json(heartbeatFile(sessionId, shared)), readInboxAsync(sessionId),
+      ]);
+      const hb = time(heartbeat?.at);
+      const lastHeartbeat = heartbeat?.sessionId === sessionId && ['SessionStart', 'Stop'].includes(heartbeat.event)
+        && Number.isFinite(hb) && hb <= now ? hb : undefined;
+      const started = time(agent.startedAt ?? state.createdAt);
+      const hooksDead = lastHeartbeat === undefined ? now - started >= DEAD : lastEnd - lastHeartbeat >= DEAD;
+      const overdue = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
+      const workers = [...new Set(overdue.map(workerName))];
+      const before = previous.get(sessionId), attempt = lastAttempts.get(sessionId);
+      const attemptAt = time(attempt?.at);
+      let confirmedRecoveryAt = before?.confirmedRecoveryAt ?? null;
+      if (heartbeat?.event === 'Stop' && lastHeartbeat >= attemptAt) confirmedRecoveryAt = attempt.at;
+      const recoveryPending = Boolean(attempt && confirmedRecoveryAt !== attempt.at);
+      const needsRecovery = hooksDead || overdue.length > 0;
+      const unresolvedSince = needsRecovery || recoveryPending ? before?.unresolvedSince ?? at : null;
+      const row = { id, sessionId, title: title.trim(), lastActivity: iso(lastActivity),
+        lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(lastHeartbeat ?? started) : null,
+        overdue: overdue.length, overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
+        needsAttention: Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
+        recoveryPending, recoveryWorkers: recoveryPending ? attempt.workers ?? [] : [],
+        confirmedRecoveryAt, lastRespawnAttempt: attempt?.at ?? null };
+      sessions.push(row);
+      if (!needsRecovery || row.busy || now - attemptAt < COOLDOWN) continue;
+
+      // Recheck both sources after scanning. An idle session can take work at any time.
+      const fresh = (await listAgents(run)).find(item => item.id === id && item.sessionId === sessionId);
+      const releaseWake = lockWakeRequest(sessionId, shared);
+      if (!releaseWake) continue;
+      const wake = wakeRequestFile(sessionId, shared);
+      let action;
+      try {
+        const current = await json(stateFile);
+        if (!fresh || fresh.pid !== pid || !sameJob(fresh, current) || !idle(fresh, current)
+          || !orchestratorTitle(current.title || current.name || fresh.title || fresh.name, roster)
+          || await registeredWorker(sessionId, shared)) {
+          row.busy = true;
+          continue;
+        }
+        // A Stop listener may have delivered the notices while the scan was running.
+        const pending = overdue.length ? (await readInboxAsync(sessionId)).pending
+          .filter(event => priority(event) && now - event.t > OVERDUE) : [];
+        if (!hooksDead && !pending.length) continue;
+        // Journal before the side effect so an interrupted run cannot restart twice inside the cooldown.
+        action = { at: iso(clock()), sessionId, id, title: row.title, hooksDead,
+          overdue: pending.length, workers: [...new Set(pending.map(workerName))] };
+        await logAction(actionsFile, { ...action, action: 'respawn-attempt' });
+        writeJson(wake, { sessionId, at: action.at });
+      } finally { releaseWake(); }
+      row.lastRespawnAttempt = action.at;
+      row.recoveryPending = true;
+      row.recoveryWorkers = action.workers;
+      let outcome = 'requested';
+      try { await run(['respawn', id]); }
+      catch {
+        outcome = 'failed';
+        const releaseFailedWake = lockWakeRequest(sessionId, shared);
+        if (releaseFailedWake) {
+          try {
+            const request = readWakeRequest(sessionId, shared);
+            if (request?.at === action.at && !request.claimed) await fs.rm(wake, { force: true });
+          } finally { releaseFailedWake(); }
+        }
+      }
+      await logAction(actionsFile, { ...action, action: 'respawn-result', outcome });
+      const label = row.title.replace(/[\r\n\x00-\x1f]+/g, ' ');
+      await fs.appendFile(path.join(shared, 'rules-owner-ledger.md'),
+        `\n- ${action.at} Session health respawn ${outcome} for ${label} (${id}). Hooks dead ${hooksDead}. Overdue worker notices ${action.overdue}.\n`,
+        { mode: 0o600, flush: true });
+    }
+    const result = { at, sessions };
+    await fs.mkdir(path.dirname(boardFile), { recursive: true, mode: 0o700 });
+    writeJson(boardFile, result);
+    return result;
+  } finally { release(); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { await scanSessionHealth(); }
+  catch {
+    // Do not log raw CLI output or job metadata.
+    console.error('session health could not complete its scan');
+    process.exitCode = 1;
+  }
+}
