@@ -109,7 +109,6 @@ if (chosenOn === 'devbox' && suites.length) {
       remoteResults.push(...shardResults.map(result => ({ ...result, place })));
     }
     process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
-      !(marker && line === '[MASKED sensitive output]') &&
       !shardResults.some(result => line.startsWith(`${result.pass ? 'PASS' : 'FAIL'} [${place}] ` + result.file + ':'))).join('\n'));
     // The strict transport masker may hide PASS lines. Render only validated,
     // expected suite names and numeric verdict fields, never untrusted log text.
