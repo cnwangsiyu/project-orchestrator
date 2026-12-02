@@ -56,6 +56,14 @@ try {
   const ref = 'standing:personal-priority-fixture-c';
   const add = [path.join(scripts, 'personal-priority.mjs'), 'add', new Date(now - 1000).toISOString(),
     new Date(reset).toISOString(), ref, 'fixture c-first', '--mode', 'prefer-first', '--account'];
+  for (const [bound, index] of [['from', 2], ['until', 3]]) {
+    const missingSeconds = [...add, 'c'];
+    missingSeconds[index] = missingSeconds[index].replace(/:\d{2}\.\d{3}Z$/, 'Z');
+    const invalid = status(missingSeconds);
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, new RegExp(`${bound} UTC timestamp must include seconds`));
+    assert.equal(fs.existsSync(path.join(tmp, 'personal-priority-window.json')), false);
+  }
   assert.notEqual(status([...add, 'not-registered']).status, 0);
   assert.equal(call([...add, 'c']).account, 'c');
   assert.equal(priority('inspect').active, true);

@@ -81,6 +81,13 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   }
   const ready=r=>!stalled(r)&&!r.estimate.capacityReset&&r.estimate.startDelayMin===0
     &&(parts(r).account.kind!=='trae'||r.estimate.balance?.freeNow===true);
+  const priority = snapshot.personalPriority;
+  if (priority?.mode === 'prefer-first') {
+    // Honor the admitted window before finish ties or the company ladder remove it.
+    const preferred = cohort.filter(r => r.ok && ready(r)
+      && r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef));
+    if (preferred.length) cohort = preferred;
+  }
   // Remove light fallback rungs before computing the fastest finish and company tie band.
   const readyPersonal = r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
     && snapshot.personalAccounts.includes(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
@@ -134,7 +141,6 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     const preferred = current.length ? current : previous;
     if (previous.length && preferred.length) cohort = cohort.filter(r => !rows.includes(r) || preferred.includes(r));
   }
-  const priority = snapshot.personalPriority;
   if (priority?.mode === 'exclusive') {
     // Exclusive selects the personal overflow account, never the quota class.
     // Keep company capacity through the existing short-queue threshold before
@@ -151,11 +157,6 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     if (measuredCompany.length) cohort = measuredCompany;
     else if (personalOverflow.length) cohort = personalOverflow;
     else if (companyServing.length) cohort = companyServing;
-  }
-  if (priority?.mode === 'prefer-first') {
-    const preferred = cohort.filter(r => r.ok && ready(r)
-      && r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef));
-    if (preferred.length) cohort = preferred;
   }
   // Tier preference precedes quota; only observed free lanes get that preference.
   // Exclusions, capabilities and actual retry floors already bounded these rows.

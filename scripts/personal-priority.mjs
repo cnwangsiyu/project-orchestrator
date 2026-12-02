@@ -48,6 +48,10 @@ function run([command, ...args]) {
     args = positional;
     const [from, until, userDecisionRef, quote] = args;
     if (replace && mode !== 'exclusive') throw Error('--replace requires exclusive mode');
+    for (const [bound, value] of [['from', from], ['until', until]]) {
+      if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/.test(value))
+        throw Error(`${bound} UTC timestamp must include seconds (YYYY-MM-DDTHH:mm:ssZ)`);
+    }
     const window = personalPriorityWindow({ account: account ?? (mode === 'exclusive' ? 'by-quota' : 'main'), mode, from, until: until === 'none' ? null : until,
       userDecisionRef, quote, revoked: false, ...(exhaustAtUsed === undefined ? {} : { exhaustAtUsed }) });
     if (!window) throw Error('invalid window account, bounds, decision reference, or quote');

@@ -423,6 +423,54 @@ test('runnable measured company queue beats reset; auth cannot project recovery'
   raw.accounts[0].auth = true; raw.accounts[0].providerDenied = false; raw.accounts[0].quota = [{ bucketId: 'daily', unit: 'tokens', usage: { used: 100, limit: 100, resetsAt: NOW + 600000 }, priority: 'depleted' }];
   assert.equal(run(task(), raw).primary.candidate.accountId, 'a');
 });
+test('prefer-first c wins before the measured company finish tie band', () => {
+  const personalSol = 'gpt-6.2-sol', ref = 'standing:personal-priority-fixture-c';
+  const raw = fixture([['ttadk', 'ttadk', [SOL]], ['c', 'chatgpt', [personalSol]]]);
+  raw.personalAccounts = ['c'];
+  const resetsAt = NOW + 7 * 24 * 3600000;
+  raw.accounts[1].budget = { weekly: { used: 10, projected: 10, resetsAt } };
+  raw.personalPriority = { account: 'c', mode: 'prefer-first', from: new Date(NOW - 1000).toISOString(),
+    until: new Date(resetsAt).toISOString(), userDecisionRef: ref, quote: 'fixture c-first decision', revoked: false };
+  raw.etaHistory = [8, 9, 10].map((minutes, i) => ({ attemptId: `eta-ttadk-${i}`, accountId: 'ttadk',
+    modelId: SOL, category: 'implement', effort: 'high', attributed: true, minutes }));
+  let t = task('implement');
+  t = approve(raw, t, candidate(createSnapshot(raw), 'c', personalSol), 'personal-quota', true);
+  const replay = input => {
+    const snapshot = createSnapshot(input), plan = routePure(t, snapshot);
+    assert.equal(plan.kind, 'launch');
+    assert.equal(validatePlan(plan, snapshot).ok, true);
+    const seat = accountId => plan.trace.candidates.find(r => r.candidate.accountId === accountId && r.candidate.effort === 'high');
+    assert.ok(seat('ttadk').predicates.every(p => p.ok));
+    return { plan, company: seat('ttadk'), personal: seat('c') };
+  };
+  const preferred = replay(raw);
+  assert.ok(preferred.personal.predicates.every(p => p.ok));
+  assert.equal(preferred.personal.estimate.startDelayMin, 0);
+  assert.equal(preferred.personal.estimate.confidence, 'fallback');
+  assert.equal(preferred.company.estimate.confidence, 'measured');
+  assert.ok(preferred.personal.predicates.some(p => p.personalFallback?.approvalRef === ref));
+  assert.deepEqual([preferred.plan.primary.candidate.accountId, preferred.plan.primary.candidate.modelId,
+    preferred.plan.primary.candidate.effort], ['c', personalSol, 'high']);
+
+  const withoutWindow = clone(raw); delete withoutWindow.personalPriority;
+  const ordinary = replay(withoutWindow);
+  assert.ok(ordinary.personal.predicates.every(p => p.ok), 'c remains qualified without a window');
+  assert.equal(ordinary.plan.primary.candidate.accountId, 'ttadk');
+  for (const [name, change] of [
+    ['revoked', input => { input.personalPriority.revoked = true; }],
+    ['reset mismatch', input => { input.personalPriority.until = new Date(resetsAt - 60000).toISOString(); }],
+    ['stale weekly quota', input => { input.accounts[1].budget = { status: 'KNOWN', value: input.accounts[1].budget,
+      source: 'last-good-stale', sampledAt: NOW, receivedAt: NOW }; }],
+    ['queued', input => { Object.assign(input.lanes[1], { readyAt: NOW + 600000, position: 10, drainPerMin: 1, queueState: 'queued' }); }],
+    ['unavailable transport', input => { input.accounts[1].transport = false; }],
+  ]) {
+    const unavailable = clone(raw); change(unavailable);
+    assert.equal(replay(unavailable).plan.primary.candidate.accountId, 'ttadk', name);
+  }
+  assert.equal(run(createTaskSpec({ ...t, flags: { 'exclude-account': 'c' } }), raw).primary.candidate.accountId, 'ttadk');
+  const max = preferred.plan.trace.candidates.find(r => r.candidate.accountId === 'c' && r.candidate.effort === 'max');
+  assert.ok(!max.predicates.some(p => p.personalFallback?.approvalRef === ref));
+});
 test('expected finish only compares work with sufficient own account/model history', () => {
   // Pure snapshots and scoped fixture approvals: no caller home, policy or outcomes.
   const main = 'gpt-6.2-astra', companySol = 'gpt-6.2-sol';
