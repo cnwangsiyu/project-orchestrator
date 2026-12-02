@@ -42,7 +42,7 @@ try {
   assert.equal(missing.length, 5, 'fixture is an actual blob:none clone missing five blobs');
   const before = inventory(donor);
   const failedStage = stage('failed-stage'), failedState = state();
-  await assert.rejects(snapshot({ repo: donor, ref: pin }, failedStage, failedState), /snapshot tree.*5 missing.*fetch --refetch --no-filter/);
+  await assert.rejects(snapshot({ repo: donor, ref: pin }, failedStage, failedState), /snapshot tree[\s\S]*5 missing[\s\S]*fetch --refetch --no-filter/);
   assert.ok(!fs.existsSync(path.join(failedStage, 'export.git')), 'incomplete donor is rejected before staging alternates');
   assert.equal(failedState.children.size, 0);
   assert.deepEqual(inventory(donor), before, 'checking does not mutate source configuration, refs or packs');
