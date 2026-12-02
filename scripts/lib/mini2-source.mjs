@@ -7,6 +7,12 @@ const sourceExtension = /\.(?:[cm]?[jt]sx?|swift|m{1,2}|[ch](?:pp|xx)?|cc|hh|py|
 
 const sensitiveSubstring = /credential|cookie|secret|password|passwd|signing|keystore|keychain/i;
 const sensitiveWord = /^(?:session|sso|o?auth|tokens?|keys?)$/i;
+const compoundSuffix = /(?:(?:api|access|auth|refresh|bearer|session|private)(?:token|key)s?|token|sessionid)$/i;
+const sshIdentityName = /^id_(?:rsa|ed25519|ecdsa|dsa)/i;
+
+function hasSensitiveSuffix(filename) {
+  return !sourceExtension.test(filename) && compoundSuffix.test(path.posix.parse(filename).name);
+}
 
 function nameWords(name) {
   return name.replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1 $2')
@@ -45,12 +51,16 @@ export function sourcePathNameFinding(name) {
       && !(scannedTextExtension.test(filename) && !/\.har\.json$/i.test(filename) && !name.split('/').some(part => /^\.?auth$/i.test(part)))) return 'sensitive name requires source or approved text format';
   const parts = name.split('/');
   if (parts.some(part => !part || part === '.' || part === '..')) return 'invalid path component';
-  if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git|id_rsa.*|id_ed25519.*)$/i.test(part))) return 'reserved path component';
+  if (parts.some(part => /^(?:\.env.*|\.netrc|\.pypirc|\.ssh|\.aws|\.kube|\.docker|\.git)$/i.test(part)
+      || sshIdentityName.test(part))) return 'reserved path component';
+  if (hasSensitiveSuffix(filename)) return 'sensitive filename suffix';
   if (parts.some(part => localConfigurationExtension.test(part))) return 'local configuration extension';
   if (parts.some(part => signingExtension.test(part))) return 'key or signing extension';
 }
 
 const cookieSourceExtension = /\.(?:h|m|mm|swift|c|cc|cpp|js|ts|java|kt)$/i;
+const restrictedSnapshotParent = /^(?:\.env(?:\..*)?|\.?auth|\.gnupg|\.netrc|\.npmrc|Session Storage|Local Storage|IndexedDB|Cookies|Login Data)$/i;
+const browserStoreFilename = /^(?:Login Data|Cookies|Web Data)$/i;
 
 export function snapshotNameFinding(name, kind) {
   if (invalidSourcePathSyntax(name)) return 'invalid path syntax';
@@ -60,16 +70,22 @@ export function snapshotNameFinding(name, kind) {
   if (parts.some(part => /^\.git$/i.test(part))) return 'Git metadata path';
   if (kind === 'directory') return;
 
-  const filename = parts.at(-1);
-  if (parts.slice(0, -1).some(part => /^\.(?:ssh|aws|kube|docker)$/i.test(part))) return 'restricted configuration directory';
-  if (/^(?:\.env.*|\.?netrc|_netrc|\.pypirc|\.npmrc|\.yarnrc.*|\.gitconfig|\.git-credentials|\.gitcookies|\.?credentials(?:\..+)?|\.pgpass|\.ssh|\.aws|\.kube|\.docker|id_rsa.*|id_ed25519.*)$/i.test(filename)) {
-    return 'reserved configuration filename';
+  const filename = parts.pop();
+  if (parts.some(part => /^\.(?:ssh|aws|kube|docker)$/i.test(part))) return 'restricted configuration directory';
+  // Directory entries and ordinary short-word parents can cross, but data under a credential store cannot.
+  if (!sourceExtension.test(filename)
+      && parts.some(part => sensitiveSubstring.test(part) || restrictedSnapshotParent.test(part))) {
+    return 'restricted configuration directory';
   }
+  if (/^(?:\.env.*|\.?netrc|_netrc|\.pypirc|\.npmrc|\.yarnrc.*|\.gitconfig|\.git-credentials|\.gitcookies|\.?credentials(?:\..+)?|\.pgpass|\.ssh|\.aws|\.kube|\.docker)$/i.test(filename)
+      || sshIdentityName.test(filename)) return 'reserved configuration filename';
+  if (browserStoreFilename.test(filename)) return 'browser profile filename';
   if (signingExtension.test(filename)) return 'key or signing extension';
   if (localConfigurationExtension.test(filename)) return 'local configuration extension';
   if (/cookie/i.test(filename) && !cookieSourceExtension.test(filename)) return 'cookie filename';
   if (privateKeyName.test(filename) && !sourceExtension.test(filename)) return 'private key filename';
   if (sessionStoreJson(filename)) return 'session store JSON';
+  if (hasSensitiveSuffix(filename)) return 'sensitive filename suffix';
 
   // Keep the stricter name rule for links. Regular files still undergo the full scan.
   const sensitive = kind === 'file'
@@ -100,6 +116,8 @@ const contentRules = [
   ['bearer-authorization', /Authorization:\s*Bearer\s+[A-Za-z0-9._~+/-]{16,}/i],
   ['url-credentials', new RegExp('[a-z][a-z0-9+.-]*://[^/\\s:@$]+:' + notPlaceholder + '[^/\\s@${}]{6,}@', 'i')],
 ];
+// Only unquoted member references and calls are treated as expressions, not quoted or partially matching values.
+const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|[A-Za-z_$][\\w$]*[ \\t]*\\()';
 // Generic heuristics: applied to non-source files (docs, JSON, config, data), where captured login state lives.
 // Source code is exempt because test fixtures routinely contain fake values of these shapes.
 const dataRules = [
@@ -109,7 +127,7 @@ const dataRules = [
   ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
   ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
   ['cookie-jar-json', /"cookies"\s*:\s*\[/],
-  ['session-token-value', new RegExp('"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*"?' + notPlaceholder + '(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}', 'i')],
+  ['session-token-value', new RegExp('"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*(?!' + sessionExpression + ')[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}', 'i')],
   ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
 ];
 
@@ -125,6 +143,11 @@ function scanSourceText(name, text, active, base64) {
 
 const snapshotRules = [
   ...contentRules, ...dataRules,
+  ['aws-shared-credentials', /^[ \t]*aws_(?:access_key_id|secret_access_key|session_token)[ \t]*=/im],
+  ['netrc-password', /(?:^|\s)machine\s+[^\s#]+(?:\s+(?:(?:login|account)\s+[^\s#]+|#[^\r\n]*))*\s+password\s+\S+/i],
+  ['netscape-cookie-jar', /^#[ \t]*(?:Netscape[ \t]+)?HTTP[ \t]+Cookie[ \t]+File\b/im],
+  ['netscape-cookie-row', /^(?:#HttpOnly_)?[^\s#]+\t(?:TRUE|FALSE)\t\/[^\t\r\n]*\t(?:TRUE|FALSE)\t-?\d+\t[^\t\r\n]+\t[^\t\r\n]*\r?$/im],
+  ['gradle-signing-password', /^[ \t]*(?:store|key)Password[ \t]*[:=]/im],
   ['code-host-http-userinfo', /https?:\/\/[^/\s?#@]+@code\.byted\.org(?=[:/\s?#"'<>]|$)/i],
   ['code-host-url-query', /https?:\/\/code\.byted\.org(?=[:/\s?#"'<>]|$)[^\s"'<>?#]*\?[^\s"'<>#]*?(?:\?|&|(?<=\?))(?:[\w.-]*?(?:token|password|passwd|secret|api[_-]?key|credential)[\w.-]*)=[^\s"'<>#&]+/i],
 ];

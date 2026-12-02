@@ -490,9 +490,25 @@ try {
   for (const name of ['auth_token', 'Session data', 'sessionStore.json', 'sso.data']) {
     assert.ok(snapshotNameFinding(name, 'file'), name);
   }
-  for (const name of ['sso', 'oauth', 'api-keys', 'CookieDirectory', '.env', 'Session.bundle']) {
+  for (const name of ['sso', 'oauth', 'api-keys', 'session', 'token', 'Session.bundle']) {
     assert.equal(snapshotNameFinding(name, 'directory'), undefined, name);
     assert.equal(snapshotNameFinding(name + '/ordinary.data', 'file'), undefined, name);
+  }
+  for (const name of ['CredentialStore', 'CookieDirectory', 'SecretStore', 'PasswordStore', 'PasswdStore',
+    'signing', 'KeyStore', 'KeyChain', '.env', '.ENV.production', 'auth', '.auth', '.gnupg', '.netrc', '.npmrc',
+    'Session Storage', 'Local Storage', 'IndexedDB', 'Cookies', 'Login Data']) {
+    assert.equal(snapshotNameFinding(name, 'directory'), undefined, name);
+    assert.equal(snapshotNameFinding(name + '/ordinary.ts', 'file'), undefined, name);
+    assert.equal(snapshotNameFinding(name + '/nested/ordinary.json', 'file'), 'restricted configuration directory', name);
+  }
+  for (const name of ['apikey', 'accesstoken.json', 'authtoken', 'mytoken.txt', 'sessionid', 'prefixRefreshKeys.dat']) {
+    assert.ok(snapshotNameFinding(name, 'file'), name);
+    assert.equal(safeSourcePath(name), false, name);
+    assert.equal(snapshotNameFinding(name + '.ts', 'file'), undefined, name);
+    assert.equal(safeSourcePath(name + '.ts'), true, name);
+  }
+  for (const name of ['Login Data', 'Cookies', 'Web Data']) {
+    assert.equal(snapshotNameFinding('Default/' + name, 'file'), 'browser profile filename', name);
   }
   for (const name of ['LensOneKeyHDR.model', 'HMDSession.model', 'VESession.backup', 'VEScanSession.a']) {
     assert.equal(snapshotNameFinding(name, 'file'), undefined, name);
@@ -505,9 +521,13 @@ try {
   assert.equal(snapshotNameFinding('CookieJar.h', 'symlink'), undefined);
   assert.equal(safeSourcePath('CookieJar.h'), false);
   for (const name of ['.netrc', '.npmrc', '.yarnrc', '.yarnrc.yml', '.yarnrc.fixture', '.pypirc', '.git-credentials',
-    'test.p12', 'test.pfx', 'test.mobileprovision', 'test.keychain-db', 'id_rsa.pub', 'id_ed25519.fixture',
+    'test.p12', 'test.pfx', 'test.mobileprovision', 'test.keychain-db',
     'test.pem', 'test.key', 'private-key.txt', '.env.local', 'CookieJar.data', '.ssh/config', '.git/config']) {
     assert.ok(snapshotNameFinding('ordinary/' + name, 'file'), name);
+  }
+  for (const name of ['id_rsa.pub', 'id_ed25519.fixture', 'id_ecdsa', 'id_ecdsa.pub', 'id_dsa', 'id_dsa.old']) {
+    assert.equal(snapshotNameFinding('ordinary/' + name, 'file'), 'reserved configuration filename', name);
+    assert.equal(safeSourcePath('ordinary/' + name), false, name);
   }
   const source = path.join(offline, 'source');
   const tree = path.join(source, 'tree');
@@ -740,6 +760,65 @@ scope['snapshot_link'](Path(evidence), 'through-intermediate')
     if (name === 'CookieDirectory/CookieJar.h') put(name, '/* fixture source */');
     else drop(name);
   }
+  const synthetic = 'Q9'.repeat(12);
+  const letters = 'nBVxQmWDafCzPRkNgHLuEsJt';
+  const netrc = `machine service.invalid login fixture password ${synthetic}\n`;
+  const cookieHeader = '# Netscape HTTP Cookie File\n';
+  const cookieRow = `.example.invalid\tTRUE\t/\tTRUE\t0\tsessionid\t${synthetic}\n`;
+  const gradle = `storeFile=release.jks\nstorePassword=${synthetic}\nkeyAlias=rel\nkeyPassword=${synthetic}\n`;
+  const aws = `[default]\naws_access_key_id = ${synthetic}\naws_secret_access_key = ${synthetic}\n`;
+  const textSession = `session = "${letters}"`;
+  assert.throws(() => checkSourceContent('data/session.txt', Buffer.from(textSession), { snapshot: true }), /session-token-value/);
+  // Replay every probe2 case through actual snapshot preparation, not just its extension-routed scanner.
+  for (const [name, body, rule = 'unsafe input path: restricted configuration directory'] of [
+    ['signing/release.properties', gradle],
+    ['keystore/release.properties', `storePassword=${synthetic}\n`],
+    ['credentials/aws', aws],
+    ['credentials/aws.ini', `[default]\naws_secret_access_key = ${synthetic}\n`],
+    ['secrets/netrc.txt', netrc],
+    ['.env/production', `DB_PASS=${synthetic}\nAPP_KEY=base64:${synthetic}\n`],
+    ['auth/state.txt', cookieHeader + cookieRow],
+    ['secrets/docker.json', JSON.stringify({ auths: { 'registry.invalid': { auth: synthetic + '==' } } })],
+    ['secrets/pypi.cfg', `[pypi]\nusername = __token__\npassword = ${synthetic}\n`],
+    ['Default/Session Storage/000003.log', `\0SQLite format 3\x01${letters}`],
+    ['data/session.txt', textSession, 'unsafe input path: sensitive name requires source or approved text format'],
+    ['data/x.json', JSON.stringify({ token: letters + 'Ay' }), 'session-token-value'],
+    // Exercise the content rules under ordinary names, independently of the parent restrictions.
+    ['data/payload.txt', textSession, 'session-token-value'],
+    ['data/payload', aws, 'aws-shared-credentials'],
+    ['data/payload', `aws_secret_access_key = ${synthetic}\n`, 'aws-shared-credentials'],
+    ['data/payload', 'aws_session_token = fixture\n', 'aws-shared-credentials'],
+    ['data/payload', netrc, 'netrc-password'],
+    ['data/payload', `machine service.invalid\n  login fixture\n  password ${synthetic}\n`, 'netrc-password'],
+    ['data/payload', 'machine other.invalid login fixture ' + netrc, 'netrc-password'],
+    ['data/payload', cookieHeader, 'netscape-cookie-jar'],
+    ['data/payload', cookieRow, 'netscape-cookie-row'],
+    ['data/payload', '#HttpOnly_' + cookieRow, 'netscape-cookie-row'],
+    ['data/payload', gradle, 'gradle-signing-password'],
+    ['data/payload.cpp', `keyPassword = ${synthetic}\n`, 'gradle-signing-password'],
+    ['data/payload', `storepassword=${synthetic}\n`, 'gradle-signing-password'],
+    ['data/payload', `session = "${letters}.more"`, 'session-token-value'],
+    ['data/payload', `session = start.${letters}-more`, 'session-token-value'],
+  ]) {
+    const parents = [];
+    for (let parent = path.posix.dirname(name); parent !== '.'; parent = path.posix.dirname(parent)) parents.unshift(parent);
+    for (const parent of parents) {
+      fs.mkdirSync(path.join(tree, parent), { mode: 0o700 });
+      entries[parent] = { kind: 'directory', mode: 0o700, bytes: 0 };
+    }
+    put(name, body);
+    const gate = rule.startsWith('unsafe input path:') ? 'snapshot' : 'source content';
+    await assert.rejects(prepare(), { message: `mini2 ${gate} refused: ${JSON.stringify(name)} (${rule})` });
+    drop(name);
+    for (const parent of parents.reverse()) {
+      fs.rmdirSync(path.join(tree, parent));
+      delete entries[parent];
+    }
+  }
+  put('VECloudEditService.cpp', 'body->session_token = request.SessionToken;\nbody->session_token = readSessionIdentifierFromRequest ();\n');
+  await prepare();
+  drop('VECloudEditService.cpp');
+
   put('.netrc', 'fixture');
   await assert.rejects(prepare(), /\.netrc.*unsafe input path/);
 } finally { fs.rmSync(offline, { recursive: true, force: true }); }
