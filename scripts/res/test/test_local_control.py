@@ -26,6 +26,9 @@ class LocalCapacityTests(unittest.TestCase):
         self.write("sample.json",self.sample)
         self.env={**os.environ,"RES_DIR":str(self.root),"RULES_SHARED":str(self.root),
                   "PYTHONDONTWRITEBYTECODE":"1","RES_TEST_LOCAL_SAMPLE":str(self.root/"sample.json")}
+        if sys.platform == "darwin":
+            # Non-login runner environments need the native cwd probe in /usr/sbin.
+            self.env["PATH"]=os.pathsep.join((self.env.get("PATH",""),"/usr/sbin"))
 
     def write(self,name,value):
         (self.root/name).parent.mkdir(parents=True,exist_ok=True)
@@ -307,10 +310,7 @@ class LocalCapacityTests(unittest.TestCase):
         lease=json.loads(file.read_text()); self.write(str(file.relative_to(self.root)),{**lease,"pid":dead.pid})
         metadata=file.parent/"info"
         metadata.write_text(metadata.read_text().replace("pid\t"+str(os.getpid())+"\n","pid\t"+str(dead.pid)+"\n"))
-        child=subprocess.Popen([sys.executable,"-B","-c","import time; time.sleep(10)"],cwd=self.root/"busy",start_new_session=True)
-        # Attribute only this fixture's workload, not siblings in the test runner's session.
-        fields=[line for line in metadata.read_text().splitlines() if not line.startswith(("pgid\t","session\t"))]
-        metadata.write_text("\n".join(fields)+f"\npgid\t{os.getpgid(child.pid)}\n")
+        child=subprocess.Popen([sys.executable,"-B","-c","import time; time.sleep(10)"],cwd=self.root/"busy")
         try:
             self.take("parallel","light")
             self.assertTrue(file.exists())
