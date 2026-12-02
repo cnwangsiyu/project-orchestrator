@@ -1,5 +1,6 @@
 // mini2 has an unencrypted disk. Only explicitly listed source files can cross.
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { configContentFindings, readBatch } from './devbox-transfer-check.mjs';
 
@@ -8,6 +9,8 @@ const isSourcePath = name => sourceExtension.test(path.posix.basename(name));
 
 const sensitiveSubstring = /credential|cookie|secret|password|passwd|signing|keystore|keychain/i;
 const sensitiveWord = /^(?:session|sso|o?auth|tokens?|keys?)$/i;
+const sessionWord = /^session$/i;
+const libraryExtension = /\.(?:a|lib|dylib|so|dll|library)(?:\.backup)?$/i;
 const compoundSuffix = /(?:(?:api|access|auth|refresh|bearer|session|private)(?:token|key)s?|token|sessionid)$/i;
 const sshIdentityName = /^id_(?:rsa|ed25519|ecdsa|dsa)/i;
 
@@ -23,6 +26,18 @@ function nameWords(name) {
 
 function sensitiveName(name) {
   return sensitiveSubstring.test(name) || nameWords(name).some(word => sensitiveWord.test(word));
+}
+
+function snapshotBinarySensitiveName(name) {
+  const parts = name.split('/');
+  const filename = parts.pop();
+  if (parts.some(sensitiveName)) return true;
+  if (!libraryExtension.test(filename)) return sensitiveName(filename);
+  // Library names can contain identifiers such as VideoSession. Standalone
+  // words, all other sensitive markers and parent directories keep their checks.
+  return sensitiveSubstring.test(filename)
+    || filename.split(/[^\p{L}]+/u).some(word => sessionWord.test(word))
+    || nameWords(filename).some(word => !sessionWord.test(word) && sensitiveWord.test(word));
 }
 // Text formats that may sit under a sensitive name only after the content scan (which covers cookie jars and session/token values).
 const privateKeyName = /private.*key/i;
@@ -106,6 +121,15 @@ export function safeSourcePath(name) {
 
 // Obvious placeholders (example configs, docs, fixtures) and file paths are not secrets.
 const notPlaceholder = '(?!/|\\$|<|\\{|(?:replace|change|example|your|dummy|placeholder|fake|fixture|test|sample|redacted|xxx|password|secret)[^\\s]*)';
+const urlScheme = '[a-z][a-z0-9+.-]*://';
+const urlCredentials = new RegExp(urlScheme + '[^/\\s:@$]+:' + notPlaceholder + '[^/\\s@${}]{6,}@', 'i');
+const hostEnd = String.raw`(?=$|[^\x21-\x7e]|[:/?#"'<>)}\],;])`;
+const hostLabel = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+const dnsHost = `(?=[a-z0-9.-]{1,253}\\.?${hostEnd})${hostLabel}(?:\\.${hostLabel})*\\.?`;
+const binaryUrlCredentials = new RegExp(urlScheme
+  + String.raw`(?:(?![/:@$])[\x21-\x7e])+:` + notPlaceholder
+  + String.raw`(?:(?![/@{}$])[\x21-\x7e]){6,}@`
+  + `(?<host>\\[[0-9a-f:.]+\\]|${dnsHost})${hostEnd}`, 'i');
 // High-confidence secret formats: applied to every uploaded blob.
 const contentRules = [
   ['private-key-block', privateKeyBlock],
@@ -117,33 +141,67 @@ const contentRules = [
   ['github-token', /gh[pousr]_[A-Za-z0-9]{30,}/],
   ['jwt', /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
   ['bearer-authorization', /Authorization:\s*Bearer\s+[A-Za-z0-9._~+/-]{16,}/i],
-  ['url-credentials', new RegExp('[a-z][a-z0-9+.-]*://[^/\\s:@$]+:' + notPlaceholder + '[^/\\s@${}]{6,}@', 'i')],
+  ['url-credentials', urlCredentials],
 ];
 // Only unquoted member references and calls are treated as expressions, not quoted or partially matching values.
 const sessionCall = '[A-Za-z_$][\\w$]*[ \\t]*\\(';
 const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|' + sessionCall + ')';
 // Generic heuristics also apply to snapshot source files and UTF-16 text. Only
 // source files can use the expression exemption; data and docs are always strict.
-const sessionAssignment = '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?\\s*[:=]\\s*';
+const sessionAssignment = spacing => '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?'
+  + spacing + '[:=]' + spacing;
 const sessionValue = '[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}';
+const uuidSession = new RegExp('^' + sessionAssignment('\\s*')
+  + '([\'"]?)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$', 'i');
+const cFamilyExtension = /\.(?:m{1,2}|[ch](?:pp|xx)?|cc|hh)$/i;
+// Consume literals alongside comments so a comment marker inside a string
+// cannot make an assignment eligible for the UUID exception.
+const cTokens = /(?<comment>\/\/(?:\\\r?\n|[^\r\n])*|\/\*[\s\S]*?\*\/)|R"(?<rawDelimiter>[^\s()\\]{0,16})\([\s\S]*?\)\k<rawDelimiter>"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/g;
+
+function commentUuidMatcher(text) {
+  const tokens = text.matchAll(cTokens);
+  let token;
+  return match => {
+    const uuid = uuidSession.exec(match[0]);
+    if (!uuid) return false;
+    const end = match.index + match[0].length;
+    const next = text[end] ?? '';
+    if (uuid[1] ? next !== uuid[1] : next && !/[\s;,\])}'"*]/.test(next)) return false;
+    while (!token || token.index + token[0].length <= match.index) {
+      token = tokens.next().value;
+      if (!token) return false;
+    }
+    return Boolean(token.groups.comment) && token.index <= match.index && end <= token.index + token[0].length;
+  };
+}
 // Objective-C dictionary values can be zero-argument message sends. Recognize
 // only a complete unquoted send in Objective-C source, before the optional quote.
 const objcMessage = String.raw`\[[A-Za-z_]\w*[ \t]+[A-Za-z_]\w*\](?=[ \t]*(?:[,;}\]\r\n]|$))`;
 // Restrict bare C++ member expressions to a complete typed declaration.
 // Plain assignments and literals still use the regular opaque-value rule.
 const cppMemberReference = String.raw`(?!(?<=(?:^|\n)[ \t]*const[ \t]+auto[ \t]+)session[ \t]*=[ \t]*[a-z][A-Za-z0-9]*_[ \t]*;(?=[ \t]*(?:\r?\n|$)))`;
-const dataRules = (source, language) => [
-  ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
-  ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
-  ['structured-credential', new RegExp('"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?\\s*:\\s*' + (language === 'objc' ? '(?!' + objcMessage + ')' : '') + '"?' + notPlaceholder + '[^\\s"]{12,}', 'i')],
-  ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
-  ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
-  ['cookie-jar-json', /"cookies"\s*:\s*\[/],
-  // Calls in data are refused even when the identifier is shorter than the opaque value minimum.
-  ['session-token-value', new RegExp((language === 'cpp' ? cppMemberReference : '') + sessionAssignment + (source
-    ? `(?!${sessionExpression})${sessionValue}` : `(?:${sessionValue}|${sessionCall})`), 'i')],
-  ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
-];
+const structuredCredential = spacing => '"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?'
+  + spacing + ':' + spacing;
+const dataRules = (source, language, binary = false) => {
+  const spacing = binary ? ' *' : '\\s*';
+  // In binary data a label must be standalone. Method selectors can contain
+  // a label as part of a larger identifier followed by more selector pieces.
+  const keyBoundary = binary ? '(?<![A-Za-z0-9_$])' : '';
+  const structuredValue = binary ? String.raw`[\x21\x23-\x7e]{12,}` : '[^\\s"]{12,}';
+  return [
+    ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
+    ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
+    ['structured-credential', new RegExp(keyBoundary + structuredCredential(spacing)
+      + (language === 'objc' ? '(?!' + objcMessage + ')' : '') + '"?' + notPlaceholder + structuredValue, 'i')],
+    ['env-secret-assignment', new RegExp('(?:^|[\\s;])(?:export\\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)(?!_FILE|_PATH)[A-Z0-9_]*\\s*=\\s*' + notPlaceholder + '[^\\s\'"$]{12,}', 'm')],
+    ['curl-user-credentials', /\bcurl\b[^\n]*\s-u\s*[^\s:]+:[^\s]{6,}/],
+    ['cookie-jar-json', /"cookies"\s*:\s*\[/],
+    // Calls in data are refused even when the identifier is shorter than the opaque value minimum.
+    ['session-token-value', new RegExp((language === 'cpp' ? cppMemberReference : '') + sessionAssignment(spacing) + (source
+      ? `(?!${sessionExpression})${sessionValue}` : `(?:${sessionValue}|${sessionCall})`), 'i')],
+    ['bearer-value', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/],
+  ];
+};
 const dataScanRules = [...contentRules, ...dataRules(false)];
 const sourceScanRules = [...contentRules, ...dataRules(true)];
 
@@ -151,16 +209,42 @@ function contentRefusal(name, id) {
   throw Error('mini2 source content refused: ' + JSON.stringify(name) + ' (' + id + ')');
 }
 
-function scanSourceText(name, text, active, base64, collect, lineNumbers = true) {
+const printableAscii = /[\x20-\x7e]/;
+const selector = '(?:[A-Za-z_]\\w*:){2,}';
+const binaryObjcMethod = new RegExp(`(?:${selector}|[+-]\\[[A-Za-z_]\\w*(?:\\([A-Za-z_]\\w*\\))? ${selector}\\])`
+  + '(?=$|[^\\x20-\\x7e])', 'y');
+
+function isBinaryObjcMethod(text, match) {
+  const end = match.index + match[0].length;
+  if (text[end] !== ':') return false;
+  // Require the entire printable run to be a selector or a bracketed symbol.
+  // A quoted or standalone assignment still reaches the refusal.
+  let start = match.index;
+  while (start > 0 && printableAscii.test(text[start - 1])) start--;
+  binaryObjcMethod.lastIndex = start;
+  return binaryObjcMethod.test(text) && binaryObjcMethod.lastIndex > end;
+}
+
+function scanSourceText(name, text, active, base64, collect, { lineNumbers = true, allowCommentUuid = false, binary = false } = {}) {
   const report = (id, index) => {
     if (!collect) contentRefusal(name, id);
     collect(name, id, lineNumbers ? text.slice(0, index).split('\n').length : undefined);
   };
+  const isCommentUuid = allowCommentUuid ? commentUuidMatcher(text) : null;
   for (const [id, pattern] of active) {
-    if (collect) {
-      for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) report(id, match.index);
-    } else if (pattern.test(text)) {
-      contentRefusal(name, id);
+    const sessionRule = id === 'session-token-value';
+    const checkComment = isCommentUuid && sessionRule;
+    const checkMethod = binary && sessionRule;
+    const checkHost = pattern === binaryUrlCredentials;
+    if (!collect && !checkComment && !checkMethod && !checkHost) {
+      if (pattern.test(text)) contentRefusal(name, id);
+      continue;
+    }
+    for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) {
+      if (checkComment && isCommentUuid(match)) continue;
+      if (checkMethod && isBinaryObjcMethod(text, match)) continue;
+      if (checkHost && match.groups.host.startsWith('[') && isIP(match.groups.host.slice(1, -1)) !== 6) continue;
+      report(id, match.index);
     }
   }
   if (base64) for (const { 0: encoded, index } of text.matchAll(/[A-Za-z0-9+/]{36,}={0,2}/g)) {
@@ -183,16 +267,23 @@ const snapshotExtraRules = [
   ['code-host-http-userinfo', /https?:\/\/[^/\s?#@]+@code\.byted\.org(?=[:/\s?#"'<>]|$)/i],
   ['code-host-url-query', /https?:\/\/code\.byted\.org(?=[:/\s?#"'<>]|$)[^\s"'<>?#]*\?[^\s"'<>#]*?(?:\?|&|(?<=\?))(?:[\w.-]*?(?:token|password|passwd|secret|api[_-]?key|credential)[\w.-]*)=[^\s"'<>#&]+/i],
 ];
-const snapshotDataRules = [...dataScanRules, ...snapshotExtraRules];
-const snapshotSourceRules = [...sourceScanRules, ...snapshotExtraRules];
-const snapshotObjcRules = [...contentRules, ...dataRules(true, 'objc'), ...snapshotExtraRules];
-const snapshotCppRules = [...contentRules, ...dataRules(true, 'cpp'), ...snapshotExtraRules];
-const snapshotRules = name => /\.mm?$/i.test(name) ? snapshotObjcRules
-  : /\.(?:cpp|cc|cxx)$/i.test(name) ? snapshotCppRules
-  : isSourcePath(name) ? snapshotSourceRules : snapshotDataRules;
+function snapshotRuleSet(binary) {
+  const common = binary ? contentRules.map(([id, pattern]) =>
+    [id, id === 'url-credentials' ? binaryUrlCredentials : pattern]) : contentRules;
+  const rules = (source, language) => [...common, ...dataRules(source, language, binary), ...snapshotExtraRules];
+  return { data: rules(false), source: rules(true), objc: rules(true, 'objc'), cpp: rules(true, 'cpp') };
+}
+const snapshotTextRules = snapshotRuleSet(false);
+const snapshotBinaryRules = snapshotRuleSet(true);
+function snapshotRules(name, binary = false) {
+  const active = binary ? snapshotBinaryRules : snapshotTextRules;
+  return /\.mm?$/i.test(name) ? active.objc
+    : /\.(?:cpp|cc|cxx)$/i.test(name) ? active.cpp
+    : isSourcePath(name) ? active.source : active.data;
+}
 
 export function checkSnapshotBinaryText(name, text, base64, collect) {
-  scanSourceText(name, text, snapshotRules(name), base64, collect, false);
+  scanSourceText(name, text, snapshotRules(name, !base64), base64, collect, { lineNumbers: false, binary: !base64 });
 }
 
 export function checkSourceContent(name, bytes, { snapshot = false, collect } = {}) {
@@ -203,17 +294,20 @@ export function checkSourceContent(name, bytes, { snapshot = false, collect } = 
   const binary = nuls > 0;
   const source = isSourcePath(name);
   const all = snapshot ? snapshotRules(name) : source ? sourceScanRules : dataScanRules;
-  const rules = snapshot ? all : binary ? [contentRules[0]] : source ? contentRules : all;
-  scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary, collect, !binary);
+  const rules = snapshot ? snapshotRules(name, binary) : binary ? [contentRules[0]] : source ? contentRules : all;
+  const allowCommentUuid = snapshot && cFamilyExtension.test(name);
+  scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary, collect, {
+    lineNumbers: !binary, allowCommentUuid: allowCommentUuid && !binary, binary: snapshot && binary,
+  });
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
     // Binary content under a sensitive name (session.ts, auth.json, ...) could be a cookie/credential store.
-    if (name.split('/').some(sensitiveName)) {
+    if (snapshot ? snapshotBinarySensitiveName(name) : name.split('/').some(sensitiveName)) {
       if (!collect) contentRefusal(name, 'binary-sensitive-name');
       collect(name, 'binary-sensitive-name');
     }
-    scanSourceText(name, bytes.toString('utf16le'), all, true, collect);
-    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true, collect);
+    scanSourceText(name, bytes.toString('utf16le'), all, true, collect, { allowCommentUuid });
+    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true, collect, { allowCommentUuid });
   }
 }
 

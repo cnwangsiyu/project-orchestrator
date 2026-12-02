@@ -162,6 +162,73 @@ for (const content of [
 }
 assert.throws(() => checkSnapshotBinaryText('src.cpp/data.txt', memberExpression, false), /session-token-value/);
 
+// Exercise both the whole-file binary path and the streaming binary window path.
+for (const [rule, prefix, value, suffix] of [
+  ['structured-credential', 'refresh_' + 'token: ', 'z'.repeat(12), ''],
+  ['session-token-value', 'session' + 'id = ', mixed, ''],
+  ['url-credentials', 'https://fixture:', 'z'.repeat(8), '@build.example.invalid:8443/path'],
+]) {
+  for (const scan of [
+    text => checkSourceContent('Pods/ordinary.a', Buffer.from(text, 'latin1'), { snapshot: true }),
+    text => checkSnapshotBinaryText('Pods/ordinary.a', text, false),
+  ]) {
+    assert.throws(() => scan('\0' + prefix + value + suffix + '\0'), new RegExp(rule));
+    for (const separator of ['\0', '\n', '\t', '\x1f', '\x7f', '\xff']) {
+      scan('\0' + prefix + separator + value + suffix + '\0');
+      scan('\0' + prefix + value.slice(0, 3) + separator + value.slice(3) + suffix + '\0');
+    }
+  }
+}
+const urlUserInfo = 'https://fixture:' + 'z'.repeat(8) + '@';
+checkSnapshotBinaryText('Pods/ordinary.a', '\0setPass' + 'word:refreshSetting:cacheLookup:\0', false);
+const method = 'session' + ':didCompleteRenderingPipeline:';
+for (const symbol of [method, '-[RenderObserver ' + method + ']', '+[RenderObserver(Callbacks) ' + method + ']']) {
+  checkSnapshotBinaryText('Pods/ordinary.a', '\0' + symbol + '\0', false);
+  checkSourceContent('Pods/ordinary.a', Buffer.from('\0' + symbol + '\0'), { snapshot: true });
+}
+for (const body of [method + mixed, 'session' + ':"' + mixed + ':"', 'session' + ': ' + mixed + ':']) {
+  assert.throws(() => checkSnapshotBinaryText('Pods/ordinary.a', '\0' + body + '\0', false), /session-token-value/);
+}
+assert.throws(() => checkSourceContent('ordinary.json', Buffer.from(method), { snapshot: true }), /session-token-value/);
+for (const host of ['', '\0build.invalid', '-build.invalid', 'build..invalid', 'build-.invalid',
+  'build_invalid', 'x'.repeat(64) + '.invalid', '[:::1]']) {
+  checkSnapshotBinaryText('Pods/ordinary.a', urlUserInfo + host + '\0', false);
+}
+for (const host of ['localhost', 'build.example.invalid.', '192.0.2.2', '[2001:db8::42]:8443']) {
+  assert.throws(() => checkSnapshotBinaryText('Pods/ordinary.a', urlUserInfo + host + '\0', false), /url-credentials/);
+}
+assert.throws(() => checkSourceContent('ordinary.json', Buffer.from('session =\n' + mixed, 'utf16le'),
+  { snapshot: true }), /session-token-value/);
+
+for (const name of ['Vendor/VideoSession.ios.dynamic.library.backup', 'Vendor/libVideoSession_controller.a']) {
+  checkSourceContent(name, Buffer.alloc(64), { snapshot: true });
+}
+for (const name of ['session.json', 'VideoSession.json', 'session.a', 'Video_session.a',
+  'Session.so', 'VendorAuthSession.a', 'Cookies.a', 'AuthStore/VideoSession.a']) {
+  assert.throws(() => checkSourceContent(name, Buffer.alloc(64), { snapshot: true }), /binary-sensitive-name/);
+}
+
+const fixtureUuid = randomUUID();
+const uuidExample = 'session' + 'id = ' + fixtureUuid;
+const scanUuid = (name, text) => checkSourceContent(name, Buffer.from(text), { snapshot: true });
+for (const comment of [
+  '// payload {' + uuidExample + '}',
+  '/* example\n * ' + uuidExample + '\n */',
+  'void fixture(); // ' + uuidExample,
+  '// session' + 'id: "' + fixtureUuid.toUpperCase() + '"',
+]) scanUuid('Fixture.hpp', comment);
+for (const [name, text] of [
+  ['Fixture.json', '// ' + uuidExample],
+  ['Fixture.md', '/* ' + uuidExample + ' */'],
+  ['Fixture.h', uuidExample],
+  ['Fixture.cpp', 'auto value = "// ' + uuidExample + '";'],
+  ['Fixture.cpp', 'auto value = R"d("\n// ' + uuidExample + '\n)d";'],
+  ['Fixture.h', '// ' + uuidExample + '-extra'],
+  ['Fixture.h', '// ' + uuidExample.replace(fixtureUuid, fixtureUuid.replace(/-/g, ''))],
+  ['Fixture.h', '// session' + 'id = "' + fixtureUuid + ' extra"'],
+  ['Fixture.h', '// ' + uuidExample + '\n' + 'session' + 'id = ' + mixed],
+]) assert.throws(() => scanUuid(name, text), /session-token-value/);
+
 const allowed=['src/build.cc','CMakeLists.txt'];
 checkAllowlist(allowed,[{name:'src/build.cc',mode:'100644'}],['CMakeLists.txt']);
 checkAllowlist(allowed, [{ name: 'src/build.cc', mode: '120000' }], []);
