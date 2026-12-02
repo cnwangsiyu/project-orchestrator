@@ -372,10 +372,10 @@ const run = (sc, args0, overrides = {}) => {
         fs.writeFileSync(file, saved);
       } else assert.fail('window fixture file expected');
     }
-    S.priority.codex[0].windows = [wk(10, 11)];
-    const unknown = read(['analysis']);
-    assert.equal(unknown.pick.account, normal.pick.account);
-    assert.ok(unknown.why.some(line => line.includes('fresh weekly quota for this reset is unavailable')));
+    S.priority.codex[0].windows = [wk(10, 9)];
+    const earlyReset = read(['analysis']);
+    assert.equal(earlyReset.pick.account, normal.pick.account);
+    assert.ok(earlyReset.why.some(line => line.includes('fresh weekly quota for this reset is unavailable')));
     const activeAccounts = S.priority.codex;
     S.priority.codex = activeAccounts.map(a => ({ ...a, seenAt: until, ...(a.name === 'main' ? { windows: [wk(5, 178)] } : {}) }));
     const atExpiry = { ROUTE_NOW: String(until), ROUTE_REQUEST_ID: env.ROUTE_REQUEST_ID };

@@ -452,13 +452,23 @@ test('prefer-first c wins before the measured company finish tie band', () => {
   assert.deepEqual([preferred.plan.primary.candidate.accountId, preferred.plan.primary.candidate.modelId,
     preferred.plan.primary.candidate.effort], ['c', personalSol, 'high']);
 
+  const floatingReset = clone(raw);
+  floatingReset.accounts[1].budget.weekly = { used: 0, projected: 0, resetsAt: resetsAt + 2 * 3600000 };
+  const floating = replay(floatingReset);
+  assert.equal(floating.plan.primary.candidate.accountId, 'c', 'a floating reset after expiry keeps the preference');
+  assert.ok(floating.personal.predicates.some(p => p.personalFallback?.approvalRef === ref));
+
+  const resetWithinGrace = clone(raw);
+  resetWithinGrace.accounts[1].budget.weekly.resetsAt = resetsAt - 60000;
+  assert.equal(replay(resetWithinGrace).plan.primary.candidate.accountId, 'c', 'a reset exactly 60 seconds early is tolerated');
+
   const withoutWindow = clone(raw); delete withoutWindow.personalPriority;
   const ordinary = replay(withoutWindow);
   assert.ok(ordinary.personal.predicates.every(p => p.ok), 'c remains qualified without a window');
   assert.equal(ordinary.plan.primary.candidate.accountId, 'ttadk');
   for (const [name, change] of [
     ['revoked', input => { input.personalPriority.revoked = true; }],
-    ['reset mismatch', input => { input.personalPriority.until = new Date(resetsAt - 60000).toISOString(); }],
+    ['weekly reset more than 60 seconds before expiry', input => { input.accounts[1].budget.weekly.resetsAt = resetsAt - 60001; }],
     ['stale weekly quota', input => { input.accounts[1].budget = { status: 'KNOWN', value: input.accounts[1].budget,
       source: 'last-good-stale', sampledAt: NOW, receivedAt: NOW }; }],
     ['queued', input => { Object.assign(input.lanes[1], { readyAt: NOW + 600000, position: 10, drainPerMin: 1, queueState: 'queued' }); }],

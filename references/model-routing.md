@@ -131,7 +131,10 @@ and cyberPolicy signals retain their separate family-wide recovery rules.
 The recorded decision lives in `_shared/personal-priority-window.json`; keep
 its fields and the user's verbatim quote. Its inclusive start and optional
 exclusive expiry (`until: null` means until revoked) bound the window. Main weekly use and its projected use at reset appear in route output. A provider denial sends eligible work to the best available company lane. Reset-card redemption requires an independent user decision.
-The legacy timed window retains its specified expiry and reset binding.
+A timed `prefer-first` window keeps its specified expiry. It requires a fresh
+weekly observation with used and projected usage and a future reset. A reset
+more than 60 seconds before expiry pauses the preference; a reset at or after
+expiry (including a later reset reported for an unused account) does not extend it.
 Only install a window for a recorded user decision. Use the same
 `RULES_SHARED` as the router, or omit it for the default shared directory.
 

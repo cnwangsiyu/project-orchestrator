@@ -40,7 +40,8 @@ export function personalPriorityGuard(snapshot) {
   const window = snapshot.personalPriority;
   if (window?.mode !== 'prefer-first') return null;
   const weekly = freshPersonalWeekly(snapshot);
-  return !weekly || Math.abs(weekly.resetsAt - Date.parse(window.until)) >= 60000
+  // An unused account's reset can drift later without letting the window straddle a reset.
+  return !weekly || weekly.resetsAt < Date.parse(window.until) - 60000
     ? 'fresh weekly quota for this reset is unavailable' : null;
 }
 
