@@ -5,19 +5,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { suiteTarget } from '../lib/suite-placement.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 const runner = path.join(root, 'scripts/test/run-all.mjs');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'run-all-scenarios-'));
 const fake = path.join(tmp, 'res');
 const fakeDevbox = path.join(tmp, 'devbox-run.mjs');
+const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
 const calls = path.join(tmp, 'calls');
-fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"headroom"}}\\n' ;;\n  wait-lane) printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
+const mini2Calls = path.join(tmp, 'mini2-calls.jsonl');
+const devboxCalls = path.join(tmp, 'devbox-calls.jsonl');
+fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane) printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
 fs.writeFileSync(fakeDevbox, `
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const at = process.argv.indexOf('--');
-if (process.env.FAKE_SHARD_FAILURES) {
+fs.appendFileSync(${JSON.stringify(devboxCalls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.env.FAKE_SHARD_PASSES) {
+  const results = process.env.FAKE_SHARD_PASSES.split(',').map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log' }));
+  for (const result of results) console.log('PASS [devbox] ' + result.file + ': duration=0.100s exit=0');
+  console.log('SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64'));
+} else if (process.env.FAKE_SHARD_FAILURES) {
   const ref = process.argv[process.argv.indexOf('--ref') + 1];
   fs.writeFileSync(process.env.FAKE_SHARD_HEAD, ref);
   const results = process.env.FAKE_SHARD_FAILURES.split(',').map(file => {
@@ -33,8 +42,27 @@ if (process.env.FAKE_SHARD_FAILURES) {
   process.exitCode = run.status;
 }
 `);
+fs.writeFileSync(fakeMini2, `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2), flag = name => args[args.indexOf(name) + 1];
+const repo = flag('--repo'), ref = flag('--ref'), out = flag('--out');
+const allowed = JSON.parse(fs.readFileSync(flag('--allowlist'), 'utf8'));
+assert.ok(!allowed.includes('scripts/test/devbox-run-scenarios.mjs'));
+assert.ok(allowed.includes('scripts/test/mini2-scenarios.mjs'));
+assert.ok(!fs.existsSync(path.join(repo, 'scripts/test/devbox-run-scenarios.mjs')));
+assert.equal(spawnSync('git', ['-C', repo, 'rev-list', '--count', ref], { encoding: 'utf8' }).stdout.trim(), '1');
+fs.appendFileSync(${JSON.stringify(mini2Calls)}, JSON.stringify({ args, allowed: allowed.length }) + '\\n');
+if (process.env.FAKE_MINI2_UNAVAILABLE) process.exit(2);
+fs.mkdirSync(out);
+const results = JSON.parse(process.env.FAKE_MINI2_RESULTS || '[{"file":"mini2-scenarios.mjs","pass":true,"exit":0,"error":null,"durationSec":0.1,"log":"/remote/fixture.log"}]');
+fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs: duration=0.100s exit=0\\nSUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
+process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
+`);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
-const run = (extra = [], env = {}) => spawnSync(process.execPath, [runner, ...extra], { cwd: root, env: { ...process.env, SUITE_RES_BIN: fake, SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', ...env }, encoding: 'utf8', timeout: 30000 });
+const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: { ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', ...env }, encoding: 'utf8', timeout: 30000 });
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
@@ -42,6 +70,14 @@ assert.match(result.stdout, /waiting for a suite slot: 0 ahead/);
 assert.match(result.stdout, /suite slot: fixture-lane/);
 assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile medium .*--cores 1 .*--mem-gib 2 .*--wrapper/);
 assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
+fs.writeFileSync(calls, '');
+for (const gate of ['memory', 'pressure', 'disk', 'stale']) {
+  result = run(['--on', 'local', '--files', repeated], { FAKE_RES_GATE: gate });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /refusing full suite without a memory guard/);
+  assert.doesNotMatch(result.stdout, /PASS \[/);
+}
+assert.doesNotMatch(fs.readFileSync(calls, 'utf8'), /wait-lane/);
 
 fs.writeFileSync(calls, '');
 result = run(['--on', 'local', '--files', repeated, '--no-claim']);
@@ -100,5 +136,65 @@ const head = fs.readFileSync(shardHead, 'utf8');
 assert.match(head, /^[0-9a-f]{40}$/);
 assert.equal(fs.readFileSync(retryHeads, 'utf8'), head + '\n', 'persistent failure should retry exactly once at the shard commit');
 assert.match(fs.readFileSync(mixed[1].log, 'utf8'), /fixture-local-failure/);
+
+fs.writeFileSync(calls, '');
+const formerLocal = ['devbox-run-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'worker-inbox-fix-scenarios.mjs', 'worker-inbox-scenarios.mjs'];
+assert.deepEqual(formerLocal.map(suiteTarget), Array(4).fill('devbox'));
+assert.equal(suiteTarget('mini2-scenarios.mjs'), 'mini2');
+const placementsReport = path.join(tmp, 'placements.json');
+result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),
+});
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios.mjs/);
+assert.match(result.stdout, /Full suite: 5\/5 passed; attempted=5/);
+assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=|suite slot:/);
+assert.equal(fs.readFileSync(calls, 'utf8'), '', 'successful remote batches never reserve main capacity');
+assert.deepEqual(JSON.parse(fs.readFileSync(placementsReport, 'utf8')).results.map(row => row.place), ['devbox', 'devbox', 'devbox', 'devbox', 'mini2']);
+const nativeCalls = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').map(JSON.parse);
+assert.equal(nativeCalls.length, 1);
+assert.match(nativeCalls[0].args.join(' '), /--profile light --need cmake-native --cores 1 --mem-gib 2 --disk-gib 2/);
+assert.match(nativeCalls[0].args.at(-1), /SUITE_REMOTE_CHILD=1 SUITE_LOCATION=mini2/);
+assert.ok(nativeCalls[0].allowed > 0);
+assert.match(JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1), /--files' 'devbox-run-scenarios.mjs,devbox-tree-scenarios.mjs,worker-inbox-fix-scenarios.mjs,worker-inbox-scenarios.mjs/);
+
+const nativeRepeated = Array(9).fill('mini2-scenarios.mjs').join(',');
+result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAILABLE: '1', FAKE_RES_GATE: 'memory' });
+assert.notEqual(result.status, 0);
+assert.match(result.stderr, /mini2 suite unavailable; falling back to local/);
+assert.match(result.stderr, /refusing full suite without a memory guard/);
+fs.writeFileSync(calls, '');
+const localExecution = path.join(tmp, 'local-execution.mjs'), localReceipt = path.join(tmp, 'local-execution.json');
+// Test dispatch/admission without nesting the entire native suite in this fixture.
+fs.writeFileSync(localExecution, `
+import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const original = cp.spawnSync;
+cp.spawnSync = (exe, args, options) => {
+  if (args[0] !== 'scripts/test/mini2-scenarios.mjs') return original(exe, args, options);
+  fs.writeFileSync(${JSON.stringify(localReceipt)}, JSON.stringify({ args, cwd: options.cwd }));
+  return { status: 0, stdout: 'fixture local execution\\n', stderr: '' };
+};
+syncBuiltinESMExports();
+`);
+result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAILABLE: '1' }, [localExecution]);
+assert.equal(result.status, 0, result.stderr + result.stdout);
+assert.match(result.stdout, /Full suite: 1\/1 passed/);
+assert.deepEqual(JSON.parse(fs.readFileSync(localReceipt, 'utf8')).args, ['scripts/test/mini2-scenarios.mjs']);
+assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile light .*--cores 1 .*--mem-gib 2 .*--wrapper/);
+assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
+result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_UNAVAILABLE: '1' });
+assert.notEqual(result.status, 0);
+assert.match(result.stderr, /mini2 suite run failed before returning results/);
+for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ file: 'mini2-scenarios.mjs', pass: true, durationSec: null }], Array(2).fill({ file: 'mini2-scenarios.mjs', pass: true, durationSec: 1 })]) {
+  result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_RESULTS: JSON.stringify(rows) });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /mini2 suite returned duplicate, invalid or incomplete results/);
+}
+result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1' });
+assert.notEqual(result.status, 0);
+assert.match(result.stderr, /mini2 suite transport failed after passing results/);
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');
+console.log('PASS former local suites placed on devbox/mini2, pinned source projection, no main claim, light fallback and fail-closed memory guard');
