@@ -123,7 +123,7 @@ const projects = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view
 const accountLabel = id => id === 'trae' || id === 'ttadk' ? id.toUpperCase() : id === 'claude' ? 'Claude'
   : snapshot?.quota.items.some(q => q.id === id && Object.hasOwn(q, 'resetCards')) ? `个人 ${id}` : id;
 const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
-const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '通道', 'local-light': '轻型', 'local-build': '完整构建', mini2: '轻型' };
+const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算', 'local-light': '轻型', 'local-build': '完整构建', mini2: '轻型' };
 const order = ['开发机 9', '开发机 8', '开发机 1', '主 mini', 'mini2'];
 const signatures = new WeakMap();
 const taskNodes = new Map();
@@ -288,7 +288,8 @@ function renderMachines(machines) {
     const owners = new Map();
     for (const holder of m.holders) {
       const text = holderText(holder);
-      const label = m.name === '主 mini' ? `${text} · ${holder.label}` : text;
+      const weight = holder.profile ? ` · ${holder.profile} ${holder.cores} 核 / ${holder.memGiB} GiB` : '';
+      const label = m.name === '主 mini' ? `${text} · ${holder.label}${weight}` : text;
       const prev = owners.get(label);
       owners.set(label, { count: (prev?.count ?? 0) + 1, match: selected !== 'all' && holder.project === selected });
     }

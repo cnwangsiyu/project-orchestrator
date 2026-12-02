@@ -608,15 +608,16 @@ class DynamicFixTests(unittest.TestCase):
         finally:
             if process.poll() is None: process.terminate(); process.communicate(timeout=10)
 
-    def test_heavy_check_keeps_legacy_fields_and_adds_the_dynamic_gate(self):
+    def test_migrated_heavy_check_reports_only_the_dynamic_gate(self):
         self.activate("local")
         for by in ("first","second","third"): self.claim(by)
         self.env.update(RES_TEST_METRICS="1",RES_TEST_LOAD1M="0",RES_TEST_MEMORYSTATUS_LEVEL="100",RES_TEST_MEMSIZE=str(64*2**30),
                         RES_TEST_SWAPUSAGE="total = 0.00M used = 0.00M free = 0.00M",RES_TEST_VM_STAT="Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1000000.\nPages inactive: 1000000.\nPages speculative: 0.\nPages occupied by compressor: 0.\nPages stored in compressor: 0.\n")
         result=self.cli("heavy-check","--pid",str(os.getpid()))
         self.assertEqual(result.returncode,5,result.stderr+result.stdout)
-        self.assertIn("gate=OK",result.stdout)
-        self.assertIn("load1m=0.00",result.stdout)
+        self.assertNotIn("load1m=",result.stdout)
+        self.assertNotIn("lane3=",result.stdout)
+        self.assertIn("dynamic_load5=0",result.stdout)
         self.assertIn("dynamic_gate=CLOSED",result.stdout)
         self.assertIn("dynamic_reason=load",result.stdout)
 

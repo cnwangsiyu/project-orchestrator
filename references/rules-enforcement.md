@@ -81,7 +81,7 @@ Full-package build briefs use the wrapper or explicit equivalent res protocol:
 
 ```bash
 HEAVY_BUILD_BY="<unique-session-holder>" HEAVY_BUILD_PROJECT="<slug>" HEAVY_BUILD_TASK="<task-id>" \
-HEAVY_BUILD_TIMEOUT=60 HEAVY_BUILD_LANE=heavy-lane-1 HEAVY_BUILD_LOG="/absolute/task/build/full-build.log" \
+HEAVY_BUILD_TIMEOUT=60 HEAVY_BUILD_LOG="/absolute/task/build/full-build.log" \
 bash "$HOME/.agents/skills/project-orchestrator/scripts/heavy-build.sh" <command> <args...>
 ```
 

@@ -46,12 +46,12 @@ not automatic enforcement or permission to change another owner's work.
 | `mismatchesMax` | More than 5 in 24h | Actual launch versus routed tuple; retain historical evidence. |
 | `missingPersonalApprovalMax` | Any missing approval reference | A metadata finding, never proof that approval was absent outside the collected records. |
 | `inboxP90MinutesMax` | p90 above 30 minutes | Per-session delivery acknowledgement, not task acceptance. An empty known inbox has zero delay; missing latency/identity is UNKNOWN. |
-| `laneWaitP90MinutesMax`, `devboxIdlePctMin` | Mini lane p90 >15 min AND devbox heavy-pool occupancy <50% | Script-only `lane-devbox-imbalance` finding, delivered to the top five projects by mini lane-minutes. Suggest moving only portable (non-macOS) steps to `res wait-pool devbox-cn`; never move macOS-only work or reclaim holds. Despite its historical name, `devboxIdlePctMin` is the maximum occupied percentage for this check. |
+| `laneWaitP90MinutesMax`, `devboxIdlePctMin` | Mini lane p90 >15 min AND devbox heavy-pool occupancy <50% | Script-only `lane-devbox-imbalance` finding, delivered to the top five projects by mini claim-minutes. Suggest moving only portable (non-macOS) steps to `res wait-pool devbox-cn`; never move macOS-only work or reclaim holds. Despite its historical name, `devboxIdlePctMin` is the maximum occupied percentage for this check. |
 | `staleRulesHoursMax` | Current digest unacknowledged for more than 24h | Age starts at the later of the digest's source timestamp and the old acknowledgement; missing timestamp is UNKNOWN. |
 | `overGateHoursMax` | More than 0 hours | Sampled intervals with authoritative combined load/memory admission verdicts. No interpolation across gaps. |
 | `expiryWarningHours` | SSO or quota entitlement expiry within 72h | TTADK/TRAE public cached expiry metadata only, including already-expired access. Routine daily reset is replenishment and is reported separately. Missing expiry stays UNKNOWN. |
 | `autoOutcomeCoveragePctMin` | Below 80% | Named finished/failed task families in worker-event evidence form the denominator; matched deduplicated automatic outcomes form the numerator. Missing outcomes remain in the denominator. Reviews and may-still-run failures are excluded; missing terminal identity/source remains UNKNOWN. |
-| `resourceCoveragePctMin` | Below 80% | Coverage of sampled intervals; metric-specific coverage, CPU idle/readiness, memory/pressure, queue, lane occupancy and quota-at-reset estimates are also recorded. |
+| `resourceCoveragePctMin` | Below 80% | Coverage of sampled intervals; metric-specific coverage, CPU idle/readiness, memory/pressure, queue, local claim-hours and quota-at-reset estimates are also recorded. |
 | `overdueQuestionsMax` | Any expired unanswered question | Existing question and answer identities, with recorded timeout/default. |
 | `catalogChangesMax` | Any added/removed catalog model | Collected catalog delta; a change prompts assessment and never authorizes adoption. |
 | `orchestratorUsage` | Above the configured field limit | Own output 500KB, browser 20, screenshots 10, sleep polls 10, edits 5, tests/builds 3, tools 500, foreground blocked union 30min. Compactions trigger at 2 (maximum nontriggering value 1). These mirror the collector's daily limits; `blockedCallMinutes` is not elapsed blocked time. |
@@ -67,7 +67,7 @@ model/account eligibility, signing requirements and all other policy constraints
 [global rules](global-rules.md), [model routing](model-routing.md) and [review rubric](review-rubric.md).
 
 Resource log metrics replay take/return pairs, reclaim/rollback ends and open holds to collection time,
-clipping occupancy to the last 24h. Occupancy is held time / 24h per resource; devbox pool occupancy is
+clipping occupancy to the last 24h. For weighted local compute, use claim-minutes, not a numbered slot denominator. For fixed resources, occupancy is held time / 24h per resource; devbox pool occupancy is
 the capacity-weighted mean over registered `remote` `devbox-cn-<number>` rows, excluding light.
 Completed `waiter-start`/`waiter-acquire` waits ending in the window use their full duration and nearest-rank
 p90 for `heavy-lane-any` and `devbox-cn-any`; rejoin does not restart a wait and timeouts do not enter p90.

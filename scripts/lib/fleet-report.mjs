@@ -28,11 +28,13 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
   const warnings = [], resources = new Map(), active = new Map(), pending = new Map(), queues = new Map(), latestTake = new Map();
   const hostAliases = new Map(), hostPrefixes = new Map();
   const buildDurations = { solo: [], concurrent: [] };
+  let dynamicLocal = false;
   const duration = now - since, workDuration = workHoursMs(since, now);
   for (const line of registry.split('\n').filter(l => l.trim() && !l.startsWith('#'))) {
     const [id, kind, policy, , ...description] = line.split('\t');
     if (!id || !kind || !policy || !description.length || resources.has(id)) throw Error('invalid or duplicate resource registry row');
     const details = description.join('\t');
+    if (id === 'heavy-build') dynamicLocal = details.split(/\s+/).includes('dynamic-local');
     const host = kind === 'remote' ? remoteHost(details) : null;
     const row = { id, kind, policy, box: kind === 'remote' ? host ?? 'unknown-remote' : 'mini',
       busyMs: 0, workBusyMs: 0, takes: 0, waits: [], currentHolders: [] };
@@ -44,6 +46,9 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
       for (const alias of aliases?.split(',') ?? []) hostAliases.set(alias, row);
       if (details.split(/\s+/).includes('leases-only')) row.resolverOnly = true;
     }
+  }
+  if (dynamicLocal) for (const row of resources.values()) {
+    if (/^heavy-(?:build(?:-\d+)?|lane-\d+)$/.test(row.id)) row.resolverOnly = true;
   }
   // Match the registry namespace used by res. Explicit numbered rows take precedence.
   const resourceFor = id => {
@@ -151,7 +156,8 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
     box.quarantined = !!health?.[host]?.manual || (health?.[host]?.quarantinedUntil ?? 0) * 1000 > now;
     return box;
   });
-  const totals = { mini: summarize(mini, 'mini'), devbox: summarize(devbox, 'devbox') };
+  const totals = { mini: dynamicLocal ? { ...summarize([], 'mini'), dynamic: true, slots: null, capacityHours: null }
+    : summarize(mini, 'mini'), devbox: summarize(devbox, 'devbox') };
   const queueRows = [...queues].map(([id, values]) => ({ id, ...waitStats(values) }));
   const recommendations = [];
   for (const box of boxes) if (box.workIdlePct > 70) {
@@ -159,11 +165,11 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
     recommendations.push(`${box.id}: ${box.workIdlePct}% idle in 09:00–21:00 PST; ${action}`);
   }
   for (const queue of queueRows) if (queue.id !== 'heavy-build' && queue.p90Minutes > 10)
-    recommendations.push(`${queue.id}: wait p90 ${queue.p90Minutes} min; add slots or move work to another pool.`);
+    recommendations.push(`${queue.id}: wait p90 ${queue.p90Minutes} min; ${dynamicLocal && queue.id.startsWith('heavy-lane') ? 'inspect measured headroom or move portable work to another pool.' : 'review capacity or move work to another pool.'}`);
   return { schema: 1, since: new Date(since).toISOString(), until: new Date(now).toISOString(),
     timezone: 'work hours: PST (UTC-08:00); unzoned journal timestamps: local collector time',
-    basis: 'Capacity counts currently open rows over the full window. Slot rows count reservation-hours; weighted devbox rows count host-hours with any lease active. Mini totals exclude the overlapping heavy-build mutex.',
-    warnings, resources: all.map(r => ({ ...summarize([r], r.id), kind: r.kind, policy: r.policy, box: r.box })),
+    basis: 'Capacity counts currently open rows over the full window. Slot rows count reservation-hours; weighted devbox rows count host-hours with any lease active. Numbered mini totals apply only to legacy registries; weighted local capacity has no fixed denominator.',
+    warnings, resources: all.filter(r => !dynamicLocal || !/^heavy-(?:build(?:-\d+)?|lane-\d+)$/.test(r.id)).map(r => ({ ...summarize([r], r.id), kind: r.kind, policy: r.policy, box: r.box })),
     boxes, totals, queues: queueRows, buildDurations: { solo: waitStats(buildDurations.solo), concurrent: waitStats(buildDurations.concurrent) }, recommendations };
 }
 
@@ -191,7 +197,7 @@ export function readFleet({ directory = process.env.RES_DIR || process.env.RULES
 
 const number = value => value == null ? '?' : String(value);
 export function fleetBoxLines(report) {
-  return [report.totals.mini, ...report.boxes].map(box => `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
+  return [report.totals.mini, ...report.boxes].map(box => box.dynamic ? 'mini: weighted local compute; see res status local for claims and headroom' : `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
     (box.id === 'mini' ? '' : `, disk free ${number(box.diskFreeGiB)} GiB${box.diskProbedAt ? ` (probe ${box.diskProbedAt}${box.diskProbeStale ? ', STALE' : ''})` : ' (probe unavailable)'}${box.quarantined ? ', QUARANTINED' : ''}`));
 }
 
@@ -202,9 +208,9 @@ export function formatFleet(report) {
   lines.push('', 'Box | slots | busy h | busy % | idle % | takes | waits p50/p90/max min | current holders | disk free GiB / probe');
   for (const box of [report.totals.mini, ...report.boxes]) {
     const disk = box.id === 'mini' ? '-' : `${number(box.diskFreeGiB)} / ${box.diskProbedAt ?? 'unavailable'}${box.diskProbedAt && box.diskProbeStale ? ' STALE' : ''}`;
-    lines.push(`${box.id}${box.quarantined ? ' QUARANTINED' : ''} | ${box.slots} | ${box.busyHours} | ${number(box.busyPct)} | ${number(box.idlePct)} | ${box.takes} | ${[box.waits.p50Minutes, box.waits.p90Minutes, box.waits.maxMinutes].map(number).join('/')} | ${box.currentHolders.map(h => `${h.id}: ${h.by}`).join(', ') || '-'} | ${disk}`);
+    lines.push(`${box.id}${box.quarantined ? ' QUARANTINED' : ''} | ${box.slots ?? 'weighted'} | ${box.dynamic ? '-' : box.busyHours} | ${number(box.busyPct)} | ${number(box.idlePct)} | ${box.takes} | ${[box.waits.p50Minutes, box.waits.p90Minutes, box.waits.maxMinutes].map(number).join('/')} | ${box.currentHolders.map(h => `${h.id}: ${h.by}`).join(', ') || '-'} | ${disk}`);
   }
-  for (const group of Object.values(report.totals)) lines.push(`${group.id} total: ${group.busyHours}/${group.capacityHours} resource-hours busy (${number(group.busyPct)}%), ${group.takes} takes`);
+  for (const group of Object.values(report.totals).filter(group => !group.dynamic)) lines.push(`${group.id} total: ${group.busyHours}/${group.capacityHours} resource-hours busy (${number(group.busyPct)}%), ${group.takes} takes`);
   for (const queue of report.queues) lines.push(`${queue.id} queue: ${queue.count} acquisitions, wait p50/p90/max ${[queue.p50Minutes, queue.p90Minutes, queue.maxMinutes].map(number).join('/')} min`);
   const duration = mode => `${mode} n=${report.buildDurations?.[mode]?.count ?? 0} p50/p90/max ${['p50Minutes', 'p90Minutes', 'maxMinutes'].map(key => number(report.buildDurations?.[mode]?.[key])).join('/')} min`;
   lines.push(`Build durations: ${duration('solo')}; ${duration('concurrent')}`);

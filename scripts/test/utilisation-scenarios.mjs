@@ -112,13 +112,13 @@ try {
   console.log('PASS optional third lane status, registry, capacity and gate compatibility');
 
   const policy = JSON.parse(fs.readFileSync(path.join(root, 'resource-policy.json'), 'utf8'));
-  assert.deepEqual(policy.lane3Gate, { load1mMax: 8, availableMemoryGiBMin: 32 });
-  assert.deepEqual(policy.heavyTaskLaneRange, [2, 3]);
-  assert.equal(policy.heavyTaskLanes, 3); assert.equal(policy.thirdLaneGate, undefined);
+  assert.equal(policy.lane3Gate, undefined);
+  assert.equal(policy.heavyTaskLaneRange, undefined);
+  assert.equal(policy.heavyTaskLanes, undefined);
   assert.equal(policy.loadGate, 12); assert.equal(policy.loadGateWithOneHeavyTask, 20); assert.equal(policy.memoryGateGiB, 16);
   assert.deepEqual(policy.idleHint, { loadBelow: 6, cpuIdleAbovePct: 50, samples: 3, cooldownMinutes: 60 });
   assert.deepEqual(policy.ttadkExpiry, { windowHours: 4, projectedShareBelow: 0.7 });
-  console.log('PASS one lane-3 policy retains idle/expiry thresholds and ordinary gates');
+  console.log('PASS no numbered mini capacity policy; idle/expiry thresholds and historical gate defaults retained');
 
   const account = { name: 'ttadk', usage: { used: 20, limit: 100, resetsAt: now + 3 * h } };
   const history = [{ t: now - h, ttadk: { name: 'ttadk', ...account.usage, used: 10 } }];
@@ -178,6 +178,13 @@ try {
   assert.ok(!review(overlapRows, { now }).badCases.some((c) => c.type === 'overlapping_heavy_workloads'));
   overlapRows[0].heavyRoots = [...threeRoots, { ...threeRoots[0], id: 'root4', pid: 400, owner: { project: 'p4', task: 'T1' } }];
   assert.ok(review(overlapRows, { now }).badCases.some((c) => c.type === 'overlapping_heavy_workloads'));
+  const dynamicLocks = { dynamic: true, complete: true, locks: [held('heavy-build-4'), { ...held('heavy-lane-12'), pairedLane: true }, held('heavy-lane-13')] };
+  const dynamicRows = [sample(now - 5 * min, { heavyLocks: dynamicLocks, heavyRoots: overlapRows[0].heavyRoots }), sample(now, { heavyLocks: dynamicLocks, heavyRoots: threeRoots })];
+  const dynamicReview = review(dynamicRows, { now });
+  assert.equal(dynamicReview.tuning.admission, 'dynamic-local');
+  assert.equal(dynamicReview.utilisation.localClaims.claimHours, 0.1667);
+  assert.equal(dynamicReview.utilisation.heavyLanes.occupancyPct, null);
+  assert.ok(!dynamicReview.badCases.some(c => c.type === 'overlapping_heavy_workloads'));
   const noData = review([sample(now, { attributionComplete: false })], { now }).utilisation;
   assert.equal(noData.cpu.hoursIdleAbove50WithReadyTasks, null); assert.equal(noData.heavyLanes.occupancyPct, null);
   for (const [cause, task] of [['no ready tasks', null], ['waiting on user', { ...ready, status: 'blocked', ready: false, waitReason: 'user' }],

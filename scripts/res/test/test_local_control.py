@@ -1,4 +1,5 @@
 import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -95,12 +96,90 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertEqual(value["memoryFloorGiB"],4)
         self.assertEqual(value["loadLimit"],8)
 
-    def test_global_status_shows_dynamic_capacity(self):
-        result=self.cli("status")
-        self.assertEqual(result.returncode,0,result.stderr)
-        self.assertIn("Local capacity:",result.stdout)
-        self.assertIn('"memoryFloorGiB": 7.68',result.stdout)
-        self.assertNotIn("Build capacity: heavy-build 0/2",result.stdout)
+    def test_status_lists_claims_not_registry_rows_with_or_without_devices(self):
+        registry=self.root/"resources.tsv"
+        for extra in (b"",b"fixture-phone\tdevice\tnever\tunused-fixture\tfixture\n"):
+            registry.write_bytes(self.original.replace(b"Full build",b"Full build dynamic-local")+extra)
+            self.write("sample.json",{**self.sample,"at":time.time()})
+            empty=self.cli("status")
+            self.assertEqual(empty.returncode,0,empty.stderr)
+            self.assertIn("No active local claims.",empty.stdout)
+            self.assertNotIn("heavy-lane-",empty.stdout)
+            build=self.take("builder","light")
+            take=self.cli("wait-lane",*self.args("laneuser","medium"),"--lane","heavy-lane-12")
+            self.assertEqual(take.returncode,0,take.stderr)
+            result=self.cli("status")
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn('Local capacity:',result.stdout)
+            self.assertIn('"gate": "headroom"',result.stdout)
+            self.assertIn('"reserved": [3, 6, 10]',result.stdout)
+            self.assertRegex(result.stdout,r'(?m)^heavy-build +slot .*builder \(builder/local\).*profile=light cores=1 mem_gib=2 lane=heavy-lane-1')
+            self.assertRegex(result.stdout,r'(?m)^heavy-lane-12 +slot .*laneuser \(laneuser/local\).*profile=medium cores=2 mem_gib=4')
+            self.assertNotRegex(result.stdout,r'(?m)^heavy-lane-[123]\s')
+            self.assertIn("build=heavy-build",self.cli("status",build["build-lane"]).stdout)
+            self.assertNotIn("laneuser",self.cli("status",build["build-lane"]).stdout)
+            self.release("builder")
+            self.assertEqual(self.cli("return","heavy-lane-12","--by","laneuser").returncode,0)
+
+    def test_prune_is_guarded_exact_and_idempotent(self):
+        registry=self.root/"resources.tsv"
+        host=b"heavy-build\tslot\topen\t-\tFull build dynamic-local\n"
+        unrelated=b"# preserve CRLF\r\nheavy-lane-12\tslot\topen\t-\tUnrelated\nother\tcheckout\topen\t-\tUnterminated"
+        original=host+self.original.split(b"\n",1)[1]+unrelated
+        registry.write_bytes(original); registry.chmod(0o640)
+        backup=self.root/"backup.tsv"
+        def migrate(*args):
+            return subprocess.run([sys.executable,"-B",str(Path(__file__).with_name("migration_fixture.py")),
+                str(self.source/"local-host-migrate.py"),"--registry",str(registry),"--backup",str(backup),
+                "--prune-legacy-lanes",*args],env=self.env,capture_output=True,text=True,timeout=10)
+        preview=migrate(); self.assertEqual(preview.returncode,0,preview.stderr)
+        self.assertIn("Would remove only heavy-lane-1, heavy-lane-2, heavy-lane-3",preview.stdout)
+        self.assertFalse(backup.exists()); self.assertEqual(registry.read_bytes(),original)
+        with (self.root/".local-allocator-switch.guard").open("a") as allocator:
+            fcntl.flock(allocator,fcntl.LOCK_SH)
+            busy=migrate("--apply"); self.assertEqual(busy.returncode,2,busy.stderr)
+            self.assertIn("allocator selection/transaction active",busy.stderr)
+        partial=self.root/"locks/heavy-lane-3.d"
+        partial.mkdir(parents=True)
+        self.assertIn("return these holds",migrate("--apply").stderr)
+        self.assertFalse(backup.exists()); self.assertEqual(registry.read_bytes(),original)
+        partial.rmdir()
+        duplicate=self.original.split(b"\n",2)[1]+b"\n"
+        registry.write_bytes(original+ b"\n"+duplicate)
+        self.assertIn("duplicate or unexpected",migrate("--apply").stderr)
+        self.assertFalse(backup.exists())
+        registry.write_bytes(original)
+        build=self.take("before-migration","light","--wrapper")
+        busy=migrate("--apply"); self.assertEqual(busy.returncode,2,busy.stderr)
+        self.assertIn("return these holds",busy.stderr); self.assertFalse(backup.exists())
+        self.assertEqual(registry.read_bytes(),original)
+        self.assertEqual(self.cli("return",build["build-lane"],"--by","before-migration").returncode,0)
+        self.release("before-migration")
+        backup.write_bytes(b"preserve existing backup")
+        refused=migrate("--apply"); self.assertEqual(refused.returncode,2,refused.stderr)
+        self.assertEqual(backup.read_bytes(),b"preserve existing backup"); self.assertEqual(registry.read_bytes(),original)
+        backup.unlink()
+        registry.write_bytes(original.replace(b" dynamic-local",b""))
+        self.assertIn("must already be dynamic",migrate("--apply").stderr)
+        registry.write_bytes(original)
+        applied=migrate("--apply"); self.assertEqual(applied.returncode,0,applied.stderr)
+        self.assertIn("Verified removed only",applied.stdout)
+        self.assertEqual(backup.read_bytes(),original)
+        self.assertEqual(backup.stat().st_mode & 0o777,0o600)
+        self.assertEqual(registry.read_bytes(),host+unrelated)
+        self.assertEqual(registry.stat().st_mode & 0o777,0o640)
+        inode=registry.stat().st_ino
+        self.assertIn("no legacy local lane rows remain",migrate("--apply").stdout)
+        self.assertEqual(registry.stat().st_ino,inode)
+        self.write("sample.json",{**self.sample,"at":time.time()})
+        build=self.take("after-migration","light","--wrapper")
+        self.assertEqual(build["build-lane"],"heavy-lane-1")
+        holder=self.cli("holder",build["build-lane"],"--by","after-migration")
+        self.assertEqual(holder.returncode,0,holder.stderr)
+        self.assertEqual(json.loads(holder.stdout)["by"],"after-migration")
+        self.assertEqual(self.cli("bind",build["build-lane"],"--by","after-migration").returncode,0)
+        self.assertEqual(self.cli("return",build["build-lane"],"--by","after-migration").returncode,0)
+        self.release("after-migration")
 
     def test_invalid_config_never_uses_last_good_for_admission(self):
         (self.root/"machine.conf").write_text("LOCAL_MIN_AVAILABLE_GIB=40\n")

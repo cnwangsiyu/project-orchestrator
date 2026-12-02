@@ -157,20 +157,22 @@ from hardware. Mini2 uses `wait-pool mini2` with `--profile heavy|light` and the
 same explicit weight overrides. A claim retains its full declared reservation
 for life, even when measured work materializes or exits.
 
-Use `pool-capacity local|local-light|mini2` to inspect headroom and reservations,
-and `slot-host <id>` to resolve the exact acquired ID. IDs are opaque; never infer
-a numbered lane or build ID. `return-build --by <holder> --pid <wrapper-pid>`
-returns that wrapper's acquired pair. Named legacy takes (`res take heavy-lane-N`,
-including `HEAVY_BUILD_LANE` pins) remain supported, but close dynamic admission
-machine-wide while held. Unmigrated hosts retain the legacy gates below.
+Use `res status` or `res status local` for active main-mini claims (holder, profile,
+cores, memory, and the paired lane ID for a build) and the live headroom gate.
+`res status local --json` and `res pool-capacity local|local-light|mini2` provide
+machine-readable headroom and reservations. `slot-host`, `holder`, `bind`, and
+`return` accept the exact acquired IDs; `return-build --by <holder> --pid <wrapper-pid>`
+releases that wrapper's pair. A numbered suffix is only a dynamically allocated
+handle, not an installed row or capacity limit. Named takes or `HEAVY_BUILD_LANE`
+pins still go through weighted admission. An old unweighted hold closes admission
+until it is returned. The open gate reports `gate: "headroom"` in pool-capacity;
+`claims` estimates how many more claims of the requested profile fit at that instant.
 
-The first three weighted local lane leases reuse `heavy-lane-1` through
-`heavy-lane-3`; the first build claim shows as `heavy-build` plus a lane. A
-familiar ID does not mean the hold is legacy. In `res pool-capacity local`, an
-open weighted gate reports `gate: "headroom"` with non-null `reserved`; a legacy
-or incomplete hold reports `gate: "legacy-or-incomplete-hold"`.
+The pre-activation and historical compatibility sections below are not main-mini
+capacity rules. For owner-only pruning of obsolete registry rows, see
+[resources.md](resources.md#owner-only-cleanup-of-old-main-mini-registry-rows).
 
-## Changes in v1.8
+## Historical: changes in v1.8
 
 Normal lanes 1/2 now require load1m <=1.25 x physical cores and memorystatus available memory >=12 GiB.
 Full builds use a counted `heavy-build` resource (default two, configurable 1..3): the first holder also
@@ -183,7 +185,7 @@ metrics, occupancy and FIFO checks remain mandatory. Status reports `heavy-build
 records solo/concurrent mode, peak concurrency and duration for fleet comparison. All new gates, the
 15..30-second load poll, concurrency cap and override age accept validated `machine.conf` overrides.
 
-## Changes in v1.7
+## Historical: changes in v1.7
 
 Fresh build/lane transactions cannot adopt a pre-existing hold, including a concurrent wrapper's
 same-name hold that appears after the free-directory precheck. They return unavailable or keep waiting,
@@ -195,7 +197,7 @@ of calling the hold "yours". A shared `--by`
 alone cannot identify a wrapper: keep using unique names per run and PID-scoped `return-build` cleanup.
 Admission, FIFO, release authorization and the strictly >600-second dead-local-PID reclaim rule are unchanged.
 
-## Changes in v1.6
+## Historical: changes in v1.6
 
 Lane waits publish the same heartbeat and cleanup records as build waits. While another project
 has a live, ready lane waiter and no non-STALE lane, a project holding a lane cannot take an additional one. Eligible
@@ -256,6 +258,8 @@ Commands (existing single-resource semantics unchanged except the documented PID
 
 ## Stable State and Device Interface
 
+Numbered mini details in this section document pre-activation compatibility, not the live main mini.
+
 Default state remains `$HOME/.claude/orchestrator/_shared`; `RES_DIR` overrides it for isolated tests.
 `resources.tsv` remains five TAB-separated columns: id/kind/policy/device/description. Internal `heavy-build-2/-3` holds need no registry rows. `log.tsv`
 has no header and five columns: local minute timestamp/action/id/holder/note; actions include
@@ -270,7 +274,7 @@ the gate; it does not acquire anew. New lane-3 acquisitions and bounded waits re
 
 Devices including iphone11/iphone8/s21 retain connection probes, `--offline`, ask-user/never policy,
 default ask-user registration, notes and force-return coordination. `add --device -` still creates a
-checkout, not a slot; the owner installs lane 3 via the reviewed registry row, not `res add`.
+checkout, not a compute claim. Do not register local lane IDs with `res add`.
 Legacy CLI help remains unchanged apart from the new `wait-pool` block; non-heavy command semantics and exit codes are unchanged (explicit dead-PID diagnostics also apply to take): 0 success, 2 held/timeout, 3 policy,
 4 disconnected, 5 overload, 1 usage/metrics/other error. Tests never use live state or devices.
 
@@ -285,29 +289,13 @@ copy can make a running Bash waiter read new source after it has committed a slo
 
 ## Caller Compatibility and Observation
 
-The public entry remains `$HOME/.claude/orchestrator/_shared/res` after the symlink switch; callers must
-not use a private controller. The build wrapper's `RES_COMMAND`, env tools' `VESDK_RES_BIN`, and VAK's
-`VAK_VERIFY_RES` retain their existing public-entry defaults. Existing env/VAK callers selecting only
-lanes 1/2 remain compatible and need not adopt lane 3. Timeout arguments stay finite minutes (decimals
-and zero allowed); pass the same long-lived `--pid $$` to heavy-check, take and wait.
-
-The maintained `scripts/heavy-build.sh` uses `wait-build` for pair acquisition and reverse release.
-v1.8 requires no caller changes: existing build/lane wrappers and finite timeouts automatically use counted capacity and the new gates; callers may pass `--checkout` to make the strongest identity explicit.
-`HEAVY_BUILD_LANE` explicitly pins a lane. If unpinned lane 3 is unknown on a legacy installation, the wrapper
-continues bounded waits on lanes 1/2 within the same timeout; on an exact legacy-help response from a rolled-back controller it uses zero-timeout slot/lane attempts, returning the slot before any backoff; unrelated errors still fail closed, and an explicit
-missing lane-3 pin remains an error. The installer backs up code/registry, stages an idempotent lane-3 row and
-publishes code before the atomic registry rename under owner quiescence, restoring both on publication failure.
-The owner installs notes separately and publishes the combined rules digest with caller acknowledgements.
-Rollback restores notes and the registry before switching to the printed code backup, so no old controller can
-admit a registered, ungated lane 3. These two filesystem entries are not a single atomic transaction.
-
-Telemetry recognizes an optional third lane only when observed; its absence does not make v1.2 incomplete.
-`thirdLaneOnly` observations are excluded from normal-gate tuning because 8/32 admission is a distinct context.
-Explicit machine.conf observations likewise stay outside default-gate tuning; their captured active
-limits and memory minimum govern reader comparisons and gate diagnostics.
-A captured `lane3=OPEN|CLOSED` is authoritative; legacy observations without that suffix never establish
-lane-3 permission. Passive idle hints, quota-expiry preferences and utilisation reports cannot acquire,
-release or modify locks, and do not change this contract's single package slot or configured machine gates.
+The public entry remains `$HOME/.claude/orchestrator/_shared/res`; callers must not use a private
+controller. `RES_COMMAND`, `VESDK_RES_BIN`, and `VAK_VERIFY_RES` retain their public-entry defaults.
+Use one long-lived holder PID and a finite timeout in minutes. The maintained `scripts/heavy-build.sh`
+uses `wait-build` for atomic pair acquisition and reverse release; prefer no ID pin.
+The pre-activation wrapper fallback and archived telemetry parser remain for old installations or
+rollback, but do not describe capacity on the migrated main mini. Passive observations and quota/idle
+hints neither acquire nor release holds, nor change the admission policy.
 
 ## Fixture Tests
 
@@ -327,7 +315,7 @@ Companion checks run with `node scripts/test/fleet-report-scenarios.mjs` and
 `node scripts/test/devbox-run-scenarios.mjs`. Every suite uses scratch state.
 
 
-### Head override for the base load limit (user 2026-11-18)
+### Historical: head override for the base load limit (user 2026-11-18)
 
 `HEAD_OVERRIDE_BASE_LOAD=1` in `machine.conf` (user card: "A 等满 20 分钟后内存达标就放行一个（推荐）"): a mini build-queue FIFO head
 blocked by load alone for `LOAD_OVERRIDE_MINUTES` is admitted past the base `LOAD_LIMIT` as well, when memory passes.

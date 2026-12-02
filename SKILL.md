@@ -350,7 +350,7 @@ heavy vs non-heavy and name execution location. Local full-package work uses one
 work uses wait-lane. Acquire/compute/return in one long-lived process, never standalone shell
 holds or hold-and-wait, with finite timeout and owned reverse cleanup. Remote pipelines/CI
 never take local heavy locks or verify throttles; shared remote entries stay unthrottled.
-Use live admitted lanes/gates, not a staged version claim. UNKNOWN blocks admission; timeout
+Use `res status local` for current weighted claims and measured headroom, not a numbered lane count. UNKNOWN blocks admission; timeout
 means report/queue, never bypass/tune thresholds. Same-task successor verifies a local dead
 predecessor and its ownership before returning/re-taking; never kill another task's processes.
 

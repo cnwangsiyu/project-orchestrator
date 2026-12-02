@@ -1,4 +1,4 @@
-import { ALL_HEAVY_IDS, RES_CONTRACT_VERSION, heavyCheckLanes, heavyCheckLimit, laneAdmission } from './resource-locks.mjs';
+import { isHeavyId, RES_CONTRACT_VERSION, heavyCheckLanes, heavyCheckLimit, laneAdmission } from './resource-locks.mjs';
 import { GIB } from './resource-data.mjs';
 
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -9,7 +9,7 @@ const observedLimits = (gate, fallback) => gate?.thresholds
   ? { empty: gate.thresholds.LOAD_LIMIT, one: gate.thresholds.LOAD_LIMIT_WITH_LANES } : fallback;
 
 export function reviewLockTiming(samples, { since, now, maxGapMs }) {
-  const events = [...new Map(samples.flatMap((s) => s.heavyLocks?.journal?.events ?? []).filter((e) => ALL_HEAVY_IDS.includes(e.resource) && finite(e.t) && e.t <= now && typeof e.eventId === 'string').map((e) => [e.eventId, e])).values()];
+  const events = [...new Map(samples.flatMap((s) => s.heavyLocks?.journal?.events ?? []).filter((e) => isHeavyId(e.resource) && finite(e.t) && e.t <= now && typeof e.eventId === 'string').map((e) => [e.eventId, e])).values()];
   // Map insertion order preserves journal row order within the same minute, including immediate take/return.
   events.sort((a, b) => a.t - b.t);
   const holds = [], open = new Map();
@@ -114,7 +114,14 @@ export function inspectLockInterval(a, b, { span, record, loadGate = 12, loadGat
   const gate = a.heavyGate, nextGate = b.heavyGate;
   const sampleLimit = heavyCheckLimit(gate), sampleLanes = heavyCheckLanes(gate);
   const authoritative = gate?.authoritative && nextGate?.authoritative;
-  if (authoritative) {
+  if (gate?.dynamic && nextGate?.dynamic) {
+    result.gateMinutes = span / 60000;
+    if (gate.dynamic.state === 'CLOSED') {
+      result.overloadedMinutes = span / 60000;
+      record('admission_gate_closed', `host/${gate.dynamic.reason}`, a, b.t,
+        `weighted local admission closed: ${gate.dynamic.reason}; 5-min load=${gate.load5 ?? 'UNKNOWN'}, available=${gate.availableBytes == null ? 'UNKNOWN' : (gate.availableBytes / GIB).toFixed(2)} GiB; transitions may occur between probes`, [...new Set((a.heavyRoots ?? []).map((p) => who(p.owner)))]);
+    }
+  } else if (authoritative && !gate.dynamic && !nextGate.dynamic) {
     result.gateMinutes = span / 60000;
     if (gate.state === 'OVERLOADED') {
       result.overloadedMinutes = span / 60000;
@@ -144,7 +151,7 @@ export function inspectLockInterval(a, b, { span, record, loadGate = 12, loadGat
   if (bypass.length) result.bypassMinutes = span / 60000;
   // Default 12/20/16 tuning evidence is not transferable to an explicitly
   // configured machine. Still report authoritative gates, locks and bypasses.
-  if ([gate, nextGate].some((g) => g?.thresholds?.source === 'machine.conf')) return result;
+  if ([gate, nextGate].some((g) => g?.dynamic || g?.thresholds?.source === 'machine.conf')) return result;
   const contextMatches = (s) => {
     const waiters = s.heavyLocks.waiters ?? [];
     const callers = waiters.length ? waiters.map((w) => ({ pid: w.holderPid })) : [{}];
@@ -192,7 +199,7 @@ export function assessThresholds(samples, stats, { loadGate, loadGateWithOneHeav
   const approvalEpoch = approvalDate ? Date.parse(approvalDate + 'T00:00:00Z') : NaN;
   const datedApproval = finite(approvalEpoch) && new Date(approvalEpoch).toISOString().slice(0, 10) === approvalDate && approvalEpoch <= (samples.at(-1)?.t ?? -Infinity);
   const limits = { empty: loadGate, one: loadGateWithOneHeavyTask };
-  const entryObservations = samples.filter((s) => s.t >= since).flatMap((s) => {
+  const entryObservations = samples.filter((s) => s.t >= since && !s.heavyGate?.dynamic && !s.heavyLocks?.dynamic).flatMap((s) => {
     const callers = (s.heavyLocks?.waiters ?? []).length ? s.heavyLocks.waiters.map((w) => ({ pid: w.holderPid, holder: w.holder })) : [{}];
     return callers.map((caller) => {
       const gate = s.heavyGate;
@@ -210,7 +217,7 @@ export function assessThresholds(samples, stats, { loadGate, loadGateWithOneHeav
   });
   const compared = entryObservations.filter((entry) => entry.controllerMatchesApprovedPolicy !== null);
   const consistentPolicy = loadGate === 12 && loadGateWithOneHeavyTask === 20 && memoryGateGiB === 16
-    && !samples.some((s) => s.t >= since && s.heavyGate?.thresholds?.source === 'machine.conf')
+    && !samples.some((s) => s.t >= since && (s.heavyGate?.dynamic || s.heavyLocks?.dynamic || s.heavyGate?.thresholds?.source === 'machine.conf'))
     && compared.length > 0 && compared.every((entry) => entry.controllerMatchesApprovedPolicy);
   const candidateKey = compared.some((entry) => entry.otherLanes === 1) ? 'loadGateWithOneHeavyTask' : 'loadGate';
   const authorized = range(candidateKey) && datedApproval;
@@ -227,8 +234,12 @@ export function assessThresholds(samples, stats, { loadGate, loadGateWithOneHeav
   const action = eligible ? 'Nightly review may propose one gate change within approved ranges, with task comparison and rollback evidence. Shared controller owner must acknowledge/apply; sampler never changes enforcement.'
     : askUser ? 'Retain approved entry limits 12/20 and memory 16 GiB. Ask before further tuning; the shared res owner must acknowledge any new change.'
       : `Retain approved entry limits 12/20 and memory 16 GiB; missing data is not evidence of correct thresholds. Source contract v${RES_CONTRACT_VERSION}; verify installed admission from captured output.`;
-  return { loadGate, loadGateWithOneHeavyTask, memoryGateGiB, heavyPackageSlots: 1, heavyTaskLanes: 3, heavyTaskLaneRange: [2, 3],
-    lane3Gate: { load1mMax: 8, availableMemoryGiBMin: 32 }, approvedRanges, approvalEvidence, direction,
+  const latest = samples.at(-1);
+  if (latest?.heavyGate?.dynamic || latest?.heavyLocks?.dynamic) return {
+    admission: 'dynamic-local', direction: 'not-assessed', nightlyAdjustmentEligible: false, askUser: false,
+    action: 'Use measured local headroom and declared claim reservations. No automatic tuning; proposed changes need approved bounds.',
+  };
+  return { admission: 'legacy', loadGate, loadGateWithOneHeavyTask, memoryGateGiB, approvedRanges, approvalEvidence, direction,
     entryObservations, controllerMismatchObservations: compared.filter((entry) => !entry.controllerMatchesApprovedPolicy),
     strictCandidateMinutes: stats.strictMinutes, looseCandidateMinutes: stats.looseMinutes, bypassCandidateMinutes: stats.bypassMinutes,
     comparableMinutes: stats.comparableMinutes, wellCoveredComparableDays: wellCoveredDays, automaticRangeAuthorized: authorized,

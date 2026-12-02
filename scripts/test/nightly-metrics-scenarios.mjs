@@ -20,7 +20,7 @@ const review = {
 };
 const resources = {coverage: {coveragePct: 80}, utilisation: {
   cpu: {meanIdlePct: 50, hoursIdleAbove50WithReadyTasks: 0, hoursOverGate: 0}, memory: {meanAvailableGiB: 30, minAvailableGiB: 20, pressureHours: 0},
-  heavyLanes: {occupancyPct: 50}, queue: {hours: 0}, quota: {ttadk: {tokensUnusedAtReset: 0}}}};
+  localClaims: {claimHours: 50}, queue: {hours: 0}, quota: {ttadk: {tokensUnusedAtReset: 0}}}};
 const evidence = {review: '/fixtures/review.json', resources: '/fixtures/resources.json', weekly: '/fixtures/week.json'};
 const registry = fs.readFileSync(new URL('./fixtures/nightly-resources.tsv', import.meta.url), 'utf8');
 const base = {day: '2026-11-17', review, resources, evidence, now, resourceLog: '', resourceRegistry: registry};
@@ -66,6 +66,11 @@ console.log('PASS new UNKNOWN classes trigger once, Monday exception, table alwa
 const recipients = nightlyRecipients(review, [{name: '工作秘书 mini', sessionId: 'secretary-session', host: 'mini'}], 'Remote 主对话\n# comment');
 const historyLog = fs.readFileSync(new URL('./fixtures/nightly-resource-log.tsv', import.meta.url), 'utf8');
 const history = resourceLogMetrics(historyLog, registry, now);
+const migratedRegistry = registry + 'heavy-build\tslot\topen\t-\tMain dynamic-local\n';
+const migratedHistory = resourceLogMetrics(historyLog + '\n2026-11-17T09:00:00Z\ttake\theavy-build-4\tb (video-agent/new)\tprofile=light\n', migratedRegistry, now);
+assert.equal(migratedHistory.occupancy['heavy-lane-1'], undefined);
+assert.equal(migratedHistory.occupancy['heavy-build-4'], undefined);
+assert.equal(migratedHistory.localClaimMinutes, 180);
 assert.equal(history.occupancy['heavy-lane-1'].occupancyPct, 50);
 assert.equal(history.occupancy['heavy-lane-2'].occupancyPct, 75);
 assert.equal(history.occupancy['devbox-cn-light'].occupancyPct, 100);

@@ -95,16 +95,17 @@ export function review(input, { hours = 24, now = Date.now(), maxGapMs = 600000,
       const active = [...new Set((a.heavyRoots ?? []).map((p) => ownerKey(p.owner)))];
       record('contention', active.join(','), a, b.t, `load=${a.load?.[0] ?? 'unknown'} / cores=${a.cores}; memory pressure=${a.memory?.pressure ?? 'unknown'} (free-percentage heuristic)`, active);
     }
+    const dynamic = a.heavyLocks?.dynamic || b.heavyLocks?.dynamic || a.heavyGate?.dynamic || b.heavyGate?.dynamic;
     const admission = laneAdmission(a.heavyLocks, {}, { empty: loadGate, one: loadGateWithOneHeavyTask });
-    if (!a.heavyGate?.authoritative && (admission.state === 'KNOWN' && finite(a.load?.[0]) && a.load[0] > admission.loadGate || finite(a.memory?.availableBytes) && a.memory.availableBytes < memoryGateGiB * GIB)) {
+    if (!dynamic && !a.heavyGate?.authoritative && (admission.state === 'KNOWN' && finite(a.load?.[0]) && a.load[0] > admission.loadGate || finite(a.memory?.availableBytes) && a.memory.availableBytes < memoryGateGiB * GIB)) {
       record('admission_gate_estimate', 'host', a, b.t, `non-authoritative sample estimate only: load=${a.load?.[0] ?? 'unknown'}, entry limit=${admission.loadGate ?? 'UNKNOWN'}, available=${finite(a.memory?.availableBytes) ? (a.memory.availableBytes / GIB).toFixed(1) + ' GiB' : 'unknown'}; heavy-check UNKNOWN, not an established gate closure`);
     }
     if (finite(a.memory?.swapUsedBytes) && finite(b.memory?.swapUsedBytes) && b.memory.swapUsedBytes - a.memory.swapUsedBytes > GIB) record('swap_growth', 'host', a, b.t, `swap allocation grew ${((b.memory.swapUsedBytes - a.memory.swapUsedBytes) / GIB).toFixed(2)} GiB; not swap I/O bytes`);
     const packages = (a.heavyRoots ?? []).filter((p) => p.workload ? p.workload.class === 'package' : ['xcodebuild', 'gradle'].includes(p.kind));
-    if (a.processComplete && b.processComplete && packages.length > 1) record('overlapping_package_builds', packages.map((p) => p.id).sort().join(','), a, b.t, `${packages.length} independent package roots; PIDs ${packages.map((p) => p.pid).join(',')}; compiler children excluded`, [...new Set(packages.map((p) => ownerKey(p.owner)))]);
+    if (!dynamic && a.processComplete && b.processComplete && packages.length > 1) record('overlapping_package_builds', packages.map((p) => p.id).sort().join(','), a, b.t, `${packages.length} independent package roots; PIDs ${packages.map((p) => p.pid).join(',')}; compiler children excluded`, [...new Set(packages.map((p) => ownerKey(p.owner)))]);
     const heavyOwners = [...new Set((a.heavyRoots ?? []).filter((p) => (!p.workload || ['package', 'lane'].includes(p.workload.class)) && p.owner?.project && p.owner?.task).map((p) => ownerKey(p.owner)))];
-    const capacity = a.heavyLocks?.complete && a.heavyLocks.locks.some((l) => l.id === 'heavy-lane-3') ? 3 : 2;
-    if (a.processComplete && b.processComplete && heavyOwners.length > capacity) record('overlapping_heavy_workloads', heavyOwners.join(','), a, b.t, `${heavyOwners.length} owners with independent build/test roots; verify ${capacity}-lane leases and workload classification before calling this a violation`, heavyOwners);
+    const capacity = a.heavyLocks?.complete ? a.heavyLocks.locks.filter((l) => /^heavy-lane-[123]$/.test(l.id)).length : 0;
+    if (!dynamic && capacity && a.processComplete && b.processComplete && heavyOwners.length > capacity) record('overlapping_heavy_workloads', heavyOwners.join(','), a, b.t, `${heavyOwners.length} owners with independent build/test roots; verify ${capacity}-lane leases and workload classification before calling this a violation`, heavyOwners);
     if (!a.processComplete || !b.processComplete) continue;
     counters.processMinutes += minutes;
     const next = new Map((b.processes ?? []).map((p) => [p.id, p]));
@@ -159,7 +160,7 @@ export function review(input, { hours = 24, now = Date.now(), maxGapMs = 600000,
   const firstDisk = diskSamples[0], lastDisk = diskSamples.at(-1);
   const suggestions = [];
   const has = (type) => badCases.some((c) => c.type === type);
-  if (has('overlapping_package_builds') || has('overlapping_heavy_workloads')) suggestions.push('Audit wrapper adoption of the ONE machine-wide heavy-build slot and 2-3 provisioned heavy-task lanes; lane 3 requires its stricter take-time gate. Do not kill competing builds.');
+  if (has('overlapping_package_builds') || has('overlapping_heavy_workloads')) suggestions.push('Verify workload classification and wrapper leases against the controller recorded in the sample. Do not kill competing builds.');
   if (has('heavy_build_without_lock')) suggestions.push('Fix matching-wrapper heavy-build/lane adoption before blaming thresholds; verify workload exemptions with the exact owner.');
   if (has('stale_heavy_lock')) suggestions.push('Ask the recorded holder/controller owner to inspect STALE PID holds; only res wait may reclaim eligible >600s holds. Review never returns/reclaims locks.');
   if (has('lock_taken_without_local_heavy_work') || has('lock_wait_without_local_heavy_work')) suggestions.push('A deploy/remote purpose took or waited for a local heavy-build/lane lock without local compiler work: move the lock into the local-only wrapper (or pass --no-local-build), keep shared remote/CI entry scripts unthrottled, and confirm with the holder. Advisory only; never reclaim the lock from the review.');

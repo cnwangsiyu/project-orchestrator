@@ -5,6 +5,7 @@ import difflib
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 sys.dont_write_bytecode = True
 
@@ -40,14 +41,62 @@ def configure(content):
     return content+additions.encode()
 
 
+LEGACY_LANES = {b"heavy-lane-1", b"heavy-lane-2", b"heavy-lane-3"}
+
+
+def prune_legacy_lanes(file,backup,apply):
+    root=file.parent
+    with allocator_switch(root,"local"),guard(root),guard(root,"local-capacity.guard"):
+        file_stat=file.lstat()
+        if not stat.S_ISREG(file_stat.st_mode): raise ValueError("registry must be a regular file")
+        current=file.read_bytes()
+        lines=current.splitlines(keepends=True)
+        host=[line.rstrip(b"\r\n").split(b"\t") for line in lines if line.startswith(b"heavy-build\t")]
+        if len(host)!=1 or len(host[0])!=5 or host[0][1]!=b"slot" or host[0][3]!=b"-" or b"dynamic-local" not in host[0][4].split():
+            raise ValueError("local host must already be dynamic")
+        remaining=[]; removed=set()
+        for line in lines:
+            fields=line.rstrip(b"\r\n").split(b"\t")
+            id=fields[0]
+            if id not in LEGACY_LANES: remaining.append(line); continue
+            if id in removed or len(fields)!=5 or fields[1:4]!=[b"slot",b"open",b"-"]:
+                raise ValueError("duplicate or unexpected legacy lane row: "+id.decode())
+            removed.add(id)
+        if not removed:
+            print("Verified: no legacy local lane rows remain.")
+            return
+        blockers=[id.decode() for id in sorted(LEGACY_LANES) if os.path.lexists(root/"locks"/(id.decode()+".d"))]
+        if blockers: raise ValueError("return these holds before retrying: "+", ".join(blockers))
+        names=", ".join(id.decode() for id in sorted(removed))
+        if not apply:
+            print("Would remove only "+names+"; backup: "+str(backup))
+            return
+        refuse_legacy_allocators(root,"local")
+        if file.read_bytes()!=current: raise ValueError("registry changed; retry with writers quiesced")
+        with os.fdopen(os.open(backup,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"wb") as stream:
+            stream.write(current); stream.flush(); os.fsync(stream.fileno())
+        if backup.read_bytes()!=current: raise ValueError("backup verification failed; registry unchanged")
+        if file.read_bytes()!=current: raise ValueError("registry changed after backup; registry not replaced")
+        proposal=b"".join(remaining)
+        m.atomic(file,proposal,stat.S_IMODE(file_stat.st_mode))
+        if file.read_bytes()!=proposal: raise ValueError("registry readback differs; exact backup: "+str(backup))
+        print("Verified removed only "+names+"; exact backup: "+str(backup))
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry",type=Path,required=True)
     parser.add_argument("--backup",type=Path)
+    parser.add_argument("--prune-legacy-lanes",action="store_true",help="remove obsolete rows from an already dynamic registry")
     action=parser.add_mutually_exclusive_group()
     action.add_argument("--apply",action="store_true")
     action.add_argument("--rollback",action="store_true")
     args=parser.parse_args(); file=args.registry.absolute()
+    if args.prune_legacy_lanes:
+        if args.rollback: parser.error("--prune-legacy-lanes does not accept --rollback")
+        backup=args.backup or file.with_name(file.name+".pre-local-lane-prune")
+        prune_legacy_lanes(file,backup,args.apply)
+        return
     backup=args.backup or file.with_name(file.name+".pre-local-dynamic")
     config=file.parent/"machine.conf"; config_backup=backup.with_name(backup.name+".machine")
     existed=backup.with_name(backup.name+".machine-existed")

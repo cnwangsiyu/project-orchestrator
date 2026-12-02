@@ -211,7 +211,9 @@ export function parseStatus(text) {
       item = hold ? { state: hold[1]?.startsWith('STALE') ? 'stale' : hold[1] ? 'pending' : 'held',
         holder: hold[2], project: hold[3], task: hold[4], since: hold[5], until: hold[6] } : { state: 'held' };
     }
-    result.push({ ...lease(id, item), kind, policy, link: cleanLink(link) });
+    const claim = / · profile=(heavy|medium|light) cores=([\d.]+) mem_gib=([\d.]+)(?:\s|$)/.exec(detail);
+    result.push({ ...lease(id, item), kind, policy, link: cleanLink(link),
+      ...(claim ? { profile: claim[1], cores: Number(claim[2]), memGiB: Number(claim[3]) } : {}) });
   }
   return result;
 }
@@ -508,7 +510,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     localLeases: async (signal) => {
       return (await getStatus()).filter((row) => row.held && /^(?:heavy-(?:build(?:-\d+)?|lane-\d+)|mini2-exec-\d+)$/.test(row.id))
         .map((row) => ({ ...row, host: row.id.startsWith('mini2') ? labels['mini2-exec-1'] : labels.local,
-          label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建位' : '通道' }));
+          label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },
     cards: async (signal) => {
       const events = []; let malformed = 0;

@@ -14,3 +14,5 @@ launchctl bootstrap "gui/$(id -u)" "$plist"
 ```
 
 Uninstall with `launchctl bootout "gui/$(id -u)/com.user.host-sampler" && rm "$HOME/Library/LaunchAgents/com.user.host-sampler.plist"`.
+
+For main-mini compute, `res status local` shows active weighted claims and the live headroom gate. Lane IDs are allocated on demand; they do not represent fixed slots. See the [resource contract](references/res-contract.md#weighted-local-and-mini2-claims).

@@ -536,7 +536,7 @@ for (const [sc,args,oldWant,oldNote] of CASES) {
       assert.ok(routed.allNotes.some((s) => /heavy-build\.sh.*ONE-process wrapper.*res take-build\/wait-build\/return-build.*res v1\.5.*acquire a build hold plus one admitted lane together.*holding neither resource while waiting for the other/.test(s)));
       assert.ok(routed.allNotes.some((s) => /only for genuine local heavy compute.*remote pipeline deploys and CI runs never take one.*--no-local-build/.test(s)));
       assert.ok(routed.allNotes.some((s) => /Unknown\/stale metrics close admission; legacy unweighted holds require drain/.test(s)));
-      assert.ok(routed.allNotes.some((s) => /migrated local hosts.*weighted heavy\/medium\/light.*fresh measured load.*normal pressure.*12% RAM/.test(s)));
+      assert.ok(routed.allNotes.some((s) => /main mini.*weighted heavy\/medium\/light.*fresh measured load.*normal pressure.*IDs are handles, not numbered capacity.*12% RAM/.test(s)));
       assert.ok(!routed.allNotes.some((s) => /at most 3 concurrent heavy builds/.test(s)));
     }
     for (const sc of ['unreadHub']) {

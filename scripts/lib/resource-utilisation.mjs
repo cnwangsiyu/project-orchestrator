@@ -40,6 +40,7 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
   let memoryH = 0, memoryGiBHours = 0, memoryMin = Infinity, memoryMax = 0, pressureH = 0, pressureObservedH = 0;
   let queueH = 0, taskQueueH = 0, readyTaskH = 0, taskH = 0, idleCauseH = 0;
   const causes = new Map(), lanes = new Map();
+  let claimHours = 0, claimObservedHours = 0;
   const knownLock = (l) => l && (l.state === 'FREE' || l.state === 'STALE' || l.state === 'HELD' && l.stale === false && l.pidIdentity === 'observed' && l.local === true);
   for (let i = 0; i + 1 < samples.length; i++) {
     const a = samples[i], b = samples[i + 1], gap = b.t - a.t, span = Math.min(b.t, now) - Math.max(a.t, since);
@@ -79,6 +80,14 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
       }
     }
     if (a.heavyLocks?.complete !== true || b.heavyLocks?.complete !== true) continue;
+    if (a.heavyLocks.dynamic || b.heavyLocks.dynamic) {
+      if (a.heavyLocks.dynamic && b.heavyLocks.dynamic) {
+        const claims = (a.heavyLocks.locks ?? []).filter(l => !l.pairedLane);
+        claimObservedHours += h;
+        claimHours += claims.length * h;
+      }
+      continue;
+    }
     for (const l of a.heavyLocks.locks ?? []) {
       if (!/^heavy-lane-[123]$/.test(l.id)) continue;
       const next = b.heavyLocks.locks?.find((q) => q.id === l.id);
@@ -96,6 +105,7 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
       minAvailableGiB: memoryH ? round(memoryMin) : null, maxAvailableGiB: memoryH ? round(memoryMax) : null,
       pressureObservedHours: round(pressureObservedH), pressureHours: pressureObservedH ? round(pressureH) : null },
     heavyLanes: { occupancyPct: laneH ? round(occupiedH / laneH * 100) : null, observedLaneHours: round(laneH), occupiedLaneHours: round(occupiedH), lanes: laneRows },
+    localClaims: { observedHours: round(claimObservedHours), claimHours: claimObservedHours ? round(claimHours) : null },
     queue: { observedHours: round(taskH), hours: taskH ? round(queueH) : null, taskHours: taskH ? round(taskQueueH) : null, readyTaskHours: taskH ? round(readyTaskH) : null },
     topIdlenessCauses: [...causes].map(([cause, h]) => ({ cause, hours: round(h) })).sort((a, b) => b.hours - a.hours),
     idlenessCauseObservedHours: round(idleCauseH), quota: quotaUtilisation(quotaRecords, { since, now }),
@@ -103,10 +113,11 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
 }
 
 export function utilisationLines(u) {
+  const compute = u?.localClaims?.claimHours == null ? 'local claim-hours=UNKNOWN' : `local claim-hours=${u.localClaims.claimHours} (${u.localClaims.observedHours}h observed)`;
   const perModel = u?.quota?.trae?.highPriorityUnitsUnusedAtResetByModel;
   return [
-    `Utilisation: CPU idle >50% with ready tasks=${u?.cpu?.hoursIdleAbove50WithReadyTasks ?? 'UNKNOWN'}h; over admission gate=${u?.cpu?.hoursOverGate ?? 'UNKNOWN'}h; memory available mean/min=${u?.memory?.meanAvailableGiB ?? 'UNKNOWN'}/${u?.memory?.minAvailableGiB ?? 'UNKNOWN'} GiB, pressure=${u?.memory?.pressureHours ?? 'UNKNOWN'}h; heavy-lane occupancy=${u?.heavyLanes?.occupancyPct ?? 'UNKNOWN'}%; queue=${u?.queue?.hours ?? 'UNKNOWN'}h (${u?.queue?.taskHours ?? 'UNKNOWN'} task-hours).`,
+    `Utilisation: CPU idle >50% with ready tasks=${u?.cpu?.hoursIdleAbove50WithReadyTasks ?? 'UNKNOWN'}h; over admission gate=${u?.cpu?.hoursOverGate ?? 'UNKNOWN'}h; memory available mean/min=${u?.memory?.meanAvailableGiB ?? 'UNKNOWN'}/${u?.memory?.minAvailableGiB ?? 'UNKNOWN'} GiB, pressure=${u?.memory?.pressureHours ?? 'UNKNOWN'}h; ${compute}; queue=${u?.queue?.hours ?? 'UNKNOWN'}h (${u?.queue?.taskHours ?? 'UNKNOWN'} task-hours).`,
     `Quota unused at reset (sample estimates): TTADK=${u?.quota?.ttadk?.tokensUnusedAtReset ?? 'UNKNOWN'} tokens; TRAE high-priority units by model=${perModel && Object.keys(perModel).length ? JSON.stringify(perModel) : 'UNKNOWN'}.`,
-    `Top idleness causes: ${u?.topIdlenessCauses?.map((c) => `${c.cause} ${c.hours}h`).join('; ') || 'UNKNOWN / none established'}; missing coverage stays UNKNOWN; hints never dispatch and lane 3 requires its owner rollout.`,
+    `Top idleness causes: ${u?.topIdlenessCauses?.map((c) => `${c.cause} ${c.hours}h`).join('; ') || 'UNKNOWN / none established'}; missing coverage stays UNKNOWN; hints never dispatch or change admission.`,
   ];
 }

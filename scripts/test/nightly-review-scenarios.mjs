@@ -149,7 +149,7 @@ function cleanReview() {
 }
 function cleanResources() {
   return {coverage: {coveragePct: 100}, utilisation: {cpu: {meanIdlePct: 50, hoursIdleAbove50WithReadyTasks: 0, hoursOverGate: 0},
-    memory: {meanAvailableGiB: 32, minAvailableGiB: 20, pressureHours: 0}, heavyLanes: {occupancyPct: 30}, queue: {hours: 0}, quota: {ttadk: {tokensUnusedAtReset: 0}}}};
+    memory: {meanAvailableGiB: 32, minAvailableGiB: 20, pressureHours: 0}, localClaims: {claimHours: 3}, queue: {hours: 0}, quota: {ttadk: {tokensUnusedAtReset: 0}}}};
 }
 
 function fixture(scenario, fixtureDay = day) {

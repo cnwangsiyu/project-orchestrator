@@ -316,32 +316,19 @@ out-of-place development signing method with its same-ref baseline.
 Follow the [maintained res contract](res-contract.md)
 and [build/cache discipline](../SKILL.md#build-discipline); observations never supersede their scope or authorization rules.
 
-The T88 v1.2 installation has ONE `heavy-build` slot and TWO lanes. Reviewed v1.3 adds `heavy-lane-3`, admitted
-only at load1m <=8 AND available memory >=32 GiB, so capacity floats 2-3 with load. This checkout is not a live
-rollout; the owner must switch/register it. `heavy-check` appends `lane3=OPEN|CLOSED` without changing prior fields;
-the sampler persists it verbatim (old formats have null). OPEN is gate eligibility, not a free resource. Lane-3
-holders count in the unchanged min(20, 12 + 8 * other lanes) normal gate; normal memory stays >=16 GiB.
-Full iOS/Android SDK + host package
-work holds the slot and a lane throughout preflight/staging/build/acceptance. SG packaging, sustained native compilation
-and long multiprocess focused tests need a lane only. Host unit tests without a full native build, single-TU compilation,
-docs/analysis and device-only work are exempt. Full builds acquire slot plus a free admitted lane together through
-`take-build`/`wait-build`, holding neither while waiting. Other heavy work uses `wait-lane`; release owned holds
-in reverse on every exit. Use one watched long-lived wrapper with finite timeout, never a standalone shell PID.
+The main mini admits weighted compute claims using fresh measured five-minute load, available memory,
+disk and pressure, with FIFO and bounded bypass. Capacity is not a number of lanes. `res status` lists
+only active local claims and the live headroom gate. IDs such as `heavy-lane-N` are allocated on demand.
+Full iOS/Android SDK + host packaging acquires an atomic build/lane pair through `take-build`/`wait-build`,
+holding neither while waiting. SG packaging, sustained compiles and long multiprocess tests use `wait-lane`.
+Host unit tests without a full native build, single-TU compilation, docs/analysis and device-only work are exempt.
+Use one watched long-lived wrapper with finite timeout and return the exact IDs it acquired on every exit.
 
 **Scope is local heavy compute only.** PPE/staging/TCE/BITS/SCM deploys, remote/cloud pipelines, CI runs and
 explicit remote/CI procedural deploys are not heavy (`--env test` alone does not establish location): they never take the slot or a lane, never pass `--shared-lock`,
 and shared remote/CI entry scripts stay unthrottled. A local `res` lock or `verify-throttle` belongs in a local-only
 wrapper, never in the shared entry; `route.mjs --no-local-build` marks the remote case. Lock `--for` purposes are
 classified transiently into `deploy`/`build`/null for review; the raw purpose text is never persisted or printed.
-
-User approved **2-3 heavy lanes on 2026-11-13**; v1.3 implements the optional third `heavy-lane-3` in this repository
-(see Res Ownership), admitted only at load1m <=8 AND available memory >=32 GiB per take attempt and released like every
-lane. The normal v1.2 gates and single package slot stay unchanged.
-
-Sampler/review recognize lane 3 only if present in registry/lease/status/journal/wait data; absence on v1.2
-is not incomplete. `thirdLaneOnly` identifies observations whose only physical capacity is the optional lane,
-excluding them from normal 12/20/16 tuning comparisons. A recorded controller `lane3=CLOSED` means that extra
-capacity is unavailable; old observations with no lane-3 verdict describe physical capacity only, never permission.
 
 ## Res Ownership
 
@@ -353,8 +340,7 @@ Lease Observations (BC-161), for fields, exit codes, bounded snapshots and probe
 
 Since **2026-11-13**, the routing/global-rules owner maintains the **whole res tool**, handed over by
 vesdk-mainline: iphone11/iphone8/s21 device holds, checkouts, take/return/extend/add/note/log, heavy-build,
-heavy-lane-* and heavy-check. This repository is the source of truth: `scripts/res/res` (Bash), tests and
-owner installer under `scripts/res/`, maintained contract [res-contract.md](res-contract.md). Projects own
+heavy-lane-* and heavy-check. This repository is the source of truth: `scripts/res/res` (Bash), tests under `scripts/res/`, maintained contract [res-contract.md](res-contract.md). Projects own
 their caller wrappers/PID/order/budget, not a second lock/controller. Device policies and existing state stay intact.
 
 The registered shared test phones **iphone8, iphone11 and s21** are authorized for our own app tests. While holding
@@ -395,66 +381,31 @@ After the switch, `_shared/res` remains the public CLI symlink but points to thi
 Do not change hard-coded caller paths, use private locks, migrate live state, or merge over the old installed
 target before backup. Use a durable reviewed checkout, not an ephemeral job tree. Installation is never automatic.
 
-Owner commands from that checkout (workers must NOT run these against live state):
+### Owner-only cleanup of old main-mini registry rows
+
+After installing the reviewed controller, coordinate quiescence with local allocators and other
+registry writers. Run these commands from the durable checkout; workers do not run them against live state:
 
 ```bash
-bash scripts/res/install.sh
-# The installer backs up code/registry and publishes the reviewed lane-3 row itself.
-# Install the maintained notes text:
-cp scripts/res/notes/heavy-build.md "$HOME/.claude/orchestrator/_shared/notes/heavy-build.md"
+registry="$HOME/.claude/orchestrator/_shared/resources.tsv"
+python3 -B scripts/local-host-migrate.py --registry "$registry" --prune-legacy-lanes
+python3 -B scripts/local-host-migrate.py --registry "$registry" --prune-legacy-lanes --apply
+"$HOME/.claude/orchestrator/_shared/res" status local
 ```
 
-The installer runs the full suites, backs up the current target AND `resources.tsv`, stages the reviewed lane-3
-row (idempotent, rejecting duplicate/conflicting registrations), and atomically publishes each entry. It replaces
-the code symlink via `ln -sfn` to a temporary name then `mv -f`, BEFORE the registry rename so old code cannot
-admit an ungated lane 3. Both entries are published before it returns; no separate manual registration step.
-They are not one filesystem transaction: the owner keeps callers quiescent throughout, and a failed publication
-automatically restores the registry before old code. The wrapper's missing-lane fallback also covers legacy installs.
-It checks held `locks/heavy-*.d` and any argv containing a res path/basename followed by `wait`, `wait-build` or `wait-lane`, including
-env/nohup/quoted-shell wrappers, twice (before and after tests), refuses unreadable process data, and prints a
-quoted rollback command restoring the registry atomically BEFORE the code backup:
+Apply requires `dynamic-local` already enabled. It refuses while any of the three old IDs has a hold
+(including stale, pending and weighted holds), or while a local allocator is active. It writes and verifies
+an exact `resources.tsv.pre-local-lane-prune` backup, atomically publishes only the row removals, then reads
+back the result. Repeat apply is a no-op after success. The `heavy-build` host row, settings, locks and journal
+are preserved. An ID used after migration still works with `holder`, `bind` and `return`; it is not a registry slot.
 
-```bash
-cp -p "<printed-backup>/resources.tsv" "$HOME/.claude/orchestrator/_shared/.resources-rollback" &&
-mv -f "$HOME/.claude/orchestrator/_shared/.resources-rollback" "$HOME/.claude/orchestrator/_shared/resources.tsv" &&
-ln -sfn "<printed-backup>/res" "$HOME/.claude/orchestrator/_shared/.res-rollback" &&
-mv -f "$HOME/.claude/orchestrator/_shared/.res-rollback" "$HOME/.claude/orchestrator/_shared/res"
-```
+Back up the installed `notes/heavy-build.md` separately before replacing it with [the maintained notes](../scripts/res/notes/heavy-build.md).
+Do not restore the registry wholesale after unrelated changes: compare the exact backup to the current
+registry under quiescence and reinsert only the removed rows if an owner-approved rollback requires them.
 
-The owner coordinates idle callers throughout; the checks are not a global admission pause. `--force` explicitly
-overrides held-lock/waiter refusal, never permits killing others. Missing `ps` access still blocks. Back up notes
-before their separate reviewed installation; restore those notes under quiescence before running the printed
-registry/code rollback. Never switch back to v1.2 while a lane-3 row is registered.
-`RES_INSTALL_DIR` is only an isolated installer-test override, not an alternate production lock backend.
-The reviewed registry row is in `scripts/res/resources-lane3.tsv` (literal TAB-separated, five columns):
+Keep public `_shared/res` caller paths and overrides. A same-task successor verifies the predecessor's
+project/task/host and that owned work is gone before returning old IDs and acquiring new ones.
 
-```text
-heavy-lane-3\tslot\topen\t-\tConditional heavy task lane 3: load1m <= 8 and memorystatus available memory >= 32 GiB at take time
-```
-
-Here `\t` denotes TAB. Install the complete maintained take-time text from `scripts/res/notes/heavy-build.md`,
-not a delivery report: full-package slot plus lane, strict lane-3 gate, unchanged normal gate, wrapper PID,
-finite waits/backoff, reverse release on every exit, STALE >600s, memory basis and unchanged build budgets.
-
-v1.4 caller migration after the reviewed owner switch: the maintained `scripts/heavy-build.sh` already uses
-`wait-build`. Projects owning env full-package verify/build wrappers (`VESDK_RES_BIN`) and video-agent-kit
-full verify wrappers (`VAK_VERIFY_RES`) should replace separate slot-then-fixed-lane waits with
-`take-build`/`wait-build`; SG packaging and heavy focused-test wrappers should use `wait-lane` instead of
-hard-coded lanes. These caller families are identified by the ownership handover and the contract's public-entry
-compatibility notes; their source files live in the owning projects and are outside this edit-only worktree.
-The reported lynx-view T87 caller must re-invoke its build through the updated wrapper; other waiters still
-running old code need owner-coordinated re-invocation. Keep the public `_shared/res` path and existing overrides.
-Do not take a heavy lock in one worker tool call and build in another: use ONE long-lived wrapper process,
-or the long-lived build PID itself. Add a parent watch (`heavy-build.sh --watch-pid`) when worker death can
-outlive the command. A quota/account successor verifies the predecessor's project/task/local STALE PID,
-returns its lane then slot, then re-takes with its own holder; do not adopt the old metadata.
-
-Known pitfalls: old Bash waiters keep old code until re-invoked; macOS availability is memorystatus percent * RAM,
-not page/swap diagnostics (pages fallback only when the sysctl is explicitly missing). Bad metrics fail closed.
-STALE means local dead PID; wait/wait-build/wait-lane alone can reclaim heavy holds at age **>600 seconds**, and lane 3 also needs its
-strict gate OPEN. PID reuse/legacy/remote metadata stay conservative. Same-by take never refreshes PID/start;
-lane-3 re-take of an existing same-holder hold returns 0 even when its gate is CLOSED, without acquiring anew.
-Normal take for old lanes still needs caller heavy-check; new lane-3 acquisitions enforce the stricter gate.
 
 `node scripts/res/test/run.mjs` runs the 644 imported assertions plus lane-3/install/parser/compatibility tests
 inside temporary HOME/state/fixture directories. No live take/return, device probe or credential read. Default PID
@@ -582,11 +533,11 @@ lock or `verify-throttle`. Both are advisory: never reclaim a lock, kill a proce
 the brief/wrapper with the owner.
 
 `utilisation` includes CPU hours idle >50% with explicitly ready tasks, authoritative combined-gate hours, memory
-mean/min/max available GiB and pressure hours, per-lane/aggregate occupancy, queue wall-hours and task-hours,
-and top correlated causes (no ready tasks / user / lock gate / quota / ready but undispatched). Every metric carries
-its own observed coverage and no coverage is UNKNOWN, not zero. Lane occupancy divides HELD lane-time by observed
-provisioned lane-time; lane-3 presence is not evidence that its take gate was open. Queue task-hours count multiple
-waiting tasks, unlike wall-hours. Causes are diagnostic ledger hints, not proven causal explanations.
+mean/min/max available GiB and pressure hours, observed local claim-hours, queue wall-hours and task-hours,
+and top correlated causes (no ready tasks / user / admission gate / quota / ready but undispatched).
+Every metric carries its own observed coverage; no coverage is UNKNOWN, not zero. Numbered lease IDs
+have no fixed capacity denominator. Queue task-hours count multiple waiting tasks, unlike wall-hours.
+Causes are diagnostic ledger hints, not proven causal explanations.
 `resource-review.mjs` joins default resource logs with quota history; `review-data.mjs` exposes the same utilisation
 section in JSON and a three-line text summary. Synthetic `--input`/`--stdin` reports do not implicitly read host quota.
 Unused TTADK **tokens** and TRAE per-model high-priority **units** require observed daily rollovers and a last reading
@@ -601,15 +552,11 @@ reported, never automatically deleted. Only the orchestrator may inspect/remove 
 no writer is running. stderr and nightly reports are not auto-pruned by this feature.
 
 `references/nightly-review.md`'s Machine resources step consumes the report, sends each project its concrete cases,
-and tunes only within dated user-approved bounds. `scripts/resource-policy.json` records load 12 (empty) / 20 (one other heavy task) / memory 16 GiB /
-one package slot / two normal lanes plus conditional lane 3 (approved capacity 2-3) with **null load/memory tuning bounds**: the fixed value 20 is approved, not a range for further tuning. No autonomous
-range is invented. Thin evidence or any unapproved/out-of-range change goes to a Chinese decision card. The shared
-controller's owner implements/acknowledges any further enforcement change; observation policy alone cannot apply it.
-The new utilisation approval is separately recorded: lanes may float in **[2,3]**, but the brief gives only fixed
-idle-hint 6/50/3/60, lane-3 8/32 and TTADK expiry 4h/70% values, not numeric threshold tuning bounds. Use those
-approved values; ask a Chinese card before changing them. Do not reinterpret the range as permission to tune 12/20/16.
+and proposes tuning only within dated user-approved bounds. No main-mini numeric admission changes are
+approved here. Treat the old load/memory estimator as historical telemetry, not a tuning range for weighted
+admission. Only the controller owner can make an approved enforcement change.
 
-`tuning.direction` reports possibly-too-strict (observed wait for a free resource under a closed gate, >=60% idle,
+For historical legacy samples, `tuning.direction` reports possibly-too-strict (observed wait for a free resource under a closed gate, >=60% idle,
 normal pressure, no swap growth), possibly-too-loose (matching-holder build under an open gate, sustained pressure
 and >1 GiB swap growth), conflicting, or insufficient-evidence. These are correlations, not causation or optimal settings.
 Bypasses/fan-out/JVM/cache problems must be investigated first. Automatic eligibility requires three full UTC days
@@ -809,11 +756,9 @@ The wrapper accepts `HEAVY_BUILD_PROFILE`, `HEAVY_BUILD_CORES`, `HEAVY_BUILD_MEM
 Acquired IDs are opaque: resolve them with `res slot-host <id>`, inspect
 `res pool-capacity local|local-light|mini2`, and return the exact acquired pair through
 `res return-build --by <holder> --pid <wrapper-pid>`. Mini2 uses `wait-pool mini2`
-with `--profile heavy|light` and explicit core/memory/disk weights. Legacy named takes
-and `HEAVY_BUILD_LANE` pins still work, but close dynamic admission machine-wide while
-held; neither grants a lock. Unmigrated default gates remain
-min(20, 12 + 8 * other lanes), available memory >=16 GiB; lane 3 only after a reviewed switch, at
-load1m <=8 AND memory >=32 GiB. UNKNOWN blocks; captured controller verdicts govern rounded readings.
+with `--profile heavy|light` and explicit core/memory/disk weights. A pin selects an ID, not capacity:
+named takes and `HEAVY_BUILD_LANE` use the same weighted gate. Old unweighted holds, if any, must drain.
+Unknown or stale measurements close admission; the live controller verdict governs.
 
 Set `HEAVY_BUILD_LOG` to a fresh absolute `.log`, `.txt` or `.out` path when the wrapper should retain
 combined build output. After the command and log writer close, the wrapper atomically masks credential-like

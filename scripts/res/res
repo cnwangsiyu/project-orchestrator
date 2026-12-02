@@ -679,6 +679,11 @@ def guard_waiters(root, id, row):
     return waiters
 
 
+def local_status_row(id, rows):
+    return bool(re.fullmatch(r'heavy-(?:build(?:-[1-9][0-9]*)?|lane-[1-9][0-9]*)', id)
+                and 'dynamic-local' in rows.get('heavy-build', ['', '', '', ''])[3].split())
+
+
 def observation_main(root, action, id, by=''):
     rows = {}
     with open(os.path.join(root, 'resources.tsv')) as stream:
@@ -713,7 +718,7 @@ def observation_main(root, action, id, by=''):
         return
     print('%-16s %-9s %-9s %-12s %-34s %s' % ('ID', 'KIND', 'POLICY', 'LINK', 'HOLDER', 'SINCE \u2192 UNTIL / PURPOSE'))
     for name, row in rows.items():
-        if id and name != id: continue
+        if id and name != id or not id and local_status_row(name, rows): continue
         value = read_hold(os.path.join(root, 'locks', name + '.d'))
         if name == 'heavy-build' and not value:
             value = next((v for n in ('heavy-build-2', 'heavy-build-3') if (v := read_hold(os.path.join(root, 'locks', n + '.d')))), {})
@@ -791,6 +796,16 @@ local_controller() {
   if [ "${LOCAL_EXEC_CHILD:-0}" = 1 ]; then exec "$RES_PYTHON" -B "$resolved" "$@"; fi
   "$RES_PYTHON" -B "$resolved" "$@"
 }
+local_registry_dynamic() {
+  local id kind policy device description
+  [ -r "$REG" ] || return 1
+  while IFS=$'\t' read -r id kind policy device description || [ -n "$id" ]; do
+    [ "$id" = heavy-build ] || continue
+    [[ "$description" =~ (^|[[:space:]])dynamic-local([[:space:]]|$) ]]
+    return
+  done <"$REG"
+  return 1
+}
 local_mode=0
 case "${1:-}:${2:-}" in
   slot-host:heavy-build*|slot-host:heavy-lane-*|pool-capacity:local|pool-capacity:local-light|pool-capacity:local-build|pool-capacity:heavy-build|pool-capacity:heavy-lane|status:local)
@@ -804,8 +819,7 @@ case "${1:-}:${2:-}" in
   status:heavy-build*|status:heavy-lane-*)
     local_controller enabled && local_mode=1 ;;
 esac
-if [ "$local_mode" = 0 ] && [ "$allocator_kind" = local ] && [ -f "$REG" ] &&
-   awk -F '\t' '$1=="heavy-build" && $5 ~ /(^|[[:space:]])dynamic-local([[:space:]]|$)/ {found=1} END {exit !found}' "$REG"; then
+if [ "$local_mode" = 0 ] && [ "$allocator_kind" = local ] && local_registry_dynamic; then
   echo 'res: dynamic local controller unavailable; refusing legacy admission' >&2
   exit 2
 fi
@@ -878,14 +892,14 @@ res pool-capacity local|local-light|mini2   JSON measured headroom and declared 
                                       mini2 claims: wait-pool mini2 [--profile heavy|light] [--cores N] [--mem-gib GiB] [--disk-gib GiB]
                                       claims keep their declared reservation for life; acquired IDs are opaque
                                       slot-host also resolves local/mini2 IDs; return the exact acquired IDs
-                                      the first three weighted local lane leases reuse heavy-lane-1..3;
-                                      the first build pair shows as heavy-build plus a lane
-                                      a familiar ID does not imply a legacy hold: res pool-capacity local
+                                      local IDs are generated on demand; their suffixes do not count capacity
+                                      res status local lists active claims and the live headroom gate
+                                      res pool-capacity local
                                       shows gate=headroom with non-null reserved for open weighted admission,
                                       versus gate=legacy-or-incomplete-hold for legacy/incomplete holds
-                                      legacy res take heavy-lane-N / HEAVY_BUILD_LANE still work,
-                                      but named legacy takes close dynamic admission machine-wide while held
-res heavy-check [--pid <pid>]         print lane-aware load limit and available memory; 5 if overloaded
+                                      named local takes and HEAVY_BUILD_LANE pins use the same weighted gate;
+                                      an old unweighted hold closes admission until returned
+res heavy-check [--pid <pid>]         print local admission verdict; 5 if closed
 res extend <id> --by <session> --until <when>
 res return <id> --by <session> [--note "<text>"]
 res return <id> --by <session> --force --note "<why>"   reclaim a hold whose holder is gone
@@ -1213,13 +1227,8 @@ legacy_heavy_check() {
 }
 
 cmd_heavy_check() {
-  local legacy_rc=0 dynamic_rc=0
-  legacy_heavy_check "$@" || legacy_rc=$?
-  if local_controller enabled; then
-    local_controller heavy-check || dynamic_rc=$?
-  fi
-  [ "$legacy_rc" -eq 0 ] || return "$legacy_rc"
-  return "$dynamic_rc"
+  if local_registry_dynamic || local_controller enabled; then local_controller heavy-check "$@"
+  else legacy_heavy_check "$@"; fi
 }
 
 # Use the unrounded controller verdict, never the rounded load/avail display.
@@ -2706,10 +2715,7 @@ def print_build_capacity():
     if request and not request.startswith('heavy-'): return
     with open(os.path.join(root,'resources.tsv')) as stream:
         migrated_local=any(line.startswith('heavy-build\t') and 'dynamic-local' in line.split() for line in stream)
-    if migrated_local:
-        result=subprocess.run([os.environ['RES_SELF_COMMAND'],'status','local','--json'],capture_output=True,text=True,timeout=15)
-        print('\nLocal capacity: ' + (result.stdout.strip() if result.returncode==0 else 'closed: local capacity probe unavailable'))
-        return
+    if migrated_local: return  # The local controller prints the claims and their live gate.
     count = sum(os.path.isdir(os.path.join(locks, name + '.d')) for name in ('heavy-build', 'heavy-build-2', 'heavy-build-3'))
     config = globals().get('status_machine_config') or machine_helpers['machine_config'](root, readonly=bool(os.environ.get('RES_QUERY_SCRATCH')))
     limit = config['heavy']['BUILD_MAX_CONCURRENCY']
@@ -3455,6 +3461,7 @@ try:
         print('%-16s %-9s %-9s %-12s %-34s %s' % ('ID', 'KIND', 'POLICY', 'LINK', 'HOLDER', 'SINCE → UNTIL / PURPOSE'))
         warn_short_pid = False
         for id, (kind, policy, device, description) in rows.items():
+            if not request and observation_namespace['local_status_row'](id, rows): continue
             if request and id != request and not (host_rows and request in ('devbox-cn','devbox-cn-light') and (id in dynamic_ids or id.startswith('devbox-host-'))): continue
             if id == 'heavy-build':
                 build_values = [info(os.path.join(locks, name + '.d')) for name in ('heavy-build', 'heavy-build-2', 'heavy-build-3')]
@@ -4552,7 +4559,12 @@ cmd_device_app() {
 cmd_log() { [ -f "$LOG" ] && tail -n "${1:-20}" "$LOG" || true; }
 
 case "${1:-}" in
-  status) shift; cmd_status "$@"; if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
+  status)
+    shift; cmd_status "$@"
+    if [ "$#" -eq 0 ] && local_registry_dynamic; then
+      local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
+    fi
+    if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
   place-hint) shift; python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from placement import local_hint, mini; local_hint(mini.root_dir(), *sys.argv[2:])' "$(dirname "$(realpath "$RES_SELF_COMMAND")")" "$@" ;;
   place|claim-any) exec python3 -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/placement.py" "$@" ;;
   place-devboxes)

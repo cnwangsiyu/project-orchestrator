@@ -14,20 +14,23 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
   const registryRows = registryText.split('\n').filter(l => l.trim() && !l.startsWith('#')).map(l => l.split('\t'));
   if (registryRows.some(r => r.length < 4 || !r[0] || !r[1]) || new Set(registryRows.map(r => r[0])).size !== registryRows.length) return null;
   const registry = new Map(registryRows.map(r => [r[0], r[1]]));
-  const active = new Map(), occupied = new Map([...registry.keys()].map(id => [id, 0])), projects = new Map(), pending = new Map(), waits = new Map();
-  let invalidLines = 0;
+  const dynamicLocal = registryRows.some(row => row[0] === 'heavy-build' && row[4]?.split(/\s+/).includes('dynamic-local'));
+  const localId = (id) => /^heavy-(?:build(?:-[1-9][0-9]*)?|lane-[1-9][0-9]*)$/.test(id);
+  const active = new Map(), occupied = new Map([...registry.keys()].filter(id => !dynamicLocal || !localId(id)).map(id => [id, 0])), projects = new Map(), pending = new Map(), waits = new Map();
+  let invalidLines = 0, localClaimMinutes = 0;
   const rows = logText.split('\n').filter(l => l.trim() && !l.startsWith('#')).flatMap(line => {
-    const [time, event, resource, holder] = line.split('\t');
+    const [time, event, resource, holder, detail] = line.split('\t');
     // res timestamps without an offset are in the collector machine's local timezone.
     const t = Date.parse(time?.replace(' ', 'T'));
     if (!finite(t) || !event || !resource || holder == null) { invalidLines++; return []; }
-    return t <= now ? [{ t, event, resource, holder }] : [];
+    return t <= now ? [{ t, event, resource, holder, weighted: /^profile=(?:heavy|medium|light)$/.test(detail ?? '') }] : [];
   }).sort((a, b) => a.t - b.t);
   const close = (id, end) => {
     const hold = active.get(id); if (!hold) return;
     const ms = Math.max(0, end - Math.max(hold.t, since));
-    occupied.set(id, (occupied.get(id) ?? 0) + ms);
-    if (/^heavy-lane-[0-9]+$/.test(id)) projects.set(hold.project, (projects.get(hold.project) ?? 0) + ms);
+    if (!dynamicLocal || !localId(id)) occupied.set(id, (occupied.get(id) ?? 0) + ms);
+    if (hold.weighted) localClaimMinutes += ms / 60000;
+    if (hold.weighted || /^heavy-lane-[0-9]+$/.test(id)) projects.set(hold.project, (projects.get(hold.project) ?? 0) + ms);
     active.delete(id);
   };
   for (const r of rows) {
@@ -35,8 +38,8 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
     const by = identity?.[1] ?? r.holder, project = identity?.[2] ?? 'UNKNOWN';
     if (r.event === 'take') {
       if (active.get(r.resource)?.by === by) continue;
-      close(r.resource, r.t); active.set(r.resource, { t: r.t, by, project });
-      if (!occupied.has(r.resource)) occupied.set(r.resource, 0);
+      close(r.resource, r.t); active.set(r.resource, { t: r.t, by, project, weighted: r.weighted && localId(r.resource) });
+      if ((!dynamicLocal || !localId(r.resource)) && !occupied.has(r.resource)) occupied.set(r.resource, 0);
     } else if (r.event === 'return' || r.event === 'reclaim' || r.event === 'rollback') {
       if (r.event !== 'return' || active.get(r.resource)?.by === by) close(r.resource, r.t);
     }
@@ -58,7 +61,7 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
     return [id, { count: minutes.length, p90Minutes: minutes.length ? minutes[Math.ceil(minutes.length * .9) - 1] : 0 }];
   }));
   const heavyPool = [...registry].filter(([id, kind]) => kind === 'remote' && /^devbox-cn-[0-9]+$/.test(id)).map(([id]) => id);
-  return { since, until: now, invalidLines,
+  return { since, until: now, invalidLines, localClaimMinutes,
     occupancy: Object.fromEntries([...occupied].map(([id, ms]) => [id, { occupiedMinutes: ms / 60000, occupancyPct: ms / span * 100 }])),
     queues: queue, devboxHeavyPool: { ids: heavyPool, occupancyPct: heavyPool.length ? heavyPool.reduce((n, id) => n + (occupied.get(id) ?? 0), 0) / (span * heavyPool.length) * 100 : null },
     topMiniProjects: [...projects].filter(([, ms]) => ms > 0).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([project, ms]) => ({ project, occupiedMinutes: ms / 60000 })) };
@@ -126,7 +129,7 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
     ['resource-memory-mean-gib', u?.memory?.meanAvailableGiB, 'memory.meanAvailableGiB'],
     ['resource-memory-min-gib', u?.memory?.minAvailableGiB, 'memory.minAvailableGiB'],
     ['resource-pressure-hours', u?.memory?.pressureHours, 'memory.pressureHours'],
-    ['resource-lane-occupancy-pct', u?.heavyLanes?.occupancyPct, 'heavyLanes.occupancyPct'],
+    ['resource-local-claim-hours', u?.localClaims?.claimHours, 'localClaims.claimHours'],
     ['resource-queue-hours', u?.queue?.hours, 'queue.hours'],
     ['ttadk-unused-reset-tokens', u?.quota?.ttadk?.tokensUnusedAtReset, 'quota.ttadk.tokensUnusedAtReset']])
     add(id, value ?? null, null, 'resources', `utilisation.${field}`);
@@ -148,11 +151,11 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
     const top = resourceHistory.topMiniProjects;
     const recommendation = 'Move portable (non-macOS) build/test/render steps to res wait-pool devbox-cn; remote steps take no mini locks or heavy-check. Keep macOS-only steps local.';
     const finding = { id: 'lane-devbox-imbalance', class: 'lane-devbox-imbalance', scriptOnly: true,
-      value: `mini lane wait p90 ${round(laneP90)} min; devbox heavy-pool occupancy ${round(devboxPct)}%; top mini holders: ${top.map(p => `${p.project} (${round(p.occupiedMinutes)} lane-min)`).join(', ') || 'UNKNOWN'}; ${recommendation}`,
+      value: `mini lane wait p90 ${round(laneP90)} min; devbox heavy-pool occupancy ${round(devboxPct)}%; top mini holders: ${top.map(p => `${p.project} (${round(p.occupiedMinutes)} claim-min)`).join(', ') || 'UNKNOWN'}; ${recommendation}`,
       threshold: `p90 > ${config.laneWaitP90MinutesMax ?? 15} min AND occupancy < ${config.devboxIdlePctMin ?? 50}%`, comparison: 'combined', status: 'FINDING',
       laneWaitP90Minutes: laneP90, devboxOccupancyPct: devboxPct,
       evidence: [pointer('resourceLog', 'queues.heavy-lane-any'), pointer('resourceLog', 'topMiniProjects'), pointer('resourceRegistry', 'devboxHeavyPool')], recommendation,
-      items: top.map(p => ({ name: `${p.project} (${round(p.occupiedMinutes)} lane-min)`, project: p.project, owner: ownerFor(p.project) })) };
+      items: top.map(p => ({ name: `${p.project} (${round(p.occupiedMinutes)} claim-min)`, project: p.project, owner: ownerFor(p.project) })) };
     findings.push(finding); metrics.push(finding);
   }
   const accounts = review?.companyHealth;

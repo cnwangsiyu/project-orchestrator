@@ -157,7 +157,7 @@ against live state.
    registry, machine config and affected source revision through the owner's
    existing install backup procedure. No credential/session directories belong
    in that backup.
-4. From the durable checkout run `bash scripts/res/install.sh` without `--force`.
+4. At the time, the owner used the now-retired fixed-lane installer. Do not use this rollout procedure on the current weighted controller.
    Retain its printed backup path and exact rollback command. Publish digest
    `2026-11-18.16` and have active callers re-invoke their waiters. Runner/input
    changes travel through the same integrated source revision; no separate

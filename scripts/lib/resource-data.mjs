@@ -32,22 +32,23 @@ export function classifyPurpose(text) {
   return DEPLOY_PURPOSE.test(s) ? 'deploy' : LOCAL_BUILD_PURPOSE.test(s) ? 'build' : null;
 }
 export function readLeases(shared = SHARED) {
-  const held = [], errors = []; let registered = [];
+  const held = [], errors = []; let registered = [], dynamic = false;
   try {
-    const resources = new Map(smallText(path.join(shared, 'resources.tsv')).split('\n').filter((s) => s.trim() && !s.startsWith('#')).map((s) => { const a = s.split('\t'); if (a.length < 4) throw Error('invalid resource registry'); return [a[0], a[1]]; }));
+    const resources = new Map(smallText(path.join(shared, 'resources.tsv')).split('\n').filter((s) => s.trim() && !s.startsWith('#')).map((s) => { const a = s.split('\t'); if (a.length < 4) throw Error('invalid resource registry'); return [a[0], a.slice(1)]; }));
+    dynamic = resources.get('heavy-build')?.[3]?.split(/\s+/).includes('dynamic-local') ?? false;
     registered = [...resources.keys()].map(safeId).filter(Boolean);
     for (const name of fs.readdirSync(path.join(shared, 'locks')).filter((s) => s.endsWith('.d'))) {
       const id = safeId(name.slice(0, -2)); if (!id) throw Error('invalid resource lock id');
       const data = Object.fromEntries(smallText(path.join(shared, 'locks', name, 'info'), 16384).split('\n').filter((s) => s.includes('\t')).map((s) => { const i = s.indexOf('\t'); return [s.slice(0, i), s.slice(i + 1)]; }));
-      held.push({ id, kind: resources.get(id) ?? 'unknown', holder: safeHolder(data.by), project: safeId(data.project), task: safeId(data.task),
+      held.push({ id, kind: resources.get(id)?.[0] ?? 'unknown', pairedLane: /^heavy-build(?:-\d+)?$/.test(data.ownerId ?? '') && data.ownerId !== id, profile: /^(?:heavy|medium|light)$/.test(data.profile ?? '') ? data.profile : null, holder: safeHolder(data.by), project: safeId(data.project), task: safeId(data.task),
         // Advisory only: classify the transient purpose here and keep the enum, so raw --for text never reaches reports.
-        purposeClass: classifyPurpose(data.for),
+        purposeClass: classifyPurpose(data.for ?? data.purpose),
         pid: /^[1-9]\d*$/.test(data.pid ?? '') && Number.isSafeInteger(Number(data.pid)) ? Number(data.pid) : null,
-        host: safeId(data.host), startMs: /^\d+$/.test(data.start ?? '') && Number.isSafeInteger(Number(data.start) * 1000) && Number(data.start) > 0 ? Number(data.start) * 1000 : null,
+        host: safeId(data.host), startMs: /^\d+(?:\.\d+)?$/.test(data.start ?? '') && Number.isSafeInteger(Math.floor(Number(data.start) * 1000)) && Number(data.start) > 0 ? Math.floor(Number(data.start) * 1000) : null,
         since: /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(data.since ?? '') ? data.since : null });
     }
   } catch (e) { errors.push(`lease metadata: ${e.code ?? e.message}; unknown, not FREE`); }
-  return { held, registered, complete: errors.length === 0, errors };
+  return { held, registered, dynamic, complete: errors.length === 0, errors };
 }
 export function category(cmd = '') {
   const exe = commandName(cmd), lower = cmd.toLowerCase();

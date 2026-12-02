@@ -296,11 +296,12 @@ for (const command of ['res take-build|wait-build', 'res wait-lane', 'res return
   'res pool-capacity local|local-light|mini2', '--profile heavy|medium|light',
   '--cores N --mem-gib GiB --disk-gib GiB', 'derived from hardware',
   'declared reservation for life', 'acquired IDs are opaque', 'slot-host also resolves local/mini2 IDs',
-  'named legacy takes close dynamic admission machine-wide while held', 'res device-app check',
+  'an old unweighted hold closes admission until returned', 'res device-app check',
   'res device-app claim', 'res device-app list']) ok(currentHelp.includes(command));
 // Normalize the added pool block and declared-input admission options; retain
 // the byte-for-byte baseline check for the remaining commands and diagnostics.
 const withoutPoolHelp = text => text.replace(/^res wait-pool[\s\S]*?(?=^res heavy-check)/m, '')
+  .replace('print local admission verdict; 5 if closed', 'print lane-aware load limit and available memory; 5 if overloaded')
   .replace(/^res audit[^\n]*\n/m, '')
   .replace(/^res holder[^\n]*\n/m, '')
   .replace(/^(?:res device-app[^\n]*\n){3}/m, '')
@@ -358,81 +359,5 @@ const sampled = await collect({ leases: { complete: true, held: [], registered: 
   probe: async (label) => label === 'heavy-check' ? sampleText : '' });
 eq(sampled.heavyGate.lane3, 'OPEN'); eq(sampled.heavyLocks.lane3, 'OPEN');
 
-// Owner installer exercised only against fake shared state; tests are stubbed here.
-const installState = path.join(root, 'install-state'), installBin = path.join(root, 'install-bin');
-fs.mkdirSync(path.join(installState, 'locks'), { recursive: true }); fs.mkdirSync(installBin);
-fs.symlinkSync(baseline, path.join(installState, 'res'));
-const installRegistry = path.join(installState, 'resources.tsv');
-fs.writeFileSync(installRegistry, legacyRegistry, { mode: 0o640 });
-fs.writeFileSync(path.join(installState, 'log.tsv'), 'unchanged journal\n');
-fs.writeFileSync(path.join(installBin, 'node'), `#!/bin/sh
-if [ -n "\${INSTALL_TEST_PS_AFTER:-}" ]; then printf '%s\\n' "$INSTALL_TEST_PS_AFTER" >"$FIXTURE_DIR/install-ps-after"; fi
-exit "\${INSTALL_TEST_EXIT:-0}"
-`, { mode: 0o755 });
-fs.writeFileSync(path.join(installBin, 'ps'), `#!/bin/sh
-if [ -f "$FIXTURE_DIR/install-ps-after" ]; then cat "$FIXTURE_DIR/install-ps-after";
-else printf '%s\\n' "\${INSTALL_TEST_PS:-1 /bin/launchd}"; fi
-exit "\${INSTALL_PS_EXIT:-0}"
-`, { mode: 0o755 });
-fs.writeFileSync(path.join(installBin, 'mv'), `#!/bin/bash
-if [[ "$*" = *'.resources-switch.'* ]] && [ "\${INSTALL_FAIL_REGISTRY:-0}" = 1 ] && [ ! -f "$FIXTURE_DIR/install-mv-failed" ]; then
-  readlink "$RES_INSTALL_DIR/res" >"$FIXTURE_DIR/install-code-at-registry-publish"
-  touch "$FIXTURE_DIR/install-mv-failed"
-  exit 1
-fi
-exec /bin/mv "$@"
-`, { mode: 0o755 });
-const install = (args = [], extra = {}) => {
-  const r = spawnSync('/bin/bash', [path.join(base, '../install.sh'), ...args], { env: { ...env,
-    PATH: `${installBin}:${env.PATH}`, RES_INSTALL_DIR: installState, ...extra }, encoding: 'utf8', timeout: PROBE_DEADLINE_MS });
-  return { code: r.status, text: `${r.stdout}${r.stderr}` };
-};
-fs.mkdirSync(path.join(installState, 'locks/heavy-lane-3.d'));
-eq(install().code, 2); eq(fs.readlinkSync(path.join(installState, 'res')), baseline);
-fs.rmdirSync(path.join(installState, 'locks/heavy-lane-3.d'));
-eq(install([], { INSTALL_TEST_PS: '123 /bin/bash /scratch/res wait iphone11 --timeout 1' }).code, 2);
-for (const argv of ['env FOO=bar /scratch/res wait iphone11', 'nohup res wait heavy-build',
-  "zsh -c '/scratch/res wait heavy-lane-3'", 'zsh -c \'exec env FOO=bar "/scratch/res" wait heavy-build\'',
-  '/safe/project/scripts/res/res wait heavy-build', 'nohup res wait-build --timeout 1',
-  'env FOO=bar /scratch/res wait-lane --timeout 1',
-  'env FOO=bar /scratch/res wait-pool devbox-cn --timeout 1'])
-  eq(install([], { INSTALL_TEST_PS: `123 ${argv}` }).code, 2, argv);
-eq(install([], { INSTALL_PS_EXIT: '1' }).code, 2);
-eq(install([], { INSTALL_TEST_EXIT: '1' }).code, 1);
-eq(install([], { INSTALL_TEST_PS_AFTER: '123 nohup /scratch/res wait heavy-build' }).code, 2);
-fs.unlinkSync(path.join(root, 'install-ps-after'));
-eq(fs.readlinkSync(path.join(installState, 'res')), baseline);
-eq(fs.readFileSync(installRegistry, 'utf8'), legacyRegistry);
-eq(install([], { INSTALL_FAIL_REGISTRY: '1' }).code, 1);
-eq(fs.readFileSync(path.join(root, 'install-code-at-registry-publish'), 'utf8').trim(), res);
-eq(fs.readlinkSync(path.join(installState, 'res')), baseline);
-eq(fs.readFileSync(installRegistry, 'utf8'), legacyRegistry);
-const nonWaiters = '1 /bin/launchd\n123 /scratch/res status\n124 /scratch/res waiter\n125 /scratch/resource wait\n126 zsh -c "res heavy-check"';
-const switched = install([], { INSTALL_TEST_PS: nonWaiters }); eq(switched.code, 0); eq(fs.readlinkSync(path.join(installState, 'res')), res);
-const backup = path.basename(path.dirname(switched.text.match(/^Backup: (.+)$/m)[1]));
-eq(fs.readFileSync(path.join(installState, backup, 'res'), 'utf8'), fs.readFileSync(baseline, 'utf8'));
-eq(fs.readFileSync(path.join(installState, backup, 'resources.tsv'), 'utf8'), legacyRegistry);
-const installedRegistry = legacyRegistry + fs.readFileSync(path.join(base, '../resources-lane3.tsv'), 'utf8');
-eq(fs.readFileSync(installRegistry, 'utf8'), installedRegistry);
-eq(fs.statSync(installRegistry).mode & 0o777, 0o640);
-const registryInode = fs.statSync(installRegistry).ino;
-eq(install().code, 0); eq(fs.readFileSync(installRegistry, 'utf8'), installedRegistry);
-eq(fs.statSync(installRegistry).ino, registryInode);
-for (const badRow of [installedRegistry + fs.readFileSync(path.join(base, '../resources-lane3.tsv'), 'utf8'),
-  installedRegistry.replace('heavy-lane-3\tslot\topen', 'heavy-lane-3\tslot\tnever')]) {
-  fs.writeFileSync(installRegistry, badRow);
-  eq(install().code, 2); eq(fs.readFileSync(installRegistry, 'utf8'), badRow);
-  eq(fs.readlinkSync(path.join(installState, 'res')), res);
-}
-fs.writeFileSync(installRegistry, installedRegistry);
-ok(switched.text.includes('Rollback')); ok(switched.text.includes('ln -sfn'));
-const rollback = switched.text.split('\n').find((line) => line.startsWith('cp -p'));
-eq(spawnSync('/bin/bash', ['-c', rollback]).status, 0);
-eq(fs.readFileSync(path.join(installState, 'res'), 'utf8'), fs.readFileSync(baseline, 'utf8'));
-eq(fs.readFileSync(installRegistry, 'utf8'), legacyRegistry);
-eq(install(['--force'], { INSTALL_TEST_PS: '123 /scratch/res wait heavy-lane-3' }).code, 0);
-eq(fs.readFileSync(installRegistry, 'utf8'), installedRegistry);
-eq(fs.readFileSync(path.join(installState, 'log.tsv'), 'utf8'), 'unchanged journal\n');
-eq(fs.readdirSync(installState).filter((name) => name.startsWith('.res-') || name.startsWith('.resources-')).length, 0);
 eq(fs.readdirSync(path.join(state, 'locks')).length, 0);
 console.log(`ALL ${count} ASSERTIONS PASSED`);

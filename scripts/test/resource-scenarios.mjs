@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attribute, category, commandName, GIB, parseCpu, parseCwd, parsePs, parseSwap, parseVm, readJsonl, readRegistry } from '../lib/resource-data.mjs';
+import { parseHeavyCheck } from '../lib/resource-locks.mjs';
 import { appendSample, collect } from '../resource-sample.mjs';
 import { review, reviewRemoteEntryScripts } from '../resource-review.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), tmp = fs.mkdtempSync(path.join(base, '.resource-test-'));
@@ -65,7 +66,7 @@ try {
     const data = await collect({ registry, leases: { held: [], registered: ['heavy-build', 'heavy-lane-1', 'heavy-lane-2'], complete: true, errors: [] }, journal: { events: [], complete: true, errors: [] }, probe: async (label) => ({ ps: '100 1 501 01:00 0.0 1024 S 00:00 Fri Nov 13 01:00:00 2026 xcodebuild --token=PRIVATE\n101 100 501 01:00 0.0 1024 S 00:00 Fri Nov 13 01:00:00 2026 clang -DPRIVATE\n', cwd: 'p100\nn/tmp/test\n', CPU: 'CPU usage: 10% user, 20% sys, 70% idle', 'memory pages': 'page size of 16384 bytes\nPages free: 1.\nPages inactive: 2.\nPages speculative: 3.\n', 'memory pressure': 'System-wide memory free percentage: 70%', swap: 'used = 0M', memorystatus: '50\n', 'heavy-check': 'load1m=2.00 avail=20.00GiB (memorystatus 50%) pages_headroom=18.00GiB swap_used=0.00GiB gate=OK' })[label] ?? '' });
     assert.equal(data.heavyRoots.length, 1); assert.equal(data.counts.native, 1); assert.equal(data.complete, true); assert.ok(!JSON.stringify(data).includes('PRIVATE')); assert.ok(!JSON.stringify(data).includes('_command'));
   });
-  await test('current res heavy-check output combines legacy and dynamic gates', async () => {
+  await test('heavy-check reads archived combined output and current weighted verdicts', async () => {
     const legacy = 'thresholds source=machine.conf LOAD_LIMIT=12 LOAD_LIMIT_WITH_LANES=20 MIN_AVAIL_GIB=16 LANE3_LOAD=8 LANE3_AVAIL_GIB=32\n'
       + 'load1m=2.00 limit=12 lanes_held=0 avail=32.00GiB (memorystatus 50%) pages_headroom=18.00GiB swap_used=0.00GiB gate=OK lane3=OPEN';
     const dynamic = '\ndynamic_gate=CLOSED dynamic_reason=load dynamic_claims=3 dynamic_reserved=[4,8,4] dynamic_memory_floor_gib=8.0\n';
@@ -79,6 +80,12 @@ try {
     assert.equal(closed.legacyState, 'OK');
     assert.deepEqual(closed.dynamic, { state: 'CLOSED', reason: 'load', claims: 3 });
     assert.equal(closed.lane3, 'OPEN');
+    const weighted = parseHeavyCheck('dynamic_gate=CLOSED dynamic_reason=memory dynamic_claims=0 dynamic_reserved=[4,8,4] dynamic_memory_floor_gib=8.0 dynamic_load5=11.5 dynamic_available_gib=10', 5);
+    assert.equal(weighted.authoritative, true);
+    assert.equal(weighted.state, 'OVERLOADED'); assert.equal(weighted.dynamic.reason, 'memory');
+    assert.equal(weighted.load5, 11.5); assert.equal(weighted.availableBytes, 10 * GIB);
+    assert.equal(weighted.lane3, null); assert.equal(weighted.lanes_held, null);
+
     const open = dynamic.replace('CLOSED', 'OPEN').replace('reason=load', 'reason=headroom');
     assert.equal((await sampleGate(legacy + open, 0)).state, 'OK');
     assert.equal((await sampleGate(legacy.replace('gate=OK', 'gate=OVERLOADED') + open, 5)).state, 'OVERLOADED');
@@ -152,6 +159,7 @@ try {
     const r = review(logs, { hours: 24, now: logs.at(-1).t });
     assert.equal(r.coverage.coveragePct, 100); assert.equal(r.utilisation.underuseMinutes, 1440); assert.equal(r.resourceShares[0].sampledCpuSeconds, 8640); assert.equal(r.badCases.find((c) => c.type === 'overlapping_package_builds').minutes, 1440);
     assert.equal(r.diskTrend.changeBytes, -288 * GIB);
+    logs[0].heavyLocks = { complete: true, locks: ['heavy-lane-1', 'heavy-lane-2'].map(id => ({ id, state: 'FREE' })) };
     logs[0].heavyRoots.push({ id: 'c', pid: 300, kind: 'native', owner: { project: 'r', task: 'T4' } });
     assert.ok(review(logs, { hours: 24, now: logs.at(-1).t }).badCases.some((c) => c.type === 'overlapping_heavy_workloads'));
   });

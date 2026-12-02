@@ -8,9 +8,11 @@ export const RES_CONTRACT_VERSION = (() => {
   catch { return 'UNKNOWN'; }
 })();
 
+// The numbered baseline is only for archived or pre-activation observations.
 export const BASE_HEAVY_IDS = ['heavy-build', 'heavy-lane-1', 'heavy-lane-2'];
 export const HEAVY_IDS = BASE_HEAVY_IDS;
 export const ALL_HEAVY_IDS = [...BASE_HEAVY_IDS, 'heavy-lane-3'];
+export const isHeavyId = (id) => /^heavy-(?:build(?:-[1-9][0-9]*)?|lane-[1-9][0-9]*)$/.test(id);
 export const heavyLoadLimit = (lanes) => Number.isSafeInteger(lanes) && lanes >= 0 ? Math.min(20, 12 + 8 * lanes) : null;
 // Prefer contract fields, retaining compatibility with previously persisted samples.
 export const heavyCheckLimit = (gate) => {
@@ -23,7 +25,7 @@ export const heavyCheckLanes = (gate) => {
 };
 export function laneAdmission(snapshot, caller = {}, limits = { empty: 12, one: 20 }) {
   const unknown = () => ({ state: 'UNKNOWN', otherLanes: null, loadGate: null, reason: 'lane/PID identity incomplete; never assume the higher gate' });
-  if (!snapshot?.complete) return unknown();
+  if (!snapshot?.complete || snapshot.dynamic) return unknown();
   let otherLanes = 0; const availableLanes = [];
   const laneIds = snapshot.locks.filter((l) => /^heavy-lane-[123]$/.test(l.id)).map((l) => l.id);
   if (!['heavy-lane-1', 'heavy-lane-2'].every((id) => laneIds.includes(id))) return unknown();
@@ -53,11 +55,11 @@ const identity = (s) => {
   return { holder: safeHolder(m?.[1] ?? s), project: safeId(m?.[2]), task: safeId(m?.[3]) };
 };
 
-export function parseHeavyStatus(text, expected = BASE_HEAVY_IDS) {
+export function parseHeavyStatus(text, expected = /^Dynamic local claims:$/m.test(text) ? [] : BASE_HEAVY_IDS) {
   const locks = [], errors = [], seen = new Set();
   for (const line of String(text).split('\n')) {
-    if (!/^heavy-(?:build|lane-[123])\s/.test(line)) continue;
-    const m = line.match(/^(heavy-(?:build|lane-[123]))\s+slot\s+\S+\s+\S+\s+(.*)$/);
+    if (!isHeavyId(line.split(/\s/, 1)[0])) continue;
+    const m = line.match(/^(\S+)\s+slot\s+\S+\s+\S+\s+(.*)$/);
     if (!m || seen.has(m[1])) { errors.push('invalid/duplicate heavy status row (content omitted)'); continue; }
     const [, id, rest] = m, freeRow = /^FREE(?:\s|$)/.test(rest), heldRow = rest.match(/^(.*?)\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?:\s|$)/);
     if (!freeRow && !heldRow) { errors.push('unparseable heavy holder/start (content omitted)'); continue; }
@@ -78,7 +80,17 @@ export function parseHeavyCheck(text, exitCode = 0) {
   if (![0, 5].includes(exitCode)) return unknown('heavy-check metrics unavailable (output omitted)');
   const number = '(\\d+(?:\\.\\d+)?)';
   let source = String(text).trim(), loadGate = 12, lanesHeld = null;
-  // Current res appends the weighted controller verdict after the legacy reading.
+  const weighted = source.match(/^dynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(\S+) dynamic_load5=(\S+) dynamic_available_gib=(\S+)$/);
+  if (weighted) {
+    const [, verdict, reason, claims, , floor, load, avail] = weighted;
+    const metric = (v) => v !== 'None' && finite(Number(v)) && Number(v) >= 0 ? Number(v) : null;
+    const dynamic = { state: verdict, reason, claims: Number(claims) };
+    if ((verdict === 'OPEN' ? 0 : 5) !== exitCode) return unknown('heavy-check exit/state mismatch');
+    return { ...unknown(), state: verdict === 'OPEN' ? 'OK' : 'OVERLOADED', authoritative: true, dynamic,
+      load5: metric(load), availableBytes: metric(avail) === null ? null : metric(avail) * GIB,
+      memoryGateGiB: metric(floor), availableBasis: 'weighted local headroom', controllerPolicy: 'dynamic-local' };
+  }
+  // An older weighted controller appended its verdict after the legacy reading.
   let dynamic = null;
   const dynamicLine = source.match(/\ndynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(None|\d+(?:\.\d+)?)$/);
   if (dynamicLine) {
@@ -132,8 +144,10 @@ export function parseHeavyCheck(text, exitCode = 0) {
 
 export function lockSnapshot(leases, rows, { host, psStartedAt, now, processComplete }) {
   const pids = new Map(rows.map((p) => [p.pid, p]));
-  const ids = ALL_HEAVY_IDS.filter((id) => BASE_HEAVY_IDS.includes(id) || leases.registered?.includes(id) || leases.held.some((l) => l.id === id));
-  const complete = leases.complete === true && ids.every((id) => leases.registered?.includes(id));
+  const dynamic = leases.dynamic === true;
+  const registered = dynamic ? [] : [...BASE_HEAVY_IDS, ...ALL_HEAVY_IDS.filter(id => leases.registered?.includes(id) || leases.held.some(l => l.id === id))];
+  const ids = [...new Set([...registered, ...leases.held.map(l => l.id).filter(isHeavyId)])];
+  const complete = leases.complete === true && registered.every((id) => leases.registered?.includes(id));
   const locks = ids.map((id) => {
     const held = leases.held.find((l) => l.id === id);
     if (!held) return { id, state: complete ? 'FREE' : 'UNKNOWN', stale: complete ? false : null };
@@ -146,7 +160,7 @@ export function lockSnapshot(leases, rows, { host, psStartedAt, now, processComp
       ageSeconds: finite(held.startMs) && held.startMs <= now ? (now - held.startMs) / 1000 : null,
       reclaimEligibleObserved: stale === true && now - held.startMs > 600000 };
   });
-  return { complete, source: 'read-only registry + lock info + PID snapshot; equivalent to status, no res status writes', locks,
+  return { complete, dynamic, source: 'read-only registry + lock info + PID snapshot; equivalent to status, no res status writes', locks,
     errors: [...leases.errors, ...(!complete ? ['heavy lock registry/metadata incomplete; missing holds are UNKNOWN'] : [])] };
 }
 
@@ -164,7 +178,7 @@ export function readLockJournal(shared = SHARED, maxBytes = 128 * 1024) {
     while (cursor < bytes) {
       const end = buf.indexOf(10, cursor); if (end < 0 || end >= bytes) break; // An append may still be writing its final row.
       const line = buf.subarray(cursor, end).toString('utf8'), fields = line.split('\t'), t = minuteTime(fields[0]);
-      if (ALL_HEAVY_IDS.includes(fields[2]) && ['take', 'return', 'reclaim', 'extend'].includes(fields[1])) {
+      if (isHeavyId(fields[2]) && ['take', 'return', 'reclaim', 'extend'].includes(fields[1])) {
         if (t === null || fields.length < 5) errors.push('invalid heavy journal row (content omitted)');
         else events.push({ eventId: `${stat.dev}:${stat.ino}:${offset + cursor}`, t, precisionMs: 60000,
           action: fields[1], resource: fields[2], ...identity(fields[3]) });
@@ -229,7 +243,7 @@ export function matchBuildLock(p, rows, snapshot, required) {
   if (!snapshot.complete) return { state: 'UNKNOWN', required, reason: 'lock metadata incomplete' };
   const byPid = new Map(rows.map((q) => [q.pid, q])), ancestors = new Set([p.pid]); let q = p;
   while (q.ppid > 1 && byPid.has(q.ppid) && !ancestors.has(q.ppid)) { q = byPid.get(q.ppid); ancestors.add(q.pid); }
-  const candidates = snapshot.locks.filter((l) => required === 'build' ? l.id === 'heavy-build' : l.id.startsWith('heavy-lane-'));
+  const candidates = snapshot.locks.filter((l) => required === 'build' ? /^heavy-build(?:-\d+)?$/.test(l.id) : l.id.startsWith('heavy-lane-'));
   const match = candidates.find((l) => l.local && l.stale === false && l.pidIdentity === 'observed' && ancestors.has(l.pid));
   if (match) return { state: 'MATCHED', required, resource: match.id, holder: match.holder, holderPid: match.pid, project: match.project, task: match.task };
   if (q.ppid > 1 || candidates.some((l) => l.state === 'UNKNOWN' || l.state === 'HELD' && (!l.local || l.stale === null || !l.pid || l.pidIdentity !== 'observed'))) return { state: 'UNKNOWN', required, reason: 'PID ancestry or legacy/remote holder unverified' };

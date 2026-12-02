@@ -154,6 +154,11 @@ def log(root,event,id,by,detail=""):
         file.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")+"\t"+event+"\t"+id+"\t"+by+"\t"+detail+"\n")
 
 
+def journal_holder(lease):
+    project=lease.get("project")
+    return lease["by"]+(" ("+project+("/"+lease["task"] if lease.get("task") else "")+")" if project else "")
+
+
 def remove_claim(root,hold,lease):
     lane=lease.get("lane")
     if lane:
@@ -163,7 +168,7 @@ def remove_claim(root,hold,lease):
         shutil.rmtree(other)
     shutil.rmtree(hold)
     completion(root,os.uname().nodename,hold.name[:-2],lease,True)
-    log(root,"return",hold.name[:-2],lease["by"])
+    log(root,"return",hold.name[:-2],journal_holder(lease))
 
 
 def reap(root):
@@ -296,7 +301,7 @@ def acquire(root,args):
                             (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
                         for file,older in bypass: atomic(file,{**older,"bypasses":older["bypasses"]+1})
                         atomic(root/"local-metrics.json",sample)
-                        log(root,"take",owner,args.by,"profile="+profile)
+                        log(root,"take",owner,journal_holder(lease),"profile="+profile)
                         ticket.unlink(missing_ok=True)
                     except BaseException:
                         for hold in reversed(created): shutil.rmtree(hold)
@@ -322,21 +327,63 @@ def acquire(root,args):
 
 def resolve(root,id):
     if not ID.fullmatch(id): raise ValueError("unknown local lease")
-    known=id in {line.split("\t")[0] for line in (root/"resources.tsv").read_text().splitlines()} or activated(root) or (root/"locks"/(id+".d")).exists()
-    if not known: raise ValueError("unknown local lease")
+    registered=id in {line.split("\t")[0] for line in (root/"resources.tsv").read_text().splitlines()}
+    dynamic=activated(root)
+    if not (registered or dynamic or (root/"locks"/(id+".d")).exists()): raise ValueError("unknown local lease")
     sample=read(root/"local-metrics.json",{})
     lease=read(root/"locks"/(id+".d")/"lease.json",{})
     user=getpass.getuser(); host=os.uname().nodename
     return dict(slot=id,kind="slot",policy=registry(root)[2],host=host,user=user,target=user+"@"+host,
                 root=lease.get("checkout"),cores=numeric_metric(sample.get("cores"),True),memGiB=numeric_metric(sample.get("totalGiB"),True),
                 factsAt=iso_timestamp(sample.get("at")),
-                caps=["local-build"],dynamic=activated(root),resolverOnly=not activated(root) and id not in ("heavy-build","heavy-lane-1","heavy-lane-2","heavy-lane-3"),
+                caps=["local-build"],dynamic=dynamic,resolverOnly=not dynamic and not registered,
                 category=lease.get("profile","heavy").upper())
 
 
 def registry_slots(root):
-    ids={p.name[:-2] for p in holds(root)}|{free_id(root,"build"),free_id(root,"lane")}
+    ids={p.name[:-2] for p in holds(root)}
     return [resolve(root,id) for id in sorted(ids)]
+
+
+def status_rows(root,resource):
+    if resource!="local" and not ID.fullmatch(resource): raise ValueError("unknown local lease")
+    print("\nDynamic local claims:")
+    found=False
+    policy=registry(root)[2]
+    for hold in holds(root):
+        id=hold.name[:-2]
+        if resource not in ("local",id): continue
+        try: lease=read(hold/"lease.json",{})
+        except (OSError,ValueError): lease={}
+        owner=lease.get("ownerId")
+        if not isinstance(owner,str) or not ID.fullmatch(owner): owner=None
+        if resource=="local" and owner and owner!=id and (hold.parent/(owner+".d")).is_dir(): continue
+        try: metadata=info(hold)
+        except OSError: metadata={}
+        if not lease and not metadata and not hold.exists(): continue
+        by=lease.get("by") or metadata.get("by") or "?"
+        project=lease.get("project") or metadata.get("project") or "?"
+        task=lease.get("task") or metadata.get("task")
+        holder=by+" ("+project+("/"+task if task else "")+")"
+        pid=lease.get("pid")
+        pending=lease.get("pending") or not (lease or metadata)
+        if not pending and lease.get("host")==os.uname().nodename and type(pid) is int and pid>1:
+            try: pending=process_start(pid)!=lease.get("pid_start")
+            except (OSError,ValueError,subprocess.SubprocessError): pending=True
+        if pending: holder="PENDING "+holder
+        since=metadata.get("since","?")
+        start=numeric_metric(lease.get("start"))
+        if start is not None:
+            try: since=datetime.datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M")
+            except (ValueError,OverflowError,OSError): pass
+        profile=lease.get("profile") or "legacy/unknown"
+        weights=lease.get("weights")
+        cpu,mem=weights[:2] if isinstance(weights,list) and len(weights)==3 else ("?","?")
+        pair=" lane="+lease["lane"] if lease.get("lane") and lease["lane"]!=id else ""
+        if owner and owner!=id: pair=" build="+owner
+        print(f"{id:<16} {'slot':<9} {policy:<9} {'-':<12} {holder:<34} {since} → ? · profile={profile} cores={cpu} mem_gib={mem}{pair}")
+        found=True
+    if not found: print("  No active local claims." if resource=="local" else f"  No active claim for {resource}.")
 
 
 def report(root,args):
@@ -392,9 +439,13 @@ def main():
             opened=detail["gate"]=="headroom" and detail["claims"]>0
             print("dynamic_gate="+("OPEN" if opened else "CLOSED")+" dynamic_reason="+detail["gate"]+
                   " dynamic_claims="+str(detail["claims"])+" dynamic_reserved="+json.dumps(json_safe(detail.get("reserved")),separators=(",",":"))+
-                  " dynamic_memory_floor_gib="+str(detail.get("memoryFloorGiB")))
+                  " dynamic_memory_floor_gib="+str(detail.get("memoryFloorGiB"))+
+                  " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB")))
             sys.exit(0 if opened else 5)
-        print(json.dumps(json_safe(value),allow_nan=False))
+        if args.action=="status" and not args.json:
+            status_rows(root,args.resource)
+            print("\nLocal capacity: "+json.dumps(json_safe(value),allow_nan=False))
+        else: print(json.dumps(json_safe(value),allow_nan=False))
     elif args.action in ("take-build","wait-build","wait-lane","wait-pool","take","wait"):
         if args.lane and not re.fullmatch(r"heavy-lane-[1-9][0-9]*",args.lane): raise ValueError("invalid pinned lane")
         acquire(root,args)
