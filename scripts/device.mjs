@@ -1,0 +1,736 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { maskLogText } from './lib/nightly-audit.mjs';
+import { profiles, cableProbe, cableCommand } from './res/device-host.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const res = path.join(here, 'res/res');
+const root = path.resolve(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
+const namePattern = /^[A-Za-z0-9._-]{1,120}$/;
+const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
+const provenancePattern = /^[a-f0-9]{64}$/;
+const options = {
+  info: [],
+  preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe'],
+  wake: ['bundle', 'name', 'out'],
+  'screen-state': ['out'],
+  'ensure-unlocked': ['bundle', 'name', 'out'],
+  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt'],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds'],
+  terminate: ['bundle', 'name'],
+  logs: ['bundle', 'name', 'seconds', 'out'],
+  screenshot: ['out'],
+  'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
+  'verify-developer': ['bundle', 'name', 'out', 'manual'],
+  volume: ['set', 'observe', 'app-receipt'],
+  'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
+  run: ['plan'],
+};
+
+class DeviceError extends Error {
+  constructor(kind, message, details) {
+    super(message);
+    this.kind = kind;
+    this.details = details;
+  }
+}
+const fail = (kind, message, details) => { throw new DeviceError(kind, message, details); };
+const human = (action, details) => fail('NEEDS_HUMAN', `needs human: ${action}`, details);
+const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
+
+function parse(verb, args, global = false) {
+  if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
+  const parsed = {};
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i].slice(2);
+    if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
+      fail('USAGE', `unknown option for ${verb}`);
+    }
+    if (['thermal', 'wake', 'manual'].includes(name)) {
+      if (parsed[name]) fail('USAGE', `duplicate --${name}`);
+      parsed[name] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined || !textLine(value)) fail('USAGE', `missing or invalid --${name}`);
+    if (name === 'arg' || name === 'env') (parsed[name] ??= []).push(value);
+    else {
+      if (parsed[name] !== undefined) fail('USAGE', `duplicate --${name}`);
+      parsed[name] = value;
+    }
+  }
+  return parsed;
+}
+
+function runLocal(exe, args, config = {}) {
+  const result = spawnSync(exe, args, { encoding: 'utf8', timeout: 10_000, ...config });
+  if (result.error || result.status !== 0) {
+    const err = result.stderr?.trim() || result.error?.code || `exit ${result.status}`;
+    fail('PREFLIGHT_FAILED', `${path.basename(exe)}: ${err}`);
+  }
+  return result.stdout.trim();
+}
+
+function leaseReader(id, context, profile) {
+  if (!['main-mini', 'mini2'].includes(profile.host) || profile.policy === 'never') fail('DEVICE_FORBIDDEN', `${id} is forbidden`);
+  if (profile.forbiddenProjects?.includes(context.project)) fail('DEVICE_FORBIDDEN', `${id} is unavailable to this project`);
+  let generation;
+  return () => {
+    let observed;
+    try { observed = JSON.parse(runLocal(res, ['device-lease', id, context.by])); }
+    catch (error) { fail('LEASE_REQUIRED', error.message); }
+    if (observed.project !== context.project || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
+    if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
+    const relative = observed.until?.match(/^\+(\d+)([mh])$/);
+    const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
+      : observed.until ? Date.parse(observed.until) : NaN;
+    if (Number.isFinite(deadline) && deadline <= Date.now()) fail('LEASE_EXPIRED', 'recorded lease deadline passed');
+    const current = JSON.stringify([observed.target, observed.pid, observed.start, observed.policy]);
+    if (generation && generation !== current) fail('LEASE_CHANGED', 'lease generation changed during device operation');
+    generation = current;
+    return { ...observed, deadline: Math.min((observed.start + 7200) * 1000, Number.isFinite(deadline) ? deadline : Infinity) };
+  };
+}
+
+// flock remains held by this process's open file description across child
+// calls. The file is intentionally persistent so waiters share the same inode.
+async function lock(name, checkLease, action) {
+  const file = path.join(root, 'locks', `.device-kit-${name}.lock`);
+  const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    const expires = Date.now() + 15_000;
+    for (;;) {
+      checkLease();
+      const result = spawnSync('python3', ['-B', '-c', 'import fcntl,sys\ntry: fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(2)'],
+        { stdio: ['ignore', 'ignore', 'ignore', fd], timeout: 3000 });
+      if (result.status === 0) break;
+      if (result.status !== 2 || Date.now() >= expires) fail('DEVICE_BUSY', `${name} device transport lock unavailable`);
+      await delay(250);
+    }
+    checkLease();
+    return await action();
+  } finally { fs.closeSync(fd); }
+}
+
+function capture(exe, args, { timeout = 25_000, checkLease }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = [], stderr = [];
+    let size = 0, timedOut = false, error;
+    const kill = () => {
+      if (!child.pid || child.exitCode !== null || child.signalCode) return;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (caught) { if (caught.code !== 'ESRCH') error ??= caught; }
+    };
+    const cancel = signal => {
+      error = new DeviceError('CANCELLED', `device step interrupted by ${signal}`);
+      kill();
+    };
+    const finish = channel => chunk => {
+      size += chunk.length;
+      if (size <= 24 * 1024 * 1024) channel.push(chunk);
+      else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
+    };
+    child.stdout.on('data', finish(stdout));
+    child.stderr.on('data', finish(stderr));
+    child.on('error', caught => {
+      error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start (${caught.code || caught.name})`);
+    });
+    const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+    const watcher = setInterval(() => {
+      try { checkLease(); } catch (caught) { error ??= caught; kill(); }
+    }, 2000);
+    const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
+    process.once('SIGINT', interrupt);
+    process.once('SIGTERM', terminate);
+    child.on('close', code => {
+      clearTimeout(timer);
+      clearInterval(watcher);
+      process.removeListener('SIGINT', interrupt);
+      process.removeListener('SIGTERM', terminate);
+      if (error) reject(error);
+      else resolve({ code, timedOut, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+    });
+  });
+}
+
+function transport(profile, checkLease) {
+  let mini2;
+  return async (exe, args, config = {}) => {
+    checkLease();
+    let command = exe, argv = args;
+    if (profile.host === 'mini2') {
+      if (!mini2) {
+        const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000 });
+        if (probe.code !== 0) fail('HOST_UNAVAILABLE', 'mini2 cable probe failed');
+        mini2 = JSON.parse(probe.stdout);
+        if (mini2.link !== 'UP') fail('HOST_UNAVAILABLE', 'mini2 verified cable path unavailable');
+      }
+      command = '/usr/bin/ssh';
+      argv = cableCommand(mini2, exe, args);
+    }
+    const call = async () => {
+      checkLease();
+      const result = await capture(command, argv, { ...config, checkLease });
+      checkLease();
+      return result;
+    };
+    const attempt = async () => {
+      if (!config.stagger) return call();
+      let operation;
+      await lock('host-' + profile.host, checkLease, async () => {
+        operation = call();
+        // Retain the per-device lock for the operation. The host lock
+        // only reserves the interval around a CoreDevice start.
+        operation.catch(() => {});
+        await delay(2500);
+      });
+      return operation;
+    };
+    const first = await attempt();
+    if (first.code !== 0 && (config.retry && diagnose(first) === 'TRANSPORT'
+      || config.stagger && config.contention && diagnose(first) === 'HOST_CONTENTION')) {
+      await delay(1000);
+      return attempt();
+    }
+    return first;
+  };
+}
+
+function writeNew(file, value) {
+  fs.writeFileSync(path.resolve(file), value, { flag: 'wx', mode: 0o600 });
+}
+const json = value => JSON.stringify(value, null, 2) + '\n';
+const emit = value => process.stdout.write(json(value));
+const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
+  /password|passwd|secret|token|api[_-]?key|access[_-]?key|credential|auth|cookie|private.?key|密码|密钥|令牌/i.test(line)
+    ? '[MASKED LINE: sensitive field]' : line).join('\n');
+const consoleEvidence = result => '[stdout]\n' + masked(result.stdout.toString()) + '\n[stderr]\n' + masked(result.stderr.toString());
+const seconds = (value = '8') => {
+  if (!/^[1-9][0-9]?$/.test(value) || Number(value) > 60) fail('USAGE', '--seconds must be 1–60');
+  return Number(value) * 1000;
+};
+function outputAvailable(file) {
+  if (!file) fail('USAGE', 'an exact new --out path is required');
+  if (fs.existsSync(file) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) fail('EVIDENCE_PATH', 'use a new output in an existing task directory');
+}
+
+function explainLaunch(result, id, manual) {
+  const code = diagnose(result);
+  if (code === 'VERIFY_APP') {
+    const action = `在 ${id} 上接入能访问 ppq.apple.com 的已获准 Wi-Fi，确认日期与时间为自动设置。在「设置 → 通用 → VPN 与设备管理」打开与本轮测试包配套的开发者条目，点「验证 App」；如果没有相符条目，请联网点开该测试 App 一次。完成后回复以便重测。`;
+    if (manual) human(action, { observed: code });
+    fail(code, 'the exact app needs developer verification', { action, automated: 'Use the approved Settings UI path when calibrated. Retry the exact app after device-side PPQ and clock checks.' });
+  }
+  if (code === 'LOCKED') human(`请点亮并解锁 ${id}，停在主屏幕。`, { observed: code });
+  if (code === 'COREDEVICE_10002') fail(code, '10002 launch denied with no conclusive trust, lock or contention evidence');
+  fail(code, 'launch failed; see the named console evidence for this exact app');
+}
+
+function readJson(file) {
+  const stat = fs.statSync(file);
+  if (!stat.isFile() || stat.size > 256_000) fail('EVIDENCE_PATH', 'expected a small named JSON file');
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function screenCapture(buffer) {
+  if (buffer.length < 33 || buffer.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a'
+    || buffer.subarray(12, 16).toString() !== 'IHDR') fail('UNVERIFIED_CAPTURE', 'screenshot is not PNG');
+  const image = { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), image: UNKNOWN };
+  // sips is available on macOS. Keep the exact captured PNG and use a
+  // private BMP conversion solely to distinguish all-black from visible.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'device-screen-'));
+  try {
+    const png = path.join(tmp, 'screen.png'), bmp = path.join(tmp, 'screen.bmp');
+    fs.writeFileSync(png, buffer, { mode: 0o600 });
+    const conversion = spawnSync('sips', ['-s', 'format', 'bmp', png, '--out', bmp], { timeout: 4000 });
+    if (conversion.status !== 0 || !fs.existsSync(bmp)) return image;
+    const bytes = fs.readFileSync(bmp);
+    if (bytes.length < 54 || bytes.subarray(0, 2).toString() !== 'BM' || bytes.readUInt32LE(30) !== 0) return image;
+    const offset = bytes.readUInt32LE(10), depth = bytes.readUInt16LE(28) / 8;
+    const stride = Math.ceil(image.width * depth / 4) * 4;
+    if (![3, 4].includes(depth) || offset + stride * image.height > bytes.length) return image;
+    image.image = 'black';
+    for (let row = 0; row < image.height; row++) {
+      for (let col = 0; col < image.width; col++) {
+        const at = offset + row * stride + col * depth;
+        if (bytes[at] || bytes[at + 1] || bytes[at + 2]) return { ...image, image: 'visible' };
+      }
+    }
+    return image;
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+}
+
+function controller(id, profile, context, lease, checkLease, native) {
+  const device = platform(profile, lease.target, native);
+
+  async function owned(opts, action) {
+    const { bundle, name } = opts;
+    if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
+    const accountHost = profile.accountBundleNames?.includes(bundle)
+      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && context.project === 'video-agent' && name === 'VideoAgent');
+    const protectedApp = accountHost || profile.protectedApps.includes(bundle)
+      || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
+    if (protectedApp && !(['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle))) {
+      fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
+    }
+    checkLease();
+    const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
+      '--project', context.project, '--expect-name', name], { encoding: 'utf8', timeout: 10_000 });
+    const line = registry.stdout?.trim();
+    if (registry.status === 4 && line?.startsWith('OWNED-BY-OTHER')) fail('WRONG_OWNER', line + '; report to both orchestrators');
+    if (!(registry.status === 0 && line === 'OWNED-BY-YOU') && !(registry.status === 5 && line === 'UNREGISTERED')) {
+      fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
+    }
+    const app = await device.installed(bundle);
+    checkLease();
+    try {
+      runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
+        '--project', context.project, '--expect-name', name, '--actual-name', app?.name ?? '-',
+        '--actual-version', app?.version ?? '-'], { env: { ...process.env, DEVICE_APP_RES: res } });
+    } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
+    if (!app && (action !== 'install' || protectedApp)) fail('APP_MISSING', 'requires the identified app to be installed');
+    return app;
+  }
+
+  async function stop(opts, app) {
+    const before = await device.pids(opts.bundle, app);
+    for (const pid of before) {
+      if (!device.ios) {
+        await device.shell(['am', 'force-stop', '--user', '0', opts.bundle], 'Android stop');
+        break;
+      }
+      const result = device.legacy
+        ? await device.dvt(['kill', String(pid)])
+        : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(pid), '--kill']);
+      requireResult(result, 'terminate');
+    }
+    if ((await device.pids(opts.bundle, app)).length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
+    return { pids: [], stopped: before.length > 0 };
+  }
+
+  async function shot(out) {
+    if (out) outputAvailable(out);
+    const result = await device.screenshot();
+    requireResult(result, 'screenshot');
+    const evidence = screenCapture(result.stdout);
+    if (out) writeNew(out, result.stdout);
+    return { ...evidence, ...(out && { out: path.resolve(out) }) };
+  }
+
+  async function launch(opts, app, core = !device.legacy, wake = false) {
+    if (opts.out) outputAvailable(opts.out);
+    const env = Object.fromEntries((opts.env || []).map(pair => {
+      const match = pair.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+      if (!match || /password|passwd|secret|token|key|credential|auth|cookie/i.test(match[1])) fail('USAGE', 'use non-sensitive test environment assignments');
+      return [match[1], match[2]];
+    }));
+    const args = opts.arg ?? [];
+    let result;
+    if (!device.ios) {
+      const activity = opts.activity;
+      if (activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(activity)) fail('USAGE', 'invalid Android activity');
+      const component = activity ? ['-n', opts.bundle + '/' + activity] : ['-p', opts.bundle];
+      const extras = [
+        ...(Object.keys(env).length ? ['--es', 'res_device_env', JSON.stringify(env)] : []),
+        ...(args.length ? ['--es', 'res_device_args', JSON.stringify(args)] : []),
+      ];
+      result = await device.adb(['shell', ['am', 'start', '-W', '--user', '0', '-a', 'android.intent.action.MAIN',
+        '-c', 'android.intent.category.LAUNCHER', ...extras, ...component].map(shellQuote).join(' ')]);
+    } else if (core) {
+      result = await device.devicectl(['process', 'launch', '--device', lease.target,
+        ...(opts.out && !wake ? ['--console'] : []), '--environment-variables', JSON.stringify(env),
+        opts.bundle, ...(args.length ? ['--', ...args] : [])],
+      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true });
+    } else {
+      result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
+        ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
+        [opts.bundle, ...args].map(shellQuote).join(' ')],
+      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000 });
+    }
+    if (opts.out && !wake) writeNew(opts.out, consoleEvidence(result));
+    const boundedConsole = device.ios && opts.out && !wake && result.timedOut;
+    const rejected = !boundedConsole && (result.code !== 0 || result.timedOut);
+    if (rejected || /^(?:Error:|Exception occurred|Status: timeout)/m.test(result.stdout.toString())) {
+      if (wake && device.legacy && diagnose(result) === 'TOOL_UNAVAILABLE') return null;
+      explainLaunch(result, id, opts.manual);
+    }
+    if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
+    const pids = await device.pids(opts.bundle, app);
+    if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch');
+    let foreground = UNKNOWN;
+    if (!device.ios) {
+      foreground = await device.foreground(opts.bundle);
+      if (foreground === false) fail('FOREGROUND_MISMATCH', 'Android resumed activity belongs to a different package');
+    }
+    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
+  }
+
+  async function wake(opts, unlock) {
+    if (opts.out) outputAvailable(opts.out);
+    if (!device.ios) {
+      await device.shell(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'wake');
+      const initial = await device.screen();
+      if (initial.screen !== 'on') fail('WAKE_UNVERIFIED', 'Android wake was not read back', initial);
+      if (unlock && initial.locked === true) await device.shell(['wm', 'dismiss-keyguard'], 'dismiss non-credential keyguard');
+      const state = unlock ? await device.screen() : initial;
+      if (unlock && state.locked === true) human(`请解锁 ${id}，停在主屏幕。`, state);
+      if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'Android keyguard state could not be confirmed', state);
+      return { ...state, ...(opts.out && { capture: await shot(opts.out) }) };
+    }
+    const app = await owned(opts, 'wake');
+    let state = await device.screen();
+    if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, state);
+    let launched, captureResult;
+    for (const method of profile.wake) {
+      const core = method === 'coredevice';
+      try { launched = await launch(opts, app, core, true); }
+      catch (error) {
+        if (!(device.legacy && !core && error.kind === 'TOOL_UNAVAILABLE')) throw error;
+        continue;
+      }
+      if (!launched) continue;
+      await delay(1250);
+      captureResult = await shot();
+      if (captureResult.image !== 'black') break;
+    }
+    if (!launched || !captureResult) fail('WAKE_UNVERIFIED', 'launch or screen capture unavailable');
+    if (opts.out) captureResult = await shot(opts.out);
+    state = await device.screen();
+    const result = { ...launched, ...state, capture: captureResult, foreground: UNKNOWN };
+    if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, result);
+    if (captureResult.image === 'black') fail('BLACK_CAPTURE', 'owned app launched but image is all black; inspect display and prompt evidence', result);
+    if (captureResult.image !== 'visible') fail('WAKE_UNVERIFIED', 'screen pixels could not be verified', result);
+    if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'visible pixels and app PID do not prove keyguard state', result);
+    return result;
+  }
+
+  function observed(file) {
+    if (!file) return {};
+    const evidence = readJson(file);
+    const age = Date.now() - Date.parse(evidence.observedAt);
+    if (evidence.device !== id || evidence.task !== context.task || evidence.project !== context.project
+      || evidence.leaseStart !== lease.start || !(age >= 0 && age <= 60_000)
+      || !['approved-wda', 'test-app'].includes(evidence.source) || !evidence.fields) {
+      fail('OBSERVATION_UNVERIFIED', 'runner readback must name this device, task, lease and a fresh calibrated source');
+    }
+    return evidence.fields;
+  }
+
+  async function safe(opts) {
+    for (const file of [opts.snapshot, opts.receipt].filter(Boolean)) outputAvailable(file);
+    if (opts.snapshot && (opts.restore || opts.preset)) fail('USAGE', '--snapshot is exclusive with --restore or --preset');
+    if (opts.restore && opts.preset) fail('USAGE', 'select either --restore or --preset');
+    const readback = async () => {
+      let raw;
+      if (device.ios) {
+        const state = await device.screen().catch(() => ({}));
+        raw = { ...state, ...observed(opts.observe) };
+      } else raw = await device.settings();
+      return Object.fromEntries(fields.map(field => [field, stateValue(field, raw[field])]));
+    };
+    let target = {};
+    if (opts.restore) {
+      const baseline = readJson(opts.restore);
+      if (baseline.device !== id || baseline.leaseStart !== lease.start || baseline.project !== context.project
+        || baseline.task !== context.task || !baseline.fields) fail('BASELINE_UNVERIFIED', 'snapshot must belong to the current device lease');
+      target = Object.fromEntries(fields.filter(field => field !== 'screen').map(field => [field, stateValue(field, baseline.fields[field])]));
+    }
+    if (opts.preset) {
+      if (!Object.hasOwn(profile.presets ?? {}, opts.preset)) fail('USAGE', 'unknown device safe-state preset');
+      target = profile.presets[opts.preset];
+    }
+    const wda = opts['wda-session'] || opts['wda-name'] || opts['wda-bundle'];
+    let wdaResult;
+    if (wda) {
+      if (!profile.wda || !namePattern.test(opts['wda-session'] ?? '') || opts.observe) {
+        fail('WDA_UNAVAILABLE', 'use a calibrated profile and an existing owned WDA session without --observe');
+      }
+      const identity = { bundle: opts['wda-bundle'], name: opts['wda-name'] };
+      const app = await owned(identity, 'safe-state');
+      if (!(await device.pids(identity.bundle, app)).length) fail('WDA_UNAVAILABLE', 'owned WDA has no live process');
+      const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+      try {
+        const result = await native('python3', ['-B', '-c', source, lease.target, opts['wda-session'],
+          JSON.stringify(target), ...profile.wda.viewport.map(String)], { timeout: 80_000 });
+        wdaResult = JSON.parse(requireResult(result, 'calibrated WDA'));
+      } catch (error) {
+        wdaResult = { before: {}, fields: {}, changed: [], issue: error.message };
+      }
+    }
+    const original = wdaResult ? Object.fromEntries(fields.map(field => [field, stateValue(field, wdaResult.before[field])]))
+      : await readback();
+    let final = original, issue;
+    const changed = wdaResult?.changed ?? [];
+    if (wdaResult) {
+      const screen = await device.screen().catch(() => ({}));
+      final = Object.fromEntries(fields.map(field => [field, stateValue(field, { ...screen, ...wdaResult.fields }[field])]));
+      if (wdaResult.issue) issue = new DeviceError('RESTORE_UNVERIFIED', wdaResult.issue);
+    }
+    if (!device.ios) {
+      for (const [field, value] of Object.entries(target)) {
+        if (value === UNKNOWN || final[field] === value) continue;
+        try {
+          await device.set(field, value);
+          changed.push(field);
+          // Airplane mode may also affect Wi-Fi and Bluetooth.
+          final = await readback();
+          if (final[field] !== value) fail('RESTORE_UNVERIFIED', `${field} did not match after setting`);
+        } catch (error) {
+          final = await readback().catch(() => Object.fromEntries(fields.map(field => [field, UNKNOWN])));
+          issue = error;
+          break;
+        }
+      }
+    }
+    const comparison = Object.fromEntries(fields.map(field => [field, {
+      before: original[field], actual: final[field],
+      ...(Object.hasOwn(target, field) && { expected: target[field] }),
+      status: final[field] === UNKNOWN || target[field] === UNKNOWN ? UNKNOWN
+        : Object.hasOwn(target, field) && target[field] !== final[field] ? 'MISMATCH' : 'VERIFIED',
+    }]));
+    const receipt = { device: id, host: profile.host, project: context.project, task: context.task,
+      leaseStart: lease.start, observedAt: new Date().toISOString(), lease: 'held', fields: final, changed, comparison };
+    if (opts.snapshot) writeNew(opts.snapshot, json(receipt));
+    if (opts.receipt) writeNew(opts.receipt, json(receipt));
+    if (opts.preset === 'webview-silent' && typeof final.volume === 'number' && final.volume !== 0
+      && !issue && ['airplane', 'wifi', 'bluetooth'].every(field => final[field] === target[field])) {
+      human(`请在 ${id} 的控制中心把媒体音量调到 0%，保持其余无线设置，然后回复以便复核。`, receipt);
+    }
+    if (issue) fail(issue.kind ?? 'RESTORE_UNVERIFIED', issue.message, receipt);
+    if (Object.entries(target).some(([field, value]) => value === UNKNOWN || final[field] !== value)) {
+      fail('RESTORE_UNVERIFIED', device.ios
+        ? 'apply only the selected fields through the approved calibrated UI runner; supply fresh --observe readback'
+        : 'safe-state restore mismatched or unverified', receipt);
+    }
+    return receipt;
+  }
+
+  return {
+    info: async () => ({ device: id, profile, leaseStart: lease.start, observed: await device.connected() }),
+    preflight: async opts => {
+      const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
+      try {
+        view.transport = await device.connected();
+        if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
+        if (opts.bundle || opts.name) {
+          const app = await owned(opts, 'preflight');
+          view.ownership = { verified: true, bundle: app.bundle, version: app.version };
+        }
+        if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
+        view.screen = await device.screen();
+        view.volume = profile.volume;
+        if (opts.thermal) {
+          view.thermal = await device.thermal();
+          if (view.thermal.ready !== true) fail('THERMAL_GATE', 'thermal gate exceeded or unverified');
+        }
+        if (opts.wake) view.screen = await wake(opts, false);
+        if (opts.observe) {
+          const observation = observed(opts.observe);
+          if (opts.bundle && observation.foregroundBundle === opts.bundle && observation.foregroundActive === true) {
+            view.foreground = opts.bundle;
+          }
+        }
+        if (view.screen.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`);
+        view.ready = view.screen.locked === false || view.foreground === opts.bundle && !!opts.bundle ? true : UNKNOWN;
+        if (view.ready !== true) fail('UNLOCK_UNVERIFIED', 'finish the wake step and verify foreground before running dependent steps');
+        return view;
+      } catch (error) {
+        fail(error.kind ?? 'PREFLIGHT_FAILED', error.message, { ...view, ready: false });
+      }
+    },
+    'screen-state': async opts => ({ ...(await device.screen()), ...(opts.out && { capture: await shot(opts.out) }) }),
+    'ensure-unlocked': async opts => {
+      const state = await device.screen();
+      if (state.locked === false && (state.screen === 'on' || device.ios && !opts.bundle)) return state;
+      return wake(opts, true);
+    },
+    wake: opts => wake(opts, false),
+    screenshot: opts => { outputAvailable(opts.out); return shot(opts.out); },
+    terminate: async opts => stop(opts, await owned(opts, 'terminate')),
+    launch: async opts => launch(opts, await owned(opts, 'launch')),
+    'verify-developer': async opts => {
+      if (!device.ios) return { status: 'not-applicable', platform: profile.platform };
+      const result = await launch(opts, await owned(opts, 'verify-developer'));
+      return { ...result, developer: 'approved app launch passed' };
+    },
+    install: async opts => {
+      const app = await owned(opts, 'install');
+      if (!opts.artifact || !path.isAbsolute(opts.artifact) || !provenancePattern.test(opts.sha256 ?? '')) {
+        fail('USAGE', 'install needs an absolute host-side --artifact and pinned --sha256');
+      }
+      if (opts.receipt) outputAvailable(opts.receipt);
+      const allowed = device.ios ? device.legacy ? ['.app', '.ipa'] : ['.app'] : ['.apk'];
+      if (!allowed.includes(path.extname(opts.artifact))) fail('USAGE', `supported install input: ${allowed.join(', ')}`);
+      const sha256 = await device.hash(opts.artifact);
+      if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact SHA-256 mismatch');
+      const candidate = await device.artifact(opts.artifact);
+      if (candidate.bundle !== opts.bundle || candidate.name !== opts.name) fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
+      if (opts.signer && !candidate.signers?.includes(opts.signer)) {
+        fail('SIGNATURE_OR_VERSION', 'artifact signer does not match the pinned fingerprint');
+      }
+      if (!device.ios) {
+        if (app && (app.signers.join() !== candidate.signers.join() || BigInt(candidate.code) < BigInt(app.code))) {
+          fail('SIGNATURE_OR_VERSION', 'APK signer differs from installed signer or versionCode would downgrade');
+        }
+      }
+      if (checkLease().deadline - Date.now() < 270_000) {
+        fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus cleanup time');
+      }
+      if (device.ios && app) await stop(opts, app);
+      const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000 })
+        : device.legacy ? await native('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000 })
+          : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
+            { timeout: 240_000, stagger: true, contention: true });
+      const output = requireResult(result, 'in-place install');
+      if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
+      if (device.legacy && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
+        fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
+      }
+      const actual = await device.installed(opts.bundle);
+      if (!actual || actual.name !== candidate.name || actual.version !== candidate.version
+        || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256)) {
+        fail('INSTALL_UNVERIFIED', 'installed app does not match the pinned artifact; later steps cancelled');
+      }
+      const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name,
+        version: actual.version, sha256, signers: candidate.signers ?? [], observedAt: new Date().toISOString() };
+      checkLease();
+      runLocal(res, ['device-app', 'claim', '--device', id, '--bundle', actual.bundle, '--project', context.project,
+        '--name', actual.name, '--version', actual.version, '--task', context.task, '--by', context.by]);
+      if (opts.receipt) writeNew(opts.receipt, json(receipt));
+      return receipt;
+    },
+    logs: async opts => {
+      outputAvailable(opts.out);
+      const app = await owned(opts, 'logs');
+      const [pid] = await device.pids(opts.bundle, app);
+      if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
+      const capture = { timeout: seconds(opts.seconds) };
+      let source, result;
+      if (device.ios) {
+        source = 'process-filtered syslog; use launch --out for stderr receipts';
+        result = await device.iosLog(path.basename(app.url ?? app.name, '.app'), capture);
+      } else {
+        source = 'PID-filtered logcat';
+        result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1'], capture);
+      }
+      writeNew(opts.out, consoleEvidence(result));
+      if (!result.timedOut) requireResult(result, 'log capture');
+      return { source, pid, out: path.resolve(opts.out) };
+    },
+    'safe-state': safe,
+    'hand-back': async opts => {
+      outputAvailable(opts.receipt);
+      if (!opts['state-receipt']) fail('USAGE', 'hand-back requires --state-receipt from safe-state');
+      const state = readJson(opts['state-receipt']);
+      const age = Date.now() - Date.parse(state.observedAt);
+      if (state.device !== id || state.host !== profile.host || state.project !== context.project
+        || state.task !== context.task || state.leaseStart !== lease.start || !(age >= 0 && age <= 120_000)) {
+        fail('BASELINE_UNVERIFIED', 'hand-back needs a fresh safe-state receipt from this lease');
+      }
+      let cleanup = UNKNOWN, issue;
+      if (opts.bundle || opts.name) {
+        try { cleanup = await stop(opts, await owned(opts, 'hand-back')); }
+        catch (error) { issue = error; }
+      }
+      checkLease();
+      runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt']);
+      let final = UNKNOWN;
+      try {
+        const observed = JSON.parse(runLocal(res, ['holder', id, '--by', context.by]));
+        if (observed.state === 'free') final = 'free';
+        else if (observed.state === 'held' && observed.mine === 'no') final = 'returned; another holder acquired the device';
+      } catch { /* Preserve unverified lease readback in the receipt. */ }
+      const receipt = { ...state, stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
+        lease: final, cleanup, ...(issue && { cleanupError: issue.message }) };
+      writeNew(opts.receipt, json(receipt));
+      if (issue || final === UNKNOWN) fail('HANDBACK_UNVERIFIED', 'lease returned; cleanup or lease readback unverified', receipt);
+      return receipt;
+    },
+    volume: async opts => {
+      if (!device.ios) return device.volume(opts.set === undefined ? undefined : Number(opts.set));
+      if (opts.set !== undefined) {
+        const percent = Number(opts.set);
+        if (!/^\d{1,3}$/.test(opts.set) || percent > 100) fail('USAGE', 'iOS requested volume must be 0–100 percent');
+        human(`如本轮测试确需修改音量，请在 ${id} 用控制中心将媒体音量调到 ${percent}%，然后回复以便读回确认。`,
+          { status: 'REMOTE_VOLUME_WRITE_UNSUPPORTED' });
+      }
+      const field = stateValue('volume', observed(opts.observe).volume);
+      if (field !== UNKNOWN) return { value: field, unit: 'percent', source: 'runner readback' };
+      if (opts['app-receipt']) {
+        const file = opts['app-receipt'];
+        if (!fs.statSync(file).isFile() || fs.statSync(file).size > 24 * 1024 * 1024) fail('EVIDENCE_PATH', 'expected a named app receipt');
+        const matches = [...fs.readFileSync(file, 'utf8').matchAll(/\boutputVolume=(0(?:\.\d+)?|1(?:\.0+)?)\b/g)];
+        if (matches.length) return { value: Number(matches.at(-1)[1]), unit: 'fraction', source: 'named test-app receipt' };
+      }
+      return { value: UNKNOWN, status: 'REMOTE_VOLUME_READ_UNSUPPORTED', source: profile.volume };
+    },
+  };
+}
+
+function stateValue(field, value) {
+  if (field === 'screen') return ['on', 'off-or-dozing', 'off'].includes(value) ? value : UNKNOWN;
+  if (field === 'volume') return Number.isFinite(value) && value >= 0 && value <= 100 ? value : UNKNOWN;
+  return typeof value === 'boolean' ? value : UNKNOWN;
+}
+
+async function main() {
+  const [verb, id, ...args] = process.argv.slice(2);
+  if (!verb || verb === '--help' || id === '--help') {
+    console.log('res device VERB ID --by HOLDER --project PROJECT --task TASK [options]');
+    for (const [action, names] of Object.entries(options)) console.log(`  ${action} ${names.map(name => '--' + name).join(' ')}`);
+    return;
+  }
+  const parsed = parse(verb, args, true);
+  const { by, project, task, ...opts } = parsed;
+  if (![by, project, task].every(value => namePattern.test(value ?? ''))) fail('USAGE', 'valid --by, --project and --task are required');
+  if (!Object.hasOwn(profiles, id)) fail('UNKNOWN_DEVICE', 'no profile for that registered resource');
+  const profile = profiles[id];
+  const context = { by, project, task };
+  const host = os.hostname();
+  const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
+  const checkLease = leaseReader(id, context, profile);
+  const lease = checkLease();
+  if (!profile.transport) fail('DEVICE_UNQUALIFIED', `${id} has no qualified device backend`);
+  if (controllerHost === 'mini2') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
+  // The controller keeps lease and registry checks local. An alternate
+  // hostname is allowed only for scratch fixture registries.
+  if (controllerHost === 'unqualified' && !(process.env.RES_DIR && lease.target.startsWith('FAKE'))) {
+    fail('HOST_UNAVAILABLE', 'device operations require a registered host');
+  }
+  const steps = verb === 'run' ? readJson(opts.plan) : null;
+  let plan;
+  if (verb === 'run') {
+    if (!Array.isArray(steps) || !steps.length || steps.length > 30) fail('USAGE', 'plan must be a non-empty array of up to 30 steps');
+    plan = steps.map(step => {
+      if (!Array.isArray(step) || !step.every(value => typeof value === 'string') || ['run', 'hand-back'].includes(step[0])) fail('USAGE', 'invalid plan step');
+      return [step[0], parse(step[0], step.slice(1))];
+    });
+  }
+  await lock('endpoint-' + id, checkLease, async () => {
+    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease));
+    if (!plan) { emit(await actions[verb](opts)); return; }
+    const completed = [];
+    for (const [action, arguments_] of plan) {
+      try {
+        checkLease();
+        completed.push({ action, result: await actions[action](arguments_) });
+      } catch (error) {
+        fail(error.kind ?? 'STEP_FAILED', error.message,
+          { action, completed, cancelled: plan.length - completed.length - 1, ...(error.details && { evidence: error.details }) });
+      }
+    }
+    emit({ completed });
+  });
+}
+
+main().catch(error => {
+  console.error(error.message.startsWith('needs human:') ? error.message : `res device: ${error.message}`);
+  emit({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
+  process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : 1;
+});

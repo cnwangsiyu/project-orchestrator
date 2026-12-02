@@ -1,0 +1,64 @@
+# Shared mobile device cookbook
+
+Use [device profiles](device-profiles.json) for the last recorded OS, physical host, capability flags, restrictions and evidence. The live `res` registry supplies the serial or UDID. A hardware reassignment between the two Macs is a profile `host` change. The main mini can dispatch to mini2 through the existing identity-checked cable SSH route. Package paths are absolute on the device host. Plans and named evidence paths refer to the machine invoking `res device`.
+
+## Take a lease and check readiness
+
+Use the project's guarded executor to verify continuous idle and affected project releases. Take the lease from its long-lived wrapper, with the holder PID and a deadline that leaves time for cleanup. Check the exit status before issuing actions. A toolkit command matches the active lease's holder, project, task, local host, PID and age. A hand-back receipt is separate from take admission.
+
+```sh
+res take "$device" --by "$holder" --project "$project" --task "$task" \
+  --pid "$$" --until '+90m' --for 'own test app acceptance'
+res device preflight "$device" --by "$holder" --project "$project" --task "$task" \
+  --bundle "$bundle" --name "$name" --thermal
+```
+
+`--thermal` enables the performance gate. S21 uses battery temperature ≤29.5°C. iOS uses the worst observed xctrace thermal interval in the sample window and requires state <2. Unknown readings fail the thermal gate. On iOS 16, the lock query may yield `UNVERIFIED` even after a successful wake. Use `preflight --wake --out FILE` to attempt the owned app wake in the readiness view. A fresh calibrated `--observe` with `foregroundActive: true` and its exact `foregroundBundle` can satisfy legacy readiness. The kit separates link state, lock state, black pixels, own process and app ownership.
+
+Use `res device run ID --plan PATH` for a JSON array of argument arrays, such as:
+
+```json
+[
+  ["install", "--bundle", "com.example.demo", "--name", "Demo", "--artifact", "/task/demo.apk", "--sha256", "<pinned digest>"],
+  ["launch", "--bundle", "com.example.demo", "--name", "Demo"],
+  ["screenshot", "--out", "/task/evidence/screen.png"]
+]
+```
+
+Every step shares the current lease, host and app guard. A failure cancels the remaining entries and reports the failed step and cancellation count. Perform owned cleanup in a separate guarded call. Use a fresh evidence path per attempt. The kit retries only a recognized transient failure on a probe, or clearly diagnosed CoreDevice launch contention. A failed or ambiguous install or launch is a gate for any downstream app action.
+
+## iPhone 8
+
+- `wake` launches the exact owned app with the iOS 16 DVT path and captures the screen. If the DVT launch succeeds but the capture is black, or DVT explicitly reports that the backend is unavailable, try the same app with the CoreDevice wake path. A live PID and visible pixels still need project foreground validation. T416's black polling preceded the confirmed launch-to-wake path.
+- `install` supports a signed .ipa or .app. The kit checks package metadata and the public signer, stops the exact owned installed process, checks the installation receipt and reads app identity and build back before registration. Keep the matching classic DDI available. Remount only in the authorized recovery path after a DVT failure or reboot.
+- `launch --out console.log --seconds 8` captures both standard streams via DVT. Put machine-readable app receipts on stderr and check a unique marker. `logs` collects process-filtered syslog, which can redact lines or drop its connection.
+- `screenshot --out …` uses DVT. Leave a gap after the previous DVT sampling session. Use core lifecycle operations through this kit or one project-owned DVT connection during an active benchmark.
+- `volume` reports `UNVERIFIED` unless supplied an owned app's named `--app-receipt` containing `outputVolume=`. T206 measured 0.25 that way. Use an approved zero-PCM fixture when silence is the requirement. Setting iOS 16 media volume needs Settings or physical controls.
+- `safe-state` records available fields and accepts fresh runner evidence. Without a calibrated Settings backend, radio and volume restoration stays with the project executor. Keep app/System UI lock and screenshot evidence separate.
+
+## iPhone 11
+
+- `install` takes a signed .app over CoreDevice. Stage the signed app on the designated host. Guard the registered name and build, especially for borrowed IDs such as `com.ss.iphone.ugc.TrillInhouse1`. The kit queries the installed URL before mapping a process PID back to an owned app.
+- `launch` accepts repeated `--env NAME=VALUE` and `--arg VALUE`. Keep the values limited to non-sensitive test inputs. Add `--out …log` for a fresh bounded console attachment, with `--seconds 1–60`. Capture readback proves an owned PID, while project oracles prove the expected page and current-run app marker.
+- `screenshot` uses DVT, since devicectl has no still-screenshot command. Keep DVT and CoreDevice sessions separated per device. The kit supplies per-device exclusion and spaces CoreDevice launches and installs on the same host. Existing runners should yield their own DVT/WDA capture session before other exclusive sampling. On 10002, the kit checks trust text, lock and explicit concurrency evidence. Ambiguous 10002 is a stop. Explicit contention outside a trust/lock/signature failure is retried once after host staggering.
+- `verify-developer` attempts launch of the exact guarded test app. With a confirmed Verify App prompt, use an approved network that reaches ppq.apple.com, check automatic date/time, open Settings → General → VPN & Device Management and select only the matching Developer App → Verify App. When no matching entry exists, an online direct launch of the same package may perform verification. Use the authorized project UI path when available. Once a confirmed blocker has no usable authorized UI path, run `verify-developer --manual` to format the exact Chinese action for an orchestrator card. Resume with a fresh precondition and the same installed identity.
+- For an existing owned WDA session, `safe-state --wda-bundle ID --wda-name NAME --wda-session ID` opens a serial-bound USB forward. It checks the calibrated 414×896 pt geometry, reads unique Settings controls and performs radio changes only for an explicit restore or preset. The Volume Adjustable element is read-only. The Webview T380 preset `webview-silent` means airplane on, Wi-Fi off, Bluetooth on and volume 0. The VAK `vak-offline` preset leaves volume outside the preset. Use an alternative runner with `--observe FILE` when the bound calibration does not apply. An alert or ambiguous control makes affected fields `UNVERIFIED`.
+- Record Mac mute independently in the owning harness and restore it separately. Keep only explicitly approved network, proxy and app-specific changes in the owning harness.
+
+## S21
+
+- `wake` uses a non-toggle wake key and dumpsys readback. `ensure-unlocked` tries Android's non-credential dismiss-keyguard command, then reads keyguard state. It never enters a passcode. A black screenshot may reflect `FLAG_SECURE`.
+- `install` always uses `adb install -r`. The candidate APK is pinned by SHA-256 and validated with Android SDK `aapt2` and `apksigner`. In-place upgrade checks installed APK signature and version code. It reads back package, label, build, signer and exact base-APK SHA-256. The scratch copy contains only the installed base APK. Play Protect, AirWatch or signing failure stops the run. No uninstall, clear-data, enrollment/policy changes or logged-in fallback launch. The protected TikTok IDs support only guarded in-place install through this CLI.
+- `launch --activity .Activity` scopes the intent to the owned package. For test apps, repeated `--env` and `--arg` become JSON string extras `res_device_env` and `res_device_args`. The app must implement this contract. Read the returned foreground package when available and verify the exact intended page before taking app actions. `logs` uses exact PID-filtered logcat. `screenshot` uses `exec-out screencap`.
+- `volume` reports the active media route and its range. `--set N` rechecks the value. Speaker volume and Bluetooth or remote-submix captures can differ. Use the approved audio time window and the task's PCM policy.
+- `safe-state --snapshot FILE` captures the actual run baseline. `--restore FILE` restores known radio/volume values in dependency order and rereads after each change. The screen state is observed, since restoring sleep could hide a prompt. Treat inability to read a field as `UNVERIFIED`. Keep VAK's in-app toggles and the passive health job in their existing owners.
+
+## Evidence and hand-back
+
+Use `--sha256` to pin APK/IPA bytes. For .app directories, hash the UTF-8 canonical JSON array of entries sorted by relative path. Each regular-file entry is `[path,"file",sha256]`, and each symlink entry is `[path,"link",target]`. Use compact JSON and ASCII escapes for non-ASCII characters. `--signer` optionally pins the public SHA-256 signer fingerprint. `install --receipt FILE` records host, package, installed build, package hash and signer. Keep installed app builds and service build-info separately in the project receipt.
+
+Supply `safe-state --observe FILE` only with a calibrated project observation from this lease. The JSON fields are `device`, `project`, `task`, `leaseStart` (from `info`), `observedAt` (ISO time within 60 seconds), `source` (`approved-wda` or `test-app`), and `fields`. Radio values are booleans. iOS volume is a percentage. A missing or stale field cannot stand in for a readback. Save the resulting per-field evidence via `--receipt`.
+
+Stop only owned processes and helpers. After final state readback, use `hand-back --state-receipt FILE --receipt NEW_FILE`, optionally with the exact owned `--bundle` and `--name` to stop and verify that app. It returns the lease and independently queries the holder. If a field or cleanup cannot be proved, preserve its `UNVERIFIED` status. Existing guarded wrappers may instead keep ownership of `res return` and attach their independent readback to the safe-state receipt.
+
+Keep project-specific navigation, authorized permission dialogs, taps, network/UI selectors, app fixture outputs and benchmark evidence in existing guarded runners during migration. Keep old iPhone 8 perf/Lynx apps and any other project's app untouched. iPad Air remains ask-user and unavailable to VAK, with no qualified toolkit backend. The personal iPhone 15 Pro Max is denied before transport. See the standing device and login-state rules for the exact limits on device work. [Global rules](global-rules.md)

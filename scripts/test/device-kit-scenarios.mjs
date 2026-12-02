@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { androidScreen, diagnose } from '../res/device-platform.mjs';
+import { cableCommand } from '../res/device-host.mjs';
+
+const res = fileURLToPath(new URL('../res/res', import.meta.url));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-kit-fixtures-'));
+const bin = path.join(dir, 'bin'), state = path.join(dir, 'state.json');
+const trace = path.join(dir, 'calls.jsonl');
+const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'iphone15pm': 'PERSONAL' };
+const bundle = 'com.example.device.fixture', label = 'Device Fixture', by = 'device-kit-fixture', project = 'fixture', task = 'test-kit';
+const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, RES_DIR: dir, FIXTURE_STATE: state,
+  FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label, FIXTURE_LOCKS: path.join(dir, 'locks') };
+const context = ['--by', by, '--project', project, '--task', task];
+const app = ['--bundle', bundle, '--name', label];
+const read = () => JSON.parse(fs.readFileSync(state));
+const update = fields => fs.writeFileSync(state, JSON.stringify({ ...read(), ...fields }));
+const calls = () => fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+const short = () => Math.floor(Date.now() / 1000);
+const lease = (id, extra = {}) => {
+  const hold = path.join(dir, 'locks', id + '.d');
+  fs.mkdirSync(hold, { recursive: true });
+  const value = { by, project, task, pid: process.pid, start: short(), host: os.hostname(), until: '', ...extra };
+  fs.writeFileSync(path.join(hold, 'info'), Object.entries(value).map(([key, content]) => `${key}\t${content}\n`).join(''));
+};
+const command = (verb, id, ...args) => spawnSync(res, ['device', verb, id, ...context, ...args], {
+  cwd: dir, env, encoding: 'utf8', timeout: 45_000,
+});
+function pass(verb, id, ...args) {
+  const got = command(verb, id, ...args);
+  assert.equal(got.status, 0, got.stderr || got.error?.message);
+  return JSON.parse(got.stdout);
+}
+function blocked(kind, verb, id, ...args) {
+  const got = command(verb, id, ...args);
+  assert.notEqual(got.status, 0, got.stdout);
+  assert.equal(JSON.parse(got.stdout).status, kind, got.stderr);
+  return got;
+}
+const register = (id, appProject = project, version = '1.0/1') => {
+  const file = path.join(dir, 'device-apps.json');
+  const registry = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : { schema: 1, devices: {} };
+  registry.devices[id] = { [bundle]: { project: appProject, task, name: label, version, at: short() } };
+  fs.writeFileSync(file, JSON.stringify(registry));
+};
+
+try {
+  fs.mkdirSync(bin);
+  fs.mkdirSync(path.join(dir, 'locks'));
+  fs.writeFileSync(trace, '');
+  fs.writeFileSync(state, JSON.stringify({ awake: false, locked: true, androidPresent: false, volume: 3, airplane: false,
+    wifi: true, bluetooth: true, temperature: 295, iOSMode: 'success', legacyBlack: false, androidPID: 0, iosPID: 0,
+    legacyPID: 0, legacyVersion: '1.0/1' }));
+  fs.writeFileSync(path.join(dir, 'resources.tsv'), Object.entries(ids).map(([id, target]) =>
+    [id, 'device', id === 'iphone15pm' ? 'never' : 'open', target, 'fixture'].join('\t')).join('\n') + '\n');
+  fs.writeFileSync(path.join(bin, 'fixture'), `#!${process.execPath}\n` + String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const tool = path.basename(process.argv[1]);
+const args = process.argv.slice(2);
+const f = process.env.FIXTURE_STATE, s = JSON.parse(fs.readFileSync(f));
+const bundle = process.env.FIXTURE_BUNDLE, label = process.env.FIXTURE_NAME;
+const appURL = 'file:///private/var/containers/Bundle/Application/fixture/Fixture.app/';
+const save = () => fs.writeFileSync(f, JSON.stringify(s));
+const out = text => console.log(text);
+const error = text => { console.error(text); process.exit(1); };
+const json = value => out(JSON.stringify(value));
+const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex');
+const after = flag => args[args.indexOf(flag) + 1];
+fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
+
+if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
+else if (tool === 'iproxy') {
+  const http = require('node:http');
+  const port = Number(args.at(-1).split(':')[0]);
+  let page = 'root';
+  const node = (type, name, x, y, width, height, value, label) =>
+    '<x type="' + type + '" name="' + name + '" x="' + x + '" y="' + y + '" width="' + width +
+    '" height="' + height + '" value="' + (value ?? '') + '" label="' + (label ?? '') + '" visible="true"/>';
+  const wrap = rows => '<screen>' + rows.join('') + '</screen>';
+  const source = () => {
+    if (page === 'volume') return wrap([node('XCUIElementTypeOther', 'Volume', 150, 90, 20, 20, '0%')]);
+    if (page !== 'root') {
+      const label = page === 'wifi' ? 'Wi-Fi' : 'Bluetooth';
+      return wrap([node('XCUIElementTypeNavigationBar', label, 1, 1, 400, 44),
+        node('XCUIElementTypeSwitch', label, 320, 130, 50, 30, Number(s[page]))]);
+    }
+    return wrap([node('XCUIElementTypeCell', 'com.apple.settings.airplaneMode', 20, 100, 374, 50, Number(s.airplane)),
+      node('XCUIElementTypeSwitch', 'Airplane Mode', 320, 110, 50, 30, Number(s.airplane)),
+      node('XCUIElementTypeCell', 'com.apple.settings.wifi', 20, 160, 374, 50, '', 'Wi-Fi, ' + (s.wifi ? 'On' : 'Off')),
+      node('XCUIElementTypeCell', 'com.apple.settings.bluetooth', 20, 220, 374, 50, '', 'Bluetooth, ' + (s.bluetooth ? 'On' : 'Off'))]);
+  };
+  http.createServer(async (request, response) => {
+    let data = '';
+    for await (const chunk of request) data += chunk;
+    const body = data ? JSON.parse(data) : {};
+    const route = request.url.split('/FWDA')[1];
+    let value = {};
+    if (route === '/window/size') value = { width: 414, height: 896 };
+    else if (route === '/source') value = source();
+    else if (route === '/wda/apps/launch') page = 'root';
+    else if (route === '/wda/dragfromtoforduration') page = 'volume';
+    else if (route === '/wda/pressButton') page = 'root';
+    else if (route === '/wda/tap/0') {
+      if (page === 'wifi' || page === 'bluetooth') s[page] = !s[page];
+      else if (body.y < 150) s.airplane = !s.airplane;
+      else page = body.y < 220 ? 'wifi' : 'bluetooth';
+      save();
+    } else { response.statusCode = 404; }
+    response.end(JSON.stringify({ value }));
+  }).listen(port, '127.0.0.1');
+} else if (tool === 'sips') {
+  const b = Buffer.alloc(58);
+  b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
+  b[54] = s.captureBlack ? 0 : 255;
+  fs.writeFileSync(after('--out'), b);
+} else if (tool === 'codesign') {
+  if (args.includes('--extract-certificates')) fs.writeFileSync(after('--extract-certificates') + '0', 'fake-cert');
+} else if (tool === 'aapt2') {
+  const v = fs.readFileSync(args.at(-1), 'utf8') === 'version-two' ? '2' : '1';
+  out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");
+  out("application-label:'" + label + "'");
+} else if (tool === 'apksigner') { out('Signer #1 certificate SHA-256 digest: ' + 'ab'.repeat(32)); }
+else if (tool === 'xcrun') {
+  if (args[0] === 'xctrace') {
+    if (args[1] === 'export') out('<trace><state fmt="' + (s.thermal || 'Nominal') + '"/></trace>');
+  } else {
+    const legacy = after('--device') === 'FAKEIOS8';
+    if (args[3] === 'lockState') {
+      if (legacy && !s.legacyUnlocked) error('unsupported device');
+      json({ result: { passcodeRequired: false, unlockedSinceBoot: true } });
+    } else if (args[3] === 'apps') {
+      if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
+      json({ result: { apps: [{ bundleIdentifier: bundle, name: label, version: '1.0', bundleVersion: '1', url: appURL }] } });
+    } else if (args[3] === 'processes') {
+      json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
+    } else if (args[3] === 'terminate') {
+      s.iosPID = 0;
+      save();
+    } else if (args[2] === 'install') {
+      out('app installed');
+    } else if (args[3] === 'launch') {
+      if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
+      if (s.iOSMode === 'locked') error('CoreDeviceError 10002: Device is locked');
+      if (s.iOSMode === 'generic') error('CoreDeviceError 10002 (Invalid argument)');
+      if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
+      if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
+      else s.iosPID = 200;
+      save();
+      if (args.includes('--console')) console.error('fixture stderr receipt');
+    } else error('unexpected xcrun call');
+  }
+} else if (tool === 'pymobiledevice3') {
+  if (args[1] === 'list') json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: s.legacyVersion.split('/')[0],
+    CFBundleVersion: s.legacyVersion.split('/')[1], Path: '/Fixture.app' } });
+  else if (args[1] === 'install') {
+    s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed');
+  } else if (args[2] === 'launch') {
+    s.legacyPID = 120; save(); console.error('legacy stderr receipt');
+  } else if (args[2] === 'process-id-for-bundle-id') out(s.legacyPID);
+  else if (args[2] === 'kill') { s.legacyPID = 0; save(); }
+  else if (args[2] === 'screenshot') {
+    s.captureBlack = after('--udid') === 'FAKEIOS8' && s.legacyBlack;
+    save();
+    fs.writeFileSync(args.at(-1), png);
+  } else if (args[1] === 'live') out('fixture app syslog');
+  else error('unexpected pymobiledevice3 call');
+} else if (tool === 'adb') {
+  const action = args[2], script = args[3] ?? '';
+  const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
+  if (action === 'get-state') out('device');
+  else if (action === 'exec-out') { s.captureBlack = false; save(); process.stdout.write(png); }
+  else if (action === 'install') {
+    if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
+    if (args[3] !== '-r') error('must use in-place install');
+    s.androidPresent = true; s.androidAPK = fs.readFileSync(args[4], 'utf8'); save(); out('Success');
+  } else if (action === 'pull') fs.writeFileSync(args[4], s.androidAPK);
+  else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
+  else if (words[0] === 'pm' && words[1] === 'list') { if (s.androidPresent) out('package:' + bundle); }
+  else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/fixture/base.apk');
+  else if (words[0] === 'pidof') {
+    if (!s.androidPID) process.exit(1);
+    out(s.androidPID);
+  } else if (words[0] === 'am') {
+    s.androidPID = words[1] === 'force-stop' ? 0 : 330;
+    save();
+    out('Status: ok');
+  } else if (words[0] === 'input') { s.awake = true; save(); }
+  else if (words[0] === 'wm') { s.locked = false; save(); }
+  else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
+  else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
+  else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' + bundle + '/.FixtureActivity t1}');
+  else if (words[1] === 'battery') out('  temperature: ' + s.temperature);
+  else if (words[0] === 'settings') {
+    const map = { airplane_mode_on: 'airplane', wifi_on: 'wifi', bluetooth_on: 'bluetooth' };
+    out(Number(s[map[words[3]]]));
+  } else if (words[1] === 'media_session') {
+    if (words.includes('--set')) { s.volume = Number(words.at(-1)); save(); }
+    out('volume is ' + s.volume + ' in range [0..15]');
+  } else if (words[1] === 'connectivity') {
+    s.airplane = words[3] === 'enable'; s.wifi = !s.airplane; save();
+  } else if (words[0] === 'svc') { s[words[1]] = words[2] === 'enable'; save(); }
+  else error('unexpected adb command');
+} else error('unexpected fixture binary');
+`, { mode: 0o700 });
+  for (const tool of ['xcrun', 'adb', 'pymobiledevice3', 'ideviceinfo', 'sips', 'aapt2', 'apksigner', 'codesign', 'iproxy']) {
+    fs.symlinkSync('fixture', path.join(bin, tool));
+  }
+
+  blocked('DEVICE_FORBIDDEN', 'info', 'iphone15pm');
+  blocked('LEASE_REQUIRED', 'info', 's21');
+  lease('s21', { pid: 2147483647 });
+  blocked('LEASE_REQUIRED', 'info', 's21');
+  lease('s21', { start: short() - 7200 });
+  blocked('LEASE_REQUIRED', 'info', 's21');
+  lease('s21', { start: short() - 65, until: '+1m' });
+  blocked('LEASE_EXPIRED', 'info', 's21');
+  lease('s21', { project: 'wrong-project' });
+  blocked('LEASE_REQUIRED', 'info', 's21');
+  assert.deepEqual(calls(), []);
+
+  lease('s21');
+  assert.equal(pass('info', 's21').observed, 'device');
+  assert.equal(pass('screen-state', 's21').screen, 'off-or-dozing');
+  assert.equal(pass('wake', 's21').screen, 'on');
+  assert.equal(pass('ensure-unlocked', 's21').locked, false);
+  assert.deepEqual(pass('preflight', 's21', '--thermal').thermal, { batteryDecic: 295, ready: true });
+  update({ temperature: 296 });
+  blocked('THERMAL_GATE', 'preflight', 's21', '--thermal');
+  assert.equal(pass('volume', 's21', '--set', '5').value, 5);
+  const baseline = path.join(dir, 'baseline.json');
+  const handback = path.join(dir, 'handback.json');
+  pass('safe-state', 's21', '--snapshot', baseline);
+  update({ airplane: true, wifi: false, bluetooth: false, volume: 2 });
+  const restored = pass('safe-state', 's21', '--restore', baseline, '--receipt', handback);
+  assert.deepEqual(restored.fields, { airplane: false, wifi: true, bluetooth: true, volume: 5, screen: 'on' });
+  assert.equal(JSON.parse(fs.readFileSync(handback)).comparison.bluetooth.status, 'VERIFIED');
+  pass('screenshot', 's21', '--out', path.join(dir, 'android.png'));
+  blocked('EVIDENCE_PATH', 'screenshot', 's21', '--out', path.join(dir, 'android.png'));
+  blocked('USAGE', 'uninstall', 's21');
+  blocked('USAGE', 'clear-data', 's21');
+  blocked('PROTECTED_APP', 'launch', 's21', '--bundle', 'com.ss.android.ugc.trill', '--name', 'TikTok');
+  const apk = path.join(dir, 'artifact.apk');
+  fs.writeFileSync(apk, 'version-one');
+  const digest = () => createHash('sha256').update(fs.readFileSync(apk)).digest('hex');
+  const packageArgs = () => [...app, '--artifact', apk, '--sha256', digest(), '--signer', 'ab'.repeat(32)];
+  update({ installPolicy: true });
+  blocked('INSTALL_POLICY', 'install', 's21', ...packageArgs());
+  update({ installPolicy: false });
+  assert.equal(pass('install', 's21', ...packageArgs()).version, '1.0/1');
+  fs.writeFileSync(apk, 'version-two');
+  assert.equal(pass('install', 's21', ...packageArgs()).version, '2.0/2');
+  const launched = pass('launch', 's21', ...app, '--activity', '.FixtureActivity', '--arg', '--demo', '--env', 'FIXTURE=hello');
+  assert.deepEqual(launched.pids, [330]);
+  assert.equal(launched.foreground, true);
+  const log = path.join(dir, 'android.log');
+  assert.equal(pass('logs', 's21', ...app, '--out', log).pid, 330);
+  assert.match(fs.readFileSync(log, 'utf8'), /fixture app logcat/);
+  assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /FAKE_VALUE/);
+  assert.deepEqual(pass('terminate', 's21', ...app).pids, []);
+
+  const plan = path.join(dir, 'plan.json');
+  register('s21', 'another-project', '2.0/2');
+  fs.writeFileSync(plan, JSON.stringify([['install', ...packageArgs()], ['launch', ...app],
+    ['screenshot', '--out', path.join(dir, 'cancelled.png')]]));
+  const before = calls().length;
+  const cancelled = blocked('WRONG_OWNER', 'run', 's21', '--plan', plan);
+  assert.equal(JSON.parse(cancelled.stdout).details.cancelled, 2);
+  assert.equal(calls().length, before);
+  assert.equal(fs.existsSync(path.join(dir, 'cancelled.png')), false);
+
+  lease('iphone8');
+  register('iphone8');
+  assert.equal(pass('info', 'iphone8').observed, '16.7.10');
+  const legacyImage = path.join(dir, 'legacy.png');
+  update({ legacyBlack: true });
+  const woken = pass('wake', 'iphone8', ...app, '--out', legacyImage);
+  assert.equal(woken.capture.image, 'visible');
+  assert.equal(woken.locked, 'UNVERIFIED');
+  assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args[2] === 'launch'));
+  assert.ok(calls().some(row => row.tool === 'xcrun' && row.args[3] === 'launch' && row.args.includes('FAKEIOS8')));
+  assert.equal(pass('volume', 'iphone8').value, 'UNVERIFIED');
+  assert.match(blocked('NEEDS_HUMAN', 'volume', 'iphone8', '--set', '0').stderr, /^needs human: /);
+  const stderr = path.join(dir, 'legacy-stderr.log');
+  assert.equal(pass('launch', 'iphone8', ...app, '--env', 'PCM_MODE=zero', '--arg', 'two words', '--out', stderr).pids[0], 120);
+  assert.match(fs.readFileSync(stderr, 'utf8'), /legacy stderr receipt/);
+  fs.appendFileSync(stderr, '\noutputVolume=0.25\n');
+  assert.equal(pass('volume', 'iphone8', '--app-receipt', stderr).value, 0.25);
+  pass('logs', 'iphone8', ...app, '--out', path.join(dir, 'legacy-syslog.log'));
+  const packageDir = path.join(dir, 'fixture.app');
+  fs.mkdirSync(packageDir);
+  const plist = '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>' +
+    bundle + '</string><key>CFBundleDisplayName</key><string>' + label +
+    '</string><key>CFBundleShortVersionString</key><string>2.0</string><key>CFBundleVersion</key><string>2</string></dict></plist>';
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), plist);
+  const sha256 = value => createHash('sha256').update(value).digest('hex');
+  const appPin = sha256(JSON.stringify([['Info.plist', 'file', sha256(plist)]]));
+  const iosInstall = pass('install', 'iphone8', ...app, '--artifact', packageDir, '--sha256', appPin,
+    '--signer', sha256('fake-cert'));
+  assert.equal(iosInstall.version, '2.0/2');
+  const legacyState = pass('safe-state', 'iphone8');
+  assert.equal(legacyState.comparison.volume.status, 'UNVERIFIED');
+
+  lease('iphone11');
+  register('iphone11');
+  assert.equal(pass('preflight', 'iphone11', ...app, '--thermal').thermal.state, 0);
+  update({ thermal: 'Serious' });
+  blocked('THERMAL_GATE', 'preflight', 'iphone11', ...app, '--thermal');
+  assert.equal(pass('ensure-unlocked', 'iphone11').locked, false);
+  update({ iOSMode: 'verify' });
+  blocked('VERIFY_APP', 'verify-developer', 'iphone11', ...app);
+  const trusted = blocked('NEEDS_HUMAN', 'verify-developer', 'iphone11', ...app, '--manual');
+  assert.match(trusted.stderr, /ppq\.apple\.com/);
+  assert.equal(JSON.parse(trusted.stdout).details.observed, 'VERIFY_APP');
+  update({ iOSMode: 'generic' });
+  blocked('COREDEVICE_10002', 'launch', 'iphone11', ...app);
+  update({ iOSMode: 'contention', dropRead: true });
+  const iosBefore = calls().length;
+  pass('launch', 'iphone11', ...app, '--env', 'FIXTURE=typed', '--arg', '--run', '--out', path.join(dir, 'core-stderr.log'));
+  const retried = calls().slice(iosBefore);
+  const coreLaunches = retried.filter(row => row.tool === 'xcrun' && row.args[3] === 'launch');
+  assert.equal(coreLaunches.length, 2);
+  assert.ok(coreLaunches[1].at - coreLaunches[0].at >= 2400);
+  assert.equal(retried.filter(row => row.args[3] === 'apps').length, 2);
+  const wdaFile = path.join(dir, 'wda-state.json');
+  update({ airplane: false, wifi: true, bluetooth: false });
+  const wda = pass('safe-state', 'iphone11', '--preset', 'webview-silent', '--wda-bundle', bundle,
+    '--wda-name', label, '--wda-session', 'FWDA', '--receipt', wdaFile);
+  assert.deepEqual(wda.changed, ['airplane', 'wifi', 'bluetooth']);
+  assert.equal(wda.comparison.volume.status, 'VERIFIED');
+  assert.deepEqual(pass('terminate', 'iphone11', ...app).pids, []);
+  const observation = path.join(dir, 'observed.json');
+  const info = pass('info', 'iphone11');
+  assert.equal(info.profile.host, 'main-mini');
+  fs.writeFileSync(observation, JSON.stringify({ device: 'iphone11', project, task, leaseStart: info.leaseStart,
+    observedAt: new Date().toISOString(), source: 'approved-wda', fields: { airplane: true, wifi: false, bluetooth: true, volume: 0 } }));
+  const finalState = path.join(dir, 'final-state.json');
+  assert.equal(pass('safe-state', 'iphone11', '--preset', 'webview-silent', '--observe', observation,
+    '--receipt', finalState).comparison.volume.status, 'VERIFIED');
+  const released = pass('hand-back', 'iphone11', ...app, '--state-receipt', finalState, '--receipt', path.join(dir, 'returned.json'));
+  assert.equal(released.lease, 'free');
+  blocked('LEASE_REQUIRED', 'info', 'iphone11');
+
+  assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
+  const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },
+    'adb', ['-s', 'FAKEMINI2', 'shell', "arg 'with spaces'"]);
+  assert.match(remote.at(-1), /hostname.*Bytedances-Mac-mini[.]local/);
+  assert.match(remote.at(-1), /FAKEMINI2/);
+
+  assert.equal(diagnose({ stdout: Buffer.from('CoreDeviceError 10002: Device is locked'), stderr: Buffer.alloc(0) }), 'LOCKED');
+  const genericDenial = 'CoreDeviceError 10002: invalid code signature, inadequate entitlements or developer not been explicitly trusted';
+  assert.equal(diagnose({ stdout: Buffer.from(genericDenial), stderr: Buffer.alloc(0) }), 'COREDEVICE_10002');
+  assert.equal(diagnose({ stdout: Buffer.from(genericDenial), stderr: Buffer.from('Unable to Verify App') }), 'VERIFY_APP');
+  assert.deepEqual(androidScreen('mWakefulness=Awake', 'no keyguard output'), { screen: 'on', locked: 'UNVERIFIED' });
+  assert.ok(!calls().some(row => row.args.some(arg => /\b(?:uninstall|pm clear)\b/.test(arg))));
+  console.log('device-kit lease, native transports, safety and evidence scenarios passed');
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}

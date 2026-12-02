@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "devices": {
+    "iphone8": {
+      "model": "iPhone 8 (iPhone10,1)",
+      "host": "main-mini",
+      "os": "iOS 16.7.10",
+      "platform": "ios",
+      "transport": "dvt",
+      "wake": ["dvt", "coredevice"],
+      "volume": "test-app-readback",
+      "thermal": { "stateBelow": 2 },
+      "safeState": "runner-readback",
+      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot"],
+      "protectedApps": ["com.apple.Preferences"],
+      "protectedBundlePatterns": ["[.](perf|lynx)([.]|$)"],
+      "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
+      "quirks": ["Use a pinned classic DDI and one DVT session. Xcode 27 cannot provide WDA on this phone.", "Launch the exact owned app before requesting physical wake. CoreDevice wake is an observed fallback, not a general iOS 16 lifecycle backend.", "T206 read 0.25 in app stderr. Use zero PCM for silent fixtures when appropriate."],
+      "sources": ["inputs/lynx.md §§1–8", "inputs/webview.md §§1,3–7", "inputs/vak.md", "Webview T416/T45b", "Lynx T206/T237"]
+    },
+    "iphone11": {
+      "model": "iPhone 11 (iPhone12,1)",
+      "host": "main-mini",
+      "os": "iOS 18.5 (last recorded)",
+      "platform": "ios",
+      "transport": "coredevice",
+      "wake": ["coredevice"],
+      "volume": "runner-readback",
+      "thermal": { "stateBelow": 2 },
+      "safeState": "bound-wda",
+      "wda": { "viewport": [414, 896] },
+      "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
+      "presets": {
+        "webview-silent": { "airplane": true, "wifi": false, "bluetooth": true, "volume": 0 },
+        "vak-offline": { "airplane": true, "wifi": false, "bluetooth": true }
+      },
+      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot"],
+      "protectedApps": ["com.apple.Preferences"],
+      "quirks": ["Use the ownership registry for the borrowed TrillInhouse1 bundle. Bundle text alone does not identify VAK or TikTok.", "Use WDA only through an approved, bound session. Unique Adjustable Volume is a readback, not a calibrated write target.", "10002 needs accompanying evidence to distinguish lock, trust, signing and transport."],
+      "sources": ["inputs/lynx.md §§1,4–8", "inputs/webview.md §§5–14", "inputs/vak.md", "Webview T380", "VAK W1250"]
+    },
+    "s21": {
+      "model": "Samsung Galaxy S21 Ultra (SM-G9980)",
+      "host": "main-mini",
+      "os": "Android 15",
+      "platform": "android",
+      "transport": "adb",
+      "wake": ["adb"],
+      "volume": "media-session",
+      "thermal": { "batteryDecicAtMost": 295 },
+      "safeState": "snapshot",
+      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot", "security-policy-change"],
+      "protectedApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically", "com.zhiliaoapp.musically.ep", "com.airwatch.androidagent"],
+      "inPlaceOnlyApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically"],
+      "quirks": ["Install only with adb install -r. Play Protect or AirWatch refusal requires stopping, preserving the app and reporting the exact blocker.", "Use the measured baseline. Media speaker setting and active routed volume are separate.", "A black capture can be FLAG_SECURE. Do not infer screen off from a screenshot."],
+      "sources": ["inputs/lynx.md §§9–11", "inputs/webview.md §§2,8,12–15", "inputs/vak.md", "s21 resource notes", "VAK W1191/W1250 and s21-health"]
+    },
+    "ipad-air": {
+      "model": "iPad Air 11-inch (M2)",
+      "host": "main-mini",
+      "os": "unverified",
+      "policy": "ask-user",
+      "forbiddenProjects": ["video-agent"],
+      "forbiddenActions": ["all-device-io"],
+      "protectedApps": [],
+      "quirks": ["No qualified backend yet. Ask-user policy remains with the resource owner."],
+      "sources": ["resources.tsv"]
+    },
+    "iphone15pm": {
+      "model": "iPhone 15 Pro Max",
+      "host": "main-mini",
+      "os": "unverified",
+      "policy": "never",
+      "forbiddenActions": ["all"],
+      "protectedApps": [],
+      "quirks": [],
+      "sources": ["resources.tsv", "global rules"]
+    }
+  }
+}

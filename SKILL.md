@@ -373,6 +373,7 @@ copied, so a user card approving the step and accepting the loss plus a verified
 `Library/SplashBoard/`, verify before any install and install over the top when save data matters.
 A Codex refusal of an allowed prompt routes that step to Claude, never a user tap request.
 Disconnect handling preserves ownership within the lease deadline; longer access needs renewal.
+Use `res device` and the [shared device cookbook](references/devices.md) for lease-scoped operations and model-specific readiness checks.
 
 ## Integration, communication and policy ownership
 

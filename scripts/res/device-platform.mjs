@@ -1,0 +1,330 @@
+import path from 'node:path';
+
+export const UNKNOWN = 'UNVERIFIED';
+export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
+export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
+
+export function diagnose(result) {
+  const input = result.stdout.toString() + '\n' + result.stderr.toString();
+  // CoreDevice can include a generic list of possible causes in a 10002
+  // denial. The list itself proves neither signing failure nor missing trust.
+  const signature = /invalid code signature|code signature is (?:not valid|invalid)|inadequate entitlements/i;
+  const trust = /untrusted developer|not (?:been )?explicitly trusted|untrusted (?:provisioning )?profile/i;
+  const genericDenial = /\b10002\b/.test(input) && signature.test(input) && trust.test(input);
+  if (/Unable to Verify App|无法验证\s*App/i.test(input) || !genericDenial && trust.test(input)) return 'VERIFY_APP';
+  if (/signature mismatch|INSTALL_FAILED_(?:UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE)/i.test(input)
+    || !genericDenial && signature.test(input)) return 'SIGNATURE_OR_VERSION';
+  if (/INSTALL_FAILED_VERIFICATION_FAILURE|Play Protect|AirWatch|INSTALL_FAILED_USER_RESTRICTED/i.test(input)) return 'INSTALL_POLICY';
+  if (/device (?:is )?locked|\bLocked\b|passcode required/i.test(input)) return 'LOCKED';
+  if (/\b10002\b/.test(input)) {
+    return /another (?:launch|operation|session)|concurrent (?:launch|operation)|already (?:launching|in progress)/i.test(input)
+      ? 'HOST_CONTENTION' : 'COREDEVICE_10002';
+  }
+  if (/device (?:not found|is not available)|unsupported (?:device|platform)|iOS 17 or later/i.test(input)) return 'TOOL_UNAVAILABLE';
+  if (/CoreDeviceError[^\n]*(?:7000|4000)|POSIX[^\n]*(?:code[=: ]+60|error 60)|connection (?:reset|closed|no longer valid)|device offline|broken pipe/i.test(input)) return 'TRANSPORT';
+  return result.timedOut ? 'TIMEOUT' : 'COMMAND_FAILED';
+}
+
+export function requireResult(result, verb) {
+  if (result.code !== 0 || result.timedOut) {
+    const code = diagnose(result);
+    const error = Error(`${verb} failed (${code}; exit ${result.code ?? 'unknown'})`);
+    error.kind = code;
+    throw error;
+  }
+  return result.stdout.toString().trim();
+}
+
+const numeric = value => /^[0-9]+$/.test(String(value)) ? Number(value) : UNKNOWN;
+const binary = value => value === '0' ? false : value === '1' ? true : UNKNOWN;
+
+export function androidScreen(power, window) {
+  const wake = power.match(/^\s*mWakefulness=(Awake|Asleep|Dozing|Dreaming)\s*$/m)?.[1];
+  const lock = window.match(/^\s*(?:mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard)=(true|false)\s*$/m)?.[1]
+    ?? window.match(/^\s*(?:KeyguardServiceDelegate)?\s*.*?\bshowing=(true|false)\s*$/m)?.[1];
+  return { screen: wake === 'Awake' ? 'on' : wake ? 'off-or-dozing' : UNKNOWN,
+    locked: lock === 'true' ? true : lock === 'false' ? false : UNKNOWN };
+}
+
+export function androidPackage(output) {
+  const bundle = output.match(/^package: name='([^']+)'/m)?.[1];
+  const code = output.match(/^package: .*\bversionCode='(\d+)'/m)?.[1];
+  const version = output.match(/^package: .*\bversionName='([^']+)'/m)?.[1];
+  const name = output.match(/^application-label:'(.+)'$/m)?.[1];
+  if (!bundle || !code || !version || !name) throw Error('APK package ID, label or build could not be verified');
+  return { bundle, name, version: version + '/' + code, code };
+}
+
+const plistInfo = String.raw`
+import hashlib, json, pathlib, plistlib, re, shutil, subprocess, sys, tempfile, zipfile
+
+p = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as scratch:
+    temp = pathlib.Path(scratch)
+    if p.suffix == '.ipa':
+        with zipfile.ZipFile(p) as z:
+            names = z.namelist()
+            if any(n.startswith('__MACOSX/') or '/._' in n for n in names):
+                raise ValueError('IPA has AppleDouble entries')
+            entries = [n for n in names if re.fullmatch(r'Payload/[^/]+[.]app/Info[.]plist', n)]
+            if len(entries) != 1:
+                raise ValueError('expected one application')
+            data = plistlib.loads(z.read(entries[0]))
+            executable = data['CFBundleExecutable']
+            if not executable or pathlib.PurePosixPath(executable).name != executable or executable in ('.', '..'):
+                raise ValueError('invalid executable name')
+            signed = temp / 'app-executable'
+            source = str(pathlib.PurePosixPath(entries[0]).parent / executable)
+            with z.open(source) as binary, signed.open('xb') as destination:
+                shutil.copyfileobj(binary, destination)
+    else:
+        data = plistlib.loads((p / 'Info.plist').read_bytes())
+        signed = p
+        subprocess.run(['codesign', '--verify', '--strict', '--deep', str(signed)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    certificate = temp / 'certificate'
+    subprocess.run(['codesign', '-d', '--extract-certificates', str(certificate), str(signed)], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    signer = hashlib.sha256((temp / 'certificate0').read_bytes()).hexdigest()
+    print(json.dumps(dict(bundle=data['CFBundleIdentifier'], name=data.get('CFBundleDisplayName') or data['CFBundleName'],
+                         version=str(data['CFBundleShortVersionString']) + '/' + str(data['CFBundleVersion']),
+                         signers=[signer])))
+`;
+
+const artifactHash = String.raw`
+import hashlib, json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+def file_hash(f):
+    h = hashlib.sha256()
+    with f.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+if p.is_symlink():
+    raise ValueError('artifact root cannot be a symlink')
+if p.is_file():
+    print(file_hash(p))
+else:
+    rows = []
+    for f in sorted(p.rglob('*')):
+        name = f.relative_to(p).as_posix()
+        if f.is_symlink():
+            rows.append([name, 'link', str(f.readlink())])
+        elif f.is_file():
+            rows.append([name, 'file', file_hash(f)])
+    print(hashlib.sha256(json.dumps(rows, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest())
+`;
+
+// Only host-local scratch is used by native tools. Transfer the exact named
+// image or parsed metadata to the controller over stdout.
+const screenshotDvt = `
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+pymobiledevice3 developer dvt screenshot --udid "$1" "$d/screen.png" >&2
+cat "$d/screen.png"
+`;
+const thermalTrace = `
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+xcrun xctrace record --template 'Activity Monitor' --device "$1" --all-processes --time-limit 10s --output "$d/thermal.trace" >&2
+xcrun xctrace export --input "$d/thermal.trace" --xpath '/trace-toc/run/data/table[@schema="device-thermal-state-intervals"]'
+`;
+const inspectApk = `
+set -e
+sdk="$ANDROID_SDK_ROOT"
+[ -n "$sdk" ] || sdk="$ANDROID_HOME"
+[ -n "$sdk" ] || sdk="$HOME/Library/Android/sdk"
+find_tool() {
+  command -v "$1" || find "$sdk/build-tools" -type f -name "$1" | sort -r | head -n 1
+}
+aapt=$(find_tool aapt2)
+apksigner=$(find_tool apksigner)
+test -x "$aapt" && test -x "$apksigner"
+"$aapt" dump badging "$1"
+certs=$("$apksigner" verify --print-certs "$1")
+printf '%s\n' "$certs" | awk '/certificate SHA-256 digest:/ { print }'
+`;
+
+export function platform(profile, target, invoke) {
+  const ios = profile.platform === 'ios';
+  const legacy = profile.transport === 'dvt';
+  const execute = async (exe, args, label, options) => requireResult(await invoke(exe, args, options), label);
+  const adb = (args, options) => invoke('adb', ['-s', target, ...args], options);
+  // adb shell joins argv into a remote shell command. Quote each argument.
+  const shell = async (args, label = 'adb shell') => requireResult(
+    await adb(['shell', args.map(shellQuote).join(' ')]), label);
+  const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
+  const coreInfo = async (kind, more = []) => {
+    const output = requireResult(await devicectl(['info', kind, '--device', target,
+      '--quiet', '--json-output', '-', ...more], { retry: true }), `CoreDevice ${kind}`);
+    const result = JSON.parse(output).result;
+    if (!result || typeof result !== 'object') throw Error(`missing CoreDevice ${kind} result`);
+    return result;
+  };
+  const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
+  const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
+
+  async function installed(bundle) {
+    if (!ios) {
+      const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
+      if (!list.split(/\r?\n/).includes('package:' + bundle)) return null;
+      const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
+      const base = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+\/base[.]apk)$/)?.[1]).filter(Boolean);
+      if (base.length !== 1) throw Error('installed base APK path could not be verified');
+      const output = await execute('sh', ['-c', `
+set -e
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+adb -s "$1" pull "$2" "$d/base.apk" >&2
+set -- "$d/base.apk"
+shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
+` + inspectApk, 'inspect-installed', target, base[0]],
+ 'installed APK metadata', { timeout: 90_000, retry: true });
+      const meta = apkMetadata(output);
+      if (meta.bundle !== bundle) throw Error('installed APK identity mismatch');
+      return meta;
+    }
+    if (legacy) {
+      const output = requireResult(await pmd(['apps', 'list', '--type', 'User'], { retry: true }), 'iOS app inventory');
+      const apps = JSON.parse(output);
+      if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw Error('unknown DVT app inventory shape');
+      const app = apps[bundle];
+      return app ? appMetadata(bundle, app.CFBundleDisplayName || app.CFBundleName,
+        app.CFBundleShortVersionString, app.CFBundleVersion, app.Path) : null;
+    }
+    const { apps } = await coreInfo('apps', ['--filter', `bundleIdentifier == "${bundle}"`]);
+    if (!Array.isArray(apps)) throw Error('unknown CoreDevice app inventory shape');
+    const matches = apps.filter(app => app.bundleIdentifier === bundle);
+    if (matches.length > 1) throw Error('ambiguous installed app');
+    const app = matches[0];
+    return app ? appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url) : null;
+  }
+
+  async function pids(bundle, app) {
+    if (!ios) {
+      const result = await adb(['shell', ['pidof', bundle].map(shellQuote).join(' ')]);
+      if (result.code === 1 && !result.stdout.length && !result.stderr.length) return [];
+      const output = requireResult(result, 'Android PID readback');
+      if (!/^\d+(?:\s+\d+)*$/.test(output)) throw Error('unverified Android PID output');
+      return output.split(/\s+/).map(Number);
+    }
+    if (legacy) {
+      const text = requireResult(await dvt(['process-id-for-bundle-id', bundle], { retry: true }), 'DVT PID readback');
+      if (!/^\d+$/.test(text)) throw Error('unverified DVT PID output');
+      return Number(text) ? [Number(text)] : [];
+    }
+    if (!app?.url) throw Error('installed CoreDevice app URL missing');
+    const { runningProcesses } = await coreInfo('processes');
+    if (!Array.isArray(runningProcesses)) throw Error('unknown CoreDevice process inventory shape');
+    const normalize = value => decodeURI(value.replace(/^file:\/\//, '').replace(/^\/private\/var\//, '/var/')).replace(/\/$/, '');
+    const prefix = normalize(app.url) + '/';
+    return runningProcesses.filter(row => typeof row.executable === 'string' && normalize(row.executable).startsWith(prefix))
+      .map(row => {
+        if (!Number.isInteger(row.processIdentifier) || row.processIdentifier < 1) throw Error('unverified CoreDevice PID');
+        return row.processIdentifier;
+      });
+  }
+
+  async function screen() {
+    if (!ios) return androidScreen(await shell(['dumpsys', 'power']), await shell(['dumpsys', 'window', 'policy']));
+    try {
+      const readback = await coreInfo('lockState');
+      return { locked: typeof readback.passcodeRequired === 'boolean' ? readback.passcodeRequired : UNKNOWN,
+        unlockedSinceBoot: readback.unlockedSinceBoot ?? UNKNOWN, screen: UNKNOWN };
+    } catch (error) {
+      if (!legacy || !['TOOL_UNAVAILABLE', 'COMMAND_FAILED'].includes(error.kind)) throw error;
+      return { locked: UNKNOWN, screen: UNKNOWN };
+    }
+  }
+
+  async function volume(set) {
+    const get = async () => {
+      const output = await shell(['cmd', 'media_session', 'volume', '--stream', '3', '--get'], 'Android media volume');
+      const match = output.match(/volume is (\d+) in range \[(\d+)\.\.(\d+)\]/i);
+      if (!match) return { value: UNKNOWN };
+      return { value: Number(match[1]), min: Number(match[2]), max: Number(match[3]), source: 'active media route' };
+    };
+    const current = await get();
+    if (set === undefined) return current;
+    if (!Number.isInteger(set) || current.value === UNKNOWN || set < current.min || set > current.max) throw Error('volume outside the observed media range');
+    if (set !== current.value) await shell(['cmd', 'media_session', 'volume', '--stream', '3', '--set', String(set)], 'set Android media volume');
+    const actual = await get();
+    if (actual.value !== set) throw Error('Android media volume readback mismatch');
+    return actual;
+  }
+
+  async function thermal() {
+    if (!ios) {
+      const text = await shell(['dumpsys', 'battery'], 'battery temperature');
+      const decic = numeric(text.match(/^\s*temperature:\s*(\d+)\s*$/m)?.[1]);
+      return { batteryDecic: decic, ready: decic === UNKNOWN ? UNKNOWN : decic <= profile.thermal.batteryDecicAtMost };
+    }
+    const xml = await execute('sh', ['-c', thermalTrace, 'thermal', target], 'xctrace thermal', { timeout: 45_000 });
+    const matches = [...xml.matchAll(/(?:fmt="|>)(Nominal|Fair|Serious|Critical)(?:"|<)/gi)];
+    const severity = ['nominal', 'fair', 'serious', 'critical'];
+    const state = matches.length ? Math.max(...matches.map(row => severity.indexOf(row[1].toLowerCase()))) : UNKNOWN;
+    return { state, ready: state === UNKNOWN ? UNKNOWN : state < profile.thermal.stateBelow, source: 'xctrace thermal intervals' };
+  }
+
+  return {
+    ios, legacy, shell, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
+    foreground: async bundle => {
+      const output = await shell(['dumpsys', 'activity', 'activities'], 'Android foreground readback');
+      const current = output.match(/^\s*(?:topResumedActivity|mResumedActivity)\s*[=:]\s*ActivityRecord\{[^\r\n]*?\bu0\s+([^ /]+)\//m)?.[1];
+      return current ? current === bundle : UNKNOWN;
+    },
+    connected: async () => ios
+      ? execute('ideviceinfo', ['-u', target, '-k', 'ProductVersion'], 'USB device OS', { retry: true })
+      : execute('adb', ['-s', target, 'get-state'], 'Android USB state', { retry: true }),
+    artifact: async file => ios
+      ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file], 'iOS package metadata'))
+      : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
+    hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
+    screenshot: () => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true })
+      : adb(['exec-out', 'screencap', '-p'], { retry: true }),
+    iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
+    settings: async () => {
+      const safely = async (probe) => {
+        try { return await probe(); }
+        catch (error) {
+          if (/^LEASE|^CANCELLED/.test(error.kind ?? '')) throw error;
+          return UNKNOWN;
+        }
+      };
+      const read = name => shell(['settings', 'get', 'global', name]);
+      return {
+        airplane: await safely(async () => binary(await read('airplane_mode_on'))),
+        wifi: await safely(async () => {
+          const value = await read('wifi_on');
+          return value === '2' ? true : value === '3' ? false : binary(value);
+        }),
+        bluetooth: await safely(async () => binary(await read('bluetooth_on'))),
+        volume: await safely(async () => (await volume()).value),
+        screen: await safely(async () => (await screen()).screen),
+      };
+    },
+    set: async (field, value) => {
+      if (field === 'volume') return volume(value);
+      const commands = {
+        airplane: ['cmd', 'connectivity', 'airplane-mode'],
+        wifi: ['svc', 'wifi'],
+        bluetooth: ['svc', 'bluetooth'],
+      };
+      return shell([...commands[field], value ? 'enable' : 'disable'], `set Android ${field}`);
+    },
+  };
+}
+
+function appMetadata(bundle, name, short, build, url) {
+  if (!name || !short || !build) throw Error('installed app metadata incomplete');
+  return { bundle, name, version: String(short) + '/' + String(build), url };
+}
+
+function apkMetadata(output) {
+  const signers = [...output.matchAll(/certificate SHA-256 digest:\s*([0-9a-f]{64})/gi)].map(row => row[1].toLowerCase()).sort();
+  if (!signers.length) throw Error('APK signer fingerprint missing');
+  return { ...androidPackage(output), signers,
+    sha256: output.match(/^base-apk-sha256: ([a-f0-9]{64})$/m)?.[1] };
+}

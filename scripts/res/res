@@ -23,7 +23,7 @@ RES_PYTHON=python3
 # the system Bash creates here-document files in the working directory.
 if [ -n "${RES_QUERY_SCRATCH:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}:${2:-}" in
-    status:*|holder:*|audit:*|slot-host:*|device-app:check|device-app:list)
+    status:*|holder:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
       RES_PYTHON="${RES_QUERY_PYTHON:-python3}"
       if [ "$PWD" != "$RES_QUERY_SCRATCH" ]; then
         case "$0" in /*) query_res="$0" ;; *) query_res="$PWD/$0" ;; esac
@@ -574,9 +574,30 @@ def bounded_output(argv, deadline):
         return None
 
 
+def device_profile_host(id):
+    command = os.environ.get('RES_SELF_COMMAND', '')
+    if not command:
+        return ''
+    path = os.path.join(os.path.dirname(os.path.realpath(command)), '../../references/device-profiles.json')
+    try:
+        with open(path) as stream:
+            return json.load(stream)['devices'].get(id, {}).get('host', '')
+    except FileNotFoundError:
+        return ''  # A legacy standalone copy does not ship device profiles.
+
+
 def device_link(root, id, row):
     device = row[2]
     if device == '-': return '-'
+    if device_profile_host(id) == 'mini2':
+        import subprocess
+        helper = os.path.join(os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])), 'device-host.mjs')
+        try:
+            result = subprocess.run(['node', helper, id, device], capture_output=True, text=True, timeout=28)
+            return 'connected' if result.returncode == 0 and result.stdout.strip() == 'connected' else 'not seen'
+        except (OSError, subprocess.TimeoutExpired):
+            return 'unknown'
+
     if row[1] == 'never': return 'not probed'
     deadline = time.monotonic() + 0.65
     def probe_link():
@@ -701,6 +722,22 @@ def observation_main(root, action, id, by=''):
             value=json.loads(result.stdout)
             rows[id]=['remote',value['policy'],'-',value['target']+' caps='+','.join(value['caps'])+' dynamic-host-row']
     if id and id not in rows: raise ValueError("unknown resource '%s'" % id)
+    if action == 'device-lease':
+        kind, policy, target, _ = rows[id]
+        if kind != 'device' or policy not in ('open', 'ask-user') or target == '-':
+            raise ValueError('device operation forbidden by resource policy')
+        value = read_hold(os.path.join(root, 'locks', id + '.d'))
+        pid = value.get('pid', '')
+        start = value.get('start', '')
+        if (value.get('_observation') or value.get('by') != by or not by
+                or value.get('host') != os.uname().nodename or not pid.isdecimal()
+                or int(pid) < 2 or not observed_alive(pid) or not start.isdecimal()
+                or not 0 <= time.time() - int(start) < 7200):
+            raise ValueError('requires an active local device lease (at most two hours)')
+        print(json.dumps(dict(id=id, target=target, policy=policy, holder=by,
+                              project=value.get('project'), task=value.get('task'),
+                              pid=int(pid), start=int(start), until=value.get('until'))))
+        return
     if action == 'holder':
         value = read_hold(os.path.join(root, 'locks', id + '.d'))
         state = 'pending' if value.get('_observation') else 'held' if value else 'free'
@@ -913,6 +950,7 @@ res add <id> --device <udid|serial|-> --for "<description>" [--policy open|ask-u
                                       decides whether a newly plugged-in device may be shared)
 res note <id> --by <session> --note "<pitfall and workaround>"
                                       append a dated pitfall to notes/<id>.md (shown on every take)
+res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
 res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--transfer-approved-by <owner> --reason <text>]
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
@@ -4371,14 +4409,23 @@ except (OSError, ValueError) as error:
       return 5
     fi
   fi
+  local profile_host=
   if [ "$dev" != - ] && [ -z "$OFFLINE" ] && [ "$(field "$id" by)" != "$BY" ]; then
-    probe quick; link=$(conn "$dev")
-    [ "$link" = connected ] || { DEVS=; probe; link=$(conn "$dev"); }
+    profile_host=$("$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
+import sys
+print(device_profile_host(sys.argv[1]))
+" "$id") || return $?
+    if [ "$profile_host" = mini2 ]; then
+      link=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-host.mjs" "$id" "$dev") || link='not seen on mini2'
+    else
+      probe quick; link=$(conn "$dev")
+      [ "$link" = connected ] || { DEVS=; probe; link=$(conn "$dev"); }
+    fi
     [ "$link" = connected ] || { echo "res: '$id' is not connected ($link) — ask the user to plug in / unlock / trust it; --offline holds it anyway" >&2; exit 4; }
   fi
   local device_evidence=$'adb_device_lines\tunknown\ndevice_clients\tunknown'
   local device_log= device_pid_dead=0 device_probe_rc=0
-  if [ "$dev" != - ] && [ ! -d "$LOCKS/$id.d" ]; then
+  if [ "$dev" != - ] && [ "$profile_host" != mini2 ] && [ ! -d "$LOCKS/$id.d" ]; then
     # Finish both bounded probes before creating a lease. A hung probe can
     # produce unknown evidence, but cannot strand half-published ownership.
     device_evidence=$(device_clients 2>/dev/null) || device_probe_rc=$?
@@ -4629,6 +4676,12 @@ case "${1:-}" in
   return) shift; cmd_return "$@" ;;
   add) shift; cmd_add "$@" ;;
   note) shift; cmd_note "$@" ;;
+  device-lease)
+    shift; [ "$#" -eq 2 ] || die 'device-lease needs ID and holder'
+    observe_resource device-lease "$@" ;;
+  device)
+    shift
+    exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
   device-app) shift; cmd_device_app "$@" ;;
   log) shift; cmd_log "$@" ;;
   -h|--help|help|'') usage ;;
