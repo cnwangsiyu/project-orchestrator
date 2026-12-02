@@ -307,7 +307,10 @@ class LocalCapacityTests(unittest.TestCase):
         lease=json.loads(file.read_text()); self.write(str(file.relative_to(self.root)),{**lease,"pid":dead.pid})
         metadata=file.parent/"info"
         metadata.write_text(metadata.read_text().replace("pid\t"+str(os.getpid())+"\n","pid\t"+str(dead.pid)+"\n"))
-        child=subprocess.Popen([sys.executable,"-B","-c","import time; time.sleep(10)"],cwd=self.root/"busy")
+        child=subprocess.Popen([sys.executable,"-B","-c","import time; time.sleep(10)"],cwd=self.root/"busy",start_new_session=True)
+        # Attribute only this fixture's workload, not siblings in the test runner's session.
+        fields=[line for line in metadata.read_text().splitlines() if not line.startswith(("pgid\t","session\t"))]
+        metadata.write_text("\n".join(fields)+f"\npgid\t{os.getpgid(child.pid)}\n")
         try:
             self.take("parallel","light")
             self.assertTrue(file.exists())

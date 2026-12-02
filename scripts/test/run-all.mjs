@@ -53,6 +53,10 @@ const git = (...args) => {
 const chosenOn = process.env.SUITE_REMOTE_CHILD ? 'local' : (explicitOn || (fullRun ? 'devbox' : 'local'));
 const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
+const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL') => {
+  console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
+  if (!result.pass && !listFailing) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
+};
 if (chosenOn === 'devbox' && suites.length) {
   remoteHead = git('rev-parse', '--verify', 'HEAD');
   const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -98,13 +102,18 @@ if (chosenOn === 'devbox' && suites.length) {
       shardResults = JSON.parse(Buffer.from(marker, 'base64').toString('utf8'));
       const expected = new Set(remoteSuites.map(suite => suite.name));
       if (!Array.isArray(shardResults) ||
-          shardResults.some(result => typeof result?.pass !== 'boolean' || !Number.isFinite(result.durationSec) || result.durationSec < 0 || !expected.delete(result.file)) ||
+          shardResults.some(result => typeof result?.pass !== 'boolean' || !Number.isFinite(result.durationSec) || result.durationSec < 0 ||
+            (result.exit !== null && !Number.isInteger(result.exit)) || (result.error !== null && !/^[A-Z_]+$/.test(result.error)) || !expected.delete(result.file)) ||
           expected.size) throw Error(`${place} suite returned duplicate, invalid or incomplete results`);
       if (run.status !== 0 && shardResults.every(result => result.pass)) throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
       remoteResults.push(...shardResults.map(result => ({ ...result, place })));
     }
     process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
-      !shardResults.some(result => !result.pass && line.startsWith(`FAIL [${place}] ` + result.file + ':'))).join('\n'));
+      !(marker && line === '[MASKED sensitive output]') &&
+      !shardResults.some(result => line.startsWith(`${result.pass ? 'PASS' : 'FAIL'} [${place}] ` + result.file + ':'))).join('\n'));
+    // The strict transport masker may hide PASS lines. Render only validated,
+    // expected suite names and numeric verdict fields, never untrusted log text.
+    for (const result of shardResults.filter(result => result.pass)) printResult(result, place);
     process.stderr.write(run.stderr ?? '');
     if (!marker) {
       if (explicitOn === 'devbox') throw Error(`${place} suite run failed before returning results (${run.error?.message || `exit ${run.status}`})`);
@@ -132,7 +141,8 @@ const shardFailures = remoteResults.filter(result => !result.pass);
 // A Darwin-only remainder is a small check, not a full Linux fixture batch.
 // Keep a 2 GiB reservation and the same admission/memory guard on main fallback.
 const claimProfile = chosenOn === 'devbox' && [...suites, ...shardFailures].every(suite => suiteTarget(suite.name ?? suite.file) === 'mini2') ? 'light' : 'medium';
-if (fullRun && (suites.length || shardFailures.length)) {
+const darwinFallback = chosenOn === 'devbox' && [...suites, ...shardFailures].some(suite => suiteTarget(suite.name ?? suite.file) === 'mini2');
+if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
   if (noClaim) {
     const reason = process.env.SUITE_NO_CLAIM_REASON?.trim();
     if (!process.stdin.isTTY && !reason) throw Error('--no-claim is refused without a TTY unless SUITE_NO_CLAIM_REASON is set');
@@ -175,10 +185,6 @@ const runSuite = (suite, cwd = root) => {
   redactLogFile(log, { force: true });
   return { file: suite.name, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
     durationSec: (performance.now() - started) / 1000, log };
-};
-const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL') => {
-  console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
-  if (!result.pass && !listFailing) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
 };
 const results = [...remoteResults];
 if (shardFailures.length) {
