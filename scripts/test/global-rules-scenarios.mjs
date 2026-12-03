@@ -24,8 +24,8 @@ try {
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-03.1');
-  assert.match(digest.worker, /dismiss-debug-dialog, log it; never tap CREATE A GROUP/);
+  assert.equal(digest.version, '2026-12-03.2');
+  assert.match(digest.worker, /dismiss-debug-dialog, and if that tap immediately raises the app's own .* confirmation, tap its Confirm once; log both\. Never tap CREATE A GROUP/);
   assert.match(digestText, /^- 2026-11-24\.\d+: /m);
   assert.match(digestText, /2026-11-24\.7: fail-closed masking scope/);
   assert.match(digestText, /^- 2026-11-24\.6:.*2026-11-24\.5:.*2026-11-24\.4:.*2026-11-24\.3: restored this history line.*2026-11-24\.2: device-app guard.*2026-11-18\.14:/m);

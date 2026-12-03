@@ -57,22 +57,41 @@ def inspect(root, package):
         return (node.get('resource-id', '').split('/')[-1] in title_ids
                 and not node.get('class', '').endswith(('Button', 'EditText')) and marker.search(node.get('text', '')))
 
+    def panel_for(node):
+        return next((n for n in ancestors(node) if is_panel(n)), None)
+
+    def tap_center(button, panel):
+        box, panel_box = bounds(button), bounds(panel)
+        if not (box and panel_box and button.get('enabled') == button.get('clickable') == 'true'):
+            return None
+        x1, y1, x2, y2 = box
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        enclosing = set(ancestors(button))
+        if (panel_box[0] <= x1 < x < x2 <= panel_box[2] and panel_box[1] <= y1 < y < y2 <= panel_box[3]) and not any(
+            other is not button and other not in enclosing and (other_box := bounds(other))
+            and other_box[0] <= x < other_box[2] and other_box[1] <= y < other_box[3]
+            for other in root.iter('node') if other.get('clickable') == 'true'
+        ):
+            return [x, y]
+        return None
+
     headings = [n for n in root.iter('node') if is_heading(n)]
     titles = {n for n in headings if same_app(n)}
     confirmations = {n for n in root.iter('node') if ignore_confirmation.search(n.get('text', ''))}
+    confirm_buttons = [n for n in root.iter('node') if n.get('text') == 'Confirm']
     for n in confirmations:
         if same_app(n):
             proof[n] = '[ignore confirmation prompt]'
     foreign_dialog = any(n.get('package') not in ('', None, package) for n in root.iter('node')
                          if is_heading(n) or is_panel(n) or n in confirmations)
     foreign_dialog |= any(foreign_nodes(panel) for n in confirmations
-                          if (panel := next((a for a in ancestors(n) if is_panel(a)), None)) is not None)
+                          if (panel := panel_for(n)) is not None)
     targets = set()
     owned_panels = set()
     for heading in titles:
         value = heading.get('text', '')
         proof[heading] = value if re.fullmatch(r'ErrCode:\s*\d+\s+Sandbox-AG Control', value, re.I) else '[debug title]'
-        panel = next((n for n in ancestors(heading) if is_panel(n)), None)
+        panel = panel_for(heading)
         if panel is None:
             continue
         if not same_app(panel) or foreign_nodes(panel):
@@ -82,7 +101,7 @@ def inspect(root, package):
         for n in panel.iter('node'):
             if not same_app(n) or not n.get('class', '').endswith('Button'):
                 continue
-            if next((ancestor for ancestor in ancestors(n) if is_panel(ancestor)), None) is not panel:
+            if panel_for(n) is not panel:
                 continue
             text = n.get('text', '')
             label = text.upper() if text.isascii() else ''
@@ -96,22 +115,24 @@ def inspect(root, package):
     if owned_dialog and not confirmations and len(targets) == 1:
         button, = targets
         selected_panel, = owned_panels
-        box = bounds(button)
-        panel_box = bounds(selected_panel)
-        if box and panel_box and button.get('enabled') == button.get('clickable') == 'true':
-            x1, y1, x2, y2 = box
-            x, y = (x1 + x2) // 2, (y1 + y2) // 2
-            enclosing = set(ancestors(button))
-            if (panel_box[0] <= x1 < x < x2 <= panel_box[2] and panel_box[1] <= y1 < y < y2 <= panel_box[3]) and not any(
-                other is not button and other not in enclosing and (other_box := bounds(other))
-                and other_box[0] <= x < other_box[2] and other_box[1] <= y < other_box[3]
-                for other in root.iter('node') if other.get('clickable') == 'true'
-            ):
-                center = [x, y]
+        center = tap_center(button, selected_panel)
 
-    state = {'titlePresent': bool(titles), 'ownedDialog': owned_dialog, 'foreignDialog': foreign_dialog,
+    confirmation_center = None
+    if not foreign_dialog and len(confirmations) == len(confirm_buttons) == 1:
+        prompt, = confirmations
+        button, = confirm_buttons
+        panel = panel_for(prompt)
+        if (panel is not None and same_app(panel) and same_app(prompt) and same_app(button)
+                and 'Are you sure you want to ignore it' in prompt.get('text', '')
+                and not prompt.get('class', '').endswith(('Button', 'EditText'))
+                and button.get('class', '').endswith('Button') and panel_for(button) is panel):
+            proof[button] = 'Confirm'
+            confirmation_center = tap_center(button, panel)
+
+    state = {'titlePresent': bool(headings), 'ownedDialog': owned_dialog, 'foreignDialog': foreign_dialog,
              'ownedRoot': len(root) > 0 and all(n.get('package') == package for n in root),
-             'confirmationPresent': bool(confirmations), 'center': center}
+             'confirmationPresent': bool(confirmations), 'confirmButtonPresent': bool(confirm_buttons),
+             'center': center, 'confirmationCenter': confirmation_center}
     # Drop unrelated text, content descriptions, IDs and other user-derived fields.
     for n in root.iter('node'):
         structural = {field: n.get(field, '') for field in ('package', 'class', 'bounds', 'enabled', 'clickable')}

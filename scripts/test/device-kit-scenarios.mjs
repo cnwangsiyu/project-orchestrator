@@ -211,7 +211,10 @@ else if (tool === 'xcrun') {
   const action = args[2], script = args[3] ?? '';
   const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
   if (action === 'get-state') out('device');
-  else if (action === 'exec-out') { s.captureBlack = false; save(); process.stdout.write(png); }
+  else if (action === 'exec-out') {
+    if (s.dialogOnCapture) s.dialog = 'confirm-pending';
+    s.captureBlack = false; save(); process.stdout.write(png);
+  }
   else if (action === 'install') {
     if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
     if (args[3] !== '-r') error('must use in-place install');
@@ -230,13 +233,20 @@ else if (tool === 'xcrun') {
     const buttons = button('CREATE A GROUP', 80) + button('GET IT', 130) + button('IGNORE ONE TIME', 180)
       + (s.dialog === 'no-button' ? '' : button('ignore forever', 230))
       + (s.dialog === 'ambiguous' ? button('IGNORE FOREVER', 280) : '');
-    const confirmation = s.dialog === 'confirm-pending'
-      ? node('class="android.app.Dialog" bounds="[0,90][200,210]">') +
+    const confirmButton = (text, x, owner) =>
+      node('class="android.widget.Button" text="' + text + '" enabled="true" clickable="true" bounds="[' + x +
+        ',150][' + (x + 80) + ',190]"/>', owner);
+    const confirmation = s.dialog === 'confirm-pending' || s.dialog === 'confirm-button-only'
+      ? node('class="android.app.Dialog" bounds="[0,90][200,210]">',
+          s.confirmForeign === 'dialog' ? 'com.example.unrelated' : pkg) +
+        (s.dialog === 'confirm-button-only' ? '' :
         node('class="android.widget.TextView" text="Are you sure you want to ignore it?" />') +
-        node('class="android.widget.Button" text="Confirm" enabled="true" clickable="true" bounds="[110,150][190,190]"/>') +
+        '') + confirmButton(s.confirmText ?? 'Confirm', 110, s.confirmForeign === 'button' ? 'com.example.unrelated' : pkg) +
+        (s.confirmDuplicate ? confirmButton('Confirm', 10, pkg) : '') +
         '</node>'
       : '';
-    const content = s.dialog ? node('class="android.widget.LinearLayout" resource-id="android:id/parentPanel" bounds="[0,0][200,400]">')
+    const content = s.dialog === 'confirm-button-only' ? confirmation
+      : s.dialog ? node('class="android.widget.LinearLayout" resource-id="android:id/parentPanel" bounds="[0,0][200,400]">')
       + node('class="android.widget.TextView" resource-id="android:id/alertTitle" text="' + heading + '"/>')
       + buttons + '</node>' + confirmation : node('class="android.widget.TextView" text="unrelated screen text"/>');
     out('<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">'
@@ -287,14 +297,18 @@ else if (tool === 'xcrun') {
     else { s.awake = false; s.locked = true; }
     save();
   } else if (words[0] === 'input' && words[1] === 'tap') {
-    if (words.length !== 4 || words[2] !== '100' || words[3] !== '250') error('unexpected dialog tap');
-    s.dialog = s.dialog === 'stuck' ? 'no-button' : s.dialog === 'confirm-after-tap' ? 'confirm-pending' : '';
+    if (words.length === 4 && words[2] === '100' && words[3] === '250' && s.dialog !== 'confirm-pending') {
+      s.dialog = s.dialog === 'stuck' ? 'no-button' : s.dialog === 'confirm-after-tap' ? 'confirm-pending' : '';
+    } else if (words.length === 4 && words[2] === '150' && words[3] === '170' && s.dialog === 'confirm-pending') {
+      s.dialog = s.confirmReadback ?? '';
+    } else error('unexpected dialog tap');
     save();
   } else if (words[0] === 'input') { s.awake = true; save(); }
   else if (words[0] === 'wm') { s.locked = false; save(); }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
   else if (words[1] === 'window' && words[2] === 'windows') {
-    const owner = s.dialogWrongFocus || s.background ? 'com.example.unrelated' : bundle + (s.dialogFocusSuffix ?? '');
+    const wrongFocus = s.dialogWrongFocus || s.background || s.dialog === 'confirm-pending' && s.confirmWrongFocus;
+    const owner = wrongFocus ? 'com.example.unrelated' : bundle + (s.dialogFocusSuffix ?? '');
     out('  mCurrentFocus=Window{f00 u' + (s.dialogFocusUser ?? 0) + ' ' + owner +
       (s.dialogFocusBare ? '' : '/.FixtureActivity') + '}');
   } else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
@@ -903,16 +917,59 @@ else if (tool === 'xcrun') {
   assert.ok(fs.statSync(stuckEvidence.screenshot).size > 0);
   assert.equal(taps().length, 3);
 
-  update({ dialog: 'confirm-after-tap' });
-  const pending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
-  const pendingDetails = JSON.parse(pending.stdout).details;
-  assert.equal(pendingDetails.ignoreForeverTapped, true);
-  assert.match(fs.readFileSync(pendingDetails.evidence.before, 'utf8'), /IGNORE FOREVER/);
-  assert.match(fs.readFileSync(pendingDetails.evidence.after, 'utf8'), /\[ignore confirmation prompt\]/);
-  assert.equal(taps().length, 4);
+  const tapCommandsSince = count => taps().slice(count).map(row => row.args.at(-1));
+  const ignoreOnly = ["'input' 'tap' '100' '250'"];
+  const ignoreAndConfirm = [...ignoreOnly, "'input' 'tap' '150' '170'"];
+  const recordedTaps = () => fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .filter(line => line.includes('action=dismiss-debug-dialog-tap')).map(line => line.match(/ button=(\S+)/)[1]);
+  update({ dialog: 'confirm-after-tap', dialogFocusSuffix: ':assistant' });
+  const confirmed = pass(dismiss, 's21', ...androidApproved, '--out', path.join(dir, 'confirmed'));
+  assert.equal(confirmed.confirmed, true);
+  assert.equal(confirmed.dismissed, true);
+  assert.match(fs.readFileSync(confirmed.evidence.before, 'utf8'), /IGNORE FOREVER/);
+  assert.match(fs.readFileSync(confirmed.evidence.confirmationBefore, 'utf8'), /text="Confirm"/);
+  assert.match(fs.readFileSync(confirmed.evidence.confirmationBefore, 'utf8'), /\[ignore confirmation prompt\]/);
+  assert.doesNotMatch(fs.readFileSync(confirmed.evidence.confirmationAfter, 'utf8'), /Sandbox|Confirm|unrelated screen text/);
+  assert.ok(fs.statSync(confirmed.evidence.screenshot).size > 0);
+  assert.deepEqual(tapCommandsSince(3), ignoreAndConfirm);
+  assert.deepEqual(recordedTaps().slice(3), ['IGNORE_FOREVER', 'CONFIRM']);
+
+  let tapCount = taps().length;
+  update({ dialog: 'confirm-pending' });
   const alreadyPending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
   assert.equal(JSON.parse(alreadyPending.stdout).details.ignoreForeverTapped, false);
-  assert.equal(taps().length, 4);
+  assert.deepEqual(tapCommandsSince(tapCount), []);
+  for (const confirmForeign of ['dialog', 'button']) {
+    update({ dialog: 'confirm-after-tap', confirmForeign });
+    blocked('DEBUG_DIALOG_UNVERIFIED', dismiss, 's21', ...androidApproved);
+    assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+    tapCount = taps().length;
+  }
+  update({ confirmForeign: null, dialog: 'confirm-after-tap', confirmWrongFocus: true });
+  blocked('DEBUG_DIALOG_UNVERIFIED', dismiss, 's21', ...androidApproved);
+  assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+  for (const fields of [{ confirmDuplicate: true }, { confirmText: 'confirm' }]) {
+    tapCount = taps().length;
+    update({ confirmWrongFocus: false, dialog: 'confirm-after-tap', confirmDuplicate: false, ...fields });
+    const pending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
+    assert.equal(JSON.parse(pending.stdout).details.ignoreForeverTapped, true);
+    assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+  }
+  tapCount = taps().length;
+  update({ dialog: 'present', confirmText: null, dialogOnCapture: true });
+  const late = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
+  assert.equal(JSON.parse(late.stdout).details.ignoreForeverTapped, true);
+  assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+  for (const confirmReadback of ['confirm-pending', 'confirm-button-only', 'no-button']) {
+    tapCount = taps().length;
+    update({ dialog: 'confirm-after-tap', dialogOnCapture: false, confirmReadback });
+    const stuckConfirm = blocked('DEBUG_DIALOG_UNVERIFIED', dismiss, 's21', ...androidApproved);
+    const finalEvidence = JSON.parse(stuckConfirm.stdout).details.evidence;
+    assert.match(fs.readFileSync(finalEvidence.confirmationBefore, 'utf8'), /text="Confirm"/);
+    assert.ok(fs.statSync(finalEvidence.confirmationAfter).size > 0);
+    assert.ok(fs.statSync(finalEvidence.screenshot).size > 0);
+    assert.deepEqual(tapCommandsSince(tapCount), ignoreAndConfirm);
+  }
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },

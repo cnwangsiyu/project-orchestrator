@@ -955,53 +955,92 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) fail('USAGE', 'debug-dialog dismissal is Android-only');
       const base = path.resolve(opts.out ?? ('debug-dialog-' + randomUUID()));
       const evidence = { before: base + '-before.xml', after: base + '-after.xml', screenshot: base + '-after.png' };
-      const confirmationDump = base + '-confirmation.xml';
-      for (const file of [...Object.values(evidence), confirmationDump]) taskOutputAvailable(file);
+      const confirmationBefore = base + '-confirmation-before.xml', confirmationAfter = base + '-confirmation-after.xml';
+      for (const file of [...Object.values(evidence), confirmationBefore, confirmationAfter]) taskOutputAvailable(file);
       await owned(opts, 'dismiss-debug-dialog');
-      const confirmationPending = (observed, ignoreForeverTapped, paths, record = false) => {
-        if (!observed.confirmationPresent || observed.foreignDialog) return;
-        if (record) writeNew(confirmationDump, observed.dump + '\n');
+      let ignoreForeverTapped = false;
+      const confirmationPending = paths => {
         fail('DEBUG_DIALOG_CONFIRMATION_PENDING', 'ignore confirmation is visible; no confirmation button was tapped',
-          { ignoreForeverTapped, evidence: { ...paths, ...(record && { confirmation: confirmationDump }) } });
+          { ignoreForeverTapped, evidence: paths });
+      };
+      const validCenter = center => Array.isArray(center) && center.length === 2
+        && center.every(value => Number.isSafeInteger(value) && value > 0);
+      const ownedFocus = async observed => {
+        if (observed.foreignDialog) return false;
+        const focus = await device.focus();
+        return focus.user === 0 && focus.packageName === opts.bundle;
+      };
+      const tap = async (center, button) => {
+        await device.shell(['input', 'tap', ...center], 'Android debug-dialog ' + button, { operation: true });
+        fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
+          `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=${button} executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
       };
       const before = await device.debugDialog(opts.bundle);
       if (await androidCardForeground(opts.bundle, before, { allowOwnedRoot: before.confirmationPresent }) !== true) {
         fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focus or debug dialog');
       }
       writeNew(evidence.before, before.dump + '\n');
-      confirmationPending(before, false, { before: evidence.before });
-      if (!before.ownedDialog || !Array.isArray(before.center) || before.center.length !== 2
-        || !before.center.every(value => Number.isSafeInteger(value) && value > 0)) {
+      if (before.confirmationPresent) confirmationPending({ before: evidence.before });
+      if (!before.ownedDialog || !validCenter(before.center)) {
         fail('DEBUG_DIALOG_NO_MATCH', 'no unambiguous supported debug dialog with an IGNORE FOREVER button', { before: evidence.before });
       }
       const current = await device.debugDialog(opts.bundle);
-      confirmationPending(current, false, { before: evidence.before }, true);
+      if (current.confirmationPresent && !current.foreignDialog) {
+        writeNew(confirmationBefore, current.dump + '\n');
+        confirmationPending({ before: evidence.before, confirmationBefore });
+      }
       if (!current.ownedDialog || current.center?.length !== 2 || !before.center.every((value, i) => value === current.center[i])
         || await androidCardForeground(opts.bundle, current) !== true) {
         fail('FOREGROUND_MISMATCH', 'the approved dialog changed or lost focus before the tap', { before: evidence.before });
       }
-      await device.shell(['input', 'tap', ...before.center], 'Android debug-dialog IGNORE FOREVER', { operation: true });
-      const after = await device.debugDialog(opts.bundle).finally(() => {
-        fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
-          `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=IGNORE_FOREVER executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
-      });
-      if (await androidCardForeground(opts.bundle, after, { allowOwnedRoot: true }) !== true) {
-        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus after the tap', { before: evidence.before });
-      }
+      await tap(before.center, 'IGNORE_FOREVER');
+      ignoreForeverTapped = true;
+      const after = await device.debugDialog(opts.bundle);
       writeNew(evidence.after, after.dump + '\n');
-      confirmationPending(after, true, { before: evidence.before, after: evidence.after });
+      const paths = { before: evidence.before, after: evidence.after };
+      let readback = after, confirmed = false;
+      if (ignoreForeverTapped && after.confirmationPresent) {
+        if (!await ownedFocus(after)) {
+          fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app does not own the confirmation or focus', { evidence: paths });
+        }
+        if (!validCenter(after.confirmationCenter)) confirmationPending(paths);
+        const prompt = await device.debugDialog(opts.bundle);
+        writeNew(confirmationBefore, prompt.dump + '\n');
+        paths.confirmationBefore = confirmationBefore;
+        if (!validCenter(prompt.confirmationCenter) || !after.confirmationCenter.every((value, i) => value === prompt.confirmationCenter[i])
+          || !await ownedFocus(prompt)) {
+          fail('DEBUG_DIALOG_UNVERIFIED', 'the confirmation changed or lost focus before the tap', { evidence: paths });
+        }
+        await tap(prompt.confirmationCenter, 'CONFIRM');
+        confirmed = true;
+        readback = await device.debugDialog(opts.bundle);
+        writeNew(confirmationAfter, readback.dump + '\n');
+        paths.confirmationAfter = confirmationAfter;
+      }
+      const focusVerified = observed => confirmed ? ownedFocus(observed)
+        : androidCardForeground(opts.bundle, observed, { allowOwnedRoot: true });
+      if (await focusVerified(readback) !== true) {
+        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus after the tap', { evidence: paths });
+      }
       const capture = await device.screenshot(false);
       requireResult(capture, 'debug-dialog screenshot');
       const captureReadback = await device.debugDialog(opts.bundle);
-      if (await androidCardForeground(opts.bundle, captureReadback, { allowOwnedRoot: true }) !== true) {
-        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus during capture',
-          { before: evidence.before, after: evidence.after });
+      if (await focusVerified(captureReadback) !== true) {
+        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus during capture', { evidence: paths });
       }
-      confirmationPending(captureReadback, true, { before: evidence.before, after: evidence.after }, true);
+      if (!confirmed && captureReadback.confirmationPresent) {
+        writeNew(confirmationBefore, captureReadback.dump + '\n');
+        confirmationPending({ ...paths, confirmationBefore });
+      }
       const image = screenCapture(capture.stdout);
       writeNew(evidence.screenshot, capture.stdout);
-      if (after.titlePresent || captureReadback.titlePresent) fail('DEBUG_DIALOG_UNVERIFIED', 'debug dialog remained after one tap', { evidence });
-      return { bundle: opts.bundle, dismissed: true, button: 'IGNORE FOREVER', evidence, capture: image };
+      paths.screenshot = evidence.screenshot;
+      if ([readback, captureReadback].some(observed => observed.titlePresent
+        || observed.confirmationPresent || confirmed && observed.confirmButtonPresent)) {
+        fail('DEBUG_DIALOG_UNVERIFIED', 'a debug dialog remained after dismissal', { evidence: paths });
+      }
+      return { bundle: opts.bundle, dismissed: true, button: 'IGNORE FOREVER', ...(confirmed && { confirmed }),
+        evidence: paths, capture: image };
     },
     keyevent: async opts => {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
