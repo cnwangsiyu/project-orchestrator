@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { execute, snapshot, makeBundle, squashSnapshotCommit } from './devbox-run.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, assertMaskTarget, checkedMaskPath, scopeForDirectory } from './lib/masking-scope.mjs';
@@ -89,17 +90,40 @@ export async function refresh({ observeLink=true }={}) {
   return { result, facts };
 }
 
+const reservedBuildSettings = new Set([
+  'PRODUCT_BUNDLE_IDENTIFIER', 'DEVELOPMENT_TEAM', 'DEVELOPMENT_TEAM_ID',
+  'SYMROOT', 'OBJROOT', 'DSTROOT', 'BUILD_ROOT', 'CACHE_ROOT', 'PROJECT_TEMP_ROOT',
+  'DEPLOYMENT_LOCATION', 'INSTALL_PATH', 'INSTALL_ROOT', 'DWARF_DSYM_FOLDER_PATH', 'TMPDIR',
+  'CLANG_MODULE_CACHE_PATH', 'SWIFT_MODULE_CACHE_PATH', 'SWIFT_MODULECACHE_PATH',
+  'XCODE_XCCONFIG_FILE',
+]);
+
+function addBuildSetting(opts, assignment) {
+  const separator = assignment.indexOf('=');
+  const name = assignment.slice(0, separator);
+  if (separator < 1 || !/^[A-Z][A-Z0-9_]*$/.test(name)) {
+    throw Error('--build-setting requires NAME=VALUE with an uppercase Xcode setting name');
+  }
+  if (reservedBuildSettings.has(name) || name.endsWith('_DIR') ||
+      name.startsWith('DERIVED_DATA') || /(?:^|_)(?:CODE_SIGN|PROVISIONING)/.test(name)) {
+    throw Error('--build-setting cannot override ' + name);
+  }
+  opts.buildSettings ??= {};
+  opts.buildSettings[name] = assignment.slice(separator + 1);
+}
+
 export function args(argv) {
   const opts = { profile: '', timeout: 10, claimTimeout: 0, artifacts: [], need:'cmake-native' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
-    if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
+    if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
     if (arg === '--artifact' && /[*?[\]{}]/.test(value)) throw Error('--artifact takes an exact relative path, not a glob: ' + JSON.stringify(value));
     if (arg === '--artifact') opts.artifacts.push(value);
+    else if (arg === '--build-setting') addBuildSetting(opts, value);
     else opts[arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
   }
   for (const required of ['project', 'task', 'by', 'command']) if (!opts[required]) throw Error('--' + required + ' required');
@@ -131,7 +155,7 @@ export async function main(argv) {
     return reconcileRun(candidate.out,candidate.by,{candidate});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
@@ -150,6 +174,7 @@ export async function main(argv) {
     return result.stdout;
   };
   const evidence = { runId, at: new Date().toISOString(), host: 'Bytedances-Mac-mini.local' };
+  if (opts.buildSettings) evidence.buildSettings = opts.buildSettings;
   const operation = (name, data, options={}) => remote(name,data,{maskScope,errorFile:path.join(opts.out,'operation-error.log'),...options});
   try {
     let uploads, snapshotCommit;
@@ -212,6 +237,7 @@ export async function main(argv) {
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
+      ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
     write(path.join(opts.out, 'intent.json'), { ...data, lease });
     const syncStart = performance.now();
@@ -224,6 +250,9 @@ export async function main(argv) {
     finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
     evidence.receipt = terminal.receipt;
+    if (!isDeepStrictEqual(terminal.receipt.buildSettings, opts.buildSettings)) {
+      throw Error('mini2 build settings receipt mismatch');
+    }
     printNestedSandboxHint(terminal.receipt);
     if (opts.snapshot && (!terminal.receipt.offline ||
         Object.entries(evidence.snapshot).some(([key, value]) => terminal.receipt.snapshot?.[key] !== value))) {

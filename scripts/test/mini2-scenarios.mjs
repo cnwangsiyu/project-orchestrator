@@ -721,6 +721,28 @@ try {
   const pin = persist();
   const accepted = ['--snapshot', manifest, '--snapshot-sha256', pin];
   assert.equal(args([...options, ...accepted, '--', 'true']).snapshotSha256, pin);
+  const settingArgs = [
+    '--build-setting', 'GCC_TREAT_WARNINGS_AS_ERRORS=YES',
+    '--build-setting', 'OTHER_CFLAGS=-DNAME=a=b -I/path with spaces',
+    '--build-setting', 'GCC_TREAT_WARNINGS_AS_ERRORS=NO',
+    '--build-setting', 'WARNING_CFLAGS=',
+  ];
+  const buildSettings = args([...options, ...accepted, ...settingArgs, '--', 'xcodebuild build']).buildSettings;
+  assert.deepEqual(buildSettings, {
+    GCC_TREAT_WARNINGS_AS_ERRORS: 'NO',
+    OTHER_CFLAGS: '-DNAME=a=b -I/path with spaces',
+    WARNING_CFLAGS: '',
+  });
+  for (const setting of ['NO_EQUALS', '=value', '0SETTING=1', 'Lower=1', 'INVALID-NAME=1', 'SETTING\n=1']) {
+    assert.throws(() => args([...options, ...accepted, '--build-setting', setting, '--', 'true']), /requires NAME=VALUE/);
+  }
+  for (const name of ['CODE_SIGNING_ALLOWED', 'CODE_SIGN_IDENTITY', 'OTHER_CODE_SIGN_FLAGS',
+    'PROVISIONING_PROFILE_SPECIFIER', 'DEVELOPMENT_TEAM', 'PRODUCT_BUNDLE_IDENTIFIER',
+    'DERIVED_DATA_PATH', 'CONFIGURATION_BUILD_DIR', 'SYMROOT', 'OBJROOT', 'DSTROOT',
+    'BUILD_ROOT', 'CLANG_MODULE_CACHE_PATH', 'XCODE_XCCONFIG_FILE']) {
+    assert.throws(() => args([...options, ...accepted, '--build-setting', name + '=value', '--', 'true']),
+      new RegExp('cannot override ' + name));
+  }
   for (const extra of [['--repo', source], ['--ref', 'HEAD'], ['--allowlist', manifest]]) {
     assert.throws(() => args([...options, ...accepted, ...extra, '--', 'true']), /exclusive/);
   }
@@ -796,15 +818,19 @@ if snapshot:
         data = dict(runId=source, diskGiB=2, timeoutSec=20,
                     command=shlex.join(['/usr/bin/python3', '-B', '-c', probe, source]))
         data.update(dict(commit='fixture') if source == 'git' else dict(snapshot=evidence))
+        if source == 'snapshot':
+            data['buildSettings'] = ${JSON.stringify(buildSettings)}
         (target/'intent.json').write_text(json.dumps(data))
         scope['execute_owned'](data)
         receipt = json.loads((target/'receipt.json').read_text())
         assert receipt['exit'] == 0, (target/'build.log').read_text()
         if source == 'snapshot':
+            assert receipt['buildSettings'] == data['buildSettings']
             assert receipt['networkProbes'] == dict(tcp='denied', dns='denied')
             assert receipt['nestedSandboxDenied'] is True
         else:
             assert 'networkProbes' not in receipt
+            assert 'buildSettings' not in receipt
 `);
     assert.equal(checkedLaunch.status, 0, checkedLaunch.stderr);
   }

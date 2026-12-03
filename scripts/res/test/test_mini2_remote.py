@@ -208,6 +208,32 @@ class RemoteTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
                     self.assertIn(action + " changes host-wide state", result.stderr)
 
+    def test_snapshot_build_settings_are_literal_xcode_arguments(self):
+        with tempfile.TemporaryDirectory(prefix="mini2 settings ") as temp:
+            run = Path(temp)
+            flags = "-DNAME=a=b -I/path with spaces 'quoted' $(printf fixture)"
+            settings = {"GCC_TREAT_WARNINGS_AS_ERRORS": "NO", "OTHER_CFLAGS": flags, "WARNING_CFLAGS": ""}
+            env = m.isolation(run, 4, offline=True, build_settings=settings)
+            wrapper = run / "bin" / "xcodebuild"
+            fake = run / "fake-xcodebuild"
+            fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
+            fake.chmod(0o700)
+            wrapper.write_text(wrapper.read_text().replace("/usr/bin/xcodebuild", shlex.quote(str(fake))))
+
+            def invoke(args):
+                output = subprocess.check_output([wrapper, *args], env={**os.environ, **env})
+                return output.decode().split("\0")[:-1]
+
+            self.assertEqual(invoke(["-version"]), ["-version"])
+            build = ["-scheme", "Fixture App", "build"]
+            self.assertEqual(invoke(build), [
+                *build, "GCC_TREAT_WARNINGS_AS_ERRORS=NO", f"OTHER_CFLAGS={flags}", "WARNING_CFLAGS=",
+                "-derivedDataPath", env["MINI2_DERIVED_DATA"], "-jobs", "4",
+                "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
+                "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=",
+                "PROVISIONING_PROFILE=", "PROVISIONING_PROFILE_SPECIFIER=",
+            ])
+
     def test_cleanup_checks_cache_files_and_excludes_its_guard(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             run=m.location(str(uuid.uuid4())); run.mkdir()

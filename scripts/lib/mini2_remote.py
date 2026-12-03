@@ -365,13 +365,13 @@ def receive(data):
 
 
 
-def isolation(run, cores, offline=False):
+def isolation(run, cores, offline=False, *, build_settings=None):
     """All writable compiler caches and default outputs are per run UUID."""
     jobs = str(max(1,math.floor(cores)))
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
     for folder in paths.values(): folder.mkdir(mode=0o700,exist_ok=True)
     wrapper = paths["bin"]/"xcodebuild"
-    wrapper.write_text('''#!/bin/bash
+    script = '''#!/bin/bash
 passthrough=0
 list=0
 scheme=0
@@ -390,13 +390,15 @@ done
 if [[ "$passthrough" == 1 || ( "$list" == 1 && "$scheme" == 0 ) ]]; then
     exec /usr/bin/xcodebuild "$@"
 fi
-exec /usr/bin/xcodebuild "$@" -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$MINI2_JOBS" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"
-''')
+exec /usr/bin/xcodebuild "$@"'''
+    if build_settings:
+        script += " " + shlex.join(f"{name}={value}" for name, value in build_settings.items())
+    script += ' -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$MINI2_JOBS" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
     if offline:
-        # Append the settings to the real build invocation, after user arguments.
-        wrapper.write_text(wrapper.read_text().rstrip() +
-                           " CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="
-                           " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=\n")
+        # Keep the enforced unsigned settings last in the real build invocation.
+        script += (" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="
+                   " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=")
+    wrapper.write_text(script + "\n")
     wrapper.chmod(0o700)
     return dict(MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
                 CCACHE_DIR=str(paths["cache"]),CCACHE_BASEDIR=str(run/"work"),
@@ -536,7 +538,8 @@ def execute_owned(data):
     failure = None
     errors = []
     peak_tree_rss = 0
-    task_env = isolation(run,data.get("cores",4),offline=True) if snapshot else isolation(run,data.get("cores",4))
+    build_settings = data.get("buildSettings")
+    task_env = isolation(run, data.get("cores", 4), offline=bool(snapshot), build_settings=build_settings)
     # The account's toolchain setup may define cache/parallelism defaults. Task
     # values win after setup, including in the inherited child environment.
     setup = shlex.quote(str(Path.home()/".mini2-env.sh"))
@@ -604,6 +607,8 @@ def execute_owned(data):
                    remaining=describe_survivors(remaining.values()),
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    if build_settings:
+        receipt["buildSettings"] = build_settings
     if snapshot:
         receipt.update(snapshot=snapshot, offline=True, networkProbes={"tcp": "denied", "dns": "denied"})
         if nested_sandbox_failed(run/"build.log"):

@@ -178,6 +178,26 @@ cleanup. Keep signing, provisioning and attached-device steps on main.
 
 ### Split a development iPhoneOS app build
 
+For a pinned offline snapshot, invoke `scripts/mini2-run.mjs` with
+`--snapshot MANIFEST --snapshot-sha256 HEX` and call `xcodebuild` through
+the runner's PATH wrapper. Pass Xcode overrides as repeatable
+`--build-setting NAME=VALUE` options before `--`. For example,
+`--build-setting GCC_TREAT_WARNINGS_AS_ERRORS=NO` matches the main-mini
+Webview demo build. Quote the entire assignment if the value contains
+spaces or shell characters. Empty values are valid. If the same name is
+supplied more than once, the last value wins.
+
+Setting names use uppercase letters, digits and underscores and start with
+a letter. Signing, provisioning, development team, bundle ID and output
+location settings are reserved, including `DERIVED_DATA*`, `*_DIR`,
+`SYMROOT`, `OBJROOT` and `DSTROOT`. The wrapper passes overrides as
+individual arguments to Xcode build and build-settings queries. Its
+per-run output paths and unsigned snapshot settings are applied last.
+Use non-sensitive values, as the runner records `buildSettings` in
+`intent.json` and `summary.json`, including the remote execution receipt.
+Pass `--watch-pid PID` with the long-lived worker or wrapper PID when
+the run must stop with that process.
+
 Run `scripts/ios-split-build.sh` on main with Python 3.12+ and the installed
 resource controller. It resolves the ref to a commit, checks the input allowlist
 against that commit and history, and runs the selected Xcode build in an isolated
