@@ -981,7 +981,9 @@ else if (tool === 'xcrun') {
   let tapCount = taps().length;
   update({ dialog: 'confirm-after-tap', dumpSequence: ['valid', 'valid', 'empty', 'truncated', 'invalid'] });
   const unreadable = blocked('DEBUG_DIALOG_DUMP_UNAVAILABLE', dismiss, 's21', ...androidApproved);
-  assert.deepEqual(JSON.parse(unreadable.stdout).details, { attempts: 3, ignoreForeverTapped: true, confirmed: false });
+  const { executedAt: ignoreTapAt, ...unreadableDetails } = JSON.parse(unreadable.stdout).details;
+  assert.ok(Number.isFinite(Date.parse(ignoreTapAt)));
+  assert.deepEqual(unreadableDetails, { attempts: 3, ignoreForeverTapped: true, confirmed: false });
   assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
   tapCount = taps().length;
   update({ dialog: 'confirm-after-tap', dumpSequence: ['valid', 'valid', 'empty', 'valid'] });
