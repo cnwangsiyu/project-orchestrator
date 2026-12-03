@@ -120,7 +120,11 @@ else if (tool === 'iproxy') {
   b[54] = s.captureBlack ? 0 : 255;
   fs.writeFileSync(after('--out'), b);
 } else if (tool === 'codesign') {
-  if (args.includes('--extract-certificates')) fs.writeFileSync(after('--extract-certificates') + '0', 'fake-cert');
+  // Real codesign takes the prefix only as --extract-certificates=<prefix>; a separate
+  // argument is read as another target file and the command fails.
+  if (args.includes('--extract-certificates')) { process.stderr.write('codesign: separate prefix argument is a target\n'); process.exit(1); }
+  const extract = args.find((arg) => arg.startsWith('--extract-certificates='));
+  if (extract) fs.writeFileSync(extract.slice('--extract-certificates='.length) + '0', 'fake-cert');
 } else if (tool === 'aapt2') {
   const v = fs.readFileSync(args.at(-1), 'utf8') === 'version-two' ? '2' : '1';
   out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");

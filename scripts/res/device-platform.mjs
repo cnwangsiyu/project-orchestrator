@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as scratch:
         subprocess.run(['codesign', '--verify', '--strict', '--deep', str(signed)], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     certificate = temp / 'certificate'
-    subprocess.run(['codesign', '-d', '--extract-certificates', str(certificate), str(signed)], check=True,
+    subprocess.run(['codesign', '-d', '--extract-certificates=' + str(certificate), str(signed)], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     signer = hashlib.sha256((temp / 'certificate0').read_bytes()).hexdigest()
     print(json.dumps(dict(bundle=data['CFBundleIdentifier'], name=data.get('CFBundleDisplayName') or data['CFBundleName'],
