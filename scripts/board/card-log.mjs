@@ -18,7 +18,13 @@ function later(event, prior) {
 
 export function foldCardLog(events, now) {
   const cards = new Map();
+  const scopes = [];
   for (const [index, row] of events.entries()) {
+    if (row?.id && row.event === 'scope') {
+      const at = iso(row.at);
+      if (!(row.at != null && !at) && !(at && Date.parse(at) > now)) scopes.push({ row, at, index });
+      continue;
+    }
     const terminal = row?.event === 'answered' || row?.event === 'withdrawn';
     if (!row?.id || (!terminal && row.event !== 'asked')) continue;
     const at = iso(row.at);
@@ -34,6 +40,13 @@ export function foldCardLog(events, now) {
     }
     if (later(event, state.latest)) state.latest = event;
     cards.set(row.id, state);
+  }
+  for (const scope of scopes) {
+    const state = cards.get(scope.row.id);
+    const answer = state?.latest;
+    if (answer?.row.event !== 'answered' || scope.index <= answer.index
+      || (scope.at && answer.at && scope.at < answer.at)) continue;
+    (state.scopes ??= []).push(scope.row);
   }
   return cards;
 }

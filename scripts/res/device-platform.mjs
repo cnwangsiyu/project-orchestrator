@@ -233,7 +233,7 @@ export function platform(profile, target, invoke, cache) {
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
 
-  async function installed(bundle, { fresh = false } = {}) {
+  async function installed(bundle, { fresh = false, allowMissingVersion = false } = {}) {
     if (fresh) cache?.drop(bundle);
     if (!ios) {
       const probe = async () => {
@@ -304,15 +304,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       const apps = JSON.parse(output);
       if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw Error('unknown DVT app inventory shape');
       const app = apps[bundle];
+      if (app?.CFBundleIdentifier && app.CFBundleIdentifier !== bundle) throw Error('installed app identity mismatch');
       return app ? appMetadata(bundle, app.CFBundleDisplayName || app.CFBundleName,
-        app.CFBundleShortVersionString, app.CFBundleVersion, app.Path) : null;
+        app.CFBundleShortVersionString, app.CFBundleVersion, app.Path, allowMissingVersion) : null;
     }
     const { apps } = await coreInfo('apps', ['--filter', `bundleIdentifier == "${bundle}"`]);
     if (!Array.isArray(apps)) throw Error('unknown CoreDevice app inventory shape');
     const matches = apps.filter(app => app.bundleIdentifier === bundle);
     if (matches.length > 1) throw Error('ambiguous installed app');
     const app = matches[0];
-    return app ? appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url) : null;
+    return app ? appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url, allowMissingVersion) : null;
   }
 
   async function pids(bundle, app, includeServices = false) {
@@ -447,9 +448,12 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
   };
 }
 
-function appMetadata(bundle, name, short, build, url) {
-  if (!name || !short || !build) throw Error('installed app metadata incomplete');
-  return { bundle, name, version: String(short) + '/' + String(build), url };
+function appMetadata(bundle, name, short, build, url, allowMissingVersion) {
+  const missing = value => value == null || value === '' || value === '-';
+  const incomplete = missing(short) || missing(build);
+  if (!name || incomplete && !allowMissingVersion) throw Error('installed app metadata incomplete');
+  return { bundle, name, version: (missing(short) ? '-' : String(short)) + '/' + (missing(build) ? '-' : String(build)),
+    url, ...(incomplete && { incomplete: true }) };
 }
 
 function apkProvenance(output) {

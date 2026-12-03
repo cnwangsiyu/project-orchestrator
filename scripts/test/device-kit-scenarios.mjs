@@ -186,8 +186,11 @@ else if (tool === 'xcrun') {
     } else error('unexpected xcrun call');
   }
 } else if (tool === 'pymobiledevice3') {
-  if (args[1] === 'list') json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: s.legacyVersion.split('/')[0],
-    CFBundleVersion: s.legacyVersion.split('/')[1], Path: '/Fixture.app' } });
+  if (args[1] === 'list') {
+    const [short, build] = s.legacyVersion.split('/');
+    json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
+      CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } });
+  }
   else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
     CFBundleVersion: s.coreVersion.split('/')[1], Entitlements: {
       'com.apple.developer.team-identifier': 'ABCDEFGHIJ', 'application-identifier': 'ABCDEFGHIJ.' + bundle,
@@ -226,6 +229,7 @@ else if (tool === 'xcrun') {
     out(s.androidPID);
   } else if (words[0] === 'am') {
     s.androidPID = words[1] === 'force-stop' ? 0 : 330;
+    if (words[1] === 'force-stop' && !s.keepService) s.androidService = 0;
     s.background = false;
     save();
     out('Status: ok');
@@ -374,6 +378,16 @@ else if (tool === 'xcrun') {
   assert.equal(iosInstall.version, '2.0/2');
   const legacyState = pass('safe-state', 'iphone8');
   assert.equal(legacyState.comparison.volume.status, 'UNVERIFIED');
+  update({ legacyVersion: '-/-', legacyPID: 120 });
+  blocked('APP_GUARD_REFUSED', 'terminate', 'iphone8', ...app);
+  register('iphone8', project, 'unknown');
+  assert.equal(pass('terminate', 'iphone8', ...app).stopped, true);
+  assert.equal(pass('launch', 'iphone8', ...app).installedVersion, '-/-');
+  blocked('PREFLIGHT_FAILED', 'preflight', 'iphone8', ...app);
+  update({ legacyVersion: '2.0/-' });
+  blocked('APP_GUARD_REFUSED', 'launch', 'iphone8', ...app);
+  register('iphone8', project, '2.0/-');
+  assert.equal(pass('terminate', 'iphone8', ...app).stopped, true);
 
   lease('iphone11');
   register('iphone11');
@@ -436,6 +450,9 @@ else if (tool === 'xcrun') {
     card('C-fixture-approved', 'asked', project, { deviceTestReadOnlyUrl: readOnlyUrl }),
     card('C-fixture-approved', 'answered'),
   ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  update({ legacyVersion: '-/-' });
+  register('iphone8', project, 'unknown');
+  blocked('FAILED', 'terminate', 'iphone8', ...approved);
   blocked('LEASE_REQUIRED', 'launch', 'iphone11', ...approved);
   lease('iphone11');
   register('iphone11');
@@ -585,7 +602,9 @@ else if (tool === 'xcrun') {
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidApproved, '--url', secondUrl + 'x');
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'), '--url', readOnlyUrl);
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-device'), '--url', readOnlyUrl);
-  blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved);
+  blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved, '--activity', '.FixtureActivity');
+  blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved, '--env', 'FIXTURE=hello');
+  blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved, '--arg', 'fixture');
   blocked('PROTECTED_APP', 'terminate', 's21', ...androidAccount);
   blocked('USAGE', 'dumpsys', 's21', ...androidApproved, '--service', 'settings', '--out', androidEvidence('bad-service'));
   blocked('PROTECTED_APP', 'keyevent', 's21', ...androidApproved, '--key', 'BACK');
@@ -690,6 +709,39 @@ else if (tool === 'xcrun') {
     '--restore-for', 'previous-owner');
   assert.equal(androidRestored.name, accountName);
   assert.equal(androidRestored.replacement.task, 'previous-android-task');
+
+  env.FIXTURE_BUNDLE = 'com.zhiliaoapp.musically';
+  env.FIXTURE_NAME = 'TikTok';
+  register('s21', project, '2.0/2');
+  const musically = ['--bundle', env.FIXTURE_BUNDLE, '--name', env.FIXTURE_NAME];
+  const legacyCard = 'C-legacy-android';
+  const title = 'Lynx T267: S21 Musically lifecycle and evidence';
+  const legacyScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, by: 'lynx-view',
+    deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['POWER'], scopeSource: title };
+  const appendCards = (...rows) => fs.appendFileSync(cards, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const oldAnswer = card(legacyCard, 'answered');
+  appendCards(card(legacyCard, 'asked', project, { title }),
+    card(legacyCard, 'scope', project, legacyScope), oldAnswer,
+    card(legacyCard, 'scope', 'wrong-project', legacyScope),
+    card(legacyCard, 'scope', project, { ...legacyScope, scopeSource: 'different title' }),
+    card(legacyCard, 'scope', project, { ...legacyScope, by: '' }),
+    card(legacyCard, 'scope', project, { ...legacyScope, at: '2020-01-01T00:00:00Z' }));
+  const legacyApproved = [...musically, ...approval(legacyCard)];
+  blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
+  appendCards(card(legacyCard, 'scope', project, legacyScope));
+  assert.deepEqual(pass('launch', 's21', ...legacyApproved).pids, [330]);
+  assert.ok(fs.readFileSync(cards, 'utf8').split('\n').includes(JSON.stringify(oldAnswer)));
+  update({ background: true });
+  blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'wrong-foreground.png'));
+  update({ background: false });
+  assert.equal(pass('screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'musically.png')).image, 'visible');
+  update({ androidPID: 0, androidService: 444, keepService: true });
+  blocked('STOP_UNVERIFIED', 'terminate', 's21', ...legacyApproved);
+  update({ keepService: false });
+  assert.equal(pass('terminate', 's21', ...legacyApproved).stopped, true);
+  assert.ok(calls().some(row => row.args.at(-1) === "'am' 'force-stop' '--user' '0' 'com.zhiliaoapp.musically'"));
+  appendCards(card('C-fixture-android-other-package', 'scope', project, legacyScope));
+  blocked('PROTECTED_APP', 'launch', 's21', ...musically, ...approval('C-fixture-android-other-package'));
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },

@@ -37,7 +37,8 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
-const androidCardActions = new Set(['open-url', 'dumpsys', 'keyevent', 'logs']);
+const androidAccountOnly = new Set(['open-url', 'dumpsys', 'keyevent']);
+const androidCardActions = new Set([...androidAccountOnly, 'logs', 'launch', 'screenshot', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
@@ -365,6 +366,21 @@ function controller(id, profile, context, lease, checkLease, native) {
     profile.platform === 'android' ? installedCache(id, lease, checkLease) : undefined);
   const timestamp = () => ({ executedAt: executedAt ?? firstDispatch ?? new Date().toISOString() });
 
+  function androidCardScope(card) {
+    const asked = card.asked?.row;
+    const fields = ['devices', 'deviceTestPackage', 'deviceTestReadOnlyUrl', 'deviceTestKeys'];
+    if (!textLine(asked?.title) || fields.some(field => Object.hasOwn(asked, field))) return asked;
+    return card.scopes?.findLast(row => row.project === asked.project && row.scopeSource === asked.title
+      && typeof row.by === 'string' && namePattern.test(row.by)
+      && Array.isArray(row.devices) && row.devices.length
+      && row.devices.every(value => typeof value === 'string' && namePattern.test(value))
+      && typeof row.deviceTestPackage === 'string' && bundlePattern.test(row.deviceTestPackage)
+      && (row.deviceTestReadOnlyUrl === undefined || textLine(row.deviceTestReadOnlyUrl)
+        || Array.isArray(row.deviceTestReadOnlyUrl) && row.deviceTestReadOnlyUrl.every(textLine))
+      && (row.deviceTestKeys === undefined || Array.isArray(row.deviceTestKeys)
+        && row.deviceTestKeys.every(value => androidKeys.has(value))));
+  }
+
   async function accountApproval(opts, action, replacement = false) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
@@ -382,18 +398,19 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (opts.env || opts.arg || opts.activity) {
       fail('PROTECTED_APP', 'account app launch accepts no custom environment, arguments or activity');
     }
-    if (!device.ios && (asked?.deviceTestPackage !== opts.bundle
-      || !Array.isArray(asked.devices) || !asked.devices.includes(id))) {
+    const scope = device.ios ? asked : androidCardScope(card);
+    if (!device.ios && (scope?.deviceTestPackage !== opts.bundle
+      || !Array.isArray(scope.devices) || !scope.devices.includes(id))) {
       fail('PROTECTED_APP', 'Android card must identify the exact device and package');
     }
-    const urls = Array.isArray(asked?.deviceTestReadOnlyUrl) ? asked.deviceTestReadOnlyUrl : [asked?.deviceTestReadOnlyUrl];
+    const urls = Array.isArray(scope?.deviceTestReadOnlyUrl) ? scope.deviceTestReadOnlyUrl : [scope?.deviceTestReadOnlyUrl];
     if (action === 'open-url' && (!urls.includes(opts.url)
       || !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
     if (action === 'keyevent' && (!androidKeys.has(opts.key)
-      || !Array.isArray(asked?.deviceTestKeys) || !asked.deviceTestKeys.includes(opts.key))) {
+      || !Array.isArray(scope?.deviceTestKeys) || !scope.deviceTestKeys.includes(opts.key))) {
       fail('PROTECTED_APP', 'keyevent requires HOME or POWER explicitly listed on the approval card');
     }
     return cardId;
@@ -431,11 +448,11 @@ function controller(id, profile, context, lease, checkLease, native) {
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
     const inPlace = ['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle);
-    const androidReadOnly = !device.ios && androidCardActions.has(action);
+    const androidAccountAction = !device.ios && androidCardActions.has(action);
     let cardId;
-    if (androidReadOnly && accountHost) {
+    if (androidAccountAction && accountHost) {
       cardId = await accountApproval(opts, action);
-    } else if (androidReadOnly && (action !== 'logs' || opts['approved-card'])) {
+    } else if (!device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
     } else if (replacement && protectedApp) {
       if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids replacement for ${bundle}`);
@@ -449,7 +466,9 @@ function controller(id, profile, context, lease, checkLease, native) {
     }
     const guardProject = replacement?.row.project ?? context.project;
     const aliases = profile.appRegistryNameAliases?.[bundle];
-    const row = cardId || aliases ? registryRow(bundle) : null;
+    const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
+      && !protectedApp && !profile.accountBundleNames?.includes(bundle);
+    const row = cardId || aliases || allowMissingVersion ? registryRow(bundle) : null;
     const guardName = replacement?.row.name ?? (aliases?.[row?.name] === name ? row.name : name);
     checkLease();
     const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
@@ -465,13 +484,21 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
       }
     }
-    const app = await device.installed(bundle, { fresh: action === 'install' });
+    const app = await device.installed(bundle, { fresh: action === 'install', allowMissingVersion });
+    let actualVersion = app?.version ?? '-';
+    if (app?.incomplete) {
+      if (row?.project !== context.project || row.name !== name || app.name !== name
+        || !(row.version === actualVersion || row.version === 'unknown' && actualVersion === '-/-')) {
+        fail('APP_GUARD_REFUSED', 'missing iOS versions must exactly match the owned app registry');
+      }
+      actualVersion = row.version;
+    }
     const actualName = aliases?.[guardName] === app?.name ? guardName : app?.name;
     checkLease();
     try {
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
         '--project', guardProject, '--expect-name', guardName, '--actual-name', app ? actualName : '-',
-        '--actual-version', app?.version ?? '-'], { env: { ...process.env, DEVICE_APP_RES: res } });
+        '--actual-version', actualVersion], { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed');
     if (cardId) {
@@ -484,7 +511,8 @@ function controller(id, profile, context, lease, checkLease, native) {
   }
 
   async function stop(opts, app) {
-    const before = await device.pids(opts.bundle, app);
+    const includeServices = !device.ios && !!opts['approved-card'];
+    const before = await device.pids(opts.bundle, app, includeServices);
     for (const pid of before) {
       if (!device.ios) {
         await device.shell(['am', 'force-stop', '--user', '0', opts.bundle], 'Android stop', { operation: true });
@@ -495,7 +523,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(pid), '--kill'], { operation: true });
       requireResult(result, 'terminate');
     }
-    if ((await device.pids(opts.bundle, app)).length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
+    if ((await device.pids(opts.bundle, app, includeServices)).length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
     return { pids: [], stopped: before.length > 0 };
   }
 
@@ -509,7 +537,7 @@ function controller(id, profile, context, lease, checkLease, native) {
   }
 
   async function launch(opts, app, core = !device.legacy, wake = false) {
-    if (opts.out) outputAvailable(opts.out);
+    if (opts.out) (!device.ios && opts['approved-card'] ? taskOutputAvailable : outputAvailable)(opts.out);
     const env = Object.fromEntries((opts.env || []).map(pair => {
       const match = pair.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
       if (!match || /password|passwd|secret|token|key|credential|auth|cookie/i.test(match[1])) fail('USAGE', 'use non-sensitive test environment assignments');
@@ -554,7 +582,9 @@ function controller(id, profile, context, lease, checkLease, native) {
     let foreground = UNKNOWN;
     if (!device.ios) {
       foreground = await device.foreground(opts.bundle);
-      if (foreground === false) fail('FOREGROUND_MISMATCH', 'Android resumed activity belongs to a different package');
+      if (foreground === false || opts['approved-card'] && foreground !== true) {
+        fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
+      }
     }
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
   }
@@ -751,10 +781,14 @@ function controller(id, profile, context, lease, checkLease, native) {
     },
     wake: opts => wake(opts, false),
     screenshot: async opts => {
-      outputAvailable(opts.out);
+      const approvedAndroid = !device.ios && !!opts['approved-card'];
+      (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       if (opts.bundle || opts.name || opts['approved-card']) {
         const app = await owned(opts, 'screenshot');
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
+        if (approvedAndroid && await device.foreground(opts.bundle) !== true) {
+          fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
+        }
       }
       return shot(opts.out);
     },
