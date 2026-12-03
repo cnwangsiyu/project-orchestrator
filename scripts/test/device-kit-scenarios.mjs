@@ -230,9 +230,15 @@ else if (tool === 'xcrun') {
     const buttons = button('CREATE A GROUP', 80) + button('GET IT', 130) + button('IGNORE ONE TIME', 180)
       + (s.dialog === 'no-button' ? '' : button('ignore forever', 230))
       + (s.dialog === 'ambiguous' ? button('IGNORE FOREVER', 280) : '');
+    const confirmation = s.dialog === 'confirm-pending'
+      ? node('class="android.app.Dialog" bounds="[0,90][200,210]">') +
+        node('class="android.widget.TextView" text="Are you sure you want to ignore it?" />') +
+        node('class="android.widget.Button" text="Confirm" enabled="true" clickable="true" bounds="[110,150][190,190]"/>') +
+        '</node>'
+      : '';
     const content = s.dialog ? node('class="android.widget.LinearLayout" resource-id="android:id/parentPanel" bounds="[0,0][200,400]">')
       + node('class="android.widget.TextView" resource-id="android:id/alertTitle" text="' + heading + '"/>')
-      + buttons + '</node>' : node('class="android.widget.TextView" text="unrelated screen text"/>');
+      + buttons + '</node>' + confirmation : node('class="android.widget.TextView" text="unrelated screen text"/>');
     out('<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">'
       + node('class="android.widget.FrameLayout" bounds="[0,0][400,700]">') + content + '</node></hierarchy>'
       + 'UI hierchary dumped to: /dev/tty');
@@ -282,7 +288,7 @@ else if (tool === 'xcrun') {
     save();
   } else if (words[0] === 'input' && words[1] === 'tap') {
     if (words.length !== 4 || words[2] !== '100' || words[3] !== '250') error('unexpected dialog tap');
-    s.dialog = s.dialog === 'stuck' ? 'no-button' : '';
+    s.dialog = s.dialog === 'stuck' ? 'no-button' : s.dialog === 'confirm-after-tap' ? 'confirm-pending' : '';
     save();
   } else if (words[0] === 'input') { s.awake = true; save(); }
   else if (words[0] === 'wm') { s.locked = false; save(); }
@@ -896,6 +902,17 @@ else if (tool === 'xcrun') {
   assert.match(fs.readFileSync(stuckEvidence.after, 'utf8'), /Sandbox-AG Control/);
   assert.ok(fs.statSync(stuckEvidence.screenshot).size > 0);
   assert.equal(taps().length, 3);
+
+  update({ dialog: 'confirm-after-tap' });
+  const pending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
+  const pendingDetails = JSON.parse(pending.stdout).details;
+  assert.equal(pendingDetails.ignoreForeverTapped, true);
+  assert.match(fs.readFileSync(pendingDetails.evidence.before, 'utf8'), /IGNORE FOREVER/);
+  assert.match(fs.readFileSync(pendingDetails.evidence.after, 'utf8'), /\[ignore confirmation prompt\]/);
+  assert.equal(taps().length, 4);
+  const alreadyPending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
+  assert.equal(JSON.parse(alreadyPending.stdout).details.ignoreForeverTapped, false);
+  assert.equal(taps().length, 4);
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },

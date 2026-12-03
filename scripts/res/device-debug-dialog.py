@@ -33,6 +33,7 @@ def bounds(node):
 
 def inspect(root, package):
     marker = re.compile(r'ErrCode|Sandbox', re.I)
+    ignore_confirmation = re.compile(r'\bare\s+you\s+sure\s+you\s+want\s+to\s+ignore\s+it\b', re.I)
     panels = {'parentPanel', 'alertDialog', 'dialog', 'dialog_container'}
     title_ids = {'alertTitle', 'dialog_title', 'title'}
     button_labels = {'CREATE A GROUP', 'GET IT', 'IGNORE ONE TIME', 'IGNORE FOREVER'}
@@ -46,6 +47,9 @@ def inspect(root, package):
     def is_panel(node):
         return node.get('resource-id', '').split('/')[-1] in panels or node.get('class', '').endswith('Dialog')
 
+    def foreign_nodes(panel):
+        return any(n.get('package') not in ('', None, package) for n in panel.iter('node'))
+
     def same_app(node):
         return node.get('package') == package and node.get('password') != 'true'
 
@@ -55,8 +59,14 @@ def inspect(root, package):
 
     headings = [n for n in root.iter('node') if is_heading(n)]
     titles = {n for n in headings if same_app(n)}
+    confirmations = {n for n in root.iter('node') if ignore_confirmation.search(n.get('text', ''))}
+    for n in confirmations:
+        if same_app(n):
+            proof[n] = '[ignore confirmation prompt]'
     foreign_dialog = any(n.get('package') not in ('', None, package) for n in root.iter('node')
-                         if is_heading(n) or is_panel(n))
+                         if is_heading(n) or is_panel(n) or n in confirmations)
+    foreign_dialog |= any(foreign_nodes(panel) for n in confirmations
+                          if (panel := next((a for a in ancestors(n) if is_panel(a)), None)) is not None)
     targets = set()
     owned_panels = set()
     for heading in titles:
@@ -65,7 +75,7 @@ def inspect(root, package):
         panel = next((n for n in ancestors(heading) if is_panel(n)), None)
         if panel is None:
             continue
-        if not same_app(panel) or any(n.get('package') not in ('', None, package) for n in panel.iter('node')):
+        if not same_app(panel) or foreign_nodes(panel):
             foreign_dialog = True
             continue
         owned_panels.add(panel)
@@ -83,7 +93,7 @@ def inspect(root, package):
 
     center = None
     owned_dialog = not foreign_dialog and len(titles) == len(owned_panels) == 1
-    if owned_dialog and len(targets) == 1:
+    if owned_dialog and not confirmations and len(targets) == 1:
         button, = targets
         selected_panel, = owned_panels
         box = bounds(button)
@@ -101,7 +111,7 @@ def inspect(root, package):
 
     state = {'titlePresent': bool(titles), 'ownedDialog': owned_dialog, 'foreignDialog': foreign_dialog,
              'ownedRoot': len(root) > 0 and all(n.get('package') == package for n in root),
-             'center': center}
+             'confirmationPresent': bool(confirmations), 'center': center}
     # Drop unrelated text, content descriptions, IDs and other user-derived fields.
     for n in root.iter('node'):
         structural = {field: n.get(field, '') for field in ('package', 'class', 'bounds', 'enabled', 'clickable')}
