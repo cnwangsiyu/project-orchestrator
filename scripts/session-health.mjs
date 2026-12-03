@@ -51,6 +51,37 @@ const records = raw => raw.split('\n').flatMap(line => {
   try { return [JSON.parse(line)]; } catch { return []; } // A writer can be partway through the last line.
 });
 
+async function jobTranscript(claudeDir, state) {
+  if (typeof state.linkScanPath !== 'string' || !state.linkScanPath.endsWith('.jsonl')) return null;
+  const [root, file] = await Promise.all([path.join(claudeDir, 'projects'), state.linkScanPath]
+    .map(candidate => fs.realpath(candidate).catch(() => null)));
+  if (!root || !file?.startsWith(root + path.sep) || !file.endsWith('.jsonl')) return null;
+  const stat = await fs.stat(file).catch(() => null);
+  return stat?.isFile() ? { file, mtime: stat.mtimeMs } : null;
+}
+
+async function transcriptEnd(file, sessionId, now, lastEnd) {
+  // The main conversation records a turn duration even while background work keeps the job working.
+  // Stream large transcripts and only parse rows that can contain Claude's turn marker.
+  const transcript = await fs.open(file, 'r').catch(() => null);
+  if (!transcript) return lastEnd;
+  try {
+    for await (const line of transcript.readLines()) {
+      if (!line.includes('"turn_duration"')) continue;
+      const [row] = records(line);
+      if (row?.type !== 'system' || row.subtype !== 'turn_duration'
+        || row.sessionId !== sessionId || row.isSidechain) continue;
+      const at = time(row.timestamp);
+      if (at <= now && at > (lastEnd ?? -Infinity)) lastEnd = at;
+    }
+  } catch {
+    // A transcript can disappear or become unreadable without affecting other jobs.
+  } finally {
+    await transcript.close();
+  }
+  return lastEnd;
+}
+
 async function jobActivity(job, claudeDir, state, now) {
   let lastActivity, lastEnd;
   for (const row of records(await read(path.join(job, 'timeline.jsonl')))) {
@@ -59,18 +90,14 @@ async function jobActivity(job, claudeDir, state, now) {
     lastActivity = at;
     if (terminal(row.state)) lastEnd = at;
   }
-  if (lastActivity === undefined && typeof state.linkScanPath === 'string' && state.linkScanPath.endsWith('.jsonl')) {
-    // Claude's public job state points to the transcript. Only use its mtime.
-    const [root, file] = await Promise.all([path.join(claudeDir, 'projects'), state.linkScanPath]
-      .map(candidate => fs.realpath(candidate).catch(() => null)));
-    if (root && file?.startsWith(root + path.sep)) {
-      const at = (await fs.stat(file).catch(() => null))?.mtimeMs;
-      if (at <= now) lastActivity = at;
-    }
-  }
   if (lastEnd === undefined && terminal(state.state)) {
     const at = time(state.firstTerminalAt);
     if (at <= now) lastEnd = at;
+  }
+  const transcript = await jobTranscript(claudeDir, state);
+  if (transcript) {
+    if (lastActivity === undefined && transcript.mtime <= now) lastActivity = transcript.mtime;
+    lastEnd = await transcriptEnd(transcript.file, state.sessionId, now, lastEnd);
   }
   return { lastActivity, lastEnd };
 }

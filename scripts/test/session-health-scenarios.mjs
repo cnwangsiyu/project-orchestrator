@@ -44,6 +44,16 @@ const setFlight = (row, tasks, queued, kinds) => {
 };
 const recordEnd = (row, t) => fs.appendFileSync(job(row, 'timeline.jsonl'),
   '\n' + JSON.stringify({ at: at(t), state: 'done' }) + '\n');
+function watchTranscript(row) {
+  const file = path.join(claudeDir, 'projects', 'fixture', `${row.sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '');
+  write(job(row, 'state.json'), { ...states.get(row.id), linkScanPath: file });
+  return (t, fields) => fs.appendFileSync(file, JSON.stringify({
+    type: 'system', subtype: 'turn_duration', sessionId: row.sessionId, isSidechain: false,
+    timestamp: at(t), ...fields,
+  }) + '\n');
+}
 const script = name => fileURLToPath(new URL(`../${name}.mjs`, import.meta.url));
 const invokeHook = (name, input, extra = []) => spawnSync(process.execPath, [...extra, script(name)], {
   input: JSON.stringify(input), encoding: 'utf8', timeout: 2000,
@@ -101,7 +111,11 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   const recent = agent(10, 'Recent 主对话');
   recent.startedAt = now - 19 * M;
   const rolloutIdle = agent(11, 'Idle before rollout 主对话', { end: now - 119 * M });
-  const silent = agent(12, 'Turns without heartbeats 主对话', { state: 'working', tasks: 1 });
+  const watching = { state: 'working', tasks: 1, kinds: ['artifact_watch'], end: now - 30 * M };
+  const silent = agent(12, 'Turns without heartbeats 主对话', watching);
+  const healthyWatch = agent(22, 'Turns with heartbeats 主对话', watching);
+  const silentTurn = watchTranscript(silent), healthyTurn = watchTranscript(healthyWatch);
+  silentTurn(now - M);
   writeHeartbeat(fallback, now - 9 * M);
   fs.unlinkSync(job(fallback, 'timeline.jsonl'));
   const transcript = path.join(claudeDir, 'projects', 'fixture', 'test.jsonl');
@@ -168,14 +182,25 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
 
   const lateStart = agent(13, 'Started after rollout 主对话', { state: 'working', tasks: 1 });
   lateStart.startedAt = now + 5 * M;
-  recordEnd(silent, now + 20 * M - 1);
+  silentTurn(now + 20 * M - 1);
+  silentTurn(now + 20 * M, { isSidechain: true });
+  silentTurn(now + 20 * M, { sessionId: healthyWatch.sessionId });
+  silentTurn(now + 20 * M, { subtype: 'other' });
+  silentTurn(now + 30 * M + 1);
   const beforeDead = await scan(20 * M - 1);
   assert.equal(forAgent(beforeDead, silent).hooksDead, false);
-  recordEnd(silent, now + 20 * M);
+  const beforeMainTurn = await scan(20 * M);
+  assert.equal(forAgent(beforeMainTurn, silent).hooksDead, false, 'only a completed turn from this conversation counts');
+  silentTurn(now + 20 * M);
+  healthyTurn(now + 20 * M);
+  writeHeartbeat(healthyWatch, now + 20 * M);
   recordEnd(lateStart, now + 20 * M);
   const atDead = await scan(20 * M);
   assert.equal(forAgent(atDead, silent).hooksDead, true);
   assert.equal(forAgent(atDead, silent).hooksDeadSince, at(now));
+  assert.equal(forAgent(atDead, silent).busy, true);
+  assert.equal(forAgent(atDead, healthyWatch).hooksDead, false);
+  assert.equal(forAgent(atDead, healthyWatch).lastHeartbeat, at(now + 20 * M));
   assert.equal(forAgent(atDead, lateStart).hooksDead, false);
   recordEnd(lateStart, now + 25 * M);
   const thirty = await scan(30 * M);
