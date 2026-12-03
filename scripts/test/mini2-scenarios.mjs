@@ -141,6 +141,42 @@ for (const snapshot of [false, true]) {
 }
 checkSnapshotBinaryText('src/ordinary.cpp', memberExpression, false);
 
+const range = 'm_pendingRenderCallbacks';
+const counter = 'm_nextRenderSequenceNumber';
+const tokenLabel = 'to' + 'ken';
+const scanSourceFixture = (name, content) => checkSourceContent(name, Buffer.from(content), { snapshot: true });
+for (const [name, content] of [
+  ['src/Fixture.cpp', `for (const auto& session : ${range}) {}`],
+  ['src/Fixture.hpp', `for (auto&& session : ${range}) {}`],
+  ['src/Fixture.cpp', `${tokenLabel} = ${counter}++;`],
+  ['src/Fixture.c', `${tokenLabel} = ${counter}--;`],
+  ['src/Fixture.m', `if (${tokenLabel} = ${counter}) {}`],
+  ['src/Fixture.mm', `${tokenLabel} = ${counter} ;`],
+]) scanSourceFixture(name, content);
+
+const sessionFinding = /session-token-value/;
+const opaqueWithPunctuation = `${mixed}~+/${mixed}=`;
+for (const [name, content] of [
+  ['src/Fixture.cpp', `${tokenLabel} = "${counter}";`],
+  ['src/Fixture.cpp', `auto example = R"cpp(${tokenLabel} = ${counter}++;)cpp";`],
+  ['src/Fixture.cpp', `// ${tokenLabel} = ${counter}++;`],
+  ['src/Fixture.mm', `session = '${counter}';`],
+  ['src/Fixture.cpp', `for (const auto& session : "${range}") {}`],
+  ['src/Fixture.cpp', `${tokenLabel} = ${opaqueWithPunctuation};`],
+  ['src/Fixture.js', `${tokenLabel} = ${counter};`],
+  ['config.json', `{"${tokenLabel}": "${mixed}"}`],
+  ['config.yaml', `${tokenLabel}: ${mixed}`],
+  ['README.md', `${tokenLabel} = ${counter};`],
+]) assert.throws(() => scanSourceFixture(name, content), sessionFinding);
+
+const jwtFixture = ['ey' + 'J' + 'a'.repeat(12), 'ey' + 'J' + 'b'.repeat(12), 'c'.repeat(16)].join('.');
+assert.throws(() => scanSourceFixture('src/Fixture.cpp', `session = ${jwtFixture};`), /\(jwt\)/);
+const binaryAssignment = `\0${tokenLabel} = ${counter}++;\0`;
+assert.throws(() => scanSourceFixture('src/Fixture.cpp', binaryAssignment), sessionFinding);
+assert.throws(() => checkSnapshotBinaryText('src/Fixture.cpp', binaryAssignment, false), sessionFinding);
+assert.throws(() => checkSourceContent('src/Fixture.cpp', Buffer.from(binaryAssignment, 'utf16le'), { snapshot: true }), sessionFinding);
+assert.throws(() => checkSnapshotBinaryText('src/Fixture.cpp', binaryAssignment, true), sessionFinding);
+
 const objcSelectors = [
   '[self setPositionInSession:AVCaptureDevicePositionBack];',
   '[self setPositionInSession:AVCaptureDevicePositionFront];',
@@ -1041,8 +1077,13 @@ scope['snapshot_link'](Path(evidence), 'through-intermediate')
   drop('Reference.json');
   for (const body of [
     `session = ${member};`,
-    `const auto session = "${member}";`,
     'const auto session = ' + letters + ';',
+  ]) {
+    put('Reference.cpp', body);
+    await prepare();
+  }
+  for (const body of [
+    `const auto session = "${member}";`,
     'auto source = "' + declaration + '";',
   ]) {
     put('Reference.cpp', body);

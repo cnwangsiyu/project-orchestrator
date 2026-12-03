@@ -148,8 +148,8 @@ const sessionCall = '[A-Za-z_$][\\w$]*[ \\t]*\\(';
 const sessionExpression = '(?:[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+(?![\\w$._~+/=-])|' + sessionCall + ')';
 // Generic heuristics also apply to snapshot source files and UTF-16 text. Only
 // source files can use the expression exemption; data and docs are always strict.
-const sessionAssignment = spacing => '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?'
-  + spacing + '[:=]' + spacing;
+const sessionAssignment = (spacing, separator = '[:=]') => '(?<![A-Za-z0-9_$])"?(?:token|session(?:[_-]?id)?|sid|cookie)"?'
+  + spacing + separator + spacing;
 const sessionValue = '[\'"]?' + notPlaceholder + '[A-Za-z0-9._~+/=-]{20,}';
 const uuidSession = new RegExp('^' + sessionAssignment('\\s*')
   + '([\'"]?)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$', 'i');
@@ -158,28 +158,40 @@ const cFamilyExtension = /\.(?:m{1,2}|[ch](?:pp|xx)?|cc|hh)$/i;
 // cannot make an assignment eligible for the UUID exception.
 const cTokens = /(?<comment>\/\/(?:\\\r?\n|[^\r\n])*|\/\*[\s\S]*?\*\/)|R"(?<rawDelimiter>[^\s()\\]{0,16})\([\s\S]*?\)\k<rawDelimiter>"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/g;
 
-function commentUuidMatcher(text) {
+function cFamilySessionMatcher(text, decodedBinary) {
   const tokens = text.matchAll(cTokens);
   let token;
+  const codeExpression = decodedBinary ? null : new RegExp(`${cIdentifierAssignment}|${cppRangeBinding}`, 'iy');
   return match => {
+    token ??= tokens.next().value;
+    while (token && token.index + token[0].length <= match.index) {
+      token = tokens.next().value;
+    }
+    if (!token || token.index > match.index) {
+      if (!codeExpression) return false;
+      codeExpression.lastIndex = match.index;
+      return codeExpression.test(text);
+    }
+    if (!token.groups.comment) return false;
     const uuid = uuidSession.exec(match[0]);
     if (!uuid) return false;
     const end = match.index + match[0].length;
     const next = text[end] ?? '';
     if (uuid[1] ? next !== uuid[1] : next && !/[\s;,\])}'"*]/.test(next)) return false;
-    while (!token || token.index + token[0].length <= match.index) {
-      token = tokens.next().value;
-      if (!token) return false;
-    }
-    return Boolean(token.groups.comment) && token.index <= match.index && end <= token.index + token[0].length;
+    return end <= token.index + token[0].length;
   };
 }
 // Objective-C dictionary values can be zero-argument message sends. Recognize
 // only a complete unquoted send in Objective-C source, before the optional quote.
 const objcMessage = String.raw`\[[A-Za-z_]\w*[ \t]+[A-Za-z_]\w*\](?=[ \t]*(?:[,;}\]\r\n]|$))`;
-// Restrict bare C++ member expressions to a complete typed declaration.
-// Plain assignments and literals still use the regular opaque-value rule.
+// Preserve the existing typed-declaration exception in the shared C++ rule.
 const cppMemberReference = String.raw`(?!(?<=(?:^|\n)[ \t]*const[ \t]+auto[ \t]+)session[ \t]*=[ \t]*[a-z][A-Za-z0-9]*_[ \t]*;(?=[ \t]*(?:\r?\n|$)))`;
+const cIdentifier = '[A-Za-z_][A-Za-z0-9_]*';
+const cIdentifierEnd = String.raw`[\s);,\]]`;
+// Check the full identifier and postfix operator before exempting the assignment.
+const cIdentifierAssignment = sessionAssignment('[ \\t]*', '=') + cIdentifier
+  + String.raw`(?:(?:\+\+|--)(?=$|${cIdentifierEnd})|(?=${cIdentifierEnd}))`;
+const cppRangeBinding = String.raw`(?<=\bfor\s*\(\s*(?:const\s+)?auto\b\s*(?:&&?\s*)?)${cIdentifier}\s*:\s*${cIdentifier}\s*\)`;
 const structuredCredential = spacing => '"?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)"?'
   + spacing + ':' + spacing;
 const dataRules = (source, language, binary = false) => {
@@ -225,23 +237,25 @@ function isBinaryObjcMethod(text, match) {
   return binaryObjcMethod.test(text) && binaryObjcMethod.lastIndex > end;
 }
 
-function scanSourceText(name, text, active, base64, collect, { lineNumbers = true, allowCommentUuid = false, binary = false } = {}) {
+function scanSourceText(name, text, active, base64, collect, {
+  lineNumbers = true, cFamilySource = false, binary = false, decodedBinary = false,
+} = {}) {
   const report = (id, index) => {
     if (!collect) contentRefusal(name, id);
     collect(name, id, lineNumbers ? text.slice(0, index).split('\n').length : undefined);
   };
-  const isCommentUuid = allowCommentUuid ? commentUuidMatcher(text) : null;
+  const isCFamilyExemption = cFamilySource ? cFamilySessionMatcher(text, decodedBinary) : null;
   for (const [id, pattern] of active) {
     const sessionRule = id === 'session-token-value';
-    const checkComment = isCommentUuid && sessionRule;
+    const checkCSource = isCFamilyExemption && sessionRule;
     const checkMethod = binary && sessionRule;
     const checkHost = pattern === binaryUrlCredentials;
-    if (!collect && !checkComment && !checkMethod && !checkHost) {
+    if (!collect && !checkCSource && !checkMethod && !checkHost) {
       if (pattern.test(text)) contentRefusal(name, id);
       continue;
     }
     for (const match of text.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))) {
-      if (checkComment && isCommentUuid(match)) continue;
+      if (checkCSource && isCFamilyExemption(match)) continue;
       if (checkMethod && isBinaryObjcMethod(text, match)) continue;
       if (checkHost && match.groups.host.startsWith('[') && isIP(match.groups.host.slice(1, -1)) !== 6) continue;
       report(id, match.index);
@@ -295,9 +309,9 @@ export function checkSourceContent(name, bytes, { snapshot = false, collect } = 
   const source = isSourcePath(name);
   const all = snapshot ? snapshotRules(name) : source ? sourceScanRules : dataScanRules;
   const rules = snapshot ? snapshotRules(name, binary) : binary ? [contentRules[0]] : source ? contentRules : all;
-  const allowCommentUuid = snapshot && cFamilyExtension.test(name);
+  const cFamilySource = snapshot && cFamilyExtension.test(name);
   scanSourceText(name, bytes.toString(binary ? 'latin1' : 'utf8'), rules, !binary, collect, {
-    lineNumbers: !binary, allowCommentUuid: allowCommentUuid && !binary, binary: snapshot && binary,
+    lineNumbers: !binary, cFamilySource: cFamilySource && !binary, binary: snapshot && binary,
   });
   // UTF-16 text (any name): many NUL bytes. Decode both byte orders and scan with every rule.
   if (nuls > sample.length / 10) {
@@ -306,8 +320,9 @@ export function checkSourceContent(name, bytes, { snapshot = false, collect } = 
       if (!collect) contentRefusal(name, 'binary-sensitive-name');
       collect(name, 'binary-sensitive-name');
     }
-    scanSourceText(name, bytes.toString('utf16le'), all, true, collect, { allowCommentUuid });
-    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true, collect, { allowCommentUuid });
+    const options = { cFamilySource, decodedBinary: true };
+    scanSourceText(name, bytes.toString('utf16le'), all, true, collect, options);
+    if (bytes.length > 1) scanSourceText(name, bytes.subarray(1).toString('utf16le'), all, true, collect, options);
   }
 }
 
