@@ -13,7 +13,7 @@ export function assertExclusiveNewThread({ account = 'main', vendor = 'codex', c
   if (continuation || vendor !== 'codex') return;
   const refuse = detail => { throw Object.assign(Error(`[personal-exclusive-launch-refused] ${detail}; re-route ${name ?? account} under the current policy before starting a new thread.`),
     { code: 'PERSONAL_EXCLUSIVE_LAUNCH_REFUSED', exitCode: 1 }); };
-  if (company(profiles[account]) || !profiles[account] && ['ttadk', 'trae'].includes(account)) return;
+  if (company(profiles[account]) || !profiles[account] && ['ttadk', 'trae', 'cursor'].includes(account)) return;
   const cacheFile = cache ?? process.env.QUOTA_CACHE ?? path.join(shared, 'quota.json');
   const data = readQuotaCache(cacheFile);
   const row = Array.isArray(data?.codexAccounts) ? data.codexAccounts.find(a => a?.name === account) : null;

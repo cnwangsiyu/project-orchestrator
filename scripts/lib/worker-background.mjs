@@ -19,7 +19,7 @@ const sameTaskIdentity = (a, b) => {
 };
 const detached = (command) => /(?:^|[\s;])nohup\b|(?<![>&\d])&(?![&>])/.test(command ?? '');
 const eligible = (row, owner) => row.launcher?.sessionId === owner && (row.followerCommand === 'exec'
-  || typeof row.thread === 'string' && row.thread.length > 0 && ['start', 'turn'].includes(row.followerCommand));
+  || typeof row.thread === 'string' && row.thread.length > 0 && ['start', 'turn', 'cursor'].includes(row.followerCommand));
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const pathMentioned = (command, target, directory = false) => {
   if (typeof target !== 'string' || !path.isAbsolute(target) || target === '/') return false;

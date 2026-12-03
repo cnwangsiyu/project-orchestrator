@@ -213,3 +213,13 @@ Company-account reminders include the historical TTADK SSO expiry 2026-11-21 19:
 72-hour warning by 2026-11-18 19:37 PST unless renewed. Current state comes from authenticated
 status tools, never auth files. Nightly owns TRAE login, Codex reset cards and Claude/Fable weekly
 projections; no speculative credential reads or settings changes.
+
+### Cursor CLI company lane
+
+Cursor handles unattended implementation, reviews, lookups and extracts using GPT-6.2 Sol for normal tasks, GPT-6.2 Astra for hard tasks and GPT-6.1 Terra for light tasks. Ready TRAE and TTADK lanes have precedence. A ready Cursor lane comes before personal quota. Pass `--needs-steering` for tasks that need mid-turn input. The Cursor lane excludes explicit network policies, browser and desktop tasks, security routes, signing, resource-bound work and releases.
+
+Install from the existing pilot with `sh scripts/install-cursor-worker.sh /absolute/path/to/pilot/cursor-install`. The installer pins Cursor CLI `2026.12.02-8b70b6c`, disables auto-update and registers the lane under `$RULES_SHARED/cursor-worker`. When `RULES_SHARED` is unset, the default is `~/.claude/orchestrator/_shared`. The install retains a path to the pilot's existing Cursor state directory. Keep that directory at the path in `state-path`. If Cursor requests sign-in, the account owner runs `$RULES_SHARED/cursor-worker/bin/run-cursor login` and completes sign-in to the company team.
+
+`lane.json` controls `concurrency` (default four) and `cooldownMinutes` (default 30). A provider usage-limit error closes admission during cooldown and triggers the existing bounded company reroute. Cursor uses its workspace sandbox for edits and read-only mode for read-only tasks. The follower writes stream JSON and the final reply to the routed task paths.
+
+Use `codex-worker --account cursor interrupt --owner <session-id> --thread <chat-id>` to cancel a live turn. Use `codex-worker --account cursor turn --owner <session-id> --thread <chat-id> '<follow-up>'` for a new one-shot turn with the original routed workspace, model, effort and sandbox. The task board and `codex-worker mine` report the chat ID.

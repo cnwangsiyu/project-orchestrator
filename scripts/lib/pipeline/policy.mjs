@@ -1,4 +1,5 @@
 // Category qualification and preferences, shared by admission and ordering.
+import { CURSOR_MODELS } from '../cursor-lane.mjs';
 import { EFFORTS, company, adversarial, known, policyModel, isAstra, isReview } from './common.mjs';
 import { mandatoryReview } from '../review-policy-data.mjs';
 export const SOL='sol', ASTRA='astra';
@@ -70,6 +71,7 @@ export const PERSONAL = {
 export const claudeBrowserPolicy = t => t.category === 'browser'
   ? (t.browserKind === 'poll' ? ['haiku', 'low'] : ['sonnet', 'medium']) : null;
 export function modelPreference(t,a,s = null) {
+  if (a.kind === 'cursor') return [policyModel(CURSOR_MODELS[t.tier])];
   const browser = claudeBrowserPolicy(t);
   if (a.kind === 'claude' && browser) return [browser[0]];
   if(adversarial(t)) return ['kimi-k3','deepseek-v4.1-flash','opus'];

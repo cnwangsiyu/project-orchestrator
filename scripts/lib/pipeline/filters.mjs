@@ -1,5 +1,6 @@
 import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
+import { cursorScope, CURSOR_MODELS } from '../cursor-lane.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
@@ -87,6 +88,10 @@ export function pAvailable(t, s, c) {
 }
 export function pCapabilities(t, s, c) {
   const { account: a, model: m, lane: l } = candidateParts(s, c);
+  if (a?.kind === 'cursor' && (!cursorScope(t.category, t.flags, t.sandbox) || t.needsRes
+    || c.modelId !== CURSOR_MODELS[t.tier]
+    || t.contentLabels.some(label => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(label))))
+    return deny('pCapabilities', 'CURSOR_ONE_SHOT_SCOPE', 'Cursor is for scoped one-shot tasks with workspace or read-only access.', c);
   if (t.needsRes && a?.kind === 'claude')
     return deny('pCapabilities', 'CAPABILITY_RES_SANDBOX', 'This launcher has no sandbox with a scoped res state directory.', c);
   if (['browser', 'ui-browser', 'computer-use'].includes(t.category) && a?.browserRuntime !== undefined) {
@@ -337,7 +342,7 @@ export function pLaunchMatches(t, s, c, context = {}) {
     const confirmed = a => a.cancellationEvidenceId && (a.state === 'cancelled-no-work' && a.usefulWork === false
       || ownerInterruption && a.id === t.queueOwnerChoice.previousAttemptId && a.state === 'interrupted' && a.usefulWork === true
       || a.terminalHandoff === true && a.state === 'failed' && a.failureKind === 'infra' && company(candidateParts(s,c).account)
-        && (a.rerouteReason === 'thread-too-large' || a.rerouteReason === 'ttadk-quota-exhausted' && a.actual?.accountId !== c.accountId
+        && (a.rerouteReason === 'thread-too-large' || ['ttadk-quota-exhausted', 'cursor-quota-exhausted'].includes(a.rerouteReason) && a.actual?.accountId !== c.accountId
           || a.rerouteReason === 'ttadk-model-expired' && (a.actual?.accountId !== c.accountId || a.actual?.modelId !== c.modelId))
       || a.terminalProviderDenial === true && a.rerouteReason === 'provider-quota-denied' && a.state === 'failed'
         && s.personalAccounts.includes(a.actual?.accountId) && a.failureKind === 'infra' && (company(candidateParts(s,c).account) || denialHandoff));

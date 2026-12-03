@@ -81,6 +81,13 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   }
   const ready=r=>!stalled(r)&&!r.estimate.capacityReset&&r.estimate.startDelayMin===0
     &&(parts(r).account.kind!=='trae'||r.estimate.balance?.freeNow===true);
+  // A ready Cursor seat is overflow for company hubs and precedes personal quota.
+  const readyCursor = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'cursor');
+  if (readyCursor.length) {
+    const readyHubs = cohort.filter(r => r.ok && ready(r) && ['trae', 'ttadk'].includes(parts(r).account.kind));
+    if (readyHubs.length) cohort = cohort.filter(r => parts(r).account.kind !== 'cursor');
+    else if (!mandatoryClaude.length) cohort = readyCursor;
+  }
   const priority = snapshot.personalPriority;
   if (priority?.mode === 'prefer-first') {
     // Honor the admitted window before finish ties or the company ladder remove it.

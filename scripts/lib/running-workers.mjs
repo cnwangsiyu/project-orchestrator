@@ -54,7 +54,7 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
   const candidates = [...latest.values()].filter(row => row.event === 'running' && !row.settled);
   const threads = (await Promise.all(candidates.map(async row => {
     let live = alive(row.pid), basis = live ? 'follower-pid' : 'hub-thread';
-    if (!live && !processWorker(row)) try { live = await knownThread(row.account, row.thread); }
+    if (!live && !processWorker(row) && row.followerCommand !== 'cursor') try { live = await knownThread(row.account, row.thread); }
     catch { unresolved.push({ account: row.account, thread: row.thread, owner: row.owner, reason: 'follower gone; hub status UNKNOWN' }); }
     if (!live) return null;
     const queue = queueStatus(row, profiles);

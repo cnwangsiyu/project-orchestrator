@@ -132,7 +132,7 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
       if (row.followerCommand === 'claude') {
         return undelivered('Claude background sessions have no supported steer transport');
       }
-      if (row.followerCommand === 'exec') return undelivered('one-shot exec has no hub steer transport');
+      if (['exec', 'cursor'].includes(row.followerCommand)) return undelivered('one-shot exec has no hub steer transport');
       if (!row.thread || !row.turn) return undelivered('tracked thread/turn ID unavailable');
       const file = deliveryFile(row);
       const unlock = acquireLock(file, { timeoutMs: 0, ownerPid: true });

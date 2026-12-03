@@ -2,6 +2,8 @@
 import { claimResetRedemption, resetApprovalRef } from './lib/reset-redemption.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
+import { claimCursor, cursorProfile, cursorScope, CURSOR_EFFORTS, CURSOR_MODELS } from './lib/cursor-lane.mjs';
+import { runCursor } from './lib/cursor-worker.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
 import {modelPreference, traeStrongDecision, traeStrongPatienceMin, traeStrongSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
@@ -90,13 +92,13 @@ import { TRANSPORT_BACKOFF_MS, TRANSPORT_CONTINUE_MESSAGE, transportHealthBlock,
 import { sizeLimits, threadSize, freshThreadRoute, threadHandoffBrief } from './lib/worker-thread-size.mjs';
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
-import { captureMaskAudit } from './lib/worker-mask-audit.mjs';
+import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
 import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
-import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, eventLine, watch, signalExit, appendEvent, setEventObserver,
+import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
   saveWorkerContext, workerContext, answerQuestion, followerAlive, retiredWorkers, workerKey, retireWorker, validWorkerIdentifier, workerRunStates, processWorker } from './lib/worker-events.mjs';
 import { runningWorker, trackedWorkers } from './lib/worker-running.mjs';
 import { pollWorkerQuota } from './lib/worker-quota-refresh.mjs';
@@ -238,7 +240,7 @@ try {
   let routeArgs = []; try { routeArgs = JSON.parse(earlyOpts['route-args'] ?? '[]'); } catch {}
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
-  tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: argv[0],
+  tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: account === 'cursor' ? 'cursor' : argv[0],
     project: earlyOpts.project ?? null, task: earlyOpts.task ?? earlyOpts.name ?? null,
     name: earlyOpts.name ?? earlyOpts.thread ?? 'unnamed', thread: earlyOpts.thread ?? null,
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
@@ -281,7 +283,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) if (tracker) process.once(
   if (!process.listenerCount(signal)) process.exit(signalExit(signal));
 });
 let foregroundAccountMissing = false;
-if (account && !['note', 'ask'].includes(argv[0])) {
+if (account && account !== 'cursor' && !['note', 'ask'].includes(argv[0])) {
   const prof = readAccounts()[account] ?? (account === 'main' ? { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' } : null);
   if (!prof) {
     if (argv.includes('hub') && argv.includes('--foreground')) foregroundAccountMissing = true;
@@ -530,8 +532,8 @@ if (cmd === 'rules-push') {
     if (row.followerCommand === 'claude') {
       try { claude ??= activeClaudeWorkers(); if (!(await claude).has(row.thread)) continue; status = 'running (Claude)'; }
       catch { status = 'unknown (Claude status unavailable)'; }
-    } else if (row.followerCommand === 'exec' || !row.thread) {
-      status = followerAlive(row) ? 'running' : 'failed (exec follower exited)';
+    } else if (['exec', 'cursor'].includes(row.followerCommand) || !row.thread) {
+      status = followerAlive(row) ? 'running' : row.followerCommand === 'cursor' ? 'failed (Cursor follower exited)' : 'failed (exec follower exited)';
     } else if (row.thread) {
       try {
         const output = execFileSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), '--account', row.account,
@@ -641,7 +643,97 @@ const talkbackContext = (thread) => {
 let outBaseline;
 const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
-const launchDecision = cmd === 'start' ? auditStart() : null;
+const launchDecision = cmd === 'start' && account !== 'cursor' ? auditStart() : null;
+if (account === 'cursor') {
+  if (cmd === 'interrupt') {
+    const owner = resolveOwner(opts.owner);
+    if (!validOwner(owner)) die('Cursor interrupt needs the launching owner');
+    const row = trackedWorkers(readEvents(), owner).find(row => row.account === account && row.thread === opts.thread);
+    if (!row || row.followerCommand !== 'cursor' || row.settled || !sameProcessIdentity(row.pidIdentity))
+      die('No live Cursor follower belongs to this owner and chat', 1);
+    process.kill(row.pid, 'SIGTERM');
+    const until = Date.now() + CONTROL_SEC * 1000;
+    while (sameProcessIdentity(row.pidIdentity) && Date.now() < until)
+      await new Promise(resolve => setTimeout(resolve, 50));
+    if (sameProcessIdentity(row.pidIdentity) || row.childPgid && processAlive(-row.childPgid))
+      die('Cursor process group cleanup is unverified', 1);
+    console.log(`Cancelled Cursor chat ${opts.thread}`);
+    process.exit(0);
+  }
+  if (!['start', 'turn'].includes(cmd)) die('Cursor supports start, turn (resume), and interrupt. Use mine for status.');
+  const flags = Object.fromEntries(['needs-steering', 'needs-res', 'needs-cli', 'security', 'adversarial', 'signing',
+    'device-lease', 'browser-origins', 'computer-use-apps', 'shared-lock', 'network', 'impact']
+    .map(flag => [flag, opts[flag] ?? (ROUTE_ARGS ? routeFlag(ROUTE_ARGS, flag) ?? undefined : undefined)]));
+  const category = ROUTE_ARGS?.[0] ?? routedMetadata?.category;
+  const tier = routedMetadata?.tier;
+  if (!cursorScope(category, flags, opts.sandbox) || opts.sandbox === 'danger-full-access' || !CURSOR_EFFORTS.includes(opts.effort)
+    || CURSOR_MODELS[tier] !== opts.model || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !text)
+    die('Cursor launch needs a supported routed one-shot tuple, cwd, separate log and output files, and a prompt');
+  const previous = cmd === 'turn' ? savedLaunch(account, opts.thread) : null;
+  const owner = tracker.owner;
+  if (!validOwner(owner)) die('Cursor launch needs the launching owner');
+  if (cmd === 'turn' && (!previous || previous.defaults.owner !== owner
+    || ['cwd', 'sandbox', 'model', 'effort'].some(key => previous.defaults[key] !== opts[key])))
+    die('Cursor resume requires the original owner, workspace, model, effort and sandbox');
+  const depth = Number(opts['auto-reroute-depth'] ?? 0);
+  if (!Number.isInteger(depth) || depth < 0) die('--auto-reroute-depth takes a whole number >= 0');
+  const digest = loadDigest();
+  tracker.set({ rulesVersion: digest.version, routeArgs: ROUTE_ARGS, rerouteDepth: depth });
+  tracker.warning();
+  let profile;
+  try { profile = cursorProfile(rulesShared()); }
+  catch { /* An invalid installation cannot prove admission. */ }
+  if (!profile) die('BLOCKED: Cursor company CLI installation is unavailable.\nWORKER-RESULT: blocked-environment', 1);
+  auditStart(opts.model, opts.sandbox, previous ? { thread: opts.thread, name: previous.defaults.name } : undefined);
+  const runId = tracker.metadata().runId;
+  let claim, result;
+  try {
+    claim = claimCursor(profile, runId, opts.thread, [opts.log, opts.out]);
+  } catch (error) {
+    tracker.set({ settled: true });
+    die(`Cursor admission unavailable: ${error.message}\nWORKER-RESULT: blocked-environment`, 1);
+  }
+  const paths = [opts.log, opts.out];
+  const maskAudit = captureMaskAudit({ cwd: opts.cwd, paths, taskDirectory: path.dirname(opts.log) });
+  try {
+    result = await runCursor({ bin: profile.bin, opts, tracker, claim, stallMin: STALL_MIN,
+      prompt: [projectWorkerInstructions(digest),
+        'This is an unattended one-shot turn. Work only in the named workspace. Use the final response for the result.',
+        opts.sandbox === 'read-only' ? 'Read-only task. Make no edits.' : null, text,
+        reviewSeat({ category, role: opts.role, name: opts.name }) ? reviewInstructions : null].filter(Boolean).join('\n\n'),
+      onThread: (thread, actualModel) => {
+        saveLaunch(account, thread, opts, owner, { rulesVersion: digest.version });
+        tracker.update({ thread, turn: runId, actualModel });
+        console.log(`thread=${thread} account=${account} model=${actualModel ?? opts.model} effort=${opts.effort}`);
+      } });
+  } catch (error) {
+    console.error(`Cursor follower failed: ${error.code ?? 'runtime error'}`);
+    process.exitCode = 1;
+  } finally {
+    claim.finish(result?.failure === 'quota');
+    finishMaskAudit(maskAudit, { paths, warn: console.error,
+      note: message => appendNote(tracker.metadata(), 'risk', message) });
+  }
+  if (!result) process.exit(1);
+  outcomeFinal = result.final;
+  outcomeTurn = { id: runId, status: result.status, error: result.exit ? result.failure : null };
+  tracker.result(result.status === 'completed' ? 'finished' : result.status, {
+    settled: result.cleanupConfirmed, mayRun: !result.cleanupConfirmed, finalLine: result.final.split('\n')[0],
+  });
+  tracker.end(result.exit);
+  recordOutcome(result.exit);
+  outcomeSkip = true;
+  if (result.failure === 'policy') appendPolicyBlock(rulesLog(), policyBlockRecord({ account, model: opts.model, error: 'cyberPolicy' }));
+  if (result.exit) console.error(result.final);
+  if (result.status === 'failed' && result.cleanupConfirmed
+    && (result.failure === 'quota' || result.failure === 'infra' && !result.observedWork)) {
+    const reason = result.failure === 'quota' && result.thread ? 'cursor-quota-exhausted'
+      : result.failure === 'quota' ? 'cursor-quota-before-work' : 'cursor-unavailable';
+    process.exit(await rerouteWorker({ args: ROUTE_ARGS, depth, from: { account, model: opts.model, effort: opts.effort,
+      threadId: result.thread, turnId: runId, workStarted: result.observedWork }, sourceKind: 'cursor', reason, prompt: text, opts }));
+  }
+  process.exit(result.exit);
+}
 if (!ROUTE_ARGS && launchDecision?.routeArgs && (opts.role ?? 'primary') === 'primary'
   && launchDecision.routeId === routedMetadata?.routeId && launchDecision.name === opts.name) {
   opts['route-args'] = JSON.stringify(launchDecision.routeArgs);

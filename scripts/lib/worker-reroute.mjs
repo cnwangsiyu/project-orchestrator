@@ -88,6 +88,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const selection=opts.queueSelection;
   const sizeHandoff = reason === 'thread-too-large';
   const companyDenial = reason === 'ttadk-quota-exhausted';
+  const cursorDenial = reason === 'cursor-quota-exhausted';
   const modelDenial = reason === 'ttadk-model-expired';
   if (!args || !selection&&(routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
@@ -106,8 +107,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && traeStrongSource(sourceKind, from.model) && typeof alternative.model === 'string' && from.waitedMin >= traeStrongPatienceMin
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
+  if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
-  const usageLimit = companyDenial || reason === 'provider-quota-denied';
+  const usageLimit = companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || reason === 'provider-quota-denied';
   if (usageLimit) next = setRouteFlag(next, 'exclude-account',
     [...new Set([...(routeFlag(next, 'exclude-account') || '').split(',').filter(Boolean), from.account])].join(','));
   const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -115,10 +117,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     : path.join(path.resolve(opts.cwd ?? '.'), '.reroute', String(opts.name ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_'));
   next=setRouteFlag(next,'task-dir',taskDir);
   const routeCommand = sizeHandoff ? freshThreadRoute(next, scripts, { argv: true })
-    : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial || modelDenial ? infraRouteArgs(next) : next)];
+    : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || modelDenial ? infraRouteArgs(next) : next)];
   const [, routeScript, ...routeArgs] = routeCommand;
   const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
-  const terminalDenial = usageLimit || modelDenial;
+  const terminalDenial = usageLimit && reason !== 'cursor-quota-before-work' || modelDenial;
   const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
@@ -237,7 +239,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   }
   childArgs.push('--reroute-hop-at', String(record.t));
   for (const key of ['owner', 'brief', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
-    if (typeof opts[key] === 'string') {
+    if (typeof opts[key] === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
       const i = childArgs.indexOf(`--${key}`);
       if (i >= 0) childArgs.splice(i, 2);
       childArgs.push(`--${key}`, opts[key]);

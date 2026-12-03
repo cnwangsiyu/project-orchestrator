@@ -191,6 +191,9 @@ export function presentRoute(plan, view, context) {
   const launch = (s, executable) => {
     const c=s.candidate, task=s.task, a=candidateParts(snapshot,c).account;
     const cwd=task.flags.cwd?task.cwd:'<workspace>', taskDir=task.flags['task-dir']?task.taskDir:'<task dir>';
+    const launchSandbox = a.kind === 'cursor' && task.sandbox === 'danger-full-access'
+      ? task.writes || task.runsTests ? 'workspace-write' : 'read-only'
+      : task.sandbox;
     const launchModel=a.kind==='trae'?(profiles[c.accountId]?.modelIds?.[c.modelId]??c.modelId):c.modelId;
     const primary=s.role==='primary', suffix=primary?'':`-${s.role}`;
     const vendor=c.family==='claude'?'claude':'codex', an=c.accountId, name=`${task.flags.name??task.taskId}${suffix}`;
@@ -199,17 +202,17 @@ export function presentRoute(plan, view, context) {
     const paths=context.launchPaths?.[s.role]??{brief:`${taskDir}/brief.md`,out:`${outputBase}-last.md`,log:`${outputBase}.jsonl`};
     const seatLow=company(a)&&s.estimate.patienceMin!==null;
     const seatPatience=primary && strongFallback ? patience : seatLow ? s.estimate.patienceMin??30 : null;
-    const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:task.sandbox,
+    const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:launchSandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
       astraApprovalRef: executable ? s.personalFallback?.astraApprovalRef ?? null : null};
     if (executable && s.personalFallback) out.personalFallback = s.personalFallback;
     if(!executable) return out;
     const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
-    const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:task.sandbox,
+    const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
       company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef};
     const audit=command(['node',`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
-      '--effort',c.effort,'--sandbox',task.sandbox,'--routed-seat',JSON.stringify(routed),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
+      '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
     if(vendor==='claude') {
       const review = /^(?:review(?:-high)?|second-opinion)$/.test(task.category);
       const browserScope = ['browser', 'ui-browser'].includes(task.category);
@@ -221,7 +224,7 @@ export function presentRoute(plan, view, context) {
         'claude','--bg','--remote-control',...(browserScope ? ['--chrome'] : []),'--permission-mode','bypassPermissions','-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
       return out;
     }
-    const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',task.sandbox,'--name',name,
+    const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,
       ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out];
     if(owner) args.push('--owner',owner);
     if(f.task) args.push('--task',f.task);
@@ -237,7 +240,12 @@ export function presentRoute(plan, view, context) {
     if(['browser','ui-browser'].includes(task.category)) args.push('--browser-origins',task.allowedOrigins.join(','));
     if(task.flags['no-browser-preflight']) args.push('--no-browser-preflight');
     out.workerArgs=args;
-    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!task.background&&!f.worker&&!low&&!isAstra(c.modelId);
+    if (a.kind === 'cursor') {
+      out.launcher = 'cursor-cli';
+      out.command = command(['node', `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
+      return out;
+    }
+    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
     if(oneShot) {
       const bin=a.kind==='trae'?(profiles[an]?.bin??'traecli'):'codex';
       const readOnlyNetwork=task.flags.network&&task.sandbox==='read-only', profile=`route_read_only_${plan.planHash}`;

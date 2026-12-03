@@ -7,6 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { denialFile, activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
+import { cursorAvailability, cursorProfile, CURSOR_EFFORTS, CURSOR_MODELS } from './cursor-lane.mjs';
 import { createSnapshot } from './pipeline/snapshot.mjs';
 import { policyModel, isAstra, modelId, familyOf, object, array, nonnegative, VERSION } from './pipeline/common.mjs';
 import { dedupeOutcomes } from './pipeline/outcomes.mjs';
@@ -302,7 +303,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
         && r.cancellationEvidenceId.startsWith('provider-quota-denied:');
       const terminalHandoff = r.from.threadId && r.cancellationEvidenceId.startsWith(r.reason + ':')
-        && (r.reason === 'thread-too-large' || (['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(r.reason) && r.from.turnId
+        && (r.reason === 'thread-too-large' || r.reason === 'cursor-quota-exhausted' && r.from.account === 'cursor'
+          || (['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(r.reason) && r.from.turnId
           && profiles[r.from.account]?.kind === 'ttadk'));
       Object.assign(attempts[0],{
         state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
@@ -507,6 +509,27 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     }
   };
   accounts.forEach((a)=>add(a)); add({},true);
+  if (live) {
+    try {
+      const cursor = cursorProfile(shared);
+      if (cursor) {
+        const capacity = cursorAvailability(cursor, now);
+        const catalog = Object.values(CURSOR_MODELS);
+        const capabilities = { search: true };
+        normalized.push({ id: 'cursor', kind: 'cursor', catalog, auth: true, transport: !capacity.full, health: true,
+          capabilities, providerDenied: capacity.cooldownUntil > now, denialResetAt: capacity.cooldownUntil });
+        for (const model of catalog) {
+          if (!models.has(model)) models.set(model, { id: model, efforts: CURSOR_EFFORTS, capabilities });
+          lanes.push({ id: `cursor:${model}:cli`, accountId: 'cursor', modelId: model, harness: 'cursor-cli',
+            efforts: CURSOR_EFFORTS, mode: 'standard', selectable: true, capabilities,
+            readyAt: capacity.ready ? now : null });
+        }
+      }
+    } catch (error) {
+      // Keep an unreadable local lane out of admission without disabling company hubs.
+      process.stderr.write(`Cursor lane unavailable: ${error.code ?? 'invalid runtime configuration'}\n`);
+    }
+  }
   // A route decision that was never launched can be voided by appending {kind:'void',routeId,reason} (route.mjs void).
   const voidedRoutes=new Set(rows.filter((r)=>r.kind==='void'&&typeof r.routeId==='string').map((r)=>r.routeId));
   const currentSolModels = [...models.keys()].filter(id => policyModel(id) === 'sol');

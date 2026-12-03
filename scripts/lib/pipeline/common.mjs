@@ -32,7 +32,7 @@ export const newestRelease = (catalog, family) => catalog.filter(id => policyMod
 export const modelSelector = id => /^(astra|sol)$/i.test(id) ? id.toLowerCase() : modelId(id);
 export const matchesModel = (selector, id) => ['astra','sol'].includes(selector) ? policyModel(id) === selector : modelId(selector) === id;
 export const familyOf = (id) => /^(opus|sonnet|haiku|fable)$/.test(modelId(id)) ? 'claude' : modelId(id).split('-')[0];
-export const company = (a) => ['ttadk', 'trae'].includes(a?.kind);
+export const company = (a) => ['ttadk', 'trae', 'cursor'].includes(a?.kind);
 export const companyDevice = (s) => s.accounts.some(company);
 export const known = (o) => o?.status === 'KNOWN' ? o.value : null;
 export function clone(value, seen = new Set()) {

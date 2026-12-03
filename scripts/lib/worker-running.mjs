@@ -33,7 +33,7 @@ export const runningWorker = async (row, { timeoutMs = 850, claudeWorkers, probe
       ? { running: true, turn: row.turn } : { running: false, reason: 'Claude session finished or idle' }; }
     catch { return { running: null, reason: 'Claude status unavailable' }; }
   }
-  if (row.followerCommand === 'exec' || !row.thread) return followerAlive(row)
+  if (['exec', 'cursor'].includes(row.followerCommand) || !row.thread) return followerAlive(row)
     ? { running: true, turn: row.turn } : { running: false, reason: 'follower exited' };
   try {
     const hub = workerHub(row);

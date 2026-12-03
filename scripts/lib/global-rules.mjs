@@ -46,7 +46,7 @@ export const routedSeat = (decision, name, role='primary') => {
   const second=role==='second'||[decision?.name,decision?.project&&`${decision.project}-${decision.name}`].filter(Boolean).some(base=>name===`${base}-second`);
   return second?decision?.second:decision?.pick;
 };
-export const companyAccount = (account, profiles={}) => ['ttadk','trae'].includes(account)||company(profiles[account]);
+export const companyAccount = (account, profiles={}) => ['ttadk','trae','cursor'].includes(account)||company(profiles[account]);
 export function compareLaunch(expected, actual, profiles={}) {
   if(!expected) return null;
   const differences=[];

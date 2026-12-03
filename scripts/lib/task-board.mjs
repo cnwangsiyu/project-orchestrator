@@ -214,7 +214,7 @@ export const resultFields = text => {
     ? { passed: passed === undefined ? null : +passed, failed: failed === undefined ? null : +failed } : null };
 };
 const stateEvent = event => ({ running: 'running', finished: 'finished', failed: 'failed', stalled: 'stalled', 'needs-user': 'blocked',
-  're-routed': 'rerouted', 'owner-interrupted': 'interrupted', 'follower-ended': 'unknown' })[event];
+  're-routed': 'rerouted', cancelled: 'interrupted', 'owner-interrupted': 'interrupted', 'follower-ended': 'unknown' })[event];
 export const workerFacts = async ({ launches = readLaunches(), events = readEvents() } = {}) => {
   // This passive view uses public local evidence only. Missing followers stay UNKNOWN, never probe a hub on a read.
   const profiles = readJson(process.env.CODEX_ACCOUNTS || path.join(sharedDir(), 'codex-accounts.json'), {});
@@ -277,7 +277,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
         eta: latest?.eta ?? prior?.eta ?? null, tokens: latest?.tokens ?? prior?.tokens ?? null,
         result: sameRun ? prior?.result ?? null : null, finishedAt: null,
         runId, eventAt, updatedAt: prior?.updatedAt ?? iso(eventAt || now) };
-      if (worker.followerCommand === 'exec' && worker.state === 'running' && !live) {
+      if (['exec', 'cursor'].includes(worker.followerCommand) && worker.state === 'running' && !live) {
         worker.state = 'failed';
         worker.eventAt = prior?.state === 'failed' ? prior.eventAt : now;
       }

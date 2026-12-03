@@ -102,8 +102,8 @@ export function createSnapshot(raw, options = {}) {
         : Array.isArray(a.windows) && a.windows.every((w) => object(w) && nonnegative(w.used) && nonnegative(w.resetsAt));
       if (!good) diag(`${prefix}.${key}`, 'OPTIONAL_QUOTA_UNKNOWN');
     }
-    return { id, kind: ['ttadk', 'trae', 'chatgpt', 'claude'].includes(a.kind) ? a.kind : 'UNKNOWN',
-      company: ['ttadk', 'trae'].includes(a.kind), auth: obs(a.auth, `${prefix}.auth`, bool), transport: obs(a.transport, `${prefix}.transport`, bool),
+    return { id, kind: ['ttadk', 'trae', 'cursor', 'chatgpt', 'claude'].includes(a.kind) ? a.kind : 'UNKNOWN',
+      company: ['ttadk', 'trae', 'cursor'].includes(a.kind), auth: obs(a.auth, `${prefix}.auth`, bool), transport: obs(a.transport, `${prefix}.transport`, bool),
       health: obs(a.health ?? (Array.isArray(raw.health) && raw.health.every((h) => object(h) && idOK(h.accountId) && typeof h.restricted === 'boolean') ? true : undefined), `${prefix}.health`, bool), catalog,
       capabilities: caps(a.capabilities, `${prefix}.capabilities`), quota,
       ...(a.browserRuntime === undefined ? {} : { browserRuntime: obs(a.browserRuntime, `${prefix}.browserRuntime`,

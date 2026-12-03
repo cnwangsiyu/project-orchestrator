@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
+import { CURSOR_CATEGORIES } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
 import { withLock } from './lib/shared-file.mjs';
 import { acquireRoute, taskContext } from './lib/route-data.mjs';
@@ -16,7 +17,7 @@ import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnost
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv[2] === 'help') {
-  console.log('usage: route.mjs <category> [options]\n--allow-low-priority-queue: allow an exhausted provider queue when no qualified alternative can start.\nbrowser | ui-browser: --browser-origins <comma list of hosts or HTTP(S) origins> (required; --origins is an alias)\nbrowser: --browser-kind page|poll (default page; poll only reads status on a timer). Re-run after a tool failure with --exclude-account; use the full printed Claude launch, never pick its model by hand. See the browser row in references/model-evidence.md.\ncomputer-use: --computer-use-apps <comma list of bundle IDs> (--apps is an alias)\nBrowser origins and desktop apps are carried into the worker launch and --route-args. Never infer sites from a brief.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine and give the URL/expected token in the brief; prove the machine in a new tab before task actions.\nUse --table for categories and references/worker-operations.md for task flags.');
+  console.log('usage: route.mjs <category> [options]\n--needs-steering: use a steerable worker for tasks that need mid-turn input.\n--allow-low-priority-queue: allow an exhausted provider queue when no qualified alternative can start.\nbrowser | ui-browser: --browser-origins <comma list of hosts or HTTP(S) origins> (required; --origins is an alias)\nbrowser: --browser-kind page|poll (default page; poll only reads status on a timer). Re-run after a tool failure with --exclude-account; use the full printed Claude launch, never pick its model by hand. See the browser row in references/model-evidence.md.\ncomputer-use: --computer-use-apps <comma list of bundle IDs> (--apps is an alias)\nBrowser origins and desktop apps are carried into the worker launch and --route-args. Never infer sites from a brief.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine and give the URL/expected token in the brief; prove the machine in a new tab before task actions.\nUse --table for categories and references/worker-operations.md for task flags.');
   process.exit(0);
 }
 if (process.argv[2] === 'void') {
@@ -34,6 +35,8 @@ try {
   const task = parseTaskSpec(process.argv.slice(2), taskContext());
   if (task.kind === 'table') {
     const table = task.categories.map(category => ({ category, engine: 'candidate-pipeline', note: ['implement','implement-hard','debug','science'].includes(category)?WORKER_NOTES.routeImpact:WORKER_NOTES.routeTuple }));
+    for (const row of table) if (CURSOR_CATEGORIES.includes(row.category))
+      row.note += ' Cursor CLI company lane (GPT-6.2 Sol / Astra / 6.1 Terra), one-shot only, after TRAE/TTADK, before personal.';
     console.log(process.argv.includes('--json') ? JSON.stringify(table) : table.map(r => `${r.category}  ${r.note}`).join('\n'));
   } else {
     if (task.needsRes && task.flags['task-dir']) validateResTaskDir(task.taskDir, task.flags.name);
