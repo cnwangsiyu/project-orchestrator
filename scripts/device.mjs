@@ -420,7 +420,8 @@ function controller(id, profile, context, lease, checkLease, native) {
   async function accountApproval(opts, action, replacement = false) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
-    if ((!replacement && !allowed.has(action)) || !namePattern.test(cardId ?? '')) {
+    if ((!replacement && !allowed.has(action) && (device.ios || action !== 'preflight'))
+      || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
     const { cards } = await readCardLog(path.join(root, 'board'));
@@ -486,7 +487,8 @@ function controller(id, profile, context, lease, checkLease, native) {
     const inPlace = ['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let cardId;
-    if (androidAccountAction && accountHost) {
+    const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
+    if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
       cardId = await accountApproval(opts, action);
     } else if (!device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
@@ -595,16 +597,6 @@ function controller(id, profile, context, lease, checkLease, native) {
     return result.stdout.toString().trim();
   }
 
-  async function androidCardForeground(bundle, dialog, { allowOwnedRoot = false } = {}) {
-    if (dialog?.foreignDialog) return false;
-    const focus = await device.focus();
-    if (focus.user !== null && focus.user !== 0) return false;
-    if (focus.packageName === bundle) return true;
-    const ui = dialog ?? await device.debugDialog(bundle);
-    if (!ui.foreignDialog && (ui.ownedDialog || allowOwnedRoot && ui.ownedRoot)) return true;
-    return ui.foreignDialog || focus.packageName !== null ? false : UNKNOWN;
-  }
-
   async function launchAndroid(opts, app, env, args) {
     if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
@@ -635,7 +627,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     }
 
     try {
-      foreground = await (opts['approved-card'] ? androidCardForeground(opts.bundle) : device.foreground(opts.bundle));
+      foreground = await device.foreground(opts.bundle, { wait: !failure });
     } catch (error) {
       if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
       foregroundError = error;
@@ -853,8 +845,8 @@ function controller(id, profile, context, lease, checkLease, native) {
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
       try {
-        if (opts['approved-card'] && (!device.ios || !opts.wake)) {
-          fail('USAGE', '--approved-card on preflight requires an iOS app and --wake');
+        if (opts['approved-card'] && (device.ios ? !opts.wake : !opts.bundle || !opts.name || opts.wake)) {
+          fail('USAGE', '--approved-card on preflight requires iOS --wake or a read-only check of the exact Android app');
         }
         if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
@@ -898,7 +890,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (opts.bundle || opts.name || opts['approved-card']) {
         const app = await owned(opts, 'screenshot');
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
-        if (approvedAndroid && await androidCardForeground(opts.bundle) !== true) {
+        if (approvedAndroid && await device.foreground(opts.bundle) !== true) {
           fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
         }
       }
@@ -919,7 +911,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
       const pids = await device.pids(opts.bundle, app);
-      if (!pids.length || await androidCardForeground(opts.bundle) !== true) {
+      if (!pids.length || await device.foreground(opts.bundle) !== true) {
         fail('FOREGROUND_MISMATCH', 'the approved package is not verified in the foreground');
       }
       const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true, ...timestamp(),
@@ -958,25 +950,38 @@ function controller(id, profile, context, lease, checkLease, native) {
       const confirmationBefore = base + '-confirmation-before.xml', confirmationAfter = base + '-confirmation-after.xml';
       for (const file of [...Object.values(evidence), confirmationBefore, confirmationAfter]) taskOutputAvailable(file);
       await owned(opts, 'dismiss-debug-dialog');
-      let ignoreForeverTapped = false;
+      let ignoreForeverTapped = false, confirmed = false;
+      const dump = async () => {
+        try { return await device.debugDialog(opts.bundle); }
+        catch (error) {
+          if (error.kind === 'DEBUG_DIALOG_DUMP_UNAVAILABLE') {
+            error.details = { ...error.details, ignoreForeverTapped, confirmed };
+          }
+          throw error;
+        }
+      };
       const confirmationPending = paths => {
         fail('DEBUG_DIALOG_CONFIRMATION_PENDING', 'ignore confirmation is visible; no confirmation button was tapped',
           { ignoreForeverTapped, evidence: paths });
       };
       const validCenter = center => Array.isArray(center) && center.length === 2
         && center.every(value => Number.isSafeInteger(value) && value > 0);
-      const ownedFocus = async observed => {
+      const dialogFocus = async (observed, { requireWindow = false, allowOwnedRoot = false } = {}) => {
         if (observed.foreignDialog) return false;
-        const focus = await device.focus();
-        return focus.user === 0 && focus.packageName === opts.bundle;
+        const { current, app, otherDisplay } = await device.focus();
+        const foreign = owner => (owner?.user != null && owner.user !== 0)
+          || (owner?.packageName && owner.packageName !== opts.bundle);
+        if (otherDisplay || (current ?? app)?.ambiguous || foreign(current ?? app)) return false;
+        if (current?.user === 0 && current.packageName === opts.bundle) return true;
+        return !requireWindow && (observed.ownedDialog || allowOwnedRoot && observed.ownedRoot);
       };
       const tap = async (center, button) => {
         await device.shell(['input', 'tap', ...center], 'Android debug-dialog ' + button, { operation: true });
         fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
           `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=${button} executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
       };
-      const before = await device.debugDialog(opts.bundle);
-      if (await androidCardForeground(opts.bundle, before, { allowOwnedRoot: before.confirmationPresent }) !== true) {
+      const before = await dump();
+      if (!await dialogFocus(before, { allowOwnedRoot: before.confirmationPresent })) {
         fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focus or debug dialog');
       }
       writeNew(evidence.before, before.dump + '\n');
@@ -984,47 +989,47 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (!before.ownedDialog || !validCenter(before.center)) {
         fail('DEBUG_DIALOG_NO_MATCH', 'no unambiguous supported debug dialog with an IGNORE FOREVER button', { before: evidence.before });
       }
-      const current = await device.debugDialog(opts.bundle);
+      const current = await dump();
       if (current.confirmationPresent && !current.foreignDialog) {
         writeNew(confirmationBefore, current.dump + '\n');
         confirmationPending({ before: evidence.before, confirmationBefore });
       }
       if (!current.ownedDialog || current.center?.length !== 2 || !before.center.every((value, i) => value === current.center[i])
-        || await androidCardForeground(opts.bundle, current) !== true) {
+        || !await dialogFocus(current)) {
         fail('FOREGROUND_MISMATCH', 'the approved dialog changed or lost focus before the tap', { before: evidence.before });
       }
       await tap(before.center, 'IGNORE_FOREVER');
       ignoreForeverTapped = true;
-      const after = await device.debugDialog(opts.bundle);
+      const after = await dump();
       writeNew(evidence.after, after.dump + '\n');
       const paths = { before: evidence.before, after: evidence.after };
-      let readback = after, confirmed = false;
-      if (ignoreForeverTapped && after.confirmationPresent) {
-        if (!await ownedFocus(after)) {
+      let readback = after;
+      if (after.confirmationPresent) {
+        if (!await dialogFocus(after, { requireWindow: true })) {
           fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app does not own the confirmation or focus', { evidence: paths });
         }
-        if (!validCenter(after.confirmationCenter)) confirmationPending(paths);
-        const prompt = await device.debugDialog(opts.bundle);
+        if (after.attempts !== 1 || !validCenter(after.confirmationCenter)) confirmationPending(paths);
+        const prompt = await dump();
         writeNew(confirmationBefore, prompt.dump + '\n');
         paths.confirmationBefore = confirmationBefore;
-        if (!validCenter(prompt.confirmationCenter) || !after.confirmationCenter.every((value, i) => value === prompt.confirmationCenter[i])
-          || !await ownedFocus(prompt)) {
+        if (prompt.attempts !== 1 || !validCenter(prompt.confirmationCenter)
+          || !after.confirmationCenter.every((value, i) => value === prompt.confirmationCenter[i])
+          || !await dialogFocus(prompt, { requireWindow: true })) {
           fail('DEBUG_DIALOG_UNVERIFIED', 'the confirmation changed or lost focus before the tap', { evidence: paths });
         }
         await tap(prompt.confirmationCenter, 'CONFIRM');
         confirmed = true;
-        readback = await device.debugDialog(opts.bundle);
+        readback = await dump();
         writeNew(confirmationAfter, readback.dump + '\n');
         paths.confirmationAfter = confirmationAfter;
       }
-      const focusVerified = observed => confirmed ? ownedFocus(observed)
-        : androidCardForeground(opts.bundle, observed, { allowOwnedRoot: true });
+      const focusVerified = observed => dialogFocus(observed, { requireWindow: confirmed, allowOwnedRoot: true });
       if (await focusVerified(readback) !== true) {
         fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus after the tap', { evidence: paths });
       }
       const capture = await device.screenshot(false);
       requireResult(capture, 'debug-dialog screenshot');
-      const captureReadback = await device.debugDialog(opts.bundle);
+      const captureReadback = await dump();
       if (await focusVerified(captureReadback) !== true) {
         fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus during capture', { evidence: paths });
       }
@@ -1046,18 +1051,22 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
       const app = await owned(opts, 'keyevent');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
-      if (opts.key === 'HOME' && await androidCardForeground(opts.bundle) !== true) {
+      if (opts.key === 'HOME' && await device.foreground(opts.bundle) !== true) {
         fail('FOREGROUND_MISMATCH', 'HOME requires the approved app in the foreground');
       }
       if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
         fail('KEYEVENT_UNVERIFIED', 'POWER requires the screen to be on before locking');
       }
       await device.shell(['input', 'keyevent', 'KEYCODE_' + opts.key], 'Android keyevent', { operation: true });
+      if (opts.key === 'HOME') {
+        const foreground = await device.foreground(opts.bundle, { expected: false });
+        if (foreground !== false) fail('KEYEVENT_UNVERIFIED', 'HOME outcome could not be verified', { key: opts.key, observed: foreground });
+        return { key: opts.key, foreground };
+      }
       let observed;
-      const expected = opts.key === 'HOME' ? false : 'off-or-dozing';
       for (let attempt = 0; attempt < 5; attempt++) {
-        observed = opts.key === 'HOME' ? await device.foreground(opts.bundle) : (await device.screen()).screen;
-        if (observed === expected) return { key: opts.key, ...(opts.key === 'HOME' ? { foreground: observed } : { screen: observed }) };
+        observed = (await device.screen()).screen;
+        if (observed === 'off-or-dozing') return { key: opts.key, screen: observed };
         if (attempt < 4) await delay(250);
       }
       fail('KEYEVENT_UNVERIFIED', 'keyevent outcome could not be verified', { key: opts.key, observed });

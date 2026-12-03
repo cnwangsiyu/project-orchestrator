@@ -17,7 +17,7 @@ def read_dump():
     if not re.fullmatch(rb'(?:UI (?:hierchary|hierarchy) dumped to: /dev/tty)?', data[end:].strip()):
         raise ValueError
     root = ET.fromstring(data[:end].strip())
-    if root.tag != 'hierarchy' or any(n.tag != 'node' for n in root.iter() if n is not root):
+    if root.tag != 'hierarchy' or not len(root) or any(n.tag != 'node' for n in root.iter() if n is not root):
         raise ValueError
     return root
 
@@ -147,4 +147,5 @@ def inspect(root, package):
 try:
     print(json.dumps(inspect(read_dump(), sys.argv[1])))
 except (ET.ParseError, ValueError, RecursionError):
-    sys.exit('invalid UIAutomator hierarchy')
+    print('invalid UIAutomator hierarchy', file=sys.stderr)
+    sys.exit(42)

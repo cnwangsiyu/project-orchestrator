@@ -73,9 +73,9 @@ The claim changes only after installed bundle, version and display name readback
 
 ### Android account-app diagnostics
 
-Foreground-gated Android card actions accept an exact user-0 window owner (including a process suffix), or a supported debug dialog whose nodes prove ownership by the approved package when window focus is inconclusive. An identified nonzero user is never accepted. Dismissal always validates the dialog itself and refuses foreign dialog nodes even when window focus matches.
+Foreground-gated Android actions poll the default display's window focus and resumed activity while the app starts or switches activities. An exact user-0 package match can include an Android process suffix. A named foreign focused window is never overridden by a matching activity behind it. Lifecycle checks do not use UIAutomator.
 
-If the follow-up ignore confirmation is visible, `dismiss-debug-dialog` stops without tapping it. When it appears after the allowed tap, the redacted before and after dumps document the pending confirmation; the action does not report a successful dismissal.
+Only `dismiss-debug-dialog` uses UIAutomator. It retries an invalid hierarchy up to three total attempts, then returns `DEBUG_DIALOG_DUMP_UNAVAILABLE` without another tap. A confirmation first seen after retrying the immediate post-tap dump is reported as pending instead of tapped.
 
 Put the following fields on the card's `asked` event. The answered card must belong to the lease project. Register the exact app to the current project and task before the approved operations.
 

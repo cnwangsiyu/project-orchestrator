@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { androidProcessIds, androidScreen, diagnose } from '../res/device-platform.mjs';
+import { androidForeground, androidProcessIds, androidScreen, diagnose } from '../res/device-platform.mjs';
 import { cableCommand } from '../res/device-host.mjs';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
@@ -225,6 +225,13 @@ else if (tool === 'xcrun') {
     fs.writeFileSync(args[4], s.androidAPK);
   }
   else if (action === 'shell' && args[3] === '-tt' && args[4] === 'uiautomator dump /dev/tty') {
+    const mode = s.dumpSequence?.shift() ?? s.dumpMode;
+    save();
+    if (mode === 'empty') process.exit(0);
+    if (mode === 'truncated') { out('<hierarchy><node'); process.exit(0); }
+    if (mode === 'invalid') { out('<hierarchy><node></hierarchy>'); process.exit(0); }
+    if (mode === 'empty-tree') { out('<hierarchy></hierarchy>'); process.exit(0); }
+    if (mode === 'device-error') error('ERROR: could not get idle state');
     const pkg = s.dialogWrongPackage ? 'com.example.unrelated' : bundle;
     const node = (attrs, owner = pkg) => '<node package="' + owner + '" ' + attrs;
     const button = (text, y) => node('class="android.widget.Button" text="' + text + '" enabled="true" clickable="true" bounds="[20,' + y + '][180,' + (y + 40) + ']"/>',
@@ -306,16 +313,21 @@ else if (tool === 'xcrun') {
   } else if (words[0] === 'input') { s.awake = true; save(); }
   else if (words[0] === 'wm') { s.locked = false; save(); }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
-  else if (words[1] === 'window' && words[2] === 'windows') {
+  else if (words[1] === 'window' && !words[2]) {
     const wrongFocus = s.dialogWrongFocus || s.background || s.dialog === 'confirm-pending' && s.confirmWrongFocus;
+    const focus = s.focusSequence?.shift();
+    if (focus) save();
     const owner = wrongFocus ? 'com.example.unrelated' : bundle + (s.dialogFocusSuffix ?? '');
-    out('  mCurrentFocus=Window{f00 u' + (s.dialogFocusUser ?? 0) + ' ' + owner +
-      (s.dialogFocusBare ? '' : '/.FixtureActivity') + '}');
+    out('WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n' +
+      '  Display: mDisplayId=0\n  mCurrentFocus=' + (s.nullFocus || focus === 'splash-gap' ? 'null'
+        : 'Window{f00 u' + (s.dialogFocusUser ?? 0) + ' ' + owner +
+          (s.dialogFocusBare ? '' : '/.FixtureActivity') + '}') +
+      '\n  mFocusedApp=' + (focus === 'splash-gap' || !s.focusedApp ? 'null' : 'ActivityRecord{f01 u0 ' + s.focusedApp + '/.FixtureActivity t1}'));
   } else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') {
     if (s.androidForegroundError) error('fixture foreground readback failed');
-    out(s.androidForegroundUnknown ? 'topResumedActivity=null' : 'topResumedActivity=ActivityRecord{f00 u' +
+    out(s.androidForegroundUnknown || s.focusSequence?.[0] === 'main' ? 'topResumedActivity=null' : 'topResumedActivity=ActivityRecord{f00 u' +
       (s.androidForegroundUser ?? 0) + ' ' + (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
   }
   else if (words[1] === 'package') out(packageDump());
@@ -397,6 +409,20 @@ else if (tool === 'xcrun') {
   assert.equal(launched.foreground, true);
   const isAndroidStart = row => row.tool === 'adb' && row.args[3]?.startsWith("'am' 'start'");
   const isAndroidForeground = row => row.tool === 'adb' && row.args[3] === "'dumpsys' 'activity' 'activities'";
+  const current = (owner, user = 0) => `mCurrentFocus=Window{f00 u${user} ${owner}/.FixtureActivity}`;
+  const resumed = owner => `ResumedActivity: ActivityRecord{f01 u0 ${owner}/.FixtureActivity t1}`;
+  const focusApp = `mFocusedApp=ActivityRecord{f02 u0 ${bundle}/.FixtureActivity t1}`;
+  const display = (id, focus) => `  Display: mDisplayId=${id}\n    ${focus}\n`;
+  assert.equal(androidForeground(display(0, current(bundle + ':push'))
+    + display(2, current('com.example.foreign', 10)), resumed(bundle), bundle), true);
+  assert.equal(androidForeground(display(0, current(bundle)) + 'mTopFocusedDisplayId=2', resumed(bundle), bundle), 'UNVERIFIED');
+  assert.equal(androidForeground(display(0, 'mCurrentFocus=null\n' + focusApp),
+    'Display #0 (activities from top to bottom):\n' + resumed(bundle)
+    + '\nDisplay #2 (activities from top to bottom):\n' + resumed('com.example.foreign'), bundle), true);
+  assert.equal(androidForeground('mCurrentFocus=null', resumed(bundle), bundle), true);
+  assert.equal(androidForeground(current('com.example.foreign') + '\n' + focusApp, resumed(bundle), bundle), false);
+  assert.equal(androidForeground('mCurrentFocus=Window{f00 u0 NotificationShade}\n' + focusApp, resumed(bundle), bundle), 'UNVERIFIED');
+  assert.equal(androidForeground('mCurrentFocus=Window{f00 u0 Splash Screen ' + bundle + '}', resumed(bundle), bundle), true);
   const dispatchBefore = calls().length;
   assert.equal(pass('launch', 's21', ...app).foreground, true);
   const dispatch = calls().slice(dispatchBefore);
@@ -416,10 +442,10 @@ else if (tool === 'xcrun') {
   assert.equal(pass('launch', 's21', ...app).foreground, true);
   update({ androidForegroundUser: 10 });
   assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, false);
-  update({ androidForegroundUser: 0, androidForegroundUnknown: true });
+  update({ androidForegroundUser: 0, androidForegroundUnknown: true, nullFocus: true });
   assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, 'UNVERIFIED');
 
-  update({ androidForegroundUnknown: false, background: true });
+  update({ androidForegroundUnknown: false, nullFocus: false, background: true });
   for (const [stdout, stderr, code] of [
     ['Error: Activity not started, unable to resolve Intent', '', 0],
     ['', 'Error type 3\nError: Activity class does not exist', 0],
@@ -859,20 +885,26 @@ else if (tool === 'xcrun') {
   const legacyApproved = [...musically, ...approval(legacyCard)];
   blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
   appendCards(card(legacyCard, 'scope', project, legacyScope));
+  assert.equal(pass('preflight', 's21', ...legacyApproved).ready, true);
+  blocked('PROTECTED_APP', 'preflight', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'));
+  blocked('USAGE', 'preflight', 's21', ...legacyApproved, '--wake');
+  const isUiDump = row => row.tool === 'adb' && row.args[4] === 'uiautomator dump /dev/tty';
+  const lifecycleStart = calls().length;
+  update({ focusSequence: ['splash-gap', 'main'], dumpMode: 'truncated' });
   assert.deepEqual(pass('launch', 's21', ...legacyApproved).pids, [330]);
+  assert.equal(calls().slice(lifecycleStart).filter(isAndroidForeground).length, 2);
   assert.ok(fs.readFileSync(cards, 'utf8').split('\n').includes(JSON.stringify(oldAnswer)));
   update({ background: true });
   blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'wrong-foreground.png'));
-  update({ background: false, dialogFocusSuffix: ':assistant', dialogFocusBare: true });
+  update({ background: false, dialogFocusSuffix: ':push', dialogFocusBare: true });
   assert.equal(pass('screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'musically.png')).image, 'visible');
   update({ dialogFocusSuffix: '.lookalike' });
   blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'lookalike.png'));
   update({ dialogFocusSuffix: null, dialogFocusBare: false, background: true, dialog: 'present' });
-  assert.equal(pass('screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'owned-overlay.png')).image, 'visible');
-  update({ dialogWrongChild: true });
-  blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'foreign-overlay.png'));
-  update({ dialogWrongChild: false, dialogFocusUser: 10 });
+  blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'foreign-focus-owned-dialog.png'));
+  update({ background: false, dialogFocusUser: 10 });
   blocked('FOREGROUND_MISMATCH', 'screenshot', 's21', ...legacyApproved, '--out', path.join(dir, 'other-profile.png'));
+  assert.ok(!calls().slice(lifecycleStart).some(isUiDump));
   update({ dialogFocusUser: 0, dialog: null, background: false });
   update({ androidPID: 0, androidService: 444, keepService: true });
   blocked('STOP_UNVERIFIED', 'terminate', 's21', ...legacyApproved);
@@ -888,6 +920,15 @@ else if (tool === 'xcrun') {
   const taps = () => calls().filter(row => row.tool === 'adb' && row.args.at(-1).startsWith("'input' 'tap'"));
   blocked('USAGE', dismiss, 'iphone8', ...app, ...approval(accountCard));
   blocked('PROTECTED_APP', dismiss, 's21', ...androidAccount);
+  for (const dumpMode of ['empty', 'truncated', 'invalid', 'empty-tree', 'device-error']) {
+    update({ dialog: 'present', dumpMode });
+    const start = calls().length;
+    const { details } = JSON.parse(blocked('DEBUG_DIALOG_DUMP_UNAVAILABLE', dismiss, 's21', ...androidApproved).stdout);
+    assert.deepEqual(details, { attempts: 3, ignoreForeverTapped: false, confirmed: false });
+    assert.equal(calls().slice(start).filter(isUiDump).length, 3);
+    assert.equal(taps().length, 0);
+  }
+  update({ dumpMode: null });
   update({ dialog: 'unmatched' });
   blocked('DEBUG_DIALOG_NO_MATCH', dismiss, 's21', ...androidApproved);
   update({ dialog: 'ambiguous' });
@@ -897,7 +938,7 @@ else if (tool === 'xcrun') {
   update({ dialogWrongPackage: false, dialogWrongChild: true });
   blocked('FOREGROUND_MISMATCH', dismiss, 's21', ...androidApproved);
   assert.equal(taps().length, 0);
-  update({ dialogWrongChild: false, dialogFocusSuffix: ':assistant' });
+  update({ dialogWrongChild: false, dialogFocusSuffix: ':assistant', dumpSequence: ['empty', 'truncated', 'valid'] });
   const dismissal = pass(dismiss, 's21', ...androidApproved, '--out', path.join(dir, 'dismissed'));
   assert.equal(dismissal.dismissed, true);
   assert.equal(dismissal.button, 'IGNORE FOREVER');
@@ -907,10 +948,12 @@ else if (tool === 'xcrun') {
   assert.deepEqual(taps().map(row => row.args.at(-1)), ["'input' 'tap' '100' '250'"]);
   assert.match(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'), /action=dismiss-debug-dialog-tap.*button=IGNORE_FOREVER/);
   update({ dialog: 'present', dialogFocusSuffix: null, dialogWrongFocus: true, background: true });
+  blocked('FOREGROUND_MISMATCH', dismiss, 's21', ...androidApproved);
+  update({ dialogWrongFocus: false, background: false, nullFocus: true });
   const overlay = pass(dismiss, 's21', ...androidApproved, '--out', path.join(dir, 'overlay-dismissed'));
   assert.equal(overlay.dismissed, true);
   assert.equal(taps().length, 2);
-  update({ dialogWrongFocus: false, background: false, dialog: 'stuck' });
+  update({ nullFocus: false, dialog: 'stuck' });
   const stuck = blocked('DEBUG_DIALOG_UNVERIFIED', dismiss, 's21', ...androidApproved);
   const stuckEvidence = JSON.parse(stuck.stdout).details.evidence;
   assert.match(fs.readFileSync(stuckEvidence.after, 'utf8'), /Sandbox-AG Control/);
@@ -935,6 +978,15 @@ else if (tool === 'xcrun') {
   assert.deepEqual(recordedTaps().slice(3), ['IGNORE_FOREVER', 'CONFIRM']);
 
   let tapCount = taps().length;
+  update({ dialog: 'confirm-after-tap', dumpSequence: ['valid', 'valid', 'empty', 'truncated', 'invalid'] });
+  const unreadable = blocked('DEBUG_DIALOG_DUMP_UNAVAILABLE', dismiss, 's21', ...androidApproved);
+  assert.deepEqual(JSON.parse(unreadable.stdout).details, { attempts: 3, ignoreForeverTapped: true, confirmed: false });
+  assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+  tapCount = taps().length;
+  update({ dialog: 'confirm-after-tap', dumpSequence: ['valid', 'valid', 'empty', 'valid'] });
+  blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
+  assert.deepEqual(tapCommandsSince(tapCount), ignoreOnly);
+  tapCount = taps().length;
   update({ dialog: 'confirm-pending' });
   const alreadyPending = blocked('DEBUG_DIALOG_CONFIRMATION_PENDING', dismiss, 's21', ...androidApproved);
   assert.equal(JSON.parse(alreadyPending.stdout).details.ignoreForeverTapped, false);

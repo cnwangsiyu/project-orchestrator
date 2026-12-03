@@ -1,11 +1,74 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const androidPackageName = owner => owner?.match(/^([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
+const androidRecord = /^(?:ActivityRecord|Window)\{\S+\s+u(\d+)\s+([^}\r\n]+)\}/;
+
+function androidOwners(output, displays, fields) {
+  const selected = new Set(), unscoped = new Set();
+  let display;
+  for (const line of output.split(/\r?\n/).map(line => line.trim())) {
+    if (line.startsWith('WINDOW MANAGER ')) display = undefined;
+    const header = line.match(displays);
+    if (header) display = Number(header[1]);
+    const field = line.match(/^([\w]+)\s*[:=]\s*(.*)$/);
+    if (field && fields.includes(field[1]) && (display === 0 || display === undefined)) {
+      const values = display === 0 ? selected : unscoped;
+      values.add(field[0]);
+    }
+  }
+  return [...(selected.size ? selected : unscoped)];
+}
+
+function androidOwner(lines, field) {
+  const values = lines.map(line => line.match(/^([\w]+)\s*[:=]\s*(.*)$/))
+    .filter(([, name]) => field.test(name)).map(([, , value]) => value);
+  const owners = new Map();
+  for (const value of values) {
+    const record = value.match(androidRecord);
+    if (!record) {
+      if (value !== 'null') owners.set('unknown', { user: null, packageName: null });
+      continue;
+    }
+    const [, user, title] = record;
+    const owner = title.replace(/^Splash Screen\s+/, '').split(/[\s/]/)[0];
+    const packageName = androidPackageName(owner) ?? null;
+    owners.set(user + ':' + packageName, { user: Number(user), packageName });
+  }
+  const otherUser = [...owners.values()].find(owner => owner.user !== 0 && owner.user !== null);
+  return otherUser ?? (owners.size === 1 ? owners.values().next().value
+    : owners.size ? { user: null, packageName: null, ambiguous: true } : null);
+}
+
+function androidWindowFocus(output) {
+  const topDisplay = output.match(/^\s*mTopFocusedDisplayId\s*=\s*(\d+)\b/m)?.[1];
+  if (topDisplay && topDisplay !== '0') return { current: null, app: null, otherDisplay: true };
+  const rows = androidOwners(output, /^Display:\s*mDisplayId=(\d+)\b/, ['mCurrentFocus', 'mFocusedApp']);
+  return { current: androidOwner(rows, /^mCurrentFocus$/), app: androidOwner(rows, /^mFocusedApp$/) };
+}
+
+export function androidForeground(windowOutput, activityOutput, bundle) {
+  const { current, app, otherDisplay } = androidWindowFocus(windowOutput);
+  if (otherDisplay) return UNKNOWN;
+  const rows = androidOwners(activityOutput, /^Display\s+#(\d+)\b/,
+    ['topResumedActivity', 'ResumedActivity', 'mResumedActivity']);
+  const activity = androidOwner(rows, /^topResumedActivity$/i) ?? androidOwner(rows, /^(?:m)?ResumedActivity$/i);
+  const observed = current ?? app ?? activity;
+  if (!observed) return UNKNOWN;
+  if (observed.user !== null && observed.user !== 0) return false;
+  if (!observed.packageName) return UNKNOWN;
+  if (observed.packageName !== bundle) return false;
+  if (activity?.user != null && activity.user !== 0) return false;
+  // A stale activity behind a different focused window cannot authorize actions.
+  if (activity?.ambiguous || activity?.packageName && activity.packageName !== bundle) return UNKNOWN;
+  return true;
+}
 
 export function diagnose(result) {
   const input = result.stdout.toString() + '\n' + result.stderr.toString();
@@ -407,31 +470,43 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
 
   return {
     ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
-    foreground: async bundle => {
-      const output = await shell(['dumpsys', 'activity', 'activities'], 'Android foreground readback');
-      const observed = field => [...output.matchAll(new RegExp(
-        '^[ \\t]*' + field + '[ \\t]*[=:][ \\t]*ActivityRecord\\{[^\\r\\n]*?\\bu(\\d+)[ \\t]+([^ /\\r\\n]+)\\/', 'gm'))];
-      const top = observed('topResumedActivity');
-      const current = new Set((top.length ? top : observed('mResumedActivity')).map(([, user, pkg]) => user + ':' + (androidPackageName(pkg) ?? pkg)));
-      return current.size === 1 ? current.has('0:' + bundle) : UNKNOWN;
+    foreground: async (bundle, { expected = true, wait = true } = {}) => {
+      const deadline = wait ? performance.now() + 10_000 : Infinity;
+      const read = (args, label) => shell(['dumpsys', ...args], label, { timeout: 2500 });
+      let observed = UNKNOWN;
+      do {
+        const window = await read(['window'], 'Android focused window');
+        const activity = await read(['activity', 'activities'], 'Android foreground readback');
+        observed = androidForeground(window, activity, bundle);
+        if (!wait || observed === expected || performance.now() + 500 >= deadline) break;
+        await delay(500);
+      } while (performance.now() < deadline);
+      return observed;
     },
     focus: async () => {
-      const output = await shell(['dumpsys', 'window', 'windows'], 'Android focused window');
-      const focus = [...output.matchAll(/^[ \t]*mCurrentFocus[ \t]*=[ \t]*Window\{[0-9a-f]+[ \t]+u(\d+)[ \t]+([^}\r\n]+)\}/gim)];
-      const otherUser = focus.find(([, user]) => user !== '0');
-      if (otherUser) return { user: Number(otherUser[1]), packageName: null };
-      const packages = new Set(focus.map(([, , title]) => androidPackageName(title.split('/')[0]) ?? null));
-      return { user: focus.length ? 0 : null, packageName: packages.size === 1 ? packages.values().next().value : null };
+      const output = await shell(['dumpsys', 'window'], 'Android focused window');
+      return androidWindowFocus(output);
     },
     debugDialog: async bundle => {
       const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
       // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
-      const result = await execute('sh', ['-c', `
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const result = await invoke('sh', ['-c', `
 set -e
-xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty')
+xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
 printf '%s' "$xml" | python3 -B -c "$3" "$2"
-`, 'debug-dialog', target, bundle, parser], 'Android UIAutomator debug-dialog dump');
-      return JSON.parse(result);
+`, 'debug-dialog', target, bundle, parser], { timeout: 8000 });
+        if (result.code === 0 && !result.timedOut) return { ...JSON.parse(result.stdout), attempts: attempt };
+        if ((!result.timedOut && ![42, 43].includes(result.code))
+          || ['TOOL_UNAVAILABLE', 'TRANSPORT'].includes(diagnose(result))) {
+          requireResult(result, 'Android UIAutomator debug-dialog dump');
+        }
+        if (attempt < 3) await delay(250 * attempt);
+      }
+      const error = Error('Android UIAutomator did not return a valid debug-dialog hierarchy after 3 attempts');
+      error.kind = 'DEBUG_DIALOG_DUMP_UNAVAILABLE';
+      error.details = { attempts: 3 };
+      throw error;
     },
     connected: async () => ios
       ? execute('ideviceinfo', ['-u', target, '-k', 'ProductVersion'], 'USB device OS', { retry: true })
