@@ -42,6 +42,17 @@ for (const [fields, level, reason] of [
     assert.match(health.reasons.join(' · '), reason);
   } else assert.deepEqual(row.health.reasons, []);
 }
+{
+  const title = '主目录主对话';
+  const id = '00000030';
+  const reason = `主目录工作区未受信任，需手动执行 claude respawn ${id}`;
+  const result = classifyBoardHealth({ sessionHealth: [{
+    title, id, needsAttention: true, recoveryPending: true, unresolvedSince: new Date(now).toISOString(),
+    manualRespawnReason: `needs manual \`claude respawn ${id}\` (home cwd not trusted)`,
+  }] }, now);
+  assert.deepEqual(result.sessionHealth[0].health, { level: 'bad', reasons: [reason] });
+  assert.deepEqual(result.health, { level: 'bad', reasons: [`${title}（${reason}）`] });
+}
 for (const [field, reason] of [
   ['readyNotStarted', '2 个就绪任务未启动'],
   ['resultsUnprocessed', '2 个结果未处理'],

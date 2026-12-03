@@ -21,8 +21,10 @@ const iso = value => Number.isFinite(value) ? new Date(value).toISOString() : nu
 const terminal = state => ['done', 'blocked'].includes(state);
 const shortId = id => typeof id === 'string' && /^[a-f0-9]{8}$/i.test(id);
 const sameJob = (agent, state) => state?.sessionId === agent.sessionId;
-// Add session_cron only after verifying it survives a background respawn.
-const RESTART_SAFE_KINDS = new Set(['artifact_watch']);
+// Both kinds have been observed surviving a background respawn.
+const RESTART_SAFE_KINDS = new Set(['artifact_watch', 'session_cron']);
+const WORKSPACE_NOT_TRUSTED = 'workspace-not-trusted';
+const manualRespawnReason = id => `needs manual \`claude respawn ${id}\` (home cwd not trusted)`;
 function restartSafeFlight(inFlight) {
   const { tasks, queued, kinds = [] } = inFlight ?? {};
   if (![tasks, queued].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
@@ -127,6 +129,8 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
     ]);
     const lastAttempts = new Map(actions.filter(row => row?.action === 'respawn-attempt')
       .map(row => [row.sessionId, row]));
+    const lastResults = new Map(actions.filter(row => row?.action === 'respawn-result')
+      .map(row => [row.sessionId, row]));
     const previous = new Map((prior?.sessions ?? []).map(row => [row.sessionId, row]));
     const sessions = [];
     for (const agent of agents) {
@@ -156,6 +160,8 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       let confirmedRecoveryAt = before?.confirmedRecoveryAt ?? null;
       if (heartbeat?.event === 'Stop' && lastHeartbeat >= attemptAt) confirmedRecoveryAt = attempt.at;
       const recoveryPending = Boolean(attempt && confirmedRecoveryAt !== attempt.at);
+      const result = lastResults.get(sessionId);
+      const manualRespawn = recoveryPending && result?.at === attempt.at && result.outcome === WORKSPACE_NOT_TRUSTED;
       const needsRecovery = hooksDead || overdue.length > 0;
       const unresolvedSince = needsRecovery || recoveryPending ? before?.unresolvedSince ?? at : null;
       let project = null;
@@ -166,11 +172,12 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
         lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
         overdue: overdue.length, overdueResults: overdueResults.length, oldestOverdueResultAt: iso(oldestOverdueResultAt),
         overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
-        needsAttention: Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
+        needsAttention: manualRespawn || Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
+        manualRespawnReason: manualRespawn ? manualRespawnReason(id) : null,
         recoveryPending, recoveryWorkers: recoveryPending ? attempt.workers ?? [] : [],
         confirmedRecoveryAt, lastRespawnAttempt: attempt?.at ?? null };
       sessions.push(row);
-      if (!needsRecovery || row.busy || now - attemptAt < COOLDOWN) continue;
+      if (!needsRecovery || manualRespawn || row.busy || now - attemptAt < COOLDOWN) continue;
 
       // Recheck both sources after scanning. An idle session can take work at any time.
       const fresh = (await listAgents(run)).find(item => item.id === id && item.sessionId === sessionId);
@@ -201,8 +208,14 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       row.recoveryWorkers = action.workers;
       let outcome = 'requested';
       try { await run(['respawn', id]); }
-      catch {
-        outcome = 'failed';
+      catch (error) {
+        outcome = [error?.stderr, error?.stdout, error?.message]
+          .some(output => typeof output === 'string' && output.includes('Workspace not trusted'))
+          ? WORKSPACE_NOT_TRUSTED : 'failed';
+        if (outcome === WORKSPACE_NOT_TRUSTED) {
+          row.needsAttention = true;
+          row.manualRespawnReason = manualRespawnReason(id);
+        }
         const releaseFailedWake = lockWakeRequest(sessionId, shared);
         if (releaseFailedWake) {
           try {

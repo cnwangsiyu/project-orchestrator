@@ -191,7 +191,9 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
       issues.push({ level: 'bad', reason: `Hook 已失效${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
     }
     const unresolved = Date.parse(row.unresolvedSince);
-    if (row.needsAttention && (!Number.isFinite(unresolved) || now - unresolved > HALF_HOUR)) {
+    if (row.manualRespawnReason) {
+      issues.push({ level: 'bad', reason: `主目录工作区未受信任，需手动执行 claude respawn ${row.id}` });
+    } else if (row.needsAttention && (!Number.isFinite(unresolved) || now - unresolved > HALF_HOUR)) {
       issues.push({ level: 'bad', reason: '问题超过 30 分钟未解决' });
     }
     const overdue = row.overdueResults ?? row.overdue;
@@ -200,7 +202,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
       issues.push({ level: old ? 'bad' : 'warn', reason: old
         ? `${overdue} 个结果逾期，最早的已等待超过 30 分钟` : `${overdue} 个结果逾期未处理` });
     }
-    if (row.recoveryPending) issues.push({ level: 'warn', reason: '等待重启后的对话轮次完成' });
+    if (row.recoveryPending && !row.manualRespawnReason) issues.push({ level: 'warn', reason: '等待重启后的对话轮次完成' });
     const followUp = byProject.get(project);
     for (const [field, format] of Object.entries(continuationReasons)) {
       if (followUp?.[field] > 0) issues.push({ level: 'warn', reason: format(followUp[field]) });

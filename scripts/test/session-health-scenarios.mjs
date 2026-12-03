@@ -142,6 +142,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   add(workerWithTitle, 'Also ignored', 'finished');
 
   const respawns = [];
+  let untrusted;
   let listings = 0;
   const scan = offset => scanSessionHealth({ claudeDir, clock: () => now + offset, run: async args => {
     if (args[0] === 'agents') {
@@ -153,6 +154,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
     const target = agents.find(row => row.id === args[1]);
     assert.equal(JSON.parse(fs.readFileSync(wakeRequestFile(target.sessionId))).sessionId, target.sessionId);
     respawns.push(target.id);
+    if (target === untrusted) throw Object.assign(Error('respawn exited with status 1'), { stderr: 'Workspace not trusted' });
   } });
   const first = await scan(0);
   const forAgent = (scan, target) => scan.sessions.find(row => row.id === target.id);
@@ -246,9 +248,11 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(recovered, dead).needsAttention, false);
 
   const watch = agent(14, 'Artifact watch 主对话', { tasks: 2, queued: 1, kinds: ['artifact_watch'] });
+  const cron = agent(15, 'Session cron 主对话', { tasks: 1, kinds: ['session_cron'] });
   writeHeartbeat(watch, now - 30 * M);
+  writeHeartbeat(cron, now - 30 * M);
   const unsafe = [
-    ['Cron', { kinds: ['session_cron'] }],
+    ['Shell and cron', { tasks: 2, kinds: ['session_cron', 'local_bash'] }],
     ['Shell and watch', { tasks: 2, kinds: ['artifact_watch', 'local_bash'] }],
     ['Agent', { kinds: ['agent'] }],
     ['Monitor', { kinds: ['monitor'] }],
@@ -256,19 +260,45 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
     ['Missing kinds', { kinds: [] }],
     ['Working with watch', { state: 'working', kinds: ['artifact_watch'] }],
   ].map(([name, fields], index) => {
-    const row = agent(15 + index, `${name} 主对话`, { tasks: 1, ...fields });
+    const row = agent(23 + index, `${name} 主对话`, { tasks: 1, ...fields });
     writeHeartbeat(row, now - 30 * M);
     return row;
   });
   const beforeKinds = respawns.length;
   const kindsScan = await scan(125 * M);
   assert.equal(forAgent(kindsScan, watch).busy, false);
+  assert.equal(forAgent(kindsScan, cron).busy, false);
   for (const row of unsafe) {
     assert.equal(forAgent(kindsScan, row).hooksDead, true, row.name);
     assert.equal(forAgent(kindsScan, row).busy, true, row.name);
   }
-  assert.deepEqual(respawns.slice(beforeKinds), [watch.id]);
-  console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, restart-safe kinds, cooldown, busy escalation and resume verification');
+  assert.deepEqual(respawns.slice(beforeKinds), [watch.id, cron.id]);
+
+  untrusted = agent(30, 'Home cwd 主对话');
+  writeHeartbeat(untrusted, now - 30 * M);
+  const trustFailure = await scan(126 * M);
+  const reason = `needs manual \`claude respawn ${untrusted.id}\` (home cwd not trusted)`;
+  const board = path.join(shared, 'board', 'session-health.json');
+  assert.equal(forAgent(trustFailure, untrusted).unresolvedSince, at(now + 126 * M));
+  const raised = forAgent(JSON.parse(fs.readFileSync(board, 'utf8')), untrusted);
+  assert.equal(raised.needsAttention, true);
+  assert.equal(raised.manualRespawnReason, reason);
+  const result = JSON.parse(fs.readFileSync(actions, 'utf8').trim().split('\n').at(-1));
+  assert.equal(result.id, untrusted.id);
+  assert.equal(result.action, 'respawn-result');
+  assert.equal(result.outcome, 'workspace-not-trusted');
+  assert.equal(fs.existsSync(wakeRequestFile(untrusted.sessionId)), false);
+
+  const pastCooldown = await scan(247 * M);
+  assert.equal(forAgent(pastCooldown, untrusted).needsAttention, true);
+  assert.equal(forAgent(pastCooldown, untrusted).manualRespawnReason, reason);
+  assert.deepEqual(respawns.filter(id => id === untrusted.id), [untrusted.id]);
+  writeHeartbeat(untrusted, now + 248 * M);
+  const manuallyRecovered = await scan(249 * M);
+  assert.equal(forAgent(manuallyRecovered, untrusted).needsAttention, false);
+  assert.equal(forAgent(manuallyRecovered, untrusted).manualRespawnReason, null);
+  assert.equal(forAgent(manuallyRecovered, untrusted).recoveryPending, false);
+  console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, restart-safe kinds, cooldown, busy escalation, trust failure and resume verification');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
