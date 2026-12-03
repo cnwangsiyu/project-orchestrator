@@ -438,11 +438,25 @@ lease's checkout, source view and transient output. Independent claims each
 reserve that disk weight. Verified input seeding charges its additional disk
 requirement. For writable trees, include the possible overlapping copies in the lease's disk estimate.
 
-Measured host rows run worker batches. The host needs cgroup v2 with a systemd
-user manager and delegated CPU and memory controllers, plus bubblewrap and
-unprivileged namespaces. Every child scope verifies CPU and memory ceilings
-and disabled swap before executing. Node, Gradle, Make and CMake also receive
-job-count hints. The sealed source view contains the checked-out tracked files
+Measured host rows run worker batches with bubblewrap and unprivileged
+namespaces. The runner prefers the non-setuid
+`shared/toolchains/bubblewrap-0.13.1/bin/bwrap` under the registered runner
+root, with a PATH lookup as a fallback. When the systemd user manager delegates
+cgroup v2 controllers, every child scope verifies CPU and memory ceilings and
+disabled swap before executing. Receipts record `limits: cgroup`.
+
+When the cgroup probe fails, the runner can use `limits: soft`. It derives
+CPU affinity from the lease budget and the host's allowed CPU set, with
+reduced scheduling priority. Fractional budgets share whole CPUs. Every
+250 ms the runner samples the sum of resident memory across the unit's
+process tree. Two continuous seconds above the budget terminate that unit's
+PID namespace. Its receipt records `resourceFailure: memory` and peak
+sampled RSS. These are best-effort limits. Short spikes can go undetected,
+and summed RSS counts shared pages once per process. CPU usage receipts
+include sampled process-tree CPU time.
+
+Node, Gradle, Make and CMake receive job-count hints in both modes.
+The sealed source view contains the checked-out tracked files
 and the validated overlays, with verified inputs mounted read-only. Each unit
 gets a private writable `DEVBOX_RUN_DIR`, `HOME`, `TMPDIR`, cache and network
 namespace. Use `PORT=0` for an ephemeral local listener and `DEVBOX_UNIT_ID`
@@ -455,10 +469,10 @@ wrapper can hide these dependencies. Use `--serial` or list those units with
 `--serial-units-file`. These switches preserve the requested shard layout.
 For a list that must run sequentially end to end, also set `--shards 1`.
 
-Before any sandboxed unit starts, a probe verifies that the host can run a
-bubblewrap sandbox in the required user scope. Unsupported hosts run the list
+Before any sandboxed unit starts, probes verify bubblewrap and the selected
+limit mode. Unsupported hosts run the list
 serially. The attempt receipt reports the actual `unitExecution` mode, width,
-and serial reason, even when the requested or planned width was higher.
+limit mode or serial reason, even when the requested or planned width was higher.
 The runner never repeats units in serial after a sandboxed command has begun.
 Sandboxed units publish per-unit receipts and clean private outputs when the
 supervisor confirms teardown.

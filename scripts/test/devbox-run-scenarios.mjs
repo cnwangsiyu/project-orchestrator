@@ -225,10 +225,10 @@ if(op==='run') {
   const fixture="\ndef fixture(data):\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=time.monotonic()-start)\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
   const entry=c.workerHarness==='fallback'
-    ? python.replace(/\nrun\(d\)\n$/, "\ncapability_failure=lambda data: 'bubblewrap-missing'\nrun(d)\n")
+    ? python.replace(/\nrun\(d\)\n$/, "\nworker_capabilities=lambda data: 'bubblewrap-missing'\nrun(d)\n")
     : data.serialReason
-      ? python.replace(/\nrun\(d\)\n$/, '\ncapability_failure=lambda data: None\nrun(d)\n')
-      : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'])\nfixture(d)\n");
+      ? python
+      : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'],limits='soft')\nfixture(d)\n");
   cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
  }
  if(c.failHost===host)cmd='exit 7';
@@ -523,7 +523,7 @@ async function workerScenarios() {
     { mode: 'serial', width: 1, reason: 'missing-unit-usage' });
   assert.ok(cold.summary.shards[0].attempts[0].unitTimings.every(sample => sample.peakRssBytes > 0));
   const auto = await run(f, autoArgs, autoCommand); ok(auto);
-  assert.deepEqual(auto.summary.shards[0].attempts[0].unitExecution, { mode: 'sandboxed', width: 4 });
+  assert.deepEqual(auto.summary.shards[0].attempts[0].unitExecution, { mode: 'sandboxed', width: 4, limits: 'soft' });
   assert.equal(auto.summary.shards[0].attempts[0].unitTimings.length, 4);
   returned(f);
 
@@ -546,7 +546,8 @@ async function workerScenarios() {
   for (const name of names) fs.writeFileSync(path.join(unsupported.repo, name), '// fixture\n');
   git(unsupported.repo, 'add', '.'); git(unsupported.repo, 'commit', '-qm', 'fallback units');
   fs.writeFileSync(fallbackList, names.join('\n') + '\n');
-  const fallback = await run(unsupported, ['--units-file', fallbackList], 'test -f {units}'); ok(fallback);
+  const fallback = await run(unsupported, ['--units-file', fallbackList, '--shards', '1',
+    '--workers', '2', '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'], 'test -f {units}'); ok(fallback);
   const fallbackAttempt = fallback.summary.shards[0].attempts[0];
   assert.deepEqual(fallbackAttempt.unitExecution, { mode: 'serial', width: 1, reason: 'bubblewrap-missing' });
   assert.equal(fallbackAttempt.workerBudget, undefined);

@@ -368,7 +368,7 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units'].includes(operation)));
   assert.equal(hash(JSON.stringify(nonRun)), '1ea984b7c7a3fcfc01650c0a4d2613f46aafc24fbd30de44fc8bbbd4869dc08e', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
-  assert.equal(hash(remoteScripts.units), 'c00def68598ca89fc3fb456edc2b5a751e2b9a9325a71a34724c3b0e98f0e34a', 'serial unit runner records resource usage for future lease sizing');
+  assert.equal(hash(remoteScripts.units), '63cbf6420cbb9a41f48d9f9f1b6b84d946a9fd0683404939f4585cbc0c02db08', 'serial unit entry shares the soft-limit-capable worker module');
   assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
   assert.equal(hash(remoteScripts['input-exists']), 'c7833da1018f3e20a66668d29ee5566123efc51e3fec9a3419a1fc8951bdfccf', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.checkout), '162239ccf56fc01ed8ccb1239f1821525146932fa4f2744e800779c2aba9130e', 'checkout snapshot includes pinned donor completeness check');

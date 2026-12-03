@@ -6,10 +6,18 @@ import os
 import pathlib
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
+
+
+BWRAP_VERSION = '0.13.1'
+RSS_SAMPLE_SECONDS = 0.25
+RSS_GRACE_SECONDS = 2
 
 
 # The user manager must actually delegate the controllers, not just accept
@@ -99,8 +107,21 @@ def scope_command(scope, cpu, memory):
             sys.executable, '-c', CHECK_SCOPE, scope, str(cpu), str(memory)]
 
 
-def sandbox_command():
-    args = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent', '--new-session',
+def find_bwrap(toolchains):
+    pinned = pathlib.Path(toolchains)/('bubblewrap-'+BWRAP_VERSION)/'bin/bwrap'
+    try:
+        metadata = pinned.lstat()
+        if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and not metadata.st_mode & (stat.S_ISUID | stat.S_ISGID)
+                and os.access(pinned, os.X_OK)):
+            return str(pinned)
+    except FileNotFoundError:
+        pass
+    return shutil.which('bwrap')
+
+
+def sandbox_command(bwrap):
+    args = [bwrap, '--unshare-all', '--die-with-parent', '--new-session',
             '--proc', '/proc', '--dev', '/dev']
     for name in ('/usr', '/bin', '/lib', '/lib64', '/sbin', '/etc/ld.so.cache'):
         if pathlib.Path(name).exists():
@@ -108,21 +129,120 @@ def sandbox_command():
     return args
 
 
-def capability_failure(data):
-    if not shutil.which('bwrap'):
-        return 'bubblewrap-missing'
-    if not pathlib.Path('/sys/fs/cgroup/cgroup.controllers').is_file():
-        return 'cgroup-v2-unavailable'
-    if not shutil.which('systemd-run'):
-        return 'systemd-run-missing'
-    scope = 'devbox-'+pathlib.Path(data['control']).name+'-probe.scope'
-    command = scope_command(scope, data['cpu'], data['memory'])
-    command += sandbox_command() + ['--clearenv', '/bin/true']
+def probe(command):
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=10)
+        return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        return 'worker-probe-failed'
-    return 'worker-scope-or-namespace-unusable' if result.returncode else None
+        return False
+
+
+def soft_affinities(allowed, width, cpu, lease_id):
+    # Spread leases across the scheduler's allowed CPUs. A fractional budget
+    # shares whole CPUs, since affinity has no fractional CPU representation.
+    per_unit = max(1, math.floor(cpu))
+    count = min(len(allowed), max(1, math.floor(width*cpu)))
+    offset = zlib.crc32(lease_id.encode()) % len(allowed)
+    reserved = [allowed[(offset+i) % len(allowed)] for i in range(count)]
+    return [','.join(str(reserved[(lane*per_unit+i) % count])
+                     for i in range(min(per_unit, count))) for lane in range(width)]
+
+
+def worker_capabilities(data):
+    bwrap = find_bwrap(data['toolchains'])
+    if not bwrap:
+        return 'bubblewrap-missing'
+    command = sandbox_command(bwrap) + ['--clearenv', '/bin/true']
+    data['bwrap'] = bwrap
+    if not probe(command):
+        return 'bubblewrap-probe-failed'
+    scope = 'devbox-'+pathlib.Path(data['control']).name+'-probe.scope'
+    if pathlib.Path('/sys/fs/cgroup/cgroup.controllers').is_file() and shutil.which('systemd-run'):
+        if probe(scope_command(scope, data['cpu'], data['memory']) + command):
+            data['limits'] = 'cgroup'
+            return None
+    affinity = sorted(os.sched_getaffinity(0))
+    taskset, nice = shutil.which('taskset'), shutil.which('nice')
+    if (not affinity or not taskset or not nice
+            or not pathlib.Path('/proc/thread-self/children').is_file()):
+        return 'soft-limits-unavailable'
+    data['affinities'] = soft_affinities(affinity, data['workers'], data['cpu'], scope)
+    data['softPrefix'] = [nice, '-n', '5', taskset, '-c']
+    if not probe(data['softPrefix'] + [data['affinities'][0]] + command):
+        return 'soft-limits-probe-failed'
+    data['limits'] = 'soft'
+    return None
+
+
+def process_tree_usage(root, proc=pathlib.Path('/proc')):
+    """Sample RSS and CPU time across children forked by any thread."""
+    pending = [(root, None)]
+    seen = set()
+    pages = 0
+    ticks = 0
+    while pending:
+        pid, parent = pending.pop()
+        if pid in seen:
+            continue
+        directory = proc/str(pid)
+        try:
+            fields = (directory/'stat').read_text(errors='replace').rsplit(')', 1)[1].split()
+            if parent is not None and int(fields[1]) != parent:
+                continue
+            seen.add(pid)
+            pages += int(fields[21])
+            # Include reaped children whose CPU time is now on this process.
+            ticks += sum(map(int, fields[11:15]))
+            for thread in (directory/'task').iterdir():
+                try:
+                    pending.extend((int(child), pid) for child in (thread/'children').read_text().split())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return pages * os.sysconf('SC_PAGE_SIZE'), ticks / os.sysconf('SC_CLK_TCK')
+
+
+def run_soft(command, memory, sample_seconds=RSS_SAMPLE_SECONDS, grace_seconds=RSS_GRACE_SECONDS):
+    started = time.monotonic()
+    over_since = None
+    peak_rss = 0
+    cpu_seconds = 0
+    failure = {}
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+                if pid:
+                    process.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                rss, elapsed_cpu = process_tree_usage(process.pid)
+                peak_rss = max(peak_rss, rss)
+                cpu_seconds = max(cpu_seconds, elapsed_cpu)
+                now = time.monotonic()
+                if rss <= memory:
+                    over_since = None
+                elif over_since is None:
+                    over_since = now
+                elif now-over_since >= grace_seconds:
+                    # Killing our direct child makes --die-with-parent take
+                    # down the PID namespace init and all its descendants.
+                    try:
+                        os.kill(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    _, status, usage = os.wait4(process.pid, 0)
+                    process.returncode = os.waitstatus_to_exitcode(status)
+                    if process.returncode == -signal.SIGKILL:
+                        failure = dict(resourceFailure='memory', memoryGraceSec=grace_seconds)
+                    break
+                time.sleep(sample_seconds)
+        finally:
+            if process.returncode is None:
+                process.kill()
+    cpu_seconds = max(cpu_seconds, usage.ru_utime+usage.ru_stime)
+    return process.returncode, dict(peakRssBytes=max(peak_rss, usage.ru_maxrss*1024),
+                                    cpuCores=cpu_seconds/(time.monotonic()-started),
+                                    **failure)
 
 
 def run_unit(data, unit, index):
@@ -144,7 +264,7 @@ def execute_unit(data, unit, index, work):
     jobs = max(1, math.floor(cpu))
     identity = 'devbox-'+control.name+'-u'+str(index)
     source = source_view(data, work/'source') if data['isolated'] else data['source']
-    args = sandbox_command() + ['--bind', str(work), '/work',
+    args = sandbox_command(data['bwrap']) + ['--bind', str(work), '/work',
             '--bind' if data['isolated'] else '--ro-bind', source, '/src',
             '--chdir', '/src', '--clearenv']
     node = pathlib.Path.home()/'.local/node'
@@ -183,9 +303,16 @@ def execute_unit(data, unit, index, work):
         args.extend(['--setenv', name, value])
     args.extend(['/bin/bash', '-c', command])
     scope = identity+'.scope'
-    code = subprocess.run(scope_command(scope, cpu, memory)+args, stdin=subprocess.DEVNULL).returncode
+    limits = data['limits']
+    metrics = {}
+    if limits == 'soft':
+        affinity = data['softAffinity']
+        code, metrics = run_soft(data['softPrefix'] + [affinity] + args, memory)
+        metrics['cpuAffinity'] = affinity
+    else:
+        code = subprocess.run(scope_command(scope, cpu, memory)+args, stdin=subprocess.DEVNULL).returncode
     return dict(unit=unit, exit=code if code >= 0 else 128-code,
-                cpuQuota=cpu, memoryBytes=memory, workspace=identity)
+                cpuQuota=cpu, memoryBytes=memory, workspace=identity, limits=limits, **metrics)
 
 
 def run_workers(data, runner=run_unit):
@@ -195,36 +322,41 @@ def run_workers(data, runner=run_unit):
     with concurrent.futures.ThreadPoolExecutor(max_workers=data['workers']) as executor:
         active = {}
 
-        def start_next():
+        def start_next(lane):
             item = next(pending, None)
             if item is not None:
                 index, unit = item
-                active[executor.submit(runner, data, unit, index)] = index
+                unit_data = data
+                if data.get('limits') == 'soft':
+                    unit_data = {**data, 'softAffinity': data['affinities'][lane]}
+                active[executor.submit(runner, unit_data, unit, index)] = (index, lane)
 
-        for _ in range(data['workers']):
-            start_next()
+        for lane in range(data['workers']):
+            start_next(lane)
         while active:
             done, _ = concurrent.futures.wait(active, return_when=concurrent.futures.FIRST_COMPLETED)
             for future in sorted(done, key=active.__getitem__):
-                index = active.pop(future)
+                index, lane = active.pop(future)
                 try:
                     results[index] = future.result()
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:
                     print('devbox unit setup failed: '+str(error), file=sys.stderr, flush=True)
                     results[index] = dict(unit=units[index], exit=70, durationSec=0)
+                    if 'limits' in data:
+                        results[index]['limits'] = data['limits']
                 write_receipt(data, results.values())
-                start_next()
+                start_next(lane)
     return next((results[index]['exit'] for index in range(len(units)) if results[index]['exit']), 0)
 
 
 def run(data):
-    reason = capability_failure(data) or data.get('serialReason')
+    reason = data.get('serialReason') or worker_capabilities(data)
     if reason:
         data['execution'] = dict(mode='serial', width=1, reason=reason)
         print('devbox workers: using serial execution ('+reason+')', file=sys.stderr, flush=True)
         write_receipt(data, [])
         sys.exit(run_serial(data))
-    data['execution'] = dict(mode='sandboxed', width=data['workers'])
+    data['execution'] = dict(mode='sandboxed', width=data['workers'], limits=data['limits'])
     start = time.monotonic()
     data['sourceFiles'] = source_files(data)
     if not data['isolated']:
