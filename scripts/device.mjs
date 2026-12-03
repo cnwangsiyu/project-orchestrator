@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, cableProbe, cableCommand } from './res/device-host.mjs';
+import { readCardLog } from './board/card-log.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -17,21 +18,23 @@ const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const provenancePattern = /^[a-f0-9]{64}$/;
 const options = {
   info: [],
-  preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe'],
-  wake: ['bundle', 'name', 'out'],
+  preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card'],
+  wake: ['bundle', 'name', 'out', 'approved-card'],
   'screen-state': ['out'],
   'ensure-unlocked': ['bundle', 'name', 'out'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds'],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card'],
+  'open-url': ['bundle', 'name', 'url', 'approved-card'],
   terminate: ['bundle', 'name'],
-  logs: ['bundle', 'name', 'seconds', 'out'],
-  screenshot: ['out'],
+  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card'],
+  screenshot: ['bundle', 'name', 'out', 'approved-card'],
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
   volume: ['set', 'observe', 'app-receipt'],
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
+const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot']);
 
 class DeviceError extends Error {
   constructor(kind, message, details) {
@@ -269,15 +272,46 @@ function screenCapture(buffer) {
 function controller(id, profile, context, lease, checkLease, native) {
   const device = platform(profile, lease.target, native);
 
+  async function accountApproval(opts, action) {
+    const cardId = opts['approved-card'];
+    if (!accountActions.has(action) || !namePattern.test(cardId ?? '')) {
+      fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
+    }
+    const { cards } = await readCardLog(path.join(root, 'board'));
+    const card = cards.get(cardId);
+    const asked = card?.asked?.row;
+    const answer = card?.latest?.row;
+    if (answer?.event !== 'answered' || (asked?.project ?? answer.project) !== context.project
+      || (answer.project !== undefined && answer.project !== context.project)) {
+      fail('PROTECTED_APP', 'approval card must be answered and belong to the lease project');
+    }
+    if (opts.env || opts.arg || opts.activity) {
+      fail('PROTECTED_APP', 'account app launch accepts no custom environment, arguments or activity');
+    }
+    if (action === 'open-url' && (asked?.deviceTestReadOnlyUrl !== opts.url
+      || !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
+      || /^(?:file|javascript|data):/i.test(opts.url))) {
+      fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
+    }
+    return cardId;
+  }
+
   async function owned(opts, action) {
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const accountHost = profile.accountBundleNames?.includes(bundle)
       && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && context.project === 'video-agent' && name === 'VideoAgent');
-    const protectedApp = accountHost || profile.protectedApps.includes(bundle)
+    const separatelyProtected = profile.protectedApps.includes(bundle)
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
-    if (protectedApp && !(['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle))) {
+    const protectedApp = accountHost || separatelyProtected;
+    const inPlace = ['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle);
+    let cardId;
+    if (accountHost && !separatelyProtected && !inPlace) {
+      cardId = await accountApproval(opts, action);
+    } else if (protectedApp && !inPlace) {
       fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
+    } else if (opts['approved-card'] || action === 'open-url') {
+      fail('USAGE', 'approved-card operations require an iOS account app');
     }
     checkLease();
     const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
@@ -287,6 +321,13 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (!(registry.status === 0 && line === 'OWNED-BY-YOU') && !(registry.status === 5 && line === 'UNREGISTERED')) {
       fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
     }
+    if (cardId) {
+      const apps = JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
+      if (line !== 'OWNED-BY-YOU' || !apps.some(row => row.bundle === bundle && row.name === name
+        && row.project === context.project && row.task === context.task)) {
+        fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
+      }
+    }
     const app = await device.installed(bundle);
     checkLease();
     try {
@@ -295,6 +336,12 @@ function controller(id, profile, context, lease, checkLease, native) {
         '--actual-version', app?.version ?? '-'], { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp)) fail('APP_MISSING', 'requires the identified app to be installed');
+    if (cardId) {
+      checkLease();
+      const at = runLocal('date', ['+%Y-%m-%d %H:%M']);
+      const detail = `action=${action} project=${context.project} task=${context.task} bundle=${bundle} approved-card=${cardId}`;
+      fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
+    }
     return app;
   }
 
@@ -345,6 +392,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     } else if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
         ...(opts.out && !wake ? ['--console'] : []), '--environment-variables', JSON.stringify(env),
+        ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true });
     } else {
@@ -371,9 +419,10 @@ function controller(id, profile, context, lease, checkLease, native) {
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
   }
 
-  async function wake(opts, unlock) {
+  async function wake(opts, unlock, guardedApp) {
     if (opts.out) outputAvailable(opts.out);
     if (!device.ios) {
+      if (opts['approved-card']) fail('USAGE', 'approved-card operations require an iOS account app');
       await device.shell(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'wake');
       const initial = await device.screen();
       if (initial.screen !== 'on') fail('WAKE_UNVERIFIED', 'Android wake was not read back', initial);
@@ -383,7 +432,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'Android keyguard state could not be confirmed', state);
       return { ...state, ...(opts.out && { capture: await shot(opts.out) }) };
     }
-    const app = await owned(opts, 'wake');
+    const app = guardedApp ?? await owned(opts, 'wake');
     let state = await device.screen();
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, state);
     let launched, captureResult;
@@ -516,20 +565,24 @@ function controller(id, profile, context, lease, checkLease, native) {
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
       try {
+        if (opts['approved-card'] && (!device.ios || !opts.wake)) {
+          fail('USAGE', '--approved-card on preflight requires an iOS app and --wake');
+        }
+        if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
+        const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
         if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
         if (opts.bundle || opts.name) {
-          const app = await owned(opts, 'preflight');
+          const app = wakeApp ?? await owned(opts, 'preflight');
           view.ownership = { verified: true, bundle: app.bundle, version: app.version };
         }
-        if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
         view.screen = await device.screen();
         view.volume = profile.volume;
         if (opts.thermal) {
           view.thermal = await device.thermal();
           if (view.thermal.ready !== true) fail('THERMAL_GATE', 'thermal gate exceeded or unverified');
         }
-        if (opts.wake) view.screen = await wake(opts, false);
+        if (opts.wake) view.screen = await wake(opts, false, wakeApp);
         if (opts.observe) {
           const observation = observed(opts.observe);
           if (opts.bundle && observation.foregroundBundle === opts.bundle && observation.foregroundActive === true) {
@@ -551,9 +604,17 @@ function controller(id, profile, context, lease, checkLease, native) {
       return wake(opts, true);
     },
     wake: opts => wake(opts, false),
-    screenshot: opts => { outputAvailable(opts.out); return shot(opts.out); },
+    screenshot: async opts => {
+      outputAvailable(opts.out);
+      if (opts.bundle || opts.name || opts['approved-card']) {
+        const app = await owned(opts, 'screenshot');
+        if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
+      }
+      return shot(opts.out);
+    },
     terminate: async opts => stop(opts, await owned(opts, 'terminate')),
     launch: async opts => launch(opts, await owned(opts, 'launch')),
+    'open-url': async opts => launch(opts, await owned(opts, 'open-url'), true),
     'verify-developer': async opts => {
       if (!device.ios) return { status: 'not-applicable', platform: profile.platform };
       const result = await launch(opts, await owned(opts, 'verify-developer'));

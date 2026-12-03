@@ -15,6 +15,7 @@
       "protectedApps": ["com.apple.Preferences"],
       "protectedBundlePatterns": ["[.](perf|lynx)([.]|$)"],
       "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
+      "inPlaceOnlyApps": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "quirks": ["Use a pinned classic DDI and one DVT session. Xcode 27 cannot provide WDA on this phone.", "Launch the exact owned app before requesting physical wake. CoreDevice wake is an observed fallback, not a general iOS 16 lifecycle backend.", "T206 read 0.25 in app stderr. Use zero PCM for silent fixtures when appropriate."],
       "sources": ["inputs/lynx.md §§1–8", "inputs/webview.md §§1,3–7", "inputs/vak.md", "Webview T416/T45b", "Lynx T206/T237"]
     },
@@ -30,6 +31,7 @@
       "safeState": "bound-wda",
       "wda": { "viewport": [414, 896] },
       "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
+      "inPlaceOnlyApps": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "presets": {
         "webview-silent": { "airplane": true, "wifi": false, "bluetooth": true, "volume": 0 },
         "vak-offline": { "airplane": true, "wifi": false, "bluetooth": true }

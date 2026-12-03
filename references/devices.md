@@ -27,6 +27,14 @@ Use `res device run ID --plan PATH` for a JSON array of argument arrays, such as
 
 Every step shares the current lease, host and app guard. A failure cancels the remaining entries and reports the failed step and cancellation count. Perform owned cleanup in a separate guarded call. Use a fresh evidence path per attempt. The kit retries only a recognized transient failure on a probe, or clearly diagnosed CoreDevice launch contention. A failed or ambiguous install or launch is a gate for any downstream app action.
 
+## Approved iOS account-app tests
+
+On iPhone 8 and iPhone 11, `preflight` without wake and `install` can identify the registered TikTok account app. Installation requires an existing app, matching registered name and build, an absolute artifact path, and a matching SHA-256. The kit installs in place, reads back the installed name and build, and updates the ownership registry under the held lease.
+
+When the user's card approves a test of the signed-in app, supply `--approved-card CARD_ID --bundle ID --name NAME` on each `wake`, `preflight --wake`, `launch`, `open-url`, app-scoped `screenshot`, or `logs` (process-filtered iOS syslog) step. The card must be answered in the board log for the lease's project, and the app registry must name the project and current task. The kit records the card ID in the resource action log. The flag is scoped to iOS account apps.
+
+Under worker rule .24, use the signed-in app only as the approved target and follow the exact path named in the brief. Gate each step on successful readback of the preceding step. Verify the expected foreground before collecting an app screenshot. Stop if the entry is missing. Never launch the account app as a fallback after a failed install or precondition. Launch has no custom arguments or environment on this path. For `open-url --url URL`, the card's `asked` event must record the exact approved read-only navigation URL in `deviceTestReadOnlyUrl`. The kit passes it to the named app using CoreDevice. If that backend fails, stop the plan. Uninstall, clear-data, login, logout, and account writes are outside this approval.
+
 ## iPhone 8
 
 - `wake` launches the exact owned app with the iOS 16 DVT path and captures the screen. If the DVT launch succeeds but the capture is black, or DVT explicitly reports that the backend is unavailable, try the same app with the CoreDevice wake path. A live PID and visible pixels still need project foreground validation. T416's black polling preceded the confirmed launch-to-wake path.

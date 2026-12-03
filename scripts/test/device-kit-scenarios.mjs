@@ -42,10 +42,10 @@ function blocked(kind, verb, id, ...args) {
   assert.equal(JSON.parse(got.stdout).status, kind, got.stderr);
   return got;
 }
-const register = (id, appProject = project, version = '1.0/1') => {
+const register = (id, appProject = project, version = '1.0/1', appTask = task) => {
   const file = path.join(dir, 'device-apps.json');
   const registry = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : { schema: 1, devices: {} };
-  registry.devices[id] = { [bundle]: { project: appProject, task, name: label, version, at: short() } };
+  registry.devices[id] = { [env.FIXTURE_BUNDLE]: { project: appProject, task: appTask, name: env.FIXTURE_NAME, version, at: short() } };
   fs.writeFileSync(file, JSON.stringify(registry));
 };
 
@@ -136,13 +136,15 @@ else if (tool === 'xcrun') {
       json({ result: { passcodeRequired: false, unlockedSinceBoot: true } });
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
-      json({ result: { apps: [{ bundleIdentifier: bundle, name: label, version: '1.0', bundleVersion: '1', url: appURL }] } });
+      const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
+      json({ result: { apps: [{ bundleIdentifier: bundle, name: label, version, bundleVersion: build, url: appURL }] } });
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
     } else if (args[3] === 'terminate') {
       s.iosPID = 0;
       save();
     } else if (args[2] === 'install') {
+      s.coreVersion = '2.0/2'; save();
       out('app installed');
     } else if (args[3] === 'launch') {
       if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
@@ -345,6 +347,97 @@ else if (tool === 'xcrun') {
   const released = pass('hand-back', 'iphone11', ...app, '--state-receipt', finalState, '--receipt', path.join(dir, 'returned.json'));
   assert.equal(released.lease, 'free');
   blocked('LEASE_REQUIRED', 'info', 'iphone11');
+
+  const accountBundle = 'com.ss.iphone.ugc.TrillInhouse1', accountName = 'TikTok';
+  env.FIXTURE_BUNDLE = accountBundle;
+  env.FIXTURE_NAME = accountName;
+  const account = ['--bundle', accountBundle, '--name', accountName];
+  const approval = id => ['--approved-card', id];
+  const approved = [...account, ...approval('C-fixture-approved')];
+  const readOnlyUrl = 'fixture://view/test-page';
+  fs.mkdirSync(path.join(dir, 'board'));
+  const cards = path.join(dir, 'board', 'cards.ndjson');
+  const card = (id, event, cardProject = project, extra = {}) =>
+    ({ id, event, project: cardProject, at: new Date().toISOString(), ...extra });
+  fs.writeFileSync(cards, [
+    card('C-fixture-open', 'asked'),
+    card('C-fixture-other', 'asked', 'another-project'),
+    card('C-fixture-other', 'answered', 'another-project'),
+    card('C-fixture-withdrawn', 'asked'),
+    card('C-fixture-withdrawn', 'answered'),
+    card('C-fixture-withdrawn', 'withdrawn'),
+    card('C-fixture-approved', 'asked', project, { deviceTestReadOnlyUrl: readOnlyUrl }),
+    card('C-fixture-approved', 'answered'),
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  blocked('LEASE_REQUIRED', 'launch', 'iphone11', ...approved);
+  lease('iphone11');
+  register('iphone11');
+  register('iphone8', project, '2.0/2');
+  const beforeRefusals = calls().length;
+  blocked('PROTECTED_APP', 'preflight', 'iphone8', ...account, '--wake');
+  blocked('PROTECTED_APP', 'wake', 'iphone8', ...account);
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...account);
+  const accountLog = path.join(dir, 'account.log');
+  const accountShot = path.join(dir, 'account.png');
+  blocked('PROTECTED_APP', 'logs', 'iphone8', ...account, '--out', accountLog);
+  blocked('PROTECTED_APP', 'screenshot', 'iphone8', ...account, '--out', accountShot);
+  blocked('PROTECTED_APP', 'open-url', 'iphone11', ...account, '--url', readOnlyUrl);
+  for (const id of ['open', 'other', 'missing', 'withdrawn']) {
+    blocked('PROTECTED_APP', 'launch', 'iphone11', ...account, ...approval('C-fixture-' + id));
+  }
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...approved, '--arg', 'unexpected');
+  blocked('PROTECTED_APP', 'open-url', 'iphone11', ...approved, '--url', 'fixture://view/other-page');
+  blocked('USAGE', 'terminate', 'iphone11', ...approved);
+  register('iphone11', 'another-project');
+  blocked('WRONG_OWNER', 'launch', 'iphone11', ...approved);
+  register('iphone11', project, '1.0/1', 'another-task');
+  blocked('OWNER_UNVERIFIED', 'launch', 'iphone11', ...approved);
+  register('iphone11');
+  assert.equal(calls().length, beforeRefusals);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'), /approved-card=/);
+
+  assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '1.0/1');
+  update({ legacyUnlocked: true, legacyBlack: false, legacyVersion: '1.0/1' });
+  register('iphone8');
+  assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '1.0/1');
+  assert.equal(pass('preflight', 'iphone8', ...approved, '--wake').screen.capture.image, 'visible');
+  assert.equal(pass('launch', 'iphone11', ...approved).bundle, accountBundle);
+  assert.equal(pass('open-url', 'iphone11', ...approved, '--url', readOnlyUrl).bundle, accountBundle);
+  assert.ok(calls().some(row => row.tool === 'xcrun' && row.args.includes('--payload-url')
+    && row.args.includes(readOnlyUrl) && row.args.includes(accountBundle)));
+  assert.equal(pass('screenshot', 'iphone8', ...approved, '--out', accountShot).image, 'visible');
+  assert.equal(pass('logs', 'iphone8', ...approved, '--out', accountLog).pid, 120);
+  const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .filter(line => line.includes('\tdevice-action\t'));
+  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['wake', 'launch', 'open-url', 'screenshot', 'logs']);
+  assert.ok(journal.every(line => line.includes('approved-card=C-fixture-approved')));
+
+  const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
+  const iosPin = sha256(JSON.stringify([['Info.plist', 'file', sha256(accountPlist)]]));
+  const countInstallActions = () => calls().filter(row => row.tool === 'pymobiledevice3'
+    && (row.args[1] === 'install' || row.args[2] === 'kill')).length;
+  const beforeMismatch = countInstallActions();
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', '0'.repeat(64));
+  assert.equal(countInstallActions(), beforeMismatch);
+  fs.writeFileSync(plan, JSON.stringify([
+    ['install', ...account, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
+    ['launch', ...approved],
+  ]));
+  const beforeBadPlan = calls().length;
+  const badPlan = blocked('ARTIFACT_MISMATCH', 'run', 'iphone8', '--plan', plan);
+  assert.equal(JSON.parse(badPlan.stdout).details.cancelled, 1);
+  assert.ok(!calls().slice(beforeBadPlan).some(row => row.args.includes('launch')));
+  assert.equal(pass('install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '2.0/2');
+  assert.equal(pass('install', 'iphone11', ...account, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '2.0/2');
+
+  env.FIXTURE_BUNDLE = 'com.ss.android.ugc.trill';
+  const androidAccount = ['--bundle', env.FIXTURE_BUNDLE, '--name', accountName];
+  register('s21', project, '2.0/2');
+  blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...approval('C-fixture-approved'));
+  assert.equal(pass('install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest()).version, '2.0/2');
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },
