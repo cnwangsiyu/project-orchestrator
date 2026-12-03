@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
+import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orchestrator } from './lib/hook-context.mjs';
@@ -57,7 +58,8 @@ try {
     const snapshot = await readInboxAsync(owner);
     const background = start ? { covered: new Set(), suppressed: new Set() }
       : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: deadlineAt - 80 });
-    const output = async (reason) => {
+    const output = async (notice) => {
+      const reason = `${notice}\n\n${REPLY_LANGUAGE_REMINDER}`;
       await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
         : { decision: 'block', reason });
       if (rules) rules.delivered = true;
@@ -87,7 +89,7 @@ try {
       if (!project) return;
       const reason = await nudgeContinuation(project);
       if (!reason) return;
-      await new Promise((resolve, reject) => process.stderr.write(reason + '\n', error => error ? reject(error) : resolve()));
+      await new Promise((resolve, reject) => process.stderr.write(`${reason}\n\n${REPLY_LANGUAGE_REMINDER}\n`, error => error ? reject(error) : resolve()));
       process.exitCode = 2;
     };
     const running = snapshot.running.filter((row) => !row.stale);

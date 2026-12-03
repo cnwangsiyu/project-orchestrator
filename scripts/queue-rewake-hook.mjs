@@ -1,6 +1,7 @@
 // Claude runs this Stop hook in the background. Exit 2 asks the originating
 // session to take a turn with stderr as its system reminder.
 import path from 'node:path';
+import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import { rulesShared } from './lib/global-rules.mjs';
 import { currentQueueNotice } from './lib/worker-queue.mjs';
 import { acquireLock } from './lib/shared-file.mjs';
@@ -13,13 +14,13 @@ import { nudgeContinuation, waitForContinuation } from './lib/continuation.mjs';
 import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
 
 const startedAt = Date.now();
-const writeReason = reason => new Promise((resolve, reject) => process.stderr.write(reason + '\n', error => error ? reject(error) : resolve()));
 
 async function listen(input) {
   const owner = input.session_id;
   if (input.hook_event_name !== 'Stop' || !validOwner(owner)) return;
   const seen = await readSeen().catch(() => ({}));
   const boardOwner = await orchestrator(input, seen).catch(() => false);
+  const writeReason = reason => new Promise((resolve, reject) => process.stderr.write(`${reason}${boardOwner ? `\n\n${REPLY_LANGUAGE_REMINDER}` : ''}\n`, error => error ? reject(error) : resolve()));
   const resolveProject = () => {
     try { return continuationProject(input, seen); } catch { return null; }
   };

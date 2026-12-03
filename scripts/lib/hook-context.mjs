@@ -16,16 +16,22 @@ export const readSmall = async (file, limit = 65536) => {
   } catch { return ''; } finally { if (fd) await fd.close().catch(() => {}); }
 };
 
-const transcriptHint = async (file) => {
-  if (typeof file !== 'string' || !file.endsWith('.jsonl')) return false;
-  let fd;
+export const openTranscript = async (file) => {
+  if (typeof file !== 'string' || !file.endsWith('.jsonl')) return null;
   try {
     const actual = await fs.realpath(file);
     const roots = [path.join(os.homedir(), '.claude/projects'),
       ...(process.env.CLAUDE_CONFIG_DIR ? [path.join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : [])];
     const canonical = await Promise.all(roots.map((root) => fs.realpath(root).catch(() => null)));
-    if (!canonical.some((root) => root && actual.startsWith(`${root}${path.sep}`))) return false;
-    fd = await fs.open(actual, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!canonical.some((root) => root && actual.startsWith(`${root}${path.sep}`))) return null;
+    return await fs.open(actual, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch { return null; }
+};
+
+const transcriptHint = async (file) => {
+  const fd = await openTranscript(file);
+  if (!fd) return false;
+  try {
     const stat = await fd.stat();
     if (!stat.isFile()) return false;
     const n = Math.min(stat.size, 16384), head = Buffer.alloc(n), tail = Buffer.alloc(n);

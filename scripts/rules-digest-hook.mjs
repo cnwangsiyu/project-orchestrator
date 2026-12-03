@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { autoupdate } from './skill-autoupdate.mjs';
+import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import { orchestrator } from './lib/hook-context.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
 import { pushWorkerRules } from './lib/worker-rules-push.mjs';
@@ -28,7 +29,7 @@ try {
       deadline = setTimeout(timeout, Math.max(1, startedAt + 1600 - Date.now()));
     } }).catch(() => ['NOT DELIVERED worker rules (tracking state unavailable)']) : [];
     await hookOutput({ hookSpecificOutput: { hookEventName: 'SessionStart',
-      additionalContext: [rules?.reason ?? 'No changes since the version you last saw.', ...lines].join('\n') } });
+      additionalContext: [rules?.reason ?? 'No changes since the version you last saw.', ...lines, REPLY_LANGUAGE_REMINDER].join('\n') } });
     if (rules) rules.delivered = true;
   });
 } catch {} finally { clearTimeout(deadline); }

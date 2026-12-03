@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { REPLY_LANGUAGE_REMINDER } from '../lib/reply-language.mjs';
 import { auditGlobalRules } from '../lib/global-rules-audit.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -38,14 +39,16 @@ const invokeAsync = (input) => new Promise((resolve, reject) => {
 try {
   fs.mkdirSync(shared); fs.mkdirSync(ledgerRoot);
   fs.writeFileSync(digestFile, digest(v1));
-  assert.match(run('rules-digest-hook.mjs', start('mid')).hookSpecificOutput.additionalContext, /First injection/);
+  const firstContext = run('rules-digest-hook.mjs', start('mid')).hookSpecificOutput.additionalContext;
+  assert.match(firstContext, /First injection/);
+  assert.equal(firstContext.split('\n').at(-1), REPLY_LANGUAGE_REMINDER);
   const initial = seen().mid;
   assert.equal(initial.version, v1); assert.equal(initial.host, os.hostname()); assert.equal(initial.title, 'mid 主对话');
   assert.equal(initial.project, 'fixture'); assert.ok(Number.isFinite(initial.at));
   fs.writeFileSync(digestFile, digest(v2, '- New version test rule.'));
   assert.equal(stop('mid', { stop_hook_active: true }), null); assert.equal(seen().mid.version, v1);
   const delivered = stop('mid');
-  assert.deepEqual(delivered, { decision: 'block', reason: `Changes since the version you last saw (${v1} -> ${v2}):\nAdded/changed:\n- New version test rule.` });
+  assert.deepEqual(delivered, { decision: 'block', reason: `Changes since the version you last saw (${v1} -> ${v2}):\nAdded/changed:\n- New version test rule.\n\n${REPLY_LANGUAGE_REMINDER}` });
   assert.equal(seen().mid.version, v2); assert.ok(seen().mid.at >= initial.at);
   assert.equal(stop('mid'), null); assert.equal(stop('mid', { stop_hook_active: true }), null);
   console.log('PASS mid-session numeric version bump: delta-only Stop blocks once, then records host/title/project/time acknowledgement');
@@ -87,6 +90,7 @@ try {
   const combined = stop('combined');
   assert.equal(combined.decision, 'block'); assert.match(combined.reason, /fixture-work/); assert.match(combined.reason, /result.md/);
   assert.match(combined.reason, /Changes since.*2026-11-16.9 -> 2026-11-16.10/);
+  assert.equal(combined.reason.split('\n').at(-1), REPLY_LANGUAGE_REMINDER);
   assert.doesNotMatch(combined.reason, /Unchanged/); assert.equal(seen().combined.version, v2);
   process.env.RULES_SHARED = shared;
   assert.ok(readAck('combined').highWater >= row.seq); assert.equal(inbox(readEvents(), 'combined', readAck('combined')).pending.length, 0);

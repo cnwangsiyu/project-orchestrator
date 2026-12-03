@@ -10,9 +10,25 @@
           },
           {
             "type": "command",
+            "command": "/Users/bytedance/.nvm/versions/node/v22.17.0/bin/node \"$HOME/.agents/skills/project-orchestrator/scripts/reply-language-hook.mjs\"",
+            "timeout": 2
+          },
+          {
+            "type": "command",
             "command": "/Users/bytedance/.nvm/versions/node/v22.17.0/bin/node \"$HOME/.agents/skills/project-orchestrator/scripts/queue-rewake-hook.mjs\"",
             "timeout": 86400,
             "asyncRewake": true
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/bytedance/.nvm/versions/node/v22.17.0/bin/node \"$HOME/.agents/skills/project-orchestrator/scripts/reply-language-hook.mjs\"",
+            "timeout": 2
           }
         ]
       }
