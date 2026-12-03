@@ -21,12 +21,12 @@ const write = (file, data) => {
 };
 const job = (agent, file) => path.join(claudeDir, 'jobs', agent.id, file);
 const agents = [], states = new Map();
-const inFlight = (tasks, queued = 0) => ({ tasks, queued });
-function agent(n, name, { state = 'done', tasks = 0, queued = 0, kind = 'background', end = now - 10 * M } = {}) {
+const inFlight = (tasks, queued = 0, kinds) => ({ tasks, queued, kinds });
+function agent(n, name, { state = 'done', tasks = 0, queued = 0, kinds, kind = 'background', end = now - 10 * M } = {}) {
   const id = String(n).padStart(8, '0'), sessionId = `${id}-aaab-4ccc-8ddd-000000000000`;
   const row = { id, sessionId, name, kind, pid: n + 1000, startedAt: now - 120 * M,
     state, status: state === 'working' ? 'busy' : 'idle' };
-  const info = { name, sessionId, state, inFlight: inFlight(tasks, queued) };
+  const info = { name, sessionId, state, inFlight: inFlight(tasks, queued, kinds) };
   agents.push(row); states.set(id, info);
   write(job(row, 'state.json'), info);
   fs.writeFileSync(job(row, 'timeline.jsonl'), [
@@ -37,9 +37,9 @@ function agent(n, name, { state = 'done', tasks = 0, queued = 0, kind = 'backgro
 }
 const writeHeartbeat = (row, t, event = 'Stop') =>
   write(heartbeatFile(row.sessionId), { sessionId: row.sessionId, event, at: at(t) });
-const setFlight = (row, tasks, queued = 0) => {
+const setFlight = (row, tasks, queued, kinds) => {
   const info = states.get(row.id);
-  info.inFlight = inFlight(tasks, queued);
+  info.inFlight = inFlight(tasks, queued, kinds);
   write(job(row, 'state.json'), info);
 };
 const recordEnd = (row, t) => fs.appendFileSync(job(row, 'timeline.jsonl'),
@@ -93,7 +93,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   const workerWithTitle = agent(5, 'Worker masquerading as 主对话');
   write(path.join(shared, 'worker-context', 'fixture', `${workerWithTitle.sessionId}.json`),
     { thread: workerWithTitle.sessionId, account: 'fixture', owner: dead.sessionId });
-  const stalled = agent(6, 'State changed 主对话');
+  const stalled = agent(6, 'State changed 主对话', { tasks: 1, kinds: ['artifact_watch'] });
   const healthyIdle = agent(7, 'Healthy idle 主对话', { end: now - 85 * M });
   writeHeartbeat(healthyIdle, now - 80 * M); // Activity alone never proves a completed turn.
   const interactive = agent(8, 'Interactive 主对话', { kind: 'interactive' });
@@ -132,7 +132,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   const scan = offset => scanSessionHealth({ claudeDir, clock: () => now + offset, run: async args => {
     if (args[0] === 'agents') {
       assert.deepEqual(args, ['agents', '--json']);
-      if (++listings === 3) setFlight(stalled, 1); // Work appeared during the pre-respawn recheck.
+      if (++listings === 3) setFlight(stalled, 2, 0, ['artifact_watch', 'local_bash']);
       return JSON.stringify(agents);
     }
     assert.equal(args[0], 'respawn');
@@ -216,7 +216,31 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   const recovered = await scan(124 * M);
   assert.equal(forAgent(recovered, dead).recoveryPending, false);
   assert.equal(forAgent(recovered, dead).needsAttention, false);
-  console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, cooldown, busy escalation and resume verification');
+
+  const watch = agent(14, 'Artifact watch 主对话', { tasks: 2, queued: 1, kinds: ['artifact_watch'] });
+  writeHeartbeat(watch, now - 30 * M);
+  const unsafe = [
+    ['Cron', { kinds: ['session_cron'] }],
+    ['Shell and watch', { tasks: 2, kinds: ['artifact_watch', 'local_bash'] }],
+    ['Agent', { kinds: ['agent'] }],
+    ['Monitor', { kinds: ['monitor'] }],
+    ['Unknown', { kinds: ['future_kind'] }],
+    ['Missing kinds', { kinds: [] }],
+    ['Working with watch', { state: 'working', kinds: ['artifact_watch'] }],
+  ].map(([name, fields], index) => {
+    const row = agent(15 + index, `${name} 主对话`, { tasks: 1, ...fields });
+    writeHeartbeat(row, now - 30 * M);
+    return row;
+  });
+  const beforeKinds = respawns.length;
+  const kindsScan = await scan(125 * M);
+  assert.equal(forAgent(kindsScan, watch).busy, false);
+  for (const row of unsafe) {
+    assert.equal(forAgent(kindsScan, row).hooksDead, true, row.name);
+    assert.equal(forAgent(kindsScan, row).busy, true, row.name);
+  }
+  assert.deepEqual(respawns.slice(beforeKinds), [watch.id]);
+  console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, restart-safe kinds, cooldown, busy escalation and resume verification');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

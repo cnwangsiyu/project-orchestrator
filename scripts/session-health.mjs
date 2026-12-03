@@ -20,8 +20,18 @@ const iso = value => Number.isFinite(value) ? new Date(value).toISOString() : nu
 const terminal = state => ['done', 'blocked'].includes(state);
 const shortId = id => typeof id === 'string' && /^[a-f0-9]{8}$/i.test(id);
 const sameJob = (agent, state) => state?.sessionId === agent.sessionId;
+// Add session_cron only after verifying it survives a background respawn.
+const RESTART_SAFE_KINDS = new Set(['artifact_watch']);
+function restartSafeFlight(inFlight) {
+  const { tasks, queued, kinds = [] } = inFlight ?? {};
+  if (![tasks, queued].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
+  if (!Array.isArray(kinds)) return false;
+  // Older job states omit kinds. Positive counts need explicit kind information.
+  if (kinds.length === 0) return tasks === 0 && queued === 0;
+  return kinds.every(kind => RESTART_SAFE_KINDS.has(kind));
+}
 const idle = (agent, state) => agent.kind === 'background' && agent.status === 'idle' && terminal(agent.state)
-  && terminal(state.state) && state.inFlight?.tasks === 0 && state.inFlight?.queued === 0;
+  && terminal(state.state) && restartSafeFlight(state.inFlight);
 
 const runClaude = async args => (await promisify(execFile)('claude', args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 })).stdout;
 const listAgents = async run => {
