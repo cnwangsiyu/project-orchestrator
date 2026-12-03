@@ -24,9 +24,11 @@ const options = {
   'ensure-unlocked': ['bundle', 'name', 'out'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'approved-card'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card'],
-  'open-url': ['bundle', 'name', 'url', 'approved-card'],
+  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt'],
+  dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
+  keyevent: ['bundle', 'name', 'key', 'approved-card'],
   terminate: ['bundle', 'name'],
-  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card'],
+  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
@@ -34,6 +36,9 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
+const androidCardActions = new Set(['open-url', 'dumpsys', 'keyevent', 'logs']);
+const androidKeys = new Set(['HOME', 'POWER']);
+const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot']);
 
 class DeviceError extends Error {
@@ -223,6 +228,14 @@ function outputAvailable(file) {
   if (fs.existsSync(file) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) fail('EVIDENCE_PATH', 'use a new output in an existing task directory');
 }
 
+function taskOutputAvailable(file) {
+  outputAvailable(file);
+  const relative = path.relative(fs.realpathSync(process.cwd()), fs.realpathSync(path.dirname(path.resolve(file))));
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    fail('EVIDENCE_PATH', 'use a new output inside the current task directory');
+  }
+}
+
 function explainLaunch(result, id, manual) {
   const code = diagnose(result);
   if (code === 'VERIFY_APP') {
@@ -269,12 +282,38 @@ function screenCapture(buffer) {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
+function audioEvidence(output, bundle, pids) {
+  const pidSet = new Set(pids.map(String));
+  const pidPattern = new RegExp(`(?:\\bpid[ =:]+|\\buid/pid[ =:]+[0-9]+/)(?:${pids.join('|')})(?![0-9])`, 'i');
+  const pkg = bundle.replaceAll('.', '\\.');
+  const packagePattern = new RegExp(`(^|[^\\w.])${pkg}(?![\\w.])`);
+  let trackHeader, headerWritten = false;
+  const matches = [];
+  for (const line of output.split(/\r?\n/)) {
+    if (/^\s*Type\s+Id\s+Active\s+Client\s+Session\b/.test(line)) {
+      trackHeader = line;
+      headerWritten = false;
+      continue;
+    }
+    // AudioFlinger omits the Type field for ordinary tracks and adds F<n> for fast tracks.
+    const client = trackHeader && line.match(/^\s*(?:F\d+\s+)?(?:[SP?]\s+)?\d+\s+(?:yes|no)\s+(\d+)\s+\d+\b/)?.[1];
+    if (!client) trackHeader = undefined;
+    if (pidSet.has(client) && !headerWritten) {
+      matches.push(trackHeader);
+      headerWritten = true;
+    }
+    if (packagePattern.test(line) || pidPattern.test(line) || pidSet.has(client)) matches.push(line);
+  }
+  return matches.join('\n');
+}
+
 function controller(id, profile, context, lease, checkLease, native) {
   const device = platform(profile, lease.target, native);
 
   async function accountApproval(opts, action, replacement = false) {
     const cardId = opts['approved-card'];
-    if ((!replacement && !accountActions.has(action)) || !namePattern.test(cardId ?? '')) {
+    const allowed = device.ios ? accountActions : androidCardActions;
+    if ((!replacement && !allowed.has(action)) || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
     const { cards } = await readCardLog(path.join(root, 'board'));
@@ -288,10 +327,19 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (opts.env || opts.arg || opts.activity) {
       fail('PROTECTED_APP', 'account app launch accepts no custom environment, arguments or activity');
     }
-    if (action === 'open-url' && (asked?.deviceTestReadOnlyUrl !== opts.url
+    if (!device.ios && (asked?.deviceTestPackage !== opts.bundle
+      || !Array.isArray(asked.devices) || !asked.devices.includes(id))) {
+      fail('PROTECTED_APP', 'Android card must identify the exact device and package');
+    }
+    const urls = Array.isArray(asked?.deviceTestReadOnlyUrl) ? asked.deviceTestReadOnlyUrl : [asked?.deviceTestReadOnlyUrl];
+    if (action === 'open-url' && (!urls.includes(opts.url)
       || !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
+    }
+    if (action === 'keyevent' && (!androidKeys.has(opts.key)
+      || !Array.isArray(asked?.deviceTestKeys) || !asked.deviceTestKeys.includes(opts.key))) {
+      fail('PROTECTED_APP', 'keyevent requires HOME or POWER explicitly listed on the approval card');
     }
     return cardId;
   }
@@ -328,8 +376,13 @@ function controller(id, profile, context, lease, checkLease, native) {
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
     const inPlace = ['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle);
+    const androidReadOnly = !device.ios && androidCardActions.has(action);
     let cardId;
-    if (replacement && protectedApp) {
+    if (androidReadOnly && accountHost) {
+      cardId = await accountApproval(opts, action);
+    } else if (androidReadOnly && (action !== 'logs' || opts['approved-card'])) {
+      fail('PROTECTED_APP', 'requires a supported Android account app');
+    } else if (replacement && protectedApp) {
       if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids replacement for ${bundle}`);
       cardId = await accountApproval(opts, action, true);
     } else if (accountHost && !separatelyProtected && !inPlace) {
@@ -337,10 +390,12 @@ function controller(id, profile, context, lease, checkLease, native) {
     } else if (protectedApp && !inPlace) {
       fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
     } else if (opts['approved-card'] || action === 'open-url') {
-      fail('USAGE', 'approved-card operations require an iOS account app');
+      fail('USAGE', 'operation requires a supported account app');
     }
     const guardProject = replacement?.row.project ?? context.project;
-    const guardName = replacement?.row.name ?? name;
+    const aliases = profile.appRegistryNameAliases?.[bundle];
+    const row = cardId || aliases ? registryRow(bundle) : null;
+    const guardName = replacement?.row.name ?? (aliases?.[row?.name] === name ? row.name : name);
     checkLease();
     const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
       '--project', guardProject, '--expect-name', guardName], { encoding: 'utf8', timeout: 10_000 });
@@ -350,17 +405,17 @@ function controller(id, profile, context, lease, checkLease, native) {
       fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
     }
     if (cardId && !replacement) {
-      const apps = JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
-      if (line !== 'OWNED-BY-YOU' || !apps.some(row => row.bundle === bundle && row.name === name
-        && row.project === context.project && row.task === context.task)) {
+      if (line !== 'OWNED-BY-YOU' || row?.name !== guardName
+        || row.project !== context.project || row.task !== context.task) {
         fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
       }
     }
     const app = await device.installed(bundle);
+    const actualName = aliases?.[guardName] === app?.name ? guardName : app?.name;
     checkLease();
     try {
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
-        '--project', guardProject, '--expect-name', guardName, '--actual-name', app?.name ?? '-',
+        '--project', guardProject, '--expect-name', guardName, '--actual-name', app ? actualName : '-',
         '--actual-version', app?.version ?? '-'], { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed');
@@ -588,6 +643,12 @@ function controller(id, profile, context, lease, checkLease, native) {
     return receipt;
   }
 
+  async function androidClock() {
+    const time = await device.shell(['date', '+%s.%N'], 'Android log clock');
+    if (!androidClockPattern.test(time)) fail('LOG_WINDOW_UNVERIFIED', 'Android log clock could not be verified');
+    return time;
+  }
+
   return {
     info: async () => ({ device: id, profile, leaseStart: lease.start, observed: await device.connected() }),
     preflight: async opts => {
@@ -642,7 +703,70 @@ function controller(id, profile, context, lease, checkLease, native) {
     },
     terminate: async opts => stop(opts, await owned(opts, 'terminate')),
     launch: async opts => launch(opts, await owned(opts, 'launch')),
-    'open-url': async opts => launch(opts, await owned(opts, 'open-url'), true),
+    'open-url': async opts => {
+      if (device.ios && opts.receipt) fail('USAGE', '--receipt is supported for Android open-url');
+      if (opts.receipt) taskOutputAvailable(opts.receipt);
+      const app = await owned(opts, 'open-url');
+      if (device.ios) return launch(opts, app, true);
+      const since = opts.receipt ? await androidClock() : undefined;
+      const output = await device.shell(['am', 'start', '-W', '--user', '0', '-a',
+        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url');
+      if (!/^Status:\s+ok\s*$/mi.test(output) || /^(?:Error:|Exception occurred)/m.test(output)) {
+        fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
+      }
+      const pids = await device.pids(opts.bundle, app);
+      if (!pids.length || await device.foreground(opts.bundle) !== true) {
+        fail('FOREGROUND_MISMATCH', 'the approved package is not verified in the foreground');
+      }
+      const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true,
+        ...(since && { since, device: id, project: context.project, task: context.task, leaseStart: lease.start,
+          card: opts['approved-card'] }) };
+      if (opts.receipt) writeNew(opts.receipt, json(receipt));
+      return receipt;
+    },
+    dumpsys: async opts => {
+      taskOutputAvailable(opts.out);
+      const commands = {
+        activity: ['activity', '-p', opts.bundle, 'activities'],
+        package: ['package', opts.bundle],
+        meminfo: ['meminfo', '--package', opts.bundle],
+        audio: ['audio'],
+        'media.audio_flinger': ['media.audio_flinger'],
+      };
+      if (device.ios || !Object.hasOwn(commands, opts.service)) fail('USAGE', 'select an allowed Android dumpsys service');
+      const app = await owned(opts, 'dumpsys');
+      const audio = opts.service === 'audio' || opts.service === 'media.audio_flinger';
+      const pids = audio ? await device.pids(opts.bundle, app, true) : [];
+      if (audio && !pids.length) fail('APP_NOT_RUNNING', 'no app PID to match against audio diagnostics');
+      const output = await device.shell(['dumpsys', ...commands[opts.service]], 'Android dumpsys');
+      if (!output || /^(?:Permission Denial|Can.t find service|Error:|Unknown argument)/im.test(output)) {
+        fail('DUMP_UNVERIFIED', 'Android did not return the requested diagnostic');
+      }
+      const evidence = audio ? audioEvidence(output, opts.bundle, pids) : output;
+      writeNew(opts.out, masked(evidence) + '\n');
+      return { bundle: opts.bundle, service: opts.service, out: path.resolve(opts.out),
+        ...(audio && { pids, evidence: evidence ? 'matched' : UNKNOWN }) };
+    },
+    keyevent: async opts => {
+      if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
+      const app = await owned(opts, 'keyevent');
+      if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
+      if (opts.key === 'HOME' && await device.foreground(opts.bundle) !== true) {
+        fail('FOREGROUND_MISMATCH', 'HOME requires the approved app in the foreground');
+      }
+      if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
+        fail('KEYEVENT_UNVERIFIED', 'POWER requires the screen to be on before locking');
+      }
+      await device.shell(['input', 'keyevent', 'KEYCODE_' + opts.key], 'Android keyevent');
+      let observed;
+      const expected = opts.key === 'HOME' ? false : 'off-or-dozing';
+      for (let attempt = 0; attempt < 5; attempt++) {
+        observed = opts.key === 'HOME' ? await device.foreground(opts.bundle) : (await device.screen()).screen;
+        if (observed === expected) return { key: opts.key, ...(opts.key === 'HOME' ? { foreground: observed } : { screen: observed }) };
+        if (attempt < 4) await delay(250);
+      }
+      fail('KEYEVENT_UNVERIFIED', 'keyevent outcome could not be verified', { key: opts.key, observed });
+    },
     'verify-developer': async opts => {
       if (!device.ios) return { status: 'not-applicable', platform: profile.platform };
       const result = await launch(opts, await owned(opts, 'verify-developer'));
@@ -671,7 +795,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('SIGNATURE_OR_VERSION', 'artifact signer does not match the pinned fingerprint');
       }
       if (!device.ios) {
-        if (app && (app.signers.join() !== candidate.signers.join() || BigInt(candidate.code) < BigInt(app.code))) {
+        if (app && (!app.signers.length || app.signers.join() !== candidate.signers.join() || BigInt(candidate.code) < BigInt(app.code))) {
           fail('SIGNATURE_OR_VERSION', 'APK signer differs from installed signer or versionCode would downgrade');
         }
       }
@@ -719,7 +843,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       checkLease();
       runLocal(res, ['device-app', 'claim', '--device', id, '--bundle', actual.bundle, '--project', recipient,
         '--name', actual.name, '--version', actual.version, '--task', recipientTask, '--by', context.by,
-        ...(replacement ? ['--finish-replacement', JSON.stringify(replacement.row)] : [])]);
+        ...(replacement ? ['--finish-replacement', JSON.stringify({ expected: replacement.row, previousName: app.name })] : [])]);
       if (replacement) {
         const row = registryRow(actual.bundle);
         if (row?.project !== recipient || row.task !== recipientTask || row.name !== actual.name
@@ -731,7 +855,13 @@ function controller(id, profile, context, lease, checkLease, native) {
       return receipt;
     },
     logs: async opts => {
-      outputAvailable(opts.out);
+      const approvedAndroid = !device.ios && !!opts['approved-card'];
+      if (approvedAndroid) taskOutputAvailable(opts.out);
+      else outputAvailable(opts.out);
+      if ((opts.tag || opts['since-receipt']) && !approvedAndroid) {
+        fail('USAGE', '--tag and --since-receipt require the approved Android log path');
+      }
+      if (opts.tag && !/^[A-Za-z0-9_.-]{1,80}$/.test(opts.tag)) fail('USAGE', 'invalid exact logcat tag');
       const app = await owned(opts, 'logs');
       const [pid] = await device.pids(opts.bundle, app);
       if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
@@ -740,6 +870,23 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) {
         source = 'process-filtered syslog; use launch --out for stderr receipts';
         result = await device.iosLog(path.basename(app.url ?? app.name, '.app'), capture);
+      } else if (approvedAndroid) {
+        source = 'PID-filtered Android run-window logcat';
+        let since = await androidClock();
+        if (opts['since-receipt']) {
+          const run = readJson(opts['since-receipt']);
+          const elapsed = Number(since) - Number(run.since);
+          if (run.device !== id || run.bundle !== opts.bundle || run.project !== context.project
+            || run.task !== context.task || run.leaseStart !== lease.start || run.card !== opts['approved-card']
+            || run.installedVersion !== app.version || !Array.isArray(run.pids) || !run.pids.includes(pid)
+            || !androidClockPattern.test(run.since ?? '') || !(elapsed >= 0 && elapsed <= 600)) {
+            fail('LOG_WINDOW_UNVERIFIED', 'use an open-url receipt from this card, lease and app PID within ten minutes');
+          }
+          since = run.since;
+        }
+        const filters = opts.tag ? ['*:S', opts.tag + ':V'] : ['*:V'];
+        const args = ['logcat', `--pid=${pid}`, '-T', since, '-v', 'threadtime', ...filters];
+        result = await device.adb(['shell', args.map(shellQuote).join(' ')], capture);
       } else {
         source = 'PID-filtered logcat';
         result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1'], capture);

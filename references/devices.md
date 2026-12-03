@@ -31,7 +31,7 @@ Every step shares the current lease, host and app guard. A failure cancels the r
 
 On iPhone 8 and iPhone 11, `preflight` without wake and `install` can identify the registered TikTok account app. Installation requires an existing app, matching registered name and build, an absolute artifact path, and a matching SHA-256. The kit installs in place, reads back the installed name and build, and updates the ownership registry under the held lease.
 
-When the user's card approves a test of the signed-in app, supply `--approved-card CARD_ID --bundle ID --name NAME` on each `wake`, `preflight --wake`, `launch`, `open-url`, app-scoped `screenshot`, or `logs` (process-filtered iOS syslog) step. The card must be answered in the board log for the lease's project, and the app registry must name the project and current task. The kit records the card ID in the resource action log. The flag is scoped to iOS account apps.
+When the user's card approves a test of the signed-in app, supply `--approved-card CARD_ID --bundle ID --name NAME` on each `wake`, `preflight --wake`, `launch`, `open-url`, app-scoped `screenshot`, or `logs` (process-filtered iOS syslog) step. The card must be answered in the board log for the lease's project, and the app registry must name the project and current task. The kit records the card ID in the resource action log. The iOS account path uses these verbs. Android has a narrower card-scoped path below.
 
 Under worker rule .24, use the signed-in app only as the approved target and follow the exact path named in the brief. Gate each step on successful readback of the preceding step. Verify the expected foreground before collecting an app screenshot. Stop if the entry is missing. Never launch the account app as a fallback after a failed install or precondition. Launch has no custom arguments or environment on this path. For `open-url --url URL`, the card's `asked` event must record the exact approved read-only navigation URL in `deviceTestReadOnlyUrl`. The kit passes it to the named app using CoreDevice. If that backend fails, stop the plan. Uninstall, clear-data, login, logout, and account writes are outside this approval.
 
@@ -64,8 +64,28 @@ The claim changes only after installed bundle, version and display name readback
 ## S21
 
 - `wake` uses a non-toggle wake key and dumpsys readback. `ensure-unlocked` tries Android's non-credential dismiss-keyguard command, then reads keyguard state. It never enters a passcode. A black screenshot may reflect `FLAG_SECURE`.
-- `install` always uses `adb install -r`. The candidate APK is pinned by SHA-256 and validated with Android SDK `aapt2` and `apksigner`. In-place upgrade checks installed APK signature and version code. It reads back package, label, build, signer and exact base-APK SHA-256. The scratch copy contains only the installed base APK. Play Protect, AirWatch or signing failure stops the run. No uninstall, clear-data, enrollment/policy changes or logged-in fallback launch. The protected TikTok IDs support only guarded in-place install through this CLI.
+- `install` always uses `adb install -r`. The candidate APK is pinned by SHA-256 and validated with Android SDK `aapt2` and `apksigner`. In-place upgrade checks installed APK signature and version code. It reads back package, label, build, signer and exact base-APK SHA-256. The scratch copy contains only the installed base APK. Play Protect, AirWatch or signing failure stops the run. No uninstall, clear-data, enrollment/policy changes or logged-in fallback launch. The protected TikTok IDs use the limited card-scoped operations below and guarded in-place installation where the device profile allows it.
 - `launch --activity .Activity` scopes the intent to the owned package. For test apps, repeated `--env` and `--arg` become JSON string extras `res_device_env` and `res_device_args`. The app must implement this contract. Read the returned foreground package when available and verify the exact intended page before taking app actions. `logs` uses exact PID-filtered logcat. `screenshot` uses `exec-out screencap`.
+
+### Android account-app diagnostics
+
+Put the following fields on the card's `asked` event. The answered card must belong to the lease project. Register the exact app to the current project and task before the approved operations.
+
+| Field | Value |
+| --- | --- |
+| `devices` | Array of exact res device IDs, for example `["s21"]`. |
+| `deviceTestPackage` | Exact target package, for example `"com.ss.android.ugc.trill"`. |
+| `deviceTestReadOnlyUrl` | One exact URL string or an array of exact URL strings. Each deep link must be approved as written, including query parameters. |
+| `deviceTestKeys` | Array of allowed keys from `["HOME","POWER"]`. Omit it when there is no key step. |
+
+- `open-url --url URL --approved-card CARD` opens the exact URL with a VIEW intent scoped to the approved package. It verifies the package reached the foreground. Use `--receipt FILE` to record the run start and target PID for subsequent logs.
+- `dumpsys --service activity|package|meminfo|audio|media.audio_flinger --out FILE --approved-card CARD` writes package diagnostics or audio lines associated with the selected package or its PIDs. An audio sample with `evidence: UNVERIFIED` did not contain matching lines.
+- `logs --seconds 1..60 --out FILE --approved-card CARD` captures logcat for the app's main PID starting at the device clock. Use `--tag TAG` for a single exact tag and `--since-receipt FILE` to include the approved navigation run, up to ten minutes later, while the original PID is still present.
+- `keyevent --key HOME|POWER --approved-card CARD` verifies the target app is running. HOME requires the app in the foreground and verifies it left the foreground. POWER requires the screen to be on and verifies it went off or started dozing. Check keyguard state separately when a test requires a locked screen. Stop at passcode or sign-in prompts.
+- Write fresh receipts and diagnostics under the current task directory. A failed step stops dependent actions. Confirm the app is on the exact approved test page before taking a key step.
+
+APK inspection uses Android build-tools 34 or newer and JDK 17, including the Homebrew OpenJDK 17 and shared VESDK SDK on the main mini. The APK manifest supplies the actual display label. The S21 profile maps the legacy Trill registry name to the verified label `TikTok`. When base APK metadata is unavailable, try the package-manager dumps and accept a label only when it is explicitly present. Installation still requires the original APK signer.
+
 - `volume` reports the active media route and its range. `--set N` rechecks the value. Speaker volume and Bluetooth or remote-submix captures can differ. Use the approved audio time window and the task's PCM policy.
 - `safe-state --snapshot FILE` captures the actual run baseline. `--restore FILE` restores known radio/volume values in dependency order and rereads after each change. The screen state is observed, since restoring sleep could hide a prompt. Treat inability to read a field as `UNVERIFIED`. Keep VAK's in-app toggles and the passive health job in their existing owners.
 

@@ -133,10 +133,15 @@ else if (tool === 'iproxy') {
       '</string><key>com.apple.developer.team-identifier</key><string>' + team + '</string></dict>'));
   }
 } else if (tool === 'aapt2') {
-  const v = fs.readFileSync(args.at(-1), 'utf8') === 'version-two' ? '2' : '1';
+  if (s.apkMetadataFailure) error('fixture badging unavailable');
+  const [contents, display = label] = fs.readFileSync(args.at(-1), 'utf8').split('|');
+  const v = contents === 'version-two' ? '2' : '1';
   out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");
-  out("application-label:'" + label + "'");
-} else if (tool === 'apksigner') { out('Signer #1 certificate SHA-256 digest: ' + 'ab'.repeat(32)); }
+  out("application-label:'" + display + "'");
+} else if (tool === 'apksigner') {
+  if (process.env.JAVA_HOME !== process.env.RES_ANDROID_JAVA_HOME || s.apkSignerFailure) error('fixture JDK or signer failure');
+  out('Signer #1 certificate SHA-256 digest: ' + 'ab'.repeat(32));
+}
 else if (tool === 'xcrun') {
   if (args[0] === 'xctrace') {
     if (args[1] === 'export') out('<trace><state fmt="' + (s.thermal || 'Nominal') + '"/></trace>');
@@ -200,7 +205,10 @@ else if (tool === 'xcrun') {
     if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
     if (args[3] !== '-r') error('must use in-place install');
     s.androidPresent = true; s.androidAPK = fs.readFileSync(args[4], 'utf8'); save(); out('Success');
-  } else if (action === 'pull') fs.writeFileSync(args[4], s.androidAPK);
+  } else if (action === 'pull') {
+    if (s.pullFailure) error('fixture base APK unavailable');
+    fs.writeFileSync(args[4], s.androidAPK);
+  }
   else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
   else if (words[0] === 'pm' && words[1] === 'list') { if (s.androidPresent) out('package:' + bundle); }
   else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/fixture/base.apk');
@@ -209,13 +217,34 @@ else if (tool === 'xcrun') {
     out(s.androidPID);
   } else if (words[0] === 'am') {
     s.androidPID = words[1] === 'force-stop' ? 0 : 330;
+    s.background = false;
     save();
     out('Status: ok');
+  } else if (words[0] === 'ps') {
+    out('  PID NAME');
+    if (s.androidPID) out(s.androidPID + ' ' + bundle);
+    if (s.androidService) out(s.androidService + ' ' + bundle + ':service');
+    out('999 unrelated.app');
+  } else if (words[0] === 'date') out(s.deviceClock ?? '1796310000.123456789');
+  else if (words[0] === 'logcat') out('fixture approved PID logcat');
+  else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
+    if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');
+    out('Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=2 minSdk=21\n    versionName=2.0\n    nonLocalizedLabel=' + label);
+  } else if (words[0] === 'input' && words[1] === 'keyevent' && /KEYCODE_(?:HOME|POWER)/.test(words[2])) {
+    if (words[2] === 'KEYCODE_HOME') s.background = true;
+    else { s.awake = false; s.locked = true; }
+    save();
   } else if (words[0] === 'input') { s.awake = true; save(); }
   else if (words[0] === 'wm') { s.locked = false; save(); }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
   else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
-  else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' + bundle + '/.FixtureActivity t1}');
+  else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
+  else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' +
+    (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
+  else if (words[1] === 'package') out('Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=2\n    versionName=2.0\n    label=' + label);
+  else if (words[1] === 'meminfo') out('fixture scoped meminfo for ' + words[3]);
+  else if (words[1] === 'audio') out('player uid/pid:10001/330 state:started\nplayer uid/pid:10002/999 unrelated');
+  else if (words[1] === 'media.audio_flinger') out('Type Id Active Client Session Port Id S Flags\n  7 yes 330 81 active-track\n  F1 S 8 yes 999 82 unrelated-track');
   else if (words[1] === 'battery') out('  temperature: ' + s.temperature);
   else if (words[0] === 'settings') {
     const map = { airplane_mode_on: 'airplane', wifi_on: 'wifi', bluetooth_on: 'bluetooth' };
@@ -232,6 +261,16 @@ else if (tool === 'xcrun') {
   for (const tool of ['xcrun', 'adb', 'pymobiledevice3', 'ideviceinfo', 'sips', 'aapt2', 'apksigner', 'codesign', 'iproxy']) {
     fs.symlinkSync('fixture', path.join(bin, tool));
   }
+
+  env.ANDROID_SDK_ROOT = path.join(dir, 'sdk');
+  const tools = path.join(env.ANDROID_SDK_ROOT, 'build-tools', '34.0.0');
+  fs.mkdirSync(tools, { recursive: true });
+  for (const tool of ['aapt2', 'apksigner']) fs.symlinkSync(path.join(bin, tool), path.join(tools, tool));
+  env.RES_ANDROID_JAVA_HOME = path.join(dir, 'jdk');
+  env.JAVA_HOME = path.join(dir, 'wrong-jdk');
+  fs.mkdirSync(path.join(env.RES_ANDROID_JAVA_HOME, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(env.RES_ANDROID_JAVA_HOME, 'release'), 'JAVA_VERSION="17.0.1"\n');
+  fs.symlinkSync(process.execPath, path.join(env.RES_ANDROID_JAVA_HOME, 'bin', 'java'));
 
   blocked('DEVICE_FORBIDDEN', 'info', 'iphone15pm');
   blocked('LEASE_REQUIRED', 'info', 's21');
@@ -508,6 +547,90 @@ else if (tool === 'xcrun') {
   register('s21', project, '2.0/2');
   blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...approval('C-fixture-approved'));
   assert.equal(pass('install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest()).version, '2.0/2');
+
+  const accountCard = 'C-fixture-android';
+  const androidScopes = { deviceTestPackage: env.FIXTURE_BUNDLE, devices: ['s21'],
+    deviceTestReadOnlyUrl: [readOnlyUrl, 'fixture://view/second-page?a=1&b=2'],
+    deviceTestKeys: ['HOME', 'POWER'] };
+  const addCard = (id, scope) => fs.appendFileSync(cards,
+    [card(id, 'asked', project, scope), card(id, 'answered')].map(row => JSON.stringify(row)).join('\n') + '\n');
+  addCard(accountCard, androidScopes);
+  addCard('C-fixture-android-single', { ...androidScopes, deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['HOME'] });
+  addCard('C-fixture-android-other-package', { ...androidScopes, deviceTestPackage: 'com.example.other' });
+  addCard('C-fixture-android-other-device', { ...androidScopes, devices: ['iphone11'] });
+  env.FIXTURE_NAME = 'TikTok (trill inhouse, user account)';
+  register('s21', project, '2.0 (2)');
+  env.FIXTURE_NAME = accountName;
+  const androidApproved = [...androidAccount, ...approval(accountCard)];
+  const secondUrl = androidScopes.deviceTestReadOnlyUrl[1];
+  const androidRun = path.join(dir, 'open-android.json');
+  const androidEvidence = name => path.join(dir, name + '.log');
+  const noDeviceCalls = calls().length;
+  blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, '--url', readOnlyUrl);
+  blocked('PROTECTED_APP', 'open-url', 's21', ...androidApproved, '--url', secondUrl + 'x');
+  blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'), '--url', readOnlyUrl);
+  blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-device'), '--url', readOnlyUrl);
+  blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved);
+  blocked('PROTECTED_APP', 'terminate', 's21', ...androidAccount);
+  blocked('USAGE', 'dumpsys', 's21', ...androidApproved, '--service', 'settings', '--out', androidEvidence('bad-service'));
+  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidApproved, '--key', 'BACK');
+  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'POWER');
+  blocked('PROTECTED_APP', 'logs', 's21', ...androidAccount, '--out', androidEvidence('unapproved-log'));
+  blocked('USAGE', 'logs', 's21', ...androidApproved, '--tag', '*:V', '--out', androidEvidence('bad-tag'));
+  assert.equal(calls().length, noDeviceCalls);
+
+  update({ apkSignerFailure: true });
+  assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
+  update({ apkSignerFailure: false, pullFailure: true });
+  assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
+  update({ cmdDumpFailure: true });
+  assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
+  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest());
+  update({ pullFailure: false, cmdDumpFailure: false });
+  assert.equal(pass('open-url', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--url', readOnlyUrl).foreground, true);
+  assert.equal(pass('open-url', 's21', ...androidApproved, '--url', secondUrl, '--receipt', androidRun).foreground, true);
+  assert.ok(calls().some(row => row.tool === 'adb'
+    && row.args.at(-1).includes("'android.intent.action.VIEW' '-d' '" + secondUrl + "' '-p' '" + env.FIXTURE_BUNDLE + "'")));
+  for (const service of ['activity', 'package', 'meminfo', 'audio', 'media.audio_flinger']) {
+    assert.equal(pass('dumpsys', 's21', ...androidApproved, '--service', service, '--out', androidEvidence(service)).service, service);
+  }
+  assert.match(fs.readFileSync(androidEvidence('audio'), 'utf8'), /state:started/);
+  assert.match(fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /active-track/);
+  assert.doesNotMatch(fs.readFileSync(androidEvidence('audio'), 'utf8') + fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /unrelated/);
+  assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'HOME').foreground, false);
+  update({ awake: true, locked: false });
+  assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'POWER').screen, 'off-or-dozing');
+  blocked('KEYEVENT_UNVERIFIED', 'keyevent', 's21', ...androidApproved, '--key', 'POWER');
+  const t430Log = androidEvidence('t430');
+  assert.equal(pass('logs', 's21', ...androidApproved, '--since-receipt', androidRun, '--tag', 'PageAudio',
+    '--seconds', '1', '--out', t430Log).pid, 330);
+  assert.match(fs.readFileSync(t430Log, 'utf8'), /fixture approved PID logcat/);
+  assert.ok(calls().some(row => row.tool === 'adb'
+    && row.args.at(-1).includes("'logcat' '--pid=330' '-T' '1796310000.123456789' '-v' 'threadtime' '*:S' 'PageAudio:V'")));
+  update({ deviceClock: '1796310601.123456789' });
+  blocked('LOG_WINDOW_UNVERIFIED', 'logs', 's21', ...androidApproved, '--since-receipt', androidRun, '--out', androidEvidence('old-run'));
+
+  const androidSwapName = 'TikTok Q2';
+  const androidLoan = path.join(dir, 'loan.apk');
+  fs.writeFileSync(androidLoan, 'version-two|' + androidSwapName);
+  const androidLoanSHA = sha256(fs.readFileSync(androidLoan));
+  env.FIXTURE_NAME = 'TikTok (trill inhouse, user account)';
+  register('s21', 'previous-owner', '2.0 (2)', 'previous-android-task');
+  env.FIXTURE_NAME = accountName;
+  update({ androidPID: 0, androidService: 444 });
+  const androidPrepared = spawnSync(res, ['device-app', 'claim', '--device', 's21', '--bundle', env.FIXTURE_BUNDLE,
+    ...context, '--name', androidSwapName, '--version', '2.0/2', '--transfer-approved-by', 'previous-owner',
+    '--reason', 'Android fixture loan', '--prepare-replacement', androidLoanSHA], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(androidPrepared.status, 0, androidPrepared.stderr);
+  const androidSwap = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName, ...approval(accountCard),
+    '--artifact', androidLoan, '--sha256', androidLoanSHA, '--replace-approved-by', 'previous-owner'];
+  blocked('APP_RUNNING', 'install', 's21', ...androidSwap);
+  update({ androidService: 0 });
+  assert.equal(pass('install', 's21', ...androidSwap).name, androidSwapName);
+  const androidRestored = pass('install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest(),
+    '--restore-for', 'previous-owner');
+  assert.equal(androidRestored.name, accountName);
+  assert.equal(androidRestored.replacement.task, 'previous-android-task');
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },

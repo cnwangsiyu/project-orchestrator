@@ -139,20 +139,56 @@ xcrun xctrace record --template 'Activity Monitor' --device "$1" --all-processes
 xcrun xctrace export --input "$d/thermal.trace" --xpath '/trace-toc/run/data/table[@schema="device-thermal-state-intervals"]'
 `;
 const inspectApk = `
-set -e
-sdk="$ANDROID_SDK_ROOT"
-[ -n "$sdk" ] || sdk="$ANDROID_HOME"
-[ -n "$sdk" ] || sdk="$HOME/Library/Android/sdk"
-find_tool() {
-  command -v "$1" || find "$sdk/build-tools" -type f -name "$1" | sort -r | head -n 1
+sdk_tools() {
+  for sdk in "\${ANDROID_SDK_ROOT:-}" "\${ANDROID_HOME:-}" "$HOME/.vesdk-dev/android-sdk" "$HOME/Library/Android/sdk"; do
+    [ -n "$sdk" ] || continue
+    for tools in "$sdk"/build-tools/*; do
+      major=\${tools##*/}
+      major=\${major%%.*}
+      case "$major" in ''|*[!0-9]*) continue ;; esac
+      if [ "$major" -ge 34 ] && [ -x "$tools/aapt2" ] && [ -x "$tools/apksigner" ]; then
+        printf '%s\\n' "$tools"
+        return
+      fi
+    done
+  done
+  return 1
 }
-aapt=$(find_tool aapt2)
-apksigner=$(find_tool apksigner)
-test -x "$aapt" && test -x "$apksigner"
-"$aapt" dump badging "$1"
-certs=$("$apksigner" verify --print-certs "$1")
-printf '%s\n' "$certs" | awk '/certificate SHA-256 digest:/ { print }'
+jdk17() {
+  for jdk in "\${RES_ANDROID_JAVA_HOME:-}" /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    /usr/local/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+    "$( /usr/libexec/java_home -v 17 2>/dev/null || true )"; do
+    if [ -n "$jdk" ] && [ -x "$jdk/bin/java" ] && grep -Eq '^JAVA_VERSION="17([."]|$)' "$jdk/release"; then
+      printf '%s\\n' "$jdk"
+      return
+    fi
+  done
+  return 1
+}
+mode=\${2:-strict}
+tools=$(sdk_tools) || { [ "$mode" = installed ] && exit 0; exit 1; }
+"$tools/aapt2" dump badging "$1" || [ "$mode" = installed ] || exit 1
+JAVA_HOME=$(jdk17) || { [ "$mode" = installed ] && exit 0; exit 1; }
+export JAVA_HOME
+certs=$("$tools/apksigner" verify --print-certs "$1") || { [ "$mode" = installed ] && exit 0; exit 1; }
+printf '%s\\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print }'
 `;
+
+export function androidPackageDump(output, bundle) {
+  const lines = output.split(/\r?\n/);
+  const begin = lines.findIndex(line => line.trim().startsWith('Package [' + bundle + '] ('));
+  if (begin < 0) throw Error('package dump did not identify the installed package');
+  const prefix = lines[begin].match(/^\s*/)[0].length;
+  const end = lines.findIndex((line, index) => index > begin && line.trim() && line.match(/^\s*/)[0].length <= prefix);
+  const details = lines.slice(begin + 1, end < 0 ? undefined : end).join('\n');
+  const code = details.match(/^\s*versionCode=(\d+)(?:\s|$)/m)?.[1];
+  const version = details.match(/^\s*versionName=(\S+)[ \t]*$/m)?.[1];
+  const name = details.match(/^[ \t]*(?:nonLocalizedLabel|application-label|applicationLabel|label)=([^\r\n]+)$/m)?.[1].trim();
+  if (!code || !version || version === 'null' || !name || /^(?:null|0x[0-9a-f]+)$/i.test(name)) {
+    throw Error('package dump has no verifiable installed label and version');
+  }
+  return { bundle, name, version: version + '/' + code, code };
+}
 
 export function platform(profile, target, invoke) {
   const ios = profile.platform === 'ios';
@@ -180,18 +216,34 @@ export function platform(profile, target, invoke) {
       const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
       const base = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+\/base[.]apk)$/)?.[1]).filter(Boolean);
       if (base.length !== 1) throw Error('installed base APK path could not be verified');
-      const output = await execute('sh', ['-c', `
+      let output = '';
+      let metadata;
+      try {
+        output = await execute('sh', ['-c', `
 set -e
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 adb -s "$1" pull "$2" "$d/base.apk" >&2
-set -- "$d/base.apk"
+set -- "$d/base.apk" installed
 shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
-` + inspectApk, 'inspect-installed', target, base[0]],
- 'installed APK metadata', { timeout: 90_000, retry: true });
-      const meta = apkMetadata(output);
-      if (meta.bundle !== bundle) throw Error('installed APK identity mismatch');
-      return meta;
+` + inspectApk, 'inspect-installed', target, base[0]], 'installed APK metadata', { timeout: 90_000, retry: true });
+        try { metadata = androidPackage(output); } catch { /* Try the package manager's metadata. */ }
+      } catch (error) {
+        if (error.kind !== 'COMMAND_FAILED') throw error;
+      }
+      if (!metadata) {
+        for (const args of [['cmd', 'package', 'dump', bundle], ['dumpsys', 'package', bundle]]) {
+          try {
+            metadata = androidPackageDump(await shell(args, 'Android package metadata'), bundle);
+            break;
+          } catch (error) {
+            if (error.kind && error.kind !== 'COMMAND_FAILED') throw error;
+          }
+        }
+        if (!metadata) throw Error('installed package label and version could not be verified');
+      }
+      if (metadata.bundle !== bundle) throw Error('installed APK identity mismatch');
+      return { ...metadata, ...apkProvenance(output) };
     }
     if (legacy) {
       const output = requireResult(await pmd(['apps', 'list', '--type', 'User'], { retry: true }), 'iOS app inventory');
@@ -351,9 +403,16 @@ function appMetadata(bundle, name, short, build, url) {
   return { bundle, name, version: String(short) + '/' + String(build), url };
 }
 
+function apkProvenance(output) {
+  return {
+    signers: [...output.matchAll(/^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-f]{64})/gim)]
+      .map(row => row[1].toLowerCase()).sort(),
+    sha256: output.match(/^base-apk-sha256: ([a-f0-9]{64})$/m)?.[1],
+  };
+}
+
 function apkMetadata(output) {
-  const signers = [...output.matchAll(/certificate SHA-256 digest:\s*([0-9a-f]{64})/gi)].map(row => row[1].toLowerCase()).sort();
-  if (!signers.length) throw Error('APK signer fingerprint missing');
-  return { ...androidPackage(output), signers,
-    sha256: output.match(/^base-apk-sha256: ([a-f0-9]{64})$/m)?.[1] };
+  const provenance = apkProvenance(output);
+  if (!provenance.signers.length) throw Error('APK signer fingerprint missing');
+  return { ...androidPackage(output), ...provenance };
 }

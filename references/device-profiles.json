@@ -54,6 +54,10 @@
       "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot", "security-policy-change"],
       "protectedApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically", "com.zhiliaoapp.musically.ep", "com.airwatch.androidagent"],
       "inPlaceOnlyApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically"],
+      "accountBundleNames": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically", "com.zhiliaoapp.musically.ep"],
+      "appRegistryNameAliases": {
+        "com.ss.android.ugc.trill": { "TikTok (trill inhouse, user account)": "TikTok" }
+      },
       "quirks": ["Install only with adb install -r. Play Protect or AirWatch refusal requires stopping, preserving the app and reporting the exact blocker.", "Use the measured baseline. Media speaker setting and active routed volume are separate.", "A black capture can be FLAG_SECURE. Do not infer screen off from a screenshot."],
       "sources": ["inputs/lynx.md §§9–11", "inputs/webview.md §§2,8,12–15", "inputs/vak.md", "s21 resource notes", "VAK W1191/W1250 and s21-health"]
     },

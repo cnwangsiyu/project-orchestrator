@@ -89,14 +89,14 @@ if (action === 'check') {
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason };
     } else if (finishValue) {
-      const expected = JSON.parse(finishValue);
+      const { expected, previousName } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(expected)) {
         fail('replacement registry changed before readback could be committed');
       }
       const loan = old.replacement;
       if (loan.phase === 'pending' && loan.project === caller && loan.task === task
         && loan.name === name && loan.version === version) {
-        replacement = { phase: 'active', owner: old.project, task: old.task, name: old.name,
+        replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason };
       } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name)) {
         fail('replacement readback does not match the recorded transfer');
