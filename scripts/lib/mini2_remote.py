@@ -266,7 +266,7 @@ def describe_survivors(rows):
     return described
 
 
-def settle(ownership, timeout=5, survivor_timeout=60):
+def settle(ownership, timeout=5, survivor_timeout=60, stop_owned=None):
     """Wait for exiting owned children. Extend only when a survivor is observed."""
     started=time.monotonic()
     recorded={}
@@ -281,6 +281,7 @@ def settle(ownership, timeout=5, survivor_timeout=60):
             if not same_process(row,live): return {**remaining, pid:row}, True
             remaining[pid]=live
         recorded.update(remaining)
+        if stop_owned is not None: stop_owned(remaining.values())
         empty=empty+1 if not remaining else 0
         left=started+(survivor_timeout if recorded else timeout)-time.monotonic()
         if empty >= 2 or left <= 0: return remaining, False
@@ -290,8 +291,25 @@ def settle(ownership, timeout=5, survivor_timeout=60):
 def signal_owned(row, sig):
     current = identity(row["pid"])
     if current is None: return
-    if current != row: raise RuntimeError("process identity changed; retained")
-    os.kill(row["pid"], sig)
+    if not same_process(row, current) or current["uid"] != row["uid"]:
+        raise RuntimeError("process identity changed; retained")
+    try: os.kill(row["pid"], sig)
+    except ProcessLookupError: pass
+
+
+def stop_recorded_children(rows, tracked, signals, stopped):
+    for row in rows:
+        version = row["version"]
+        previous = signals.get(version)
+        now = time.monotonic()
+        if previous is not None and (previous[0] == signal.SIGKILL or now - previous[1] < 2):
+            continue
+        sig = signal.SIGTERM if previous is None else signal.SIGKILL
+        tracked[row["pid"]] = row
+        label = describe_survivors([row])[0]["comm"]
+        signal_owned(row, sig)
+        signals[version] = (sig, now)
+        stopped.append(dict(pid=row["pid"], comm=label, signal=sig.name))
 
 
 def location(run_id):
@@ -595,8 +613,19 @@ def execute_owned(data):
             time.sleep(0.2)
         try: code = child.wait(timeout=5)
         except subprocess.TimeoutExpired: code = 124; failure = "command-still-live"
-    # Never kill new unrelated processes. Conservatively retain on uncertainty.
-    remaining, changed = settle(ownership)
+    # Include descendants that changed groups, provided original-parent
+    # attribution proves the run owns them. Open-file evidence alone never
+    # authorizes signaling a process.
+    stopped = []
+    signals = {}
+    def stop_owned(rows):
+        nonlocal failure
+        if failure == "process-identity-changed": return
+        try: stop_recorded_children(rows, tracked, signals, stopped)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            failure = "process-identity-changed"
+
+    remaining, changed = settle(ownership, stop_owned=stop_owned)
     if changed: failure = "process-identity-changed"
     elif remaining and not failure: failure = "new-surviving-processes"
     atomic(run/"tracked.json", list(tracked.values()))
@@ -604,7 +633,7 @@ def execute_owned(data):
     receipt = dict(runId=data["runId"], boot=boot, exit=124 if timed_out else 143 if cancelled else code,
                    wallSec=time.monotonic()-start, cleanupReady=not failure, failure=failure,
                    cancelled=cancelled, timedOut=timed_out, samples=samples, evidenceErrors=errors,
-                   remaining=describe_survivors(remaining.values()),
+                   remaining=describe_survivors(remaining.values()), stopped=stopped,
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
     if build_settings:
@@ -681,7 +710,53 @@ def remove_owned_scratch(run, name):
         os.close(parent)
 
 
-def clean(data, reconciled=False):
+class CleanupUnproved(RuntimeError):
+    pass
+
+
+def open_file_probe(run, deadline):
+    for name in SCRATCH:
+        folder = run/name
+        if folder.is_symlink(): raise RuntimeError("owned scratch replaced")
+        if not folder.exists(): continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: return dict(status="probe-timeout", holders=[])
+        try:
+            opened = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", str(folder), "-Fpc"],
+                                    capture_output=True, text=True, errors="replace", timeout=min(15, remaining))
+        except subprocess.TimeoutExpired:
+            return dict(status="probe-timeout", holders=[])
+        if opened.returncode == 1 and not opened.stdout and not opened.stderr: continue
+        holders = {}
+        pid = None
+        for line in opened.stdout.splitlines():
+            if re.fullmatch(r"p[0-9]+", line):
+                pid = int(line[1:])
+                holders[pid] = None
+            elif line.startswith("c") and pid is not None:
+                holders[pid] = line[1:]
+        return dict(status="open-files" if holders and not opened.stderr else "probe-inconclusive",
+                    holders=[dict(pid=pid, comm=comm) for pid, comm in holders.items()])
+    return dict(status="clear", holders=[])
+
+
+def prove_no_open_files(run, attempts, retry):
+    deadline = time.monotonic() + 30
+    phase = "clean" if retry else "reconcile"
+    for delay in ((0, 0.5, 1, 2) if retry else (0,)):
+        if delay: time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        probe = open_file_probe(run, deadline)
+        if attempts is not None: attempts.append(dict(phase=phase, **probe))
+        if probe["status"] == "clear": return
+        if time.monotonic() >= deadline: break
+    raise CleanupUnproved("open-file attribution not empty")
+
+
+def clean(data):
+    print(json.dumps(clean_owned(data)))
+
+
+def clean_owned(data, *, reconciled=False, attempts=None):
     run = location(data["runId"])
     if not run.exists(): raise RuntimeError("run evidence missing")
     if (run/"work").is_symlink(): raise RuntimeError("workspace was replaced")
@@ -696,28 +771,23 @@ def clean(data, reconciled=False):
             remove_owned_scratch(run,name)
         for name in intent["uploads"]: (run/name).unlink(missing_ok=True)
         receipt=dict(runId=data["runId"], clean=True, at=time.time(), neverLaunched=True)
-        atomic(run/"clean.json",receipt); print(json.dumps(receipt)); return
+        atomic(run/"clean.json",receipt); return receipt
     receipt = json.loads((run/"receipt.json").read_text())
-    if not receipt["cleanupReady"] and not reconciled: raise RuntimeError("retained: cleanup unproved")
+    if not receipt["cleanupReady"] and not reconciled: raise CleanupUnproved("retained: cleanup unproved")
     baseline = json.loads((run/"baseline.json").read_text())
     if baseline["boot"] != command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]):
         raise RuntimeError("boot changed; reconciliation required")
     for row in json.loads((run/"tracked.json").read_text()):
-        current=identity(row["pid"])
+        current=stable_identity(row["pid"])
         if current and current["start"] == row["start"]:
-            raise RuntimeError("recorded process is present; retained")
-    # The supervisor's SSH ancestry and this control operation can change. Check
-    # exact workspace open files, plus every process recorded during execution.
-    # The guard's own receipt/lock files stay open during reconciliation.
-    # Check every writable scratch tree, excluding those evidence files.
-    for name in SCRATCH:
-        folder=run/name
-        if not folder.exists(): continue
-        opened = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", str(folder), "-Fpn"],
-                                capture_output=True, text=True, timeout=15)
-        if opened.returncode != 1 or opened.stdout or opened.stderr:
-            raise RuntimeError("open-file attribution not empty")
+            if attempts is not None:
+                label = describe_survivors([row])[0]["comm"]
+                attempts.append(dict(phase="reconcile" if reconciled else "clean",
+                                     status="recorded-process", holders=[dict(pid=row["pid"], comm=label)]))
+            raise CleanupUnproved("recorded process is present; retained")
+    # Scan every writable scratch tree, excluding the guard and evidence files.
     if data.get("artifactsVerified") is not True: raise RuntimeError("artifact retention not confirmed")
+    prove_no_open_files(run, attempts, retry=attempts is not None and not reconciled)
     for name in SCRATCH:
         file = run/name
         if file.is_symlink(): raise RuntimeError("owned scratch replaced")
@@ -725,9 +795,42 @@ def clean(data, reconciled=False):
     for name in json.loads((run/"intent.json").read_text())["uploads"]:
         (run/name).unlink()
     result=dict(runId=data["runId"], clean=True, at=time.time())
-    if data.get("automatic") is True: result["autoReconciled"]=True
+    if reconciled and data.get("automatic") is True: result["autoReconciled"]=True
+    if attempts is not None: result["attempts"] = attempts
     atomic(run/"clean.json", result)
-    print(json.dumps(result))
+    return result
+
+
+def finish(data):
+    if data.get("artifactsVerified") is not True:
+        raise RuntimeError("artifact retention not confirmed")
+    run = location(data["runId"])
+    intent = json.loads((run/"intent.json").read_text())
+    with execution_guard(run, intent.get("dynamic", False)):
+        done = run/"clean.json"
+        if done.exists():
+            print(json.dumps(clean_receipt(done, data["runId"])))
+            return
+        attempts = []
+        try:
+            result = clean_owned(data, attempts=attempts)
+        except CleanupUnproved as error:
+            attempts.append(dict(phase="clean", status=str(error)))
+            attempts.append(dict(phase="reconcile", status="started"))
+            try:
+                result = reconcile_owned({**data, "automatic": True}, inline=True, attempts=attempts)
+            except RuntimeError as error:
+                attempts.append(dict(phase="reconcile", status=str(error)))
+                result = dict(runId=data["runId"], clean=False, attempts=attempts)
+                atomic(run/"cleanup-attempts.json", result)
+        print(json.dumps(result))
+
+
+def clean_receipt(file, run_id):
+    receipt = json.loads(file.read_text())
+    if receipt.get("runId") != run_id or receipt.get("clean") is not True:
+        raise RuntimeError("invalid cleanup receipt")
+    return receipt
 
 
 def reconciliation_baseline(run):
@@ -773,18 +876,21 @@ def reconcile(data):
         require_survivor_absence(run,data["runId"])
     with execution_guard(run,intent.get("dynamic",False)):
         if not data.get("inspect") and done.exists():
-            receipt=json.loads(done.read_text())
-            if receipt.get("runId") != data["runId"] or receipt.get("clean") is not True:
-                raise RuntimeError("invalid cleanup receipt")
-            print(json.dumps(receipt)); return
-        reconcile_owned(data)
+            print(json.dumps(clean_receipt(done,data["runId"]))); return
+        print(json.dumps(reconcile_owned(data)))
 
 
-def reconcile_owned(data):
+def reconcile_owned(data, *, inline=False, attempts=None):
     run=location(data["runId"])
     baseline=reconciliation_baseline(run)
     automatic=data.get("automatic") is True
-    if automatic: require_survivor_absence(run,data["runId"])
+    if automatic:
+        receipt = json.loads((run/"receipt.json").read_text())
+        # Inline recovery of an otherwise healthy run can start with an open
+        # file. When execution itself reported a failure, keep the watchdog's
+        # survivor and PID reuse checks.
+        if not inline or not receipt["cleanupReady"]:
+            require_survivor_absence(run,data["runId"])
     current=processes()
     if (run/"ownership.json").exists():
         ownership={int(version):owned for version,owned in json.loads((run/"ownership.json").read_text()).items()}
@@ -810,7 +916,7 @@ def reconcile_owned(data):
             info=BSDInfo()
             if lib.proc_pidinfo(pid,3,0,ctypes.byref(info),ctypes.sizeof(info)) == ctypes.sizeof(info):
                 labels[pid]=dict(name=info.name.decode(errors="replace"),comm=info.comm.decode(errors="replace"),status=info.status)
-        print(json.dumps(dict(remaining=list(remaining.values()),labels=labels,receipt=json.loads((run/"receipt.json").read_text())))); return
+        return dict(remaining=list(remaining.values()),labels=labels,receipt=json.loads((run/"receipt.json").read_text()))
     if remaining: raise RuntimeError("unaccounted processes remain; retained")
     if automatic:
         captured=baseline.get("capturedAtUsec")
@@ -824,13 +930,13 @@ def reconcile_owned(data):
     # that case is handled separately by clean, never by this reconciliation.
     if not (run/"tracked.json").exists():
         raise RuntimeError("tracked process record missing; retained")
-    clean(data,reconciled=True)
+    return clean_owned(data, reconciled=True, attempts=attempts)
 
 
 if __name__ == "__main__":
     operation, data = sys.argv[1], json.loads(sys.argv[2])
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "reconcile"):
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

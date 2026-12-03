@@ -270,8 +270,10 @@ export async function main(argv) {
       await operation('fetch', { runId, file: 'work/' + artifact.path }, { outputFile: file, strictOutput: false });
       if (fs.statSync(file).size !== artifact.size || digest(file) !== artifact.sha256) throw Error('artifact identity mismatch');
     }
-    const receipt = JSON.parse(await operation('clean', { runId, artifactsVerified: true }));
-    if (receipt.runId !== runId || receipt.clean !== true) throw Error('cleanup receipt mismatch');
+    const receipt = JSON.parse(await operation('finish', { runId, artifactsVerified: true }));
+    if (receipt.runId !== runId || typeof receipt.clean !== 'boolean') throw Error('cleanup receipt mismatch');
+    evidence.cleanup = receipt;
+    if (!receipt.clean) throw Error('retained: cleanup unproved after reconciliation');
     write(path.join(opts.out, 'clean.json'), { ...receipt, generation: lease.generation });
     await ctl(['return', lease.slot, '--by', opts.by, '--receipt', path.join(opts.out, 'clean.json')]);
     clean = true;

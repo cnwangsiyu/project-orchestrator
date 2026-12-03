@@ -254,6 +254,60 @@ class RemoteTests(unittest.TestCase):
             self.assertEqual(len(lsof.call_args_list),len(m.SCRATCH))
             self.assertFalse(any((run/name).exists() for name in m.SCRATCH))
 
+    def test_finish_retries_open_files_and_reconciles_once_after_exhaustion(self):
+        for busy_count, expected_clean in ((1, True), (4, True), (5, False)):
+            with self.subTest(busy_count=busy_count), tempfile.TemporaryDirectory() as temp, \
+                 patch.object(m, "ROOT", Path(temp)/"runner"):
+                run, _, data = self.retained_run()
+                m.atomic(run/"receipt.json", dict(runId=run.name, cleanupReady=True))
+                busy = subprocess.CompletedProcess([], 0, "p42\ncfixture-helper\n", "")
+                clear = subprocess.CompletedProcess([], 1, "", "")
+                with patch.object(m, "command", return_value="fixture"), \
+                     patch.object(m, "processes", return_value={}), \
+                     patch.object(subprocess, "run", side_effect=[busy]*busy_count+[clear]), \
+                     patch.object(m.time, "sleep") as sleep, patch.object(m.os, "kill") as kill, \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    m.finish(data)
+                receipt = json.loads(output.getvalue())
+                evidence = "clean.json" if expected_clean else "cleanup-attempts.json"
+                self.assertEqual(receipt, json.loads((run/evidence).read_text()))
+                self.assertEqual(receipt["clean"], expected_clean)
+                self.assertEqual((run/"work").exists(), not expected_clean)
+                self.assertEqual((run/"clean.json").exists(), expected_clean)
+                self.assertGreater(sleep.call_count, 0)
+                probes = [attempt for attempt in receipt["attempts"] if attempt["status"] == "open-files"]
+                self.assertEqual(len(probes), busy_count)
+                self.assertTrue(all(probe["holders"] == [{"pid": 42, "comm": "fixture-helper"}]
+                                    for probe in probes))
+                self.assertEqual(any(attempt["phase"] == "reconcile" for attempt in receipt["attempts"]),
+                                 busy_count >= 4)
+                self.assertEqual(receipt.get("autoReconciled", False), busy_count == 4)
+                kill.assert_not_called()
+
+    def test_finish_refuses_unverified_artifacts_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, "ROOT", Path(temp)/"runner"):
+            run, _, data = self.retained_run()
+            with patch.object(m, "execution_guard") as guard, patch.object(m, "reconcile_owned") as reconcile:
+                with self.assertRaisesRegex(RuntimeError, "artifact retention not confirmed"):
+                    m.finish({**data, "artifactsVerified": False})
+            guard.assert_not_called()
+            reconcile.assert_not_called()
+            self.assertTrue((run/"work").exists())
+            self.assertFalse((run/"clean.json").exists())
+
+    def test_finish_reconciles_when_a_recorded_survivor_exits(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, "ROOT", Path(temp)/"runner"):
+            run, _, data = self.retained_run()
+            with patch.object(m, "command", return_value="fixture"), \
+                 patch.object(m, "processes", return_value={}), \
+                 patch.object(m, "stable_identity", return_value=None), \
+                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                m.finish(data)
+            receipt = json.loads(output.getvalue())
+            self.assertTrue(receipt["clean"])
+            self.assertTrue(receipt["autoReconciled"])
+
     def test_device_facts_require_pinned_sdk(self):
         versions = {
             "cmake": "cmake version 4.4.5", "ninja": "1.13.2", "ccache": "ccache version 4.14.3",
@@ -359,6 +413,34 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
         with patch.object(m,"identity",return_value={**row,"comm":"fixture"}) as identity:
             self.assertEqual(m.describe_survivors([row]),[{**row,"comm":"fixture"}])
             identity.assert_called_once_with(42,include_comm=True)
+
+    def test_post_exit_signals_only_attributed_children_by_recorded_identity(self):
+        owned = dict(pid=42, ppid=1, pgid=42, uid=1, start=[10,22], version=42, originalParentVersion=10)
+        unrelated = {**owned, "pid": 90, "version": 90, "originalParentVersion": 1}
+        rows = {42: owned, 90: unrelated}
+        tracked, signals, stopped = {}, {}, []
+        def stop(children):
+            m.stop_recorded_children(children, tracked, signals, stopped)
+
+        clock = [0]
+        delivered = []
+        def send(row, sig):
+            self.assertEqual(tracked[row["pid"]], row)
+            delivered.append((row["pid"], sig))
+            if sig == signal.SIGKILL: rows.pop(row["pid"])
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(m, "processes", side_effect=lambda: dict(rows)), \
+             patch.object(m, "stable_identity", side_effect=rows.get), \
+             patch.object(m, "identity", return_value={**owned, "comm": "fixture-helper"}), \
+             patch.object(m, "signal_owned", side_effect=send), \
+             patch.object(m.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(m.time, "sleep", side_effect=sleep):
+            self.assertEqual(m.settle({10: True, 1: False}, stop_owned=stop), ({}, False))
+        self.assertEqual(delivered, [(42, signal.SIGTERM), (42, signal.SIGKILL)])
+        self.assertEqual(stopped, [dict(pid=42, comm="fixture-helper", signal=sig.name)
+                                   for _, sig in delivered])
 
     def retained_run(self):
         row=dict(pid=42,ppid=1,pgid=42,uid=os.getuid(),start=[10,22],version=42,originalParentVersion=10)
