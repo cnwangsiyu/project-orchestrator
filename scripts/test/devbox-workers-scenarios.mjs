@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, workerBatch } from '../devbox-run.mjs';
+
+const prefix = ['--task', 'fixture', '--repo', '.', '--units-file', 'units', '--workers', '2',
+  '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'];
+assert.equal(parseArgs([...prefix, '--', 'test {units}']).workers, 2);
+assert.equal(parseArgs([...prefix, '--shards', '2', '--', 'test {units}']).shards, 2);
+assert.throws(() => parseArgs([...prefix, '--disk-gib', '', '--', 'test {units}']), /weight/);
+const units = ['short', 'medium', 'long', 'tail'];
+const timings = Object.fromEntries(units.map((unit, index) => [unit, { durationSec: [2, 4, 6, 2][index] }]));
+const options = { workers: 2, timeout: 2, targetSeconds: 12 };
+assert.deepEqual(workerBatch(options, units, timings, 3).critical, [14, 8]);
+assert.equal(workerBatch(options, units, {}, 3).estimate, 'missing-unit-timing');
+assert.deepEqual(workerBatch(options, units, {}, 3).critical, [120]);
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-workers-'));
+const res = fileURLToPath(new URL('../res/res', import.meta.url));
+const env = { ...process.env, RES_DIR: root, RULES_SHARED: root, RES_TEST_POOL_FAST_POLL: '1' };
+const [alpha, beta] = ['192.0.2.10', '192.0.2.11'];
+const file = path.join(root, 'batch.json');
+const python = fileURLToPath(new URL('fixtures/test_devbox_unit_workers.py', import.meta.url));
+function fixtureCapacity(load) {
+  for (const host of [alpha, beta]) {
+    fs.writeFileSync(path.join(root, 'devbox-metrics', host + '.json'), JSON.stringify({
+      at: Date.now()/1000, cores: 8, load5: load, memAvailableGiB: 64, freeGiB: 1000,
+      io_some_avg60: 0, io_full_avg10: 0,
+    }));
+  }
+}
+function admission(by, batch = true) {
+  return ['wait-pool', 'devbox-cn', '--by', by, '--project', 'fixture', '--task', 'fixture',
+    '--for', 'batch placement fixture', '--pid', String(process.pid), '--timeout', '0',
+    '--need', 'node', '--cores', '2', '--mem-gib', '2', '--disk-gib', '1',
+    ...(batch ? ['--batch-file', file] : [])];
+}
+function result(out) {
+  assert.equal(out.status, 0, out.stderr);
+  return JSON.parse(/^batch=(.*)$/m.exec(out.stdout)[1]);
+}
+function invoke(...args) {
+  return spawnSync(res, args, { env, encoding: 'utf8', timeout: 15000 });
+}
+function release(leases, by) {
+  for (const { slot } of leases) {
+    const out = invoke('return', slot, '--by', by);
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(fs.existsSync(path.join(root, 'locks', slot + '.d')), false);
+  }
+}
+try {
+  fs.mkdirSync(path.join(root, 'devbox-metrics'));
+  fs.writeFileSync(path.join(root, 'resources.tsv'),
+    `devbox-host-alpha\tremote\topen\t-\trunner@${alpha} caps=node\ndevbox-host-beta\tremote\topen\t-\trunner@${beta} caps=node\n`);
+  fs.writeFileSync(path.join(root, 'devbox-hosts.json'), JSON.stringify(Object.fromEntries(
+    [alpha, beta].map(host => [host, { cores: 8, os: 'linux', probedAt: new Date().toISOString() }]))));
+  fixtureCapacity(0);
+  const request = workerBatch(options, units, timings, 3);
+  fs.writeFileSync(file, JSON.stringify(request));
+  const packed = result(invoke(...admission('packed')));
+  assert.equal(packed.strategy, 'weighted-single');
+  assert.equal(packed.leases.length, 1);
+  assert.equal(packed.workers, 2);
+  assert.match(fs.readFileSync(path.join(root, 'locks', packed.leases[0].slot+'.d', 'info'), 'utf8'), /^claim_cores\t4(?:\.0)?$/m);
+  release(packed.leases, 'packed');
+
+  fs.writeFileSync(file, JSON.stringify({ ...request, isolated: true }));
+  const same = result(invoke(...admission('isolated')));
+  assert.equal(same.strategy, 'same-host-claims');
+  assert.equal(same.leases.length, 2);
+  release(same.leases, 'isolated');
+
+  fs.writeFileSync(file, JSON.stringify(request));
+  fixtureCapacity(5);
+  const split = result(invoke(...admission('split')));
+  assert.equal(split.strategy, 'split-hosts');
+  assert.equal(split.hosts, 2);
+  release(split.leases, 'split');
+
+  // Two independent controllers observe the same opening. Their completed
+  // groups cannot both contain a lease on either one-lane host.
+  const concurrent = (by, args = admission(by)) => new Promise((resolve, reject) => {
+    const child = spawn(res, args, { env });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stdout, stderr, by }));
+  });
+  const raced = await Promise.all([concurrent('first'), concurrent('second')]);
+  assert.deepEqual(raced.map(out => out.status).sort(), [0, 2], JSON.stringify(raced));
+  for (const out of raced.filter(out => !out.status)) release(result(out).leases, out.by);
+
+  fixtureCapacity(3);
+  fs.writeFileSync(file, JSON.stringify({ ...request, target: 16 }));
+  const older = invoke(...admission('older', false), '--hard-exclude-host', beta, '--expected-seconds', '4');
+  assert.equal(older.status, 0, older.stderr);
+  const held = /^slot=(.*)$/m.exec(older.stdout)[1];
+  const waiting = admission('forecast');
+  waiting[waiting.indexOf('--timeout') + 1] = '0.25';
+  const pending = concurrent('forecast', [...waiting, '--hard-exclude-host', beta]);
+  const observationDeadline = Date.now() + 3000;
+  let deferred;
+  do {
+    deferred = fs.readFileSync(path.join(root, 'log.tsv'), 'utf8').includes('batch-defer');
+    if (!deferred) await pause(20);
+  } while (!deferred && Date.now() < observationDeadline);
+  release([{ slot: held }], 'older');
+  const forecast = result(await pending);
+  assert.equal(deferred, true);
+  assert.equal(forecast.strategy, 'weighted-single');
+  assert.equal(forecast.workers, 2);
+  assert.ok(forecast.initialQueueForecast.estimatedQueueSec > 0);
+  release(forecast.leases, 'forecast');
+
+  const workers = spawnSync('python3', ['-B', python, root], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(workers.status, 0, workers.stderr);
+  const estimatedWork = plan => plan.preparationCleanupSec + plan.criticalPathSec;
+  assert.deepEqual([packed, same, split].map(estimatedWork), [11, 11, 11]);
+  console.log('Fixture batch of 4 units (simulated seconds): serial=%ds, weighted-single=%ds, same-host-claims=%ds, split-hosts=%ds',
+    request.critical[0] + request.overhead, ...[packed, same, split].map(estimatedWork));
+} finally {
+  fs.rmSync(root, { recursive: true, force: true });
+}

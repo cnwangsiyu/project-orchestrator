@@ -297,6 +297,81 @@ def main():
         f"{r['machine']}={r['reason']} eligible={str(r['eligible']).lower()} spareCores={r['spareCores']} wait={r['waitSeconds'] if r['waitSeconds'] is not None else 'unknown'} [{r['command']}]" for r in rows))
 
 
+
+
+def batch_layout(hosts, critical, target, elapsed, isolated):
+    """Choose from fresh, admissible capacities. Unknown future queue time gets no bid.
+
+    hosts are in pool rank order, with separate limits for one packed claim
+    and concurrent independent claims. All lanes have the same unit weight.
+    """
+    plans = []
+    for width, seconds in enumerate(critical, 1):
+        if not isolated or width == 1:
+            for host in hosts:
+                if host["packed"] >= width:
+                    plans.append(([(host, width)], "weighted-single", seconds))
+        if width == 1: continue
+        # Try every overhead threshold. At each threshold the largest available
+        # capacities give the minimum host count for equal-weight lanes.
+        for overhead in sorted({host["overhead"] for host in hosts}):
+            ready = [host for host in hosts if host["overhead"] <= overhead and host["split"]]
+            ready.sort(key=lambda host: -host["split"])
+            layout = []
+            remaining = width
+            for host in ready:
+                count = min(remaining, host["split"])
+                layout.append((host, count))
+                remaining -= count
+                if not remaining: break
+            if not remaining:
+                plans.append((layout, "same-host-claims" if len(layout) == 1 else "split-hosts", seconds))
+    if not plans: return None
+
+    def details(plan):
+        layout, strategy, critical_path = plan
+        overhead = max(host["overhead"] for host, _ in layout)
+        return elapsed + overhead + critical_path, overhead
+
+    def priority(plan):
+        layout, strategy, _ = plan
+        eta, _ = details(plan)
+        packed = strategy == "weighted-single"
+        used = len(layout)
+        rank = min(host["rank"] for host, _ in layout)
+        if eta <= target:
+            return (0, used, not packed, eta, rank)
+        return (1, eta, used, not packed, rank)
+
+    plan = min(plans, key=priority)
+    layout, strategy, critical_path = plan
+    eta, overhead = details(plan)
+    claims = [(host, n) for host, n in layout] if strategy == "weighted-single" else [
+        (host, 1) for host, n in layout for _ in range(n)]
+    return claims, dict(strategy=strategy, hosts=len(layout), workers=sum(n for _, n in layout),
+                        queueSec=round(elapsed, 3), preparationCleanupSec=overhead,
+                        criticalPathSec=critical_path, etaSec=round(eta, 3), targetSec=target,
+                        constraint="fewest-hosts-within-target" if eta <= target else "no-ready-layout-meets-target")
+
+
+def read_batch(file):
+    with open(file, encoding="utf-8") as stream:
+        batch = json.load(stream)
+    if not isinstance(batch, dict) or set(batch) != {"critical", "target", "overhead", "isolated", "estimate"}:
+        raise ValueError("invalid batch file")
+
+    def seconds(value):
+        return type(value) in (int, float) and 0 <= value <= 86400
+
+    critical = batch["critical"]
+    if (not isinstance(critical, list) or not 1 <= len(critical) <= 64
+            or not all(seconds(v) and v > 0 for v in critical)
+            or not seconds(batch["target"]) or batch["target"] <= 0 or not seconds(batch["overhead"])
+            or type(batch["isolated"]) is not bool or batch["estimate"] not in ("measured", "missing-unit-timing")):
+        raise ValueError("invalid batch estimates")
+    return batch
+
+
 if __name__ == "__main__":
     try: main()
     except (ValueError, OSError) as error:

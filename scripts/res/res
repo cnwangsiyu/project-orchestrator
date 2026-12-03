@@ -904,7 +904,7 @@ res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [-
 res wait <id> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--maintenance] [take options]
                                       retry held resources; heavy-* waits also enforce the gate
                                       --pid names the long-lived holder (default: caller PID)
-res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [take options]
+res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [take options]
 res slot-host <id>                    resolve a current or legacy devbox lease as JSON
 res devbox-registry                   expanded devbox host/lease catalog as JSON
                                       FIFO wait for a compatible remote lease; prints slot=<id>
@@ -2704,14 +2704,14 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file = sys.argv[1:]
 build_namespace = {'__name__': 'res_build_processes'}
 exec(os.environ['RES_BUILD_PROCESS_SOURCE'], build_namespace)
 build_probe = build_namespace['probe']
@@ -2853,7 +2853,15 @@ try:
                     if hold.get('pool_controller') == controller_key and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
                         created = (directory, os.open(directory, os.O_RDONLY | os.O_DIRECTORY)); rollback()
         remove_waiter(); sys.exit(0)
-    def read_registry():
+    batch = None
+    if batch_file and action == 'wait':
+        from placement import batch_layout, read_batch
+        batch = read_batch(batch_file)
+        if request not in ('devbox-cn', 'devbox-cn-light') or not (claim_cores and claim_mem and disk_gib):
+            raise ValueError('batch requires a devbox pool and explicit per-worker weights')
+        if maintenance or disk_gib_file or not alive(pid):
+            raise ValueError('batch requires a live holder and uniform explicit disk weights')
+    def read_registry(free_ordinals=1):
         rows = {}
         with open(os.path.join(root, 'resources.tsv')) as stream:
             for line in stream:
@@ -2889,11 +2897,14 @@ try:
             leases = {v for v in known if isinstance(v, str) and re.fullmatch(re.escape(prefix) + r'[1-9][0-9]*', v)}
             leases_only = 'leases-only' in data[3].split()
             if not leases_only:
-                ordinal = 1
-                while (os.path.lexists(os.path.join(locks, prefix + str(ordinal) + '.d'))
-                       or os.path.lexists(os.path.join(root, 'devbox-cleanup-pending', prefix + str(ordinal) + '.json'))
-                       or prefix + str(ordinal) in set((excluded_slots+','+hard_slots).split(','))): ordinal += 1
-                leases.add(prefix + str(ordinal))
+                ordinal = 0
+                for _ in range(free_ordinals):
+                    ordinal += 1
+                    while (os.path.lexists(os.path.join(locks, prefix + str(ordinal) + '.d'))
+                           or os.path.lexists(os.path.join(root, 'devbox-cleanup-pending', prefix + str(ordinal) + '.json'))
+                           or prefix + str(ordinal) in set((excluded_slots+','+hard_slots).split(','))):
+                        ordinal += 1
+                    leases.add(prefix + str(ordinal))
             for id in aliases | leases:
                 if id in rows: continue  # Rollback restores the original alias policy/caps.
                 row = list(data)
@@ -2908,7 +2919,7 @@ try:
             prefs = re.search(r'(?:^|\s)prefer=([^\s]+)', description)
             remote[id] = (policy, match.group(1).rstrip('.'), set(caps.group(1).split(',')) if caps else set(), set(prefs.group(1).split(',')) if prefs else set())
         return rows, remote
-    rows, remote = read_registry()
+    rows, remote = read_registry(len(batch['critical']) if batch else 1)
     def lease_json(id):
         if id not in remote or id.startswith('devbox-host-'): raise ValueError('unknown devbox lease ' + id)
         description = rows[id][3]
@@ -3211,10 +3222,12 @@ try:
                 # slot. Only verified host inputs carry over to the new slot.
                 input_placement['slots'][id] = dict(template, warm=False, waitSec=0,
                     holderStart='', rebuildSec=template.get('coldRebuildSec', template['rebuildSec'])) if wait_cap else dict(template)
-    def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None):
+    def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None, claim_count=1, released=()):
         value = sample(box, current) if settings else {}
         entries = reservations(box, current) if settings else []
-        if claimed: entries = [entry for entry in entries if len(entry) < 5 or entry[4]['slot'] != id]
+        ignored = set(released)
+        if claimed: ignored.add(id)
+        if ignored: entries = [entry for entry in entries if len(entry) < 5 or entry[4]['slot'] not in ignored]
         recent = [entry for entry in entries if current - entry[0] < 300 or len(entry) == 5 and entry[4]['slot'] in dynamic_ids]
         cpu, mem = (sum(entry[i] for entry in recent) for i in (1, 2))
         disk = sum(entry[3] for entry in entries if len(entry) >= 4)
@@ -3242,8 +3255,8 @@ try:
             return ('closed-' if only_dynamic else 'static-') + reason, detail, entries, cost
         if box in host_rows:
             ceiling = int(settings['MAX_CLAIMS']) or max(1, int(value['cores'] / min(settings['HEAVY_CORES'], settings['LIGHT_CORES'])))
-            occupied = sum(os.path.isdir(os.path.join(locks, slot + '.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-') and (not claimed or slot != id))
-            if occupied >= ceiling:
+            occupied = sum(os.path.isdir(os.path.join(locks, slot + '.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-') and slot not in ignored)
+            if occupied + claim_count > ceiling:
                 if observed is not None: observed.update(occupied=occupied,maxClaims=ceiling)
                 return 'max-claims', detail + ' max_claims=' + str(ceiling), entries, cost
         limit = value['cores'] * settings['LOAD_PER_CORE']
@@ -3599,6 +3612,7 @@ try:
             hard_boxes.update(box for box in hosts if box != selected[7:])
             excluded_boxes |= hard_boxes
         compatible = [id for id in rows if pool_member(id, request) and eligible(id, skip=hard_skip, boxes=hard_boxes)]
+        if batch: compatible = [id for id in compatible if id in dynamic_ids]
         if not compatible and os.environ.get('RES_PLACEMENT_REQUEST'):
             from placement import reconsider
             reconsider()
@@ -3612,7 +3626,7 @@ try:
         members = [id for id in compatible if eligible(id)]
         for id in members:
             hold = info(os.path.join(locks, id + '.d'))
-            if hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
+            if not batch and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
                 print('slot=' + id); committed = True; sys.exit(0)
         if not own:
             own = dict(holder=by, project=project, task=task, pid=str(pid), host=host,
@@ -3786,7 +3800,7 @@ try:
             if (member and not slot.startswith('devbox-host-') and member[0] == 'open' and member[1] == box
                     and slot not in skipped_slots and box not in skipped_boxes and required_caps <= member[2]): anchors.append(slot)
         return anchors
-    def fifo_allows(id, state, claimed=False):
+    def fifo_allows(id, state, claimed=False, batch_weights=None):
         global bypass_pending
         bypass_pending = []
         heads = waiting()
@@ -3817,12 +3831,15 @@ try:
                 # selected ID can be empty while an eligible host is saturated.
                 anchors = waiter_anchors(value, box)
                 if not anchors: continue
+                forecast = json.loads(value.get('batch_wait', '{}'))
+                if forecast and forecast['until'] <= time.time(): forecast = {}
+                if forecast and forecast['host'] != box: continue
                 kind = value.get('claim_kind', 'HEAVY')
                 weights = (float(value.get('claim_cores') or settings[kind+'_CORES']),
                            float(value.get('claim_mem') or settings[kind+'_GIB']),
                            float(value.get('claim_disk') or settings[kind+'_DISK_GIB']))
                 recorded=json.loads(value.get('claim_weights','{}'))
-                options = [(tuple(recorded.get(anchor, weights)), anchor) for anchor in anchors]
+                options = [(tuple(forecast.get('cost', recorded.get(anchor, weights))), anchor) for anchor in anchors]
                 evaluated = [(gate(box, kind, settings, time.time(), True, id=id, weights=cost, claimed=claimed)[0], cost)
                              for cost, anchor in options]
                 if any(gate_open(reason) for reason, _ in evaluated): return False
@@ -3830,7 +3847,7 @@ try:
                 # Bypass only a larger claim blocked by measured headroom. After
                 # MAX_BYPASS successful small admissions, drain for this head.
                 own_kind = 'LIGHT' if request == 'devbox-cn-light' else 'HEAVY'
-                own_weights = (float(claim_cores or settings[own_kind+'_CORES']), float(claim_mem or settings[own_kind+'_GIB']))
+                own_weights = batch_weights or (float(claim_cores or settings[own_kind+'_CORES']), float(claim_mem or settings[own_kind+'_GIB']))
                 if (gate_open(reason) or bypass_count(value) >= int(settings['MAX_BYPASS'])
                         or reason not in ('load','memory','disk') or not (own_weights[0] < weights[0] or own_weights[1] < weights[1])): return False
                 bypass_pending.append((directory, value))
@@ -3986,6 +4003,189 @@ try:
         own['warm_wait_slot'] = chosen if choice and choice['warm'] and not choice['ready'] else ''
         refresh_waiter()
         return chosen, table
+    def claim_batch():
+        # The same guard covers both weighted pools. Read the registry, hosts,
+        # reservations and FIFO inside it, and publish the whole layout there.
+        global rows, remote, dynamic, best_spare, scores, warm
+        with admission():
+            rows, remote = read_registry(len(batch['critical']))
+            dynamic, _, _ = devbox_settings()
+            current = time.time()
+            state = health()
+            kind = own['claim_kind']
+            scores = capacity(host_rows)
+            warm = warm_slots(project, remote)
+            best_spare = {}
+            options = {}
+            denials = set()
+            inputs = (input_placement or {}).get('slots', {})
+            def input_entry(id, box):
+                entry = inputs.get(id)
+                if entry is None and input_placement:
+                    original = next((value for slot, value in inputs.items()
+                                     if slot in remote and remote[slot][1] == box), None)
+                    if original is not None:
+                        entry = dict(original, warm=False, rebuildSec=original.get('coldRebuildSec', original['rebuildSec']))
+                        inputs[id] = entry
+                return entry
+            for id, box in dynamic_ids.items():
+                if not eligible(id) or quarantined(id, state) or scores[box]['probeStale']: continue
+                if scores[box]['platformOS'] not in (None, 'linux'): continue
+                if 'os=' in rows[id][3] and re.search(r'(?:^| )os=(?!linux(?: |$))', rows[id][3]): continue
+                if os.path.lexists(os.path.join(locks, id+'.d')) or os.path.lexists(pending_file(id)): continue
+                entry = input_entry(id, box)
+                if input_placement and (time.time()-input_placement['at'] >= 180 or not entry or not entry['eligible'] or entry['hardReasons']): continue
+                options.setdefault(box, []).append(id)
+                spare = scores[box]['spareCores']
+                tier = preference_tier(id)
+                if spare is not None: best_spare[tier] = max(best_spare.get(tier, 0), spare)
+            hosts = []
+            for box, ids in options.items():
+                ids.sort(key=rank)
+                settings = dynamic.get(box)
+                if not settings: continue
+                costs = {id: gate(box, kind, settings, current, True, id=id)[3] for id in ids}
+                packed = split = 0
+                for count in range(1, len(batch['critical'])+1):
+                    for mode in ('packed', 'split'):
+                        if mode == 'split' and count > len(ids): continue
+                        chosen = ids[:1 if mode == 'packed' else count]
+                        cost = (costs[ids[0]][0]*count, costs[ids[0]][1]*count,
+                                sum(costs[id][2] for id in chosen))
+                        reason = gate(box, kind, settings, current, True, id=ids[0], weights=cost, claim_count=len(chosen))[0]
+                        if not gate_open(reason):
+                            denials.add(reason)
+                        elif fifo_allows(ids[0], state, batch_weights=cost):
+                            if mode == 'packed': packed = count
+                            else: split = count
+                        else: denials.add('fifo')
+                if packed or split:
+                    # Input estimates are host-specific. Use the highest cost
+                    # of the usable slots rather than assuming all are warm.
+                    preparation = max((inputs.get(id, {}).get('rebuildSec', 0)
+                                       for id in ids[:max(1,split)]), default=0)
+                    hosts.append(dict(box=box, ids=ids, packed=packed, split=split, costs=costs,
+                                      overhead=batch['overhead']+preparation))
+            hosts.sort(key=lambda host: rank(host['ids'][0]))
+            for index, entry in enumerate(hosts): entry['rank'] = index
+            elapsed = current-float(own['started_at'])
+            choice = batch_layout(hosts, batch['critical'], batch['target'], elapsed, batch['isolated'])
+            # A measured holder end can justify waiting briefly for one host.
+            # Forecasts never publish holds. Keep observed load in the gate and
+            # discard overdue or unmeasured ends; replan on every FIFO poll.
+            if not batch['isolated'] and (not choice or choice[1]['hosts'] > 1 or choice[1]['etaSec'] > batch['target']):
+                forecasts = []
+                for box, ids in options.items():
+                    settings = dynamic.get(box)
+                    if not settings: continue
+                    id = ids[0]
+                    cpu, mem, disk = gate(box, kind, settings, current, True, id=id)[3]
+                    ends = []
+                    for slot, member in remote.items():
+                        if member[1] != box: continue
+                        hold = info(os.path.join(locks, slot+'.d'))
+                        runtime, started = hold.get('expected_sec',''), hold.get('start','')
+                        if runtime.isdecimal() and started.isdecimal():
+                            wait = int(runtime)+int(started)-current
+                            if 0 < wait < float(timeout)*60-elapsed: ends.append((wait, slot))
+                    released = set()
+                    preparation = batch['overhead'] + inputs.get(id, {}).get('rebuildSec', 0)
+                    for wait, slot in sorted(ends):
+                        released.add(slot)
+                        for width, critical_path in enumerate(batch['critical'], 1):
+                            eta = elapsed+wait+preparation+critical_path
+                            if eta > batch['target']: continue
+                            cost = (cpu*width, mem*width, disk)
+                            reason = gate(box, kind, settings, current, True, id=id, weights=cost, released=released)[0]
+                            if gate_open(reason) and fifo_allows(id, state, batch_weights=cost):
+                                forecasts.append((eta, wait, box, cost))
+                if forecasts:
+                    eta, wait, box, cost = min(forecasts)
+                    own['batch_wait'] = json.dumps(dict(host=box, until=current+wait, cost=cost), separators=(',',':'))
+                    own['blocked'] = 'forecast-weighted-single'
+                    if not own.get('batch_forecast'):
+                        forecast = dict(host=box, estimatedQueueSec=round(wait,3), etaSec=round(eta,3))
+                        own['batch_forecast'] = json.dumps(forecast,separators=(',',':'))
+                        log('batch-defer', request, holder, own['batch_forecast'])
+                    return False
+            if own.pop('batch_wait', None): refresh_waiter()
+            if not choice:
+                own['blocked'] = ','.join(sorted(denials)) or 'no-ready-eligible-layout'
+                return False
+            assignments, decision = choice
+            packed = decision['strategy'] == 'weighted-single'
+            leases = []
+            ordinals = {}
+            bypasses = {}
+            # Recompute pending bypass records for the selected total per host.
+            for entry, count in assignments:
+                box = entry['box']
+                ordinals[box] = ordinals.get(box, 0) + (1 if packed else count)
+            for box, count in ordinals.items():
+                entry = next(entry for entry, _ in assignments if entry['box'] == box)
+                id = entry['ids'][0]
+                cores, mem, _ = entry['costs'][id]
+                total = decision['workers'] if packed else count
+                cost = (cores*total, mem*total, sum(entry['costs'][slot][2] for slot in entry['ids'][:count]))
+                reason = gate(box, kind, dynamic[box], time.time(), True, id=id, weights=cost, claim_count=count)[0]
+                if not gate_open(reason) or not fifo_allows(id, state, batch_weights=cost):
+                    own['blocked'] = reason if not gate_open(reason) else 'fifo'
+                    return False
+                bypasses.update(bypass_pending)
+            used = {}
+            published = []
+            if not alive(pid): raise ValueError('batch holder exited')
+            try:
+                for entry, count in assignments:
+                    box = entry['box']
+                    index = used.get(box, 0); used[box] = index+1
+                    id = entry['ids'][index]
+                    cpu, mem, disk = entry['costs'][id]
+                    cost = (cpu*count, mem*count, disk)
+                    directory = os.path.join(locks, id+'.d')
+                    hold = dict(by=by, project=project, task=task, **{'for': purpose}, pid=str(pid),
+                                host=host, start=str(int(current)), since=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
+                                until=until, pool_controller=controller, admitted='1', claim_kind=kind,
+                                claim_cores=str(cost[0]), claim_mem=str(cost[1]), claim_disk=str(cost[2]))
+                    if expected_seconds: hold['expected_sec'] = expected_seconds
+                    previous = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+                    try:
+                        os.mkdir(directory)
+                        published.append((id, box, directory, hold))
+                    finally: signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    publish(directory, hold)
+                    catalog = os.path.join(root, 'devbox-leases'); os.makedirs(catalog, exist_ok=True)
+                    machine_helpers['atomic_json'](os.path.join(catalog, id+'.json'), dict(slot=id, host=box, category=kind))
+                    with host_guard(box):
+                        reserve(box, reservations(box, current), current, cost, id, hold)
+                    leases.append(dict(slot=id, host=box, workers=count))
+                for directory, earlier in bypasses.items():
+                    latest = info(directory)
+                    if latest and latest.get('order') == earlier.get('order'):
+                        count = bypass_count(latest)+1
+                        os.makedirs(os.path.join(root,'pool-bypasses'),exist_ok=True)
+                        machine_helpers['atomic_json'](bypass_file(latest), count)
+                        latest['bypasses'] = str(count); publish(directory, latest)
+                        log('waiter-bypass', request+'-batch', by, 'older='+latest.get('holder','?')+' count='+str(count))
+                for lease in leases:
+                    log('take', lease['slot'], holder, purpose)
+                decision['estimate'] = batch['estimate']
+                decision['capacityConstraints'] = sorted(denials)
+                if own.get('batch_forecast'): decision['initialQueueForecast'] = json.loads(own['batch_forecast'])
+                if own.get('soft_exclusions_dropped'): decision['softExclusionsDropped'] = json.loads(own['soft_exclusions_dropped'])
+                decision['leases'] = leases
+                log('batch-placement', request, holder, json.dumps(decision,separators=(',',':')))
+                remove_waiter()
+                print('batch='+json.dumps(decision,separators=(',',':')), flush=True)
+            except BaseException:
+                for id, box, directory, hold in reversed(published):
+                    forget_reservation(id, hold)
+                    shutil.rmtree(directory)
+                    log('return', id, holder, 'batch acquisition rollback')
+                raise
+            return True
+    if batch and claim_batch():
+        committed = True; sys.exit(0)
     if action == 'wait' and (caller_slots or caller_boxes) and not own.get('soft_exclusions_dropped'):
         def available(id):
             if quarantined(id, state) or os.path.isdir(os.path.join(locks, id + '.d')): return False
@@ -4017,8 +4217,8 @@ try:
             own.pop('self_restricted', None)
             own.pop('restriction_reason', None)
         refresh_waiter()
-    candidates = members
-    if action == 'wait':
+    candidates = [] if batch else members
+    if action == 'wait' and not batch:
         scores = capacity(hosts)
         warm = warm_slots(project, remote)
         if not own.get('facts_noticed'):
@@ -4170,7 +4370,7 @@ try:
                 log('waiter-acquire', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'slot=' + id)
                 remove_waiter(); print('slot=' + id)
             committed = True; sys.exit(0)
-    if not gate_reasons:
+    if not gate_reasons and not batch:
         for slot in members:
             if slot not in remote: continue
             reason = 'fifo' if blocked else 'cleanup-pending' if os.path.lexists(pending_file(slot)) else 'held' if os.path.isdir(os.path.join(locks,slot+'.d')) else 'unavailable'
@@ -4227,17 +4427,18 @@ PY
 cmd_wait_pool() {
   local pool="${1:-}"; shift || true; pool="${pool%-}"
   [[ "$pool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "wait-pool needs a resource prefix"
-  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= delay=1 rc POOL_CHILD_PID=
+  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= batch_file= delay=1 rc POOL_CHILD_PID=
   local POOL_EPISODE="$RANDOM.$RANDOM.$RANDOM"
   local POOL_PENDING_SIGNAL=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family|--expected-seconds)
+      --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family|--expected-seconds|--batch-file)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --timeout) [ -z "$timeout" ] || die "duplicate --timeout"; timeout="$2" ;;
           --need) POOL_NEED="$2" ;;
           --warm-family) warm_family="$2" ;;
+          --batch-file) batch_file="$2" ;;
           --expected-seconds)
             [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$2" -le 86400 ] || die "invalid --expected-seconds"
             expected_seconds="$2" ;;

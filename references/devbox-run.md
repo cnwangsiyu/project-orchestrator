@@ -60,6 +60,9 @@ repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 | `--pool devbox-cn\|devbox-cn-light` | Heavy default weights; light inherits small weights for checks under about five minutes; host capacity is shared |
 | `--shards N\|auto` | 1–64 independent shard holders; auto estimates weighted host headroom and duration history for host rows |
 | `--cores N`, `--mem-gib GiB`, `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
+| `--workers N` | Opt in to at most N simultaneous units with explicit per-worker claim weights |
+| `--target-seconds N` | Estimated batch turnaround target for worker placement. Defaults to the remote command timeout in seconds |
+| `--worker-trees` | Give each unit a private writable source copy and use independent lease lanes |
 | `--units-file PATH` | One source-relative test file per line; units are balanced and invoked separately |
 | `--timeout MIN` | Positive minutes, at most 120, default 120; each remote command gets this full budget starting at launch |
 | `--queue-timeout MIN` | Positive minutes, at most 120; defaults to `max(timeout, 30)`; bounds cumulative admission, source transfer and input preparation per shard across retries, excluding command execution |
@@ -399,6 +402,63 @@ failure, retaining the first nonzero exit. `{shard}` and `{shards}` still work.
 When all units have previous timings, longest-first greedy assignment puts the
 next longest unit on the least-loaded shard. Otherwise assignment is
 round-robin. Explicit N greater than the unit count is refused.
+
+### Concurrent unit batches
+
+```bash
+node scripts/devbox-run.mjs --project my-project --task unit-batch --repo . \
+  --units-file /tmp/test-files.txt --workers 4 --cores 1 --mem-gib 2 --disk-gib 8 \
+  --target-seconds 180 --need node -- 'node --test {units}'
+```
+
+Supply an explicit unit file or use `{units}` discovery. The same snapshot
+validation and quoting rules apply. The measured duration of each unit decides
+launch priority. Workers take the longest remaining unit as they become free.
+Set `--workers` independently from sharding. With the default `--shards 1`,
+worker mode coordinates the claims for the whole batch. Supply `--shards N`
+or `--shards auto` with `--workers` to keep the existing sharding strategy
+and set the worker limit inside each shard lease. The estimated turnaround
+target applies to coordinated placement. Runs without `--workers` keep serial
+unit execution per shard. Incomplete duration history reduces the width to one
+worker in each affected lease and coordinated placement records
+`missing-unit-timing`.
+
+`--cores` and `--mem-gib` reserve capacity per simultaneous unit. One packed
+claim multiplies those weights by its admitted width. `--disk-gib` covers a
+lease's checkout, source view and transient output. Independent claims each
+reserve that disk weight. Verified input seeding charges its additional disk
+requirement. For writable trees, include the possible overlapping copies in the lease's disk estimate.
+
+Measured host rows run worker batches. The host needs cgroup v2 with a systemd
+user manager and delegated CPU and memory controllers, plus bubblewrap and
+unprivileged namespaces. Every child scope verifies CPU and memory ceilings
+and disabled swap before executing. Node, Gradle, Make and CMake also receive
+job-count hints. The sealed source view contains the checked-out tracked files
+and the validated overlays, with verified inputs mounted read-only. Each unit
+gets a private writable `DEVBOX_RUN_DIR`, `HOME`, `TMPDIR`, cache and network
+namespace. Use `PORT=0` for an ephemeral local listener and `DEVBOX_UNIT_ID`
+for names that a tool requires. The scope has no host Docker socket or host
+user session. Commands requiring a host daemon, external networking, Git
+metadata or normal workspace artifact collection can use the existing serial
+unit mode. Worker mode publishes per-unit receipts and cleans private outputs
+when the supervisor confirms teardown.
+
+The allocator compares queue time, source and input preparation, estimated
+command critical path and cleanup. It gives priority to one weighted claim,
+then independent claims on one host, then the fewest compatible hosts within
+the target. A writable-tree request uses the independent-claim path. When a
+ready layout would use multiple hosts or miss the target, a measured holder
+end can justify waiting for one host within the target. If no layout is expected to meet the
+target, the allocator admits the fastest ready layout. The queue timeout still bounds admission. All
+claims in the chosen group are checked and published together under the
+devbox admission guard. FIFO, bypass limits, capability and input constraints,
+fresh host facts, and CPU, memory, disk and I/O gates remain in force.
+
+`batch-placement.json` and `summary.json` show the admitted layout, timing
+estimate and deciding constraint. Successful units update duration history.
+The existing timeout and cancellation paths stop the remote supervisor and
+check teardown before return. The standard retry flags apply to an admitted
+lane and keep its worker width and per-unit budgets.
 
 After cleanup, the mini merges successful unit durations and successful-run
 aggregate command durations into `_shared/timings/<repo-id>.json`, with sample

@@ -74,7 +74,9 @@ if(c.dynamic) {
  const result=cp.spawnSync(c.realRes,a,{env:process.env,encoding:'utf8'});
  process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');
  if(result.status===0 && ['take','wait-pool','return'].includes(op)) {
-  const slot=/^slot=(\S+)$/m.exec(result.stdout)?.[1] || a[1];event(op==='return'?'return':'take',{slot,by,pid:Number(flag(a,'--pid'))});
+  const batch=/^batch=(.*)$/m.exec(result.stdout);
+  const slots=batch ? JSON.parse(batch[1]).leases.map(lease=>lease.slot) : [/^slot=(\S+)$/m.exec(result.stdout)?.[1] || a[1]];
+  for(const slot of slots)event(op==='return'?'return':'take',{slot,by,pid:Number(flag(a,'--pid'))});
  }
  process.exit(c.retirementAcquireFailure&&op==='wait-pool'&&a.includes('retire-artifacts') ? 70 : (result.status??1));
 }
@@ -211,6 +213,19 @@ if(op==='run') {
   d.env={...d.env,TMPDIR:tmpdir.stdout.trim()};
  const attemptFile=path.join(c.dir,'run-count-'+host);const n=fs.existsSync(attemptFile)?Number(fs.readFileSync(attemptFile)):0;fs.writeFileSync(attemptFile,String(n+1));
  let cmd=(d.cpus?'export GRADLE_OPTS="'+'$'+'{GRADLE_OPTS:+'+'$'+'GRADLE_OPTS }-Dorg.gradle.workers.max='+d.cpus+'"; ':'')+d.command;
+ if(c.workerHarness&&d.command.startsWith('# devbox-run:unit-workers')) {
+  // Keep the real transport, admission, scheduler and receipts. Replace only
+  // the Linux namespace runner on machines where fixtures run without cgroups.
+  const matcher=d.command.match(/'([A-Za-z0-9+/=]+)'$/);
+  const data=JSON.parse(Buffer.from(matcher[1],'base64').toString());
+  event('worker-envelope',{workers:data.workers,cpu:data.cpu,memory:data.memory,units:data.units});
+  const delimiter='python3 -c ';
+  const python=d.command.slice(d.command.indexOf(delimiter)+delimiter.length,matcher.index-1)
+    .slice(1,-1).replaceAll("'\\''","'");
+  const fixture="\ndef fixture(data):\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=time.monotonic()-start)\n    sys.exit(run_workers(data, invoke))\n";
+  const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
+  cmd="python3 -c '"+source.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
+ }
  if(c.failHost===host)cmd='exit 7';
  const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:['ignore','inherit','inherit']});
  if(d.commandMarker)console.log(d.commandMarker);
@@ -461,6 +476,42 @@ async function unitScenarios() {
   assert.equal(failed.summary.shards[0].attempts[0].unitTimings.length, 4, 'run remaining units after a failure');
   returned(f);
   console.log('PASS unit lists/discovery, longest-first/round-robin, quoted paths, per-unit receipts/history, append mode and failure exit');
+}
+
+async function workerScenarios() {
+  const f = fixture({ dynamic: true, workerHarness: true });
+  const names = ['first.test.js', 'second.test.js', 'third.test.js', 'fourth.test.js'];
+  for (const name of names) fs.writeFileSync(path.join(f.repo, name), '// fixture\n');
+  git(f.repo, 'add', '.');
+  git(f.repo, 'commit', '-qm', 'batch units');
+  const id = await storeIdentity(f.repo, 'fixture');
+  const timings = path.join(f.shared, 'timings');
+  fs.mkdirSync(timings);
+  fs.writeFileSync(path.join(timings, id + '.json'), JSON.stringify({
+    units: Object.fromEntries(names.map((name, index) => [name, { durationSec: index+1 }])),
+  }));
+  const list = path.join(f.dir, 'units.txt');
+  fs.writeFileSync(list, names.join('\n') + '\n');
+  const args = ['--units-file', list, '--workers', '2', '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'];
+  const result = await run(f, args, 'test -f {units}');
+  ok(result);
+  assert.equal(result.summary.shardPlan.placement.strategy, 'weighted-single');
+  assert.deepEqual(result.summary.shards[0].units, names.toReversed());
+  assert.equal(result.summary.shards[0].attempts[0].unitTimings.length, names.length);
+  assert.deepEqual(f.events().find(event => event.op === 'worker-envelope'), {
+    op: 'worker-envelope', workers: 2, cpu: 1, memory: 2*1024**3, units: names.toReversed(),
+  });
+  returned(f);
+  const explicit = await run(f, [...args, '--shards', '2'], 'test -f {units}');
+  ok(explicit);
+  assert.deepEqual(explicit.summary.shardPlan.workers, [2, 2]);
+  assert.equal(explicit.summary.shards.length, 2);
+  for (const shard of explicit.summary.shards) {
+    assert.equal(shard.attempts[0].workerBudget.workers, 2);
+    assert.equal(shard.attempts[0].unitTimings.length, 2);
+  }
+  returned(f);
+  console.log('PASS worker lease handoff, exact source/ordering, nested budgets, receipts and teardown readback');
 }
 
 async function prewarmScenarios() {
@@ -1998,6 +2049,7 @@ async function reviewRegressions() {
 
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }
   if (!only || only === 'dynamic-probe') { await dynamicProbeScenarios(); if (only) return; }
   if (!only || only === 'registry-scope') { await registryScopeScenarios(); if (only) return; }

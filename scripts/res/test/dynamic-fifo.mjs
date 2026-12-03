@@ -59,7 +59,7 @@ root, source, hard_slots = sys.argv[1:]
 locks = os.path.join(root, 'locks')
 request, preferred_slot, excluded_slots = 'devbox-cn-light', '', ''
 with open(source) as stream: code = stream.read()
-definition = code[code.index('    def read_registry():'):code.index('    rows, remote = read_registry()')]
+definition = code[code.index('    def read_registry('):code.index('    rows, remote = read_registry(')]
 exec(textwrap.dedent(definition))
 rows, remote = read_registry()
 print(json.dumps([{'slot': slot} for slot in remote if not slot.startswith('devbox-host-')]))

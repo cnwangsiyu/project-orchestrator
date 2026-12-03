@@ -43,11 +43,12 @@ export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [] };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
-  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'out', 'timeout', 'queue-timeout', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
+  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
     if (arg === '--help' || arg === '-h') return { help: true };
+    if (arg === '--worker-trees') { opts.workerTrees = true; continue; }
     if (arg === '--submodules') { opts.submodules = true; continue; }
     if (arg === '--rerun-on-fail') { opts.rerunOnFail = true; continue; }
     if (arg === '--allow-flaky') { opts.allowFlaky = true; continue; }
@@ -94,7 +95,21 @@ export function parseArgs(args) {
   if (!opts.repo || !opts.command?.trim()) throw Error('--repo and a command after -- are required');
   for (const name of ['cores', 'memGib', 'diskGib']) if (opts[name] !== undefined && (!/^[0-9]+(?:\.[0-9]+)?$/.test(opts[name]) || !(Number(opts[name]) > (name === 'diskGib' ? -1 : 0)) || Number(opts[name]) > 65536)) throw Error('invalid claim weight ' + name);
   if (!['devbox-cn', 'devbox-cn-light'].includes(opts.pool)) throw Error('unsupported pool');
+  if (opts.workers !== undefined) {
+    opts.workers = Number(opts.workers);
+    if (!Number.isInteger(opts.workers) || opts.workers < 1 || opts.workers > 64) throw Error('--workers must be 1..64');
+    if (opts.prewarm) throw Error('prewarm does not support --workers');
+    if (!opts.unitsFile && !opts.command.includes('{units}')) throw Error('--workers needs a unit list or {units}');
+    if (Number(opts.cores) < 0.25 || !opts.cores || Number(opts.memGib) < 0.25 || !opts.memGib || opts.diskGib === undefined)
+      throw Error('--workers requires explicit per-worker --cores and --mem-gib (at least 0.25 each) and --disk-gib');
+    if (opts.artifacts.length || opts.retainOnFail) throw Error('--workers publishes unit receipts only; workspace artifact collection requires serial unit mode');
+  } else if (opts.workerTrees || opts.targetSeconds !== undefined) throw Error('--worker-trees and --target-seconds require --workers');
+  if (opts.targetSeconds !== undefined) {
+    opts.targetSeconds = Number(opts.targetSeconds);
+    if (!(opts.targetSeconds > 0 && opts.targetSeconds <= 86400)) throw Error('--target-seconds must be >0 and <=86400');
+  }
   opts.shards = opts.shards === 'auto' ? 'auto' : Number(opts.shards); opts.timeout = Number(opts.timeout);
+  if (opts.targetSeconds !== undefined && opts.shards !== 1) throw Error('--target-seconds requires coordinated worker placement');
   if (opts.shards !== 'auto' && (!Number.isInteger(opts.shards) || opts.shards < 1 || opts.shards > 64)) throw Error('--shards must be auto or 1..64');
   if (!Number.isFinite(opts.timeout) || opts.timeout <= 0 || opts.timeout > 120) throw Error('--timeout must be >0 and <=120 minutes');
   opts.queueTimeout = opts.queueTimeout === undefined ? Math.max(opts.timeout, 30) : Number(opts.queueTimeout);
@@ -287,6 +302,18 @@ export function assignUnits(units, shards, durations = {}) {
     groups[shard].push(unit); loads[shard] += balanced ? durations[unit].durationSec : 0;
   });
   return { groups, loads, strategy: balanced ? 'longest-first' : 'round-robin' };
+}
+
+export function workerBatch(opts, units, history, overhead) {
+  const measured = units.every(unit => Number.isFinite(history[unit]?.durationSec) && history[unit].durationSec > 0);
+  const width = measured ? Math.min(opts.workers, units.length) : 1;
+  const critical = Array.from({ length: width }, (_, index) => {
+    if (!measured) return Math.min(86400, opts.timeout * 60);
+    const { groups } = assignUnits(units, index + 1, history);
+    return Math.min(86400, Math.max(...groups.map(group => group.reduce((sum, unit) => sum + history[unit].durationSec, 0))));
+  });
+  return { critical, target: opts.targetSeconds ?? opts.timeout * 60, overhead, isolated: Boolean(opts.workerTrees),
+    estimate: measured ? 'measured' : 'missing-unit-timing' };
 }
 
 export function planShards(requested, freeSlots, units, history = {}, commandKey) {
@@ -798,6 +825,8 @@ def require_pinned_objects(repo,commit,kind):
         if graph.wait() or missing:
             raise ValueError(kind+' donor has incomplete pinned objects; refusing to borrow: '+commit+' in '+str(repo))
 `;
+
+const unitWorkersScript = pythonHeader + fs.readFileSync(new URL('./lib/devbox-unit-workers.py', import.meta.url), 'utf8') + '\nrun(d)\n';
 
 export const remoteScripts = {
   'cleanup-pending': pythonHeader + cleanupEvidencePython,
@@ -2444,6 +2473,11 @@ async function recordTimings(repoId, commandKey, shards) {
       }
       if (attempt.exit || !attempt.returned || !attempt.commandDurationSec) continue;
       update(history.slots,attempt.slot,attempt.commandDurationSec);
+      if (attempt.leaseDurationSec > attempt.commandDurationSec) {
+        const overhead = command.overhead ||= [];
+        overhead.push(attempt.leaseDurationSec - attempt.commandDurationSec + (attempt.unitSourcePreparationSec || 0));
+        if (overhead.length > 21) overhead.shift();
+      }
       if (attempt.leaseDurationSec > 0) {
         const leases = command.leaseDurations ||= [];
         leases.push(attempt.leaseDurationSec);
@@ -2612,14 +2646,17 @@ async function shard(opts) {
   const started = Date.now();
   const budgets = runBudgets(opts, code => state.stop(code));
   const command = opts.command.replaceAll('{shards}', String(opts.shards)).replaceAll('{shard}', String(opts.shard));
-  const by = `${opts.task}-s${opts.shard}-${process.pid}`;
+  const localBy = `${opts.task}-s${opts.shard}-${process.pid}`;
+  let assigned = opts.assignedLease;
+  let by = assigned?.by || localBy;
+  let holdPid = assigned ? opts.parentPid : process.pid;
   const recordRun = (row, data) => {
     const hold = readHold(row);
-    if (!hold || hold.fields.by !== by || hold.fields.pid !== String(process.pid)) throw Error('slot ownership changed before remote preparation');
+    if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)) throw Error('slot ownership changed before remote preparation');
     writeJSON(path.join(sharedDir(), 'devbox-run-holds', row.slot + '.json'), { runId: opts.runId, slot: row.slot, holder: hold.fields, workspace: data.workspace, control: data.control });
     // Refresh on seed supervisor rotation as well as initial preparation.
     writeJSON(path.join(opts.out, `active-${opts.shard}.json`), { runId: opts.runId, slot: row.slot,
-      retainedRun: { control: data.control, root: data.root, target: row.target, by, pid: process.pid } });
+      retainedRun: { control: data.control, root: data.root, target: row.target, by, pid: holdPid } });
   };
   const log = path.join(opts.out, `shard-${opts.shard}.log`);
   const fd = fs.openSync(log, 'wx', 0o600);
@@ -2631,7 +2668,7 @@ async function shard(opts) {
   };
   const attempts = []; let firstFailure = 0, diskRetries = 0, reruns = 0, avoid;
   const failedSlots = new Set(), diskHosts = new Set();
-  let softExclusionsDropped;
+  let softExclusionsDropped = opts.batchSoftExclusionsDropped;
   const remaining = () => budgets.remaining();
   const stateFile = path.join(opts.out, `shard-${opts.shard}-state.json`);
   const resEvents = [];
@@ -2666,11 +2703,12 @@ async function shard(opts) {
       state.treeLeases.delete(slot);
     }
     checked(await runRes(['return', slot, '--by', by], true), `return ${slot}`);
+    if (opts.unitWorkers && readHold({slot})?.fields.by === by) throw Error('lease return readback still shows this owner');
   }
   try {
-    while (!state.cancel) {
+    while (!state.cancel || assigned) {
       opts.deadline = budgets.queue();
-      const attempt = { slot: null, host: null, exit: 1, durationSec: 0, log, returned: false };
+      const attempt = { slot: assigned?.slot || null, host: null, exit: 1, durationSec: 0, log, returned: false };
       const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true;
       const phases = attemptTiming(); state.currentAttemptTiming = phases;
       attempt.phaseTimings = phases.data;
@@ -2683,12 +2721,13 @@ async function shard(opts) {
       try {
         let rows = runRows(opts);
         if (!rows.length) throw Error('no open slots in pool');
-        const eligible = item => hasCapabilities(opts, item) && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot));
+        const eligible = item => (!opts.unitWorkers || item.dynamic) && hasCapabilities(opts, item) && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot));
         const callerAllows = item => softExclusionsDropped || eligibleSlot(opts, item);
         rows = rows.filter(eligible);
         if (!rows.length) throw Error('no open slot provides all required capabilities');
         // Bad descriptions must not cause a lease or an implicit local-user SSH login.
         if (rows.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
+        const legacyWorkers = opts.unitWorkers ? runRows(opts).filter(item => !item.dynamic).map(item => item.slot) : [];
         const retryHosts = new Set(diskHosts);
         const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host);
         if (avoid && rows.some(item => item.host !== avoid.host && callerAllows(item) && mayRetry(item))) retryHosts.add(avoid.host);
@@ -2696,158 +2735,170 @@ async function shard(opts) {
         const choices = internalChoices.filter(callerAllows);
         const possible = opts.splitExclusions && !opts.prewarm ? internalChoices : choices;
         if (!possible.length) throw Error('no open slot meets the requested placement constraints');
-        let affinities = {}; try { affinities = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'devbox-affinity.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-        let affinity = affinities[opts.affinity];
-        if (affinity?.project !== opts.project || affinity?.repository !== opts.snapshot.storeKey || affinity?.refFamily !== opts.refFamily) affinity = undefined;
-        if (affinity) {
-          const candidate = possible.find(item => item.slot === affinity.slot && item.host === affinity.host);
-          if (candidate) {
-            const root = await hostRoot(candidate, state, { deadline: opts.deadline });
-            const workspace = JSON.parse(checked(await ssh(candidate, 'warm-path', { root, project: opts.project,
-              key: opts.snapshot.storeKey, slot: candidate.slot, affinity: opts.affinity }, { state, timeout: Math.min(10000, remaining()) }), 'affinity workspace verification'));
-            if (!workspace) {
-              const file = path.join(cacheDir(), 'devbox-affinity.json');
-              await withStateLock(file, () => {
-                const current = JSON.parse(fs.readFileSync(file, 'utf8'));
-                if (current[opts.affinity]?.time === affinity.time && current[opts.affinity]?.slot === affinity.slot) {
-                  current[opts.affinity] = { ...current[opts.affinity], verifiedWorkspace: false }; writeJSON(file, current);
-                }
-              });
-              affinity = undefined;
-            }
-          } else affinity = undefined;
-        }
-        const affinitySlot = opts.preferSlot || affinity?.slot;
-        const preferred = avoid ? (possible.find(item => item.host !== avoid.host) || possible[0]).host : opts.preferHost || affinity?.host;
-        const common = ['--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.task, '--pid', String(process.pid)];
-        const placementFile=path.join(opts.out,`shard-${opts.shard}-placement.json`);
-        const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(opts.splitExclusions && !opts.prewarm || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
-        const refresh = async () => {
-          try { opts.inputSettings=inputSettings(sharedDir()); attempt.inputConfigWarned=false; }
-          catch(error) {
-            if(!opts.inputSettings) throw error;
-            if(!attempt.inputConfigWarned) emit(`[shard ${opts.shard}] invalid machine.conf reload; keeping last-good input settings\n`);
-            attempt.inputConfigWarned=true;
+        const diskCosts = {};
+        if (assigned) {
+          row = choices.find(item => item.slot === assigned.slot && item.host === assigned.host);
+          const hold = row && readHold(row);
+          if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid))
+            throw Error('group lease ownership or eligibility changed before preparation');
+          if (opts.batchInputs) {
+            attempt.inputPlan = { slots: { [row.slot]: opts.batchInputs[row.host] } };
           }
-          await phases.measure('metricsRefresh', () => refreshHostMetrics(possible, state, { timeout: Math.min(15000, remaining()) }));
-          if (opts.pool === 'devbox-cn' && heavyStaleEnabled()) {
-            for (const candidate of possible) {
-              if (state.cancel || remaining() < 15000) break;
-              try { await confirmDeadSlot(candidate, state); }
-              catch (error) {
-                if (/permission denied|gssapi|authentication failed/i.test(error.message)) throw error;
-                emit(`[shard ${opts.shard}] stale cleanup unconfirmed for ${candidate.slot}; retaining hold\n`);
+          if (state.cancel) throw Object.assign(Error('cancelled'), { code: state.cancel });
+        } else {
+          let affinities = {}; try { affinities = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'devbox-affinity.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          let affinity = affinities[opts.affinity];
+          if (affinity?.project !== opts.project || affinity?.repository !== opts.snapshot.storeKey || affinity?.refFamily !== opts.refFamily) affinity = undefined;
+          if (affinity) {
+            const candidate = possible.find(item => item.slot === affinity.slot && item.host === affinity.host);
+            if (candidate) {
+              const root = await hostRoot(candidate, state, { deadline: opts.deadline });
+              const workspace = JSON.parse(checked(await ssh(candidate, 'warm-path', { root, project: opts.project,
+                key: opts.snapshot.storeKey, slot: candidate.slot, affinity: opts.affinity }, { state, timeout: Math.min(10000, remaining()) }), 'affinity workspace verification'));
+              if (!workspace) {
+                const file = path.join(cacheDir(), 'devbox-affinity.json');
+                await withStateLock(file, () => {
+                  const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+                  if (current[opts.affinity]?.time === affinity.time && current[opts.affinity]?.slot === affinity.slot) {
+                    current[opts.affinity] = { ...current[opts.affinity], verifiedWorkspace: false }; writeJSON(file, current);
+                  }
+                });
+                affinity = undefined;
+              }
+            } else affinity = undefined;
+          }
+          const affinitySlot = opts.preferSlot || affinity?.slot;
+          const preferred = avoid ? (possible.find(item => item.host !== avoid.host) || possible[0]).host : opts.preferHost || affinity?.host;
+          const common = ['--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.task, '--pid', String(holdPid)];
+          const placementFile=path.join(opts.out,`shard-${opts.shard}-placement.json`);
+          const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(opts.splitExclusions && !opts.prewarm || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
+          const refresh = async () => {
+            try { opts.inputSettings=inputSettings(sharedDir()); attempt.inputConfigWarned=false; }
+            catch(error) {
+              if(!opts.inputSettings) throw error;
+              if(!attempt.inputConfigWarned) emit(`[shard ${opts.shard}] invalid machine.conf reload; keeping last-good input settings\n`);
+              attempt.inputConfigWarned=true;
+            }
+            await phases.measure('metricsRefresh', () => refreshHostMetrics(possible, state, { timeout: Math.min(15000, remaining()) }));
+            if (opts.pool === 'devbox-cn' && heavyStaleEnabled()) {
+              for (const candidate of possible) {
+                if (state.cancel || remaining() < 15000) break;
+                try { await confirmDeadSlot(candidate, state); }
+                catch (error) {
+                  if (/permission denied|gssapi|authentication failed/i.test(error.message)) throw error;
+                  emit(`[shard ${opts.shard}] stale cleanup unconfirmed for ${candidate.slot}; retaining hold\n`);
+                }
               }
             }
-          }
-          if (opts.placementInputs.length) {
-            const plan=await phases.measure('inputPlacement', () => inputPlan(opts,inputRows(),state));
-            attempt.inputPlan=plan;
-            if (!Object.values(plan.slots).some(value=>value.eligible)) {
-              emit(`[shard ${opts.shard}] input placement=${JSON.stringify(plan)}\n`);
-              throw Error('no eligible host: '+Object.values(plan.slots).flatMap(value=>value.hardReasons).join('; '));
+            if (opts.placementInputs.length) {
+              const plan=await phases.measure('inputPlacement', () => inputPlan(opts,inputRows(),state));
+              attempt.inputPlan=plan;
+              if (!Object.values(plan.slots).some(value=>value.eligible)) {
+                emit(`[shard ${opts.shard}] input placement=${JSON.stringify(plan)}\n`);
+                throw Error('no eligible host: '+Object.values(plan.slots).flatMap(value=>value.hardReasons).join('; '));
+              }
+              writeJSON(placementFile,plan);
             }
-            writeJSON(placementFile,plan);
+          };
+          await refresh();
+          const treeInventory = {};
+          for (const [host, candidate] of new Map(possible.filter(item => state.treeSettings[item.host]).map(item => [item.host, item]))) {
+            const root = await hostRoot(candidate, state, { deadline: opts.deadline });
+            treeInventory[host] = JSON.parse(checked(await ssh(candidate, 'tree-list', { root,
+              slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'tree affinity inventory'));
           }
-        };
-        await refresh();
-        const treeInventory = {};
-        for (const [host, candidate] of new Map(possible.filter(item => state.treeSettings[item.host]).map(item => [item.host, item]))) {
-          const root = await hostRoot(candidate, state, { deadline: opts.deadline });
-          treeInventory[host] = JSON.parse(checked(await ssh(candidate, 'tree-list', { root,
-            slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'tree affinity inventory'));
-        }
-        const treeHint = !opts.preferSlot && treePreference(choices.filter(item => state.treeSettings[item.host]
-          && freeSlot(sharedDir(), item) && !quarantinedHosts(sharedDir()).has(item.host)), treeInventory, opts.project, opts.snapshot.storeKey, preferred);
-        if (treeHint) {
-          attempt.treeAffinity = { ...treeHint, applied: opts.preferSlotSupported };
-          emit(`[shard ${opts.shard}] tree affinity=${JSON.stringify(attempt.treeAffinity)} (soft res hint)\n`);
-        }
-        const diskCosts = {};
-        if (opts.diskCostsSupported) for (const [host, candidate] of new Map(possible.map(item => [item.host, item]))) {
-          const root = await hostRoot(candidate, state, { deadline: opts.deadline });
-          const present = treeInventory[host]
-            ? treeInventory[host].filter(item => item.project === opts.project && item.store === opts.snapshot.storeKey).map(item => item.slot)
-            : JSON.parse(checked(await ssh(candidate, 'workspaces', { root, project: opts.project, key: opts.snapshot.storeKey,
-              slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'workspace disk inventory'));
-          for (const slot of present) if (possible.some(item => item.host === host && item.slot === slot)) diskCosts[slot] = 0;
-          const retained = JSON.parse(checked(await ssh(candidate, 'retained-disk', { root }, { state, timeout: remaining() }), 'retained disk inventory'));
-          for (const [slot, bytes] of Object.entries(retained)) if (bytes > 0 && possible.some(item => item.host === host && item.slot === slot))
-            diskCosts[slot] = (diskCosts[slot] ?? 20) + bytes / GiB;
-        }
-        const diskCostFile = path.join(opts.out, `shard-${opts.shard}-disk-costs.json`);
-        if (opts.diskCostsSupported) writeJSON(diskCostFile, diskCosts);
-        const diskArgs = opts.diskCostsSupported ? ['--disk-gib-file', diskCostFile] : [];
-        attempt.diskCosts = diskCosts;
-        const weightArgs = ['cores', 'memGib', 'diskGib'].flatMap(name => opts[name] === undefined ? [] : ['--' + name.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), String(opts[name])]);
-        const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : [])];
-        if (opts.leaseEstimateSupported) {
-          const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
-          const measured = median(timing?.leaseDurations || []);
-          const estimate = measured || median([...(timing?.placement?.cold || []), ...(timing?.placement?.warm || [])]);
-          if (estimate > 0) args.push('--expected-seconds', String(Math.min(86400, Math.ceil(estimate))));
-        }
-        if (opts.warmFamilySupported) args.push('--warm-family', opts.refFamily);
-        const callerSlots = softExclusionsDropped ? [] : opts.excludeSlot;
-        const callerHosts = softExclusionsDropped ? [] : opts.excludeHost;
-        if (opts.splitExclusions) {
-          if (failedSlots.size) args.push('--hard-exclude-slot', [...failedSlots].join(','));
-          if (retryHosts.size) args.push('--hard-exclude-host', [...retryHosts].join(','));
-          if ((callerSlots.length || callerHosts.length) && opts.excludeReason) args.push('--exclude-reason', opts.excludeReason);
-        }
-        const skipSlots = opts.splitExclusions ? callerSlots : [...new Set([...callerSlots, ...failedSlots])];
-        const skipHosts = opts.splitExclusions ? callerHosts : [...new Set([...callerHosts, ...retryHosts])];
-        if (opts.excludeSlotSupported && skipSlots.length) args.push('--exclude-slot', skipSlots.join(','));
-        if (opts.excludeHostSupported && skipHosts.length) args.push('--exclude-host', skipHosts.join(','));
-        if (preferred && opts.preferSupported) args.push('--prefer-host', preferred);
-        if (opts.needSupported && opts.need.length) args.push('--need', opts.need.join(','));
-        const warm = choices.find(item => item.slot === affinitySlot && (opts.preferSlot || item.host === preferred));
-        if (opts.preferSlotSupported && (opts.preferSlot || treeHint || warm)) args.push('--prefer-slot', opts.preferSlot || treeHint?.slot || warm.slot);
-        let acquire;
-        const preferredSlots = opts.preferSlotSupported ? [] : warm ? [warm] : !opts.preferSupported ? choices.filter(item => item.host === preferred) : [];
-        if (opts.prewarm) {
-          const candidates = opts.prewarmSlots.map(slot => choices.find(item => item.slot === slot)).filter(Boolean);
-          for (const candidate of candidates) {
-            if (quarantinedHosts(sharedDir()).has(candidate.host) || heldSlots(sharedDir(), candidate.host).length) break;
-            const inputScore=attempt.inputPlan?.slots[candidate.slot];
-            if (inputScore && !inputScore.eligible) continue;
-            const prewarmArgs=[...diskArgs,...(inputScore ? ['--extra-disk-gib',String(inputScore.extraDiskGiB)] : [])];
-            const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...prewarmArgs]);
+          const treeHint = !opts.preferSlot && treePreference(choices.filter(item => state.treeSettings[item.host]
+            && freeSlot(sharedDir(), item) && !quarantinedHosts(sharedDir()).has(item.host)), treeInventory, opts.project, opts.snapshot.storeKey, preferred);
+          if (treeHint) {
+            attempt.treeAffinity = { ...treeHint, applied: opts.preferSlotSupported };
+            emit(`[shard ${opts.shard}] tree affinity=${JSON.stringify(attempt.treeAffinity)} (soft res hint)\n`);
+          }
+          if (opts.diskCostsSupported) for (const [host, candidate] of new Map(possible.map(item => [item.host, item]))) {
+            const root = await hostRoot(candidate, state, { deadline: opts.deadline });
+            const present = treeInventory[host]
+              ? treeInventory[host].filter(item => item.project === opts.project && item.store === opts.snapshot.storeKey).map(item => item.slot)
+              : JSON.parse(checked(await ssh(candidate, 'workspaces', { root, project: opts.project, key: opts.snapshot.storeKey,
+                slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'workspace disk inventory'));
+            for (const slot of present) if (possible.some(item => item.host === host && item.slot === slot)) diskCosts[slot] = 0;
+            const retained = JSON.parse(checked(await ssh(candidate, 'retained-disk', { root }, { state, timeout: remaining() }), 'retained disk inventory'));
+            for (const [slot, bytes] of Object.entries(retained)) if (bytes > 0 && possible.some(item => item.host === host && item.slot === slot))
+              diskCosts[slot] = (diskCosts[slot] ?? 20) + bytes / GiB;
+          }
+          const diskCostFile = path.join(opts.out, `shard-${opts.shard}-disk-costs.json`);
+          if (opts.diskCostsSupported) writeJSON(diskCostFile, diskCosts);
+          const diskArgs = opts.diskCostsSupported ? ['--disk-gib-file', diskCostFile] : [];
+          attempt.diskCosts = diskCosts;
+          const weightArgs = ['cores', 'memGib', 'diskGib'].flatMap(name => opts[name] === undefined ? [] : ['--' + name.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), String(opts[name])]);
+          const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : [])];
+          if (opts.leaseEstimateSupported) {
+            const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
+            const measured = median(timing?.leaseDurations || []);
+            const estimate = measured || median([...(timing?.placement?.cold || []), ...(timing?.placement?.warm || [])]);
+            if (estimate > 0) args.push('--expected-seconds', String(Math.min(86400, Math.ceil(estimate))));
+          }
+          if (opts.warmFamilySupported) args.push('--warm-family', opts.refFamily);
+          const callerSlots = softExclusionsDropped ? [] : opts.excludeSlot;
+          const callerHosts = softExclusionsDropped ? [] : opts.excludeHost;
+          if (opts.splitExclusions) {
+            if (failedSlots.size || legacyWorkers.length) args.push('--hard-exclude-slot', [...failedSlots, ...legacyWorkers].join(','));
+            if (retryHosts.size) args.push('--hard-exclude-host', [...retryHosts].join(','));
+            if ((callerSlots.length || callerHosts.length) && opts.excludeReason) args.push('--exclude-reason', opts.excludeReason);
+          }
+          const skipSlots = opts.splitExclusions ? callerSlots : [...new Set([...callerSlots, ...failedSlots])];
+          const skipHosts = opts.splitExclusions ? callerHosts : [...new Set([...callerHosts, ...retryHosts])];
+          if (opts.excludeSlotSupported && skipSlots.length) args.push('--exclude-slot', skipSlots.join(','));
+          if (opts.excludeHostSupported && skipHosts.length) args.push('--exclude-host', skipHosts.join(','));
+          if (preferred && opts.preferSupported) args.push('--prefer-host', preferred);
+          if (opts.needSupported && opts.need.length) args.push('--need', opts.need.join(','));
+          const warm = choices.find(item => item.slot === affinitySlot && (opts.preferSlot || item.host === preferred));
+          if (opts.preferSlotSupported && (opts.preferSlot || treeHint || warm)) args.push('--prefer-slot', opts.preferSlot || treeHint?.slot || warm.slot);
+          let acquire;
+          const preferredSlots = opts.preferSlotSupported ? [] : warm ? [warm] : !opts.preferSupported ? choices.filter(item => item.host === preferred) : [];
+          if (opts.prewarm) {
+            const candidates = opts.prewarmSlots.map(slot => choices.find(item => item.slot === slot)).filter(Boolean);
+            for (const candidate of candidates) {
+              if (quarantinedHosts(sharedDir()).has(candidate.host) || heldSlots(sharedDir(), candidate.host).length) break;
+              const inputScore=attempt.inputPlan?.slots[candidate.slot];
+              if (inputScore && !inputScore.eligible) continue;
+              const prewarmArgs=[...diskArgs,...(inputScore ? ['--extra-disk-gib',String(inputScore.extraDiskGiB)] : [])];
+              const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...prewarmArgs]);
+              if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
+              if (take.code !== 2 && take.code !== 3) checked(take, 'prewarm slot acquisition');
+            }
+            if (!acquire) { attempt.skipped = true; attempt.exit = 0; emit(`[shard ${opts.shard}] prewarm skipped: host is busy\n`); break; }
+          } else if (!avoid && !opts.placementInputs.length) for (const candidate of preferredSlots) {
+            const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...diskArgs]);
             if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
-            if (take.code !== 2 && take.code !== 3) checked(take, 'prewarm slot acquisition');
+            if (take.code !== 2 && take.code !== 3) checked(take, 'affinity slot acquisition');
           }
-          if (!acquire) { attempt.skipped = true; attempt.exit = 0; emit(`[shard ${opts.shard}] prewarm skipped: host is busy\n`); break; }
-        } else if (!avoid && !opts.placementInputs.length) for (const candidate of preferredSlots) {
-          const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...diskArgs]);
-          if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
-          if (take.code !== 2 && take.code !== 3) checked(take, 'affinity slot acquisition');
-        }
-        if (!acquire) {
-          let refreshing;
-          const timer = setInterval(() => {
-            if (!refreshing) refreshing = refresh().catch(error=>{attempt.placementError=error.message; state.stop(74);}).finally(() => { refreshing = null; });
-          }, heavyStaleEnabled() ? 30000 : 60000);
-          try { acquire = await runRes(args); }
-          finally { clearInterval(timer); await refreshing; }
-        }
-        const dropped = /^softExclusionsDropped=(\{.*\})$/m.exec(acquire.stdout);
-        if (opts.splitExclusions && dropped) softExclusionsDropped = attempt.softExclusionsDropped = JSON.parse(dropped[1]);
-        const match = /^slot=(\S+)$/m.exec(acquire.stdout);
-        if (match) attempt.slot = match[1];
-        checked(acquire, 'slot acquisition');
-        if (!attempt.slot) throw Error('res did not return slot=');
-        rows = runRows(opts);
-        row = rows.find(item => item.slot === attempt.slot);
-        if (!row?.target) throw Error('acquired slot is no longer an open mapped pool member');
-        if (!eligible(row) || !callerAllows(row) || !mayRetry(row)) {
-          await release(row.slot); attempt.slot = null;
-          if (opts.prewarm) { attempt.returned = true; attempt.skipped = true; attempt.exit = 0; break; }
-          // Old controllers have no preference/exclusion flag. Keep arbitration in res.
-          row = choices.find(item => avoid && item.host !== avoid.host) || choices[0];
-          if (!row) throw Error('no alternate slot meets the requested placement constraints');
-          const result = await runRes(['wait', row.slot, ...common, ...diskArgs, '--timeout', String(remaining() / 60000)]);
-          if (!result.code) attempt.slot = row.slot;
-          checked(result, 'alternate slot acquisition');
+          if (!acquire) {
+            let refreshing;
+            const timer = setInterval(() => {
+              if (!refreshing) refreshing = refresh().catch(error=>{attempt.placementError=error.message; state.stop(74);}).finally(() => { refreshing = null; });
+            }, heavyStaleEnabled() ? 30000 : 60000);
+            try { acquire = await runRes(args); }
+            finally { clearInterval(timer); await refreshing; }
+          }
+          const dropped = /^softExclusionsDropped=(\{.*\})$/m.exec(acquire.stdout);
+          if (opts.splitExclusions && dropped) softExclusionsDropped = attempt.softExclusionsDropped = JSON.parse(dropped[1]);
+          const match = /^slot=(\S+)$/m.exec(acquire.stdout);
+          if (match) attempt.slot = match[1];
+          checked(acquire, 'slot acquisition');
+          if (!attempt.slot) throw Error('res did not return slot=');
+          rows = runRows(opts);
+          row = rows.find(item => item.slot === attempt.slot);
+          if (!row?.target) throw Error('acquired slot is no longer an open mapped pool member');
+          if (!eligible(row) || !callerAllows(row) || !mayRetry(row)) {
+            await release(row.slot); attempt.slot = null;
+            if (opts.unitWorkers) throw Error('worker lease no longer satisfies its placement constraints');
+            if (opts.prewarm) { attempt.returned = true; attempt.skipped = true; attempt.exit = 0; break; }
+            // Old controllers have no preference/exclusion flag. Keep arbitration in res.
+            row = choices.find(item => avoid && item.host !== avoid.host) || choices[0];
+            if (!row) throw Error('no alternate slot meets the requested placement constraints');
+            const result = await runRes(['wait', row.slot, ...common, ...diskArgs, '--timeout', String(remaining() / 60000)]);
+            if (!result.code) attempt.slot = row.slot;
+            checked(result, 'alternate slot acquisition');
+          }
         }
         attempt.host = row.host;
         acquiredAt = Date.now();
@@ -2867,7 +2918,7 @@ async function shard(opts) {
         let tree;
         if (state.treeSettings[row.host] && storeName.startsWith('id-')) {
           const own = readHold(row);
-          if (!own || own.fields.by !== by || own.fields.pid !== String(process.pid)) throw Error('slot ownership changed before tree placement');
+          if (!own || own.fields.by !== by || own.fields.pid !== String(holdPid)) throw Error('slot ownership changed before tree placement');
           const heldTreeOwners = Object.fromEntries(heldSlots(sharedDir(), row.host).map(member => {
             const hold = readHold(member);
             return [member.slot, hold ? createHash('sha256').update(hold.text).digest('hex') : null];
@@ -2959,6 +3010,21 @@ async function shard(opts) {
         phases.phase('inputPreparation');
         const inputMap=opts.inputs.length ? await seedInputs(row,data,opts,attempt,state,emit,remaining,() => recordRun(row, data)) : null;
         let job = opts.units ? remoteCommand('units', remoteScripts.units, { control: data.control, command, units: opts.units }) : command;
+        if (opts.unitWorkers) {
+          const hold = readHold(row);
+          const cpu = Number(opts.workerCores), memory = Math.floor(Number(opts.workerMemory) * GiB);
+          if (!row.dynamic || !hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)
+              || !(Number(hold.fields.claim_cores) >= cpu * opts.unitWorkers - 1e-8)
+              || !(Number(hold.fields.claim_mem) * GiB >= memory * opts.unitWorkers))
+            throw Error('unit CPU and memory ceilings exceed the measured lease');
+          attempt.workerBudget = { workers: opts.unitWorkers, cpuQuota: cpu, memoryBytes: memory };
+          job = remoteCommand('unit-workers', unitWorkersScript, {
+            ...attempt.workerBudget, cpu, memory, control: data.control, workspace, command, units: opts.units,
+            toolchains: `${root}/shared/toolchains`, inputMap, env: opts.env, isolated: Boolean(opts.workerTrees),
+            untracked: [...opts.snapshot.untracked, ...opts.snapshot.modules.flatMap(mod =>
+              mod.untracked.map(file => path.posix.join(mod.parent, mod.relative, file)))],
+          });
+        }
         if (opts.prewarm) job = `nice -n 10 bash -c ${quote(job)}`;
         launched = true;
         const caches = { GRADLE_USER_HOME: `${root}/shared/gradle`, npm_config_cache: `${root}/shared/npm`, PNPM_STORE_DIR: `${root}/shared/pnpm`, CCACHE_DIR: `${root}/shared/ccache`, CCACHE_MAXSIZE: '20G', PIP_CACHE_DIR: `${root}/shared/pip`, DEVBOX_TOOLCHAINS: `${root}/shared/toolchains` };
@@ -3028,7 +3094,7 @@ async function shard(opts) {
             if (clean) emit(`[shard ${opts.shard}] SSH reconnected and confirmed remote cleanup\n`);
             else {
               attempt.remoteJobStillRunning = recovery === 'group-running';
-              attempt.retainedRun = { control: data.control, root: data.root, target: row.target, by, pid: process.pid };
+              attempt.retainedRun = { control: data.control, root: data.root, target: row.target, by, pid: holdPid };
               attempt.stopCommand = `${quote(process.execPath)} ${quote(script)} stop --out ${quote(opts.out)} --run-id ${opts.runId}`;
             }
           } else if (attempt.authenticationBlocked) {
@@ -3038,7 +3104,7 @@ async function shard(opts) {
             clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
           }
           if (!clean) {
-            attempt.retainedRun ||= { control: data.control, root: data.root, target: row.target, by, pid: process.pid };
+            attempt.retainedRun ||= { control: data.control, root: data.root, target: row.target, by, pid: holdPid };
             attempt.stopCommand ||= `${quote(process.execPath)} ${quote(script)} stop --out ${quote(opts.out)} --run-id ${opts.runId}`;
             attempt.cleanupUnconfirmed = true;
             attempt.exit ||= 70;
@@ -3050,7 +3116,7 @@ async function shard(opts) {
               emit(`[shard ${opts.shard}] BLOCKED: cleanup pending marker could not be saved; retain owned hold: ${error.message}\n`);
             }
             if (opts.retainRemoteSupported) {
-              const retained = await runRes(['retain-remote', attempt.slot, '--by', by, '--pid', String(process.pid)], true);
+              const retained = await runRes(['retain-remote', attempt.slot, '--by', by, '--pid', String(holdPid)], true);
               if (retained.code) {
                 attempt.retentionError = retained.stderr.trim() || `res exit ${retained.code}`;
                 emit(`[shard ${opts.shard}] could not protect held slot from stale reclaim: ${attempt.retentionError}\n`);
@@ -3089,10 +3155,15 @@ async function shard(opts) {
             phases.phase('transferOut');
             const timings = await ssh(row, 'timings', data, { cancellable: false, state, timeout: 30000 });
             try {
-              attempt.unitTimings = JSON.parse(checked(timings, 'unit timing fetch')).units;
+              const receipt = JSON.parse(checked(timings, 'unit timing fetch'));
+              attempt.unitTimings = receipt.units;
+              if (opts.unitWorkers && Number.isFinite(receipt.sourcePreparationSec) && receipt.sourcePreparationSec >= 0)
+                attempt.unitSourcePreparationSec = receipt.sourcePreparationSec;
               if (!Array.isArray(attempt.unitTimings)) throw Error('invalid unit timing records');
               attempt.unitTimings = attempt.unitTimings.filter(record => opts.units.includes(record.unit));
-            } catch (error) { attempt.timingError = error.message; emit(`[shard ${opts.shard}] ${error.message}\n`); }
+              if (opts.unitWorkers && !attempt.exit && new Set(attempt.unitTimings.map(record => record.unit)).size !== opts.units.length)
+                throw Error('group completed without a receipt for every unit');
+            } catch (error) { if (opts.unitWorkers) attempt.exit ||= 74; attempt.timingError = error.message; emit(`[shard ${opts.shard}] ${error.message}\n`); }
           }
           if (clean && opts.artifacts.length) {
             phases.phase('transferOut');
@@ -3197,7 +3268,7 @@ async function shard(opts) {
             const info = path.join(sharedDir(), 'locks', `${member.slot}.d`, 'info');
             try {
               const fields = Object.fromEntries(fs.readFileSync(info, 'utf8').trim().split('\n').map(line => line.split('\t')));
-              if (fields.by === by && fields.pid === String(process.pid)) await release(member.slot);
+              if (fields.by === by && fields.pid === String(holdPid)) await release(member.slot);
             } catch (error) { if (error.code !== 'ENOENT') { attempt.exit ||= 70; attempt.returnError = error.message; } }
           }
         }
@@ -3207,6 +3278,9 @@ async function shard(opts) {
         phases.finish(); state.currentAttemptTiming = null;
         emit(`[shard ${opts.shard}] attempt phases ${timingLine(attempt.phaseTimings)}\n`);
       }
+      assigned = undefined;
+      by = localBy;
+      holdPid = process.pid;
       if (attempt.exit && softExclusionsDropped) {
         const guidance = 'Soft exclusions were dropped automatically. Rerun with --exclude-reason if the host binding is required.';
         attempt.error = attempt.error ? `${attempt.error} ${guidance}` : guidance;
@@ -3625,6 +3699,72 @@ export async function retainedArtifacts(args, retire = false) {
   }
 }
 
+function workerLane(opts, workers) {
+  const reserve = value => (Math.ceil(Number(value) * workers * 1e6) / 1e6).toFixed(6);
+  return { unitWorkers: workers, workerCores: opts.cores, workerMemory: opts.memGib,
+    cores: reserve(opts.cores), memGib: reserve(opts.memGib),
+    diskGib: opts.diskGib };
+}
+
+async function acquireWorkerBatch(opts, state, by) {
+  const deadline = Date.now() + opts.queueTimeout * 60000;
+  const file = path.join(opts.out, 'batch-request.json');
+  const timing = readTimings(opts.snapshot.storeKey);
+  const measured = timing.commands?.[opts.commandKey]?.overhead || [];
+  const request = workerBatch(opts, opts.units, timing.units || {}, median(measured) || 30);
+  writeJSON(file, request);
+  const placementFile = path.join(opts.out, 'batch-inputs.json');
+  let inputs, placed, refreshing;
+  const refresh = async () => {
+    const rows = runRows(opts).filter(row => row.dynamic && hasCapabilities(opts, row)
+      && (!opts.excludeReason || eligibleSlot(opts, row)));
+    if (!rows.length) throw Error('workers require eligible measured host rows');
+    await refreshHostMetrics(rows, state, { timeout: Math.min(15000, deadline-Date.now()) });
+    if (opts.placementInputs.length) {
+      inputs = await inputPlan({ ...opts, deadline }, rows, state);
+      writeJSON(placementFile, inputs);
+    }
+  };
+  await refresh();
+  const remaining = deadline - Date.now();
+  if (state.cancel || remaining <= 0) throw Error('batch setup exceeded its queue budget or was cancelled');
+  const args = ['wait-pool', opts.pool, '--batch-file', file,
+    '--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.task, '--pid', String(process.pid),
+    '--cores', opts.cores, '--mem-gib', opts.memGib, '--disk-gib', opts.diskGib,
+    '--timeout', (Math.max(1, remaining-1000)/60000).toFixed(6), '--warm-family', opts.refFamily];
+  if (opts.leaseEstimateSupported) args.push('--expected-seconds', String(Math.min(86400,
+    Math.ceil(request.critical.at(-1) + request.overhead))));
+  for (const [flag, value] of [
+    ['--need', opts.need.join(',')], ['--exclude-slot', opts.excludeSlot.join(',')],
+    ['--exclude-host', opts.excludeHost.join(',')], ['--exclude-reason', opts.excludeReason],
+    ['--prefer-host', opts.preferHost], ['--prefer-slot', opts.preferSlot],
+    ['--placement-file', inputs && placementFile],
+  ]) if (value) args.push(flag, value);
+  const timer = setInterval(() => {
+    if (!refreshing) refreshing = refresh().catch(error => { console.error(error.message); state.stop(74); })
+      .finally(() => { refreshing = null; });
+  }, 60000);
+  try {
+    const result = await executeRes(args, { state, timeout: remaining, rawCapture: true,
+      onOutput: (line, stream) => (stream === 'stderr' ? process.stderr : process.stdout).write(line) });
+    const stdout = checked(result, 'batch admission');
+    const match = /^batch=(.*)$/m.exec(stdout);
+    if (!match) throw Error('batch admission did not return a layout');
+    placed = JSON.parse(match[1]);
+    if (!Array.isArray(placed.leases) || !placed.leases.length
+        || placed.leases.some(lease => !Number.isInteger(lease.workers) || lease.workers < 1)
+        || placed.leases.reduce((sum, lease) => sum + lease.workers, 0) !== placed.workers
+        || placed.workers > request.critical.length
+        || (placed.leases.length > 1 && placed.leases.some(lease => lease.workers !== 1))
+        || new Set(placed.leases.map(lease => lease.slot)).size !== placed.leases.length)
+      throw Error('invalid admitted layout');
+    return { placed, inputs, history: timing.units || {}, deadline };
+  } finally {
+    clearInterval(timer);
+    await refreshing;
+  }
+}
+
 async function main(args) {
   if (args[0] === 'check-cleanup-pending') {
     if (args.length!==3 || args[1]!=='--slot') throw Error('check-cleanup-pending --slot ID');
@@ -3660,7 +3800,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -3683,6 +3823,9 @@ async function main(args) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-run-'));
   const state = cancellationState(Object.values(opts.env));
   const workers = new Set();
+  const coordinateWorkers = opts.workers && opts.shards === 1;
+  const batchBy = coordinateWorkers && `${opts.task}-batch-${runId}`;
+  const handedOff = new Set();
   const stop = code => { state.stop(code); for (const signalChild of workers) signalChild('SIGTERM'); };
   for (const [signal, code] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })) process.on(signal, () => stop(code));
   const watchPid = Number(opts.watchPid || process.ppid);
@@ -3697,6 +3840,7 @@ async function main(args) {
     if (opts.unitsFile) opts.units = parseUnits(fs.readFileSync(opts.unitsFile, 'utf8'));
     else if (opts.command.includes('{units}')) opts.units = parseUnits(discoverUnits(opts.snapshot.files).join('\n'));
     if (opts.units?.some(unit => !opts.snapshot.files.includes(unit))) throw Error('unit is absent from the source snapshot');
+    if (opts.workers && !opts.units) throw Error('--workers needs at least one validated unit');
     delete opts.snapshot.files;
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
     opts.commandKey=commandKey;
@@ -3706,15 +3850,20 @@ async function main(args) {
     const prewarm = opts.prewarm ? await planPrewarm(opts, state) : null;
     let plan;
     if (opts.prewarm) plan = { count: prewarm.length, strategy: 'prewarm', groups: prewarm.map(() => null) };
-    else {
-      const rows = runRows(opts).filter(row => eligibleSlot(opts, row));
+    else if (!coordinateWorkers) {
+      const rows = runRows(opts).filter(row => eligibleSlot(opts, row) && (!opts.workers || row.dynamic));
       if (rows.some(row => !row.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
       if (opts.shards === 'auto' && rows.some(row=>row.dynamic)) await refreshHostMetrics(rows, state, { timeout: 15000 });
       const blocked = opts.shards === 'auto' ? quarantinedHosts(sharedDir()) : new Set();
-      plan = planShards(opts.shards, dynamicShardCapacity(rows.filter(row => freeSlot(sharedDir(), row) && !blocked.has(row.host)), opts), opts.units, readTimings(opts.snapshot.storeKey), commandKey);
+      const history = readTimings(opts.snapshot.storeKey);
+      const sizing = opts.workers && opts.shards === 'auto'
+        ? { ...opts, ...workerLane(opts, workerBatch(opts, opts.units, history.units || {}, 0).critical.length) }
+        : opts;
+      const free = rows.filter(row => freeSlot(sharedDir(), row) && !blocked.has(row.host));
+      plan = planShards(opts.shards, dynamicShardCapacity(free, sizing), opts.units, history, commandKey);
     }
     const requestedShards = opts.shards;
-    opts.shards = plan.count;
+    if (plan) opts.shards = plan.count;
     if (opts.prewarm || requestedShards === 'auto') console.log(`shards=${opts.shards} strategy=${plan.strategy}${!opts.shards ? ' (no idle eligible hosts)' : ''}`);
     if (state.cancel) return state.cancel;
     // Probe both `res help` (lists wait-pool flags without a prefix) and the legacy `wait-pool --help`.
@@ -3746,6 +3895,26 @@ async function main(args) {
     opts.splitExclusions = helpText.includes('--exclude-reason') && helpText.includes('--hard-exclude-host') && helpText.includes('--hard-exclude-slot');
     if (!opts.splitExclusions && !opts.excludeReason && (opts.excludeSlot.length || opts.excludeHost.length))
       console.error('devbox-run: installed res treats exclusions as fixed; update res to enable soft fallback');
+    let batch;
+    if (opts.workers && !opts.splitExclusions) throw Error('--workers requires matching res admission flags');
+    if (coordinateWorkers) {
+      if (!helpText.includes('--batch-file')) throw Error('--workers requires matching res batch admission');
+      batch = await acquireWorkerBatch(opts, state, batchBy);
+      if (state.cancel) return state.cancel;
+      const { placed } = batch;
+      const history = batch.history;
+      const groups = placed.leases.length > 1 ? assignUnits(opts.units, placed.leases.length, history).groups
+        : [opts.units.toSorted((a, b) => (history[b]?.durationSec || 0) - (history[a]?.durationSec || 0))];
+      plan = { count: placed.leases.length, strategy: placed.strategy, groups, placement: placed };
+      opts.shards = plan.count;
+      writeJSON(path.join(opts.out, 'batch-placement.json'), placed);
+    }
+    if (opts.workers && !batch) {
+      const history = readTimings(opts.snapshot.storeKey).units || {};
+      plan.workers = plan.groups.map(group => workerBatch(opts, group, history, 0).critical.length);
+      plan.groups = plan.groups.map(group =>
+        group.toSorted((a, b) => (history[b]?.durationSec || 0) - (history[a]?.durationSec || 0)));
+    }
     const shards = await Promise.all(Array.from({ length: opts.shards }, (_, index) => new Promise(resolve => {
       const child = fork(script, ['--internal-shard'], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
       const signalChild = ownChild(child); workers.add(signalChild); let result;
@@ -3756,7 +3925,17 @@ async function main(args) {
         workers.delete(signalChild);
         resolve(result || { shard: index + 1, slot: null, host: null, exit: code || (signal ? 143 : 1), error: 'shard process exited without cleanup report' });
       });
-      child.send({ ...opts, runId, units: plan.groups[index], ...(opts.prewarm ? { prewarmSlots: prewarm[index] } : {}), shard: index + 1, parentPid: process.pid });
+      const lease = batch?.placed.leases[index];
+      const width = lease?.workers || plan.workers?.[index];
+      const extra = width ? workerLane(opts, width) : {};
+      if (lease) Object.assign(extra, { assignedLease: { ...lease, by: batchBy },
+        batchSoftExclusionsDropped: batch.placed.softExclusionsDropped,
+        queueTimeout: Math.max(0, batch.deadline - Date.now()) / 60000,
+        batchInputs: { [lease.host]: batch.inputs?.slots[lease.slot] ??
+          Object.values(batch.inputs?.slots || {}).find(entry => entry.host === lease.host && entry.eligible) },
+      });
+      if (lease && child.pid) handedOff.add(lease.slot);
+      child.send({ ...opts, ...extra, runId, units: plan.groups[index], ...(opts.prewarm ? { prewarmSlots: prewarm[index] } : {}), shard: index + 1, parentPid: process.pid });
       if (state.cancel) signalChild('SIGTERM');
     })));
     let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;
@@ -3776,7 +3955,24 @@ async function main(args) {
     }
     console.log(`summary=${path.join(opts.out, 'summary.json')} exit=${exit}`);
     return exit;
-  } finally { clearInterval(watch); await closeControlConnections(state); fs.rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    clearInterval(watch);
+    try {
+      if (batchBy) {
+        // Cancellation can race the controller's result. Only leases that
+        // never reached a shard have no possible remote preparation.
+        for (const row of runRows(opts)) {
+          const hold = readHold(row)?.fields;
+          if (handedOff.has(row.slot) || hold?.by !== batchBy || hold.pid !== String(process.pid)) continue;
+          checked(await executeRes(['return', row.slot, '--by', batchBy], { timeout: 30000, cancellable: false }), 'unstarted batch return');
+          if (readHold(row)?.fields.by === batchBy) throw Error('unstarted batch return readback failed');
+        }
+      }
+    } finally {
+      await closeControlConnections(state);
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === script) {
