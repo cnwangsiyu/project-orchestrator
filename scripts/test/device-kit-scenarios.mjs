@@ -147,6 +147,8 @@ else if (tool === 'xcrun') {
     if (args[1] === 'export') out('<trace><state fmt="' + (s.thermal || 'Nominal') + '"/></trace>');
   } else {
     const legacy = after('--device') === 'FAKEIOS8';
+    // Real devicectl fails to decode an empty --environment-variables dictionary.
+    if (args.includes('--environment-variables') && after('--environment-variables') === '{}') error('Unable to decode environment variables');
     if (args[3] === 'lockState') {
       if (legacy && !s.legacyUnlocked) error('unsupported device');
       json({ result: { passcodeRequired: false, unlockedSinceBoot: true } });

@@ -474,7 +474,9 @@ function controller(id, profile, context, lease, checkLease, native) {
         '-c', 'android.intent.category.LAUNCHER', ...extras, ...component].map(shellQuote).join(' ')]);
     } else if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
-        ...(opts.out && !wake ? ['--console'] : []), '--environment-variables', JSON.stringify(env),
+        ...(opts.out && !wake ? ['--console'] : []),
+        // devicectl cannot decode an empty dictionary; omit the option when no variables are set.
+        ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
         ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true });
