@@ -12,6 +12,7 @@ import { validRulesSession } from './lib/rules-delivery.mjs';
 import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
 import { acquireLock, writeJson } from './lib/shared-file.mjs';
 import { readInboxAsync } from './lib/worker-events.mjs';
+import { continuationProject } from './lib/continuation-context.mjs';
 
 const MINUTE = 60_000;
 const OVERDUE = 15 * MINUTE, DEAD = 20 * MINUTE, ESCALATE = 30 * MINUTE, COOLDOWN = 120 * MINUTE;
@@ -147,6 +148,8 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const heartbeatBaseline = lastHeartbeat ?? Math.max(started, monitoringSince);
       const hooksDead = lastEnd - heartbeatBaseline >= DEAD;
       const overdue = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
+      const overdueResults = overdue.filter(row => ['finished', 'failed'].includes(row.event));
+      const oldestOverdueResultAt = overdueResults.reduce((oldest, row) => Math.min(oldest, row.t), Infinity);
       const workers = [...new Set(overdue.map(workerName))];
       const before = previous.get(sessionId), attempt = lastAttempts.get(sessionId);
       const attemptAt = time(attempt?.at);
@@ -155,9 +158,14 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const recoveryPending = Boolean(attempt && confirmedRecoveryAt !== attempt.at);
       const needsRecovery = hooksDead || overdue.length > 0;
       const unresolvedSince = needsRecovery || recoveryPending ? before?.unresolvedSince ?? at : null;
-      const row = { id, sessionId, title: title.trim(), lastActivity: iso(lastActivity),
+      let project = null;
+      // Project metadata enriches the board without affecting recovery decisions.
+      try { project = continuationProject({ session_id: sessionId, session_title: title, cwd: state.cwd ?? agent.cwd }, {}); }
+      catch { /* The collector can still classify the session without a project match. */ }
+      const row = { id, sessionId, title: title.trim(), project, lastActivity: iso(lastActivity),
         lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
-        overdue: overdue.length, overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
+        overdue: overdue.length, overdueResults: overdueResults.length, oldestOverdueResultAt: iso(oldestOverdueResultAt),
+        overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
         needsAttention: Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
         recoveryPending, recoveryWorkers: recoveryPending ? attempt.workers ?? [] : [],
         confirmedRecoveryAt, lastRespawnAttempt: attempt?.at ?? null };

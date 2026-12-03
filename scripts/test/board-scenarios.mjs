@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { collect } from '../board/collect.mjs';
+import { classifyBoardHealth, collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
 
@@ -20,6 +20,53 @@ const fakeHost = '10.32.45.67';
 const fakeToken = 'fixture-not-a-real-credential-4C7Mx';
 const fakeSerial = 'RS89J612345';
 const now = Date.parse('2026-11-23T20:00:00Z');
+const halfHour = 30 * 60_000;
+const firstOverdueAt = offset => new Date(now - halfHour - offset).toISOString();
+const healthy = { title: 'VAK 主对话', project, overdue: 0 };
+for (const [fields, level, reason] of [
+  [{}, 'ok'],
+  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /Hook 已失效（自 .+）/],
+  [{ needsAttention: true, unresolvedSince: firstOverdueAt(1) }, 'bad', /超过 30 分钟未解决/],
+  [{ needsAttention: true, unresolvedSince: firstOverdueAt(0), recoveryPending: true }, 'warn', /等待重启/],
+  [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(1) }, 'bad', /2 个结果逾期.*超过 30 分钟/],
+  [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(0) }, 'warn', /2 个结果逾期未处理/],
+  [{ overdue: 2, overdueResults: 0 }, 'ok'],
+  [{ overdue: 1 }, 'warn', /1 个结果逾期未处理/],
+  [{ recoveryPending: true }, 'warn', /等待重启/],
+]) {
+  const { sessionHealth: [row], health } = classifyBoardHealth({ sessionHealth: [{ ...healthy, ...fields }] }, now);
+  assert.equal(row.health.level, level);
+  assert.equal(health.level, level);
+  if (reason) {
+    assert.match(row.health.reasons.join(' · '), reason);
+    assert.match(health.reasons.join(' · '), reason);
+  } else assert.deepEqual(row.health.reasons, []);
+}
+for (const [field, reason] of [
+  ['readyNotStarted', '2 个就绪任务未启动'],
+  ['resultsUnprocessed', '2 个结果未处理'],
+  ['waitingUserUncarded', '2 个待用户确认事项未发卡'],
+  ['nudgedWithoutProgress', '2 次提醒后未推进'],
+]) {
+  const result = classifyBoardHealth({
+    sessionHealth: [{ title: healthy.title }, { title: '其他主对话', project: 'other' }],
+    continuation: [{ project, [field]: 2 }],
+  }, now);
+  assert.deepEqual(result.sessionHealth.map(row => row.health), [{ level: 'warn', reasons: [reason] }, { level: 'ok', reasons: [] }]);
+  assert.equal(result.health.level, 'warn');
+}
+for (const [input, level, reasons] of [
+  [{}, 'ok', []],
+  [{ tasks: [{ state: 'failed' }], machines: [{ faults: ['link-down'] }] }, 'ok', []],
+  [{ blocks: { quotaHistory: { stale: true } } }, 'warn', ['额度历史数据未更新']],
+  [{ releases: { nightly: { failed: true } } }, 'warn', ['夜间回归有失败']],
+  [{ cards: [{}] }, 'warn', ['1 件事等你确认']],
+  [{ machines: [{ name: '测试机', faults: ['res-failed'] }], cards: [{}] }, 'bad',
+    ['资源状态读取失败（测试机）', '1 件事等你确认']],
+  [{ sessionHealth: [{ ...healthy, recoveryPending: true }, { title: '测试主对话', hooksDead: true }] }, 'bad',
+    ['测试主对话（Hook 已失效）', 'VAK 主对话（等待重启后的对话轮次完成）']],
+]) assert.deepEqual(classifyBoardHealth(input, now).health, { level, reasons });
+
 const reset = now + 2 * 3600_000;
 const w = { account: 'trae', model: 'gpt-6.2-sol', effort: 'high', project, task: 'W746-check', name: 'W746-check', owner: 'VAK 主对话',
   startedAt: now - 400_000, lastActivityAt: now - 1000, queueStalled: true,
@@ -224,7 +271,10 @@ try {
     overdue: 1, overdueWorkers: ['Fixture worker'], recoveryWorkers: [], needsAttention: true }];
   await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
   const first = await collect(options);
-  assert.deepEqual(first.sessionHealth, healthRows);
+  assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
+  assert.equal(first.sessionHealth[0].health.level, 'bad');
+  assert.equal(first.health.level, 'bad');
+  assert.ok(first.health.reasons.includes('夜间回归有失败'));
   assert.deepEqual(Object.values(first.blocks).filter((b) => b.stale), []);
   const task = first.tasks.find((row) => row.task === w.task);
   assert.equal(task.model, 'gpt-6.2-sol'); assert.equal(task.state, 'stalled'); assert.equal(task.queuePosition, 3);
@@ -403,6 +453,7 @@ try {
   devboxLink = undefined; fault = 'audit';
   const resFailure = await collect({ ...options, now: now + 60_000 });
   assert.ok(resFailure.machines.find((m) => m.name === '开发机 9').faults.includes('res-failed'));
+  assert.ok(resFailure.health.reasons.some(reason => reason.includes('资源状态读取失败')));
   fault = undefined;
   fault = 'pool';
   const second = await collect({ ...options, now: now + 70_000, timeout: 180 });
@@ -439,7 +490,8 @@ try {
   await fs.writeFile(healthFile, JSON.stringify({ at: at(now - 13 * 60_000), sessions: [] }));
   const staleHealth = await collect(options);
   assert.equal(staleHealth.blocks.sessionHealth.stale, true);
-  assert.deepEqual(staleHealth.sessionHealth, healthRows, 'stale scans retain the last visible attention item');
+  assert.deepEqual(staleHealth.sessionHealth, first.sessionHealth, 'stale scans retain the last visible attention item');
+  assert.ok(staleHealth.health.reasons.includes('主对话健康数据未更新'));
   await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
 
   // Keep a slow read pending across several snapshots without using wall-clock sleep for the child.
@@ -503,9 +555,13 @@ try {
   assert.equal(historical.status, 200); assert.equal(JSON.parse(historical.body).at, first.at);
   assert.equal(historical.headers['cache-control'], 'no-store');
   const appendedAt = new Date(now + 4 * 60_000).toISOString();
-  await fs.appendFile(path.join(history, '2026-11-23.ndjson'), `${JSON.stringify({ ...first, at: appendedAt, marker: 'incremental-index' })}\n`);
+  const legacy = { ...first, at: appendedAt, marker: 'incremental-index', sessionHealth: healthRows };
+  delete legacy.health;
+  await fs.appendFile(path.join(history, '2026-11-23.ndjson'), `${JSON.stringify(legacy)}\n`);
   const appended = await request(`/history?at=${encodeURIComponent(appendedAt)}`, { cookie });
   assert.equal(appended.status, 200); assert.equal(JSON.parse(appended.body).marker, 'incremental-index');
+  assert.deepEqual(JSON.parse(appended.body).health, first.health);
+  assert.deepEqual(JSON.parse(appended.body).sessionHealth, first.sessionHealth);
   assert.equal((await request(`/history?at=${encodeURIComponent(new Date(now - 11 * 60_000).toISOString())}`, { cookie })).status, 404);
   assert.equal((await request(`/history?at=${encodeURIComponent(first.at)}&at=${encodeURIComponent(first.at)}`, { cookie })).status, 400);
   assert.equal((await request('/snapshot.json', { cookie, method: 'POST' })).status, 405);

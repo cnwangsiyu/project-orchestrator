@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { classifyBoardHealth } from './collect.mjs';
 
 const cookieName = 'mini_duty_board';
 const digest = (value) => createHash('sha256').update(value).digest();
@@ -16,6 +17,14 @@ const routes = new Set(['/', '/snapshot.json', '/history', '/healthz']);
 const text = 'text/plain; charset=utf-8';
 const json = 'application/json; charset=utf-8';
 const TEN_MINUTES = 10 * 60_000;
+
+function withHealth(body) {
+  let snapshot;
+  try { snapshot = JSON.parse(body); } catch { return body; }
+  const now = Date.parse(snapshot?.at);
+  if (snapshot?.version !== 1 || snapshot.health || !Number.isFinite(now)) return body;
+  return JSON.stringify({ ...snapshot, ...classifyBoardHealth(snapshot, now) }) + '\n';
+}
 
 function policy(page) {
   const hashes = (tag) => [...page.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'g'))]
@@ -141,10 +150,10 @@ export async function createBoardServer({ data = defaultData, tokenFile = path.j
       if (!Number.isFinite(at)) return send(400, text, '时间格式无法识别');
       try {
         const body = await readHistory(at);
-        return body ? send(200, json, body) : send(404, text, '附近没有历史快照');
+        return body ? send(200, json, withHealth(body)) : send(404, text, '附近没有历史快照');
       } catch { return send(503, json, '{"error":"历史快照暂时无法读取"}\n'); }
     }
-    try { return send(200, json, await fs.readFile(path.join(data, 'snapshot.json'))); }
+    try { return send(200, json, withHealth(await fs.readFile(path.join(data, 'snapshot.json'), 'utf8'))); }
     catch { return send(503, json, '{"error":"快照尚未就绪"}\n'); }
   });
 }

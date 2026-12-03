@@ -9,9 +9,11 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
+import { projectForTitle } from '../lib/continuation-context.mjs';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
+const HALF_HOUR = 30 * 60_000;
 const hostMap = new URL('./hosts.json', import.meta.url);
 const emptySource = (id) => id === 'notes' ? { latest: {}, notes: {}, notices: {}, rerouted: {}, failed: [] }
   : id === 'devboxLeases' ? { holds: [], load: {} }
@@ -149,6 +151,74 @@ function quotaEvents(history, current, now) {
   return result;
 }
 
+const sourceLabels = {
+  workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进',
+  sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
+  audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本',
+  devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度',
+};
+const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算',
+  'local-light': '轻型', 'local-build': '完整构建', mini2: 'mini2' };
+function sourceLabel(id) {
+  if (id.startsWith('pool:')) return `${poolLabels[id.slice(5)] ?? id.slice(5)}容量`;
+  if (id.startsWith('tasks:')) return `${projects[id.slice(6)] ?? id.slice(6)}任务说明`;
+  return sourceLabels[id] ?? id;
+}
+
+function classify(issues) {
+  const ordered = [...issues.filter(issue => issue.level === 'bad'), ...issues.filter(issue => issue.level === 'warn')];
+  return { level: ordered[0]?.level ?? 'ok', reasons: ordered.map(issue => issue.reason) };
+}
+
+const continuationReasons = {
+  readyNotStarted: count => `${count} 个就绪任务未启动`,
+  resultsUnprocessed: count => `${count} 个结果未处理`,
+  waitingUserUncarded: count => `${count} 个待用户确认事项未发卡`,
+  nudgedWithoutProgress: count => `${count} 次提醒后未推进`,
+};
+const healthDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+
+export function classifyBoardHealth({ sessionHealth = [], continuation = [], machines = [], releases = {},
+  cards = [], blocks = {} }, now) {
+  const headerIssues = [];
+  const byProject = new Map(continuation.map(row => [row.project, row]));
+  const projectIds = [...byProject.keys()];
+  const sessions = sessionHealth.map(row => {
+    const issues = [];
+    const project = row.project ?? projectForTitle(row.title, projectIds);
+    if (row.hooksDead) {
+      const since = Date.parse(row.hooksDeadSince);
+      issues.push({ level: 'bad', reason: `Hook 已失效${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+    }
+    const unresolved = Date.parse(row.unresolvedSince);
+    if (row.needsAttention && (!Number.isFinite(unresolved) || now - unresolved > HALF_HOUR)) {
+      issues.push({ level: 'bad', reason: '问题超过 30 分钟未解决' });
+    }
+    const overdue = row.overdueResults ?? row.overdue;
+    if (overdue > 0) {
+      const old = now - Date.parse(row.oldestOverdueResultAt) > HALF_HOUR;
+      issues.push({ level: old ? 'bad' : 'warn', reason: old
+        ? `${overdue} 个结果逾期，最早的已等待超过 30 分钟` : `${overdue} 个结果逾期未处理` });
+    }
+    if (row.recoveryPending) issues.push({ level: 'warn', reason: '等待重启后的对话轮次完成' });
+    const followUp = byProject.get(project);
+    for (const [field, format] of Object.entries(continuationReasons)) {
+      if (followUp?.[field] > 0) issues.push({ level: 'warn', reason: format(followUp[field]) });
+    }
+    const health = classify(issues);
+    if (health.level !== 'ok') headerIssues.push({ level: health.level, reason: `${row.title}（${health.reasons.join('，')}）` });
+    return { ...row, health };
+  });
+  const failed = machines.filter(row => row.faults?.includes('res-failed'));
+  if (failed.length) headerIssues.push({ level: 'bad', reason: `资源状态读取失败（${failed.map(row => row.name).join('、')}）` });
+  for (const [id, block] of Object.entries(blocks)) {
+    if (block.stale) headerIssues.push({ level: 'warn', reason: `${sourceLabel(id)}数据未更新` });
+  }
+  if (releases.nightly?.failed === true) headerIssues.push({ level: 'warn', reason: '夜间回归有失败' });
+  if (cards.length) headerIssues.push({ level: 'warn', reason: `${cards.length} 件事等你确认` });
+  return { sessionHealth: sessions, health: classify(headerIssues) };
+}
+
 function derive(blocks, now) {
   const get = (id) => blocks[id]?.data ?? emptySource(id);
   const audit = get('audit');
@@ -217,8 +287,10 @@ function derive(blocks, now) {
     ...quotaEvents(get('quotaHistory'), quota, now)].filter((row) => row.at && now - Date.parse(row.at) <= 12 * HOUR)
     .sort((a, b) => b.at.localeCompare(a.at)).filter((row, index, all) => index === all.findIndex((other) =>
       other.at === row.at && other.project === row.project && other.text === row.text)).slice(0, 40);
+  const continuation = get('continuation');
+  const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks }, now);
   return { tasks, machines, devices, quota, cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
-    continuation: get('continuation'), sessionHealth: get('sessionHealth'), releases, events };
+    continuation, ...health, releases, events };
 }
 
 async function atomic(file, content) {

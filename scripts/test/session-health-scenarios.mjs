@@ -129,7 +129,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   deliver(overdue.sessionId, () => {});
   const ackPath = ackFile(overdue.sessionId), priorAck = fs.readFileSync(ackPath);
   assert.ok(priorAck.includes(alreadyAcked.id));
-  add(overdue, 'Rendered', 'finished');
+  const rendered = add(overdue, 'Rendered', 'finished');
   add(overdue, 'Failed', 'failed');
   add(overdue, 'Questions', 'question', { questionId: 'q1' });
   add(overdue, 'Questions', 'question', { questionId: 'q2' });
@@ -160,10 +160,13 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.deepEqual(JSON.parse(fs.readFileSync(monitorState, 'utf8')), { monitoringSince: at(now) });
   assert.deepEqual(respawns, [dead.id], 'no bootstrap respawn of idle sessions without a heartbeat');
   assert.equal(forAgent(first, dead).hooksDead, true);
+  assert.equal(forAgent(first, dead).project, 'orchestrator');
   assert.equal(forAgent(first, dead).hooksDeadSince, at(now - 30 * M));
   assert.equal(forAgent(first, dead).lastActivity, at(now - 3 * M));
   assert.equal(forAgent(first, dead).lastHeartbeat, at(now - 30 * M));
   assert.equal(forAgent(first, overdue).overdue, 6);
+  assert.equal(forAgent(first, overdue).overdueResults, 2);
+  assert.equal(forAgent(first, overdue).oldestOverdueResultAt, at(rendered.t));
   assert.deepEqual(forAgent(first, overdue).overdueWorkers, ['Rendered', 'Failed', 'Questions', 'Risk', 'Scope']);
   assert.equal(forAgent(first, overdue).hooksDead, false);
   assert.equal(forAgent(first, busy).hooksDead, true);
