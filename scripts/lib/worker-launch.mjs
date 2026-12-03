@@ -148,9 +148,9 @@ export const saveLaunch = (account, thread, opts, owner, evidence = {}) => {
 
 // Keep the claim across follower restarts. An uncertain successor launch must
 // be reconciled through the task's reroute.json before another launch.
-export const claimWorkerHandoff = (account, thread, turn, opts) => {
+export const claimWorkerHandoff = (account, thread, turn, opts, reason = 'thread-too-large') => {
   const file = launchFile(account, thread);
-  const key = turn ? 'turn:' + turn : 'thread-too-large';
+  const key = turn ? 'turn:' + turn : reason;
   return withLock(file, () => {
     const record = readLaunch(file) ?? { account, thread, t: Date.now(), defaults: launchDefaults(opts) };
     if (Object.hasOwn(record.handoffClaims ?? {}, key) || (turn && record.turn && record.turn !== turn)) return false;

@@ -21,7 +21,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker ttadk-setup [--name ttadk] [--home DIR] [--port N] [--search-port N]   (the TTADK gateway as an account)
 //   codex-worker [--account ttadk] proxy                                   (start/check TTADK's local proxy: web search)
 //   codex-worker trae-setup [--name trae] [--port N] [--headless-playwright | --no-headless-playwright]
-//   codex-worker --account trae note-failure [--model M] "<error>"        (record a failed traecli exec run; see lib/trae-health.mjs)
+//   codex-worker --account A note-failure --model M "<error>"            (record modelNotFound; TRAE also accepts other failures)
 //   codex-worker --account trae probe --model M                          (recovery probe of a paused model family; lib/state.mjs starts it)
 //   codex-worker wait   --thread ID [--log FILE] [--out FILE]            (start/turn/wait take --stall-min M, default 30)
 //   codex-worker steer  --thread ID                                                                     "<message>"
@@ -73,6 +73,7 @@ import { loadDigest, workerInstructions, auditLaunch, rulesLog, rulesShared } fr
 import { assertExclusiveNewThread } from './lib/personal-launch-admission.mjs';
 import { activeClaudeWorkers, pushWorkerRules, rememberWorkerRules, workerRulesLabel } from './lib/worker-rules-push.mjs';
 import { isPolicyBlock, policyBlockRecord, appendPolicyBlock, policyBlockAction } from './lib/policy-block.mjs';
+import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
@@ -594,6 +595,15 @@ const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
     account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata});}
   catch(e) {die(e.message,e.exitCode??1);}
 };
+const recordMissingModel = (model, thread, turn) => {
+  const name = account ?? 'main';
+  const row = recordModelNotFound({ account: name, model, source: {
+    name: opts.name, project: opts.project, thread, turn,
+    routeId: cmd !== 'note-failure' ? routedMetadata?.routeId ?? launchDecision?.routeId : undefined,
+    role: opts.role ?? routedMetadata?.role ?? 'primary',
+  } });
+  console.log(`model-not-found: ${name}/${row.modelId}; routing skips this pair until ${new Date(row.until).toISOString()}`);
+};
 const recordModelAccess = (model) => {
   const at = Date.now();
   let reset = null;
@@ -644,7 +654,7 @@ let outBaseline;
 const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
 const launchDecision = cmd === 'start' && account !== 'cursor' ? auditStart() : null;
-if (account === 'cursor') {
+if (account === 'cursor' && cmd !== 'note-failure') {
   if (cmd === 'interrupt') {
     const owner = resolveOwner(opts.owner);
     if (!validOwner(owner)) die('Cursor interrupt needs the launching owner');
@@ -715,6 +725,21 @@ if (account === 'cursor') {
       note: message => appendNote(tracker.metadata(), 'risk', message) });
   }
   if (!result) process.exit(1);
+  const missingModel = result.status === 'failed' && result.cleanupConfirmed && !result.observedWork
+    && result.failure === MODEL_NOT_FOUND;
+  if (missingModel) {
+    try { recordMissingModel(opts.model, result.thread, runId); }
+    catch { console.error('model-not-found: could not persist the cooldown or history'); }
+    outcomeSkip = true;
+    const code = await rerouteWorker({ args: ROUTE_ARGS, depth, from: { account, model: opts.model, effort: opts.effort,
+      threadId: result.thread, turnId: runId, workStarted: false }, sourceKind: 'cursor', reason: MODEL_NOT_FOUND,
+      prompt: text, opts, onHandoff: () => {
+        tracker.result('re-routed', { settled: true, mayRun: false, reason: MODEL_NOT_FOUND });
+        tracker.end(0);
+      } });
+    tracker.result('needs-user', { settled: true, mayRun: false, reason: MODEL_NOT_FOUND });
+    process.exit(code);
+  }
   outcomeFinal = result.final;
   outcomeTurn = { id: runId, status: result.status, error: result.exit ? result.failure : null };
   tracker.result(result.status === 'completed' ? 'finished' : result.status, {
@@ -1037,10 +1062,17 @@ if (cmd === 'probe') {
   process.exit(ok ? 0 : 1);
 }
 if (cmd === 'note-failure') {
-  if (PROF?.kind !== 'trae') die('note-failure is for the TRAE account (--account trae)');
-  const why = pos.join(' ') || 'traecli exec failed', model = typeof opts.model === 'string' ? opts.model : null;
+  const why = pos.join(' '), model = typeof opts.model === 'string' ? opts.model : null;
+  if (isModelNotFound(why) && !isPolicyBlock({ status: 'failed', error: why })) {
+    if (!model) die('note-failure requires --model for modelNotFound');
+    if (!account || !PROF && account !== 'cursor' && account !== 'main') die('note-failure requires an account');
+    try { recordMissingModel(model, opts.thread, opts.turn); }
+    catch { die('note-failure could not persist the model cooldown or history', 1); }
+    process.exit(0);
+  }
+  if (PROF?.kind !== 'trae') die('note-failure on this account only accepts modelNotFound');
   if (model && isModelAccessFailure(why)) { recordModelAccess(model); process.exit(0); }
-  const p = noteFailure(PROF.home, why, Date.now(), model);
+  const p = noteFailure(PROF.home, why || 'traecli exec failed', Date.now(), model);
   if (p?.modelPause) console.log(unavailableHint(p));
   else console.log(p ? `trae-paused: ${pausedWhat(p)} until ${new Date(p.pausedUntil).toLocaleTimeString()} (${p.reason}); route.mjs sends its work elsewhere meanwhile` : 'recorded');
   process.exit(0);
@@ -1494,7 +1526,7 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
   return finish(code);
 };
 const resumeFallback = (error) => {
-  if (failureKind(error?.message ?? String(error)) === 'thread-too-large') throw error;
+  if (failureKind(error?.message ?? String(error)) === 'thread-too-large' || isModelNotFound(error.rpcError ?? error.message)) throw error;
   return null;
 };
 const detachHub = () => {
@@ -1519,11 +1551,12 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
     const brief = companyDenial ? originalBrief(args) : opts.brief;
     const prompt = text || (brief ? 'Read ' + brief + ' and follow it.' : '');
     const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, sourceKind: PROF?.kind, reason, prompt,
-      claim: companyDenial ? () => claimWorkerHandoff(from.account, from.threadId, from.turnId, opts) : undefined,
+      claim: (companyDenial || reason === MODEL_NOT_FOUND) && from.threadId
+        ? () => claimWorkerHandoff(from.account, from.threadId, from.turnId, opts, reason) : undefined,
       opts: { ...opts, brief, owner: tracker?.sessionId ?? opts.owner,queueSelection:selection }, policy, onHandoff: () => tracker?.end(0) });
     if (code !== 0) selection?.onFailure?.(code);
     if (code === 8 || code === 9) tracker?.result('needs-user');
-    else if (code !== 0) tracker?.result('failed');
+    else if (code !== 0) tracker?.result(reason === MODEL_NOT_FOUND ? 'needs-user' : 'failed');
     await finish(code);
   } catch (e) { selection?.onFailure?.(7); console.error(`reroute-failed: ${e.message}`); await finish(7); }
 };
@@ -1594,7 +1627,8 @@ ws.onmessage = (ev) => {
     const p = pending.get(m.id); pending.delete(m.id);
     if (logFile && p.audit) try { appendWorkerLog(JSON.stringify({ rpc: 'reply', id: m.id,
       method: p.method, ok: !m.error, at: Date.now() }) + '\n'); } catch {}
-    m.error ? p.reject(new Error(`${m.error.code}: ${m.error.message}`)) : p.resolve(m.result); return;
+    m.error ? p.reject(Object.assign(new Error(`${m.error.code}: ${m.error.message}`), { rpcError: m.error, rpcMethod: p.method }))
+      : p.resolve(m.result); return;
   }
   if (done) return; // During cancellation only the interrupt RPC reply is still relevant.
   appendWorkerLog(line + '\n');
@@ -1723,6 +1757,25 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   const resourceState = completionLeases({ ...tracker?.metadata(), by: opts.by, account: account ?? 'main', thread: threadId,
     project: opts.project ?? tracker?.metadata().project, task: opts.task ?? tracker?.metadata().task, name: opts.name });
   const rawPolicyBlock = isPolicyBlock(turn);
+  const missingModel = opts.model ?? actualModel;
+  if (missingModel && ['start', 'turn'].includes(cmd) && !rawPolicyBlock && !observation.unconfirmed
+    && turn.status === 'failed' && !workStarted && !turnHasWork(turn) && !final && isModelNotFound(turn.error)) {
+    // Replay requires a fresh readback of the latest turn, not just the notification.
+    const readback = ROUTE_ARGS ? await boundedTransportRead(() => readTurns(threadId)).catch(() => null) : null;
+    const turns = Array.isArray(readback) ? readback : [];
+    if (!workStarted && !turnHasWork(turns.find(source => source.id === turn.id))) {
+      outcomeSkip = true;
+      try { recordMissingModel(missingModel, threadId, turn.id); }
+      catch { console.error('model-not-found: could not persist the cooldown or history'); }
+      const source = turns.at(-1);
+      if (source?.id === turn.id && source.status === 'failed' && Array.isArray(source.items))
+        return autoReroute(MODEL_NOT_FOUND, { model: missingModel, threadId, turnId: turn.id });
+      if (ROUTE_ARGS) console.log('reroute-skipped: model rejection left unconfirmed work');
+      tracker?.result('needs-user', { reason: MODEL_NOT_FOUND, thread: threadId, turn: turn.id, mayRun: false });
+      await redactEndedTurn(threadId);
+      return finish(1);
+    }
+  }
   const providerError = JSON.stringify(turn.error ?? '');
   const ttadkDenial = PROF?.kind === 'ttadk' && !rawPolicyBlock && !observation.unconfirmed && turn.status === 'failed'
     ? ttadkModelDenial(turn.error) : null;
@@ -2632,7 +2685,26 @@ try {
   const msg = String(e?.message ?? e);
   if (['start', 'turn'].includes(cmd) && failureKind(msg) === 'thread-too-large')
     await rejectRequestBuffer(attemptThreadId ?? opts.thread, { allow: !isPolicyBlock({ status: 'failed', error: msg }) });
-  const policy = isPolicyBlock({ status: 'failed', error: msg });
+  const policy = isPolicyBlock({ status: 'failed', error: e.rpcError ?? msg });
+  const missingModel = opts.model;
+  if (missingModel && ['start', 'turn'].includes(cmd) && !activeTurn && !workStarted && !policy
+    && ['thread/start', 'thread/resume', 'turn/start'].includes(e.rpcMethod) && isModelNotFound(e.rpcError)) {
+    outcomeSkip = true;
+    const threadId = attemptThreadId ?? opts.thread;
+    try { recordMissingModel(missingModel, threadId); }
+    catch { console.error('model-not-found: could not persist the cooldown or history'); }
+    if (ROUTE_ARGS) {
+      const turns = threadId
+        ? (await boundedTransportRead(() => call('thread/read', { threadId, includeTurns: true })).catch(() => null))?.thread?.turns
+        : [];
+      const last = Array.isArray(turns) ? turns.at(-1) : null;
+      if (Array.isArray(turns) && !workStarted && (!last || ['completed', 'failed', 'interrupted'].includes(last.status)))
+        await autoReroute(MODEL_NOT_FOUND, { model: missingModel, threadId });
+      else console.log('reroute-skipped: hub state after model rejection is unconfirmed');
+    }
+    tracker?.result('needs-user', { reason: MODEL_NOT_FOUND, mayRun: false });
+    await finish(1);
+  }
   const exactAccessModel = PROF?.kind === 'trae' && isModelAccessFailure(msg)
     ? (opts.model ?? (opts.thread ? threadModel(PROF.home, opts.thread) : null)) : null;
   const infrastructureMiss = !!exactAccessModel || (['trae','ttadk'].includes(PROF?.kind)&&failureKind(msg)==='unavailable')

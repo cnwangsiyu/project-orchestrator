@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultBoardData, readCardLog, summarizeCards } from './card-log.mjs';
+import { activeModelCooldowns, MODEL_NOT_FOUND } from '../lib/model-availability.mjs';
 import { readQuotaSnapshots } from './quota-history.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
@@ -378,7 +379,13 @@ async function activityState(shared, rulesFile, signal, now) {
   const route = new Map();
   await ndjson(path.join(shared, 'route-log.jsonl'), signal, (row) => {
     const at = iso(row.t);
-    if (!at || Date.parse(at) < cutoff || row.kind !== 'launch-model' || !row.project || !row.name) return;
+    if (!at || Date.parse(at) < cutoff) return;
+    if (row.kind === MODEL_NOT_FOUND) {
+      events.push({ at, project: string(row.project) || 'general',
+        text: `${laneLabel(row.account)} / ${string(row.model)}：供应商不支持此模型，已暂停路由`, tone: 'warn' });
+      return;
+    }
+    if (row.kind !== 'launch-model' || !row.project || !row.name) return;
     const id = `${row.project}\0${row.name}`;
     const before = route.get(id);
     if (row.state === 'running' && before?.account && before.account !== row.account && before.state !== 'completed') {
@@ -413,6 +420,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     }
   })();
   const sources = {
+    modelCooldowns: () => activeModelCooldowns(shared, now),
     continuation: async (signal) => {
       const root = path.join(home, '.claude/orchestrator');
       const entries = await fs.readdir(root, { withFileTypes: true }).catch(error => {

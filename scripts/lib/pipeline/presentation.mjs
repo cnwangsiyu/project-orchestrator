@@ -258,7 +258,8 @@ export function presentRoute(plan, view, context) {
         ])+' -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
       out.launcher=a.kind==='trae'?'traecli-exec':'codex-exec';
       out.command=command(['sh',`${root}/scripts/run-tracked.sh`,'--name',name,'--account',an,'--model',c.modelId,'--effort',c.effort,'--cwd',cwd,
-        '--project',task.project,'--task',f.task??name,'--task-dir',taskDir,
+        '--project',task.project,'--task',f.task??name,'--task-dir',taskDir,'--route-id',plan.routeId,'--role',s.role,
+        ...(primary?['--route-args',JSON.stringify(routeArgs),'--prompt',prompt,'--sandbox',launchSandbox]:[]),
         '--out',paths.out,'--log',paths.log,'--inject-rules','on',...(owner?['--owner',owner]:[]),'--','sh','-c',`${audit} && ${inner}`]);
     } else out.command=command(['node',`${root}/scripts/codex-worker.mjs`,...args,prompt]);
     return out;

@@ -14,6 +14,9 @@ import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { processIdentity } from './lib/process-identity.mjs';
 import { assertMaskTarget } from './lib/masking-scope.mjs';
 import { captureMaskAudit } from './lib/worker-mask-audit.mjs';
+import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
+import { POLICY_BLOCK_RE } from './lib/policy-block.mjs';
+import { parseRouteArgs, rerouteWorker, routeFlag } from './lib/worker-reroute.mjs';
 
 const args = process.argv.slice(2), sep = args.indexOf('--'), opts = {};
 for (let i = 0; i < (sep < 0 ? args.length : sep); i += 2) opts[args[i].replace(/^--/, '')] = args[i + 1];
@@ -38,12 +41,19 @@ const finalIdleMinutes = (() => {
 })();
 let child, logFd, signalled = null, ending = false, watchdog, drainTimer, finalPoll, finalIdleTimer, stderrTail='', stdoutPending='', accepted=false;
 let thread = opts.thread ?? null, turn = null;
+let observedWork = false, missingModel = false, policyBlock = false;
 const stdoutLine = line => {
   const previousThread = thread;
   const pair = line.match(/^thread=(\S+) turn=(\S+)/);
   if (pair) { thread = pair[1]; turn = pair[2]; accepted = true; }
   try {
     const row = JSON.parse(line);
+    if (/^item\.(started|updated|completed)$/.test(row.type) && row.item?.type !== 'user_message') observedWork = true;
+    if (['error', 'turn.failed'].includes(row.type)) {
+      const diagnostic = JSON.stringify(row.error ?? row.message ?? '');
+      missingModel ||= isModelNotFound(diagnostic);
+      policyBlock ||= POLICY_BLOCK_RE.test(diagnostic);
+    }
     if (/thread|turn/.test(row.type ?? row.method ?? '')) {
       thread ??= row.thread_id ?? row.threadId ?? row.params?.threadId ?? null;
       turn = row.turn_id ?? row.turnId ?? row.params?.turnId ?? row.params?.turn?.id ?? turn;
@@ -110,9 +120,11 @@ const finish = async (code) => {
       }
     }
   } catch {} finally { if (outFd !== undefined) fs.closeSync(outFd); }
+  const startRejection = code !== 0 && !signalled && !observedWork && !final && opts.model
+    && (missingModel || isModelNotFound(stderrTail)) && !policyBlock && !POLICY_BLOCK_RE.test(stderrTail);
   if(code===0&&opts.out&&outStamp()===beforeOut){code=1;console.error(`run-tracked: the command exited 0 but wrote nothing to ${opts.out}; treating as failed.${stderrTail.trim()?`\n${stderrTail.trim()}`:''}`);}
   const launchFailed=!accepted&&(code!==0||!!opts.out&&!final);
-  if(launchFailed) {
+  if(launchFailed && !startRejection) {
     code=code||1;
     console.error(`run-tracked: launch failed before producing a thread/turn (exit ${code})${stderrTail.trim()?`\n${stderrTail.trim()}`:''}`);
   }
@@ -126,6 +138,31 @@ const finish = async (code) => {
       checkIdle: () => hubThreadIdle(opts.hub ?? profile?.hub ?? process.env.CODEX_HUB ?? 'ws://127.0.0.1:47321', thread) });
   } catch {
     console.error('redaction warning: turn-end redaction could not complete');
+  }
+  if (startRejection) {
+    const account = opts.account ?? 'main';
+    try { recordModelNotFound({ account, model: opts.model, source: { name: opts.name, project: opts.project, thread, turn,
+      routeId: opts['route-id'], role: opts.role } }); }
+    catch { console.error('model-not-found: could not persist the cooldown or history'); }
+    console.log(`model-not-found: ${opts.model}@${account} rejected before work`);
+    try {
+      const routeArgs = parseRouteArgs(opts['route-args']);
+      let groupGone = true;
+      if (process.platform !== 'win32' && child?.pid) {
+        try { process.kill(-child.pid, 0); groupGone = false; } catch (error) { groupGone = error.code === 'ESRCH'; }
+      }
+      if (routeArgs && opts.prompt && groupGone) {
+        code = await rerouteWorker({ args: routeArgs, depth: Number(routeFlag(routeArgs, 'auto-reroute-depth') ?? 0),
+          from: { account, model: opts.model, effort: opts.effort, threadId: thread, turnId: turn, workStarted: false },
+          reason: MODEL_NOT_FOUND, prompt: opts.prompt, opts: { ...opts, owner: tracker.sessionId ?? opts.owner },
+          onHandoff: () => tracker.result('re-routed', { reason: MODEL_NOT_FOUND, mayRun: false }) });
+      }
+    } catch {
+      console.error('model-not-found: automatic replacement could not be launched');
+      code = 7;
+    }
+    if (code !== 0) tracker.result('needs-user', { reason: MODEL_NOT_FOUND, mayRun: false });
+    process.exit(code);
   }
   final = maskPasswordStyleValues(final).text;
   tracker.result(launchFailed?'failed':/^(?:\S+\s+)?(?:BLOCKED|QUESTION)\b/.test(final) ? 'needs-user' : code === 0 ? 'finished' : 'failed',

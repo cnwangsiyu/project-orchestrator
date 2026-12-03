@@ -156,6 +156,7 @@ const sourceLabels = {
   sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
   audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本',
   devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度',
+  modelCooldowns: '模型可用性',
 };
 const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算',
   'local-light': '轻型', 'local-build': '完整构建', mini2: 'mini2' };
@@ -177,9 +178,10 @@ const continuationReasons = {
   nudgedWithoutProgress: count => `${count} 次提醒后未推进`,
 };
 const healthDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+const cooldownEnd = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function classifyBoardHealth({ sessionHealth = [], continuation = [], machines = [], releases = {},
-  cards = [], blocks = {} }, now) {
+  cards = [], blocks = {}, modelCooldowns = [] }, now) {
   const headerIssues = [];
   const byProject = new Map(continuation.map(row => [row.project, row]));
   const projectIds = [...byProject.keys()];
@@ -218,6 +220,8 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
   }
   if (releases.nightly?.failed === true) headerIssues.push({ level: 'warn', reason: '夜间回归有失败' });
   if (cards.length) headerIssues.push({ level: 'warn', reason: `${cards.length} 件事等你确认` });
+  for (const { accountId, modelId, until } of modelCooldowns) if (until > now)
+    headerIssues.push({ level: 'warn', reason: `${accountId} / ${modelId}：供应商不支持此模型，暂停路由至 ${cooldownEnd.format(until)}` });
   return { sessionHealth: sessions, health: classify(headerIssues) };
 }
 
@@ -290,7 +294,8 @@ function derive(blocks, now) {
     .sort((a, b) => b.at.localeCompare(a.at)).filter((row, index, all) => index === all.findIndex((other) =>
       other.at === row.at && other.project === row.project && other.text === row.text)).slice(0, 40);
   const continuation = get('continuation');
-  const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks }, now);
+  const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
+    modelCooldowns: get('modelCooldowns') }, now);
   return { tasks, machines, devices, quota, cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
     continuation, ...health, releases, events };
 }

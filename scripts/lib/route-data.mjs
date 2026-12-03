@@ -2,6 +2,7 @@
 // read-only interfaces, then pass immutable observations to the pure pipeline.
 import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './personal-accounts.mjs';
 import fs from 'node:fs';
+import { activeModelCooldowns, MODEL_NOT_FOUND } from './model-availability.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -530,8 +531,17 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       process.stderr.write(`Cursor lane unavailable: ${error.code ?? 'invalid runtime configuration'}\n`);
     }
   }
+  for (const row of activeModelCooldowns(shared, now)) {
+    if (!normalized.some(account => account.id === row.accountId)) continue;
+    health.push({ accountId: row.accountId, modelId: row.modelId, generation: String(row.at),
+      restricted: true, until: row.until, recovery: 'not-due', evidence: globalStamp(true, now) });
+  }
   // A route decision that was never launched can be voided by appending {kind:'void',routeId,reason} (route.mjs void).
   const voidedRoutes=new Set(rows.filter((r)=>r.kind==='void'&&typeof r.routeId==='string').map((r)=>r.routeId));
+  // A rejected review seat never started and does not spend a review round.
+  const reviewSeatId = (routeId, role, account, model) => JSON.stringify([routeId, role, account, modelId(model)]);
+  const rejectedSeats = new Set(rows.filter(r => r.kind === MODEL_NOT_FOUND && r.routeId)
+    .map(r => reviewSeatId(r.routeId, r.role, r.account, r.model)));
   const currentSolModels = [...models.keys()].filter(id => policyModel(id) === 'sol');
   const snapshot = createSnapshot({ schemaVersion:VERSION, collectedFrom, collectedThrough:now, decisionAt:now, accounts:normalized, models:[...models.values()], lanes, health,
     qualityRelations:['gpt-6-luna','gpt-6.1-terra','gpt-5.6-terra','gpt-5.5','gpt-5.6-sol'].flatMap((from)=>['low','medium','high','xhigh','max'].flatMap((e,i,efforts)=>
@@ -541,7 +551,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     dependencies:[], approvals: array(read(env.ROUTE_APPROVAL_FILE || path.join(shared,'route-approvals.json'),[])),
     personalFallback, personalPriority, personalAccounts, projectProfiles, reviewHistory:rows.filter((r)=>
       !voidedRoutes.has(r.routeId)&&(r.kind==='route'||!r.kind)&&r.pick&&r.executable!==false&&!r.deferred&&(r.executable===true||!r.needsOK?.length))
-      .flatMap((r)=>[r,...(r.second&&r.secondExecutable!==false?[{...r,category:'second-opinion',role:'second'}]:[])]),
+      .flatMap(r => [
+        ...(!rejectedSeats.has(reviewSeatId(r.routeId, r.role ?? 'primary', r.pick.account, r.pick.model)) ? [r] : []),
+        ...(r.second && r.secondExecutable !== false && !rejectedSeats.has(reviewSeatId(r.routeId, 'second', r.second.account, r.second.model))
+          ? [{ ...r, category: 'second-opinion', role: 'second' }] : []),
+      ]),
     outcomes:outcomes.map((r)=>({...r,modelId:r.actual?.[0]?.model??r.first?.model})), runUsage: [...runUsage.values()],
     transportFailures: rows.filter(r => r.kind === 'outcome' && transportOutcome(r)),
     etaHistory:outcomes.filter(r=>r.result==='pass').map((r)=>({attemptId:`${r.name}-${r.t}`,category:r.category,modelId:r.actual?.[0]?.model??r.first?.model,

@@ -12,6 +12,7 @@ import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { checkedMaskPath } from './masking-scope.mjs';
 import { resLaunchOutputDir } from './launch-paths.mjs';
+import { MODEL_NOT_FOUND } from './model-availability.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
 export const routeFlag = (args, key) => {
@@ -90,7 +91,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const companyDenial = reason === 'ttadk-quota-exhausted';
   const cursorDenial = reason === 'cursor-quota-exhausted';
   const modelDenial = reason === 'ttadk-model-expired';
-  if (!args || !selection&&(routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
+  const missingModel = reason === MODEL_NOT_FOUND;
+  if (!args || !selection && !missingModel && (routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
   if (typeof opts.owner === 'string') args = setRouteFlag(args, 'owner', opts.owner);
@@ -121,7 +123,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const [, routeScript, ...routeArgs] = routeCommand;
   const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
   const terminalDenial = usageLimit && reason !== 'cursor-quota-before-work' || modelDenial;
-  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
+  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     reason, from, ...(strongHandoff ? { decision: traeStrongDecision } : {}), cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
@@ -191,6 +193,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const denialReplacement = reason === 'provider-quota-denied' && !policy && personalAccounts.includes(pick.account)
     && pick.account !== from.account && route.plan?.kind === 'launch'
     && route.plan.primary?.candidate.accountId === pick.account && !pick.company;
+  const eligiblePersonal = missingModel && !policy && personalAccounts.includes(pick.account)
+    && route.plan?.kind === 'launch' && route.plan.primary?.candidate.accountId === pick.account && !pick.company;
   const standingPersonal = (p) => p === pick && reason === 'queue-too-slow' && !policy && fallback?.enabled
     && from.waitedMin >= fallback.queueWaitMinutes && p.personalFallback?.quotaApproved
     && p.approvalRef === p.personalFallback.approvalRef
@@ -200,23 +204,25 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && route.plan.primary?.candidate.accountId === pick.account
     && personalAccounts.includes(pick.account) && pick.model === alternative.model && !pick.company;
   if (strongHandoff && !strongPersonal
-    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal)) && !(selection&&p.approvalRef))
+    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal || eligiblePersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser; persist();
-    console.log(`reroute-needs-user: automatic hops require a company hub worker or standing-approved queued personal fallback; ${JSON.stringify(route)}`);
+    console.log(`reroute-needs-user: automatic hop has no authorized replacement worker; ${JSON.stringify(route)}`);
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
   if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :strongPersonal ? `why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} did not start in ${traeStrongPatienceMin} min → personal ${pick.account}`
+    :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
     from, to, reason, ...(strongPersonal ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
   fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
   fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
   if (!sizeHandoff) onHandoff();
-  console.log(`rerouted: ${from.model}@${from.account} (queued ${from.position ?? '?'}, waited ${Number(from.waitedMin ?? 0).toFixed(1)} min) → ${to.model}@${to.account}`);
+  const summary = missingModel ? MODEL_NOT_FOUND : `queued ${from.position ?? '?'}, waited ${Number(from.waitedMin ?? 0).toFixed(1)} min`;
+  console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner};
     const workspace = route.plan.task.cwd ?? opts.cwd;

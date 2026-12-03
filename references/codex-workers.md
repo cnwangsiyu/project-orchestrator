@@ -695,5 +695,13 @@ On a TTADK daily or hourly provider quota rejection, the worker records the rese
 
 A TTADK 401 or 403 that reports expired or denied model permission records the model in the account’s
 `model-unavailable.json`. Routing and `ttadk-setup` filter recorded models, even if the gateway still advertises them.
+
+A startup `modelNotFound` is separate from account quota, authentication, and task failures. It
+pauses only that account/model pair for 30 minutes and adds a yellow duty-board warning.
+The next otherwise eligible, approved dispatch can test the pair after expiry; no unattended
+personal quota is spent. For a routed attempt rejected before work, the launcher tries the next
+eligible lane with the original constraints and failure count. To record an external rejection, use
+`codex-worker.mjs --account <account> note-failure --model <model> modelNotFound` (including personal
+accounts and Cursor).
 After verifying that access has been restored, remove the model’s entry and rerun `ttadk-setup` to refresh the catalog.
 A confirmed failed turn can hand off with the affected account and model combination excluded.

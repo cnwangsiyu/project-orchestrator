@@ -24,9 +24,10 @@ const run = (label, config = {}, flags = [], options = {}) => {
   const hardStrong = options.strong && source === ASTRA;
   const fallbackStrong = options.strong && source === 'gpt-6.1-sol';
   const ttName = options.ttName ?? 'ttadk';
-  const sourceAccount = options.ttName ?? 'trae';
+  const sourceAccount = options.personalSource ? 'c' : options.ttName ?? 'trae';
   const ttHome = path.join(home, 'tt'); fs.mkdirSync(ttHome);
   fs.writeFileSync(profiles, JSON.stringify({ trae: { kind: 'trae', home: traeHome, hub: 'ws://127.0.0.1:1' },
+    ...(options.personalSource ? { c: { kind: 'chatgpt', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
     ...(config.everyHop || options.peerReady ? { peer:{kind:'trae',home:ttHome,hub:'ws://127.0.0.1:1'} } : {}),
     ...(options.companyReviews || options.canonical || options.ttName ? { [ttName]: { kind: 'ttadk', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
     ...(options.authGuard ? { main: { home: path.join(home, 'personal'), hub: 'ws://127.0.0.1:1',
@@ -72,7 +73,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   if (options.canonical) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     [ASTRA]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
   fs.writeFileSync(log, JSON.stringify({ t: now, project: 'reroute', name: label, category: 'analysis',
-    pick: { vendor: 'codex', model: SOL, effort: 'high', account: 'trae' } }) + '\n');
+    pick: { vendor: 'codex', model: SOL, effort: 'high', account: options.personalSource ? sourceAccount : 'trae' } }) + '\n');
   if (options.hold) {
     const locks = path.join(dir, 'locks', 'heavy-build.d'); fs.mkdirSync(locks, { recursive: true });
     fs.writeFileSync(path.join(dir, 'resources.tsv'), 'heavy-build\tslot\t1\tbuild\n');
@@ -141,6 +142,22 @@ const run = (label, config = {}, flags = [], options = {}) => {
   return { ...r, rows, calls, task, dir, env, routeArgs, guard, profiles, cache, ttHome, brief, fixtureValue, repeat };
 };
 try {
+  for (const mode of ['model-not-found', 'model-not-found-rpc']) {
+    const rejected = run(mode, { mode, error: { codexErrorInfo: 'modelNotFound' } },
+      ['--exclude-model', 'gemini'], { personalSource: true });
+    assert.equal(rejected.status, 0, rejected.stderr + rejected.stdout);
+    const records = rejected.rows.filter(row => row.kind === 'model-not-found');
+    assert.equal(records.length, 1);
+    assert.deepEqual([records[0].account, records[0].model, records[0].until - records[0].t], ['c', SOL, 1800000]);
+    const reroute = JSON.parse(fs.readFileSync(path.join(rejected.task, 'reroute.json')));
+    assert.equal(reroute.reason, 'model-not-found');
+    assert.equal(reroute.route.failures, 0);
+    assert.equal(routeFlag(reroute.routeArgs, 'exclude-model'), 'gemini');
+    assert.equal(routeFlag(reroute.routeArgs, 'exclude-lane'), `c:${SOL}`);
+    assert.ok(rejected.rows.some(row => row.kind === 'reroute' && row.from.account === 'c'));
+    assert.ok(!rejected.rows.some(row => row.kind === 'outcome' && row.result === 'fail'));
+    assert.ok(!rejected.calls.some(call => call.method === 'turn/interrupt'));
+  }
   const args = ['review', '--security', '--defensive', '--failures', '2', '--exclude-model', 'gemini', '--exclude-account', 'b', '--sandbox', 'read-only'];
   const next = nextRouteArgs([...args, '--exclude-lane', 'ttadk:gemini', '--fresh'], { model: SOL, account: 'trae' }, 1, true);
   assert.equal(routeFlag(next, 'failures'), '2'); assert.equal(routeFlag(next, 'adversarial'), true);

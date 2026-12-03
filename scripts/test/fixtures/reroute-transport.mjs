@@ -29,7 +29,7 @@ if (process.argv[1]?.endsWith('/route.mjs') && config.routeFailure) {
 }
 const flag = (name) => { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : null; };
 const model = flag('model')?.toLowerCase(), account = flag('account');
-const terminalHandoff = ['size', 'quota', 'model-denial'].includes(config.mode);
+const terminalHandoff = ['size', 'quota', 'model-denial', 'model-not-found'].includes(config.mode);
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
 const threadId = terminalHandoff && !source ? 'fresh-successor' : 'fixture';
@@ -44,6 +44,11 @@ globalThis.WebSocket = class {
     if (m.method === 'turn/interrupt' && config.cancel === 'silent') return;
     if (m.method === 'turn/interrupt') this.interrupted = true;
     setImmediate(() => {
+      if (fail && config.mode === 'model-not-found-rpc' && m.method === 'thread/start') {
+        this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32602, message: 'Unsupported request',
+          data: { codexErrorInfo: 'modelNotFound' } } }) });
+        return;
+      }
       if (fail && ((config.mode === 'unavailable' && m.method === 'thread/start')
         || (config.mode === 'unavailable-turn' && m.method === 'turn/start'))) {
         this.failed = true;

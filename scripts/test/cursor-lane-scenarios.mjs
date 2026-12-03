@@ -52,6 +52,9 @@ if (prompt.endsWith('wait')) {
 } else if (prompt.endsWith('quota')) {
   send({ type: 'result', subtype: 'error', is_error: true, result: 'Usage limit exceeded' });
   process.exit(1);
+} else if (prompt.endsWith('missing-model')) {
+  send({ type: 'result', subtype: 'error', is_error: true, error: { code: 'model_not_found' } });
+  process.exit(1);
 } else if (prompt.endsWith('login')) {
   console.error('Not logged in');
   process.exit(1);
@@ -117,6 +120,22 @@ try {
   assert.equal(await exit, 143);
   assert.ok(events().some(row => row.event === 'cancelled' && row.thread === completed.thread));
   running = null;
+
+  const rejected = route('lookup', 'cursor-missing-model', ['--sandbox', 'read-only', '--exclude-account', 'trae'], false).pick.workerArgs;
+  cached([{ ...company('ttadk'), hub: 'ws://127.0.0.1:1' }]);
+  env.REROUTE_FIXTURE = JSON.stringify({ source: 'gpt-6.1-terra', sourceAccount: 'cursor', rpc: file('rpc.jsonl') });
+  const replaced = call('codex-worker.mjs', [...rejected, 'fixture missing-model'], ['--import', path.join(here, 'fixtures/reroute-transport.mjs')]);
+  assert.equal(replaced.status, 0, replaced.stderr + replaced.stdout);
+  assert.deepEqual(read('model-availability.json').pairs.map(({ accountId, modelId }) => [accountId, modelId]),
+    [['cursor', 'gpt-6.1-terra']]);
+  const missingRecovery = read('reroute.json');
+  assert.equal(missingRecovery.reason, 'model-not-found');
+  assert.equal(missingRecovery.route.failures, 0);
+  assert.equal(missingRecovery.route.pick.account, 'ttadk');
+  assert.notEqual(route('lookup', 'cursor-model-cooled').pick?.account, 'cursor');
+  cached([]);
+  assert.equal(route('implement', 'cursor-other-model').pick.account, 'cursor');
+  fs.unlinkSync(file('model-availability.json'));
 
   const quota = route('lookup', 'quota-test', ['--sandbox', 'read-only', '--exclude-account', 'trae'], false).pick.workerArgs;
   cached([{ ...company('ttadk'), hub: 'ws://127.0.0.1:1' }]);

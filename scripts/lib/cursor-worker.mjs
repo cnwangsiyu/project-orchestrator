@@ -8,10 +8,12 @@ import { maskLogText } from './nightly-audit.mjs';
 import { replaceRegularFile } from './shared-file.mjs';
 import { validWorkerIdentifier } from './worker-events.mjs';
 import { POLICY_BLOCK_RE } from './policy-block.mjs';
+import { isModelNotFound, MODEL_NOT_FOUND } from './model-availability.mjs';
 
 function providerFailure(diagnostic) {
   if (POLICY_BLOCK_RE.test(diagnostic)) return 'policy';
   if (/\b(?:401|unauthenticated|not (?:authenticated|logged in|signed in)|login required|log in to continue)\b/i.test(diagnostic)) return 'login';
+  if (isModelNotFound(diagnostic)) return MODEL_NOT_FOUND;
   if (/\b(?:429|rate.?limit(?:ed| exceeded)?|(?:quota|usage|spend(?:ing)?|request|plan)[ _-]?(?:limit|exceeded|exhausted)(?:[_-]exceeded)?|insufficient[_ ]quota|out of (?:credits|quota))\b/i.test(diagnostic)) return 'quota';
   if (/\b(?:50[234]|unavailable|ECONNRESET|ETIMEDOUT|cannot use this model|connection (?:reset|refused))\b/i.test(diagnostic)) return 'infra';
   return 'failed';
