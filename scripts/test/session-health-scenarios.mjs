@@ -42,6 +42,8 @@ const setFlight = (row, tasks, queued = 0) => {
   info.inFlight = inFlight(tasks, queued);
   write(job(row, 'state.json'), info);
 };
+const recordEnd = (row, t) => fs.appendFileSync(job(row, 'timeline.jsonl'),
+  '\n' + JSON.stringify({ at: at(t), state: 'done' }) + '\n');
 const script = name => fileURLToPath(new URL(`../${name}.mjs`, import.meta.url));
 const invokeHook = (name, input, extra = []) => spawnSync(process.execPath, [...extra, script(name)], {
   input: JSON.stringify(input), encoding: 'utf8', timeout: 2000,
@@ -86,6 +88,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   writeHeartbeat(overdue, now - 9 * M);
   fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# fixture\nRoster entry\n');
   const busy = agent(3, 'Busy 主对话', { state: 'working', tasks: 1 });
+  writeHeartbeat(busy, now - 30 * M);
   const worker = agent(4, 'Worker ignored');
   const workerWithTitle = agent(5, 'Worker masquerading as 主对话');
   write(path.join(shared, 'worker-context', 'fixture', `${workerWithTitle.sessionId}.json`),
@@ -97,7 +100,8 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   const fallback = agent(9, 'Transcript mtime 主对话');
   const recent = agent(10, 'Recent 主对话');
   recent.startedAt = now - 19 * M;
-  const quiet = agent(11, 'Quiet but live 主对话', { tasks: 1, end: now - 119 * M });
+  const rolloutIdle = agent(11, 'Idle before rollout 主对话', { end: now - 119 * M });
+  const silent = agent(12, 'Turns without heartbeats 主对话', { state: 'working', tasks: 1 });
   writeHeartbeat(fallback, now - 9 * M);
   fs.unlinkSync(job(fallback, 'timeline.jsonl'));
   const transcript = path.join(claudeDir, 'projects', 'fixture', 'test.jsonl');
@@ -138,8 +142,11 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   } });
   const first = await scan(0);
   const forAgent = (scan, target) => scan.sessions.find(row => row.id === target.id);
-  assert.deepEqual(respawns, [dead.id]);
+  const monitorState = path.join(shared, 'session-health', 'state.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(monitorState, 'utf8')), { monitoringSince: at(now) });
+  assert.deepEqual(respawns, [dead.id], 'no bootstrap respawn of idle sessions without a heartbeat');
   assert.equal(forAgent(first, dead).hooksDead, true);
+  assert.equal(forAgent(first, dead).hooksDeadSince, at(now - 30 * M));
   assert.equal(forAgent(first, dead).lastActivity, at(now - 3 * M));
   assert.equal(forAgent(first, dead).lastHeartbeat, at(now - 30 * M));
   assert.equal(forAgent(first, overdue).overdue, 6);
@@ -149,7 +156,9 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(first, busy).needsAttention, false);
   assert.equal(forAgent(first, healthyIdle).hooksDead, false);
   assert.equal(forAgent(first, recent).hooksDead, false);
-  assert.equal(forAgent(first, quiet).hooksDead, true);
+  assert.equal(forAgent(first, rolloutIdle).hooksDead, false);
+  assert.equal(forAgent(first, rolloutIdle).hooksDeadSince, null);
+  assert.equal(forAgent(first, silent).hooksDead, false);
   writeHeartbeat(recent, now);
   assert.equal(forAgent(first, fallback).lastActivity, at(fs.statSync(transcript).mtimeMs));
   assert.equal(forAgent(first, interactive).busy, true);
@@ -157,8 +166,24 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.ok(!forAgent(first, worker) && !forAgent(first, workerWithTitle));
   assert.equal(fs.existsSync(ackFile(dead.sessionId)), false);
 
+  const lateStart = agent(13, 'Started after rollout 主对话', { state: 'working', tasks: 1 });
+  lateStart.startedAt = now + 5 * M;
+  recordEnd(silent, now + 20 * M - 1);
+  const beforeDead = await scan(20 * M - 1);
+  assert.equal(forAgent(beforeDead, silent).hooksDead, false);
+  recordEnd(silent, now + 20 * M);
+  recordEnd(lateStart, now + 20 * M);
+  const atDead = await scan(20 * M);
+  assert.equal(forAgent(atDead, silent).hooksDead, true);
+  assert.equal(forAgent(atDead, silent).hooksDeadSince, at(now));
+  assert.equal(forAgent(atDead, lateStart).hooksDead, false);
+  recordEnd(lateStart, now + 25 * M);
   const thirty = await scan(30 * M);
   assert.deepEqual(respawns, [dead.id]);
+  assert.equal(forAgent(thirty, rolloutIdle).hooksDead, false, 'no post-rollout completed turn');
+  assert.equal(forAgent(thirty, lateStart).hooksDead, true);
+  assert.equal(forAgent(thirty, lateStart).hooksDeadSince, at(lateStart.startedAt));
+  assert.deepEqual(JSON.parse(fs.readFileSync(monitorState, 'utf8')), { monitoringSince: at(now) });
   assert.equal(forAgent(thirty, busy).needsAttention, true);
   assert.equal(forAgent(thirty, overdue).needsAttention, true);
   assert.ok(forAgent(thirty, overdue).overdueWorkers.includes('Failed'));
@@ -187,11 +212,11 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(resumed, dead).recoveryPending, true);
   assert.equal(forAgent(resumed, dead).hooksDead, false);
   writeHeartbeat(dead, now + 123 * M);
-  fs.appendFileSync(job(dead, 'timeline.jsonl'), '\n' + JSON.stringify({ at: at(now + 123 * M), state: 'done' }) + '\n');
+  recordEnd(dead, now + 123 * M);
   const recovered = await scan(124 * M);
   assert.equal(forAgent(recovered, dead).recoveryPending, false);
   assert.equal(forAgent(recovered, dead).needsAttention, false);
-  console.log('PASS hook heartbeat, read-only overdue inbox, guarded respawn, cooldown, busy escalation and resume verification');
+  console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, cooldown, busy escalation and resume verification');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

@@ -74,10 +74,16 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
   claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') } = {}) {
   const shared = rulesShared(), now = clock(), at = iso(now);
   const dir = path.join(shared, 'session-health'), actionsFile = path.join(dir, 'actions.jsonl');
+  const monitorStateFile = path.join(dir, 'state.json');
   const boardFile = path.join(shared, 'board', 'session-health.json');
   const release = acquireLock(actionsFile, { timeoutMs: 0, ownerPid: true });
   if (!release) return null;
   try {
+    let monitoringSince = time((await json(monitorStateFile))?.monitoringSince);
+    if (!Number.isFinite(monitoringSince)) {
+      monitoringSince = now;
+      writeJson(monitorStateFile, { monitoringSince: at });
+    }
     const [agents, roster, prior, actions] = await Promise.all([
       listAgents(run), orchestratorRoster(shared), json(boardFile), read(actionsFile).then(records),
     ]);
@@ -101,7 +107,8 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const lastHeartbeat = heartbeat?.sessionId === sessionId && ['SessionStart', 'Stop'].includes(heartbeat.event)
         && Number.isFinite(hb) && hb <= now ? hb : undefined;
       const started = time(agent.startedAt ?? state.createdAt);
-      const hooksDead = lastHeartbeat === undefined ? now - started >= DEAD : lastEnd - lastHeartbeat >= DEAD;
+      const heartbeatBaseline = lastHeartbeat ?? Math.max(started, monitoringSince);
+      const hooksDead = lastEnd - heartbeatBaseline >= DEAD;
       const overdue = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
       const workers = [...new Set(overdue.map(workerName))];
       const before = previous.get(sessionId), attempt = lastAttempts.get(sessionId);
@@ -112,7 +119,7 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const needsRecovery = hooksDead || overdue.length > 0;
       const unresolvedSince = needsRecovery || recoveryPending ? before?.unresolvedSince ?? at : null;
       const row = { id, sessionId, title: title.trim(), lastActivity: iso(lastActivity),
-        lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(lastHeartbeat ?? started) : null,
+        lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
         overdue: overdue.length, overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
         needsAttention: Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
         recoveryPending, recoveryWorkers: recoveryPending ? attempt.workers ?? [] : [],
