@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
-import { makeQuotaSource, parseQuota } from '../board/sources.mjs';
+import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'duty-board-'));
 const data = path.join(root, 'data');
@@ -90,8 +90,42 @@ async function command(bin, args, signal) {
 }
 const putLines = (file, items) => fs.writeFile(file, items.map((row) => JSON.stringify(row)).join('\n') + '\n');
 
+async function checkLargeQuotaHistory() {
+  const fixtureData = path.join(root, 'large-history');
+  const directory = path.join(fixtureData, 'history');
+  await fs.mkdir(directory, { recursive: true });
+  const oldDay = path.join(directory, '2026-11-22.ndjson');
+  await fs.writeFile(oldDay, '');
+  await fs.truncate(oldDay, 8 * 1024 ** 3); // Sparse, outside the window.
+  const instant = Date.parse('2026-11-24T04:00:00Z');
+  const cutoff = instant - 12 * 3600_000;
+  const item = { id: 'test', label: 'Fixture', exhausted: false, resetsAt: null, percent: 12 };
+  const row = (time, value = item) => ({ at: new Date(time).toISOString(), quota: { items: [value] } });
+  const payload = 'x'.repeat(1024 ** 2);
+  const boundary = row(cutoff);
+  const collectorRow = JSON.stringify({ at: boundary.at, version: 1, tasks: [], quota: boundary.quota,
+    cards: [], blocks: { quotaHistory: { data: [payload] } } }) + '\n';
+  const previous = await fs.open(path.join(directory, '2026-11-23.ndjson'), 'w');
+  try {
+    await previous.writeFile(JSON.stringify(row(cutoff - 1)) + '\n');
+    for (let i = 0; i < 256; i++) await previous.writeFile(collectorRow);
+  } finally { await previous.close(); }
+  const afterMidnight = row(instant - 1, { ...item, exhausted: true, percent: 100 });
+  await fs.writeFile(path.join(directory, '2026-11-24.ndjson'), '{broken}\n' + JSON.stringify(afterMidnight));
+
+  const read = makeSources({ data: fixtureData, shared, now: instant }).quotaHistory;
+  const started = performance.now();
+  const result = await read(AbortSignal.timeout(10_000));
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 3000, `large quota history took ${Math.round(elapsed)} ms`);
+  assert.deepEqual(result, [...Array.from({ length: 256 }, () => ({ at: boundary.at, items: [item] })),
+    { at: afterMidnight.at, items: afterMidnight.quota.items }]);
+  console.log(`PASS large quota history fixture in ${Math.round(elapsed)} ms`);
+}
+
 let server;
 try {
+  await checkLargeQuotaHistory();
   const boardRoot = path.join(root, '.claude/orchestrator', project);
   const briefRoot = path.join(root, 'code/.claude-data/orchestrator', project, 'tasks', old.task);
   const vakRoot = path.join(root, 'vak-state');

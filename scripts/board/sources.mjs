@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultBoardData, readCardLog, summarizeCards } from './card-log.mjs';
+import { readQuotaSnapshots } from './quota-history.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
@@ -336,17 +337,21 @@ async function releaseState(vakRoot, nightlyRoot, productionFile, signal, now) {
 
 async function quotaHistory(data, signal, now) {
   const root = path.join(data, 'history');
+  const cutoff = now - 12 * 3600_000;
+  const firstFile = new Date(cutoff).toISOString().slice(0, 10) + '.ndjson';
   let entries;
   try { entries = await fs.readdir(root, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   const rows = [];
-  for (const entry of entries.filter((row) => row.isFile() && /^\d{4}-\d{2}-\d{2}\.ndjson$/.test(row.name)).sort((a, b) => a.name.localeCompare(b.name))) {
-    await ndjson(path.join(root, entry.name), signal, (snapshot) => {
-      const at = iso(snapshot.at);
-      if (!at || now - Date.parse(at) > 12 * 3600_000 || !Array.isArray(snapshot.quota?.items)) return;
+  // The collector partitions history by the UTC day of snapshot.at.
+  const days = entries.filter((row) => row.isFile() && row.name >= firstFile && /^\d{4}-\d{2}-\d{2}\.ndjson$/.test(row.name));
+  for (const entry of days.sort((a, b) => a.name.localeCompare(b.name))) {
+    await readQuotaSnapshots(path.join(root, entry.name), signal, (snapshot) => {
+      const at = iso(snapshot?.at);
+      if (!at || Date.parse(at) < cutoff || !Array.isArray(snapshot.quota?.items)) return;
       rows.push({ at, items: snapshot.quota.items.map((row) => ({ id: string(row.id), label: string(row.label),
         exhausted: row.exhausted === true, resetsAt: iso(row.resetsAt), percent: number(row.percent) })) });
-    }, { optional: true });
+    });
   }
   return rows.slice(-1500);
 }
