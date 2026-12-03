@@ -445,7 +445,7 @@ else if (tool === 'xcrun') {
   }
   blocked('PROTECTED_APP', 'launch', 'iphone11', ...approved, '--arg', 'unexpected');
   blocked('PROTECTED_APP', 'open-url', 'iphone11', ...approved, '--url', 'fixture://view/other-page');
-  blocked('USAGE', 'terminate', 'iphone11', ...approved);
+  blocked('PROTECTED_APP', 'terminate', 'iphone11', ...account);
   register('iphone11', 'another-project');
   blocked('WRONG_OWNER', 'launch', 'iphone11', ...approved);
   register('iphone11', project, '1.0/1', 'another-task');
@@ -465,9 +465,10 @@ else if (tool === 'xcrun') {
     && row.args.includes(readOnlyUrl) && row.args.includes(accountBundle)));
   assert.equal(pass('screenshot', 'iphone8', ...approved, '--out', accountShot).image, 'visible');
   assert.equal(pass('logs', 'iphone8', ...approved, '--out', accountLog).pid, 120);
+  pass('terminate', 'iphone11', ...approved);
   const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
     .filter(line => line.includes('\tdevice-action\t'));
-  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['wake', 'launch', 'open-url', 'screenshot', 'logs']);
+  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['wake', 'launch', 'open-url', 'screenshot', 'logs', 'terminate']);
   assert.ok(journal.every(line => line.includes('approved-card=C-fixture-approved')));
 
   const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);

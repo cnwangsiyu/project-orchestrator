@@ -27,7 +27,7 @@ const options = {
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
-  terminate: ['bundle', 'name'],
+  terminate: ['bundle', 'name', 'approved-card'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
@@ -39,7 +39,7 @@ const options = {
 const androidCardActions = new Set(['open-url', 'dumpsys', 'keyevent', 'logs']);
 const androidKeys = new Set(['HOME', 'POWER']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
-const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot']);
+const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
 
 class DeviceError extends Error {
   constructor(kind, message, details) {
