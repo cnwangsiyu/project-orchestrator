@@ -2319,6 +2319,7 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
 }
 async function inputPlan(opts,rows,state) {
   const settings=opts.inputSettings || inputSettings(sharedDir()), indices={}, holds={}, durations={};
+  const timings=readTimings(opts.snapshot.storeKey);
   // BC-147: host-level inputs are verified once per host (hosts in parallel), not once per slot;
   // only per-slot warm inputs are checked for the remaining slots of a host.
   const byHost=new Map(); for (const row of rows) byHost.set(row.host,[...(byHost.get(row.host) || []),row]);
@@ -2333,14 +2334,14 @@ async function inputPlan(opts,rows,state) {
   for (const row of rows) {
     try { holds[row.slot]=Object.fromEntries(fs.readFileSync(path.join(lockPath(sharedDir(),row.slot),'info'),'utf8').trim().split('\n').map(line=>line.split('\t'))); }
     catch(error) { if(error.code!=='ENOENT') throw error; }
-    const history=readTimings(opts.snapshot.storeKey);
-    durations[row.slot]=history.slots?.[row.slot]?.durationSec;
+    durations[row.slot]=timings.slots?.[row.slot]?.durationSec;
   }
-  const history=readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey]?.placement || {};
+  const history=timings.commands?.[opts.commandKey]?.placement || {};
   for(const input of opts.placementInputs)if(input.warm) input.costSec=warmCost(history,opts.warmCost) ?? input.costSec;
   const table=placement(rows,opts.placementInputs,indices,history,{...settings,holds,durations});
   const slots=Object.fromEntries(table.map(value=>[value.slot,{...value,extraDiskGiB:opts.placementInputs.filter(input=>!input.warm && value.missing.includes(input.name)).reduce((sum,input)=>sum+input.sizeGiB,0)}]));
-  return {version:1,at:Date.now()/1000,slots};
+  return {version:1,at:Date.now()/1000,waitCapSec:settings.maxWaitSec,
+    workspaceWarmth:opts.placementInputs.some(input=>input.warm),slots};
 }
 async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) {
   const settings=opts.inputSettings || inputSettings(sharedDir());
@@ -2443,6 +2444,11 @@ async function recordTimings(repoId, commandKey, shards) {
       }
       if (attempt.exit || !attempt.returned || !attempt.commandDurationSec) continue;
       update(history.slots,attempt.slot,attempt.commandDurationSec);
+      if (attempt.leaseDurationSec > 0) {
+        const leases = command.leaseDurations ||= [];
+        leases.push(attempt.leaseDurationSec);
+        if (leases.length > 21) leases.shift();
+      }
       const samples=thermal[attempt.warmWorkspace?'warm':'cold'] ||= [];
       samples.push(attempt.commandDurationSec); if(samples.length>21) samples.shift();
       const cacheClass=attempt.warmWorkspace?'warm':'cold';
@@ -2665,7 +2671,7 @@ async function shard(opts) {
     while (!state.cancel) {
       opts.deadline = budgets.queue();
       const attempt = { slot: null, host: null, exit: 1, durationSec: 0, log, returned: false };
-      const attemptStart = Date.now(); let row, data, prepared = false, launched = false, clean = true;
+      const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true;
       const phases = attemptTiming(); state.currentAttemptTiming = phases;
       attempt.phaseTimings = phases.data;
       for (const input of opts.inputs) phases.addInput(input.name, 'verifySec', 0);
@@ -2775,6 +2781,12 @@ async function shard(opts) {
         attempt.diskCosts = diskCosts;
         const weightArgs = ['cores', 'memGib', 'diskGib'].flatMap(name => opts[name] === undefined ? [] : ['--' + name.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), String(opts[name])]);
         const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : [])];
+        if (opts.leaseEstimateSupported) {
+          const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
+          const measured = median(timing?.leaseDurations || []);
+          const estimate = measured || median([...(timing?.placement?.cold || []), ...(timing?.placement?.warm || [])]);
+          if (estimate > 0) args.push('--expected-seconds', String(Math.min(86400, Math.ceil(estimate))));
+        }
         if (opts.warmFamilySupported) args.push('--warm-family', opts.refFamily);
         const callerSlots = softExclusionsDropped ? [] : opts.excludeSlot;
         const callerHosts = softExclusionsDropped ? [] : opts.excludeHost;
@@ -2838,6 +2850,7 @@ async function shard(opts) {
           checked(result, 'alternate slot acquisition');
         }
         attempt.host = row.host;
+        acquiredAt = Date.now();
         phases.phase('sourceTransferIn');
         attempt.missingInputs=attempt.inputPlan?.slots[row.slot]?.missing || [];
         attempt.declaredInputKeys=Object.fromEntries(opts.inputs.map(input=>[input.name,inputKey(input)]));
@@ -3172,7 +3185,10 @@ async function shard(opts) {
         }
         if (attempt.slot && clean) {
           phases.phase('cleanup');
-          try { await release(attempt.slot); attempt.returned = true; } catch (error) { attempt.exit ||= 70; attempt.returnError = error.message; emit(`[shard ${opts.shard}] BLOCKED: ${error.message}\n`); }
+          try {
+            await release(attempt.slot); attempt.returned = true;
+            if (acquiredAt) attempt.leaseDurationSec = (Date.now() - acquiredAt) / 1000;
+          } catch (error) { attempt.exit ||= 70; attempt.returnError = error.message; emit(`[shard ${opts.shard}] BLOCKED: ${error.message}\n`); }
         }
         if (launched && clean) await refreshHostMetrics([row], state, { force: true });
         // Interrupted res can acquire before publishing slot=. Recover only this PID/holder.
@@ -3711,6 +3727,7 @@ async function main(args) {
       return 2;
     }
     opts.placementSupported=helpText.includes('--placement-file');
+    opts.leaseEstimateSupported=helpText.includes('--expected-seconds');
     opts.warmFamilySupported=helpText.includes('--warm-family');
     const settings=inputSettings(sharedDir()); opts.inputSettings=settings;
     if (!settings.enabled) {

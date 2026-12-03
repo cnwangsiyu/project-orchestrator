@@ -27,6 +27,9 @@ try {
   assert.equal(score(45),'cold','free cold slot beats 600s wait for cheap rebuild');
   const pinned = placement(rows,[{...input,rebuildable:false}],indices,{},options);
   assert.equal(pinned[0].eligible,true); assert.equal(pinned[1].eligible,false); assert.match(pinned[1].hardReasons[0],/sdk/);
+  const live = { ...options, holds: { warm: { start: 900, expected_sec: '120' } } };
+  assert.equal(placement(rows,[input],indices,{},live)[0].waitSec,19,'live holder estimate overrides slot history');
+  assert.equal(placement(rows,[input],indices,{}, {...live,now:1030})[0].waitSec,120,'overdue holder keeps its estimate');
   assert.equal(placement(rows,[input],indices,{}, {...options,now:1300})[0].rebuildSec,1620,'expired verification does not pin');
   assert.equal(placement(rows,[],{}, {}, {now:1001})[0].rebuildSec,0);
   assert.equal(observedCost(input,{inputs:{[inputKey(input)]:[45,50]}}),1620);

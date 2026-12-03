@@ -252,24 +252,36 @@ declared costs until separately observed; the runner does not invent per-input
 breakdowns. Without a manifest, declared warm cost, or usable history, rebuild cost
 is zero and normal placement/exclusion behavior applies.
 
-For each hard-compatible candidate, the runner supplies missing-input cost and
-estimated holder time remaining (historical slot duration minus holder age,
-minimum 60 seconds, maximum 2,700 seconds, 300-second fallback). `res` checks
-actual admission: a free admitted slot has zero wait, a gated slot has at least
-60 seconds estimated wait, and disk-denied/floating-closed rows are excluded.
-A missing non-rebuildable input excludes the candidate with the input's name.
-The minimum wait-plus-rebuild score wins; a busy warm winner remains queued
-instead of immediately taking a more expensive cold slot. `res` continues to
-own FIFO and rechecks policy, capabilities, quarantine and gates after claiming.
+For each compatible candidate, the runner supplies verified workspace warmth
+and missing-input cost. A missing non-rebuildable input excludes the candidate.
+For a busy slot, `res` uses the current holder's expected lease duration less
+its elapsed time. The runner supplies the median of up to 21 successful leases
+for the same command, including time spent preparing and cleaning up after
+acquisition. Older timing records fall back to measured command time. If the
+holder has no estimate, placement can use a historical duration for that slot
+when it matches the same recorded holder start, then falls back to 300 seconds.
+When an estimate has elapsed and the holder is still active, `res` uses the
+original estimate for the remaining wait. It caps the holder estimate and adds
+the expected durations of waiters that have already selected that slot.
+
+When a host with a verified warm workspace can admit a lane, `res` compares
+the wait for an unreserved warm slot with the rebuild cost on free slots of
+that host. At most one waiter selects each warm slot. Lanes beyond the available
+warm slots can start cold alongside those waiters. When the warm hosts cannot
+admit another lane, placement uses free slots on other eligible hosts.
+`--affinity` still selects the workspace scope, and `--warm-cost` still supplies
+the cold penalty until the timing history can replace it. Explicit slot and
+host preferences still rank tied costs. `res` owns FIFO and rechecks policy,
+capabilities, quarantine and capacity when claiming.
 The runner refreshes inputs, metrics and scores each minute while waiting.
-Decision tables (`host`, `slot`, `waitSec`, `rebuildSec`, `totalSec`, reasons)
+Decision tables (`host`, `slot`, `waitSec`, `rebuildSec`, `totalSec`, `queuedAhead`, reasons)
 appear in shard logs and `attempts[].placementDecisions` in `summary.json`;
 the runner's input estimate is also retained in `attempts[].inputPlan`.
 
-With a 27-minute cold VESDK build and 43-second warm build, measured rebuild
-penalty is 1,577 seconds. A warm slot with 15 minutes remaining scores 900
-seconds versus a free cold slot's 1,577 seconds: wait on the warm slot. With
-35 minutes remaining, the warm score is 2,100 seconds: use the free cold slot.
+With a 27-minute cold VESDK build and 43-second warm build, the measured rebuild
+penalty is 1,577 seconds. A single lane waits for a warm slot with 900 seconds
+remaining. A second lane can rebuild in parallel on the same host. If the warm
+holder has 2,100 seconds remaining, both lanes can start cold.
 For VAK SG prepare, a 45-second reusable source-only prepare input missing on
 an idle host beats waiting 10 minutes for a cached host; seed the input, verify
 its hash, and run the prepare command using its mapped path. A box-local

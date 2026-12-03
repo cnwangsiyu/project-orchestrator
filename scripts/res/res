@@ -904,7 +904,7 @@ res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [-
 res wait <id> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--maintenance] [take options]
                                       retry held resources; heavy-* waits also enforce the gate
                                       --pid names the long-lived holder (default: caller PID)
-res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--cores N] [--mem-gib GiB] [--maintenance] [take options]
+res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [take options]
 res slot-host <id>                    resolve a current or legacy devbox lease as JSON
 res devbox-registry                   expanded devbox host/lease catalog as JSON
                                       FIFO wait for a compatible remote lease; prints slot=<id>
@@ -2704,14 +2704,14 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds = sys.argv[1:]
 build_namespace = {'__name__': 'res_build_processes'}
 exec(os.environ['RES_BUILD_PROCESS_SOURCE'], build_namespace)
 build_probe = build_namespace['probe']
@@ -3187,16 +3187,30 @@ try:
                 or not number(input_placement.get('at')) or not 0 <= time.time()-input_placement['at'] < 180
                 or not isinstance(input_placement.get('slots'), dict)):
             raise ValueError('invalid or stale input placement file')
+        wait_cap = input_placement.get('waitCapSec')
+        workspace_warmth = input_placement.get('workspaceWarmth', False)
+        if (wait_cap is not None and (not number(wait_cap) or not 1 <= wait_cap <= 86400)
+                or type(workspace_warmth) is not bool or workspace_warmth and wait_cap is None):
+            raise ValueError('invalid input placement wait settings')
         for value in input_placement['slots'].values():
             if (not isinstance(value, dict) or type(value.get('eligible')) is not bool
                     or not all(number(value.get(key)) and 0 <= value[key] <= 1e9 for key in ('waitSec','rebuildSec','extraDiskGiB'))
                     or not isinstance(value.get('hardReasons'), list)):
                 raise ValueError('invalid input placement score')
+            if (type(value.get('warm', False)) is not bool
+                    or value.get('warm') and (not number(value.get('coldRebuildSec')) or value['coldRebuildSec'] < value['rebuildSec'])):
+                raise ValueError('invalid warm workspace placement score')
+            if 'holderDurationSec' in value and (not number(value['holderDurationSec']) or value['holderDurationSec'] <= 0):
+                raise ValueError('invalid input placement holder estimate')
     if input_placement:
         for id, box in dynamic_ids.items():
             if id in input_placement['slots']: continue
             template = next((v for slot,v in input_placement['slots'].items() if slot in remote and remote[slot][1] == box), None)
-            if template: input_placement['slots'][id] = dict(template)
+            if template:
+                # New ordinals can appear after another lane claims the last free
+                # slot. Only verified host inputs carry over to the new slot.
+                input_placement['slots'][id] = dict(template, warm=False, waitSec=0,
+                    holderStart='', rebuildSec=template.get('coldRebuildSec', template['rebuildSec'])) if wait_cap else dict(template)
     def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None):
         value = sample(box, current) if settings else {}
         entries = reservations(box, current) if settings else []
@@ -3611,6 +3625,8 @@ try:
                    exclude_reason=exclude_reason, worker_thread=os.environ.get('CODEX_WORKER_THREAD') or os.environ.get('CODEX_THREAD_ID') or os.environ.get('TRAECLI_THREAD_ID', ''),
                    worker_account=os.environ.get('CODEX_WORKER_ACCOUNT', ''),
                    worker_owner=os.environ.get('CODEX_WORKER_OWNER') or os.environ.get('ORCHESTRATOR_OWNER', ''))
+        if expected_seconds:
+            own['expected_sec'] = expected_seconds
         if input_placement:
             own['input_eligible_slots'] = ','.join(id for id in compatible if input_placement['slots'].get(id, {}).get('eligible'))
         if host_rows:
@@ -3791,6 +3807,12 @@ try:
                     # yet. Preserve its host through the commit recheck.
                     if any(remote[slot][1] == box for slot,_ in owned): return False
                     continue
+                # A deliberate warm-slot wait competes only for that workspace
+                # while it is held. Once free it again has normal host FIFO.
+                warm_wait = value.get('warm_wait_slot')
+                if (warm_wait and warm_wait != id and warm_wait in remote
+                        and os.path.isdir(os.path.join(locks, warm_wait + '.d'))):
+                    continue
                 # Input eligibility survives capacity-denied placement. The
                 # selected ID can be empty while an eligible host is saturated.
                 anchors = waiter_anchors(value, box)
@@ -3909,6 +3931,61 @@ try:
     def can_override():
         return (waiter and own.get('load_blocked_since')
                 and time.time() - float(own['load_blocked_since']) >= 1200 and is_head())
+    def runtime_seconds(value):
+        return int(value) if re.fullmatch(r'[1-9][0-9]{0,4}', value) and int(value) <= 86400 else 0
+    def choose_input_slot(gates):
+        table = []
+        selections = {}
+        if wait_cap:
+            for _, path, record in waiting():
+                slot = record.get('input_allowed_slots')
+                if slot and not current_waiter(path, record):
+                    selections.setdefault(slot, []).append(record)
+        current = time.time()
+        for id, reason in gates.items():
+            value = input_placement['slots'][id]
+            box = remote[id][1]
+            directory = os.path.join(locks, id + '.d')
+            held = os.path.isdir(directory)
+            hold = info(directory) if held and wait_cap else {}
+            ready = not held and gate_open(reason)
+            warm_input = workspace_warmth and value.get('warm', False)
+            queued = [record for record in selections.get(id, [])
+                      if not hold.get('pool_controller') or record.get('pool_controller') != hold['pool_controller']]
+            if wait_cap:
+                start = hold.get('start', '')
+                estimate = runtime_seconds(hold.get('expected_sec', ''))
+                if not estimate and start and start == value.get('holderStart'):
+                    estimate = value.get('holderDurationSec', 0)
+                elapsed = max(0, current - int(start)) if start.isdecimal() else 0
+                # An overdue holder has unknown remaining time. Keep its run
+                # estimate rather than counting down to an imminent release.
+                remaining = estimate - elapsed if estimate > elapsed else estimate or 300
+                wait_seconds = min(wait_cap, remaining) if held else 0 if ready else 60
+                wait_seconds += sum(runtime_seconds(record.get('expected_sec', '')) or 300 for record in queued)
+            else:
+                wait_seconds = max(60, value['waitSec'] - max(0, current-input_placement['at'])) if held else 0
+                if not held and not ready: wait_seconds = max(60, value['waitSec'])
+            hard = list(value['hardReasons'])
+            if not held and os.path.lexists(pending_file(id)): hard.append('cleanup pending')
+            if reason == 'disk' or reason.startswith('closed-'): hard.append('admission ' + reason)
+            allowed = value['eligible'] and eligible(id) and not quarantined(id, state) and not hard
+            table.append(dict(slot=id, host=box, waitSec=round(wait_seconds,3), rebuildSec=value['rebuildSec'],
+                              totalSec=round(wait_seconds+value['rebuildSec'],3), eligible=allowed,
+                              hardReasons=hard, gate=reason, ready=ready, warm=warm_input, queuedAhead=len(queued)))
+        options = [row for row in table if row['eligible'] and not (row['warm'] and row['queuedAhead'])]
+        if workspace_warmth:
+            ready_hosts = {row['host'] for row in options if row['ready']}
+            warm_hosts = {row['host'] for row in table if row['eligible'] and row['warm']}
+            if ready_hosts:
+                preferred_hosts = ready_hosts & warm_hosts or ready_hosts
+                options = [row for row in options if row['host'] in preferred_hosts and (row['ready'] or row['warm'])]
+        choice = min(options, key=lambda row: (row['totalSec'], rank(row['slot'])), default=None)
+        chosen = choice['slot'] if choice else ''
+        own['input_allowed_slots'] = chosen
+        own['warm_wait_slot'] = chosen if choice and choice['warm'] and not choice['ready'] else ''
+        refresh_waiter()
+        return chosen, table
     if action == 'wait' and (caller_slots or caller_boxes) and not own.get('soft_exclusions_dropped'):
         def available(id):
             if quarantined(id, state) or os.path.isdir(os.path.join(locks, id + '.d')): return False
@@ -3957,28 +4034,22 @@ try:
             best_spare[tier] = max(best_spare.get(tier, 0), value['spareCores'])
         candidates = sorted(members, key=rank)
         if input_placement:
-            table = []
+            override = can_override()
+            gates = {}
             for id in compatible:
-                value = input_placement['slots'].get(id, {})
-                if not value: continue
-                reason = evaluate(id, remote[id][1], can_override(), diagnostic=True)[0]
-                held = os.path.isdir(os.path.join(locks, id + '.d'))
-                wait_seconds = max(60, value['waitSec'] - max(0, time.time()-input_placement['at'])) if held else 0
-                if not held and not gate_open(reason): wait_seconds = max(60, value['waitSec'])
-                hard = list(value['hardReasons'])
-                if not held and not pending_ready(id): hard.append('cleanup pending')
-                if reason == 'disk' or reason.startswith('closed-'): hard.append('admission ' + reason)
-                allowed = value['eligible'] and eligible(id) and not quarantined(id, state) and not hard
-                table.append(dict(slot=id, host=remote[id][1], waitSec=round(wait_seconds,3), rebuildSec=value['rebuildSec'],
-                                  totalSec=round(wait_seconds+value['rebuildSec'],3), eligible=allowed, hardReasons=hard, gate=reason))
-            eligible_scores = {row['slot']: row['totalSec'] for row in table if row['eligible']}
-            chosen = min(eligible_scores, key=lambda id: (eligible_scores[id], rank(id))) if eligible_scores else None
-            decision = dict(chosen=chosen, table=table)
-            if time.time()-float(own.get('placement_logged_at',0)) >= 60 or own.get('placement_chosen','') != (chosen or ''):
+                if id not in input_placement['slots']: continue
+                if not os.path.isdir(os.path.join(locks, id + '.d')): pending_ready(id)
+                gates[id] = evaluate(id, remote[id][1], override, diagnostic=True)[0]
+            # Selection and publication share the claim lock so simultaneous
+            # lanes cannot all reserve the same warm workspace. Gate probes
+            # and any remote cleanup checks run before taking the lock.
+            with admission():
+                chosen, table = choose_input_slot(gates)
+            decision = dict(chosen=chosen or None, table=table)
+            if time.time()-float(own.get('placement_logged_at',0)) >= 60 or own.get('placement_chosen','') != chosen:
                 print('placement=' + json.dumps(decision,separators=(',',':')), flush=True)
-                own['placement_logged_at'] = str(time.time()); own['placement_chosen'] = chosen or ''; refresh_waiter()
+                own['placement_logged_at'] = str(time.time()); own['placement_chosen'] = chosen; refresh_waiter()
             candidates = [chosen] if chosen else []
-            own['input_allowed_slots'] = chosen or ''; refresh_waiter()
     if not blocked:
         for id in candidates:
             box = remote[id][1] if id in remote and slot_type(id) else None
@@ -4024,6 +4095,7 @@ try:
                             until=until, pid=str(pid), host=host, start=str(int(time.time())), pool_controller=controller_key)
                 if not alive(pid): hold['pid_warning'] = 'short-lived pid'
                 if previous_holder: hold['reclaimed_from'] = previous_holder
+                if expected_seconds: hold['expected_sec'] = expected_seconds
                 if id in dynamic_ids:
                     claim_kind = 'LIGHT' if request == 'devbox-cn-light' else 'HEAVY'
                     _, _, _, weights, _ = evaluate(id, box, claimed=True)
@@ -4155,17 +4227,20 @@ PY
 cmd_wait_pool() {
   local pool="${1:-}"; shift || true; pool="${pool%-}"
   [[ "$pool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "wait-pool needs a resource prefix"
-  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= delay=1 rc POOL_CHILD_PID=
+  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= delay=1 rc POOL_CHILD_PID=
   local POOL_EPISODE="$RANDOM.$RANDOM.$RANDOM"
   local POOL_PENDING_SIGNAL=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family)
+      --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family|--expected-seconds)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --timeout) [ -z "$timeout" ] || die "duplicate --timeout"; timeout="$2" ;;
           --need) POOL_NEED="$2" ;;
           --warm-family) warm_family="$2" ;;
+          --expected-seconds)
+            [[ "$2" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$2" -le 86400 ] || die "invalid --expected-seconds"
+            expected_seconds="$2" ;;
           --prefer-host) prefer_host="$2" ;;
           --prefer-slot) prefer_slot="$2" ;;
           --exclude-slot) excluded_slots="$2" ;;

@@ -93,9 +93,15 @@ export function placement(rows, inputs, indices, history = {}, { now = Date.now(
     });
     const hardReasons = missing.filter(input => !input.rebuildable).map(input => `missing non-rebuildable input ${input.name}`);
     const hold = holds[row.slot];
-    const waitSec = hold ? Math.min(maxWaitSec, Math.max(60, (durations[row.slot] || hold.durationSec || 300) - Math.max(0,now-Number(hold.start || now)))) : 0;
+    const measured = [Number(hold?.expected_sec), durations[row.slot], Number(hold?.durationSec)]
+      .find(value => Number.isFinite(value) && value > 0);
+    const elapsed = Math.max(0, now - Number(hold?.start || now));
+    const waitSec = hold ? Math.min(maxWaitSec, measured > elapsed ? measured - elapsed : measured || 300) : 0;
     const rebuildSec = missing.reduce((sum,input) => sum+observedCost(input,history),0);
-    return { slot: row.slot, host: row.host, waitSec, rebuildSec, totalSec: waitSec+rebuildSec, eligible: !hardReasons.length, hardReasons, missing: missing.map(input => input.name) };
+    const warm = inputs.find(input => input.warm && !missing.includes(input));
+    return { slot: row.slot, host: row.host, waitSec, rebuildSec, totalSec: waitSec+rebuildSec, eligible: !hardReasons.length, hardReasons, missing: missing.map(input => input.name),
+      ...(hold && measured > 0 ? {holderStart: String(hold.start), holderDurationSec: measured} : {}),
+      ...(warm ? {warm: true, coldRebuildSec: rebuildSec+observedCost(warm,history)} : {}) };
   });
 }
 // Directories hash sorted relative UTF-8 names, file sizes and bytes; files hash their bytes.

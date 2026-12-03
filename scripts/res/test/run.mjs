@@ -24,6 +24,7 @@ const SUITE_TIMEOUTS = {
   'devbox-admission.mjs': 600000,
   'dynamic-leases.mjs': 600000,
   'dynamic-fifo.mjs': 600000,
+  'warm-placement.mjs': 60000,
   'config-reload.mjs': 600000,
   'mem-guard.mjs': 600000,
   'followups.mjs': 600000,
