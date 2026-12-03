@@ -885,6 +885,7 @@ else if (tool === 'xcrun') {
   const legacyApproved = [...musically, ...approval(legacyCard)];
   blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
   appendCards(card(legacyCard, 'scope', project, legacyScope));
+  update({ awake: true, locked: false });
   assert.equal(pass('preflight', 's21', ...legacyApproved).ready, true);
   blocked('PROTECTED_APP', 'preflight', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'));
   blocked('USAGE', 'preflight', 's21', ...legacyApproved, '--wake');
