@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, workerBatch } from '../devbox-run.mjs';
+import { autoUnitBudget, parseArgs, serialUnitReason, workerBatch } from '../devbox-run.mjs';
 
 const prefix = ['--task', 'fixture', '--repo', '.', '--units-file', 'units', '--workers', '2',
   '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'];
@@ -18,6 +18,19 @@ const options = { workers: 2, timeout: 2, targetSeconds: 12 };
 assert.deepEqual(workerBatch(options, units, timings, 3).critical, [14, 8]);
 assert.equal(workerBatch(options, units, {}, 3).estimate, 'missing-unit-timing');
 assert.deepEqual(workerBatch(options, units, {}, 3).critical, [120]);
+const GiB = 1024 ** 3;
+const usage = Object.fromEntries(units.map(unit => [unit, { cpuCores: 0.55, peakRssBytes: GiB / 2 }]));
+assert.deepEqual(autoUnitBudget(units, usage, 3, 8 * GiB), { workers: 3, cpu: 1, memory: GiB });
+assert.deepEqual(autoUnitBudget(units, usage, 4, 2 * GiB), { workers: 2, cpu: 1, memory: GiB });
+assert.equal(autoUnitBudget(units, usage, 1, 8 * GiB).serialReason, 'lease-budget-width-one');
+assert.equal(autoUnitBudget(units, {}, 4, 8 * GiB).serialReason, 'missing-unit-usage');
+assert.equal(autoUnitBudget(units, usage, 0.1, 8 * GiB), null);
+assert.equal(serialUnitReason({ workers: 1 }), 'caller-opt-out');
+assert.equal(serialUnitReason({ serialUnits: ['short'] }), 'unit-opt-out');
+assert.equal(serialUnitReason({ artifacts: ['test.log'] }), 'workspace-artifacts');
+assert.equal(serialUnitReason({ command: 'server --port=8080 {units}' }), 'fixed-port');
+assert.equal(serialUnitReason({ command: 'docker run {units}' }), 'host-or-checkout-command');
+assert.equal(serialUnitReason({ command: 'server --port=0 {units}' }), null);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-workers-'));
 const res = fileURLToPath(new URL('../res/res', import.meta.url));

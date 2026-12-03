@@ -224,7 +224,12 @@ if(op==='run') {
     .slice(1,-1).replaceAll("'\\''","'");
   const fixture="\ndef fixture(data):\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=time.monotonic()-start)\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
-  cmd="python3 -c '"+source.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
+  const entry=c.workerHarness==='fallback'
+    ? python.replace(/\nrun\(d\)\n$/, "\ncapability_failure=lambda data: 'bubblewrap-missing'\nrun(d)\n")
+    : data.serialReason
+      ? python.replace(/\nrun\(d\)\n$/, '\ncapability_failure=lambda data: None\nrun(d)\n')
+      : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'])\nfixture(d)\n");
+  cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
  }
  if(c.failHost===host)cmd='exit 7';
  const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:['ignore','inherit','inherit']});
@@ -511,6 +516,42 @@ async function workerScenarios() {
     assert.equal(shard.attempts[0].unitTimings.length, 2);
   }
   returned(f);
+  const autoArgs = ['--units-file', list, '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'];
+  const autoCommand = 'test -f {units}; sleep 0.2';
+  const cold = await run(f, autoArgs, autoCommand); ok(cold);
+  assert.deepEqual(cold.summary.shards[0].attempts[0].unitExecution,
+    { mode: 'serial', width: 1, reason: 'missing-unit-usage' });
+  assert.ok(cold.summary.shards[0].attempts[0].unitTimings.every(sample => sample.peakRssBytes > 0));
+  const auto = await run(f, autoArgs, autoCommand); ok(auto);
+  assert.deepEqual(auto.summary.shards[0].attempts[0].unitExecution, { mode: 'sandboxed', width: 4 });
+  assert.equal(auto.summary.shards[0].attempts[0].unitTimings.length, 4);
+  returned(f);
+
+  const serialList = path.join(f.dir, 'serial.txt');
+  fs.writeFileSync(serialList, names[0] + '\n');
+  for (const [flags, expected] of [
+    [['--workers', '1'], 'caller-opt-out'],
+    [['--serial'], 'caller-opt-out'],
+    [['--serial-units-file', serialList], 'unit-opt-out'],
+  ]) {
+    const serial = await run(f, [...autoArgs, ...flags], autoCommand); ok(serial);
+    assert.deepEqual(serial.summary.shards[0].attempts[0].unitExecution,
+      { mode: 'serial', width: 1, reason: expected });
+    assert.equal(serial.summary.shards[0].attempts[0].workerBudget, undefined);
+    returned(f);
+  }
+
+  const unsupported = fixture({ dynamic: true, workerHarness: 'fallback' });
+  const fallbackList = path.join(unsupported.dir, 'units.txt');
+  for (const name of names) fs.writeFileSync(path.join(unsupported.repo, name), '// fixture\n');
+  git(unsupported.repo, 'add', '.'); git(unsupported.repo, 'commit', '-qm', 'fallback units');
+  fs.writeFileSync(fallbackList, names.join('\n') + '\n');
+  const fallback = await run(unsupported, ['--units-file', fallbackList], 'test -f {units}'); ok(fallback);
+  const fallbackAttempt = fallback.summary.shards[0].attempts[0];
+  assert.deepEqual(fallbackAttempt.unitExecution, { mode: 'serial', width: 1, reason: 'bubblewrap-missing' });
+  assert.equal(fallbackAttempt.workerBudget, undefined);
+  assert.deepEqual(fallbackAttempt.unitTimings.map(sample => sample.unit), names);
+  returned(unsupported);
   console.log('PASS worker lease handoff, exact source/ordering, nested budgets, receipts and teardown readback');
 }
 

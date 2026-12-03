@@ -60,7 +60,9 @@ repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 | `--pool devbox-cn\|devbox-cn-light` | Heavy default weights; light inherits small weights for checks under about five minutes; host capacity is shared |
 | `--shards N\|auto` | 1–64 independent shard holders; auto estimates weighted host headroom and duration history for host rows |
 | `--cores N`, `--mem-gib GiB`, `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
-| `--workers N` | Opt in to at most N simultaneous units with explicit per-worker claim weights |
+| `--workers N` | Set an explicit worker limit. N=1 selects serial execution. N>1 takes explicit per-worker claim weights |
+| `--serial` | Use historical serial execution within each shard |
+| `--serial-units-file PATH` | List source-relative units that require serial execution. If one is selected, the invocation uses serial execution within each shard |
 | `--target-seconds N` | Estimated batch turnaround target for worker placement. Defaults to the remote command timeout in seconds |
 | `--worker-trees` | Give each unit a private writable source copy and use independent lease lanes |
 | `--units-file PATH` | One source-relative test file per line; units are balanced and invoked separately |
@@ -414,14 +416,21 @@ node scripts/devbox-run.mjs --project my-project --task unit-batch --repo . \
 Supply an explicit unit file or use `{units}` discovery. The same snapshot
 validation and quoting rules apply. The measured duration of each unit decides
 launch priority. Workers take the longest remaining unit as they become free.
-Set `--workers` independently from sharding. With the default `--shards 1`,
-worker mode coordinates the claims for the whole batch. Supply `--shards N`
-or `--shards auto` with `--workers` to keep the existing sharding strategy
-and set the worker limit inside each shard lease. The estimated turnaround
-target applies to coordinated placement. Runs without `--workers` keep serial
-unit execution per shard. Incomplete duration history reduces the width to one
-worker in each affected lease and coordinated placement records
-`missing-unit-timing`.
+Unit lists default to automatic in-lease concurrency, including lists discovered
+through `{units}`. The existing shard layout still applies. Within each
+admitted lease, the runner picks a width that fits the reserved CPU and memory
+and starts with serial execution when it lacks resource measurements for a unit.
+Serial receipts record average CPU cores and peak process RSS. Automatic budgets
+use the highest observed samples for the same command and unit list, with CPU
+and memory headroom. RSS is a sizing estimate for subprocess trees. The user
+scope enforces the aggregate memory ceiling and CPU quota.
+
+Use `--workers N` with N>1 to request explicit per-worker reservations.
+With the default `--shards 1`, explicit worker mode coordinates the claims for
+the whole batch. Supply `--shards N` or `--shards auto` to set the explicit
+limit inside each shard lease. The estimated turnaround target applies to
+coordinated placement. Incomplete duration history reduces explicit placement
+width to one and coordinated placement records `missing-unit-timing`.
 
 `--cores` and `--mem-gib` reserve capacity per simultaneous unit. One packed
 claim multiplies those weights by its admitted width. `--disk-gib` covers a
@@ -440,8 +449,19 @@ namespace. Use `PORT=0` for an ephemeral local listener and `DEVBOX_UNIT_ID`
 for names that a tool requires. The scope has no host Docker socket or host
 user session. Commands requiring a host daemon, external networking, Git
 metadata or normal workspace artifact collection can use the existing serial
-unit mode. Worker mode publishes per-unit receipts and cleans private outputs
-when the supervisor confirms teardown.
+unit mode. The runner uses serial execution for artifact collection and for
+recognized fixed-port, host-tool and checkout-writing commands. A command
+wrapper can hide these dependencies. Use `--serial` or list those units with
+`--serial-units-file`. These switches preserve the requested shard layout.
+For a list that must run sequentially end to end, also set `--shards 1`.
+
+Before any sandboxed unit starts, a probe verifies that the host can run a
+bubblewrap sandbox in the required user scope. Unsupported hosts run the list
+serially. The attempt receipt reports the actual `unitExecution` mode, width,
+and serial reason, even when the requested or planned width was higher.
+The runner never repeats units in serial after a sandboxed command has begun.
+Sandboxed units publish per-unit receipts and clean private outputs when the
+supervisor confirms teardown.
 
 The allocator compares queue time, source and input preparation, estimated
 command critical path and cleanup. It gives priority to one weighted claim,

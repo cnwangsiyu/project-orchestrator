@@ -62,6 +62,69 @@ def source_view(data, destination):
     return str(destination)
 
 
+def unit_command(command, unit):
+    return command.replace('{units}', shlex.quote(unit)) if '{units}' in command else command+' '+shlex.quote(unit)
+
+
+def write_receipt(data, results):
+    control = pathlib.Path(data['control'])
+    temp = control/'units.tmp'
+    temp.write_text(json.dumps(dict(run=control.name, units=list(results),
+                                    execution=data.get('execution'),
+                                    sourcePreparationSec=data.get('sourcePreparationSec', 0))))
+    temp.replace(control/'units.json')
+
+
+def run_serial(data):
+    results = []
+    for unit in data['units']:
+        start = time.monotonic()
+        with subprocess.Popen(['bash', '-c', unit_command(data['command'], unit)],
+                              stdin=subprocess.DEVNULL) as process:
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        elapsed = time.monotonic()-start
+        code = process.returncode
+        results.append(dict(unit=unit, exit=code if code >= 0 else 128-code, durationSec=elapsed,
+                            cpuCores=(usage.ru_utime+usage.ru_stime)/elapsed,
+                            peakRssBytes=usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)))
+        write_receipt(data, results)
+    return next((result['exit'] for result in results if result['exit']), 0)
+
+
+def scope_command(scope, cpu, memory):
+    return [shutil.which('systemd-run'), '--user', '--scope', '--quiet', '--unit='+scope,
+            '--property=CPUQuota='+str(math.floor(cpu*10000)/100)+'%',
+            '--property=MemoryMax='+str(memory), '--property=MemorySwapMax=0',
+            sys.executable, '-c', CHECK_SCOPE, scope, str(cpu), str(memory)]
+
+
+def sandbox_command():
+    args = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent', '--new-session',
+            '--proc', '/proc', '--dev', '/dev']
+    for name in ('/usr', '/bin', '/lib', '/lib64', '/sbin', '/etc/ld.so.cache'):
+        if pathlib.Path(name).exists():
+            args.extend(['--ro-bind', name, name])
+    return args
+
+
+def capability_failure(data):
+    if not shutil.which('bwrap'):
+        return 'bubblewrap-missing'
+    if not pathlib.Path('/sys/fs/cgroup/cgroup.controllers').is_file():
+        return 'cgroup-v2-unavailable'
+    if not shutil.which('systemd-run'):
+        return 'systemd-run-missing'
+    scope = 'devbox-'+pathlib.Path(data['control']).name+'-probe.scope'
+    command = scope_command(scope, data['cpu'], data['memory'])
+    command += sandbox_command() + ['--clearenv', '/bin/true']
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'worker-probe-failed'
+    return 'worker-scope-or-namespace-unusable' if result.returncode else None
+
+
 def run_unit(data, unit, index):
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='unit-', dir=os.environ['TMPDIR']) as directory:
@@ -76,19 +139,14 @@ def execute_unit(data, unit, index, work):
     control = pathlib.Path(data['control'])
     for name in ('tmp', 'home', 'cache'):
         (work/name).mkdir()
-    job = data['command']
-    command = job.replace('{units}', shlex.quote(unit)) if '{units}' in job else job+' '+shlex.quote(unit)
+    command = unit_command(data['command'], unit)
     cpu, memory = data['cpu'], data['memory']
     jobs = max(1, math.floor(cpu))
     identity = 'devbox-'+control.name+'-u'+str(index)
     source = source_view(data, work/'source') if data['isolated'] else data['source']
-    args = [shutil.which('bwrap'), '--unshare-all', '--die-with-parent', '--new-session',
-            '--proc', '/proc', '--dev', '/dev', '--bind', str(work), '/work',
+    args = sandbox_command() + ['--bind', str(work), '/work',
             '--bind' if data['isolated'] else '--ro-bind', source, '/src',
             '--chdir', '/src', '--clearenv']
-    for name in ('/usr', '/bin', '/lib', '/lib64', '/sbin', '/etc/ld.so.cache'):
-        if pathlib.Path(name).exists():
-            args.extend(['--ro-bind', name, name])
     node = pathlib.Path.home()/'.local/node'
     if node.is_dir():
         args.extend(['--ro-bind', str(node), '/opt/devbox/node'])
@@ -125,17 +183,12 @@ def execute_unit(data, unit, index, work):
         args.extend(['--setenv', name, value])
     args.extend(['/bin/bash', '-c', command])
     scope = identity+'.scope'
-    wrapper = [shutil.which('systemd-run'), '--user', '--scope', '--quiet', '--unit='+scope,
-               '--property=CPUQuota='+str(math.floor(cpu*10000)/100)+'%',
-               '--property=MemoryMax='+str(memory), '--property=MemorySwapMax=0',
-               sys.executable, '-c', CHECK_SCOPE, scope, str(cpu), str(memory)]
-    code = subprocess.run(wrapper+args, stdin=subprocess.DEVNULL).returncode
+    code = subprocess.run(scope_command(scope, cpu, memory)+args, stdin=subprocess.DEVNULL).returncode
     return dict(unit=unit, exit=code if code >= 0 else 128-code,
                 cpuQuota=cpu, memoryBytes=memory, workspace=identity)
 
 
 def run_workers(data, runner=run_unit):
-    control = pathlib.Path(data['control'])
     units = data['units']
     results = {}
     pending = iter(enumerate(units))
@@ -159,17 +212,19 @@ def run_workers(data, runner=run_unit):
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:
                     print('devbox unit setup failed: '+str(error), file=sys.stderr, flush=True)
                     results[index] = dict(unit=units[index], exit=70, durationSec=0)
-                temp = control/'units.tmp'
-                temp.write_text(json.dumps(dict(run=control.name, units=list(results.values()),
-                                                sourcePreparationSec=data.get('sourcePreparationSec', 0))))
-                temp.replace(control/'units.json')
+                write_receipt(data, results.values())
                 start_next()
     return next((results[index]['exit'] for index in range(len(units)) if results[index]['exit']), 0)
 
 
 def run(data):
-    if not shutil.which('bwrap') or not shutil.which('systemd-run'):
-        sys.exit('devbox workers require bubblewrap and a delegated systemd user manager')
+    reason = capability_failure(data) or data.get('serialReason')
+    if reason:
+        data['execution'] = dict(mode='serial', width=1, reason=reason)
+        print('devbox workers: using serial execution ('+reason+')', file=sys.stderr, flush=True)
+        write_receipt(data, [])
+        sys.exit(run_serial(data))
+    data['execution'] = dict(mode='sandboxed', width=data['workers'])
     start = time.monotonic()
     data['sourceFiles'] = source_files(data)
     if not data['isolated']:

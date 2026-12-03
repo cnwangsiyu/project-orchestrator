@@ -43,12 +43,13 @@ export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [] };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
-  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
+  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'serial-units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
     if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--worker-trees') { opts.workerTrees = true; continue; }
+    if (arg === '--serial') { opts.serial = true; continue; }
     if (arg === '--submodules') { opts.submodules = true; continue; }
     if (arg === '--rerun-on-fail') { opts.rerunOnFail = true; continue; }
     if (arg === '--allow-flaky') { opts.allowFlaky = true; continue; }
@@ -100,9 +101,9 @@ export function parseArgs(args) {
     if (!Number.isInteger(opts.workers) || opts.workers < 1 || opts.workers > 64) throw Error('--workers must be 1..64');
     if (opts.prewarm) throw Error('prewarm does not support --workers');
     if (!opts.unitsFile && !opts.command.includes('{units}')) throw Error('--workers needs a unit list or {units}');
-    if (Number(opts.cores) < 0.25 || !opts.cores || Number(opts.memGib) < 0.25 || !opts.memGib || opts.diskGib === undefined)
+    if (opts.workers > 1 && (Number(opts.cores) < 0.25 || !opts.cores || Number(opts.memGib) < 0.25 || !opts.memGib || opts.diskGib === undefined))
       throw Error('--workers requires explicit per-worker --cores and --mem-gib (at least 0.25 each) and --disk-gib');
-    if (opts.artifacts.length || opts.retainOnFail) throw Error('--workers publishes unit receipts only; workspace artifact collection requires serial unit mode');
+    if (opts.workers > 1 && opts.serial) throw Error('--serial conflicts with --workers greater than 1');
   } else if (opts.workerTrees || opts.targetSeconds !== undefined) throw Error('--worker-trees and --target-seconds require --workers');
   if (opts.targetSeconds !== undefined) {
     opts.targetSeconds = Number(opts.targetSeconds);
@@ -291,6 +292,33 @@ export function parseUnits(text) {
 
 export function discoverUnits(files) {
   return files.filter(file => /(?:^|\/)(?:__tests__\/.*\.(?:[cm]?[jt]sx?)|test_[^/]+\.py|[^/]+_test\.go|[^/]+Test\.(?:java|kt))$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)).sort();
+}
+
+export function serialUnitReason(opts) {
+  if (opts.serial || opts.workers === 1) return 'caller-opt-out';
+  if (opts.serialUnits?.length) return 'unit-opt-out';
+  if (opts.artifacts?.length || opts.retainOnFail) return 'workspace-artifacts';
+  if (Object.entries(opts.env || {}).some(([name, value]) => /(?:^|_)PORT$/.test(name) && value.trim() !== '0'))
+    return 'fixed-port';
+  if (/(?:\b[A-Z_]*PORT\s*=\s*["']?[1-9]\d*|--port(?:=|\s+)["']?[1-9]\d*)\b/.test(opts.command))
+    return 'fixed-port';
+  if (/\b(?:adb|docker|podman|kubectl|ssh|scp|rsync|curl|wget|git|xcodebuild|gradlew|cmake|make)\s|\b(?:npm|pnpm|yarn|bun)\s+(?:ci|install|add|build|run\s+(?:build|prepare|dev|start))\b/.test(opts.command))
+    return 'host-or-checkout-command';
+  return null;
+}
+
+export function autoUnitBudget(units, usage, claimCores, claimMemoryBytes) {
+  const minimumMemory = GiB / 4;
+  if (!(claimCores >= 0.25 && claimMemoryBytes >= minimumMemory)) return null;
+  const samples = units.map(unit => usage?.[unit]);
+  if (samples.some(sample => !Number.isFinite(sample?.cpuCores) || sample.cpuCores < 0
+      || !Number.isFinite(sample?.peakRssBytes) || sample.peakRssBytes <= 0))
+    return { workers: 1, cpu: 0.25, memory: minimumMemory, serialReason: 'missing-unit-usage' };
+  const cpu = Math.max(0.25, Math.ceil(Math.max(...samples.map(sample => sample.cpuCores)) * 1.5 * 4) / 4);
+  const memory = Math.max(minimumMemory, Math.ceil(Math.max(...samples.map(sample => sample.peakRssBytes)) * 2));
+  const workers = Math.min(64, units.length, Math.floor(claimCores / cpu), Math.floor(claimMemoryBytes / memory));
+  return workers > 1 ? { workers, cpu, memory }
+    : { workers: 1, cpu: 0.25, memory: minimumMemory, serialReason: 'lease-budget-width-one' };
 }
 
 export function assignUnits(units, shards, durations = {}) {
@@ -826,7 +854,8 @@ def require_pinned_objects(repo,commit,kind):
             raise ValueError(kind+' donor has incomplete pinned objects; refusing to borrow: '+commit+' in '+str(repo))
 `;
 
-const unitWorkersScript = pythonHeader + fs.readFileSync(new URL('./lib/devbox-unit-workers.py', import.meta.url), 'utf8') + '\nrun(d)\n';
+const unitWorkerCode = pythonHeader + fs.readFileSync(new URL('./lib/devbox-unit-workers.py', import.meta.url), 'utf8');
+const unitWorkersScript = unitWorkerCode + '\nrun(d)\n';
 
 export const remoteScripts = {
   'cleanup-pending': pythonHeader + cleanupEvidencePython,
@@ -1064,18 +1093,7 @@ for meta in (root/'wt'/d['project']).glob('*/*/.devbox-run.json'):
     if slot: recent[slot]=max(recent.get(slot,0),row.get('lastUsed',0))
 print(json.dumps(recent))
 `,
-  units: pythonHeader + `import subprocess, shlex
-ctl=pathlib.Path(d['control']); records=[]; result=0
-for unit in d['units']:
-    command=d['command'].replace('{units}',shlex.quote(unit)) if '{units}' in d['command'] else d['command']+' '+shlex.quote(unit)
-    start=time.monotonic()
-    code=subprocess.run(['bash','-c',command],stdin=subprocess.DEVNULL).returncode
-    code=code if code>=0 else 128-code
-    records.append({'unit':unit,'durationSec':time.monotonic()-start,'exit':code})
-    tmp=ctl/'units.tmp'; tmp.write_text(json.dumps({'run':ctl.name,'units':records})); tmp.replace(ctl/'units.json')
-    if code and not result: result=code
-sys.exit(result)
-`,
+  units: unitWorkerCode + `\nsys.exit(run_serial(d))\n`,
   timings: pythonHeader + `ctl=pathlib.Path(d['control']); records={'units':[]}
 file=ctl/'units.json'
 if file.exists():
@@ -2468,6 +2486,16 @@ async function recordTimings(repoId, commandKey, shards) {
     for (const shard of shards) for (const attempt of shard.attempts || []) {
       const command=history.commands[commandKey] ||= {};
       const thermal=command.placement ||= {cold:[],warm:[],inputs:{}};
+      const usage = Object.setPrototypeOf(command.unitUsage ||= {}, null);
+      for (const sample of attempt.unitTimings || []) {
+        if (sample.exit || !Number.isFinite(sample.cpuCores) || sample.cpuCores < 0
+            || !Number.isFinite(sample.peakRssBytes) || sample.peakRssBytes <= 0) continue;
+        const previous = usage[sample.unit] || {};
+        usage[sample.unit] = {
+          cpuCores: Math.max(previous.cpuCores || 0, sample.cpuCores),
+          peakRssBytes: Math.max(previous.peakRssBytes || 0, sample.peakRssBytes),
+        };
+      }
       for (const seed of attempt.seeds || []) {
         const observations=thermal.inputs[seed.key] ||= []; observations.push(seed.durationSec); if(observations.length>21) observations.shift();
       }
@@ -3009,17 +3037,30 @@ async function shard(opts) {
         emit(`[shard ${opts.shard}] cpus=${attempt.cpus} cores=${attempt.hostCores} heavyHolders=${attempt.heavyHolders}\n`);
         phases.phase('inputPreparation');
         const inputMap=opts.inputs.length ? await seedInputs(row,data,opts,attempt,state,emit,remaining,() => recordRun(row, data)) : null;
-        let job = opts.units ? remoteCommand('units', remoteScripts.units, { control: data.control, command, units: opts.units }) : command;
+        const hold = row.dynamic ? readHold(row) : null;
+        const ownsClaim = hold?.fields.by === by && hold.fields.pid === String(holdPid);
+        const claimCores = ownsClaim ? Number(hold.fields.claim_cores) : 0;
+        const claimMemoryBytes = ownsClaim ? Math.floor(Number(hold.fields.claim_mem) * GiB) : 0;
+        let budget;
+        let serialReason = opts.unitSerialReason;
         if (opts.unitWorkers) {
-          const hold = readHold(row);
           const cpu = Number(opts.workerCores), memory = Math.floor(Number(opts.workerMemory) * GiB);
-          if (!row.dynamic || !hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)
-              || !(Number(hold.fields.claim_cores) >= cpu * opts.unitWorkers - 1e-8)
-              || !(Number(hold.fields.claim_mem) * GiB >= memory * opts.unitWorkers))
+          if (!(claimCores >= cpu * opts.unitWorkers - 1e-8) || !(claimMemoryBytes + 1 >= memory * opts.unitWorkers))
             throw Error('unit CPU and memory ceilings exceed the measured lease');
-          attempt.workerBudget = { workers: opts.unitWorkers, cpuQuota: cpu, memoryBytes: memory };
+          budget = { workers: opts.unitWorkers, cpu, memory };
+        } else if (opts.units?.length && !serialReason) {
+          if (row.dynamic && ownsClaim) budget = autoUnitBudget(opts.units, opts.unitUsage, claimCores, claimMemoryBytes);
+          if (!budget) serialReason = row.dynamic ? 'lease-budget-unavailable' : 'legacy-lease';
+        }
+        if (opts.units && !budget) attempt.unitExecution = { mode: 'serial', width: 1, reason: serialReason };
+        let job = opts.units ? remoteCommand('units', remoteScripts.units, {
+          control: data.control, command, units: opts.units, execution: attempt.unitExecution,
+        }) : command;
+        if (budget) {
+          const { workers, cpu, memory } = budget;
+          attempt.workerBudget = { workers, cpuQuota: cpu, memoryBytes: memory };
           job = remoteCommand('unit-workers', unitWorkersScript, {
-            ...attempt.workerBudget, cpu, memory, control: data.control, workspace, command, units: opts.units,
+            ...budget, control: data.control, workspace, command, units: opts.units,
             toolchains: `${root}/shared/toolchains`, inputMap, env: opts.env, isolated: Boolean(opts.workerTrees),
             untracked: [...opts.snapshot.untracked, ...opts.snapshot.modules.flatMap(mod =>
               mod.untracked.map(file => path.posix.join(mod.parent, mod.relative, file)))],
@@ -3157,13 +3198,15 @@ async function shard(opts) {
             try {
               const receipt = JSON.parse(checked(timings, 'unit timing fetch'));
               attempt.unitTimings = receipt.units;
-              if (opts.unitWorkers && Number.isFinite(receipt.sourcePreparationSec) && receipt.sourcePreparationSec >= 0)
+              if (receipt.execution) attempt.unitExecution = receipt.execution;
+              if (receipt.execution?.mode === 'serial') delete attempt.workerBudget;
+              if (receipt.execution?.mode !== 'serial' && Number.isFinite(receipt.sourcePreparationSec) && receipt.sourcePreparationSec >= 0)
                 attempt.unitSourcePreparationSec = receipt.sourcePreparationSec;
               if (!Array.isArray(attempt.unitTimings)) throw Error('invalid unit timing records');
               attempt.unitTimings = attempt.unitTimings.filter(record => opts.units.includes(record.unit));
-              if (opts.unitWorkers && !attempt.exit && new Set(attempt.unitTimings.map(record => record.unit)).size !== opts.units.length)
+              if (!attempt.exit && new Set(attempt.unitTimings.map(record => record.unit)).size !== opts.units.length)
                 throw Error('group completed without a receipt for every unit');
-            } catch (error) { if (opts.unitWorkers) attempt.exit ||= 74; attempt.timingError = error.message; emit(`[shard ${opts.shard}] ${error.message}\n`); }
+            } catch (error) { attempt.exit ||= 74; attempt.timingError = error.message; emit(`[shard ${opts.shard}] ${error.message}\n`); }
           }
           if (clean && opts.artifacts.length) {
             phases.phase('transferOut');
@@ -3800,7 +3843,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -3823,8 +3866,7 @@ async function main(args) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-run-'));
   const state = cancellationState(Object.values(opts.env));
   const workers = new Set();
-  const coordinateWorkers = opts.workers && opts.shards === 1;
-  const batchBy = coordinateWorkers && `${opts.task}-batch-${runId}`;
+  let batchBy;
   const handedOff = new Set();
   const stop = code => { state.stop(code); for (const signalChild of workers) signalChild('SIGTERM'); };
   for (const [signal, code] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })) process.on(signal, () => stop(code));
@@ -3841,8 +3883,18 @@ async function main(args) {
     else if (opts.command.includes('{units}')) opts.units = parseUnits(discoverUnits(opts.snapshot.files).join('\n'));
     if (opts.units?.some(unit => !opts.snapshot.files.includes(unit))) throw Error('unit is absent from the source snapshot');
     if (opts.workers && !opts.units) throw Error('--workers needs at least one validated unit');
+    if (opts.serialUnitsFile) {
+      opts.serialUnits = parseUnits(fs.readFileSync(opts.serialUnitsFile, 'utf8'));
+      if (opts.serialUnits.some(unit => !opts.units?.includes(unit))) throw Error('serial unit is absent from the unit list');
+    }
+    opts.unitSerialReason = serialUnitReason(opts);
+    if (opts.unitSerialReason) opts.workers = undefined;
+    const coordinateWorkers = opts.workers && opts.shards === 1;
+    if (coordinateWorkers) batchBy = `${opts.task}-batch-${runId}`;
     delete opts.snapshot.files;
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
+    if (opts.units && !opts.workers && !opts.unitSerialReason)
+      opts.unitUsage = readTimings(opts.snapshot.storeKey).commands?.[commandKey]?.unitUsage;
     opts.commandKey=commandKey;
     const thermal=readTimings(opts.snapshot.storeKey).commands?.[commandKey]?.placement;
     const cost=warmCost(thermal,opts.warmCost);
