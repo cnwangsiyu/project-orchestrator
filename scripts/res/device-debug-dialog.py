@@ -1,0 +1,111 @@
+"""Parse one UIAutomator hierarchy without retaining unrelated screen text."""
+
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+
+def read_dump():
+    data = sys.stdin.buffer.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024 or b'<!' in data:
+        raise ValueError
+    end = data.find(b'</hierarchy>')
+    if end == -1:
+        raise ValueError
+    end += len(b'</hierarchy>')
+    if not re.fullmatch(rb'(?:UI (?:hierchary|hierarchy) dumped to: /dev/tty)?', data[end:].strip()):
+        raise ValueError
+    root = ET.fromstring(data[:end].strip())
+    if root.tag != 'hierarchy' or any(n.tag != 'node' for n in root.iter() if n is not root):
+        raise ValueError
+    return root
+
+
+def bounds(node):
+    match = re.fullmatch(r'\[(\d{1,5}),(\d{1,5})\]\[(\d{1,5}),(\d{1,5})\]', node.get('bounds', ''))
+    if match:
+        x1, y1, x2, y2 = map(int, match.groups())
+        if x1 < x2 and y1 < y2:
+            return x1, y1, x2, y2
+    return None
+
+
+def inspect(root, package):
+    marker = re.compile(r'ErrCode|Sandbox', re.I)
+    panels = {'parentPanel', 'alertDialog', 'dialog', 'dialog_container'}
+    title_ids = {'alertTitle', 'dialog_title', 'title'}
+    button_labels = {'CREATE A GROUP', 'GET IT', 'IGNORE ONE TIME', 'IGNORE FOREVER'}
+    proof = {}
+    parents = {child: node for node in root.iter() for child in node}
+    def ancestors(node):
+        while node in parents:
+            node = parents[node]
+            yield node
+
+    def is_panel(node):
+        return (node.get('package') == package and
+                (node.get('resource-id', '').split('/')[-1] in panels or node.get('class', '').endswith('Dialog')))
+
+    def same_app(node):
+        return node.get('package') == package and node.get('password') != 'true'
+
+    def is_heading(node):
+        return (same_app(node) and node.get('resource-id', '').split('/')[-1] in title_ids
+                and not node.get('class', '').endswith(('Button', 'EditText')) and marker.search(node.get('text', '')))
+
+    titles = {n for n in root.iter('node') if is_heading(n)}
+    targets = set()
+    selected_panel = None
+    for heading in titles:
+        value = heading.get('text', '')
+        proof[heading] = value if re.fullmatch(r'ErrCode:\s*\d+\s+Sandbox-AG Control', value, re.I) else '[debug title]'
+        panel = next((n for n in ancestors(heading) if is_panel(n)), None)
+        if panel is None:
+            continue
+        selected_panel = panel
+        for n in panel.iter('node'):
+            if not same_app(n) or not n.get('class', '').endswith('Button'):
+                continue
+            if next((ancestor for ancestor in ancestors(n) if is_panel(ancestor)), None) is not panel:
+                continue
+            text = n.get('text', '')
+            label = text.upper() if text.isascii() else ''
+            if label in button_labels:
+                proof[n] = label
+                if label == 'IGNORE FOREVER':
+                    targets.add(n)
+
+    center = None
+    if len(titles) == len(targets) == 1:
+        button, = targets
+        box = bounds(button)
+        panel_box = bounds(selected_panel)
+        if box and panel_box and button.get('enabled') == button.get('clickable') == 'true':
+            x1, y1, x2, y2 = box
+            x, y = (x1 + x2) // 2, (y1 + y2) // 2
+            enclosing = set(ancestors(button))
+            if (panel_box[0] <= x1 < x < x2 <= panel_box[2] and panel_box[1] <= y1 < y < y2 <= panel_box[3]) and not any(
+                other is not button and other not in enclosing and (other_box := bounds(other))
+                and other_box[0] <= x < other_box[2] and other_box[1] <= y < other_box[3]
+                for other in root.iter('node') if other.get('clickable') == 'true'
+            ):
+                center = [x, y]
+
+    state = {'titlePresent': bool(titles), 'hasPackage': any(n.get('package') == package for n in root),
+             'center': center}
+    # Drop unrelated text, content descriptions, IDs and other user-derived fields.
+    for n in root.iter('node'):
+        structural = {field: n.get(field, '') for field in ('package', 'class', 'bounds', 'enabled', 'clickable')}
+        n.attrib.clear()
+        n.attrib.update(structural)
+        if n in proof:
+            n.set('text', proof[n])
+    state['dump'] = ET.tostring(root, encoding='unicode')
+    return state
+
+
+try:
+    print(json.dumps(inspect(read_dump(), sys.argv[1])))
+except (ET.ParseError, ValueError, RecursionError):
+    sys.exit('invalid UIAutomator hierarchy')

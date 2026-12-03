@@ -221,6 +221,21 @@ else if (tool === 'xcrun') {
     if (s.pullDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.pullDelay);
     fs.writeFileSync(args[4], s.androidAPK);
   }
+  else if (action === 'shell' && args[3] === '-tt' && args[4] === 'uiautomator dump /dev/tty') {
+    const pkg = s.dialogWrongPackage ? 'com.example.unrelated' : bundle;
+    const node = attrs => '<node package="' + pkg + '" ' + attrs;
+    const button = (text, y) => node('class="android.widget.Button" text="' + text + '" enabled="true" clickable="true" bounds="[20,' + y + '][180,' + (y + 40) + ']"/>');
+    const heading = s.dialog === 'unmatched' ? 'Ordinary alert' : 'ErrCode:2 Sandbox-AG Control';
+    const buttons = button('CREATE A GROUP', 80) + button('GET IT', 130) + button('IGNORE ONE TIME', 180)
+      + (s.dialog === 'no-button' ? '' : button('ignore forever', 230))
+      + (s.dialog === 'ambiguous' ? button('IGNORE FOREVER', 280) : '');
+    const content = s.dialog ? node('class="android.widget.LinearLayout" resource-id="android:id/parentPanel" bounds="[0,0][200,400]">')
+      + node('class="android.widget.TextView" resource-id="android:id/alertTitle" text="' + heading + '"/>')
+      + buttons + '</node>' : node('class="android.widget.TextView" text="unrelated screen text"/>');
+    out('<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">'
+      + node('class="android.widget.FrameLayout" bounds="[0,0][400,700]">') + content + '</node></hierarchy>'
+      + 'UI hierchary dumped to: /dev/tty');
+  }
   else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
   else if (words[0] === 'pm' && words[1] === 'list') { if (s.androidPresent) out('package:' + bundle); }
   else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/' + (s.apkPath ?? 'fixture') + '/base.apk');
@@ -247,10 +262,16 @@ else if (tool === 'xcrun') {
     if (words[2] === 'KEYCODE_HOME') s.background = true;
     else { s.awake = false; s.locked = true; }
     save();
+  } else if (words[0] === 'input' && words[1] === 'tap') {
+    if (words.length !== 4 || words[2] !== '100' || words[3] !== '250') error('unexpected dialog tap');
+    s.dialog = s.dialog === 'stuck' ? 'no-button' : '';
+    save();
   } else if (words[0] === 'input') { s.awake = true; save(); }
   else if (words[0] === 'wm') { s.locked = false; save(); }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
-  else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
+  else if (words[1] === 'window' && words[2] === 'windows') {
+    out('  mCurrentFocus=Window{f00 u0 ' + (s.dialogWrongFocus ? 'com.example.unrelated' : bundle) + '/.FixtureActivity}');
+  } else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' +
     (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
@@ -742,6 +763,37 @@ else if (tool === 'xcrun') {
   assert.ok(calls().some(row => row.args.at(-1) === "'am' 'force-stop' '--user' '0' 'com.zhiliaoapp.musically'"));
   appendCards(card('C-fixture-android-other-package', 'scope', project, legacyScope));
   blocked('PROTECTED_APP', 'launch', 's21', ...musically, ...approval('C-fixture-android-other-package'));
+
+  env.FIXTURE_BUNDLE = 'com.ss.android.ugc.trill';
+  register('s21', project, '2.0/2');
+  const dismiss = 'dismiss-debug-dialog';
+  const taps = () => calls().filter(row => row.tool === 'adb' && row.args.at(-1).startsWith("'input' 'tap'"));
+  blocked('USAGE', dismiss, 'iphone8', ...app, ...approval(accountCard));
+  blocked('PROTECTED_APP', dismiss, 's21', ...androidAccount);
+  update({ dialog: 'unmatched' });
+  blocked('DEBUG_DIALOG_NO_MATCH', dismiss, 's21', ...androidApproved);
+  update({ dialog: 'ambiguous' });
+  blocked('DEBUG_DIALOG_NO_MATCH', dismiss, 's21', ...androidApproved);
+  update({ dialog: 'present', dialogWrongPackage: true });
+  blocked('FOREGROUND_MISMATCH', dismiss, 's21', ...androidApproved);
+  update({ dialogWrongPackage: false, dialogWrongFocus: true });
+  blocked('FOREGROUND_MISMATCH', dismiss, 's21', ...androidApproved);
+  assert.equal(taps().length, 0);
+  update({ dialogWrongFocus: false });
+  const dismissal = pass(dismiss, 's21', ...androidApproved, '--out', path.join(dir, 'dismissed'));
+  assert.equal(dismissal.dismissed, true);
+  assert.equal(dismissal.button, 'IGNORE FOREVER');
+  assert.match(fs.readFileSync(dismissal.evidence.before, 'utf8'), /IGNORE FOREVER/);
+  assert.doesNotMatch(fs.readFileSync(dismissal.evidence.after, 'utf8'), /Sandbox|unrelated screen text/);
+  assert.ok(fs.statSync(dismissal.evidence.screenshot).size > 0);
+  assert.deepEqual(taps().map(row => row.args.at(-1)), ["'input' 'tap' '100' '250'"]);
+  assert.match(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'), /action=dismiss-debug-dialog-tap.*button=IGNORE_FOREVER/);
+  update({ dialog: 'stuck' });
+  const stuck = blocked('DEBUG_DIALOG_UNVERIFIED', dismiss, 's21', ...androidApproved);
+  const stuckEvidence = JSON.parse(stuck.stdout).details.evidence;
+  assert.match(fs.readFileSync(stuckEvidence.after, 'utf8'), /Sandbox-AG Control/);
+  assert.ok(fs.statSync(stuckEvidence.screenshot).size > 0);
+  assert.equal(taps().length, 2);
 
   assert.throws(() => cableCommand({ link: 'DOWN' }, 'adb', []), /cable path unavailable/);
   const remote = cableCommand({ link: 'UP', address: 'fe80::1%en12', interface: 'en12' },

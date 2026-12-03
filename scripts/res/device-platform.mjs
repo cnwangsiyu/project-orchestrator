@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
 export const UNKNOWN = 'UNVERIFIED';
@@ -393,6 +394,21 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       const output = await shell(['dumpsys', 'activity', 'activities'], 'Android foreground readback');
       const current = output.match(/^\s*(?:topResumedActivity|mResumedActivity)\s*[=:]\s*ActivityRecord\{[^\r\n]*?\bu0\s+([^ /]+)\//m)?.[1];
       return current ? current === bundle : UNKNOWN;
+    },
+    focused: async bundle => {
+      const output = await shell(['dumpsys', 'window', 'windows'], 'Android focused window');
+      const focus = [...output.matchAll(/^[ \t]*mCurrentFocus=Window\{[0-9a-f]+[ \t]+u0[ \t]+([^ /\r\n]+)\//gim)];
+      return focus.length === 1 ? focus[0][1] === bundle : UNKNOWN;
+    },
+    debugDialog: async bundle => {
+      const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
+      // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
+      const result = await execute('sh', ['-c', `
+set -e
+xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty')
+printf '%s' "$xml" | python3 -B -c "$3" "$2"
+`, 'debug-dialog', target, bundle, parser], 'Android UIAutomator debug-dialog dump');
+      return JSON.parse(result);
     },
     connected: async () => ios
       ? execute('ideviceinfo', ['-u', target, '-k', 'ProductVersion'], 'USB device OS', { retry: true })

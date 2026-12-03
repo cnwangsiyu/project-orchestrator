@@ -27,6 +27,7 @@ const options = {
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card'],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
+  'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
   terminate: ['bundle', 'name', 'approved-card'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
@@ -37,7 +38,7 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
-const androidAccountOnly = new Set(['open-url', 'dumpsys', 'keyevent']);
+const androidAccountOnly = new Set(['open-url', 'dumpsys', 'keyevent', 'dismiss-debug-dialog']);
 const androidCardActions = new Set([...androidAccountOnly, 'logs', 'launch', 'screenshot', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
@@ -272,7 +273,9 @@ const seconds = (value = '8') => {
 };
 function outputAvailable(file) {
   if (!file) fail('USAGE', 'an exact new --out path is required');
-  if (fs.existsSync(file) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) fail('EVIDENCE_PATH', 'use a new output in an existing task directory');
+  if (fs.lstatSync(file, { throwIfNoEntry: false }) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) {
+    fail('EVIDENCE_PATH', 'use a new output in an existing task directory');
+  }
 }
 
 function taskOutputAvailable(file) {
@@ -837,6 +840,41 @@ function controller(id, profile, context, lease, checkLease, native) {
       writeNew(opts.out, masked(evidence) + '\n');
       return { bundle: opts.bundle, service: opts.service, out: path.resolve(opts.out),
         ...(audio && { pids, evidence: evidence ? 'matched' : UNKNOWN }) };
+    },
+    'dismiss-debug-dialog': async opts => {
+      if (device.ios) fail('USAGE', 'debug-dialog dismissal is Android-only');
+      const base = path.resolve(opts.out ?? ('debug-dialog-' + randomUUID()));
+      const evidence = { before: base + '-before.xml', after: base + '-after.xml', screenshot: base + '-after.png' };
+      for (const file of Object.values(evidence)) taskOutputAvailable(file);
+      await owned(opts, 'dismiss-debug-dialog');
+      const foreground = async () => await device.foreground(opts.bundle) === true && await device.focused(opts.bundle) === true;
+      const before = await device.debugDialog(opts.bundle);
+      if (!before.hasPackage || !await foreground()) fail('FOREGROUND_MISMATCH', 'the approved Android app is not the focused foreground package');
+      writeNew(evidence.before, before.dump + '\n');
+      if (!before.titlePresent || !Array.isArray(before.center) || before.center.length !== 2
+        || !before.center.every(value => Number.isSafeInteger(value) && value > 0)) {
+        fail('DEBUG_DIALOG_NO_MATCH', 'no unambiguous supported debug dialog with an IGNORE FOREVER button', { before: evidence.before });
+      }
+      if (!await foreground()) fail('FOREGROUND_MISMATCH', 'the approved Android app lost focus before the tap');
+      await device.shell(['input', 'tap', ...before.center], 'Android debug-dialog IGNORE FOREVER', { operation: true });
+      const after = await device.debugDialog(opts.bundle).finally(() => {
+        fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
+          `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=IGNORE_FOREVER executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
+      });
+      if (!after.hasPackage || !await foreground()) {
+        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus after the tap', { before: evidence.before });
+      }
+      writeNew(evidence.after, after.dump + '\n');
+      const capture = await device.screenshot(false);
+      requireResult(capture, 'debug-dialog screenshot');
+      if (!await foreground()) {
+        fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus during capture',
+          { before: evidence.before, after: evidence.after });
+      }
+      const image = screenCapture(capture.stdout);
+      writeNew(evidence.screenshot, capture.stdout);
+      if (after.titlePresent) fail('DEBUG_DIALOG_UNVERIFIED', 'debug dialog remained after one tap', { evidence });
+      return { bundle: opts.bundle, dismissed: true, button: 'IGNORE FOREVER', evidence, capture: image };
     },
     keyevent: async opts => {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
