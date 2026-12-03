@@ -237,12 +237,29 @@ else if (tool === 'xcrun') {
       + 'UI hierchary dumped to: /dev/tty');
   }
   else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
-  else if (words[0] === 'pm' && words[1] === 'list') { if (s.androidPresent) out('package:' + bundle); }
+  else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
+      (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
+    const user = words[words.indexOf('--user') + 1];
+    if (user === '0' && s.androidPresent || user === '10' && s.androidWorkProfile) out('package:' + bundle);
+    else if (user !== '0' && user !== '10') error('unexpected package user');
+  }
+  else if (words[0] === 'pm' && words[1] === 'list' && words[2] === 'users') {
+    out('Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{10:Work profile:30} running');
+  }
+  else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'resolve-activity') {
+    if (words[words.indexOf('--user') + 1] !== '0' || words.at(-1) !== bundle) error('unexpected launcher query');
+    out(s.androidResolve ?? 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n' + bundle + '/.FixtureActivity');
+  }
   else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/' + (s.apkPath ?? 'fixture') + '/base.apk');
   else if (words[0] === 'pidof') {
     if (!s.androidPID) process.exit(1);
     out(s.androidPID);
   } else if (words[0] === 'am') {
+    if (words[1] === 'start' && s.androidLaunch) {
+      out(s.androidLaunch.stdout ?? '');
+      if (s.androidLaunch.stderr) console.error(s.androidLaunch.stderr);
+      process.exit(s.androidLaunch.code ?? 0);
+    }
     s.androidPID = words[1] === 'force-stop' ? 0 : 330;
     if (words[1] === 'force-stop' && !s.keepService) s.androidService = 0;
     s.background = false;
@@ -273,8 +290,11 @@ else if (tool === 'xcrun') {
     out('  mCurrentFocus=Window{f00 u0 ' + (s.dialogWrongFocus ? 'com.example.unrelated' : bundle) + '/.FixtureActivity}');
   } else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
-  else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' +
-    (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
+  else if (words[1] === 'activity') {
+    if (s.androidForegroundError) error('fixture foreground readback failed');
+    out(s.androidForegroundUnknown ? 'topResumedActivity=null' : 'topResumedActivity=ActivityRecord{f00 u' +
+      (s.androidForegroundUser ?? 0) + ' ' + (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
+  }
   else if (words[1] === 'package') out(packageDump());
   else if (words[1] === 'meminfo') out('fixture scoped meminfo for ' + words[3]);
   else if (words[1] === 'audio') out('player uid/pid:10001/330 state:started\nplayer uid/pid:10002/999 unrelated');
@@ -352,6 +372,72 @@ else if (tool === 'xcrun') {
   const launched = pass('launch', 's21', ...app, '--activity', '.FixtureActivity', '--arg', '--demo', '--env', 'FIXTURE=hello');
   assert.deepEqual(launched.pids, [330]);
   assert.equal(launched.foreground, true);
+  const isAndroidStart = row => row.tool === 'adb' && row.args[3]?.startsWith("'am' 'start'");
+  const isAndroidForeground = row => row.tool === 'adb' && row.args[3] === "'dumpsys' 'activity' 'activities'";
+  const dispatchBefore = calls().length;
+  assert.equal(pass('launch', 's21', ...app).foreground, true);
+  const dispatch = calls().slice(dispatchBefore);
+  const resolverIndex = dispatch.findIndex(row => row.args[3]?.includes("'resolve-activity'"));
+  assert.ok(resolverIndex >= 0 && resolverIndex < dispatch.findIndex(isAndroidStart));
+  assert.match(dispatch.find(isAndroidStart).args[3], /'-n' 'com[.]example[.]device[.]fixture\/[.]FixtureActivity'$/);
+  assert.doesNotMatch(dispatch.find(isAndroidStart).args[3], /'-p'/);
+
+  const taskFront = 'Warning: Activity not started, its current task has been brought to the front';
+  update({ androidLaunch: { stdout: 'Status: ok\nLaunchState: UNKNOWN (0)' } });
+  assert.equal(pass('launch', 's21', ...app).foreground, true);
+  update({ androidLaunch: { stderr: taskFront } });
+  assert.equal(pass('launch', 's21', ...app).foreground, true);
+  update({ androidLaunch: {} });
+  assert.equal(JSON.parse(blocked('LAUNCH_UNVERIFIED', 'launch', 's21', ...app).stdout).details.foreground, true);
+  update({ androidLaunch: { stdout: taskFront + '\nStatus: ok\nLaunchState: UNKNOWN (0)' } });
+  assert.equal(pass('launch', 's21', ...app).foreground, true);
+  update({ androidForegroundUser: 10 });
+  assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, false);
+  update({ androidForegroundUser: 0, androidForegroundUnknown: true });
+  assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, 'UNVERIFIED');
+
+  update({ androidForegroundUnknown: false, background: true });
+  for (const [stdout, stderr, code] of [
+    ['Error: Activity not started, unable to resolve Intent', '', 0],
+    ['', 'Error type 3\nError: Activity class does not exist', 0],
+    ['Status: ok', 'java.lang.SecurityException: Permission Denial', 0],
+    ['', '', 17],
+  ]) {
+    const traceStart = calls().length;
+    update({ androidLaunch: { stdout, stderr, code } });
+    const { details } = JSON.parse(blocked('COMMAND_FAILED', 'launch', 's21', ...app).stdout);
+    assert.match(details.command, /adb shell am start -W --user 0/);
+    assert.match(details.command, /-n com[.]example[.]device[.]fixture\/[.]FixtureActivity/);
+    assert.equal(details.exitCode, code);
+    assert.equal(details.stdoutTail, stdout);
+    assert.equal(details.stderrTail, stderr);
+    assert.equal(details.foreground, false);
+    assert.ok(calls().slice(traceStart).some(isAndroidForeground));
+  }
+  const privateArg = 'opaque-fixture-argument';
+  update({ androidLaunch: { stdout: 'x'.repeat(5000) + '\nError: ' + privateArg, stderr: 'password=FAKE_VALUE', code: 9 },
+    androidForegroundError: true });
+  const privateFailure = blocked('COMMAND_FAILED', 'launch', 's21', ...app, '--arg', privateArg);
+  const privateDetails = JSON.parse(privateFailure.stdout).details;
+  assert.equal(privateDetails.foreground, 'UNVERIFIED');
+  assert.equal(privateDetails.foregroundReadback.exitCode, 1);
+  assert.ok(privateDetails.stdoutTail.length <= 2048);
+  assert.match(privateDetails.stderrTail, /MASKED|REDACTED/i);
+  assert.doesNotMatch(privateFailure.stdout + privateFailure.stderr, /opaque-fixture-argument|FAKE_VALUE/);
+
+  update({ androidForegroundError: false, androidLaunch: null,
+    androidResolve: 'priority=0\ncom.example.other/.OtherActivity' });
+  const badResolve = calls().length;
+  const unresolved = JSON.parse(blocked('LAUNCHER_UNRESOLVED', 'launch', 's21', ...app).stdout).details;
+  assert.match(unresolved.command, /cmd package resolve-activity/);
+  assert.equal(unresolved.foreground, false);
+  assert.ok(!calls().slice(badResolve).some(isAndroidStart));
+  update({ androidResolve: null, androidPresent: false, androidWorkProfile: true });
+  const profileStart = calls().length;
+  const profile = JSON.parse(blocked('APP_WRONG_PROFILE', 'launch', 's21', ...app).stdout).details;
+  assert.deepEqual(profile.installedUsers, [10]);
+  assert.ok(!calls().slice(profileStart).some(isAndroidStart));
+  update({ androidPresent: true, androidWorkProfile: false, background: false });
   const log = path.join(dir, 'android.log');
   assert.equal(pass('logs', 's21', ...app, '--out', log).pid, 330);
   assert.match(fs.readFileSync(log, 'utf8'), /fixture app logcat/);

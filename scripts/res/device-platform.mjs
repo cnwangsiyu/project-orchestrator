@@ -32,9 +32,24 @@ export function requireResult(result, verb) {
     const code = diagnose(result);
     const error = Error(`${verb} failed (${code}; exit ${result.code ?? 'unknown'})`);
     error.kind = code;
+    error.details = result.failureDetails?.();
     throw error;
   }
   return result.stdout.toString().trim();
+}
+
+export function androidCommandRejected(result) {
+  if (result.code !== 0 || result.timedOut) return true;
+  const output = result.stdout.toString() + '\n' + result.stderr.toString();
+  return /^[ \t]*(?:Error:|Error type \d+\b|Exception occurred\b)/mi.test(output)
+    || /\b(?:SecurityException|Permission Denial)\b/i.test(output)
+    || [...output.matchAll(/^[ \t]*Status:[ \t]*([^\r\n]*)/gmi)].some(([, status]) => status.trim().toLowerCase() !== 'ok');
+}
+
+export function androidLauncherComponent(output, bundle) {
+  const components = output.split(/\r?\n/).map(line => line.trim())
+    .filter(line => /^[A-Za-z0-9_.]+\/[A-Za-z_.][A-Za-z0-9_.$]*$/.test(line));
+  return components.length === 1 && components[0].startsWith(bundle + '/') ? components[0] : null;
 }
 
 const numeric = value => /^[0-9]+$/.test(String(value)) ? Number(value) : UNKNOWN;
@@ -221,8 +236,9 @@ export function platform(profile, target, invoke, cache) {
   const execute = async (exe, args, label, options) => requireResult(await invoke(exe, args, options), label);
   const adb = (args, options) => invoke('adb', ['-s', target, ...args], options);
   // adb shell joins argv into a remote shell command. Quote each argument.
+  const shellResult = (args, options) => adb(['shell', args.map(shellQuote).join(' ')], options);
   const shell = async (args, label = 'adb shell', options) => requireResult(
-    await adb(['shell', args.map(shellQuote).join(' ')], options), label);
+    await shellResult(args, options), label);
   const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
   const coreInfo = async (kind, more = []) => {
     const output = requireResult(await devicectl(['info', kind, '--device', target,
@@ -324,7 +340,7 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         return androidProcessIds(output, bundle);
       }
       const result = await adb(['shell', ['pidof', bundle].map(shellQuote).join(' ')]);
-      if (result.code === 1 && !result.stdout.length && !result.stderr.length) return [];
+      if (result.code === 1 && !result.timedOut && !result.stdout.length && !result.stderr.length) return [];
       const output = requireResult(result, 'Android PID readback');
       if (!/^\d+(?:\s+\d+)*$/.test(output)) throw Error('unverified Android PID output');
       return output.split(/\s+/).map(Number);
@@ -389,11 +405,14 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
   }
 
   return {
-    ios, legacy, shell, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
     foreground: async bundle => {
       const output = await shell(['dumpsys', 'activity', 'activities'], 'Android foreground readback');
-      const current = output.match(/^\s*(?:topResumedActivity|mResumedActivity)\s*[=:]\s*ActivityRecord\{[^\r\n]*?\bu0\s+([^ /]+)\//m)?.[1];
-      return current ? current === bundle : UNKNOWN;
+      const observed = field => [...output.matchAll(new RegExp(
+        '^[ \\t]*' + field + '[ \\t]*[=:][ \\t]*ActivityRecord\\{[^\\r\\n]*?\\bu(\\d+)[ \\t]+([^ /\\r\\n]+)\\/', 'gm'))];
+      const top = observed('topResumedActivity');
+      const current = new Set((top.length ? top : observed('mResumedActivity')).map(([, user, pkg]) => user + ':' + pkg));
+      return current.size === 1 ? current.has('0:' + bundle) : UNKNOWN;
     },
     focused: async bundle => {
       const output = await shell(['dumpsys', 'window', 'windows'], 'Android focused window');

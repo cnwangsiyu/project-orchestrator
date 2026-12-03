@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { readCardLog } from './board/card-log.mjs';
@@ -267,6 +267,37 @@ const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
   /password|passwd|secret|token|api[_-]?key|access[_-]?key|credential|auth|cookie|private.?key|密码|密钥|令牌/i.test(line)
     ? '[MASKED LINE: sensitive field]' : line).join('\n');
 const consoleEvidence = result => '[stdout]\n' + masked(result.stdout.toString()) + '\n[stderr]\n' + masked(result.stderr.toString());
+
+function commandSummary(exe, argv) {
+  // Keep the verb, not paths, identifiers, intent data or opaque argument values.
+  const tool = path.basename(exe);
+  if (tool === 'adb') {
+    const [, , verb, script = ''] = argv;
+    const prefix = script.match(/^'([a-z0-9_-]+)'(?: '([a-z0-9_]+)')?(?: '([a-z0-9_]+)')?/i);
+    return ['adb', verb, ...(verb === 'shell' ? prefix?.slice(1).filter(Boolean) ?? [] : [])].join(' ');
+  }
+  if (tool === 'xcrun') return [tool, ...argv.slice(0, argv[0] === 'devicectl' && argv[2] !== 'install' ? 4 : 3)].join(' ');
+  if (tool === 'pymobiledevice3') return [tool, ...argv.slice(0, argv[0] === 'developer' ? 3 : 2)].join(' ');
+  if (tool === 'sh') return [tool, '-c', '[script]', argv[2]].join(' ');
+  return tool;
+}
+
+function commandEvidence(result, command, privateValues = []) {
+  const values = [...new Set(privateValues.flatMap(value => [value, JSON.stringify(value).slice(1, -1)]))]
+    .filter(Boolean).sort((a, b) => b.length - a.length);
+  const clean = bytes => {
+    if (bytes.includes(0)) return '[non-text output omitted]';
+    let text = bytes.toString().replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+    for (const value of values) text = text.replaceAll(value, '[REDACTED]');
+    return masked(text).trimEnd();
+  };
+  const stdout = clean(result.stdout), stderr = clean(result.stderr);
+  return {
+    details: { command, exitCode: result.code, stdoutTail: stdout.slice(-2048), stderrTail: stderr.slice(-2048),
+      ...(result.timedOut && { timedOut: true }) },
+    console: '[stdout]\n' + stdout + '\n[stderr]\n' + stderr + '\n',
+  };
+}
 const seconds = (value = '8') => {
   if (!/^[1-9][0-9]?$/.test(value) || Number(value) > 60) fail('USAGE', '--seconds must be 1–60');
   return Number(value) * 1000;
@@ -295,7 +326,7 @@ function explainLaunch(result, id, manual) {
   }
   if (code === 'LOCKED') human(`请点亮并解锁 ${id}，停在主屏幕。`, { observed: code });
   if (code === 'COREDEVICE_10002') fail(code, '10002 launch denied with no conclusive trust, lock or contention evidence');
-  fail(code, 'launch failed; see the named console evidence for this exact app');
+  fail(code, 'launch failed; see the command details', result.failureDetails?.());
 }
 
 function readJson(file) {
@@ -363,6 +394,8 @@ function controller(id, profile, context, lease, checkLease, native) {
     const result = await native(exe, args, config);
     firstDispatch ??= result.executedAt;
     if (config?.operation) executedAt = result.executedAt;
+    result.failureDetails = () => commandEvidence(result, config?.diagnosticCommand ?? commandSummary(exe, args),
+      config?.privateValues).details;
     return result;
   };
   const device = platform(profile, lease.target, invoke,
@@ -488,6 +521,22 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
     }
     const app = await device.installed(bundle, { fresh: action === 'install', allowMissingVersion });
+    if (!app && !device.ios && action === 'launch') {
+      const users = await androidPackageQuery(['pm', 'list', 'users'], 'Android user inventory');
+      const ids = [...users.matchAll(/^[ \t]*UserInfo\{(\d+):/gm)].map(([, user]) => user);
+      if (!ids.includes('0') || new Set(ids).size !== ids.length) {
+        fail('APP_PROFILE_UNVERIFIED', 'Android user inventory could not be verified', { foreground: UNKNOWN });
+      }
+      const installedUsers = [];
+      for (const user of ids.filter(user => user !== '0')) {
+        const inventory = await androidPackageQuery(['cmd', 'package', 'list', 'packages', '--user', user, bundle],
+          'Android package inventory');
+        if (inventory.split(/\r?\n/).includes('package:' + bundle)) installedUsers.push(Number(user));
+      }
+      if (installedUsers.length) fail('APP_WRONG_PROFILE',
+        'package is installed outside Android user 0 only; cross-profile launch is forbidden',
+        { expectedUser: 0, installedUsers, foreground: UNKNOWN });
+    }
     let actualVersion = app?.version ?? '-';
     if (app?.incomplete) {
       if (row?.project !== context.project || row.name !== name || app.name !== name
@@ -503,7 +552,8 @@ function controller(id, profile, context, lease, checkLease, native) {
         '--project', guardProject, '--expect-name', guardName, '--actual-name', app ? actualName : '-',
         '--actual-version', actualVersion], { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
-    if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed');
+    if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed',
+      !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
     if (cardId) {
       checkLease();
       const at = runLocal('date', ['+%Y-%m-%d %H:%M']);
@@ -539,6 +589,70 @@ function controller(id, profile, context, lease, checkLease, native) {
     return { ...evidence, ...(out && { out: path.resolve(out) }) };
   }
 
+  async function androidPackageQuery(argv, label) {
+    const result = await device.shellResult(argv, { diagnosticCommand: ['adb', 'shell', ...argv].join(' ') });
+    if (androidCommandRejected(result)) fail(diagnose(result), label + ' failed', result.failureDetails());
+    return result.stdout.toString().trim();
+  }
+
+  async function launchAndroid(opts, app, env, args) {
+    if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
+    const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
+    let failure, result, foreground = UNKNOWN, foregroundError;
+    try {
+      let component = opts.activity && opts.bundle + '/' + opts.activity;
+      if (!component) {
+        const resolve = ['cmd', 'package', 'resolve-activity', '--brief', '--user', user, ...intent, opts.bundle];
+        const query = await device.shellResult(resolve, { diagnosticCommand: ['adb', 'shell', ...resolve].join(' ') });
+        if (androidCommandRejected(query)) fail(diagnose(query), 'Android launcher resolution failed', query.failureDetails());
+        component = androidLauncherComponent(query.stdout.toString(), opts.bundle);
+        if (!component) fail('LAUNCHER_UNRESOLVED', 'no unique launcher activity for the package in Android user 0',
+          query.failureDetails());
+      }
+      const extras = [
+        ...(Object.keys(env).length ? ['--es', 'res_device_env', JSON.stringify(env)] : []),
+        ...(args.length ? ['--es', 'res_device_args', JSON.stringify(args)] : []),
+      ];
+      const start = ['am', 'start', '-W', '--user', user, ...intent, '-n', component];
+      const command = ['adb', 'shell', ...start, ...(extras.length ? ['[extras redacted]'] : [])].join(' ');
+      const privateValues = [...Object.values(env), ...args];
+      result = await device.shellResult([...start, ...extras], { operation: true, diagnosticCommand: command, privateValues });
+      if (opts.out) writeNew(opts.out, commandEvidence(result, command, privateValues).console);
+      if (androidCommandRejected(result)) fail(diagnose(result), 'Android launch rejected; see the command details', result.failureDetails());
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      failure = error;
+    }
+
+    try {
+      foreground = await device.foreground(opts.bundle);
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      foregroundError = error;
+    }
+    if (failure || foregroundError) {
+      const issue = failure ?? foregroundError;
+      issue.details = { ...issue.details, foreground,
+        ...(failure && foregroundError && { foregroundReadback: { status: foregroundError.kind ?? 'FAILED', ...foregroundError.details } }) };
+      throw issue;
+    }
+    const details = () => ({ ...result.failureDetails(), foreground });
+    if (foreground !== true) fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground', details());
+    const output = result.stdout.toString() + '\n' + result.stderr.toString();
+    if (!/^[ \t]*(?:Status:[ \t]*ok[ \t]*\r?$|Warning: Activity not started, (?:its current task has been brought to the front|intent has been delivered to currently running top-most instance)\b)/mi.test(output)) {
+      fail('LAUNCH_UNVERIFIED', 'Android did not confirm starting or reusing the activity', details());
+    }
+    let pids;
+    try { pids = await device.pids(opts.bundle, app); }
+    catch (error) {
+      error.details = { ...error.details, foreground };
+      throw error;
+    }
+    if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch', details());
+    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground,
+      console: opts.out && path.resolve(opts.out) };
+  }
+
   async function launch(opts, app, core = !device.legacy, wake = false) {
     if (opts.out) (!device.ios && opts['approved-card'] ? taskOutputAvailable : outputAvailable)(opts.out);
     const env = Object.fromEntries((opts.env || []).map(pair => {
@@ -547,33 +661,25 @@ function controller(id, profile, context, lease, checkLease, native) {
       return [match[1], match[2]];
     }));
     const args = opts.arg ?? [];
+    if (!device.ios) return launchAndroid(opts, app, env, args);
+    const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     let result;
-    if (!device.ios) {
-      const activity = opts.activity;
-      if (activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(activity)) fail('USAGE', 'invalid Android activity');
-      const component = activity ? ['-n', opts.bundle + '/' + activity] : ['-p', opts.bundle];
-      const extras = [
-        ...(Object.keys(env).length ? ['--es', 'res_device_env', JSON.stringify(env)] : []),
-        ...(args.length ? ['--es', 'res_device_args', JSON.stringify(args)] : []),
-      ];
-      result = await device.adb(['shell', ['am', 'start', '-W', '--user', '0', '-a', 'android.intent.action.MAIN',
-        '-c', 'android.intent.category.LAUNCHER', ...extras, ...component].map(shellQuote).join(' ')], { operation: true });
-    } else if (core) {
+    if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
         ...(opts.out && !wake ? ['--console'] : []),
         // devicectl cannot decode an empty dictionary; omit the option when no variables are set.
         ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
         ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
-      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true, operation: true });
+       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true, operation: true, privateValues });
     } else {
       result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
         ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         [opts.bundle, ...args].map(shellQuote).join(' ')],
-      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, operation: true });
+       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, operation: true, privateValues });
     }
     if (opts.out && !wake) writeNew(opts.out, consoleEvidence(result));
-    const boundedConsole = device.ios && opts.out && !wake && result.timedOut;
+    const boundedConsole = opts.out && !wake && result.timedOut;
     const rejected = !boundedConsole && (result.code !== 0 || result.timedOut);
     if (rejected || /^(?:Error:|Exception occurred|Status: timeout)/m.test(result.stdout.toString())) {
       if (wake && device.legacy && diagnose(result) === 'TOOL_UNAVAILABLE') return null;
@@ -582,14 +688,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
     const pids = await device.pids(opts.bundle, app);
     if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch');
-    let foreground = UNKNOWN;
-    if (!device.ios) {
-      foreground = await device.foreground(opts.bundle);
-      if (foreground === false || opts['approved-card'] && foreground !== true) {
-        fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
-      }
-    }
-    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
+    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
   }
 
   async function wake(opts, unlock, guardedApp) {
@@ -804,7 +903,8 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) return launch(opts, app, true);
       const since = opts.receipt ? await androidClock() : undefined;
       const output = await device.shell(['am', 'start', '-W', '--user', '0', '-a',
-        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url', { operation: true });
+        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url',
+        { operation: true, privateValues: [opts.url] });
       if (!/^Status:\s+ok\s*$/mi.test(output) || /^(?:Error:|Exception occurred)/m.test(output)) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
