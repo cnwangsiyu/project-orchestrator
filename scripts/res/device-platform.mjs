@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
@@ -174,13 +175,17 @@ certs=$("$tools/apksigner" verify --print-certs "$1") || { [ "$mode" = installed
 printf '%s\\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print }'
 `;
 
-export function androidPackageDump(output, bundle) {
+function androidPackageDetails(output, bundle) {
   const lines = output.split(/\r?\n/);
   const begin = lines.findIndex(line => line.trim().startsWith('Package [' + bundle + '] ('));
   if (begin < 0) throw Error('package dump did not identify the installed package');
   const prefix = lines[begin].match(/^\s*/)[0].length;
   const end = lines.findIndex((line, index) => index > begin && line.trim() && line.match(/^\s*/)[0].length <= prefix);
-  const details = lines.slice(begin + 1, end < 0 ? undefined : end).join('\n');
+  return lines.slice(begin + 1, end < 0 ? undefined : end).join('\n');
+}
+
+export function androidPackageDump(output, bundle) {
+  const details = androidPackageDetails(output, bundle);
   const code = details.match(/^\s*versionCode=(\d+)(?:\s|$)/m)?.[1];
   const version = details.match(/^\s*versionName=(\S+)[ \t]*$/m)?.[1];
   const name = details.match(/^[ \t]*(?:nonLocalizedLabel|application-label|applicationLabel|label)=([^\r\n]+)$/m)?.[1].trim();
@@ -190,14 +195,33 @@ export function androidPackageDump(output, bundle) {
   return { bundle, name, version: version + '/' + code, code };
 }
 
-export function platform(profile, target, invoke) {
+export function androidProcessIds(output, bundle) {
+  const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const header = /^PID[ \t]+(?:NAME|CMD|COMMAND|COMM)$/;
+  if (!header.test(lines.shift() ?? '')) throw Error('unverified Android process inventory');
+  const pids = new Map();
+  for (const line of lines) {
+    if (header.test(line)) continue;
+    // NAME is the last column and can contain whitespace (e.g. kernel threads).
+    const row = line.match(/^([1-9]\d*)[ \t]+(.+)$/);
+    const pid = Number(row?.[1]);
+    if (!row || !Number.isSafeInteger(pid) || pids.has(pid) && pids.get(pid) !== row[2]) {
+      throw Error('unverified Android process inventory row');
+    }
+    pids.set(pid, row[2]);
+  }
+  return [...pids].filter(([, name]) => name === bundle || name.startsWith(bundle + ':') && name.length > bundle.length + 1)
+    .map(([pid]) => pid);
+}
+
+export function platform(profile, target, invoke, cache) {
   const ios = profile.platform === 'ios';
   const legacy = profile.transport === 'dvt';
   const execute = async (exe, args, label, options) => requireResult(await invoke(exe, args, options), label);
   const adb = (args, options) => invoke('adb', ['-s', target, ...args], options);
   // adb shell joins argv into a remote shell command. Quote each argument.
-  const shell = async (args, label = 'adb shell') => requireResult(
-    await adb(['shell', args.map(shellQuote).join(' ')]), label);
+  const shell = async (args, label = 'adb shell', options) => requireResult(
+    await adb(['shell', args.map(shellQuote).join(' ')], options), label);
   const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
   const coreInfo = async (kind, more = []) => {
     const output = requireResult(await devicectl(['info', kind, '--device', target,
@@ -209,13 +233,35 @@ export function platform(profile, target, invoke) {
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
 
-  async function installed(bundle) {
+  async function installed(bundle, { fresh = false } = {}) {
+    if (fresh) cache?.drop(bundle);
     if (!ios) {
-      const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
-      if (!list.split(/\r?\n/).includes('package:' + bundle)) return null;
-      const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
-      const base = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+\/base[.]apk)$/)?.[1]).filter(Boolean);
-      if (base.length !== 1) throw Error('installed base APK path could not be verified');
+      const probe = async () => {
+        const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
+        if (!list.split(/\r?\n/).includes('package:' + bundle)) return null;
+        const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
+        const paths = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+[.]apk)$/)?.[1]);
+        const base = paths.filter(file => file?.endsWith('/base.apk'));
+        if (base.length !== 1 || paths.some(file => !file)) throw Error('installed base APK path could not be verified');
+        let details;
+        if (cache && !fresh) {
+          try {
+            details = androidPackageDetails(await shell(['dumpsys', 'package', bundle], 'Android package generation'), bundle);
+          } catch (error) {
+            if (error.kind && error.kind !== 'COMMAND_FAILED') throw error;
+          }
+        }
+        const code = details?.match(/^\s*versionCode=(\d+)(?:[ \t]|$)/m)?.[1];
+        const updated = details?.match(/^\s*lastUpdateTime=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)[ \t]*$/m)?.[1];
+        const fingerprint = code && updated && createHash('sha256')
+          .update(JSON.stringify([code, updated, paths.sort()])).digest('hex');
+        return { base: base[0], code, fingerprint };
+      };
+      const observed = await probe();
+      if (!observed) { cache?.drop(bundle); return null; }
+      const cached = observed.fingerprint && cache?.get(bundle, observed.fingerprint);
+      if (cached) return cached;
+      cache?.drop(bundle);
       let output = '';
       let metadata;
       try {
@@ -226,7 +272,7 @@ trap 'rm -rf "$d"' EXIT
 adb -s "$1" pull "$2" "$d/base.apk" >&2
 set -- "$d/base.apk" installed
 shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
-` + inspectApk, 'inspect-installed', target, base[0]], 'installed APK metadata', { timeout: 90_000, retry: true });
+` + inspectApk, 'inspect-installed', target, observed.base], 'installed APK metadata', { timeout: 90_000, retry: true });
         try { metadata = androidPackage(output); } catch { /* Try the package manager's metadata. */ }
       } catch (error) {
         if (error.kind !== 'COMMAND_FAILED') throw error;
@@ -243,8 +289,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         if (!metadata) throw Error('installed package label and version could not be verified');
       }
       if (metadata.bundle !== bundle) throw Error('installed APK identity mismatch');
-      return { ...metadata, ...apkProvenance(output) };
+      const app = { ...metadata, ...apkProvenance(output) };
+      if (observed.fingerprint) {
+        if (app.code !== observed.code || (await probe())?.fingerprint !== observed.fingerprint) {
+          throw Error('installed package changed during verification');
+        }
+        if (app.sha256 && app.signers.length) cache.put(bundle, observed.fingerprint, app);
+      }
+      return app;
     }
+    // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
       const output = requireResult(await pmd(['apps', 'list', '--type', 'User'], { retry: true }), 'iOS app inventory');
       const apps = JSON.parse(output);
@@ -265,13 +319,7 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     if (!ios) {
       if (includeServices) {
         const output = await shell(['ps', '-A', '-o', 'PID,NAME'], 'Android app process inventory');
-        const [header, ...rows] = output.split(/\r?\n/);
-        if (!/^PID\s+NAME$/.test(header.trim())) throw Error('unverified Android process inventory');
-        return rows.flatMap(row => {
-          const match = row.trim().match(/^(\d+)\s+(\S+)$/);
-          if (!match) throw Error('unverified Android process inventory row');
-          return match[2] === bundle || match[2].startsWith(bundle + ':') ? [Number(match[1])] : [];
-        });
+        return androidProcessIds(output, bundle);
       }
       const result = await adb(['shell', ['pidof', bundle].map(shellQuote).join(' ')]);
       if (result.code === 1 && !result.stdout.length && !result.stderr.length) return [];
@@ -318,7 +366,8 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     const current = await get();
     if (set === undefined) return current;
     if (!Number.isInteger(set) || current.value === UNKNOWN || set < current.min || set > current.max) throw Error('volume outside the observed media range');
-    if (set !== current.value) await shell(['cmd', 'media_session', 'volume', '--stream', '3', '--set', String(set)], 'set Android media volume');
+    if (set !== current.value) await shell(['cmd', 'media_session', 'volume', '--stream', '3', '--set', String(set)],
+      'set Android media volume', { operation: true });
     const actual = await get();
     if (actual.value !== set) throw Error('Android media volume readback mismatch');
     return actual;
@@ -363,8 +412,8 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
     hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
-    screenshot: () => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true })
-      : adb(['exec-out', 'screencap', '-p'], { retry: true }),
+    screenshot: (operation = true) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation })
+      : adb(['exec-out', 'screencap', '-p'], { retry: true, operation }),
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     settings: async () => {
       const safely = async (probe) => {
@@ -393,7 +442,7 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         wifi: ['svc', 'wifi'],
         bluetooth: ['svc', 'bluetooth'],
       };
-      return shell([...commands[field], value ? 'enable' : 'disable'], `set Android ${field}`);
+      return shell([...commands[field], value ? 'enable' : 'disable'], `set Android ${field}`, { operation: true });
     },
   };
 }

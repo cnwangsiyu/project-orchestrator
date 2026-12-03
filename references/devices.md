@@ -27,6 +27,8 @@ Use `res device run ID --plan PATH` for a JSON array of argument arrays, such as
 
 Every step shares the current lease, host and app guard. A failure cancels the remaining entries and reports the failed step and cancellation count. Perform owned cleanup in a separate guarded call. Use a fresh evidence path per attempt. The kit retries only a recognized transient failure on a probe, or clearly diagnosed CoreDevice launch contention. A failed or ambiguous install or launch is a gate for any downstream app action.
 
+Compare the ISO `executedAt` values in action results and JSON receipts for timed samples. This is the controller's dispatch time for the action or sample, after its prechecks, not the time you started the CLI. For a multi-command observation without a primary command, it marks the first dispatch. `observedAt` (when present) is the completed readback time.
+
 ## Approved iOS account-app tests
 
 On iPhone 8 and iPhone 11, `preflight` without wake and `install` can identify the registered TikTok account app. Installation requires an existing app, matching registered name and build, an absolute artifact path, and a matching SHA-256. The kit installs in place, reads back the installed name and build, and updates the ownership registry under the held lease.
@@ -85,6 +87,8 @@ Put the following fields on the card's `asked` event. The answered card must bel
 - Write fresh receipts and diagnostics under the current task directory. A failed step stops dependent actions. Confirm the app is on the exact approved test page before taking a key step.
 
 APK inspection uses Android build-tools 34 or newer and JDK 17, including the Homebrew OpenJDK 17 and shared VESDK SDK on the main mini. The APK manifest supplies the actual display label. The S21 profile maps the legacy Trill registry name to the verified label `TikTok`. When base APK metadata is unavailable, try the package-manager dumps and accept a label only when it is explicitly present. Installation still requires the original APK signer.
+
+Within one lease, commands can reuse verified base APK identity while the installed version code, last update time and APK paths still match a live package query. A missing or changed marker requires fresh inspection. Installs always inspect before and after the change. Ownership and approval checks are not cached. On iOS the live app inventory already supplies the identity and is read on every check.
 
 - `volume` reports the active media route and its range. `--set N` rechecks the value. Speaker volume and Bluetooth or remote-submix captures can differ. Use the approved audio time window and the task's PCM policy.
 - `safe-state --snapshot FILE` captures the actual run baseline. `--restore FILE` restores known radio/volume values in dependency order and rereads after each change. The screen state is observed, since restoring sleep could hide a prompt. Treat inability to read a field as `UNVERIFIED`. Keep VAK's in-app toggles and the passive health job in their existing owners.

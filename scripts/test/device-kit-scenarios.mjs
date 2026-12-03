@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { androidScreen, diagnose } from '../res/device-platform.mjs';
+import { androidProcessIds, androidScreen, diagnose } from '../res/device-platform.mjs';
 import { cableCommand } from '../res/device-host.mjs';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
@@ -73,6 +73,12 @@ const json = value => out(JSON.stringify(value));
 const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex');
 const after = flag => args[args.indexOf(flag) + 1];
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
+const packageDump = () => {
+  const version = s.androidCode ?? (s.androidAPK?.startsWith('version-two') ? '2' : '1');
+  return 'Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=' + version + ' minSdk=21\n' +
+    '    versionName=' + version + '.0\n    label=' + label + '\n' +
+    (s.noUpdateTime ? '' : '    lastUpdateTime=' + (s.androidUpdate ?? '2026-12-03 10:05:07'));
+};
 
 if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
 else if (tool === 'iproxy') {
@@ -135,7 +141,7 @@ else if (tool === 'iproxy') {
 } else if (tool === 'aapt2') {
   if (s.apkMetadataFailure) error('fixture badging unavailable');
   const [contents, display = label] = fs.readFileSync(args.at(-1), 'utf8').split('|');
-  const v = contents === 'version-two' ? '2' : '1';
+  const v = contents === 'version-three' ? '3' : contents === 'version-two' ? '2' : '1';
   out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");
   out("application-label:'" + display + "'");
 } else if (tool === 'apksigner') {
@@ -209,11 +215,12 @@ else if (tool === 'xcrun') {
     s.androidPresent = true; s.androidAPK = fs.readFileSync(args[4], 'utf8'); save(); out('Success');
   } else if (action === 'pull') {
     if (s.pullFailure) error('fixture base APK unavailable');
+    if (s.pullDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.pullDelay);
     fs.writeFileSync(args[4], s.androidAPK);
   }
   else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
   else if (words[0] === 'pm' && words[1] === 'list') { if (s.androidPresent) out('package:' + bundle); }
-  else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/fixture/base.apk');
+  else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/' + (s.apkPath ?? 'fixture') + '/base.apk');
   else if (words[0] === 'pidof') {
     if (!s.androidPID) process.exit(1);
     out(s.androidPID);
@@ -223,15 +230,15 @@ else if (tool === 'xcrun') {
     save();
     out('Status: ok');
   } else if (words[0] === 'ps') {
-    out('  PID NAME');
+    out('  PID   NAME\r\n');
     if (s.androidPID) out(s.androidPID + ' ' + bundle);
     if (s.androidService) out(s.androidService + ' ' + bundle + ':service');
-    out('999 unrelated.app');
+    out('999\t[kworker/u16:3 some queue]');
   } else if (words[0] === 'date') out(s.deviceClock ?? '1796310000.123456789');
   else if (words[0] === 'logcat') out('fixture approved PID logcat');
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
     if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');
-    out('Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=2 minSdk=21\n    versionName=2.0\n    nonLocalizedLabel=' + label);
+    out(packageDump());
   } else if (words[0] === 'input' && words[1] === 'keyevent' && /KEYCODE_(?:HOME|POWER)/.test(words[2])) {
     if (words[2] === 'KEYCODE_HOME') s.background = true;
     else { s.awake = false; s.locked = true; }
@@ -243,7 +250,7 @@ else if (tool === 'xcrun') {
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') out('topResumedActivity=ActivityRecord{f00 u0 ' +
     (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
-  else if (words[1] === 'package') out('Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=2\n    versionName=2.0\n    label=' + label);
+  else if (words[1] === 'package') out(packageDump());
   else if (words[1] === 'meminfo') out('fixture scoped meminfo for ' + words[3]);
   else if (words[1] === 'audio') out('player uid/pid:10001/330 state:started\nplayer uid/pid:10002/999 unrelated');
   else if (words[1] === 'media.audio_flinger') out('Type Id Active Client Session Port Id S Flags\n  7 yes 330 81 active-track\n  F1 S 8 yes 999 82 unrelated-track');
@@ -568,6 +575,11 @@ else if (tool === 'xcrun') {
   const secondUrl = androidScopes.deviceTestReadOnlyUrl[1];
   const androidRun = path.join(dir, 'open-android.json');
   const androidEvidence = name => path.join(dir, name + '.log');
+  // Reconstructed from the S21 report (the raw ps output was not saved).
+  assert.deepEqual(androidProcessIds(`  PID  NAME\r\n\r\n31670 ${env.FIXTURE_BUNDLE}\r\n` +
+    ` 31671\t${env.FIXTURE_BUNDLE}:service with space\r\n  99 [kworker/u16:3 some queue]\n` +
+    ` 98 ${env.FIXTURE_BUNDLE}.other\n PID NAME\n 31670 ${env.FIXTURE_BUNDLE}\n`, env.FIXTURE_BUNDLE), [31670, 31671]);
+  assert.throws(() => androidProcessIds('PID NAME\nabc malformed', env.FIXTURE_BUNDLE), /inventory row/);
   const noDeviceCalls = calls().length;
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, '--url', readOnlyUrl);
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidApproved, '--url', secondUrl + 'x');
@@ -600,6 +612,50 @@ else if (tool === 'xcrun') {
   assert.match(fs.readFileSync(androidEvidence('audio'), 'utf8'), /state:started/);
   assert.match(fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /active-track/);
   assert.doesNotMatch(fs.readFileSync(androidEvidence('audio'), 'utf8') + fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /unrelated/);
+  const pulls = () => calls().filter(row => row.tool === 'adb' && row.args[2] === 'pull').length;
+  function sample(name) {
+    const before = calls().length;
+    const start = performance.now();
+    const result = pass('dumpsys', 's21', ...androidApproved, '--service', 'audio', '--out', androidEvidence(name));
+    const elapsed = performance.now() - start;
+    const native = calls().slice(before).find(row => row.tool === 'adb' && row.args.at(-1) === "'dumpsys' 'audio'");
+    const at = Date.parse(result.executedAt);
+    assert.ok(at <= native.at && native.at - at < 1000);
+    return elapsed;
+  }
+  update({ pullDelay: 500, androidUpdate: '2026-12-03 10:05:08' });
+  const beforeSamples = pulls();
+  const cold = sample('cache-cold');
+  assert.equal(pulls(), beforeSamples + 1);
+  const warm = sample('cache-hit');
+  assert.equal(pulls(), beforeSamples + 1);
+  update({ pullDelay: 0, apkPath: 'replaced' });
+  sample('cache-path');
+  assert.equal(pulls(), beforeSamples + 2);
+  update({ androidCode: '3', androidAPK: 'version-three' });
+  register('s21', project, '3.0/3');
+  sample('cache-code');
+  assert.equal(pulls(), beforeSamples + 3);
+  update({ androidCode: '2', androidAPK: 'version-two', noUpdateTime: true });
+  register('s21', project, '2.0/2');
+  sample('cache-missing-marker');
+  sample('cache-missing-marker-again');
+  assert.equal(pulls(), beforeSamples + 5);
+  update({ noUpdateTime: false });
+  sample('cache-repopulate');
+  assert.equal(pulls(), beforeSamples + 6);
+  // Even a same-second take with the same owner and PID gets a new hold directory.
+  const hold = path.join(dir, 'locks', 's21.d');
+  const old = fs.readFileSync(path.join(hold, 'info'));
+  fs.renameSync(hold, hold + '.old');
+  fs.mkdirSync(hold);
+  fs.writeFileSync(path.join(hold, 'info'), old);
+  sample('cache-new-lease');
+  assert.equal(pulls(), beforeSamples + 7);
+  const runReceipt = JSON.parse(fs.readFileSync(androidRun));
+  assert.ok(Date.parse(runReceipt.executedAt) <= calls().findLast(row => row.tool === 'adb'
+    && row.args.at(-1).includes("'android.intent.action.VIEW'")).at);
+  console.log(`device-kit audio timing: cold=${Math.round(cold)}ms warm=${Math.round(warm)}ms (fixture pull delay=500ms)`);
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'HOME').foreground, false);
   update({ awake: true, locked: false });
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'POWER').screen, 'off-or-dozing');

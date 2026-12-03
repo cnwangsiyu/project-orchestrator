@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -99,10 +100,14 @@ function leaseReader(id, context, profile) {
     const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
       : observed.until ? Date.parse(observed.until) : NaN;
     if (Number.isFinite(deadline) && deadline <= Date.now()) fail('LEASE_EXPIRED', 'recorded lease deadline passed');
-    const current = JSON.stringify([observed.target, observed.pid, observed.start, observed.policy]);
+    const hold = fs.lstatSync(path.join(root, 'locks', id + '.d'), { bigint: true, throwIfNoEntry: false });
+    if (!hold?.isDirectory()) fail('LEASE_CHANGED', 'device hold disappeared during lease readback');
+    const current = JSON.stringify([id, observed.target, observed.pid, observed.start, observed.policy,
+      context.by, context.project, context.task, String(hold.ino), String(hold.birthtimeNs)]);
     if (generation && generation !== current) fail('LEASE_CHANGED', 'lease generation changed during device operation');
     generation = current;
-    return { ...observed, deadline: Math.min((observed.start + 7200) * 1000, Number.isFinite(deadline) ? deadline : Infinity) };
+    return { ...observed, generation: createHash('sha256').update(current).digest('hex'),
+      deadline: Math.min((observed.start + 7200) * 1000, Number.isFinite(deadline) ? deadline : Infinity) };
   };
 }
 
@@ -128,6 +133,7 @@ async function lock(name, checkLease, action) {
 
 function capture(exe, args, { timeout = 25_000, checkLease }) {
   return new Promise((resolve, reject) => {
+    const executedAt = new Date().toISOString();
     const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout = [], stderr = [];
     let size = 0, timedOut = false, error;
@@ -162,7 +168,7 @@ function capture(exe, args, { timeout = 25_000, checkLease }) {
       process.removeListener('SIGINT', interrupt);
       process.removeListener('SIGTERM', terminate);
       if (error) reject(error);
-      else resolve({ code, timedOut, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      else resolve({ code, timedOut, executedAt, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
     });
   });
 }
@@ -215,6 +221,46 @@ function writeNew(file, value) {
 }
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const emit = value => process.stdout.write(json(value));
+
+// This is an optimization only. A missing or unreadable cache always forces fresh inspection.
+function installedCache(id, lease, checkLease) {
+  const file = path.join(root, 'locks', `.device-kit-${id}-installed.json`);
+  let entries = new Map();
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o077) && stat.size <= 128 * 1024) {
+        const saved = JSON.parse(fs.readFileSync(fd, 'utf8'));
+        if (saved.lease === lease.generation) entries = new Map(saved.entries);
+      }
+    } finally { fs.closeSync(fd); }
+  } catch { /* No usable cache. */ }
+  const save = () => {
+    checkLease();
+    const temp = file + '.' + randomUUID();
+    try {
+      writeNew(temp, json({ lease: lease.generation, entries: [...entries] }));
+      fs.renameSync(temp, file);
+    } catch { /* The next call can inspect the package again. */ }
+    finally { try { fs.rmSync(temp, { force: true }); } catch { /* Best effort. */ } }
+  };
+  return {
+    get(bundle, fingerprint) {
+      const entry = entries.get(bundle);
+      const app = entry?.app;
+      if (entry?.fingerprint === fingerprint && app?.bundle === bundle && textLine(app.name)
+        && textLine(app.version) && /^\d+$/.test(app.code) && provenancePattern.test(app.sha256)
+        && Array.isArray(app.signers) && app.signers.length && app.signers.every(value => provenancePattern.test(value))) return app;
+    },
+    put(bundle, fingerprint, app) {
+      entries.set(bundle, { fingerprint, app });
+      if (entries.size > 64) entries.delete(entries.keys().next().value);
+      save();
+    },
+    drop(bundle) { if (entries.delete(bundle)) save(); },
+  };
+}
 const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
   /password|passwd|secret|token|api[_-]?key|access[_-]?key|credential|auth|cookie|private.?key|密码|密钥|令牌/i.test(line)
     ? '[MASKED LINE: sensitive field]' : line).join('\n');
@@ -308,7 +354,16 @@ function audioEvidence(output, bundle, pids) {
 }
 
 function controller(id, profile, context, lease, checkLease, native) {
-  const device = platform(profile, lease.target, native);
+  let executedAt, firstDispatch;
+  const invoke = async (exe, args, config) => {
+    const result = await native(exe, args, config);
+    firstDispatch ??= result.executedAt;
+    if (config?.operation) executedAt = result.executedAt;
+    return result;
+  };
+  const device = platform(profile, lease.target, invoke,
+    profile.platform === 'android' ? installedCache(id, lease, checkLease) : undefined);
+  const timestamp = () => ({ executedAt: executedAt ?? firstDispatch ?? new Date().toISOString() });
 
   async function accountApproval(opts, action, replacement = false) {
     const cardId = opts['approved-card'];
@@ -410,7 +465,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
       }
     }
-    const app = await device.installed(bundle);
+    const app = await device.installed(bundle, { fresh: action === 'install' });
     const actualName = aliases?.[guardName] === app?.name ? guardName : app?.name;
     checkLease();
     try {
@@ -432,21 +487,21 @@ function controller(id, profile, context, lease, checkLease, native) {
     const before = await device.pids(opts.bundle, app);
     for (const pid of before) {
       if (!device.ios) {
-        await device.shell(['am', 'force-stop', '--user', '0', opts.bundle], 'Android stop');
+        await device.shell(['am', 'force-stop', '--user', '0', opts.bundle], 'Android stop', { operation: true });
         break;
       }
       const result = device.legacy
-        ? await device.dvt(['kill', String(pid)])
-        : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(pid), '--kill']);
+        ? await device.dvt(['kill', String(pid)], { operation: true })
+        : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(pid), '--kill'], { operation: true });
       requireResult(result, 'terminate');
     }
     if ((await device.pids(opts.bundle, app)).length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
     return { pids: [], stopped: before.length > 0 };
   }
 
-  async function shot(out) {
+  async function shot(out, operation = true) {
     if (out) outputAvailable(out);
-    const result = await device.screenshot();
+    const result = await device.screenshot(operation);
     requireResult(result, 'screenshot');
     const evidence = screenCapture(result.stdout);
     if (out) writeNew(out, result.stdout);
@@ -471,7 +526,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         ...(args.length ? ['--es', 'res_device_args', JSON.stringify(args)] : []),
       ];
       result = await device.adb(['shell', ['am', 'start', '-W', '--user', '0', '-a', 'android.intent.action.MAIN',
-        '-c', 'android.intent.category.LAUNCHER', ...extras, ...component].map(shellQuote).join(' ')]);
+        '-c', 'android.intent.category.LAUNCHER', ...extras, ...component].map(shellQuote).join(' ')], { operation: true });
     } else if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
         ...(opts.out && !wake ? ['--console'] : []),
@@ -479,12 +534,12 @@ function controller(id, profile, context, lease, checkLease, native) {
         ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
         ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
-      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true });
+      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true, operation: true });
     } else {
       result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
         ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         [opts.bundle, ...args].map(shellQuote).join(' ')],
-      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000 });
+      { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, operation: true });
     }
     if (opts.out && !wake) writeNew(opts.out, consoleEvidence(result));
     const boundedConsole = device.ios && opts.out && !wake && result.timedOut;
@@ -508,14 +563,14 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (opts.out) outputAvailable(opts.out);
     if (!device.ios) {
       if (opts['approved-card']) fail('USAGE', 'approved-card operations require an iOS account app');
-      await device.shell(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'wake');
+      await device.shell(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'wake', { operation: true });
       const initial = await device.screen();
       if (initial.screen !== 'on') fail('WAKE_UNVERIFIED', 'Android wake was not read back', initial);
       if (unlock && initial.locked === true) await device.shell(['wm', 'dismiss-keyguard'], 'dismiss non-credential keyguard');
       const state = unlock ? await device.screen() : initial;
       if (unlock && state.locked === true) human(`请解锁 ${id}，停在主屏幕。`, state);
       if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'Android keyguard state could not be confirmed', state);
-      return { ...state, ...(opts.out && { capture: await shot(opts.out) }) };
+      return { ...state, ...(opts.out && { capture: await shot(opts.out, false) }) };
     }
     const app = guardedApp ?? await owned(opts, 'wake');
     let state = await device.screen();
@@ -530,11 +585,11 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
       if (!launched) continue;
       await delay(1250);
-      captureResult = await shot();
+      captureResult = await shot(undefined, false);
       if (captureResult.image !== 'black') break;
     }
     if (!launched || !captureResult) fail('WAKE_UNVERIFIED', 'launch or screen capture unavailable');
-    if (opts.out) captureResult = await shot(opts.out);
+    if (opts.out) captureResult = await shot(opts.out, false);
     state = await device.screen();
     const result = { ...launched, ...state, capture: captureResult, foreground: UNKNOWN };
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, result);
@@ -591,7 +646,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
       try {
         const result = await native('python3', ['-B', '-c', source, lease.target, opts['wda-session'],
-          JSON.stringify(target), ...profile.wda.viewport.map(String)], { timeout: 80_000 });
+          JSON.stringify(target), ...profile.wda.viewport.map(String)], { timeout: 80_000, operation: true });
         wdaResult = JSON.parse(requireResult(result, 'calibrated WDA'));
       } catch (error) {
         wdaResult = { before: {}, fields: {}, changed: [], issue: error.message };
@@ -628,7 +683,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       status: final[field] === UNKNOWN || target[field] === UNKNOWN ? UNKNOWN
         : Object.hasOwn(target, field) && target[field] !== final[field] ? 'MISMATCH' : 'VERIFIED',
     }]));
-    const receipt = { device: id, host: profile.host, project: context.project, task: context.task,
+    const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
       leaseStart: lease.start, observedAt: new Date().toISOString(), lease: 'held', fields: final, changed, comparison };
     if (opts.snapshot) writeNew(opts.snapshot, json(receipt));
     if (opts.receipt) writeNew(opts.receipt, json(receipt));
@@ -651,7 +706,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     return time;
   }
 
-  return {
+  const actions = {
     info: async () => ({ device: id, profile, leaseStart: lease.start, observed: await device.connected() }),
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
@@ -712,7 +767,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) return launch(opts, app, true);
       const since = opts.receipt ? await androidClock() : undefined;
       const output = await device.shell(['am', 'start', '-W', '--user', '0', '-a',
-        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url');
+        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url', { operation: true });
       if (!/^Status:\s+ok\s*$/mi.test(output) || /^(?:Error:|Exception occurred)/m.test(output)) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
@@ -720,7 +775,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (!pids.length || await device.foreground(opts.bundle) !== true) {
         fail('FOREGROUND_MISMATCH', 'the approved package is not verified in the foreground');
       }
-      const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true,
+      const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true, ...timestamp(),
         ...(since && { since, device: id, project: context.project, task: context.task, leaseStart: lease.start,
           card: opts['approved-card'] }) };
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
@@ -740,7 +795,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       const audio = opts.service === 'audio' || opts.service === 'media.audio_flinger';
       const pids = audio ? await device.pids(opts.bundle, app, true) : [];
       if (audio && !pids.length) fail('APP_NOT_RUNNING', 'no app PID to match against audio diagnostics');
-      const output = await device.shell(['dumpsys', ...commands[opts.service]], 'Android dumpsys');
+      const output = await device.shell(['dumpsys', ...commands[opts.service]], 'Android dumpsys', { operation: true });
       if (!output || /^(?:Permission Denial|Can.t find service|Error:|Unknown argument)/im.test(output)) {
         fail('DUMP_UNVERIFIED', 'Android did not return the requested diagnostic');
       }
@@ -759,7 +814,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
         fail('KEYEVENT_UNVERIFIED', 'POWER requires the screen to be on before locking');
       }
-      await device.shell(['input', 'keyevent', 'KEYCODE_' + opts.key], 'Android keyevent');
+      await device.shell(['input', 'keyevent', 'KEYCODE_' + opts.key], 'Android keyevent', { operation: true });
       let observed;
       const expected = opts.key === 'HOME' ? false : 'off-or-dozing';
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -819,21 +874,21 @@ function controller(id, profile, context, lease, checkLease, native) {
         const { bundle, ...current } = registryRow(opts.bundle) ?? {};
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
-      const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000 })
-        : device.legacy ? await native('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000 })
+      const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000, operation: true })
+        : device.legacy ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000, operation: true })
           : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
-            { timeout: 240_000, stagger: true, contention: true });
+            { timeout: 240_000, stagger: true, contention: true, operation: true });
       const output = requireResult(result, 'in-place install');
       if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
       if (device.legacy && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
         fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
       }
-      const actual = await device.installed(opts.bundle);
+      const actual = await device.installed(opts.bundle, { fresh: true });
       if (!actual || actual.bundle !== candidate.bundle || actual.name !== candidate.name || actual.version !== candidate.version
         || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256)) {
         fail('INSTALL_UNVERIFIED', 'installed app does not match the pinned artifact; later steps cancelled');
       }
-      const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name,
+      const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
         version: actual.version, sha256, signers: candidate.signers ?? [], observedAt: new Date().toISOString() };
       const recipient = replacement?.restoreFor ?? context.project;
       const recipientTask = replacement?.restoreFor ? replacement.loan.task : context.task;
@@ -867,7 +922,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       const app = await owned(opts, 'logs');
       const [pid] = await device.pids(opts.bundle, app);
       if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
-      const capture = { timeout: seconds(opts.seconds) };
+      const capture = { timeout: seconds(opts.seconds), operation: true };
       let source, result;
       if (device.ios) {
         source = 'process-filtered syslog; use launch --out for stderr receipts';
@@ -920,7 +975,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         if (observed.state === 'free') final = 'free';
         else if (observed.state === 'held' && observed.mine === 'no') final = 'returned; another holder acquired the device';
       } catch { /* Preserve unverified lease readback in the receipt. */ }
-      const receipt = { ...state, stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
+      const receipt = { ...state, ...timestamp(), stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
         lease: final, cleanup, ...(issue && { cleanupError: issue.message }) };
       writeNew(opts.receipt, json(receipt));
       if (issue || final === UNKNOWN) fail('HANDBACK_UNVERIFIED', 'lease returned; cleanup or lease readback unverified', receipt);
@@ -945,6 +1000,16 @@ function controller(id, profile, context, lease, checkLease, native) {
       return { value: UNKNOWN, status: 'REMOTE_VOLUME_READ_UNSUPPORTED', source: profile.volume };
     },
   };
+  return Object.fromEntries(Object.entries(actions).map(([action, run]) => [action, async opts => {
+    executedAt = firstDispatch = undefined;
+    try {
+      const result = await run(opts);
+      return { ...timestamp(), ...result };
+    } catch (error) {
+      if (executedAt) error.details = { ...error.details, ...timestamp() };
+      throw error;
+    }
+  }]));
 }
 
 function stateValue(field, value) {
