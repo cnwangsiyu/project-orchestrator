@@ -73,6 +73,8 @@ The claim changes only after installed bundle, version and display name readback
 
 ### Android account-app diagnostics
 
+Foreground-gated Android card actions accept an exact user-0 window owner (including a process suffix), or a supported debug dialog whose nodes prove ownership by the approved package when window focus is inconclusive. An identified nonzero user is never accepted. Dismissal always validates the dialog itself and refuses foreign dialog nodes even when window focus matches.
+
 Put the following fields on the card's `asked` event. The answered card must belong to the lease project. Register the exact app to the current project and task before the approved operations.
 
 | Field | Value |

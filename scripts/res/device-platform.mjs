@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
+const androidPackageName = owner => owner?.match(/^([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
 
 export function diagnose(result) {
   const input = result.stdout.toString() + '\n' + result.stderr.toString();
@@ -411,13 +412,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       const observed = field => [...output.matchAll(new RegExp(
         '^[ \\t]*' + field + '[ \\t]*[=:][ \\t]*ActivityRecord\\{[^\\r\\n]*?\\bu(\\d+)[ \\t]+([^ /\\r\\n]+)\\/', 'gm'))];
       const top = observed('topResumedActivity');
-      const current = new Set((top.length ? top : observed('mResumedActivity')).map(([, user, pkg]) => user + ':' + pkg));
+      const current = new Set((top.length ? top : observed('mResumedActivity')).map(([, user, pkg]) => user + ':' + (androidPackageName(pkg) ?? pkg)));
       return current.size === 1 ? current.has('0:' + bundle) : UNKNOWN;
     },
-    focused: async bundle => {
+    focus: async () => {
       const output = await shell(['dumpsys', 'window', 'windows'], 'Android focused window');
-      const focus = [...output.matchAll(/^[ \t]*mCurrentFocus=Window\{[0-9a-f]+[ \t]+u0[ \t]+([^ /\r\n]+)\//gim)];
-      return focus.length === 1 ? focus[0][1] === bundle : UNKNOWN;
+      const focus = [...output.matchAll(/^[ \t]*mCurrentFocus[ \t]*=[ \t]*Window\{[0-9a-f]+[ \t]+u(\d+)[ \t]+([^}\r\n]+)\}/gim)];
+      const otherUser = focus.find(([, user]) => user !== '0');
+      if (otherUser) return { user: Number(otherUser[1]), packageName: null };
+      const packages = new Set(focus.map(([, , title]) => androidPackageName(title.split('/')[0]) ?? null));
+      return { user: focus.length ? 0 : null, packageName: packages.size === 1 ? packages.values().next().value : null };
     },
     debugDialog: async bundle => {
       const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');

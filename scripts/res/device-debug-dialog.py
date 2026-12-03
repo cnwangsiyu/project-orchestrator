@@ -44,26 +44,31 @@ def inspect(root, package):
             yield node
 
     def is_panel(node):
-        return (node.get('package') == package and
-                (node.get('resource-id', '').split('/')[-1] in panels or node.get('class', '').endswith('Dialog')))
+        return node.get('resource-id', '').split('/')[-1] in panels or node.get('class', '').endswith('Dialog')
 
     def same_app(node):
         return node.get('package') == package and node.get('password') != 'true'
 
     def is_heading(node):
-        return (same_app(node) and node.get('resource-id', '').split('/')[-1] in title_ids
+        return (node.get('resource-id', '').split('/')[-1] in title_ids
                 and not node.get('class', '').endswith(('Button', 'EditText')) and marker.search(node.get('text', '')))
 
-    titles = {n for n in root.iter('node') if is_heading(n)}
+    headings = [n for n in root.iter('node') if is_heading(n)]
+    titles = {n for n in headings if same_app(n)}
+    foreign_dialog = any(n.get('package') not in ('', None, package) for n in root.iter('node')
+                         if is_heading(n) or is_panel(n))
     targets = set()
-    selected_panel = None
+    owned_panels = set()
     for heading in titles:
         value = heading.get('text', '')
         proof[heading] = value if re.fullmatch(r'ErrCode:\s*\d+\s+Sandbox-AG Control', value, re.I) else '[debug title]'
         panel = next((n for n in ancestors(heading) if is_panel(n)), None)
         if panel is None:
             continue
-        selected_panel = panel
+        if not same_app(panel) or any(n.get('package') not in ('', None, package) for n in panel.iter('node')):
+            foreign_dialog = True
+            continue
+        owned_panels.add(panel)
         for n in panel.iter('node'):
             if not same_app(n) or not n.get('class', '').endswith('Button'):
                 continue
@@ -77,8 +82,10 @@ def inspect(root, package):
                     targets.add(n)
 
     center = None
-    if len(titles) == len(targets) == 1:
+    owned_dialog = not foreign_dialog and len(titles) == len(owned_panels) == 1
+    if owned_dialog and len(targets) == 1:
         button, = targets
+        selected_panel, = owned_panels
         box = bounds(button)
         panel_box = bounds(selected_panel)
         if box and panel_box and button.get('enabled') == button.get('clickable') == 'true':
@@ -92,7 +99,8 @@ def inspect(root, package):
             ):
                 center = [x, y]
 
-    state = {'titlePresent': bool(titles), 'hasPackage': any(n.get('package') == package for n in root),
+    state = {'titlePresent': bool(titles), 'ownedDialog': owned_dialog, 'foreignDialog': foreign_dialog,
+             'ownedRoot': len(root) > 0 and all(n.get('package') == package for n in root),
              'center': center}
     # Drop unrelated text, content descriptions, IDs and other user-derived fields.
     for n in root.iter('node'):

@@ -595,6 +595,16 @@ function controller(id, profile, context, lease, checkLease, native) {
     return result.stdout.toString().trim();
   }
 
+  async function androidCardForeground(bundle, dialog, { afterDismiss = false } = {}) {
+    if (dialog?.foreignDialog) return false;
+    const focus = await device.focus();
+    if (focus.user !== null && focus.user !== 0) return false;
+    if (focus.packageName === bundle) return true;
+    const ui = dialog ?? await device.debugDialog(bundle);
+    if (!ui.foreignDialog && (ui.ownedDialog || afterDismiss && ui.ownedRoot)) return true;
+    return ui.foreignDialog || focus.packageName !== null ? false : UNKNOWN;
+  }
+
   async function launchAndroid(opts, app, env, args) {
     if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
@@ -625,7 +635,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     }
 
     try {
-      foreground = await device.foreground(opts.bundle);
+      foreground = await (opts['approved-card'] ? androidCardForeground(opts.bundle) : device.foreground(opts.bundle));
     } catch (error) {
       if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
       foregroundError = error;
@@ -888,7 +898,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (opts.bundle || opts.name || opts['approved-card']) {
         const app = await owned(opts, 'screenshot');
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
-        if (approvedAndroid && await device.foreground(opts.bundle) !== true) {
+        if (approvedAndroid && await androidCardForeground(opts.bundle) !== true) {
           fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
         }
       }
@@ -909,7 +919,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
       const pids = await device.pids(opts.bundle, app);
-      if (!pids.length || await device.foreground(opts.bundle) !== true) {
+      if (!pids.length || await androidCardForeground(opts.bundle) !== true) {
         fail('FOREGROUND_MISMATCH', 'the approved package is not verified in the foreground');
       }
       const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true, ...timestamp(),
@@ -947,27 +957,33 @@ function controller(id, profile, context, lease, checkLease, native) {
       const evidence = { before: base + '-before.xml', after: base + '-after.xml', screenshot: base + '-after.png' };
       for (const file of Object.values(evidence)) taskOutputAvailable(file);
       await owned(opts, 'dismiss-debug-dialog');
-      const foreground = async () => await device.foreground(opts.bundle) === true && await device.focused(opts.bundle) === true;
       const before = await device.debugDialog(opts.bundle);
-      if (!before.hasPackage || !await foreground()) fail('FOREGROUND_MISMATCH', 'the approved Android app is not the focused foreground package');
+      if (await androidCardForeground(opts.bundle, before) !== true) {
+        fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focus or debug dialog');
+      }
       writeNew(evidence.before, before.dump + '\n');
-      if (!before.titlePresent || !Array.isArray(before.center) || before.center.length !== 2
+      if (!before.ownedDialog || !Array.isArray(before.center) || before.center.length !== 2
         || !before.center.every(value => Number.isSafeInteger(value) && value > 0)) {
         fail('DEBUG_DIALOG_NO_MATCH', 'no unambiguous supported debug dialog with an IGNORE FOREVER button', { before: evidence.before });
       }
-      if (!await foreground()) fail('FOREGROUND_MISMATCH', 'the approved Android app lost focus before the tap');
+      const current = await device.debugDialog(opts.bundle);
+      if (!current.ownedDialog || current.center?.length !== 2 || !before.center.every((value, i) => value === current.center[i])
+        || await androidCardForeground(opts.bundle, current) !== true) {
+        fail('FOREGROUND_MISMATCH', 'the approved dialog changed or lost focus before the tap', { before: evidence.before });
+      }
       await device.shell(['input', 'tap', ...before.center], 'Android debug-dialog IGNORE FOREVER', { operation: true });
       const after = await device.debugDialog(opts.bundle).finally(() => {
         fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
           `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=IGNORE_FOREVER executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
       });
-      if (!after.hasPackage || !await foreground()) {
+      if (await androidCardForeground(opts.bundle, after, { afterDismiss: true }) !== true) {
         fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus after the tap', { before: evidence.before });
       }
       writeNew(evidence.after, after.dump + '\n');
       const capture = await device.screenshot(false);
       requireResult(capture, 'debug-dialog screenshot');
-      if (!await foreground()) {
+      const captureReadback = await device.debugDialog(opts.bundle);
+      if (await androidCardForeground(opts.bundle, captureReadback, { afterDismiss: true }) !== true) {
         fail('DEBUG_DIALOG_UNVERIFIED', 'the approved Android app lost focus during capture',
           { before: evidence.before, after: evidence.after });
       }
@@ -980,7 +996,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
       const app = await owned(opts, 'keyevent');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
-      if (opts.key === 'HOME' && await device.foreground(opts.bundle) !== true) {
+      if (opts.key === 'HOME' && await androidCardForeground(opts.bundle) !== true) {
         fail('FOREGROUND_MISMATCH', 'HOME requires the approved app in the foreground');
       }
       if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
