@@ -124,6 +124,35 @@ process.exit(cancelled?143:2);
 })().catch(e=>{console.error(e.message);process.exit(1)});
 `;
 
+const workerTreeFixture = String.raw`
+def fixture_capabilities(data):
+    data['limits'] = 'cgroup'
+
+real_run = subprocess.run
+def fixture_run(args, **kwargs):
+    if args[0] != 'cp':
+        return real_run(args, **kwargs)
+    # Stand in for GNU cp on macOS while exercising the real file selection.
+    destination = pathlib.Path(args[5].split('=', 1)[1])
+    for name in args[7:]:
+        target = destination/name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pathlib.Path(kwargs['cwd'])/name, target, follow_symlinks=False)
+
+def fixture_unit(data, unit, index):
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as directory:
+        source = source_view(data, pathlib.Path(directory)/'source')
+        code = real_run(['bash', '-c', unit_command(data['command'], unit)], cwd=source).returncode
+    return dict(unit=unit, exit=code, durationSec=time.monotonic()-start)
+
+real_workers = run_workers
+run_workers = lambda data: real_workers(data, fixture_unit)
+worker_capabilities = fixture_capabilities
+subprocess.run = fixture_run
+run(d)
+`;
+
 const fakeSsh = shimHeader + String.raw`
 (async()=>{
 const args=process.argv.slice(2), command=args.at(-1),target=args.at(-2),host=target.split('@')[1];
@@ -224,11 +253,14 @@ if(op==='run') {
     .slice(1,-1).replaceAll("'\\''","'");
   const fixture="\ndef fixture(data):\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=time.monotonic()-start)\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
+  if(c.workerHarness==='trees')fs.unlinkSync(path.join(d.workspace,'transfer-excluded.txt'));
   const entry=c.workerHarness==='fallback'
     ? python.replace(/\nrun\(d\)\n$/, "\nworker_capabilities=lambda data: 'bubblewrap-missing'\nrun(d)\n")
-    : data.serialReason
-      ? python
-      : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'],limits='soft')\nfixture(d)\n");
+    : c.workerHarness==='trees'
+      ? python.replace(/\nrun\(d\)\n$/, ${JSON.stringify(workerTreeFixture)})
+      : data.serialReason
+        ? python
+        : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'],limits='soft')\nfixture(d)\n");
   cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
  }
  if(c.failHost===host)cmd='exit 7';
@@ -553,6 +585,38 @@ async function workerScenarios() {
   assert.equal(fallbackAttempt.workerBudget, undefined);
   assert.deepEqual(fallbackAttempt.unitTimings.map(sample => sample.unit), names);
   returned(unsupported);
+
+  const trees = fixture({ dynamic: true, workerHarness: 'trees' });
+  for (const name of ['deleted.txt', 'transfer-excluded.txt'])
+    fs.writeFileSync(path.join(trees.repo, name), 'fixture\n');
+  fs.mkdirSync(path.join(trees.repo, 'source-dir'));
+  fs.writeFileSync(path.join(trees.repo, 'source-dir', 'file'), 'fixture\n');
+  fs.symlinkSync('source-dir', path.join(trees.repo, 'dir-link'));
+  git(trees.repo, 'add', '.');
+  git(trees.repo, 'update-index', '--add', '--cacheinfo', '160000', git(trees.repo, 'rev-parse', 'HEAD'), 'uninitialized');
+  git(trees.repo, 'commit', '-qm', 'worker tree inputs');
+  fs.unlinkSync(path.join(trees.repo, 'deleted.txt'));
+  for (const name of names) fs.writeFileSync(path.join(trees.repo, name), '{}\n');
+  const treeId = await storeIdentity(trees.repo, 'fixture');
+  const treeTimings = path.join(trees.shared, 'timings');
+  fs.mkdirSync(treeTimings);
+  fs.writeFileSync(path.join(treeTimings, treeId + '.json'), JSON.stringify({
+    units: Object.fromEntries(names.map(name => [name, { durationSec: 1 }])),
+  }));
+  const treeList = path.join(trees.dir, 'units.txt');
+  fs.writeFileSync(treeList, names.join('\n') + '\n');
+  const isolated = await run(trees, ['--ref', 'worktree', '--units-file', treeList, '--shards', '2',
+    '--workers', '2', '--worker-trees', '--cores', '1', '--mem-gib', '1', '--disk-gib', '1'],
+  'test -f {units} && test -L dir-link && test -f dir-link/file && test -f .devbox-run.json'
+    + ' && test ! -e deleted.txt && test ! -e transfer-excluded.txt && test ! -e uninitialized'
+    + ' && test ! -e private.txt && touch private.txt');
+  ok(isolated);
+  for (const shard of isolated.summary.shards) {
+    const attempt = shard.attempts[0];
+    assert.deepEqual(attempt.unitExecution, { mode: 'sandboxed', width: 2, limits: 'cgroup' });
+    assert.equal(attempt.unitTimings.length, 2);
+  }
+  returned(trees);
   console.log('PASS worker lease handoff, exact source/ordering, nested budgets, receipts and teardown readback');
 }
 

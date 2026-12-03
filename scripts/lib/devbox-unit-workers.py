@@ -44,29 +44,56 @@ os.execv(command[0], command)
 
 def source_files(data):
     root = pathlib.Path(data['workspace']).resolve()
-    tracked = subprocess.check_output(
-        ['git', 'ls-files', '--cached', '--recurse-submodules', '-z'], cwd=root)
-    names = list(dict.fromkeys([*map(os.fsdecode, tracked.rstrip(b'\0').split(b'\0')), *data['untracked']]))
-    for name in names:
+    files = {}
+
+    def include(name, gitlink=False):
         relative = pathlib.PurePosixPath(name)
-        if (not relative.parts or relative.is_absolute() or '..' in relative.parts
-                or not (root/relative).parent.resolve().is_relative_to(root)):
-            raise ValueError('source path outside the verified workspace')
         source = root/relative
-        if not source.is_symlink() and not source.is_file():
+        if (not relative.parts or relative.is_absolute() or '..' in relative.parts
+                or source.parent.resolve() != source.parent):
+            raise ValueError('source path outside the verified workspace')
+        try:
+            mode = source.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+            files[relative.as_posix()] = None
+        elif stat.S_ISDIR(mode):
+            # Git can list a gitlink even when its checkout exists, depending
+            # on the slot's submodule activation settings. Use its own index.
+            if gitlink and (source/'.git').exists():
+                include_index(relative)
+        else:
             raise ValueError('source path is not a verified file')
-    return names
+
+    def include_index(prefix):
+        index = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=root/prefix)
+        for entry in filter(None, index.split(b'\0')):
+            metadata, path = entry.split(b'\t', 1)
+            include(prefix/os.fsdecode(path), gitlink=metadata.startswith(b'160000 '))
+
+    include_index(pathlib.PurePosixPath())
+    for name in data['untracked']:
+        include(name)
+    return list(files)
+
+
+class SourceCopyError(Exception):
+    pass
 
 
 def source_view(data, destination):
-    destination.mkdir()
-    root = pathlib.Path(data['workspace'])
-    files = [*data['sourceFiles'], '.devbox-run.json']
-    # Reflink where supported. Never use hardlinks for the writable views.
-    for start in range(0, len(files), 64):
-        subprocess.run(['cp', '-p', '-P', '--parents', '--reflink=auto',
-                        '--target-directory='+str(destination), '--', *files[start:start+64]],
-                       cwd=root, check=True)
+    try:
+        destination.mkdir()
+        root = pathlib.Path(data['workspace'])
+        files = [*data['sourceFiles'], '.devbox-run.json']
+        # Reflink where supported. Never use hardlinks for the writable views.
+        for start in range(0, len(files), 64):
+            subprocess.run(['cp', '-p', '-P', '--parents', '--reflink=auto',
+                            '--target-directory='+str(destination), '--', *files[start:start+64]],
+                           cwd=root, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise SourceCopyError from error
     return str(destination)
 
 
@@ -83,9 +110,11 @@ def write_receipt(data, results):
     temp.replace(control/'units.json')
 
 
-def run_serial(data):
-    results = []
-    for unit in data['units']:
+def run_serial(data, results=None):
+    results = {} if results is None else results
+    for index, unit in enumerate(data['units']):
+        if index in results:
+            continue
         start = time.monotonic()
         with subprocess.Popen(['bash', '-c', unit_command(data['command'], unit)],
                               stdin=subprocess.DEVNULL) as process:
@@ -93,11 +122,21 @@ def run_serial(data):
             process.returncode = os.waitstatus_to_exitcode(status)
         elapsed = time.monotonic()-start
         code = process.returncode
-        results.append(dict(unit=unit, exit=code if code >= 0 else 128-code, durationSec=elapsed,
-                            cpuCores=(usage.ru_utime+usage.ru_stime)/elapsed,
-                            peakRssBytes=usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)))
-        write_receipt(data, results)
-    return next((result['exit'] for result in results if result['exit']), 0)
+        results[index] = dict(unit=unit, exit=code if code >= 0 else 128-code, durationSec=elapsed,
+                              cpuCores=(usage.ru_utime+usage.ru_stime)/elapsed,
+                              peakRssBytes=usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024))
+        write_receipt(data, results.values())
+    return next((results[index]['exit'] for index in range(len(data['units'])) if results[index]['exit']), 0)
+
+
+def serial_fallback(data, reason, results=None):
+    if results:
+        data['execution'].update(mode='mixed', serialWidth=1, reason=reason)
+    else:
+        data['execution'] = dict(mode='serial', width=1, reason=reason)
+    print('devbox workers: using serial execution for remaining units ('+reason+')', file=sys.stderr, flush=True)
+    write_receipt(data, results.values() if results else [])
+    return run_serial(data, results)
 
 
 def scope_command(scope, cpu, memory):
@@ -318,6 +357,7 @@ def execute_unit(data, unit, index, work):
 def run_workers(data, runner=run_unit):
     units = data['units']
     results = {}
+    copy_failed = False
     pending = iter(enumerate(units))
     with concurrent.futures.ThreadPoolExecutor(max_workers=data['workers']) as executor:
         active = {}
@@ -335,31 +375,44 @@ def run_workers(data, runner=run_unit):
             start_next(lane)
         while active:
             done, _ = concurrent.futures.wait(active, return_when=concurrent.futures.FIRST_COMPLETED)
+            lanes = []
             for future in sorted(done, key=active.__getitem__):
                 index, lane = active.pop(future)
+                lanes.append(lane)
                 try:
                     results[index] = future.result()
+                except SourceCopyError:
+                    # This unit has not started. Drain work already submitted
+                    # before retrying only units without a result.
+                    copy_failed = True
                 except (OSError, ValueError, subprocess.CalledProcessError) as error:
                     print('devbox unit setup failed: '+str(error), file=sys.stderr, flush=True)
                     results[index] = dict(unit=units[index], exit=70, durationSec=0)
                     if 'limits' in data:
                         results[index]['limits'] = data['limits']
                 write_receipt(data, results.values())
-                start_next(lane)
+            if not copy_failed:
+                for lane in lanes:
+                    start_next(lane)
+    if copy_failed:
+        return serial_fallback(data, 'source-copy-failed', results)
     return next((results[index]['exit'] for index in range(len(units)) if results[index]['exit']), 0)
 
 
 def run(data):
     reason = data.get('serialReason') or worker_capabilities(data)
     if reason:
-        data['execution'] = dict(mode='serial', width=1, reason=reason)
-        print('devbox workers: using serial execution ('+reason+')', file=sys.stderr, flush=True)
-        write_receipt(data, [])
-        sys.exit(run_serial(data))
-    data['execution'] = dict(mode='sandboxed', width=data['workers'], limits=data['limits'])
+        sys.exit(serial_fallback(data, reason))
     start = time.monotonic()
-    data['sourceFiles'] = source_files(data)
-    if not data['isolated']:
-        data['source'] = source_view(data, pathlib.Path(os.environ['TMPDIR'])/'source')
+    try:
+        data['sourceFiles'] = source_files(data)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+        sys.exit(serial_fallback(data, 'source-discovery-failed'))
+    try:
+        if not data['isolated']:
+            data['source'] = source_view(data, pathlib.Path(os.environ['TMPDIR'])/'source')
+    except SourceCopyError:
+        sys.exit(serial_fallback(data, 'source-copy-failed'))
     data['sourcePreparationSec'] = time.monotonic()-start
+    data['execution'] = dict(mode='sandboxed', width=data['workers'], limits=data['limits'])
     sys.exit(run_workers(data))

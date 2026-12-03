@@ -456,8 +456,10 @@ and summed RSS counts shared pages once per process. CPU usage receipts
 include sampled process-tree CPU time.
 
 Node, Gradle, Make and CMake receive job-count hints in both modes.
-The sealed source view contains the checked-out tracked files
-and the validated overlays, with verified inputs mounted read-only. Each unit
+The sealed source view contains checked-out tracked files and symlinks,
+including initialized submodule contents, plus validated overlays. Missing
+paths and empty gitlink directories are omitted. Verified inputs are mounted
+read-only. Each unit
 gets a private writable `DEVBOX_RUN_DIR`, `HOME`, `TMPDIR`, cache and network
 namespace. Use `PORT=0` for an ephemeral local listener and `DEVBOX_UNIT_ID`
 for names that a tool requires. The scope has no host Docker socket or host
@@ -473,7 +475,10 @@ Before any sandboxed unit starts, probes verify bubblewrap and the selected
 limit mode. Unsupported hosts run the list
 serially. The attempt receipt reports the actual `unitExecution` mode, width,
 limit mode or serial reason, even when the requested or planned width was higher.
-The runner never repeats units in serial after a sandboxed command has begun.
+If source discovery or copying fails, the runner executes the remaining units
+serially and records the reason. If any sandboxed units completed, the receipt
+reports `mode: mixed` with the sandboxed width and `serialWidth: 1`. The runner
+lets any active units finish and preserves their results.
 Sandboxed units publish per-unit receipts and clean private outputs when the
 supervisor confirms teardown.
 

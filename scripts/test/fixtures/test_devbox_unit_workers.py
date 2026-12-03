@@ -2,6 +2,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -38,6 +40,91 @@ assert receipt['run'] == root.name
 assert {row['unit'] for row in receipt['units']} == set(units)
 assert set(started[:2]) == {'long', 'medium'}
 assert peak == 2
+
+# The index can name deleted files, sparse exclusions, and gitlinks with
+# no checkout. Initialized modules supply their own tracked files.
+repo = root/'checkout'
+module_repo = root/'module'
+def git(directory, *args):
+    return subprocess.check_output(['git', '-c', 'user.name=Fixture',
+                                    '-c', 'user.email=fixture@example.invalid',
+                                    '-c', 'protocol.file.allow=always', *args], cwd=directory)
+
+for directory in (repo, module_repo):
+    directory.mkdir()
+    git(directory, 'init', '--template=')
+(module_repo/'tracked').touch()
+git(module_repo, 'add', 'tracked')
+git(module_repo, 'commit', '-m', 'module')
+for name in ('populated', 'uninitialized'):
+    git(repo, 'submodule', 'add', str(module_repo), name)
+(repo/'dir').mkdir()
+(repo/'dir/source').touch()
+(repo/'dir-link').symlink_to('dir', target_is_directory=True)
+for name in ('deleted', 'excluded'):
+    (repo/name).touch()
+git(repo, 'add', '.')
+git(repo, 'commit', '-m', 'source fixture')
+git(repo, 'submodule', 'deinit', 'uninitialized')
+git(repo, 'config', 'submodule.populated.active', 'false')
+git(repo, 'update-index', '--skip-worktree', 'excluded')
+for name in ('deleted', 'excluded'):
+    (repo/name).unlink()
+(repo/'overlay').touch()
+source = dict(workspace=str(repo), untracked=['overlay'])
+assert set(workers.source_files(source)) == {
+    '.gitmodules', 'dir/source', 'dir-link', 'overlay', 'populated/tracked',
+}
+for name in ('../outside', str(root/'outside')):
+    with patch.dict(source, untracked=[name]):
+        try:
+            workers.source_files(source)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('invalid source path accepted')
+(repo/'escape').symlink_to(root, target_is_directory=True)
+try:
+    workers.source_files(dict(source, untracked=['escape/not-present']))
+except ValueError:
+    pass
+else:
+    raise AssertionError('escaping parent accepted')
+
+# A copy failure stops new sandbox submissions, waits for in-flight units and
+# retries only units that never started, preserving the original exit order.
+serial = root/'serial'
+def copy_failure(data, unit, index):
+    if index != 1:
+        raise workers.SourceCopyError
+    return dict(unit=unit, exit=7, durationSec=1, limits='soft')
+
+fallback = dict(control=str(root), workers=2, execution=dict(mode='sandboxed', width=2, limits='soft'),
+                units=['first', 'second', 'third'], command=f'echo {{units}} >> {shlex.quote(str(serial))}')
+assert workers.run_workers(fallback, copy_failure) == 7
+receipt = json.loads((root/'units.json').read_text())
+assert receipt['execution'] == dict(mode='mixed', width=2, serialWidth=1, limits='soft',
+                                    reason='source-copy-failed')
+assert serial.read_text().splitlines() == ['first', 'third']
+assert {row['unit'] for row in receipt['units']} == {'first', 'second', 'third'}
+
+for operation, error, reason in (
+    ('source_files', ValueError, 'source-discovery-failed'),
+    ('source_view', workers.SourceCopyError, 'source-copy-failed'),
+):
+    fallback = dict(source, control=str(root), units=['first'], command='true {units}', isolated=False)
+    with patch.dict(workers.os.environ, TMPDIR=str(root)), \
+            patch.object(workers, 'worker_capabilities', return_value=None), \
+            patch.object(workers, operation, side_effect=error):
+        try:
+            workers.run(fallback)
+        except SystemExit as exit:
+            assert exit.code == 0
+        else:
+            raise AssertionError('expected runner exit')
+    receipt = json.loads((root/'units.json').read_text())
+    assert receipt['execution'] == dict(mode='serial', width=1, reason=reason)
+    assert [row['unit'] for row in receipt['units']] == ['first']
 
 # Inspect the real launcher argv with fixture executables. No namespaces,
 # process supervision, or systemd resources are needed on the test machine.
