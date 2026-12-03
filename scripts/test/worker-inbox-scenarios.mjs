@@ -401,7 +401,12 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
     ['exec-fail', [process.execPath, '-e', 'process.exit(5)'], 5], ['exec-spawn-fail', ['/nonexistent/fixture-executable'], 1]]) {
     const r = spawnSync('/bin/sh', [path.join(scripts, 'run-tracked.sh'), '--name', name, '--owner', 'b8daa022-ad98-5b75-865f-894a749982dd', '--account', 'fixture', '--model', 'fixture', '--', ...command], { env, encoding: 'utf8' });
     assert.equal(r.status, code, r.stderr);
-    const rows = readEvents().filter((row) => row.name === name); assert.equal(rows.length, 2);
+    const rows = readEvents().filter((row) => row.name === name);
+    assert.equal(new Set(rows.map(row => row.runId)).size, 1);
+    const running = rows.slice(0, -1);
+    assert.deepEqual(running.map(row => row.event), name === 'exec-spawn-fail' ? ['running'] : ['running', 'running']);
+    assert.equal(running[0].childPid, undefined, 'publish the wrapper before spawning');
+    if (name !== 'exec-spawn-fail') assert.ok(running[1].childPid > 0, 'publish the owned child identity for live retirement');
     assert.equal(rows.at(-1).exit, code); assert.equal(rows.at(-1).event, code === 0 ? 'finished' : 'failed');
   }
   const tracked = path.join(scripts, 'run-tracked.mjs');
