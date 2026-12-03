@@ -125,6 +125,13 @@ else if (tool === 'iproxy') {
   if (args.includes('--extract-certificates')) { process.stderr.write('codesign: separate prefix argument is a target\n'); process.exit(1); }
   const extract = args.find((arg) => arg.startsWith('--extract-certificates='));
   if (extract) fs.writeFileSync(extract.slice('--extract-certificates='.length) + '0', 'fake-cert');
+  if (args.includes('--entitlements')) {
+    const data = fs.readFileSync(path.join(args.at(-1), 'Info.plist'), 'utf8');
+    const team = s.candidateTeam ?? 'ABCDEFGHIJ';
+    out(data.replace(/<dict>[\s\S]*<\/dict>/,
+      '<dict><key>application-identifier</key><string>' + (s.candidatePrefix ?? 'ABCDEFGHIJ') + '.' + bundle +
+      '</string><key>com.apple.developer.team-identifier</key><string>' + team + '</string></dict>'));
+  }
 } else if (tool === 'aapt2') {
   const v = fs.readFileSync(args.at(-1), 'utf8') === 'version-two' ? '2' : '1';
   out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");
@@ -141,14 +148,18 @@ else if (tool === 'xcrun') {
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
-      json({ result: { apps: [{ bundleIdentifier: bundle, name: label, version, bundleVersion: build, url: appURL }] } });
+      json({ result: { apps: [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: appURL }] } });
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
     } else if (args[3] === 'terminate') {
       s.iosPID = 0;
       save();
     } else if (args[2] === 'install') {
-      s.coreVersion = '2.0/2'; save();
+      const data = fs.readFileSync(path.join(args.at(-1), 'Info.plist'), 'utf8');
+      const value = key => data.match(new RegExp('<key>' + key + '</key><string>([^<]+)</string>'))[1];
+      s.coreName = value('CFBundleDisplayName');
+      s.coreVersion = value('CFBundleShortVersionString') + '/' + value('CFBundleVersion');
+      save();
       out('app installed');
     } else if (args[3] === 'launch') {
       if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
@@ -164,6 +175,10 @@ else if (tool === 'xcrun') {
 } else if (tool === 'pymobiledevice3') {
   if (args[1] === 'list') json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: s.legacyVersion.split('/')[0],
     CFBundleVersion: s.legacyVersion.split('/')[1], Path: '/Fixture.app' } });
+  else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
+    CFBundleVersion: s.coreVersion.split('/')[1], Entitlements: {
+      'com.apple.developer.team-identifier': 'ABCDEFGHIJ', 'application-identifier': 'ABCDEFGHIJ.' + bundle,
+    } } });
   else if (args[1] === 'install') {
     s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed');
   } else if (args[2] === 'launch') {
@@ -437,7 +452,58 @@ else if (tool === 'xcrun') {
   assert.equal(pass('install', 'iphone11', ...account, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
   assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '2.0/2');
 
+  const claim = (...args) => spawnSync(res, ['device-app', 'claim', '--device', 'iphone11',
+    '--bundle', accountBundle, ...context, ...args], { cwd: dir, env, encoding: 'utf8' });
+  const registryPath = path.join(dir, 'device-apps.json');
+  const ownership = () => JSON.parse(fs.readFileSync(registryPath)).devices.iphone11[accountBundle];
+  env.FIXTURE_NAME = 'VideoAgent';
+  register('iphone11', 'video-agent', '1.0 (1)', 'previous-task');
+  update({ coreName: 'VideoAgent', coreVersion: '1.0/1', iosPID: 0 });
+  const swap = [...account, '--artifact', packageDir, '--sha256', iosPin, '--replace-approved-by', 'video-agent'];
+  const mutations = () => calls().filter(row => row.tool === 'xcrun'
+    && (row.args[2] === 'install' || row.args[3] === 'terminate')).length;
+  const beforeSwap = mutations();
+  blocked('WRONG_OWNER', 'install', 'iphone11', ...swap.slice(0, -1), 'wrong-owner');
+  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...swap);
+  const prepared = claim('--name', accountName, '--version', '2.0/2', '--transfer-approved-by', 'video-agent',
+    '--reason', 'fixture loan', '--prepare-replacement', iosPin);
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(ownership().project, 'video-agent');
+  assert.equal(ownership().replacement.phase, 'pending');
+  blocked('PROTECTED_APP', 'install', 'iphone11', ...swap);
+  const allowedSwap = [...swap, ...approval('C-fixture-approved')];
+  update({ candidateTeam: 'ZZZZZZZZZZ' });
+  blocked('SIGNATURE_OR_VERSION', 'install', 'iphone11', ...allowedSwap);
+  update({ candidateTeam: null, candidatePrefix: 'ZZZZZZZZZZ' });
+  blocked('SIGNATURE_OR_VERSION', 'install', 'iphone11', ...allowedSwap);
+  update({ candidatePrefix: null, iosPID: 200 });
+  blocked('APP_RUNNING', 'install', 'iphone11', ...allowedSwap);
+  update({ iosPID: 0 });
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist + '\n');
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone11', ...allowedSwap);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
+  assert.equal(mutations(), beforeSwap);
+  const swapReceipt = path.join(dir, 'swap.json');
+  const swapped = pass('install', 'iphone11', ...allowedSwap, '--receipt', swapReceipt);
+  assert.deepEqual(swapped.replacement, { previousProject: 'video-agent', previousName: 'VideoAgent',
+    previousVersion: '1.0/1', project, task, approvedBy: 'video-agent' });
+  assert.equal(ownership().replacement.phase, 'active');
+  assert.equal(ownership().project, project);
+  assert.deepEqual(JSON.parse(fs.readFileSync(swapReceipt)), swapped);
+  const originalPlist = accountPlist.replace(accountName, 'VideoAgent');
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), originalPlist);
+  const restore = ['--bundle', accountBundle, '--name', 'VideoAgent', '--artifact', packageDir,
+    '--sha256', sha256(JSON.stringify([['Info.plist', 'file', sha256(originalPlist)]])), '--restore-for'];
+  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...restore, 'wrong-owner', ...approval('C-fixture-approved'));
+  const restoredApp = pass('install', 'iphone11', ...restore, 'video-agent', ...approval('C-fixture-approved'));
+  assert.equal(restoredApp.replacement.previousName, accountName);
+  assert.equal(restoredApp.replacement.project, 'video-agent');
+  assert.equal(ownership().task, 'previous-task');
+  assert.equal(ownership().replacement, undefined);
+  assert.equal(mutations(), beforeSwap + 2);
+
   env.FIXTURE_BUNDLE = 'com.ss.android.ugc.trill';
+  env.FIXTURE_NAME = accountName;
   const androidAccount = ['--bundle', env.FIXTURE_BUNDLE, '--name', accountName];
   register('s21', project, '2.0/2');
   blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...approval('C-fixture-approved'));

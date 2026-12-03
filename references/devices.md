@@ -35,6 +35,14 @@ When the user's card approves a test of the signed-in app, supply `--approved-ca
 
 Under worker rule .24, use the signed-in app only as the approved target and follow the exact path named in the brief. Gate each step on successful readback of the preceding step. Verify the expected foreground before collecting an app screenshot. Stop if the entry is missing. Never launch the account app as a fallback after a failed install or precondition. Launch has no custom arguments or environment on this path. For `open-url --url URL`, the card's `asked` event must record the exact approved read-only navigation URL in `deviceTestReadOnlyUrl`. The kit passes it to the named app using CoreDevice. If that backend fails, stop the plan. Uninstall, clear-data, login, logout, and account writes are outside this approval.
 
+## Approved app replacement and restore
+
+While the recipient holds the device lease, record the current owner's approval with `res device-app claim --transfer-approved-by OWNER --reason REASON --prepare-replacement SHA256`. The claim takes the recipient's project and task and the intended new name and version in `version/build` form. The registry retains the installed app's owner, name and version during preparation.
+
+Use `res device install --replace-approved-by OWNER` with the pinned artifact and its exact display name. Use `--restore-for OWNER` with the original owner's separately pinned artifact and its display name while holding the borrower project/task lease. Both operations require the installed app to be stopped. On iOS the signed team and application-identifier prefix must match. On Android the signer set must match and the version code must permit an in-place update. Protected account apps in the in-place allowlist require an answered `--approved-card` on both operations.
+
+The claim changes only after installed bundle, version and display name readback. A successful restore returns the claim to the original project and task. Use a new `--receipt` path per install to preserve both identities and the recorded approver. If an install or readback fails, stop dependent actions and have the owner reconcile the observed install and registry before further operations.
+
 ## iPhone 8
 
 - `wake` launches the exact owned app with the iOS 16 DVT path and captures the screen. If the DVT launch succeeds but the capture is black, or DVT explicitly reports that the backend is unavailable, try the same app with the CoreDevice wake path. A live PID and visible pixels still need project foreground validation. T416's black polling preceded the confirmed launch-to-wake path.

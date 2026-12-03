@@ -59,6 +59,7 @@ const plistInfo = String.raw`
 import hashlib, json, pathlib, plistlib, re, shutil, subprocess, sys, tempfile, zipfile
 
 p = pathlib.Path(sys.argv[1])
+identity = len(sys.argv) > 2
 with tempfile.TemporaryDirectory() as scratch:
     temp = pathlib.Path(scratch)
     if p.suffix == '.ipa':
@@ -86,9 +87,15 @@ with tempfile.TemporaryDirectory() as scratch:
     subprocess.run(['codesign', '-d', '--extract-certificates=' + str(certificate), str(signed)], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     signer = hashlib.sha256((temp / 'certificate0').read_bytes()).hexdigest()
+    extra = {}
+    if identity:
+        entitlements = plistlib.loads(subprocess.check_output(
+            ['codesign', '-d', '--xml', '--entitlements', '-', str(signed)], stderr=subprocess.DEVNULL))
+        extra = dict(team=entitlements['com.apple.developer.team-identifier'],
+                     applicationId=entitlements['application-identifier'])
     print(json.dumps(dict(bundle=data['CFBundleIdentifier'], name=data.get('CFBundleDisplayName') or data['CFBundleName'],
                          version=str(data['CFBundleShortVersionString']) + '/' + str(data['CFBundleVersion']),
-                         signers=[signer])))
+                         signers=[signer], **extra)))
 `;
 
 const artifactHash = String.raw`
@@ -202,8 +209,18 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     return app ? appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url) : null;
   }
 
-  async function pids(bundle, app) {
+  async function pids(bundle, app, includeServices = false) {
     if (!ios) {
+      if (includeServices) {
+        const output = await shell(['ps', '-A', '-o', 'PID,NAME'], 'Android app process inventory');
+        const [header, ...rows] = output.split(/\r?\n/);
+        if (!/^PID\s+NAME$/.test(header.trim())) throw Error('unverified Android process inventory');
+        return rows.flatMap(row => {
+          const match = row.trim().match(/^(\d+)\s+(\S+)$/);
+          if (!match) throw Error('unverified Android process inventory row');
+          return match[2] === bundle || match[2].startsWith(bundle + ':') ? [Number(match[1])] : [];
+        });
+      }
       const result = await adb(['shell', ['pidof', bundle].map(shellQuote).join(' ')]);
       if (result.code === 1 && !result.stdout.length && !result.stderr.length) return [];
       const output = requireResult(result, 'Android PID readback');
@@ -278,8 +295,20 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     connected: async () => ios
       ? execute('ideviceinfo', ['-u', target, '-k', 'ProductVersion'], 'USB device OS', { retry: true })
       : execute('adb', ['-s', target, 'get-state'], 'Android USB state', { retry: true }),
-    artifact: async file => ios
-      ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file], 'iOS package metadata'))
+    signingIdentity: async app => {
+      const result = await pmd(['apps', 'query', app.bundle], { retry: true });
+      const row = JSON.parse(requireResult(result, 'installed app signing identity'))[app.bundle];
+      if (!row || row.CFBundleIdentifier !== app.bundle
+        || String(row.CFBundleVersion) !== app.version.split('/').at(-1)) {
+        throw Error('installed signing identity does not match the observed app');
+      }
+      return {
+        team: row.Entitlements?.['com.apple.developer.team-identifier'] ?? row.TeamIdentifier,
+        applicationId: row.Entitlements?.['application-identifier'] ?? row.ApplicationIdentifier,
+      };
+    },
+    artifact: async (file, identity = false) => ios
+      ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
     hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
     screenshot: () => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true })

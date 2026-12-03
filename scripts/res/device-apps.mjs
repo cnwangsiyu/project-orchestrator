@@ -61,9 +61,17 @@ if (action === 'check') {
   const entries = readState().devices[deviceId(device)] ?? {};
   const rows = Object.entries(entries).map(([id, value]) => ({ bundle: bundle(id), ...record(readState(), device, id) }));
   console.log(JSON.stringify(rows.sort((a, b) => a.bundle.localeCompare(b.bundle))));
+} else if (action === 'check-finish') {
+  const [device, id, leaseProject, leaseTask] = args;
+  const old = record(readState(), deviceId(device), bundle(id));
+  const loan = old?.replacement;
+  const current = loan?.phase === 'pending' ? loan : old;
+  if (!loan || current.project !== leaseProject || current.task !== leaseTask) {
+    fail('replacement does not belong to the lease project/task');
+  }
 } else if (action === 'claim') {
-  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = ''] = args;
-  if (args.length < 6 || args.length > 8) fail('device-app claim internal arguments invalid');
+  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = ''] = args;
+  if (args.length < 6 || args.length > 10) fail('device-app claim internal arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue), caller = project(projectValue);
   const name = text(nameValue, 'app name'), version = text(versionValue, 'app version'), task = text(taskValue, 'task');
   const transfer = transferValue && text(transferValue, 'transfer approver');
@@ -72,12 +80,36 @@ if (action === 'check') {
   let conflict = null;
   withLock(() => {
     const state = readState(), old = record(state, device, id);
-    if (old && old.project !== caller && !transfer) {
+    let replacement;
+    if (prepareHash) {
+      if (!old || old.replacement || old.project !== transfer || old.project === caller
+        || !/^[a-f0-9]{64}$/.test(prepareHash) || !reason) {
+        fail('replacement preparation requires the current owner, recipient, reason and SHA-256');
+      }
+      replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
+        approvedBy: transfer, reason };
+    } else if (finishValue) {
+      const expected = JSON.parse(finishValue);
+      if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(expected)) {
+        fail('replacement registry changed before readback could be committed');
+      }
+      const loan = old.replacement;
+      if (loan.phase === 'pending' && loan.project === caller && loan.task === task
+        && loan.name === name && loan.version === version) {
+        replacement = { phase: 'active', owner: old.project, task: old.task, name: old.name,
+          approvedBy: loan.approvedBy, reason: loan.reason };
+      } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name)) {
+        fail('replacement readback does not match the recorded transfer');
+      }
+    } else if (old?.replacement || (old && old.project !== caller && !transfer)) {
       conflict = old;
       return;
     }
     state.devices[device] ??= {};
-    state.devices[device][id] = { project: caller, name, version, task, at: Math.floor(Date.now() / 1000), ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}) };
+    state.devices[device][id] = prepareHash ? { ...old, replacement }
+      : { project: caller, name, version, task, at: Math.floor(Date.now() / 1000),
+        ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
+        ...(replacement && { replacement }) };
     const temporary = `${statePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(temporary, statePath);
@@ -86,7 +118,7 @@ if (action === 'check') {
     console.error(`OWNED-BY-OTHER ${conflict.project} (${conflict.name} ${conflict.version})`);
     process.exit(4);
   }
-  console.log(`CLAIMED ${device} ${id}`);
+  console.log(`${prepareHash ? 'PREPARED' : 'CLAIMED'} ${device} ${id}`);
 } else {
   fail('unknown device-app action');
 }

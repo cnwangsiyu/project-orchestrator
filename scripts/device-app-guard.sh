@@ -37,7 +37,14 @@ case "$check" in
 const [bundle] = process.argv.slice(1); let rows; try { rows=JSON.parse(require("fs").readFileSync(0,"utf8")); } catch { process.exit(2); }
 const row=rows.find(value=>value.bundle===bundle); if (!row) process.exit(3); process.stdout.write(`${row.name}\n${row.version}`);' "$bundle") || registered=
     registered_name=${registered%%$'\n'*}; registered_version=${registered#*$'\n'}
-    if [ "$actual_name" = "$expected" ] && [ "$registered_name" = "$expected" ] && [ "$actual_version" = "$registered_version" ]; then
+    normalize_version() {
+      if [[ "$1" =~ ^([^/]+)\ \(([^/\(\)]+)\)$ ]]; then
+        printf '%s/%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      else
+        printf '%s' "$1"
+      fi
+    }
+    if [ "$actual_name" = "$expected" ] && [ "$registered_name" = "$expected" ] && [ "$(normalize_version "$actual_version")" = "$(normalize_version "$registered_version")" ]; then
       echo "DEVICE-APP-GUARD PASS: $project owns $bundle ($actual_name $actual_version)"
       exit 0
     fi
