@@ -42,7 +42,13 @@ function withLock(fn) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
   }
-  try { return fn(); } finally { fs.rmdirSync(lockPath, { recursive: true, force: true }); }
+  const release = () => fs.rmdirSync(lockPath);
+  // Validation may exit the process directly; in that case `finally` does not run.
+  process.once('exit', release);
+  try { return fn(); } finally {
+    process.removeListener('exit', release);
+    release();
+  }
 }
 function outputCheck(value, caller, expected) {
   if (!value) { console.log('UNREGISTERED'); process.exitCode = 5; return; }

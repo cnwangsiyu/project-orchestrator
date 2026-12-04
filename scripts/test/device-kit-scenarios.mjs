@@ -908,6 +908,7 @@ else if (tool === 'xcrun') {
   const preSelfWrites = androidWrites().length;
   blocked('TRANSFER_REQUIRED', 'install', 's21', ...selfRestore, ...approval(selfCard));
   assert.notEqual(prepareSelf('2.0/2').status, 0);
+  assert.notEqual(prepareSelf('2.0/2', '--transfer-approved-by', project, '--reason', 'not a cross-project loan').status, 0);
   for (const id of ['C-fixture-other', 'C-fixture-missing', accountCard]) {
     const result = prepareSelf('2.0/2', ...approval(id));
     assert.notEqual(result.status, 0);

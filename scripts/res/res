@@ -4894,6 +4894,7 @@ cmd_device_app() {
         lease_project="$(field "$device_id" project)"
         lease_task="$(field "$device_id" task)"
         if [ -n "$prepare" ]; then
+          [ -n "$transfer" ] || die 'replacement preparation needs --approved-card or --transfer-approved-by'
           [ "$app_project" = "$lease_project" ] && [ "$app_task" = "$lease_task" ] ||
             die 'replacement recipient must hold the project/task lease'
         else
