@@ -12,7 +12,7 @@ import { routeFixture } from './helpers/route-fixture.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'blocked-environment-'));
-const log = path.join(tmp,'route.jsonl'), cache = path.join(tmp,'cache.json'), now = Date.now();
+const log = path.join(tmp,'route.jsonl'), cache = path.join(tmp,'cache.json'), now = Date.parse('2026-12-04T05:30:00Z');
 const env = { ...process.env, HOME:tmp, RULES_SHARED:tmp, ROUTE_LOG_FILE:log,
   QUOTA_CACHE:cache, ROUTE_NOW:String(now), CODEX_ACCOUNTS:path.join(tmp,'none.json'),
   ROUTE_SNAPSHOT_FILE:'', QUOTA_LOG_FILE:path.join(tmp,'empty-quota'), QUOTA_LOG:'0', TRAE_PROBE:'0',
@@ -68,13 +68,13 @@ try {
     assert.equal(automatic.pick?.account,'trae'); assert.equal(automatic.plan.task.qualityFailures,0);
     const explicit=route(history,1,['--failure-kind','infra','--actual','codex:gpt-6.2-sol:medium@main'],true,context);
     assert.equal(explicit.pick?.account,'trae'); assert.equal(explicit.pick.model,'gpt-6.1-sol');
-    const personalOnly=route(history.slice(0,2),99,['--failure-kind','infra'],true,context);
+    const personalOnly=route(history.slice(0,2),99,['--failure-kind','infra','--exclude-account','trae'],true,context);
     assert.equal(personalOnly.pick?.account,'main','infra recovery may reuse authorized measured personal capacity'); assert.equal(personalOnly.plan.task.qualityFailures,0);
     const acceptedResult=route(history.map(row=>row.thread==='main'?{...row,state:'failed'}:row),1,
       ['--failure-kind','infra'],true,context);
     assert.equal(acceptedResult.pick?.account,'trae'); assert.equal(acceptedResult.plan.task.qualityFailures,0);
     const completedCompany={...main,thread:'trae',actual:{accountId:'trae',modelId:'gpt-6.1-sol',effort:'medium'}};
-    const repeat=route([completedCompany],99,['--failure-kind','infra'],true,context);
+    const repeat=route([completedCompany],99,['--failure-kind','infra','--exclude-account','trae'],true,context);
     assert.equal(repeat.pick?.account,'main'); assert.equal(repeat.pick.effort,'medium');
     const quality=history.map(row=>row.thread==='main'?{...row,state:'failed',result:'fail'}:row);
     const rejected=route(quality,1,['--failure-kind','infra'],true,context);
@@ -137,7 +137,7 @@ try {
   });
   check('genuine quality failures still advance the floor to the personal-only newer Sol',()=>{
     const history=[launch('1'),{...launch('1'),kind:'outcome',auto:true,result:'fail',failureKind:'quality',actual:[actual]}];
-    const r=route(history,4,[],true);
+    const r=route(history,4,['--exclude-account','trae'],true);
     assert.equal(r.plan.task.qualityFailures,4); assert.equal(r.pick?.model,'gpt-6.2-sol'); assert.equal(r.pick?.account,'main');
     assert.match(r.why.join('\n'),/Quality escalation after 4 quality failure\(s\).*offered only on personal accounts/);
   });

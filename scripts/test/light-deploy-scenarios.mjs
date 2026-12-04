@@ -11,7 +11,7 @@ import { noteFailure } from '../lib/trae-health.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'light-deploy-'));
-const now = Date.now(), h = 3600000;
+const now = Date.parse('2026-12-04T05:30:00Z'), h = 3600000;
 const SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', SOL56 = 'gpt-5.6-sol';
 const TERRA56 = 'gpt-5.6-terra', GPT55 = 'gpt-5.5', FLASH = 'deepseek-v4.1-flash';
 const bucket = (depleted = false) => ({ used: depleted ? 80 : 1, limit: 80, remaining: depleted ? 0 : 79, depleted, resetsAt: now + h });
@@ -19,12 +19,12 @@ const active = { [SOL]: bucket(), [ASTRA]: bucket(), [SOL56]: bucket(), [TERRA56
 const window = { label: 'week', used: 10, resetsAt: now + 120 * h, windowMins: 10080, scoped: false };
 const home = path.join(tmp, 'trae'); fs.mkdirSync(home);
 const run = (args, { ttadkModels = [SOL, TERRA56, GPT55], traeModels = null, daily = active, company = true,
-  traeHome = home, ttadkUsed = 10, historyUsed = null, claudeUsed = 10 } = {}) => {
+  traeHome = home, ttadkUsed = 10, historyUsed = null, claudeUsed = 10, load = 10 } = {}) => {
   const a = args.slice();
   if(Number(a[a.indexOf('--failures')+1])>0&&!a.includes('--actual')) a.push('--actual',`codex:${TERRA56}:medium@${company?'ttadk':'trae'}`);
   const trae = traeModels && { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, search: true, searchLive: true,
     models: traeModels, modelIds: Object.fromEntries(traeModels.map((id) => [id, id.toUpperCase()])), windows: [],
-    load: Object.fromEntries(traeModels.map((id) => [id, { t: now, percent: 10 }])),
+    load: Object.fromEntries(traeModels.map((id) => [id, { t: now, percent: load }])),
     quota: daily === null ? null : { daily, sampledAt: now } };
   if (trae) fs.writeFileSync(path.join(traeHome, 'queue-state.json'), JSON.stringify({
     gpt: { t: now, position: 0, state: 'ready' }, deepseek: { t: now, position: 0, state: 'ready' },
@@ -40,7 +40,7 @@ const run = (args, { ttadkModels = [SOL, TERRA56, GPT55], traeModels = null, dai
   if (['browser', 'ui-browser'].includes(a[0]) && !a.includes('--origins') && !a.includes('--browser-origins'))
     a.push('--browser-origins', '*.bytedance.net');
   return parseRouteJSON(execFileSync(process.execPath, [path.join(root, 'route.mjs'), ...a, '--mode', 'default', '--json'], {
-    encoding: 'utf8', env: { ...process.env, CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache,
+    encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache,
       QUOTA_LOG: '0', ROUTE_LOG: '0', ROUTE_NOW:String(now), ROUTE_LOG_FILE:path.join(tmp,'empty-routes.jsonl'), TRAE_PROBE: '0', QUOTA_LOG_FILE: history },
   }));
 };
@@ -88,7 +88,7 @@ try {
   // its Terra bucket is free, balancing must not walk the normal tier sideways and turn that retry back into Terra.
   const depletedSolRungs = { ...active, [SOL]: bucket(true), [SOL56]: bucket(true) };
   const pinnedRetry = run(['lookup', '--failures', '1'], { company: true,
-    traeModels: [SOL, SOL56, TERRA56, GPT55, FLASH], daily: depletedSolRungs, historyUsed: 50 });
+    traeModels: [SOL, SOL56, TERRA56, GPT55, FLASH], daily: depletedSolRungs, historyUsed: 50, load: 121 });
   assert.deepEqual([pinnedRetry.pick.account, pinnedRetry.pick.model, pinnedRetry.pick.effort], ['ttadk', SOL, 'medium']);
   assert.ok(!pinnedRetry.why.some((line) => line.includes('balanced to TRAE')));
 

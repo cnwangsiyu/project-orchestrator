@@ -16,7 +16,7 @@ import { review, formatReview } from '../resource-review.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'utilisation-test-'));
-const now = Date.now(), h = 3600000, min = 60000, SOL = 'gpt-6.1-sol';
+const now = Date.parse('2026-12-04T05:30:00Z'), h = 3600000, min = 60000, SOL = 'gpt-6.1-sol';
 const ready = { project: 'p', task: 'T1', status: 'queued', ready: true, waitReason: null };
 const locks = (third = false) => ({ complete: true, waitersComplete: true, waiters: [], locks: ['heavy-build', 'heavy-lane-1', 'heavy-lane-2', ...(third ? ['heavy-lane-3'] : [])]
   .map((id) => ({ id, state: 'FREE', stale: false })) });
@@ -137,13 +137,13 @@ try {
   fs.mkdirSync(trae.home);
   const cache = path.join(tmp, 'quota.json'), historyFile = path.join(tmp, 'history.jsonl');
   fs.writeFileSync(historyFile, history.map((s) => JSON.stringify(s) + '\n').join(''));
-  const fixtureEnv = { ...process.env, HOME: tmp, CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache, QUOTA_LOG_FILE: historyFile,
+  const fixtureEnv = { PATH: process.env.PATH, HOME: tmp, RULES_SHARED: tmp, ROUTE_NOW: String(now), CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache, QUOTA_LOG_FILE: historyFile,
     ROUTE_LOG_FILE: path.join(tmp, 'no-routes.jsonl'), QUOTA_LOG: '0', ROUTE_LOG: '0', TRAE_PROBE: '0' };
   const writeCache = (tt = ttadk) => fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [tt, trae], errors: {}, history: {} }));
   const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...args, '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
   writeCache();
   for (const args of [['analysis', '--background'], ['lookup'], ['review', '--background']]) {
-    const r = route(args); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
+    const r = route([...args, '--exclude-account', 'trae']); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
   }
   assert.equal(route(['analysis', '--background', '--exclude-account', 'ttadk']).pick.account, 'trae');
   fs.writeFileSync(historyFile, '');
@@ -204,19 +204,21 @@ try {
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nprintf "fixture-cli\\n"\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', { mode: 0o755 });
-  const reviewEnv = { ...fixtureEnv, PATH: `${bin}:${process.env.PATH}`, RULES_LEDGER_ROOT: ledgerRoot };
-  const entry = spawnSync(process.execPath, [path.join(root, 'review-data.mjs'), '--hours', '1', '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
+  const clock = path.join(tmp, 'review-clock.mjs');
+  fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
+  const reviewEnv = { ...fixtureEnv, RULES_SHARED: shared, PATH: `${bin}:${process.env.PATH}`, RULES_LEDGER_ROOT: ledgerRoot };
+  const entry = spawnSync(process.execPath, ['--import', clock, path.join(root, 'review-data.mjs'), '--hours', '1', '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
   assert.equal(entry.status, 0, entry.stderr);
   const data = JSON.parse(entry.stdout);
   assert.ok(data.utilisation.cpu.hoursIdleAbove50WithReadyTasks > .99);
   assert.equal(data.utilisation.quota.ttadk.tokensUnusedAtReset, 75);
   assert.equal(data.utilisation.quota.trae.highPriorityUnitsUnusedAtResetByModel[SOL], 77);
-  const textEntry = spawnSync(process.execPath, [path.join(root, 'review-data.mjs'), '--hours', '1'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
+  const textEntry = spawnSync(process.execPath, ['--import', clock, path.join(root, 'review-data.mjs'), '--hours', '1'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
   assert.equal(textEntry.status, 0, textEntry.stderr); assert.match(textEntry.stdout, /## utilisation\nUtilisation:/);
-  const syntheticEntry = spawnSync(process.execPath, [path.join(root, 'resource-review.mjs'), '--hours', '1', '--input', resourceLog, '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
+  const syntheticEntry = spawnSync(process.execPath, ['--import', clock, path.join(root, 'resource-review.mjs'), '--hours', '1', '--input', resourceLog, '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
   assert.equal(syntheticEntry.status, 0, syntheticEntry.stderr);
   assert.equal(JSON.parse(syntheticEntry.stdout).utilisation.quota.ttadk.tokensUnusedAtReset, null);
-  const defaultEntry = spawnSync(process.execPath, [path.join(root, 'resource-review.mjs'), '--hours', '1', '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
+  const defaultEntry = spawnSync(process.execPath, ['--import', clock, path.join(root, 'resource-review.mjs'), '--hours', '1', '--json'], { env: reviewEnv, encoding: 'utf8', timeout: 5000 });
   assert.equal(defaultEntry.status, 0, defaultEntry.stderr); assert.equal(JSON.parse(defaultEntry.stdout).utilisation.quota.ttadk.tokensUnusedAtReset, 75);
   console.log('PASS real nightly review-data JSON/text, archives, quota join and synthetic-input isolation');
 

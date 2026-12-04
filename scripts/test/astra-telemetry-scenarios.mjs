@@ -39,16 +39,13 @@ const check = (label, setup, expected = ASTRA, account = 'trae', args = []) => {
     { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
   assert.equal(o.kind, 'launch', label); assert.equal(o.pick.model, expected, label); assert.equal(o.pick.account, account, label);
   assert.ok(o.pick.command); assert.equal(o.needsUserOK.length, 0, label);
-  if (expected === ASTRA && !raw.codexAccounts[0].load[ASTRA]) {
-    const units=raw.codexAccounts[0].quota.daily[ASTRA];
-    assert.ok(o.why.some(s=>s.includes(`Astra load not published; units ${units.used}/${units.limit} used; no queue observed`)));
-    assert.equal(o.plan.primary.estimate.balance.load, null);
-    assert.deepEqual(o.plan.primary.estimate.balance.astraUnitsEvidence, { used: units.used, limit: units.limit });
-  }
   checks++; console.log(`PASS ${label}: ${expected}@${account}`); return o;
 };
 try {
-  check('no load, fresh units, no queue');
+  const noLoad = check('no load, fresh units, no queue');
+  assert.match(noLoad.why.join('\n'), /admission: high-priority yes; load unknown;.*eligible/);
+  assert.equal(noLoad.plan.primary.estimate.balance.load, null);
+  assert.deepEqual(noLoad.plan.primary.estimate.balance.astraUnitsEvidence, { used: 0, limit: 58 });
   const newer = 'gpt-6.2-astra';
   const upgraded = tr => { tr.models.push(newer); tr.quota.daily[newer] = bucket(1); };
   check('TRAE selects its newest listed Astra with fresh daily units', upgraded, newer);
@@ -61,33 +58,40 @@ try {
   }, SOL);
   check('one unit remaining still qualifies', tr => { tr.quota.daily[ASTRA] = bucket(57); });
   check('Sol retry uses free Astra when no Sol company lane is free', (tr, raw) => {
-    delete tr.load[SOL]; raw.codexAccounts.find(a=>a.kind==='ttadk').healthy=false;
+    write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 11, drainPerMin: 1 } });
+    raw.codexAccounts.find(a=>a.kind==='ttadk').healthy=false;
   }, ASTRA, 'trae',
     ['--failures', '1', '--actual', `codex:${SOL}:xhigh@trae`]);
   check('sibling load cannot stand in for Astra', tr => { tr.load[SOL].percent = 95; });
-  check('no load, depleted bucket', tr => { tr.quota.daily[ASTRA] = bucket(58); }, SOL);
-  check('no load, explicit zero remaining', tr => { tr.quota.daily[ASTRA].remaining = 0; }, SOL);
-  check('no load, expired units', tr => { tr.quota.daily[ASTRA].resetsAt = now - 1; }, SOL);
-  check('no load, stale quota sample', tr => { tr.quota.sampledAt = now - 30 * minute - 1; }, SOL, 'ttadk');
-  check('no load, missing bucket', tr => { delete tr.quota.daily[ASTRA]; }, SOL);
+  check('no load, depleted bucket', tr => { tr.quota.daily[ASTRA] = bucket(58); });
+  check('no load, explicit zero remaining', tr => { tr.quota.daily[ASTRA].remaining = 0; });
+  check('no load, expired units', tr => { tr.quota.daily[ASTRA].resetsAt = now - 1; });
+  check('no load, stale quota sample', tr => { tr.quota.sampledAt = now - 30 * minute - 1; });
+  check('no load, missing bucket', tr => { delete tr.quota.daily[ASTRA]; });
   check('healthy hub required', tr => { tr.healthy = false; }, SOL, 'ttadk');
-  check('positive auth does not substitute for hub health', tr => { tr.healthy=false; tr.auth=true; tr.transport=true; }, SOL);
-  check('unknown hub health does not qualify', tr => { delete tr.healthy; tr.auth=true; tr.transport=true; }, SOL);
-  check('published Astra load 70', tr => { tr.load[ASTRA] = { percent: 70, t: now }; }, SOL);
-  check('published Astra load 60', tr => { tr.load[ASTRA] = { percent: 60, t: now }; }, SOL);
+  const unhealthy = check('explicit transport permits an unmeasured Astra start even with unhealthy hub evidence', tr => {
+    tr.healthy = false; tr.auth = true; tr.transport = true;
+  });
+  assert.equal(unhealthy.plan.primary.estimate.balance.astraUnitsEvidence, null);
+  const unknownHub = check('unknown hub health cannot prove a start from Astra units', tr => {
+    delete tr.healthy; tr.auth = true; tr.transport = true;
+  });
+  assert.equal(unknownHub.plan.primary.estimate.balance.astraUnitsEvidence, null);
+  check('priority Astra ignores load above 120%', tr => { tr.load[ASTRA] = { percent: 150, t: now }; });
+  check('depleted Astra skips above 120%', tr => { tr.load[ASTRA] = { percent: 121, t: now }; tr.quota.daily[ASTRA] = bucket(58); }, SOL);
   const loaded = check('published Astra load 55', tr => { tr.load[ASTRA] = { percent: 55, t: now }; });
-  assert.match(loaded.why.join('\n'), /gpt-6-astra load 55%/);
-  check('published model load still needs a timed low-priority start when depleted', tr => {
+  assert.match(loaded.why.join('\n'), /TRAE gpt-6-astra admission: high-priority yes; load 55%/);
+  check('published low-priority load and short-start evidence are compatible', tr => {
     tr.load[ASTRA] = { percent: 55, t: now }; tr.quota.daily[ASTRA] = bucket(58);
     write('lane-state.json', { [ASTRA]: { t: now, position: 0, state: 'ready', lowStart: {t:now,minutes:0} } });
   });
-  check('depleted units cannot replace unpublished load even with ready telemetry', tr => {
+  check('depleted Astra stays eligible with unknown load and no stall', tr => {
     tr.quota.daily[ASTRA] = bucket(58); write('lane-state.json', { [ASTRA]: { t: now, position: 0, state: 'ready' } });
-  }, SOL);
+  }, ASTRA);
   for (const state of ['queued', 'waiting']) check(`fresh Astra lane ${state}`, () => {
     write('lane-state.json', { [ASTRA]: { t: now, position: 10, state, drainPerMin: state === 'waiting' ? 0 : 5 } });
-  }, SOL);
-  check('fresh family queue retained', () => { write('queue-state.json', { gpt: { t: now, position: 10, state: 'queued' } }); }, SOL, 'ttadk');
+  }, state === 'waiting' ? SOL : ASTRA);
+  check('fresh family queue retained', () => { write('queue-state.json', { gpt: { t: now, position: 11, drainPerMin: 1, state: 'queued' } }); }, SOL, 'ttadk');
   for (const state of ['queued', 'waiting', 'stalled']) check(`recent Astra turn ${state}`, () => {
     write('thread-models.json', { thread: 'GPT-6-Astra' });
     write('queue-status.json', { thread: { at: now - minute, position: 10, state, turnId: 'fixture' } });
@@ -131,8 +135,8 @@ try {
   check('installation error is not a stall signal', () => { noteFailure(home, 'package installation failed', now - minute, ASTRA); });
   check('corrupt recent queue cannot assert a clear lane', () => { fs.writeFileSync(path.join(home, 'queue-status.json'), '{bad'); }, SOL);
   check('corrupt lane telemetry cannot assert a clear lane', () => { fs.writeFileSync(path.join(home, 'lane-state.json'), '{bad'); }, SOL);
-  check('Sol missing load still needs its normal evidence', tr => {
+  check('missing load does not exclude a depleted Astra', tr => {
     delete tr.load[SOL]; tr.quota.daily[ASTRA] = bucket(58);
-  }, SOL, 'ttadk');
+  });
   console.log(`Astra telemetry: ${checks} scenarios passed`);
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

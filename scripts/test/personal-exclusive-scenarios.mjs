@@ -15,7 +15,7 @@ const { createTaskSpec, createSnapshot, routePure, renderPlan, validatePlan } = 
 const { personalPriorityWindow, activePersonalPriority, personalPriorityGuard } = await import('../lib/pipeline/personal-priority.mjs');
 const { analyze, now: stateNow } = await import('../lib/state.mjs');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const NOW = stateNow, h = 3600000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
+const NOW = Date.parse('2026-12-04T05:30:00Z'), h = 3600000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
 const ref = 'standing:personal-priority-2026-11-20', owner = '00000000-0000-4000-8000-000000000001';
 const fallback = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json'), 'utf8'));
 const caps = { search: true, vision: true, 'claude-tools': true };
@@ -28,6 +28,7 @@ function fixture(used = 0, companyReady = false) {
   return { decisionAt: NOW, collectedFrom: NOW, collectedThrough: NOW, personalPriority: window(), personalFallback: fallback,
     resources: { held: false, ownedReturned: true }, dependencies: [], approvals: [], health: [],
     accounts: accounts.map(([id, kind, catalog]) => ({ id, kind, catalog, auth: true, transport: true, health: true,
+      quota: kind === 'trae' ? [{ bucketId: SOL, usage: { used: 1, limit: 80, resetsAt: NOW + h } }] : [],
       capabilities: caps, providerDenied: ['ttadk', 'trae'].includes(kind) && !companyReady, denialResetAt: NOW + h,
       resets: { count: 3 }, budget: { underused: false, deadline: id === 'main' ? 168 : 100,
         weekly: { used: id === 'main' ? used : 0, projected: id === 'main' ? used : 0, resetsAt: NOW + 168 * h } } })),
@@ -105,10 +106,10 @@ try {
     const raw = fixture(0, true);
     raw.accounts.find(a => a.id === 'ttadk').providerDenied = true;
     for (const l of raw.lanes.filter(l => l.accountId === 'trae')) {
-      Object.assign(l, { mode: 'low-priority', readyAt: null, position: 5, drainPerMin: 1, queueState: 'queued' });
+      Object.assign(l, { mode: 'low-priority', readyAt: null, position: 10, drainPerMin: 1, queueState: 'queued' });
     }
-    assert.equal(run(raw).plan.primary.candidate.accountId, 'main');
-    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 6;
+    assert.equal(run(raw).plan.primary.candidate.accountId, 'trae');
+    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 11;
     assert.equal(run(raw).plan.primary.candidate.accountId, 'main');
   });
   check('W746 infra retry: unavailable company capacity overflows to healthy main, not b', () => {
@@ -142,11 +143,11 @@ try {
     checkOverflow(); // Stalled rows can pass eligibility predicates but cannot serve the retry.
     Object.assign(astra, { readyAt: NOW, position: 0, drainPerMin: 1, queueState: 'ready' });
     Object.assign(sol, { position: null, drainPerMin: null, queueState: null });
-    checkOverflow(); // An unmeasured Sol start does not block the approved retry.
-    Object.assign(sol, { position: 5, drainPerMin: 1, queueState: 'queued' });
+    assert.equal(run(raw, retry).view.pick.model, companySol, 'unknown queue time admits low-priority Sol');
+    Object.assign(sol, { position: 11, drainPerMin: 1, queueState: 'queued' });
     checkOverflow();
-    sol.position = 6;
-    checkOverflow();
+    sol.position = 10;
+    assert.equal(run(raw, retry).view.pick.model, companySol, 'ten minutes remains eligible');
     Object.assign(sol, { loadPercent: 42, position: 0, queueState: 'ready' });
     const ready = run(raw, retry).view.pick;
     assert.equal(ready.account, 'trae'); assert.equal(ready.model, companySol);
@@ -214,8 +215,8 @@ try {
     assert.equal(run(fixture(), task({ category: 'claude-tools' })).plan.primary.candidate.accountId, 'claude');
   });
   check('quota summary obeys exclusive even when main has no headroom or a stale reading', () => {
-    const data = { checkedAt: NOW, claude: [], history: {}, personalPriority: window(), codexAccounts: ['main', 'b'].map(name => ({
-      name, live: true, seenAt: NOW, windows: [{ label: 'week', windowMins: 10080, used: name === 'main' ? 96 : 0, resetsAt: NOW + 168 * h }] })) };
+    const data = { checkedAt: stateNow, claude: [], history: {}, personalPriority: window({ from: new Date(stateNow - 1000).toISOString() }), codexAccounts: ['main', 'b'].map(name => ({
+      name, live: true, seenAt: stateNow, windows: [{ label: 'week', windowMins: 10080, used: name === 'main' ? 96 : 0, resetsAt: stateNow + 168 * h }] })) };
     assert.equal(analyze(data).codex.pick.a.name,'main'); assert.equal(analyze(data).codex.exclusiveWait,false);
     data.codexAccounts[0].windows[0].used = 20;
     assert.equal(analyze(data).codex.pick.a.name, 'main');
@@ -226,7 +227,7 @@ try {
   });
   check('CLI adds/inspects/revokes exclusive mode and keeps legacy prefer-first syntax', () => {
     const cli = (...args) => JSON.parse(execFileSync(process.execPath, [path.join(root, 'scripts/personal-priority.mjs'), ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: process.env }));
-    const from = new Date(NOW - 1000).toISOString(), until = new Date(NOW + h).toISOString();
+    const from = new Date(stateNow - 1000).toISOString(), until = new Date(stateNow + h).toISOString();
     const added = cli('add', from, 'none', ref, 'synthetic main-only decision', '--mode', 'exclusive', '--exhaust-at-used', '99');
     assert.equal(added.until, null); assert.equal(cli('inspect').window.mode, 'exclusive'); assert.equal(cli('inspect').active, true);
     cli('revoke', ref); assert.equal(cli('inspect').active, false);
@@ -243,7 +244,7 @@ try {
   check('router CLI selects a legacy window account without usage notices', () => {
     const raw = fixture(96), snap = path.join(tmp, 'snapshot.json'), registry = path.join(tmp, 'registry.json');
     fs.writeFileSync(snap, JSON.stringify(raw)); fs.writeFileSync(registry, '{}');
-    const env = { ...process.env, ROUTE_SNAPSHOT_FILE: snap, CODEX_ACCOUNTS: registry, QUOTA_CACHE: path.join(tmp, 'quota.json'), ROUTE_LOG_FILE: path.join(tmp, 'route.log') };
+    const env = { ...process.env, ROUTE_NOW: String(NOW), ROUTE_SNAPSHOT_FILE: snap, CODEX_ACCOUNTS: registry, QUOTA_CACHE: path.join(tmp, 'quota.json'), ROUTE_LOG_FILE: path.join(tmp, 'route.log') };
     const cli = () => JSON.parse(execFileSync(process.execPath, [path.join(root, 'scripts/route.mjs'), 'analysis', '--json', '--owner', owner], { encoding: 'utf8', env }));
     const result = cli(); assert.equal(result.kind,'launch'); assert.equal(result.pick.account,'main');
     assert.doesNotMatch(result.tellUser.join(' '), /personal-main-90|% of the week/);

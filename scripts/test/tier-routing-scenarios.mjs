@@ -19,7 +19,7 @@ fs.writeFileSync(fallback, JSON.stringify({ enabled: false }));
 const fixtureEnv = { PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
   RULES_SHARED: shared, CODEX_ACCOUNTS: registry, PERSONAL_FALLBACK_FILE: fallback, ROUTE_APPROVAL_FILE: approvals,
   ORCHESTRATOR_OWNER: '', QUOTA_LOG: '0', ROUTE_LOG: '0', TRAE_PROBE: '0' };
-const now = Date.now(), h = 3600000;
+const now = Date.parse('2026-12-04T05:30:00Z'), h = 3600000;
 const SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', SOL56 = 'gpt-5.6-sol';
 const TERRA56 = 'gpt-5.6-terra', GPT55 = 'gpt-5.5', FLASH = 'deepseek-v4.1-flash';
 const PRO = 'deepseek-v4-pro', SEED = 'seed-evolving';
@@ -43,7 +43,7 @@ const run = (args, { models = ids, daily = depleted, company = false, companySpe
   if (['implement', 'implement-hard', 'debug', 'science'].includes(a[0]) && !a.includes('--impact')) a.push('--impact', 'service');
   const trae = { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, search: true, searchLive: true,
     models, modelIds: Object.fromEntries(models.map((id) => [id, id.toUpperCase()])), windows: [],
-    load: Object.fromEntries(models.map((id) => [id, { t: now, percent: 10 }])),
+    load: Object.fromEntries(models.map((id) => [id, { t: now, percent: daily?.[id]?.depleted ? 121 : 10 }])),
     quota: daily === null ? null : { daily, sampledAt } };
   fs.writeFileSync(path.join(traeHome, 'queue-state.json'), JSON.stringify({
     gpt: { t: now, position: 0, state: 'ready' }, deepseek: { t: now, position: 0, state: 'ready' },
@@ -180,10 +180,10 @@ try {
     assert.equal(run([...args, '--security']).pick.model, SEED);
   }
   // Light rows (lookup/extract/draft, background ordinary work) start on the light list even with unknown quota;
-  // normal/hard rows keep Sol (debug stays hard under --background).
+  // Normal rows keep Sol and hard debug rows keep Astra, including in the background.
   for (const [args, plain, background] of [
     [['lookup'], TERRA56, TERRA56], [['analysis'], SOL, TERRA56], [['implement'], SOL, TERRA56],
-    [['debug'], SOL, SOL], [['image-read'], SOL, SOL],
+    [['debug'], ASTRA, ASTRA], [['image-read'], SOL, SOL],
   ]) {
     assert.equal(run(args, { daily: null }).pick.model, plain, `${args.join(' ')} plain`);
     assert.equal(run([...args, '--background'], { daily: null }).pick.model, background, `${args.join(' ')} background`);
@@ -207,7 +207,7 @@ try {
   const balancedFallback = run(['implement', '--exclude-model', `${SOL56},${TERRA56}`], { company: true });
   assert.equal(balancedFallback.pick.model, SOL); assert.equal(balancedFallback.pick.effort, 'high');
   assert.ok(balancedFallback.allNotes.some(n=>/no review/.test(n)),'ordinary fallback service work uses executable acceptance');
-  assert.equal(run(['debug'], { company: true, daily: null }).pick.account, 'ttadk');
+  assert.equal(run(['debug'], { company: true, daily: null }).pick.account, 'trae');
   const onlyPro = run(['analysis'], { models: [PRO] }); assert.notEqual(onlyPro.pick.model, PRO); assert.ok(personalGate(onlyPro));
   for (const cat of ['lookup', 'extract', 'draft', 'analysis', 'implement', 'debug', 'science', 'review', 'review-high', 'design']) {
     for (const failures of [0, 1, 2, 4, 6]) {
@@ -239,7 +239,7 @@ try {
   const exhaustedMax = run([...debug, '--failures', '3'], { claudeUsed: 93 });
   assert.equal(exhaustedMax.kind, 'blocked', 'actual Astra/max has no stronger eligible tuple');
   assert.equal(exhaustedMax.pick, null);
-  const ttMax = run(['implement', '--failures', '2', '--actual', `codex:${SOL}:xhigh@ttadk`], { company: true, daily: null });
+  const ttMax = run(['implement', '--failures', '2', '--actual', `codex:${SOL}:xhigh@ttadk`, '--exclude-account', 'trae'], { company: true, daily: null });
   assert.deepEqual([ttMax.pick.account, ttMax.pick.effort], ['ttadk', 'max']);
   assert.ok(!ttMax.needsUserOK.includes('max effort'));
   // Hard availability keeps depleted Astra rather than skipping it for a weaker family; normal availability still

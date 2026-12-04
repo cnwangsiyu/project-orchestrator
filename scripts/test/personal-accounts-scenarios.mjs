@@ -78,7 +78,9 @@ try {
   assert.equal(route().pick.account, 'c', 'an eligible prefer-first c is considered by the baseline rather than displaced by speculative company-first');
   priority('revoke', ref);
   const company = route();
-  assert.deepEqual([company.pick.account, company.queueAlternative?.account], ['trae', 'main']);
+  assert.equal(company.pick.account, 'trae');
+  assert.deepEqual([company.queueAlternative?.account, company.queueAlternative?.model], ['trae', terra],
+    'the ten-minute handoff excludes only the original lane and keeps the next eligible company rung');
   fs.writeFileSync(registry, JSON.stringify(registryRows));
   save(c, b, main);
   assert.equal(route().pick.account, 'main');

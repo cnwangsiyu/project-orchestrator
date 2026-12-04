@@ -19,8 +19,10 @@ const registry = {
   ttadk: { kind: 'ttadk', home: tmp, hub: 'ws://127.0.0.1:1', ttadkBin, models: [SOL] },
   trae: { kind: 'trae', home: tmp, hub: 'ws://127.0.0.1:2', bin: traeBin, models: [SOL] },
 };
-Object.assign(process.env, { CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache, QUOTA_LOG: '0', TRAE_PROBE: '0',
+Object.assign(process.env, { RULES_SHARED: tmp, CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache, QUOTA_LOG: '0', TRAE_PROBE: '0',
   QUOTA_LOG_FILE: path.join(tmp, 'history.jsonl') });
+delete process.env.ROUTE_NOW;
+delete process.env.ROUTE_SNAPSHOT_FILE;
 let fault = '', companyChecks = 0;
 const counts = {};
 const stub = (bin, args) => {
@@ -229,7 +231,7 @@ syncBuiltinESMExports();
   }
   const repairedState={...recovered,checkedAt:Date.now(),codexAccounts:recovered.codexAccounts.map(a=>({...a,live:true,healthy:true}))};
   const repaired=route(['analysis'],repairedState,'');
-  assert.equal(repaired.pick.account,'ttadk'); assert.equal(repaired.blocked,false); assert.equal(gate(repaired),false);
+  assert.equal(repaired.pick.account,'trae'); assert.equal(repaired.blocked,false); assert.equal(gate(repaired),false);
   const browserRegistry = JSON.stringify({...registry,ttadk:{...registry.ttadk,browser:true}});
   for (const mode of ['', 'tt-model-timeout']) {
     const browser = route(['browser','--fresh'], missing, mode, browserRegistry);
@@ -240,7 +242,7 @@ syncBuiltinESMExports();
   const design=route(['design'],repairedState,'');
   assert.equal(design.secondOpinion,null,'ordinary design no longer adds a reviewer');
   for(const broken of ['{"checkedAt":',{...missing,codexAccounts:null}]) {
-    const o=route(['analysis'],broken,''); assert.equal(o.blocked,false);assert.equal(o.pick.account,'ttadk');
+    const o=route(['analysis'],broken,''); assert.equal(o.blocked,false);assert.equal(o.pick.account,'trae');
   }
   const corruptRegistry=route(['analysis'],repairedState,'','{"ttadk":');
   assert.equal(corruptRegistry.blocked,true); assert.ok(!corruptRegistry.pick?.command);

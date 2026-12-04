@@ -49,31 +49,38 @@ const run = (args, { t = now, daily = { [SOL]: bucket(0), [ASTRA]: bucket(.6), [
   const result = JSON.parse(execFileSync(process.execPath, ['--import', clock, path.join(root, 'route.mjs'), ...a, '--json', '--mode', 'default'], {
     encoding: 'utf8', timeout: 5000, env: { ...process.env, BALANCE_FIXTURE_TIME: String(t), ROUTE_NOW:String(t), CODEX_ACCOUNTS: profiles,
       QUOTA_CACHE: cache, QUOTA_LOG: '0', QUOTA_LOG_FILE: history, ROUTE_LOG: logged ? '1' : '0', ROUTE_LOG_FILE: routeLog,
-      TRAE_PROBE: '0', RULES_SHARED: path.join(tmp, 'rules') },
+      HOME: tmp, ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', RULES_SHARED: path.join(tmp, 'rules') },
   }));
   if (logged) result.logged = JSON.parse(fs.readFileSync(routeLog, 'utf8').trim().split('\n').at(-1));
   return result;
 };
 
 try {
-  // Empty/stale queue data does not prove readiness; quality-first keeps free TTADK Sol.
-  for (const queue of [{}, { gpt: { t: now - 31 * min, position: 9999 } }, { gpt: { t: now, state: 'waiting' } }]) {
-    const r = run(['implement'], { queue });
-    assert.equal(r.pick.account, 'ttadk'); assert.equal(r.pick.model, SOL);
-    assert.equal(r.balance.selected, false, 'no downgrade to spend a fresher bucket');
+  const day = { [SOL]: bucket(.8) };
+  const options = { models: [SOL], daily: day };
+  const traeEta = r => r.eta.find(e => e.account === 'trae' && e.model === SOL);
+  const queue = (position, drainPerMin, t = now) => ({
+    lanes: { [SOL]: { position, drainPerMin, t, state: 'queued' } },
+  });
+
+  // Unknown or stale queue time leaves the lane eligible, with uncertainty
+  // still visible in the ETA. A measured queue has an exact ten-minute limit.
+  for (const sample of [{}, queue(9999, 1, now - 31 * min), queue(421, null)]) {
+    const r = run(['implement'], { ...options, daily: { [SOL]: bucket(0) }, loads: {}, queue: sample });
+    assert.deepEqual([r.pick.account, r.pick.model], ['trae', SOL]);
+    assert.equal(traeEta(r).startDelayMin, null);
+    assert.equal(traeEta(r).confidence, 'UNKNOWN');
+    assert.match(r.shortWhy.join('\n'), /start wait unknown/);
   }
-  const queued = run(['implement'], { queue: { gpt: { t: now, position: 301 } } });
-  assert.equal(queued.pick.model, SOL); assert.equal(queued.pick.account, 'ttadk', 'congested TRAE uses the same model on TTADK');
-  for (const queue of [{ gpt: { t: now, position: 301 } },
-    { gpt: { t: now, position: 0, state: 'ready', high: { t: now - 10 * min, position: 3100 } } }]) {
-    const r = run(['implement-hard'], { queue, logged: true });
-    assert.equal(r.pick.account, 'ttadk'); assert.match(r.why.join('\n'), /stays on TTADK:/);
-    assert.ok(r.balance.candidates.every((c) => c.reasons.includes('family queue above 300')));
+  for (const minutes of [1, 10, 11]) {
+    const r = run(['implement'], { ...options, queue: queue(minutes, 1), logged: true });
+    assert.deepEqual([r.pick.account, r.pick.model], [minutes > 10 ? 'ttadk' : 'trae', SOL]);
+    assert.equal(traeEta(r).startDelayMin, minutes);
+    assert.equal(r.balance.candidates[0].admission.queueExceeded, minutes > 10);
     assert.deepEqual(r.logged.balance.candidates, r.balance.candidates);
   }
-  assert.equal(run(['implement-hard'], { queue: { gpt: { t: now, position: 300 } } }).pick.model, SOL);
 
-  // Direct load takes precedence. Missing load falls back within the family, then across the account.
+  // Direct load is model-specific. Only low or unknown priority uses the load threshold.
   const family = modelLoad({ [SOL]: load(24), [SOL56]: load(45), [FLASH]: load(59) }, ASTRA, now);
   assert.equal(family.percent, 45); assert.equal(family.source, 'family');
   assert.equal(modelLoad({ [FLASH]: load(29) }, ASTRA, now).source, 'account');
@@ -81,118 +88,49 @@ try {
   assert.equal(modelLoad({ [SOL]: load(90, now + 1) }, ASTRA, now), null);
   assert.equal(modelLoad({ [SOL]: load(90), [ASTRA]: load(24) }, ASTRA, now).percent, 24);
   const hard = run(['implement-hard']);
-  assert.equal(hard.pick.model, ASTRA); assert.equal(hard.balance.astraUnitsEvidence.used, 40, 'Astra uses its own units rather than sibling load');
-  assert.equal(run(['implement-hard'], { loads: { [SOL]: load(20), [SOL56]: load(60) } }).pick.account, 'trae');
-  assert.equal(run(['implement-hard'], { loads: {} }).pick.account, 'trae');
-
-  // A speculative zero start is not a customer-facing readiness estimate.
-  const day = { [SOL]: bucket(.8) }, traeEta = r => r.eta.find(e => e.account === 'trae' && e.model === SOL);
-  const wait = r => [traeEta(r).startDelayMin, traeEta(r).basis, traeEta(r).confidence];
-  for (const percent of [110, null]) {
-    const loads = percent === null ? {} : { [SOL]: load(percent) };
-    for (const company of [true, false]) {
-      const r = run(['implement'], { models: [SOL], daily: day, loads, company });
-      assert.equal(r.pick.account, company ? 'ttadk' : 'trae', 'do not change choice or bounded fallback');
-      const b = r.balance.candidates[0];
-      const why = percent === null ? /no fresh model load reading/ : /load 110%/;
-      assert.equal(b.load?.percent ?? null, percent);
-      assert.equal(b.freeNow, false);
-      assert.match(b.reasons.join(' '), why);
-      if (percent !== null) assert.doesNotMatch(b.reasons.join(' '), /no fresh model load reading/);
-      assert.deepEqual(wait(r), [null, 'unknown', 'UNKNOWN']);
-      assert.match(r.why.join('\n'), why);
-      assert.match(r.shortWhy.join('\n'), why);
-      assert.doesNotMatch(r.why.join('\n'), /gpt-6.1-sol@trae start now/);
-      assert.doesNotMatch(r.shortWhy.join('\n'), /gpt-6.1-sol@trae start now/);
+  assert.equal(hard.pick.model, ASTRA);
+  assert.equal(hard.balance.astraUnitsEvidence.used, 40, 'Astra uses its own units rather than sibling load');
+  for (const daily of [day, { [SOL]: bucket(0) }, null]) {
+    for (const percent of [120, 121]) {
+      const high = daily === day;
+      const r = run(['implement'], { ...options, daily, loads: { [SOL]: load(percent) } });
+      const { admission } = r.balance.candidates[0];
+      assert.equal(admission.highPriority, high);
+      assert.equal(admission.loadExceeded, !high && percent > 120);
+      assert.equal(r.pick.account, admission.loadExceeded ? 'ttadk' : 'trae');
     }
   }
-  const ready59 = run(['implement'], { models: [SOL], daily: day, loads: { [SOL]: load(59) } });
-  assert.equal(ready59.pick.account, 'trae');
-  assert.equal(traeEta(ready59).startDelayMin, 0);
-  assert.match(ready59.shortWhy.join('\n'), /gpt-6.1-sol@trae start now/);
-
-  // The live adapter keys direct telemetry by account home and model. A flat
-  // positive queue overrides cool load through the exact 30-minute boundary.
+  const stale = run(['implement'], { ...options, loads: { [SOL]: load(121) }, sampledAt: now - 30 * min - 1 });
+  assert.equal(stale.pick.account, 'ttadk');
+  assert.equal(stale.balance.candidates[0].admission.highPriority, false);
+  const fresh = run(['implement'], { ...options, loads: { [SOL]: load(121) }, sampledAt: now - 30 * min });
+  assert.equal(fresh.pick.account, 'trae');
+  assert.equal(fresh.balance.admission.highPriority, true);
   for (const expired of [false, true]) {
-    const lane = { state: 'queued', position: 421, drainPerMin: 0, t: now - 30 * min - Number(expired) };
-    const r = run(['implement'], { models: [SOL], daily: day, loads: { [SOL]: load(59) }, queue: { lanes: { [SOL]: lane } } });
+    const r = run(['implement'], { ...options, queue: queue(421, 0, now - 30 * min - Number(expired)) });
     assert.equal(r.pick.account, expired ? 'trae' : 'ttadk');
     assert.equal(traeEta(r).stalled, !expired);
   }
-  const measured = run(['implement'], { models: [SOL], daily: day, loads: { [SOL]: load(59) },
-    queue: { lanes: { [SOL]: { t: now, position: 2, drainPerMin: 2, state: 'queued' } } } });
-  assert.equal(traeEta(measured).basis, 'queue');
-  assert.equal(traeEta(measured).startDelayMin, 1, 'measured positive waits remain visible');
-  const unknownDrain = run(['implement'], { models: [SOL], daily: day, loads: { [SOL]: load(59) },
-    queue: { lanes: { [SOL]: { t: now, position: 421, drainPerMin: null, state: 'queued' } } } });
-  assert.equal(unknownDrain.pick.account, 'ttadk');
-  assert.deepEqual(wait(unknownDrain), [null, 'unknown', 'UNKNOWN']);
-  assert.match(unknownDrain.why.join('\n'), /queue observed, gpt-6.1-sol load 59%/);
 
-  // Walk diagnostics in tier order; same-model TTADK wins after TRAE readiness, catalog, pause or exclusion misses.
-  assert.deepEqual(run(['implement']).balance.candidates.map((c) => c.model), [SOL, SOL56, TERRA, FLASH]);
-  const fresh = { [SOL]: bucket(.99), [ASTRA]: bucket(.6), [SOL56]: bucket(.94) };
-  assert.equal(run(['implement'], { daily: fresh }).pick.model, SOL);
-  assert.equal(run(['implement'], { loads: { [SOL]: load(61), [SOL56]: load(35) }, daily: fresh }).pick.model, SOL);
-  assert.equal(run(['implement'], { daily: { ...fresh, [SOL]: bucket(.149) } }).pick.model, SOL);
-  assert.equal(run(['implement'], { daily: { ...fresh, [SOL]: bucket(.15) } }).pick.model, SOL);
-  assert.equal(run(['implement'], { daily: { ...fresh, [SOL]: bucket(.99, now, now) } }).pick.model, SOL);
-  assert.equal(run(['implement'], { daily: { ...fresh, [SOL]: bucket(.99, now, now + h) }, sampledAt: now - 30 * min }).pick.model, SOL);
-  const stale = run(['implement'], { daily: fresh, sampledAt: now - 30 * min - 1 });
-  assert.equal(stale.pick.account, 'ttadk'); assert.ok(stale.balance.candidates.every((c) => !c.reserveOK));
-  assert.ok(stale.balance.candidates[0].reasons.some((s) => /stale/.test(s)));
-  assert.equal(run(['implement', '--exclude-model', SOL56]).pick.model, SOL);
-  assert.equal(run(['implement', '--exclude-model', `${SOL56},${TERRA}`]).pick.model, SOL);
-  assert.equal(run(['implement'], { models: ids.filter((id) => id !== SOL56) }).pick.model, SOL);
+  // A paused or excluded model cannot be restored by favorable telemetry.
   const paused = path.join(tmp, 'paused'); fs.mkdirSync(paused);
-  noteFailure(paused, `-32600: model \`${SOL56}\` is unavailable because its metadata could not be resolved`, now, SOL56);
-  const pausePick = run(['implement'], { traeHome: paused });
-  assert.equal(pausePick.pick.model, SOL); assert.ok(pausePick.balance.candidates[1].reasons.includes('model paused'));
-  assert.equal(run(['lookup'], { daily: fresh }).pick.model, SOL);
-  assert.equal(run(['lookup'], { daily: { ...fresh, [TERRA]: bucket(.75) } }).pick.model, SOL);
-  assert.equal(run(['lookup', '--exclude-model', TERRA]).pick.model, SOL);
-  assert.equal(run(['lookup', '--exclude-model', `${TERRA},${GPT55}`]).pick.model, SOL);
-  assert.equal(run(['lookup'], { daily: { ...fresh, [TERRA]: bucket(.14) } }).pick.model, SOL);
-  assert.equal(run(['lookup'], { models: [SOL, ASTRA], daily: fresh }).pick.account, 'trae');
-  const noHard = run(['implement-hard'], { daily: { ...fresh, [SOL]: bucket(0), [ASTRA]: bucket(.14) } });
-  assert.equal(noHard.pick.account, 'trae'); assert.deepEqual(noHard.balance.candidates.map((c) => c.model), [ASTRA]);
-  assert.match(noHard.why.join('\n'), /Astra load not published; units 86\/100/);
-  const countRetry=run(['implement','--failures','1']);
-  assert.equal(countRetry.blocked,false,'count-only retry uses the first-rung assumption');
-  assert.ok(countRetry.pick.company&&countRetry.pick.command);
-  assert.match(countRetry.why.join('\n'),/assumed first category ladder rung/);
-
-  // Burn projection alone never steps down the quality ladder; unknown TRAE readiness keeps TTADK Sol.
-  for (const category of ['implement', 'analysis', 'review', 'research', 'docs', 'lookup', 'extract', 'draft']) {
-    const r = run([category]); assert.equal(r.pick.account, 'ttadk', category);
-    assert.equal(r.balance.selected, false, 'projection does not establish free capacity'); assert.ok(!r.needsUserOK.some((s) => /^personal quota:/.test(s)));
-    const lasts = run([category], { projected: false });
-    assert.equal(lasts.pick.account, 'ttadk', category);
-    if (lasts.pick.account === 'ttadk') assert.match(lasts.why.join('\n'), /stays on TTADK:.*no demonstrated immediate uncongested TRAE lane/);
+  noteFailure(paused, `-32600: model \`${SOL}\` is unavailable because its metadata could not be resolved`, now, SOL);
+  const pausePick = run(['implement'], { ...options, traeHome: paused });
+  assert.equal(pausePick.pick.account, 'ttadk');
+  assert.ok(pausePick.balance.candidates[0].reasons.includes('model paused'));
+  assert.equal(run(['implement', '--exclude-account', 'trae'], options).pick.account, 'ttadk');
+  const next = run(['implement', '--exclude-model', SOL]);
+  assert.deepEqual([next.pick.account, next.pick.model], ['trae', SOL56]);
+  for (const args of [['computer-use','--apps','com.example.calc'], ['implement-hard', '--security']]) {
+    assert.equal(run(args).pick.account, 'ttadk', args.join(' '));
   }
-  assert.equal(run(['analysis', '--impact', 'throwaway'], { projected: false }).pick.account, 'ttadk');
-  assert.equal(run(['analysis'], { projected: false, daily: { ...fresh, [SOL]: bucket(.99, now, now + 5 * h) } }).pick.account, 'trae');
-  for (const category of ['implement-hard', 'debug', 'science', 'design', 'review-high']) assert.equal(run([category]).pick.model, category === 'review-high' ? SOL : ASTRA);
-  for (const args of [['browser','--browser-origins','https://example.com'], ['ui-browser','--browser-origins','http://127.0.0.1:3000'], ['computer-use','--apps','com.example.calc'], ['build-run'], ['image-read'],
-    ['implement', '--device-lease'], ['implement', '--shared-lock'], ['implement-hard', '--security']]) {
-    const r=run(args);
-    if(args.includes('--device-lease')) assert.equal(r.blocked,true);
-    else assert.equal(r.pick.account, 'ttadk', args.join(' '));
-  }
-  assert.equal(run(['implement', '--security']).pick.model, SOL);
-  assert.equal(run(['implement', '--exclude-account', 'trae']).pick.account, 'ttadk');
-  const fallback = run(['implement'], { company: false, queue: { gpt: { t: now, position: 5000 } } });
-  assert.equal(fallback.pick.account, 'trae'); assert.equal(fallback.pick.model, SOL56,'depleted Sol has no model-specific short-start measurement');
+  assert.equal(run(['implement', '--device-lease']).blocked, true);
   assert.equal(run(['implement'], { traeHealthy: false }).pick.account, 'ttadk');
+  const countRetry = run(['implement','--failures','1']);
+  assert.equal(countRetry.blocked, false);
+  assert.ok(countRetry.pick.company && countRetry.pick.command);
+  assert.match(countRetry.why.join('\n'), /assumed first category ladder rung/);
 
-  const readyQueue = { gpt: { t: now, state: 'ready', position: 0 }, lanes: { [SOL]: { t: now, state: 'ready', position: 0, lowStart:{t:now,minutes:0} } } };
-  const readySol = run(['implement'], { queue: readyQueue });
-  assert.deepEqual([readySol.pick.account, readySol.pick.model], ['trae', SOL]);
-  assert.equal(readySol.balance.freeNow, true, 'fresh direct load plus ready state qualifies depleted Sol');
-  for (const excluded of [SOL56, `${SOL56},${TERRA}`, SOL]) {
-    const pick = run(['implement', '--exclude-model', excluded], { queue: readyQueue });
-    assert.ok(!excluded.split(',').includes(pick.pick.model), 'exclusion safety survives quality-first routing');
-  }
   // Burn crosses the reset boundary only with sufficient recent observations in the same quota period.
   const usage = { used: 330e6, limit: 500e6, resetsAt: now + 18 * h }, account = { name: 'ttadk', usage };
   const sample = (t, used, extra = {}) => ({ t, ttadk: { name: 'ttadk', ...usage, used, ...extra } });
@@ -203,13 +141,13 @@ try {
   assert.equal(ttadkBurn([sample(now - h, 340e6)], account, now, now), null);
   assert.equal(ttadkBurn([sample(now - h, 220e6, { resetsAt: now + h })], account, now, now), null);
   assert.equal(ttadkBurn([sample(now - h, 220e6)], account, now - 31 * min, now), null);
-  assert.equal(balanceFactors({ ttadk: account, model: SOL, trae: { quota: { sampledAt: now, daily: fresh }, load: { [SOL]: load(35) } },
+  assert.equal(balanceFactors({ ttadk: account, model: SOL, trae: { quota: { sampledAt: now, daily: day }, load: { [SOL]: load(35) } },
     category: 'implement', stakes: 'normal', now }).eligible, false);
 
   // Replay reconstructed historical observations under current quality and readiness policy.
-  // Missing per-model readiness cannot establish a free normal lane. Hard Astra can
-  // use its own fresh units; review content and capability filters still apply.
-  const stayed = new Set([18, 20, 21, 22, 25, 26, 27, 28, 30, 33, 34, 35, 37, 39, 40, 42, 43, 48, 50, 51, 53, 55, 56, 59]);
+  // These observations mostly lack measurements that would skip TRAE.
+  // The review on row 48 retains TTADK.
+  const ttadkRows = new Set([48]);
   const before = { ttadk: 0, trae: 0, main: 0 }, after = { ...before }, replay = { ttadk: 0, trae: 0 };
   let changed = 0;
   const solReset = Date.parse('2026-11-13T22:00:00Z');
@@ -229,15 +167,15 @@ try {
     const r = run(args, { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
       loads, ttShare: b.ttadkRemainingShare, burn: b.burn, projected: b.burn?.beforeReset === true,
       queue: b.queue ? { [b.family]: b.queue } : {} });
-    const expected = stayed.has(row.row) ? 'ttadk' : 'trae';
+    const expected = ttadkRows.has(row.row) ? 'ttadk' : 'trae';
     assert.equal(r.pick.account, expected, `evidence row ${row.row}`);
     replay[r.pick.account]++; after[r.pick.account]++;
     if (r.pick.account !== row.account) changed++;
     if (r.pick.account === 'trae') assert.ok(!daily[r.pick.model]?.depleted || r.balance.freeNow || r.queuePatienceMin !== null, `row ${row.row} must prove free capacity or bound queue patience`);
   }
   assert.deepEqual(before, { ttadk: 49, trae: 11, main: 2 });
-  assert.deepEqual(replay, { ttadk: 24, trae: 15 });
-  assert.deepEqual(after, { ttadk: 36, trae: 24, main: 2 }); assert.equal(changed, 13);
+  assert.deepEqual(replay, { ttadk: 1, trae: 38 });
+  assert.deepEqual(after, { ttadk: 13, trae: 47, main: 2 }); assert.equal(changed, 36);
   console.log(`PASS reconstructed evidence: 39 replayed rows -> ${replay.ttadk} TTADK / ${replay.trae} TRAE; 23 rows without snapshots retained; total ${after.ttadk} TTADK / ${after.trae} TRAE / ${after.main} personal; ${changed} transfers`);
-  console.log('PASS queue independence, load fallback, tier walking, projection split, reserve/freshness, tool exclusions, rejection logs and burn boundaries');
+  console.log('PASS queue and load thresholds, tier walking, quota freshness, tool scope, rejection logs and burn boundaries');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

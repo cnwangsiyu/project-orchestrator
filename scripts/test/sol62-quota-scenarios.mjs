@@ -56,14 +56,17 @@ try {
   assert.equal(result.plan.primary.candidate.accountId, 'trae');
   assert.equal(result.plan.primary.candidate.modelId, SOL);
   assert.equal(result.plan.primary.candidate.effort, 'high');
-  // Depletion without direct readiness is not demonstrated immediate capacity.
-  const unavailable = fixture({ telemetry: {} });
+  // Unknown queue time is eligible at low priority. Explicit over-threshold load skips the lane.
+  const unknown = fixture({ telemetry: {} });
+  assert.equal(unknown.plan.primary.candidate.modelId, SOL);
+  assert.equal(unknown.plan.primary.estimate.confidence, 'UNKNOWN');
+  const unavailable = fixture({ telemetry: {}, load: 121 });
   assert.equal(unavailable.plan.primary.candidate.accountId, 'ttadk');
   const explanation = renderPlan(unavailable.plan, unavailable).why.join('\n');
-  assert.match(explanation, /stays on TTADK: gpt-6\.2-sol: no demonstrated immediate uncongested TRAE lane/);
+  assert.match(explanation, /TRAE gpt-6\.2-sol admission: high-priority no; load 121%.*skipped/);
   assert.doesNotMatch(explanation, /no qualified same-model TRAE lane/);
   assert.equal(fixture({ telemetry: { t: now, state: 'queued', position: 500, drainPerMin: 1 } }).plan.primary.candidate.accountId, 'ttadk');
-  assert.equal(fixture({ load: 65 }).plan.primary.candidate.accountId, 'ttadk');
+  assert.equal(fixture({ load: 120 }).plan.primary.candidate.accountId, 'trae');
   // An alias must also recover fresh priority capacity from an older cache.
   result = fixture({ daily: { gpt_6_2: explicit }, telemetry: {} });
   assert.equal(result.plan.primary.candidate.accountId, 'trae');

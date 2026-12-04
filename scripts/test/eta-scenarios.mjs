@@ -11,14 +11,16 @@ import { createQueueRecorder, readLaneState } from '../lib/company-load.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'eta-acceptance-'));
-const now = Date.now(), min = 60000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra';
+const now = Date.parse('2026-12-04T05:30:00Z'), min = 60000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra';
 const home = path.join(tmp, 'fixture-home'); fs.mkdirSync(home);
 const traeHome = path.join(tmp, 'trae'); fs.mkdirSync(traeHome);
 const cache = path.join(tmp, 'quota.json'), outcomes = path.join(tmp, 'outcomes.jsonl');
+const clock = path.join(tmp, 'review-clock.mjs');
+fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
 const profiles = path.join(tmp, 'profiles.json'); fs.writeFileSync(profiles, '{}');
 const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
 for (const cli of ['codex', 'claude']) fs.writeFileSync(path.join(bin, cli), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', {mode:0o755});
-const env = {...process.env, HOME:home, PATH:`${bin}:${process.env.PATH}`, CODEX_ACCOUNTS:profiles,
+const env = {HOME:home, RULES_SHARED:tmp, RES_DIR:path.join(tmp,'res'), PATH:`${bin}:${process.env.PATH}`, CODEX_ACCOUNTS:profiles,
   QUOTA_CACHE:cache, ROUTE_NOW:String(now), ROUTE_LOG:'0', ROUTE_LOG_FILE:outcomes, QUOTA_LOG:'0', QUOTA_LOG_FILE:path.join(tmp,'no-quota-history'),
   TRAE_PROBE:'0', ROUTE_RR:path.join(tmp,'rotation')};
 const bucket = (depleted=true) => ({depleted, used:depleted?80:1, limit:80, remaining:depleted?0:79, resetsAt:now+360*min});
@@ -41,7 +43,7 @@ const route = ({lanes={}, familyQueue={}, resetMin=540, ttAvailable=false, daily
   return JSON.parse(raw);
 };
 try {
-  let r = route();
+  let r = route({lanes:{[ASTRA]:lane(500,0.5)}});
   assert.equal(r.pick.model,SOL); assert.equal(r.deferred,null); assert.equal(r.queuePatienceMin,30);
   assert.match(r.pick.command,/--queue-patience-min/); assert.match(r.queueAlt,/--failures 0.*--exclude-lane/);
   assert.equal(r.queueAlternative.routeArgs.includes('--fresh'),false);
@@ -58,8 +60,8 @@ try {
     lanes:{[SOL]:lane(null,null,{state:'ready',lastProgressAt:now,itemsPerMin:2}),[ASTRA]:lane(537,0.7)}});
   assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').basis,'unknown',
     'Astra family queue cannot hide fresh Sol progress');
-  r = route({ttAvailable:true,lanes:{[SOL]:lane(null,null,{state:'ready',lastProgressAt:now})}});
-  assert.equal(r.pick.account,'ttadk','free TTADK Astra precedes free TRAE Sol in the hard ladder');
+  r = route({ttAvailable:true,lanes:{[SOL]:lane(11,1),[ASTRA]:lane(11,1)}});
+  assert.equal(r.pick.account,'ttadk','ready TTADK Sol wins when both TRAE queues exceed ten minutes');
   r = route({ttAvailable:true,lanes:{[SOL]:lane(500,0.5),[ASTRA]:lane(500,0.5)}});
   assert.equal(r.pick.account,'ttadk','available TTADK beats measured queued lanes');
   r = route({lanes:{[SOL]:lane(10,1),[ASTRA]:lane(20,20)},resetMin:100});
@@ -71,7 +73,7 @@ try {
   assert.equal(r.kind,'launch');assert.ok(r.pick.command);
   const stale = {[SOL]:lane(500,0.5,{t:now-31*min}),[ASTRA]:lane(500,0.5,{t:now+min})};
   r = route({lanes:stale,resetMin:40});
-  assert.equal(r.pick.model,SOL); assert.equal(r.deferred,null,'stale/future lanes cannot force a scheduled wait');
+  assert.equal(r.pick.model,ASTRA); assert.equal(r.deferred,null,'stale/future lanes cannot force a scheduled wait');
   // Fresh stuck telemetry is positive evidence, even at a queue position below 300.
   const stuck=lane(181,0,{state:'waiting',lastProgressAt:null});
   r=route({lanes:{[ASTRA]:stuck,[SOL]:lane(null,null,{state:'ready',lastProgressAt:now})}});
@@ -83,7 +85,7 @@ try {
   r=route({ttAvailable:true,lanes:{[SOL]:stuck,[ASTRA]:stuck}});
   assert.equal(r.pick.account,'ttadk','ready company capacity beats every stalled lane');
   r=route({daily:{},lanes:{[SOL]:stuck,[ASTRA]:stuck},resetMin:40});
-  assert.equal(r.kind,'blocked');assert.equal(r.deferUntil,null,'ready personal proposal requires a decision before a company reset wait');
+  assert.equal(r.kind,'defer');assert.equal(r.deferUntil,now+40*min,'without a qualified ready lane, wait for the company reset');
   r=route({daily:{},lanes:{[ASTRA]:stuck},args:['debug','--failures','1','--actual',`codex:${ASTRA}:high@trae`]});
   assert.equal(r.kind,'defer');assert.equal(r.plan.reason.code,'ETA_STALLED');assert.equal(r.pick,null,'no downgrade or optimistic launch when the only floor-safe lane is stalled');
   r=route({lanes:{[ASTRA]:{...stuck,t:now-31*min}}});
@@ -107,7 +109,7 @@ try {
   assert.equal(r.pick.model,'gpt-5.6-terra'); assert.equal(r.deferred,null,'the qualified light ladder remains unchanged');
   r = route({lanes:slow,resetMin:600}); assert.equal(r.pick.account,'trae');assert.equal(r.deferUntil,null);
   r = route({args:['implement'], ttAvailable:true, daily:{[SOL]:bucket(),[ASTRA]:bucket(),'gpt-5.6-sol':bucket(false)},
-    lanes:{'gpt-5.6-sol':lane(500,0.5)}});
+    lanes:{[SOL]:lane(11,1),'gpt-5.6-sol':lane(500,0.5)}});
   assert.deepEqual([r.pick.account,r.pick.model],['ttadk',SOL],'free same-model TTADK keeps quality before queued TRAE alternatives');
   r = route({args:['implement','--failures','1','--actual',`codex:${SOL}:high@trae`]});
   assert.equal(r.deferred,null,'retry dispatches are not held for reset');
@@ -127,7 +129,7 @@ try {
     {kind:'outcome',t:now+1,project:'eta',name:'c',correction:true,minutes:13}];
   assert.equal(workMinutes('implement-hard','hard',history,'high'),90,'different efforts do not mix');
   r = route({history}); assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').workMin,9);
-  const review = JSON.parse(execFileSync(process.execPath,[path.join(scripts,'review-data.mjs'),'--json'],{env,encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  const review = JSON.parse(execFileSync(process.execPath,['--import',clock,path.join(scripts,'review-data.mjs'),'--json'],{env,encoding:'utf8',stdio:['ignore','pipe','pipe']}));
   assert.deepEqual(review.routing.eta.constants.workMin,ETA.workMin);
   assert.deepEqual(review.routing.eta.constants.requests,ETA.requests);
   assert.deepEqual(review.routing.eta.byCategoryEffort['implement-hard:xhigh'],{samples:3,medianMinutes:9,usable:true});

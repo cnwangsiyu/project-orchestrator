@@ -62,9 +62,12 @@ try {
         raw.lanes.push({...raw.lanes[1],id:`main:${modelId}`,modelId});
       }
       const plan = run(raw,task({taskId:record.name,category:record.category,impact:record.impact}));
-      assert.deepEqual([plan.primary.candidate.accountId,plan.primary.candidate.modelId,plan.primary.candidate.effort],
-        ['main',record.readyMainModels[0],record.effort],record.name);
-      assert.ok(plan.trace.candidates.filter(r=>r.candidate.accountId==='trae').every(r=>rejected(r).includes('DAY_QUOTA_EXHAUSTED')),record.name);
+      const waiting = record.familyQueue.state === 'waiting';
+      assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId, plan.primary.candidate.effort],
+        waiting ? ['main', record.readyMainModels[0], record.effort] : ['trae', record.model, record.effort], record.name);
+      const companyRows = plan.trace.candidates.filter(r => r.candidate.accountId === 'trae');
+      assert.ok(companyRows.length > 0);
+      assert.ok(companyRows.every(r => rejected(r).includes('DAY_QUOTA_EXHAUSTED') === waiting), record.name);
     }
     const timed = fixture([latest]);
     timed.etaHistory = ['trae','main'].flatMap(accountId=>[1,2,3].map(i=>({attemptId:`${accountId}-${i}`,accountId,modelId:latest,
@@ -72,7 +75,7 @@ try {
     assert.equal(run(timed).primary.candidate.accountId,'main');
     timed.etaHistory.filter(r=>r.accountId==='trae').forEach(r=>r.minutes=8);
     assert.equal(run(timed).primary.candidate.accountId,'trae');
-    // Replay the two original route-log inputs, before the manual account exclusions.
+    // Repeat the two route-log shapes with over-threshold low-priority load so the personal overflow path is exercised.
     const terra = 'gpt-5.6-terra', astra = 'gpt-6-astra';
     for (const [name, project, category, impact, at, expected] of [
       ['R-res-place', 'orchestrator', 'implement-hard', 'service', 1795508010853, ['main', 'gpt-6.2-astra', 'xhigh']],
@@ -83,7 +86,7 @@ try {
       for (const id of [latest, previous, astra, 'gpt-5.6-sol']) {
         exhaust(raw, id);
         Object.assign(raw.lanes.find(l => l.accountId === 'trae' && l.modelId === id),
-          { position: null, drainPerMin: null, queueState: null, loadPercent: null });
+          { position: null, drainPerMin: null, queueState: null, loadPercent: 121 });
       }
       const main = raw.accounts.find(a => a.id === 'main');
       main.budget.weekly.used = 68;
@@ -105,7 +108,8 @@ try {
         const predecessor = structuredClone(raw);
         const q = predecessor.accounts[0].quota.find(q => q.bucketId === previous);
         Object.assign(q.usage,{used:1,remaining:79,depleted:false});
-        predecessor.lanes.find(l => l.accountId === 'trae' && l.modelId === previous).mode='priority';
+        const previousLane = predecessor.lanes.find(l => l.accountId === 'trae' && l.modelId === previous);
+        Object.assign(previousLane, { mode: 'priority', queueState: 'queued', position: 11, drainPerMin: 1 });
         assert.equal(run(predecessor,spec).primary.candidate.accountId,'main','ready main takes precedence over the measured Terra downgrade');
         predecessor.accounts.find(a => a.id === 'main').transport = false;
         assert.equal(run(predecessor,spec).primary.candidate.modelId,terra,'measured ready Terra precedes an unmeasured previous release when main is unavailable');
@@ -130,15 +134,15 @@ try {
       assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId], ['trae', latest], condition);
     }
     for (const [label, telemetry, expected] of [
-      ['ready without submit evidence', { position: 0, queueState: 'ready' }, previous],
+      ['ready without submit evidence', { position: 0, queueState: 'ready' }, latest],
       ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, latest],
       ['own waiter', { lowStart: 1, ownWaiting: true }, previous],
       ['unmeasured family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
-      ['at threshold', { position: 10, drainPerMin: 2, lowQueue:{position:10,drainPerMin:2} }, latest],
-      ['over threshold', { position: 11, drainPerMin: 2 }, previous],
+      ['at threshold', { position: 10, drainPerMin: 1, lowQueue:{position:10,drainPerMin:1} }, latest],
+      ['over threshold', { position: 11, drainPerMin: 1, lowQueue: { position: 11, drainPerMin: 1 } }, previous],
       ['flat', { position: 301, drainPerMin: 0 }, previous],
-      ['unmeasured', { position: null, queueState: null }, previous],
-      ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, previous],
+      ['unmeasured', { position: null, queueState: null }, latest],
+      ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, latest],
     ]) {
       const raw = exhaust(fixture());
       Object.assign(raw.lanes[0], telemetry);
@@ -150,7 +154,7 @@ try {
       if (quota === 'unknown') raw.accounts[0].quota = [];
       Object.assign(raw.lanes[0], { mode:'low-priority', position:null, queueState:null, readyAt:null, drainPerMin:null });
       const plan = run(raw);
-      assert.equal(plan.primary.candidate.accountId, 'main', quota);
+      assert.equal(plan.primary.candidate.accountId, 'trae', quota);
       assert.ok(!rejected(rowFor(plan, 'trae', latest)).includes('DAY_QUOTA_EXHAUSTED'), quota);
     }
     let p = run(fixture());
@@ -164,11 +168,11 @@ try {
     assert.ok(rowFor(p, 'b', latest));
     const view = cli(raw);
     assert.equal(view.kind, 'launch'); assert.equal(view.pick.model, previous); assert.equal(view.pick.effort, 'xhigh');
-    assert.ok(view.why.some(s => s.includes(`${latest} day quota exhausted until`) && s.includes(`using previous release ${previous}`)));
+    assert.ok(view.why.some(s => s.includes(`${latest} queue stalled`) && s.includes(`using previous release ${previous}`)));
     for (const change of [
       r => r.health.push({ accountId: 'trae', modelId: latest, restricted: true }),
       r => r.health.push({ accountId: 'trae', modelId: latest, restricted: false, recovery: 'awaiting-probe' }),
-      r => Object.assign(r.lanes[0], { mode: 'low-priority' }),
+      r => Object.assign(r.lanes[0], { mode: 'low-priority', loadPercent: 121 }),
       r => Object.assign(r.lanes[0], { queueState: 'waiting', position: 55, drainPerMin: 0, readyAt: null }),
       r => Object.assign(r.lanes[0], { queueState: 'queued', position: 55, drainPerMin: 1, readyAt: null }),
     ]) { const r = fixture(); change(r); assert.equal(run(r).primary.candidate.modelId, previous); }
