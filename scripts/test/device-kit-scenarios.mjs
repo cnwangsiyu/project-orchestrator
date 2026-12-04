@@ -308,6 +308,7 @@ else if (tool === 'xcrun') {
     if (!s.androidPID) process.exit(1);
     out(s.androidPID);
   } else if (words[0] === 'am') {
+    if (words[1] === 'start' && s.screenSleepsOnLaunch) { s.awake = false; save(); }
     if (words[1] === 'start' && s.androidLaunch) {
       out(s.androidLaunch.stdout ?? '');
       if (s.androidLaunch.stderr) console.error(s.androidLaunch.stderr);
@@ -339,9 +340,10 @@ else if (tool === 'xcrun') {
       s.dialog = s.confirmReadback ?? '';
     } else error('unexpected dialog tap');
     save();
-  } else if (words[0] === 'input') { s.awake = true; save(); }
-  else if (words[0] === 'wm') { s.locked = false; save(); }
-  else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
+  } else if (words[0] === 'input') { if (!s.wakeNoEffect) { s.awake = true; save(); } }
+  else if (words[0] === 'wm') { if (!s.dismissNoEffect && !s.androidSecure) { s.locked = false; save(); } }
+  else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing') +
+    (s.androidDisplay ? '\nDisplay Power: state=' + s.androidDisplay : ''));
   else if (words[1] === 'window' && !words[2]) {
     if (s.launchWindow) { out(s.launchWindow); process.exit(0); }
     const wrongFocus = s.dialogWrongFocus || s.background || s.dialog === 'confirm-pending' && s.confirmWrongFocus;
@@ -354,7 +356,8 @@ else if (tool === 'xcrun') {
           (s.dialogFocusBare ? '' : '/.FixtureActivity') + '}') +
       '\n  mFocusedApp=' + (focus === 'splash-gap' || !s.focusedApp ? 'null' : 'ActivityRecord{f01 u0 ' + s.focusedApp + '/.FixtureActivity t1}'));
   } else if (words[1] === 'window' && words[2] === 'displays') out(s.launchWindowDisplays ?? '');
-  else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
+  else if (words[1] === 'window') out('  KeyguardServiceDelegate\n    showing=' + s.locked +
+    (s.lockSecurityUnknown ? '' : '\n    secure=' + Boolean(s.androidSecure)) + '\n    currentUser=' + (s.androidKeyguardUser ?? 0));
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') {
     if (s.androidForegroundError) error('fixture foreground readback failed');
@@ -445,6 +448,71 @@ else if (tool === 'xcrun') {
   assert.equal(launched.foreground, true);
   const isAndroidStart = row => row.tool === 'adb' && row.args[3]?.startsWith("'am' 'start'");
   const isAndroidForeground = row => row.tool === 'adb' && row.args[3] === "'dumpsys' 'activity' 'activities'";
+  const wakeKey = row => row.tool === 'adb' && row.args[3] === "'input' 'keyevent' 'KEYCODE_WAKEUP'";
+  const dismissKeyguard = row => row.tool === 'adb' && row.args[3] === "'wm' 'dismiss-keyguard'";
+  const androidCapture = row => row.tool === 'adb' && row.args.slice(2).join(' ') === 'exec-out screencap -p';
+  const beforeWake = calls().length;
+  update({ awake: false, locked: false });
+  const fromSleep = pass('launch', 's21', ...app);
+  assert.equal(fromSleep.screenReadiness.before.screen, 'off-or-dozing');
+  assert.deepEqual(fromSleep.screenReadiness.actions, ['KEYCODE_WAKEUP']);
+  assert.equal(fromSleep.screenAfterLaunch.screen, 'on');
+  const wakeCalls = calls().slice(beforeWake);
+  assert.ok(wakeCalls.findIndex(wakeKey) >= 0 && wakeCalls.findIndex(wakeKey) < wakeCalls.findIndex(isAndroidStart));
+
+  update({ awake: false, locked: true });
+  const beforeInsecure = calls().length;
+  const fromInsecure = pass('screenshot', 's21', '--out', path.join(dir, 'insecure-after-wake.png'));
+  assert.equal(fromInsecure.screenReadiness.before.secure, false);
+  assert.deepEqual(fromInsecure.screenReadiness.actions, ['KEYCODE_WAKEUP', 'dismiss-keyguard']);
+  assert.equal(fromInsecure.screenBeforeScreenshot.locked, false);
+  const insecureCalls = calls().slice(beforeInsecure);
+  const wakeIndex = insecureCalls.findIndex(wakeKey), dismissIndex = insecureCalls.findIndex(dismissKeyguard);
+  assert.ok(wakeIndex >= 0 && wakeIndex < dismissIndex && dismissIndex < insecureCalls.findIndex(androidCapture));
+  assert.ok(insecureCalls.slice(wakeIndex + 1, dismissIndex).some(row => row.args[3] === "'dumpsys' 'window' 'policy'"));
+
+  update({ awake: true, locked: true, androidSecure: true });
+  const beforeSecure = calls().length;
+  const secureLaunch = JSON.parse(blocked('SCREEN_LOCKED_SECURE', 'launch', 's21', ...app).stdout).details;
+  assert.equal(secureLaunch.screenReadiness.after.secure, true);
+  assert.deepEqual(secureLaunch.screenReadiness.actions, []);
+  const secureShot = path.join(dir, 'secure-no-capture.png');
+  blocked('SCREEN_LOCKED_SECURE', 'screenshot', 's21', '--out', secureShot);
+  assert.equal(fs.existsSync(secureShot), false);
+  assert.ok(!calls().slice(beforeSecure).some(row => [isAndroidStart, androidCapture, dismissKeyguard, wakeKey].some(test => test(row))));
+
+  update({ androidSecure: false, lockSecurityUnknown: true });
+  const beforeUnknownLock = calls().length;
+  blocked('SCREEN_LOCK_UNVERIFIED', 'launch', 's21', ...app);
+  assert.ok(!calls().slice(beforeUnknownLock).some(row => dismissKeyguard(row) || isAndroidStart(row)));
+
+  update({ androidKeyguardUser: 10, lockSecurityUnknown: false });
+  const beforeOtherUser = calls().length;
+  blocked('SCREEN_LOCKED', 'launch', 's21', ...app);
+  assert.ok(!calls().slice(beforeOtherUser).some(row => dismissKeyguard(row) || isAndroidStart(row)));
+
+  update({ androidKeyguardUser: 0, dismissNoEffect: true });
+  const stuckKeyguard = JSON.parse(blocked('SCREEN_LOCKED', 'launch', 's21', ...app).stdout).details;
+  assert.deepEqual(stuckKeyguard.screenReadiness.actions, ['dismiss-keyguard']);
+  assert.equal(stuckKeyguard.screenReadiness.after.locked, true);
+
+  update({ awake: false, locked: false, dismissNoEffect: false, wakeNoEffect: true });
+  const beforeNoWake = calls().length;
+  const noWake = JSON.parse(blocked('SCREEN_OFF', 'launch', 's21', ...app).stdout).details;
+  assert.deepEqual(noWake.screenReadiness.actions, ['KEYCODE_WAKEUP']);
+  assert.equal(noWake.screenReadiness.after.screen, 'off-or-dozing');
+  assert.ok(!calls().slice(beforeNoWake).some(isAndroidStart));
+
+  update({ awake: true, wakeNoEffect: false, screenSleepsOnLaunch: true, nullFocus: true, androidForegroundUnknown: true });
+  const beforeSleepAfterStart = calls().length;
+  const screenOff = JSON.parse(blocked('SCREEN_OFF', 'launch', 's21', ...app).stdout).details;
+  assert.equal(screenOff.screenAfterLaunch.screen, 'off-or-dozing');
+  assert.deepEqual(screenOff.focus, { mCurrentFocus: null, mFocusedApp: null, topResumedActivity: null });
+  assert.deepEqual(screenOff.screenshot, { status: 'UNVERIFIED', reason: 'SCREEN_OFF' });
+  assert.ok(calls().slice(beforeSleepAfterStart).some(isAndroidStart));
+  assert.ok(!calls().slice(beforeSleepAfterStart).some(row => wakeKey(row) || androidCapture(row)));
+  update({ awake: true, screenSleepsOnLaunch: false, nullFocus: false, androidForegroundUnknown: false });
+
   const current = (owner, user = 0) => `mCurrentFocus=Window{f00 u${user} ${owner}/.FixtureActivity}`;
   const resumed = owner => `ResumedActivity: ActivityRecord{f01 u0 ${owner}/.FixtureActivity t1}`;
   const focusApp = `mFocusedApp=ActivityRecord{f02 u0 ${bundle}/.FixtureActivity t1}`;
@@ -1387,6 +1455,11 @@ else if (tool === 'xcrun') {
   assert.equal(diagnose({ stdout: Buffer.from(genericDenial), stderr: Buffer.alloc(0) }), 'COREDEVICE_10002');
   assert.equal(diagnose({ stdout: Buffer.from(genericDenial), stderr: Buffer.from('Unable to Verify App') }), 'VERIFY_APP');
   assert.deepEqual(androidScreen('mWakefulness=Awake', 'no keyguard output'), { screen: 'on', locked: 'UNVERIFIED' });
+  assert.deepEqual(androidScreen('mWakefulness=Awake\nDisplay Power: state=DOZE_SUSPEND',
+    '  KeyguardServiceDelegate\n    showing=true\n    secure=true\n    currentUser=0\n  Other section\n    secure=false',
+    { keyguardDetails: true }), { screen: 'off-or-dozing', locked: true, secure: true, keyguardUser: 0 });
+  assert.equal(androidScreen('Display Power: state=ON', 'mShowingLockscreen=false').screen, 'on');
+  assert.equal(androidScreen('Display Power: state=ON', '  Other section\n    secure=false', { keyguardDetails: true }).secure, 'UNVERIFIED');
   assert.ok(!calls().some(row => row.args.some(arg => /\b(?:uninstall|pm clear)\b/.test(arg))));
   console.log('device-kit lease, native transports, safety and evidence scenarios passed');
 } finally {

@@ -227,12 +227,29 @@ export function androidLauncherComponent(output, bundle) {
 const numeric = value => /^[0-9]+$/.test(String(value)) ? Number(value) : UNKNOWN;
 const binary = value => value === '0' ? false : value === '1' ? true : UNKNOWN;
 
-export function androidScreen(power, window) {
-  const wake = power.match(/^\s*mWakefulness=(Awake|Asleep|Dozing|Dreaming)\s*$/m)?.[1];
-  const lock = window.match(/^\s*(?:mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard)=(true|false)\s*$/m)?.[1]
-    ?? window.match(/^\s*(?:KeyguardServiceDelegate)?\s*.*?\bshowing=(true|false)\s*$/m)?.[1];
-  return { screen: wake === 'Awake' ? 'on' : wake ? 'off-or-dozing' : UNKNOWN,
-    locked: lock === 'true' ? true : lock === 'false' ? false : UNKNOWN };
+export function androidScreen(power, window, { keyguardDetails = false } = {}) {
+  const wake = power.match(/^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing|Dreaming)\b/m)?.[1];
+  const display = power.match(/^\s*Display Power:\s*state=(ON|OFF|DOZE|DOZE_SUSPEND|ON_SUSPEND)\s*$/m)?.[1];
+  const off = display && display !== 'ON' || wake && !['Awake', 'Dreaming'].includes(wake);
+  const screen = off ? 'off-or-dozing' : display === 'ON' || wake === 'Awake' ? 'on' : wake ? 'off-or-dozing' : UNKNOWN;
+  const lines = window.split(/\r?\n/);
+  const start = lines.findIndex(line => /^\s*KeyguardServiceDelegate:?\s*$/.test(line));
+  const delegate = [];
+  if (start >= 0) {
+    const indent = lines[start].match(/^\s*/)[0].length;
+    for (const line of lines.slice(start + 1)) {
+      if (line.trim() && line.match(/^\s*/)[0].length <= indent) break;
+      delegate.push(line);
+    }
+  }
+  const flag = (text, names) => [...text.matchAll(new RegExp(`^\\s*(?:${names})\\s*=\\s*(true|false)\\s*$`, 'gm'))]
+    .map(match => match[1] === 'true');
+  const resolve = flags => flags.includes(true) ? true : flags.includes(false) ? false : UNKNOWN;
+  const policy = delegate.join('\n');
+  const locked = resolve([...flag(window, 'mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard'), ...flag(policy, 'showing')]);
+  const secure = resolve([...flag(window, 'mKeyguardSecure'), ...flag(policy, 'secure')]);
+  const currentUser = policy.match(/^\s*currentUser=(-?\d+)\s*$/m)?.[1];
+  return { screen, locked, ...(keyguardDetails && { secure, ...(currentUser !== undefined && { keyguardUser: Number(currentUser) }) }) };
 }
 
 export function androidPackage(output) {
@@ -534,8 +551,9 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       });
   }
 
-  async function screen() {
-    if (!ios) return androidScreen(await shell(['dumpsys', 'power']), await shell(['dumpsys', 'window', 'policy']));
+  async function screen(options) {
+    if (!ios) return androidScreen(await shell(['dumpsys', 'power'], 'Android power state', { timeout: 2500 }),
+      await shell(['dumpsys', 'window', 'policy'], 'Android keyguard state', { timeout: 2500 }), options);
     try {
       const readback = await coreInfo('lockState');
       return { locked: typeof readback.passcodeRequired === 'boolean' ? readback.passcodeRequired : UNKNOWN,

@@ -648,8 +648,61 @@ function controller(id, profile, context, lease, checkLease, native) {
     return result.stdout.toString().trim();
   }
 
+  async function readAndroidScreen() {
+    try {
+      return await device.screen({ keyguardDetails: true });
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      return { screen: UNKNOWN, locked: UNKNOWN, secure: UNKNOWN, readback: error.kind ?? 'FAILED' };
+    }
+  }
+
+  function androidScreenIssue(state) {
+    if (state.locked === true && state.secure === true) {
+      return new DeviceError('SCREEN_LOCKED_SECURE', 'Android secure keyguard is showing; no unlock input was sent');
+    }
+    if (state.screen === 'off-or-dozing') return new DeviceError('SCREEN_OFF', 'Android display is off or dozing');
+    if (state.screen !== 'on') return new DeviceError('SCREEN_STATE_UNVERIFIED', 'Android display power could not be confirmed');
+    if (state.locked === true && state.secure === false) return new DeviceError('SCREEN_LOCKED', 'Android keyguard is still showing');
+    if (state.locked !== false) return new DeviceError('SCREEN_LOCK_UNVERIFIED', 'Android keyguard state or security could not be confirmed');
+    return null;
+  }
+
+  async function androidScreenReady() {
+    const before = await readAndroidScreen(), actions = [];
+    let state = before;
+    const receipt = () => ({ before, after: state, actions });
+    const send = async (args, label, condition) => {
+      actions.push(label);
+      try {
+        await device.shell(args, label, { operation: true, timeout: 2500 });
+      } catch (error) {
+        if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+        state = await readAndroidScreen();
+        const issue = androidScreenIssue(state);
+        fail(issue?.kind ?? error.kind ?? 'COMMAND_FAILED', issue?.message ?? `${label} failed`, { screenReadiness: receipt() });
+      }
+      for (let attempt = 0; attempt < 4; attempt++) {
+        state = await readAndroidScreen();
+        if (condition(state) || state.locked === true && state.secure === true) break;
+        if (attempt < 3) await delay(200);
+      }
+    };
+    if (state.screen === 'off-or-dozing' && !(state.locked === true && state.secure === true)) {
+      await send(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'KEYCODE_WAKEUP', next => next.screen === 'on');
+    }
+    if (state.screen === 'on' && state.locked === true && state.secure === false
+      && (state.keyguardUser === undefined || state.keyguardUser === 0)) {
+      await send(['wm', 'dismiss-keyguard'], 'dismiss-keyguard', next => next.locked === false);
+    }
+    const issue = androidScreenIssue(state);
+    if (issue) fail(issue.kind, issue.message, { screenReadiness: receipt() });
+    return receipt();
+  }
+
   async function launchAndroid(opts, app, env, args) {
     if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
+    const screenReadiness = await androidScreenReady();
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
     const interrupted = error => /^(?:LEASE|CANCELLED)/.test(error.kind ?? '');
     let failure, result, startAttempted = false;
@@ -681,20 +734,34 @@ function controller(id, profile, context, lease, checkLease, native) {
 
     const observation = await device.launchForeground(opts.bundle, { wait: !failure });
     const { foreground, focus, foregroundReadback } = observation;
-    const details = { ...result?.failureDetails(), ...observation };
+    const nullFocus = !focus.mCurrentFocus && !focus.mFocusedApp && !focus.topResumedActivity;
+    const screenAfterLaunch = startAttempted ? await readAndroidScreen() : undefined;
+    const screenIssue = screenAfterLaunch && androidScreenIssue(screenAfterLaunch);
+    const details = { ...result?.failureDetails(), ...observation, screenReadiness, screenAfterLaunch };
     async function failLaunch(issue, checkDialog = false) {
-      const evidence = { ...details, ...issue.details };
+      const evidence = { ...details, ...issue.details,
+        ...(failure && issue !== failure && { launchStatus: failure.kind ?? 'FAILED' }) };
       if (startAttempted) {
         const dir = opts.out ? path.dirname(path.resolve(opts.out)) : process.cwd();
         const out = path.join(dir, 'android-launch-' + randomUUID() + '.png');
         try {
+          // Diagnostic capture must not wake/unlock a device after launch failed.
+          evidence.screenBeforeScreenshot = screenIssue ? screenAfterLaunch : await readAndroidScreen();
+          const captureIssue = androidScreenIssue(evidence.screenBeforeScreenshot);
+          if (captureIssue) {
+            if (captureIssue.kind === 'SCREEN_LOCKED_SECURE' || (nullFocus && captureIssue.kind === 'SCREEN_OFF')) {
+              if (failure) evidence.launchStatus = failure.kind ?? 'FAILED';
+              issue = captureIssue;
+            }
+            throw captureIssue;
+          }
           evidence.screenshot = await shot(out, false, { timeout: 5000, retry: false });
         } catch (error) {
           if (interrupted(error)) throw error;
           evidence.screenshot = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
         }
       }
-      if (checkDialog) {
+      if (checkDialog && (!evidence.screenBeforeScreenshot || !androidScreenIssue(evidence.screenBeforeScreenshot))) {
         try {
           const dialog = await device.systemDialog(focus);
           if (dialog) {
@@ -720,6 +787,9 @@ function controller(id, profile, context, lease, checkLease, native) {
       fail(issue.kind ?? 'FAILED', `${issue.message} (${readback})${screenshot}`, evidence);
     }
 
+    if (screenIssue && (!failure || screenIssue.kind === 'SCREEN_LOCKED_SECURE' || (nullFocus && screenIssue.kind === 'SCREEN_OFF'))) {
+      return failLaunch(screenIssue);
+    }
     if (failure) return failLaunch(failure, !!result && foreground !== true);
     if (foreground !== true) {
       const error = foregroundReadback?.window ?? foregroundReadback?.windowDisplays ?? foregroundReadback?.activity;
@@ -738,7 +808,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       return failLaunch(error);
     }
     if (!pids.length) return failLaunch(new DeviceError('LAUNCH_UNVERIFIED', 'owned app PID absent after launch'));
-    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground,
+    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, screenReadiness, screenAfterLaunch,
       console: opts.out && path.resolve(opts.out) };
   }
 
@@ -784,13 +854,13 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (opts.out) outputAvailable(opts.out);
     if (!device.ios) {
       if (opts['approved-card']) fail('USAGE', 'approved-card operations require an iOS account app');
+      if (unlock) {
+        const screenReadiness = await androidScreenReady();
+        return { ...screenReadiness.after, screenReadiness, ...(opts.out && { capture: await shot(opts.out, false) }) };
+      }
       await device.shell(['input', 'keyevent', 'KEYCODE_WAKEUP'], 'wake', { operation: true });
-      const initial = await device.screen();
-      if (initial.screen !== 'on') fail('WAKE_UNVERIFIED', 'Android wake was not read back', initial);
-      if (unlock && initial.locked === true) await device.shell(['wm', 'dismiss-keyguard'], 'dismiss non-credential keyguard');
-      const state = unlock ? await device.screen() : initial;
-      if (unlock && state.locked === true) human(`请解锁 ${id}，停在主屏幕。`, state);
-      if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'Android keyguard state could not be confirmed', state);
+      const state = await device.screen();
+      if (state.screen !== 'on') fail('WAKE_UNVERIFIED', 'Android wake was not read back', state);
       return { ...state, ...(opts.out && { capture: await shot(opts.out, false) }) };
     }
     const app = guardedApp ?? await owned(opts, 'wake');
@@ -977,11 +1047,24 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (opts.bundle || opts.name || opts['approved-card']) {
         const app = await owned(opts, 'screenshot');
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
-        if (approvedAndroid && await device.foreground(opts.bundle) !== true) {
-          fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground');
-        }
       }
-      return shot(opts.out);
+      if (device.ios) return shot(opts.out);
+      const screenReadiness = await androidScreenReady();
+      let screenBeforeScreenshot = screenReadiness.after;
+      if (approvedAndroid) {
+        const foreground = await device.foreground(opts.bundle);
+        screenBeforeScreenshot = await readAndroidScreen();
+        const evidence = { screenReadiness, screenBeforeScreenshot };
+        const issue = androidScreenIssue(screenBeforeScreenshot);
+        if (issue) fail(issue.kind, issue.message, evidence);
+        if (foreground !== true) fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground', evidence);
+      }
+      try {
+        return { ...await shot(opts.out), screenReadiness, screenBeforeScreenshot };
+      } catch (error) {
+        if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+        fail(error.kind ?? 'FAILED', error.message, { ...error.details, screenReadiness, screenBeforeScreenshot });
+      }
     },
     terminate: async opts => stop(opts, await owned(opts, 'terminate')),
     launch: async opts => launch(opts, await owned(opts, 'launch')),
