@@ -223,3 +223,7 @@ Install from the existing pilot with `sh scripts/install-cursor-worker.sh /absol
 `lane.json` controls `concurrency` (default four) and `cooldownMinutes` (default 30). A provider usage-limit error closes admission during cooldown and triggers the existing bounded company reroute. Cursor uses its workspace sandbox for edits and read-only mode for read-only tasks. The follower writes stream JSON and the final reply to the routed task paths.
 
 Use `codex-worker --account cursor interrupt --owner <session-id> --thread <chat-id>` to cancel a live turn. Use `codex-worker --account cursor turn --owner <session-id> --thread <chat-id> '<follow-up>'` for a new one-shot turn with the original routed workspace, model, effort and sandbox. The task board and `codex-worker mine` report the chat ID.
+
+### Per-task TRAE context
+
+Use `route.mjs <category> --context large ...` when a long-running task needs to keep more conversation history before auto-compaction. The primary company TRAE GPT-6.2-Sol launch gets a 600,000-token raw client budget. Both the route audit and task board show the decision; an unsupported fallback uses its own default and is labeled accordingly. Omit the flag or use `--context default` for the existing behavior. The choice is inherited on continuation; to change it, start a new thread. This does not select a backend variant, guarantee server capacity, prefer an account, or change queue/quota approval. Continuation size guards and separate reviewer seats keep their defaults.

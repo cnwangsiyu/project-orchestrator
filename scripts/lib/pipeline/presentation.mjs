@@ -15,6 +15,7 @@ import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
 import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
+import { traeContextWindow } from '../trae-context.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
@@ -208,6 +209,7 @@ export function presentRoute(plan, view, context) {
       : task.sandbox;
     const launchModel=a.kind==='trae'?(profiles[c.accountId]?.modelIds?.[c.modelId]??c.modelId):c.modelId;
     const primary=s.role==='primary', suffix=primary?'':`-${s.role}`;
+    const window = primary ? traeContextWindow(a.kind, c.modelId, f.context) : undefined;
     const vendor=c.family==='claude'?'claude':'codex', an=c.accountId, name=`${task.flags.name??task.taskId}${suffix}`;
     const outputDir = task.needsRes ? `${taskDir}/../.launcher/${task.flags.name ?? task.taskId}` : taskDir;
     const outputBase=`${outputDir}/codex${suffix}`;
@@ -217,7 +219,8 @@ export function presentRoute(plan, view, context) {
     const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:launchSandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
-      astraApprovalRef: executable ? s.personalFallback?.astraApprovalRef ?? null : null};
+      astraApprovalRef: executable ? s.personalFallback?.astraApprovalRef ?? null : null,
+      ...(window !== undefined ? { contextWindow: window } : {})};
     if (executable && s.personalFallback) out.personalFallback = s.personalFallback;
     if(!executable) return out;
     const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
@@ -239,6 +242,7 @@ export function presentRoute(plan, view, context) {
     }
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,
       ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out];
+    if (window !== undefined) args.push('--context', 'large');
     if(owner) args.push('--owner',owner);
     if(f.task) args.push('--task',f.task);
     args.push('--project',task.project,'--role',s.role,'--routed-seat',JSON.stringify(routed));
@@ -266,6 +270,7 @@ export function presentRoute(plan, view, context) {
         '-c',`permissions.${profile}.network.enabled=${task.flags.network==='on'}`]:['-s',task.sandbox];
       const accountEnv=profiles[an]?.home?`CODEX_HOME=${shellQuote(profiles[an].home)} `:'';
       const inner=(a.kind==='ttadk'&&known(a.capabilities.search)?`${command(['node',`${root}/scripts/codex-worker.mjs`,'--account',an,'proxy'])} >/dev/null && `:'')+accountEnv+command([bin,'exec','--skip-git-repo-check','-C',cwd,...sandboxArgs,'-m',launchModel,'-c',`model_reasoning_effort="${c.effort}"`,
+        ...(window === undefined ? [] : ['-c', `model_context_window=${window}`]),
         ...(task.flags.network&&task.sandbox==='workspace-write'?['-c',`sandbox_workspace_write.network_access=${task.flags.network==='on'}`]:[]),
           '-c', `shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE=${JSON.stringify(sharedCliEnv.BYTEDCLI_NO_AUTO_UPGRADE)}`,
         ])+' -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
@@ -396,6 +401,9 @@ export function presentRoute(plan, view, context) {
   const redemption = c && plan.gates.find(g => g.kind === 'reset-redemption');
   const card = redemption && known(candidateParts(snapshot,c).account.budget)?.redemption;
   const blocked=plan.kind==='blocked', pick=seat?launch(seat,plan.kind==='launch'):null;
+  if (f.context === 'large') why.unshift(pick?.contextWindow && pick.command
+    ? `Context: large (${pick.contextWindow.toLocaleString('en-US')} raw tokens, TRAE client budget).`
+    : 'Context: large requested; no supported TRAE GPT-6.2-Sol launch, so no override was applied.');
   // JSON retains full diagnostics; text repeats only the choice and task context.
   const shortWhy = [...new Set(why.map(line => {
     if (c && line.startsWith('ETA:'))

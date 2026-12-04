@@ -101,6 +101,7 @@ import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
 import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
+import { CONTEXT_MODES, traeContextWindow } from './lib/trae-context.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
 import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
@@ -223,12 +224,20 @@ if (['start', 'turn', 'wait'].includes(argv[0])) {
   if (earlyOpts.thread !== undefined && !validWorkerIdentifier(earlyOpts.thread)) usageError('--thread needs a nonempty public identifier; boolean-like values are invalid');
   if (earlyOpts.name !== undefined && (typeof earlyOpts.name !== 'string' || !earlyOpts.name.trim() || /^(?:true|false|undefined|null)$/i.test(earlyOpts.name.trim()))) usageError('--name needs nonempty text; boolean-like values are invalid');
 }
+if (earlyOpts.context !== undefined && argv[0] !== 'start')
+  usageError('--context is set at start and inherited; start a new thread to change it');
 if (['turn','wait'].includes(argv[0]) && typeof earlyOpts.thread === 'string') {
   try {
     const inherited = inheritedLaunch(account ?? 'main', earlyOpts);
     if (inherited === null) console.log(`inherited: no saved launch for ${account ?? 'main'}/${earlyOpts.thread}; provide --route-args once to seed it`);
     else { Object.assign(earlyOpts, inherited); console.log(`inherited: ${JSON.stringify(inherited)}`); }
   } catch (e) { process.stderr.write(`codex-worker: launch inheritance failed: ${e.message}\n`); process.exit(2); }
+}
+if (earlyOpts.context !== undefined) {
+  if (!['start', 'turn', 'wait'].includes(argv[0]) || !CONTEXT_MODES.includes(earlyOpts.context))
+    usageError('--context takes default or large on start, turn or wait');
+  if (earlyOpts.context === 'large' && !traeContextWindow(readAccounts()[account]?.kind, earlyOpts.model, earlyOpts.context))
+    usageError('--context large requires company TRAE GPT-6.2-Sol; start a default-context thread to switch models');
 }
 // Validate before lifecycle can append an event, including inherited turn owners.
 const resTaskName = ({ name, role }) => {
@@ -825,8 +834,10 @@ if (opts['needs-res']) {
   } catch (error) { die(error.message); }
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
+const contextWindow = traeContextWindow(PROF?.kind, opts.model, opts.context);
 const workerConfig = (config, env) => ({
   ...config,
+  ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
   shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },
 });
@@ -2618,7 +2629,7 @@ try {
     const resumedDigest=loadDigest();
     const resumed = await callWithWorkerSandbox('thread/resume', { threadId: opts.thread, model: opts.model, config,
       developerInstructions:[projectWorkerInstructions(resumedDigest), talkback.instructions, reviewHowTo].filter(Boolean).join('\n') }).catch(error => {
-      if (resSandboxConfig) throw error;
+      if (resSandboxConfig || contextWindow !== undefined) throw error;
       return resumeFallback(error);
     });
     const rulesVersion = resumed ? rememberWorkerRules(resumedDigest) : null;

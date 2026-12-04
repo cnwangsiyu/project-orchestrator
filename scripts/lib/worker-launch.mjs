@@ -104,7 +104,7 @@ export const claudeWorkspacePreamble = (workspace, review = false) => review
   : `The task workspace is ${workspace}. Use git -C or absolute paths to access it.`;
 
 const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'brief', 'log', 'out', 'stall-min',
-  'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort',
+  'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort', 'context',
   // Browser/desktop scope must survive a continuation: without it the hub answers every site approval with a decline
   // and the worker reports "The user declined approval" (VAK W304-queue-cancel-2, 2026-11-15).
   'browser-origins', 'computer-use-apps', 'chrome-profile-dir','project','task','task-dir','role','routed-seat','sandbox','network','needs-res'];

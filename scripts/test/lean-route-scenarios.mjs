@@ -14,7 +14,8 @@ const raw=JSON.parse(fs.readFileSync(new URL('./fixtures/free-trae-fresh-ttadk-2
 const snapshot=path.join(dir,'snapshot.json'),bin=path.join(dir,'bin'),capture=path.join(dir,'capture.json');
 fs.mkdirSync(bin);
 const env={...process.env,HOME:dir,RULES_SHARED:dir,CODEX_ACCOUNTS:path.join(dir,'accounts.json'),QUOTA_CACHE:path.join(dir,'quota.json'),ROUTE_SNAPSHOT_FILE:snapshot,ROUTE_LOG_FILE:path.join(dir,'routes.jsonl'),ROUTE_LOG:'0',ROUTE_NOW:String(raw.decisionAt),ROUTE_REQUEST_ID:'lean-route',PATH:`${bin}:${process.env.PATH}`,CAPTURE:capture};
-const cli=(args)=>execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...args,'--dry'],{env,encoding:'utf8',maxBuffer:16<<20});
+const cli=(args, dry = true)=>execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...args,...(dry ? ['--dry'] : [])],
+  {env: dry ? env : { ...env, ROUTE_LOG: '1' },encoding:'utf8',maxBuffer:16<<20});
 try {
   fs.writeFileSync(snapshot,JSON.stringify(raw));
   const args=['implement','--project','video-agent','--writes','--impact','service'];
@@ -22,6 +23,50 @@ try {
   const boardRoute = JSON.parse(cli([...args, '--task', 'board-task', '--json']));
   const taskFlag = boardRoute.pick.workerArgs.indexOf('--task');
   assert.ok(taskFlag >= 0); assert.equal(boardRoute.pick.workerArgs[taskFlag + 1], 'board-task');
+  const newer = structuredClone(raw);
+  const trae = newer.accounts.find(row => row.id === 'trae');
+  const sol = structuredClone(newer.models.find(row => row.id === 'gpt-6.1-sol'));
+  sol.id = 'gpt-6.2-sol';
+  sol.qualityProfiles = Object.fromEntries(sol.efforts.map(effort => [effort, `gpt-6.2-sol:${effort}`]));
+  newer.models.push(sol);
+  trae.catalog.value.push('gpt-6.2-sol');
+  for (const lane of newer.lanes.filter(row => row.accountId === 'trae' && row.modelId === 'gpt-6.1-sol')) {
+    newer.lanes.push({ ...structuredClone(lane), id: lane.id.replace('gpt-6.1-sol', 'gpt-6.2-sol'),
+      modelId: 'gpt-6.2-sol', mode: 'priority', modeEvidence: { ...lane.modeEvidence, value: 'priority' } });
+  }
+  for (const quota of trae.quota.filter(row => row.bucketId === 'gpt-6.1-sol')) {
+    const fresh = { ...structuredClone(quota), bucketId: 'gpt-6.2-sol' };
+    Object.assign(fresh.usage.value, { used: 0, depleted: false });
+    trae.quota.push(fresh);
+  }
+  fs.writeFileSync(snapshot, JSON.stringify(newer));
+  const scoped = [...args, '--exclude-model', 'gpt-6.1-sol', '--json'];
+  const baselineContext = JSON.parse(cli(scoped));
+  const explicitDefault = JSON.parse(cli([...scoped, '--context', 'default']));
+  const large = JSON.parse(cli([...scoped, '--context', 'large'], false));
+  assert.equal(large.pick?.account, 'trae', JSON.stringify(large.why));
+  for (const row of [baselineContext, explicitDefault]) {
+    assert.equal(row.pick.model, large.pick.model);
+    assert.equal(row.pick.account, large.pick.account);
+    assert.ok(!row.pick.workerArgs.includes('--context'));
+    assert.equal(row.pick.contextWindow, undefined);
+  }
+  assert.equal(large.pick.contextWindow, 600000);
+  assert.equal(large.pick.workerArgs[large.pick.workerArgs.indexOf('--context') + 1], 'large');
+  assert.match(large.why.join('\n'), /600,000 raw tokens/);
+  const audited = fs.readFileSync(env.ROUTE_LOG_FILE, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
+  assert.equal(audited.contextRequested, 'large');
+  assert.equal(audited.pick.contextWindow, 600000);
+  assert.match(audited.why.join('\n'), /600,000 raw tokens/);
+  const oneShot = JSON.parse(cli(['second-opinion', '--against', 'claude', '--exclude-model', 'gpt-6.1-sol', '--context', 'large', '--json']));
+  assert.equal(oneShot.pick?.launcher, 'traecli-exec', JSON.stringify(oneShot.why));
+  assert.match(oneShot.pick.command, /model_context_window=600000/);
+  fs.writeFileSync(snapshot, JSON.stringify(raw));
+  const unsupported = JSON.parse(cli([...args, '--exclude-account', 'trae', '--context', 'large', '--json']));
+  assert.equal(unsupported.pick.account, 'ttadk');
+  assert.ok(!unsupported.pick.workerArgs.includes('--context'));
+  assert.match(unsupported.why.join('\n'), /no override was applied/);
+  assert.throws(() => cli([...args, '--context', 'small']), /--context takes default or large/);
   assert.match(output,/TRAE .* admission: high-priority .*; load .*; queue estimate .*; threshold /);
   assert.ok(Buffer.byteLength(output)<4352,`writes output ${Buffer.byteLength(output)} bytes`);
   assert.match(output,/worker rules .* are injected by the launcher; do not copy them into the brief/);

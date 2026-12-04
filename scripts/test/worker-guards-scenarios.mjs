@@ -39,6 +39,34 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
   return { ...r, events: rows(path.join(f.dir, 'worker-events.jsonl')), calls: rows(f.rpc), records: rows(f.log) };
 };
 const check = (label, fn) => { fn(); passed++; console.log(`ok   ${label}`); };
+check('TRAE large context reaches start and resume and is inherited by later turns', () => {
+  const f = fixture('trae-large-context');
+  const start = run(f, 'start', {}, ['--model', 'GPT-6.2-Sol', '--context', 'large']);
+  assert.equal(start.status, 0, start.stderr);
+  for (const method of ['thread/start', 'thread/resume'])
+    assert.equal(start.calls.find(call => call.method === method).params.config.model_context_window, 600000);
+  fs.writeFileSync(f.rpc, '');
+  const continued = run(f, 'turn', {}, ['--model', 'GPT-6.2-Sol']);
+  assert.equal(continued.status, 0, continued.stderr);
+  assert.equal(continued.calls.find(call => call.method === 'thread/resume').params.config.model_context_window, 600000);
+  fs.writeFileSync(f.rpc, '');
+  const switched = run(f, 'turn', {}, ['--model', 'GPT-6.2-Astra']);
+  assert.equal(switched.status, 2);
+  assert.match(switched.stderr, /requires company TRAE GPT-6.2-Sol/);
+  assert.deepEqual(switched.calls, []);
+  const changed = run(f, 'turn', {}, ['--context', 'default']);
+  assert.equal(changed.status, 2);
+  assert.match(changed.stderr, /inherited/);
+  assert.deepEqual(changed.calls, []);
+});
+check('large context is rejected off TRAE and omitted by default', () => {
+  const invalid = run(fixture('ttadk-context', 'ttadk'), 'start', {}, ['--model', 'gpt-6.2-sol', '--context', 'large']);
+  assert.equal(invalid.status, 2);
+  assert.deepEqual(invalid.calls, []);
+  const normal = run(fixture('trae-default-context'), 'start', {}, ['--context', 'default']);
+  assert.equal(normal.status, 0, normal.stderr);
+  assert.equal(Object.hasOwn(normal.calls.find(call => call.method === 'thread/start').params.config, 'model_context_window'), false);
+});
 const usage = (model, params = {}) => ({ method: 'thread/tokenUsage/updated', params: {
   threadId: 'guard-thread', turnId: 'guard-turn', context: { model }, ...params } });
 const delegated = (model, params = {}) => ({ method: 'item/completed', params: { threadId: 'guard-thread', turnId: 'guard-turn',

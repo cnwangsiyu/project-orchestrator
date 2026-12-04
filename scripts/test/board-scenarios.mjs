@@ -265,7 +265,8 @@ try {
     { ...old, t: now - 1_000, event: 'failed' },
   ]);
   await putLines(path.join(shared, 'route-log.jsonl'), [
-    { ...w, t: now - 3, kind: 'route', why: ['旧理由'] }, { ...w, t: now - 2, kind: 'route', why: ['公司通道优先'] },
+    { ...w, t: now - 3, kind: 'route', why: ['旧理由'] }, { ...w, t: now - 2, kind: 'route', contextRequested: 'large',
+      pick: { contextWindow: 600000 }, why: ['Context: large (600,000 raw tokens, TRAE client budget).', '公司通道优先'] },
     { ...w, t: now - 1, kind: 'launch', why: ['不是路由理由'] },
     { ...w, t: now - 15_000, kind: 'launch-model', state: 'queued', actualStatus: 'KNOWN', account: 'ttadk' },
     { ...w, t: now - 14_000, kind: 'launch-model', state: 'running', account: 'trae' },
@@ -312,7 +313,8 @@ try {
   assert.equal(task.ownerNoticeOpen, true); assert.equal(task.lastNotes.length, 3);
   assert.match(task.ownerNotice.ref, /^[a-f0-9]{24}$/);
   assert.equal(task.ownerNotice.text, '队列等待需要处理');
-  assert.equal(task.title, '编辑后画面检查'); assert.equal(task.summary, '检查第 3 组'); assert.equal(task.routeWhy, '公司通道优先');
+  assert.equal(task.title, '编辑后画面检查'); assert.equal(task.summary, '检查第 3 组');
+  assert.equal(task.routeWhy, 'Context: large (600,000 raw tokens, TRAE client budget).；公司通道优先');
   assert.match(task.latestNote, /MASKED|隐藏/);
   assert.equal(first.tasks.find((row) => row.task === old.task).title, '旧任务标题');
   assert.equal(first.tasks.find((row) => row.task === old.task).ownerNoticeOpen, false);

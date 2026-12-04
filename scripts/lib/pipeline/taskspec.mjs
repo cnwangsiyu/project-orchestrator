@@ -1,4 +1,5 @@
 import { scopedFlags } from '../route-args.mjs';
+import { CONTEXT_MODES } from '../trae-context.mjs';
 import { transportOutcome } from '../worker-completion.mjs';
 import { environmentOutcome, rejectedQualityAttempt } from '../worker-result.mjs';
 import {REVIEW_CLASSES,projectReviewPolicy} from '../review-policy-data.mjs';
@@ -10,7 +11,7 @@ const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'r
   'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
   'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
-  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'needs-cli']);
+  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'needs-cli', 'context']);
 const CODE = new Set(['implement', 'implement-hard', 'debug', 'science']);
 export class TaskInputError extends Error {
   constructor(code, message) { super(message); this.name = 'TaskInputError'; this.code = code; this.exitCode = 2; }
@@ -70,6 +71,7 @@ export function createTaskSpec(input) {
   }
   if (f.name !== undefined && !idOK(f.name)) fail('INVALID_NAME','Name must be a public task ID without parent traversal.');
   if (f.task !== undefined && !idOK(f.task)) fail('INVALID_NAME','Task must be a public board task ID without parent traversal.');
+  if (f.context !== undefined && !CONTEXT_MODES.includes(f.context)) fail('INVALID_CONTEXT', '--context takes default or large.');
   if (f.actual !== undefined && (typeof f.actual !== 'string' || f.actual.split(',').some(tuple=>
     !/^(codex|claude):([\w.-]+):(low|medium|high|xhigh|max)(?:@([\w.-]+))?$/.test(tuple))))
     fail('INVALID_ACTUAL','actual takes vendor:model:effort[@account] (comma-separated launch order).');
