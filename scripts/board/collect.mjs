@@ -111,9 +111,12 @@ function exhaustedQuota(task, quota) {
 // A current queue position must confirm a flat interval; missing or stale
 // samples alone do not show a stall.
 const QUEUE_OBSERVATION_WINDOW_MS = 2 * 60_000;
+const QUEUE_COLLECTION_SKEW_MS = 10_000;
 function queueNotAdvancing(task, since, now) {
   const observed = Date.parse(task.queueObservedAt), advanced = Date.parse(task.queueLastAdvanceAt);
-  if (!(task.queuePosition > 0 && observed >= since && observed <= now && now - observed <= QUEUE_OBSERVATION_WINDOW_MS)) return false;
+  // The worker read can return a sample taken just after collection began.
+  const age = now - observed;
+  if (!(task.queuePosition > 0 && observed >= since && age >= -QUEUE_COLLECTION_SKEW_MS && age <= QUEUE_OBSERVATION_WINDOW_MS)) return false;
   return task.queueDrainPerMinute === 0 || task.queueDrainPerMinute == null
     && advanced >= since && observed - advanced >= QUEUE_OBSERVATION_WINDOW_MS;
 }
