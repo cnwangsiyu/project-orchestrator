@@ -253,7 +253,7 @@ try {
   assert.ok(fs.readFileSync(path.join(strongFreshNotice.dir,'worker-events.jsonl'),'utf8').includes('queue-stalled'),
     'the observed queue episode is distinct from the submission deadline clock');
   const strongMidNotice=run('strong-notice-after-real-work',{
-    midTurn:true,midWithoutReady:true,queueAgeMin:6,complete:true,
+    midTurn:true,midWithoutReady:true,queueAgeMin:6,midSamples:[5],complete:true,
   },[],strongOptions);
   assert.equal(strongMidNotice.status,0,strongMidNotice.stderr+strongMidNotice.stdout);
   const midNoticeEvents=fs.readFileSync(path.join(strongMidNotice.dir,'worker-events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse);

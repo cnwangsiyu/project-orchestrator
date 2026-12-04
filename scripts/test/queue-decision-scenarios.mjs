@@ -433,8 +433,10 @@ try {
       assert.equal(decision.queue.workedMinutesBefore,24,label);
       if(midAuto) {
         assert.equal(decision.autoOption,null,label);
-        assert.equal(calls.filter(c=>['thread/start','thread/resume'].includes(c.method)).length,1,label);
-        assert.ok(readEvents().some(e=>e.noticeId===decision.noticeId && e.phase==='mid-turn' && e.wake && e.owner===owner),label);
+        assert.equal(calls.filter(c=>c.method==='turn/start').length,1,label);
+        const reminder=readEvents().find(e=>e.noticeId===decision.noticeId && e.phase==='mid-turn' && e.wake && e.owner===owner);
+        assert.ok(reminder,label);
+        if(strongQueue) assert.ok(reminder.queuedMinutes>=15,'a mid-turn requeue remains advisory past the initial deadline');
       }
       if(config.chooseDuringTool) {
         const result=calls.find(c=>c.method==='fixture/choice-result');
