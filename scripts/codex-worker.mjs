@@ -2388,7 +2388,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (reporting || done) return;
     const t = Date.now(), state = String(p.state ?? 'queued');
     const pos = p.position != null && p.position !== '' && Number.isFinite(Number(p.position)) ? Number(p.position) : null;
-    if (pos>0 && queuePosition>0 && pos<queuePosition) lastAdvanceAt=t;
+    if (pos>0 && (!(queuePosition>0) || pos<queuePosition)) lastAdvanceAt=t;
     if (pos!=null || state==='ready') queuePosition=pos;
     if (['waiting','queued'].includes(state)) {
       const wasToolActive=currentQueue()?.state==='tool-active';

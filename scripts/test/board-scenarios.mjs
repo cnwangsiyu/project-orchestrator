@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { classifyBoardHealth, collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
+import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'duty-board-'));
 const data = path.join(root, 'data');
@@ -82,7 +83,7 @@ const reset = now + 2 * 3600_000;
 const w = { account: 'trae', model: 'gpt-6.2-sol', effort: 'high', project, task: 'W746-check', name: 'W746-check', owner: 'VAK 主对话',
   thread: 'board-thread', turn: 'board-turn', runId: 'board-run',
   startedAt: now - 400_000, lastActivityAt: now - 1000, queueStalled: true,
-  queue: { state: 'waiting', since: now - 390_000, position: 3, drainPerMin: 0, workedMinutesBefore: 4 } };
+  queue: { state: 'waiting', since: now - 390_000, at: now - 1000, position: 3, drainPerMin: 0, workedMinutesBefore: 4 } };
 const old = { ...w, task: 'W749', name: 'W749-old', thread: 'old-thread', runId: 'old-run' };
 const quotaQueued = { ...w, account: 'ttadk', model: 'kimi-k3', task: 'W752-quota', name: 'W752-quota',
   startedAt: now - 40 * 60_000, queueStalled: false, queue: { state: 'queued', since: now - 39 * 60_000, position: 700 } };
@@ -91,9 +92,20 @@ const inactive = { ...w, task: 'W753-inactive', name: 'W753-inactive', startedAt
 const tooling = { ...w, task: 'W754-tool', name: 'W754-tool', startedAt: now - 35 * 60_000,
   lastActivityAt: now - 30 * 60_000, queueStalled: false, queue: { runningTools: 1 } };
 const flatQueued = { ...w, task: 'W754-flat', name: 'W754-flat', thread: 'flat-thread', runId: 'flat-run', startedAt: now - 3 * 60_000,
-  lastActivityAt: now - 1000, queueStalled: true, queue: { state: 'queued', since: now - 2 * 60_000, drainPerMin: 0 } };
+  lastActivityAt: now - 1000, queueStalled: true, queue: { state: 'queued', since: now - 2 * 60_000, at: now - 1000, position: 5, drainPerMin: 0 } };
 const reroutedNew = { ...w, task: 'W755-retry', name: 'W755-new', startedAt: now - 5 * 60_000,
   lastActivityAt: now - 1000, queueStalled: false, queue: {} };
+const queueCase = (name, waited, observation) => ({
+  ...w, task: name, name, thread: name, runId: name,
+  startedAt: now - (waited + 1) * 60_000,
+  queue: { state: 'waiting', position: 50, at: now - 1000, since: now - waited * 60_000, ...observation },
+});
+const moving = queueCase('W756-moving', 6, { lastAdvanceAt: now - 30_000 });
+const boundary = queueCase('W757-boundary', TRAE_QUEUE_SKIP_MIN, { drainPerMin: 4 });
+const expired = queueCase('W758-expired', TRAE_QUEUE_SKIP_MIN + 1, { drainPerMin: 4 });
+const staleSample = queueCase('W759-stale', 8, { at: now - 3 * 60_000, drainPerMin: 0 });
+const observedFlat = queueCase('W760-observed-flat', 6, { lastAdvanceAt: now - 3 * 60_000 });
+const queueCases = [moving, boundary, expired, staleSample, observedFlat];
 const lockHeader = 'ID KIND POLICY LINK HOLDER SINCE → UNTIL / PURPOSE\n';
 const status = `${lockHeader}iphone11 device open connected W746-rehearsal (${project}/W746-rehearsal) 2026-11-23 11:00 → +120m · ${fakeSerial}\n`
   + 'iphone8 device open not seen FREE\ns21 device open connected FREE\niphone15pm device ask-user connected FREE\n'
@@ -122,7 +134,7 @@ function liveQuota(checkedAt = now) {
 async function command(bin, args, signal) {
   assert.ok(signal instanceof AbortSignal);
   if (bin === process.execPath) {
-    if (args.includes('--running')) return JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew] });
+    if (args.includes('--running')) return JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
     if (fault === 'quota') throw Error('fixture: quota unavailable');
     return JSON.stringify(liveQuota());
   }
@@ -241,6 +253,8 @@ try {
       noticeId: 'notice-1', ackAt: null, text: '队列等待需要处理' },
     { ...flatQueued, id: 'event-stale', t: now - 1_000, event: 'message', kind: 'queue-stalled',
       queueSince: flatQueued.queue.since - 60_000, noticeId: 'notice-stale', ackAt: null, text: '上一段队列的通知' },
+    ...queueCases.map(row => ({ ...row, id: `event-${row.task}`, t: now - 1000, event: 'message', kind: 'queue-stalled',
+      queueSince: row.queue.since, text: '负责会话已收到通知', ackAt: now })),
     { ...old, t: now - 2_500, event: 'message', kind: 'queue-stalled', noticeId: 'notice-closed',
       ackAt: new Date(now - 2_000).toISOString(), text: '已处理的队列通知' },
     { ...w, t: now - 14_000, event: 're-routed', account: 'trae' },
@@ -306,8 +320,13 @@ try {
   assert.match(first.tasks.find((row) => row.task === inactive.task).stateReason, /21 分钟没有 worker 活动/);
   assert.equal(first.tasks.find((row) => row.task === tooling.task).state, 'running');
   assert.equal(first.tasks.find((row) => row.task === flatQueued.task).stateReason, '排队 2 分钟，队列没有前进');
-  assert.equal(first.tasks.find((row) => row.task === flatQueued.task).state, 'queued');
+  assert.equal(first.tasks.find((row) => row.task === flatQueued.task).state, 'stalled');
   assert.equal(first.tasks.find((row) => row.task === flatQueued.task).ownerNotice, null, 'do not link an earlier episode of the same turn');
+  for (const [raw, state] of [[moving, 'queued'], [boundary, 'queued'], [expired, 'stalled'], [staleSample, 'queued'], [observedFlat, 'stalled']]) {
+    const parsed = first.tasks.find(row => row.task === raw.task);
+    assert.equal(parsed.state, state, raw.task);
+    assert.equal(parsed.ownerNotice.text, '负责会话已收到通知', raw.task);
+  }
   assert.equal(first.tasks.filter((row) => row.task === reroutedNew.task).length, 1);
   assert.equal(first.tasks.find((row) => row.task === reroutedNew.task).name, reroutedNew.name);
   assert.equal(first.tasks.find((row) => row.task === reroutedNew.task).reroutedAt, new Date(now - 12_500).toISOString());
@@ -618,6 +637,16 @@ try {
   const [, script] = /<script>([\s\S]*?)<\/script>/.exec(page.body);
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  context.fixtureTasks = first.tasks;
+  assert.equal(vm.runInContext('queueStallCount(fixtureTasks)', context), 3, 'header counts only rows labeled as queue stalls');
+  const label = task => {
+    context.fixtureTask = first.tasks.find(row => row.task === task.task);
+    return vm.runInContext('status(fixtureTask)[1]', context);
+  };
+  assert.equal(label(moving), '排队中 · 已提醒');
+  assert.equal(label(boundary), '排队中 · 已提醒');
+  assert.equal(label(expired), '卡住');
+  assert.equal(label(flatQueued), '排队异常');
   const sampleAt = (elapsed, cached = true) => {
     context.at = at(now + elapsed);
     context.cached = cached;

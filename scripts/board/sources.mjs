@@ -76,7 +76,8 @@ function worker(row, state, startedAt = row.startedAt) {
       (Object.hasOwn(projects, project) ? `${projects[project]} 主对话` : '负责会话') : row.owner,
     account, model: string(row.actualModel) || string(row.model), effort: string(row.effort), state,
     startedAt: iso(startedAt), lastActivityAt: iso(row.lastActivityAt), queueSince: iso(queue.since ?? queue.queuedAt ?? queue.at),
-    queuePosition: number(queue.position), queueState: string(queue.state), queueStalled: Boolean(row.queueStalled),
+    queuePosition: number(queue.position), queueState: string(queue.state),
+    queueObservedAt: iso(queue.at), queueLastAdvanceAt: iso(queue.lastAdvanceAt),
     queueEpisodeRef: ['queued', 'waiting'].includes(queue.state) ? episodeRef(row, queue.since) : null,
     queueDrainPerMinute: number(queue.drainPerMin), queueWorkedMinutes: number(queue.workedMinutesBefore),
     runningTools: number(queue.runningTools ?? row.runningTools) ?? 0,
@@ -86,7 +87,7 @@ function worker(row, state, startedAt = row.startedAt) {
 }
 export function parseWorkers(data) {
   return rows(data?.threads, 'worker').map((row) => worker(row,
-    row.queueStalled ? 'stalled' : ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running'));
+    ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running'));
 }
 
 export function parseQuota(data, fallback = false, now = Date.now(), personal = configuredPersonalAccounts()) {

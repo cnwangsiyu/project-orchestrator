@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
+import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -107,23 +108,34 @@ function exhaustedQuota(task, quota) {
   return quota.items?.find((row) => ids.includes(row.id) && row.exhausted);
 }
 
+// A current queue position must confirm a flat interval; missing or stale
+// samples alone do not show a stall.
+const QUEUE_OBSERVATION_WINDOW_MS = 2 * 60_000;
+function queueNotAdvancing(task, since, now) {
+  const observed = Date.parse(task.queueObservedAt), advanced = Date.parse(task.queueLastAdvanceAt);
+  if (!(task.queuePosition > 0 && observed >= since && observed <= now && now - observed <= QUEUE_OBSERVATION_WINDOW_MS)) return false;
+  return task.queueDrainPerMinute === 0 || task.queueDrainPerMinute == null
+    && advanced >= since && observed - advanced >= QUEUE_OBSERVATION_WINDOW_MS;
+}
+
 export function taskStatus(task, quota, now) {
   if (task.state === 'failed') return { state: 'failed', stateReason: '任务失败', stateRank: 0 };
   if (task.state === 'interrupted') return { state: 'interrupted', stateReason: '任务中断，尚未重新发起', stateRank: 0 };
   const finished = task.finishedNotExited ?? finishedNotExited(task, { now });
   if (finished) return { state: 'finished-not-exited', stateReason: `已完成，会话未退出（${elapsed(finished.inactiveMs)}）`, stateRank: 1 };
-  const queued = ['queued', 'waiting'].includes(task.queueState) || task.state === 'queued' || task.queueStalled;
+  const queued = ['queued', 'waiting'].includes(task.queueState) || task.state === 'queued';
   if (queued) {
     const since = Date.parse(task.queueSince ?? task.startedAt);
     const waited = Number.isFinite(since) ? Math.max(0, now - since) : 0;
     const duration = elapsed(waited);
     const quotaRow = exhaustedQuota(task, quota);
-    const stuck = waited > 5 * 60_000 || task.queueStalled && task.queueDrainPerMinute === 0;
+    const noProgress = queueNotAdvancing(task, since, now);
+    const stuck = noProgress || waited > TRAE_QUEUE_SKIP_MIN * 60_000;
     const daily = quotaRow && (quotaRow.id === 'ttadk' || quotaRow.id.startsWith('trae-'));
     const suffix = quotaRow ? daily ? '，该模型今日额度已用完' : '，该通道额度已用完'
-      : task.queueDrainPerMinute === 0 ? '，队列没有前进' : '';
-    return { state: stuck && task.ownerNotice ? 'stalled' : 'queued',
-      stateReason: `排队 ${duration}${stuck ? suffix : ''}`, stateRank: stuck && task.ownerNotice ? 0 : 3 };
+      : noProgress ? '，队列没有前进' : '';
+    return { state: stuck ? 'stalled' : 'queued', queueStalled: stuck,
+      stateReason: `排队 ${duration}${stuck ? suffix : ''}`, stateRank: stuck ? 0 : 3 };
   }
   const lastActivity = Date.parse(task.lastActivityAt ?? task.startedAt);
   const inactive = Number.isFinite(lastActivity) ? now - lastActivity : 0;
