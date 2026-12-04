@@ -39,11 +39,16 @@ export function writeHubState(home, account, row) {
   }
 }
 
-// A small transport probe avoids the expensive thread/list endpoint. Only local, registered endpoints are probed.
-export async function hubRPC(url, method = null, params = {}, timeoutMs = 1200) {
+function localHubEndpoint(url) {
   const endpoint = new URL(url);
   if (!['ws:', 'wss:'].includes(endpoint.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)
     || endpoint.username || endpoint.password) throw Error('hub endpoint must be local');
+  return endpoint;
+}
+
+// A small transport probe avoids the expensive thread/list endpoint. Only local, registered endpoints are probed.
+export async function hubRPC(url, method = null, params = {}, timeoutMs = 1200) {
+  const endpoint = localHubEndpoint(url);
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(endpoint), timer = setTimeout(() => finish(Error('hub probe timeout')), timeoutMs);
     let settled = false;
@@ -66,6 +71,53 @@ export async function hubRPC(url, method = null, params = {}, timeoutMs = 1200) 
       } else finish(null, row.result);
     });
   });
+}
+
+export async function openHubProbeSession(url, onMessage, { timeoutMs = 5000 } = {}) {
+  const socket = new WebSocket(localHubEndpoint(url));
+  const pending = new Map();
+  let id = 0;
+  const send = row => socket.send(JSON.stringify({ jsonrpc:'2.0', ...row }));
+  const lost = () => { for (const reply of pending.values()) reply(Error('hub probe disconnected')); };
+  socket.addEventListener('close', lost);
+  socket.addEventListener('error', lost);
+  socket.addEventListener('message', event => {
+    let row;
+    try { row = JSON.parse(String(event.data)); } catch { return; }
+    if (!row || typeof row !== 'object') return;
+    if (!row.method) {
+      pending.get(row.id)?.(row.error ? Object.assign(Error('hub probe RPC rejected'), { rpcError:row.error }) : null, row.result);
+    } else if (row.id != null) {
+      // Probes never approve tools or delegate work.
+      send({ id:row.id, error:{code:-32601,message:'Tools are not available to queue probes'} });
+    } else {
+      onMessage(row);
+    }
+  });
+  const call = (method, params, deadlineMs = timeoutMs) => new Promise((resolve,reject) => {
+    const requestId = ++id;
+    const timer = setTimeout(() => finish(Error('hub probe RPC timed out')), deadlineMs);
+    function finish(error, result) {
+      pending.delete(requestId);
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(result);
+    }
+    pending.set(requestId, finish);
+    try { send({id:requestId,method,params}); } catch (error) { finish(error); }
+  });
+  const close = () => { lost(); socket.close(); };
+  try {
+    await new Promise((resolve,reject) => {
+      const timer = setTimeout(() => finish(Error('hub probe connection timed out')), timeoutMs);
+      function finish(error) { clearTimeout(timer); if (error) reject(error); else resolve(); }
+      socket.addEventListener('open', () => finish(), {once:true});
+      socket.addEventListener('error', () => finish(Error('hub probe connection failed')), {once:true});
+      socket.addEventListener('close', () => finish(Error('hub probe connection closed')), {once:true});
+    });
+    await call('initialize', {clientInfo:{name:'trae-queue-probe',version:'1'}});
+    send({method:'initialized',params:{}});
+    return {call,close};
+  } catch (error) { close(); throw error; }
 }
 
 export async function probeHub({ home, account, hub, timeoutMs = 1200, health, probe } = {}) {

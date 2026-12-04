@@ -1,7 +1,12 @@
 import { sharedCliEnv } from './worker-launch.mjs';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { readHubState, writeHubState, writeHubLog } from './hub-state.mjs';
+import { lowPriorityProbeScheduler } from './trae-low-priority-probe.mjs';
+import { traeQuota } from './state.mjs';
+
+const runFile = promisify(execFile);
 
 export const hubListReachable = ({ script, account, env = process.env, timeoutMs = 6000 }) => {
   try {
@@ -16,6 +21,15 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
   configError = false, baseBackoffMs = 30000, maxFailures = 5, stableMs = 60000, probeTimeoutMs = 6000 }) => {
   if (!Number.isFinite(interval) || interval < 10) throw Error('invalid hub check interval');
   const name = account ?? 'main';
+  const lowPriority = profile?.kind === 'trae' && profile.home && process.env.TRAE_PROBE !== '0' && process.env.TRAE_LOW_PRIORITY_PROBE !== '0'
+    ? lowPriorityProbeScheduler({home:profile.home,hub,readQuota:async signal => {
+      const {stdout} = await runFile(process.execPath,[script,'--account',name,'usage'],{timeout:12_000,signal});
+      const payload = JSON.parse(stdout), quota = traeQuota(payload);
+      const knownModels = {...Object.fromEntries(Object.keys(payload.modelQuotas ?? {}).map(id => [id.toLowerCase(),id])),...profile.modelIds};
+      return quota && {sampledAt:quota.sampledAt,models:Object.entries(quota.daily).flatMap(([id,q]) =>
+        knownModels[id] && q?.resetsAt > Date.now() && (q.depleted || q.remaining === 0 || q.limit > 0 && q.used >= q.limit)
+          ? [{model:knownModels[id],resetsAt:q.resetsAt}] : [])};
+    }}) : null;
   const log = (text, error = false) => writeHubLog(home, name, text + '\n', error);
   const children = new Set();
   let stopped = false, failed = false, failureReason = 'START_FAILED', hubChild = null, misses = 0;
@@ -42,7 +56,7 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
   const health = async (url) => {
     try { return (await fetch(url, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; }
   };
-  const signal = () => { stopped = true; wake?.(); for (const child of children) child.kill('SIGTERM'); };
+  const signal = () => { stopped = true; wake?.(); void lowPriority?.stop(); };
   for (const event of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(event, signal);
   try {
     let state = readHubState(home, name);
@@ -84,11 +98,12 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
     let stable = false;
     writeHubState(home, name, { mode: 'HEALTHY', failures: priorFailures, t: healthyAt, retryAt: null, reason: 'NONE' });
     log(`launchd hub supervisor: ${name}${reachable ? ' (standby; reachable hub retained)' : ''}`);
+    lowPriority?.tick();
     while (!stopped && !failed) {
       await pause();
       if (stopped || failed) break;
       if (proxy && !(await health(proxy))) { failureReason = 'PROXY_UNREACHABLE'; throw Error('TTADK proxy became unreachable'); }
-      if (probe()) misses = 0;
+      if (probe()) { misses = 0; lowPriority?.tick(); }
       else {
         misses++;
         const owned = hubChild && children.has(hubChild);
@@ -114,6 +129,7 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
     return 1;
   } finally {
     stopped = true;
+    await lowPriority?.stop();
     for (const child of children) child.kill('SIGTERM');
     if (children.size) await new Promise((r) => setTimeout(r, 200));
     const closed = [...children].map(child => new Promise(resolve => child.once('close', resolve)));

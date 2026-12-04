@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { poolOf } from './trae-health.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
+import { freshTraeQueueTime } from './trae-queue-evidence.mjs';
 
 export const BALANCE = Object.freeze({ reserveShare: 0.15, loadPercent: 60, queuePosition: 300,
   freshMin: 30, expiresH: 6, burnWindowMin: 120, burnMinSpanMin: 10, queueWriteMs: 60000 });
@@ -52,9 +53,9 @@ export const modelLoad = (rows, model, now = Date.now()) => {
   return { ...busiest[1], source: family.length ? 'family' : 'account', models: candidates.map(([id]) => id) };
 };
 const queueRow = (r, now) => {
-  if (!r || age(r.t, now) == null) return null;
+  if (!r || !freshTraeQueueTime(r.t, now)) return null;
   const position = num(r.position), highPos = num(r.high?.position);
-  const high = age(r.high?.t, now) != null && highPos > BALANCE.queuePosition ? { t: r.high.t, position: highPos } : null;
+  const high = freshTraeQueueTime(r.high?.t, now) && highPos > BALANCE.queuePosition ? { t: r.high.t, position: highPos } : null;
   return { t: r.t, position: position != null && position >= 0 ? position : null,
     state: ['queued', 'waiting', 'ready'].includes(r.state) ? r.state : 'unknown',
     ...(num(r.drainPerMin) !== null ? { drainPerMin:num(r.drainPerMin) } : {}), lowPriority: typeof r.lowPriority === 'boolean' ? r.lowPriority : null, ...(high ? { high } : {}) };
@@ -88,7 +89,7 @@ const writeLaneState = (home, model, sample, now = Date.now()) => {
     }
     const rows = readLaneState(home, now), prev = rows[model], t = num(sample.t) ?? now;
     let drainPerMin = null;
-    if (prev && sample.position != null && prev.position != null && t > prev.t
+    if (prev && sample.position != null && prev.position != null && t > prev.t && freshTraeQueueTime(prev.t,t)
       && ['queued', 'waiting'].includes(prev.state)) {
       const dt = (t - prev.t) / 60000, drop = prev.position - sample.position;
       if (dt > 0 && drop >= 0) drainPerMin = drop / dt;
@@ -109,7 +110,7 @@ const writeLaneState = (home, model, sample, now = Date.now()) => {
 
 // Nonblocking cross-process lock + atomic rename. A timer coalesces pending updates, with at most one shared-file
 // write per minute. Telemetry never delays a worker or changes the number of launches. Last sampled observation wins;
-// retain any sampled position >300 for 30 min even when a later event clears that queue.
+// retain any sampled position >300 for 10 min even when a later event clears that queue.
 export const writeQueueState = (home, family, pending, now = Date.now()) => {
   const file = path.join(home, 'queue-state.json'), lock = `${file}.lock`;
   let held = false;
@@ -124,7 +125,7 @@ export const writeQueueState = (home, family, pending, now = Date.now()) => {
     if (!q) return 0;
     const high = [prev?.high, q.high, prev?.position > BALANCE.queuePosition ? { t: prev.t, position: prev.position } : null,
       q.position > BALANCE.queuePosition ? { t: q.t, position: q.position } : null]
-      .filter((h) => h && age(h.t, now) != null).sort((a, b) => b.t - a.t)[0];
+      .filter((h) => h && freshTraeQueueTime(h.t, now)).sort((a, b) => b.t - a.t)[0];
     rows[family] = { ...(prev?.t > q.t ? prev : q), ...(high ? { high } : {}) };
     const clean = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, queueRow(v, now)]));
     const tmp = `${file}.${process.pid}`;
@@ -152,7 +153,7 @@ export const createQueueRecorder = (home, model, submittedAt = null) => {
     let lowQueue, lowStart;
     if (!sawWork && typeof pending.lowPriority === 'boolean') lowPriorityTurn = pending.lowPriority;
     if (pending.lowPriority === true && position > 0 && ['queued','waiting'].includes(pending.state)) {
-      const drain = priorPosition && age(priorPosition.t,t) !== null && t > priorPosition.t && position <= priorPosition.position
+      const drain = priorPosition && freshTraeQueueTime(priorPosition.t,t) && t > priorPosition.t && position <= priorPosition.position
         ? (priorPosition.position - position) * 60000 / (t - priorPosition.t) : null;
       pending.drainPerMin = drain;
       lowQueue = { t, position, drainPerMin: drain };

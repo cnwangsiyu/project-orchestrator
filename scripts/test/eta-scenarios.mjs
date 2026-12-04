@@ -25,9 +25,14 @@ const env = {HOME:home, RULES_SHARED:tmp, RES_DIR:path.join(tmp,'res'), PATH:`${
   TRAE_PROBE:'0', ROUTE_RR:path.join(tmp,'rotation')};
 const bucket = (depleted=true) => ({depleted, used:depleted?80:1, limit:80, remaining:depleted?0:79, resetsAt:now+360*min});
 const lane = (position, drainPerMin, extra={}) => ({t:now, state:'queued', position, drainPerMin, lowQueue:{t:extra.t??now,position,drainPerMin}, ...extra});
-const route = ({lanes={}, familyQueue={}, resetMin=540, ttAvailable=false, daily={[SOL]:bucket(),[ASTRA]:bucket()}, args=['implement-hard'], history=[]}={}) => {
+const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, resetMin=540, ttAvailable=false,
+  daily={[SOL]:bucket(),[ASTRA]:bucket()}, args=['implement-hard'], allowQueue=true, history=[]}={}) => {
   fs.writeFileSync(path.join(traeHome,'lane-state.json'),JSON.stringify(lanes));
   fs.writeFileSync(path.join(traeHome,'queue-state.json'),JSON.stringify(familyQueue));
+  fs.writeFileSync(path.join(traeHome,'queue-status.json'),JSON.stringify(queueStatus));
+  const probeDir = path.join(traeHome,'low-priority-probes');
+  fs.mkdirSync(probeDir,{recursive:true});
+  fs.writeFileSync(path.join(probeDir,`${SOL}.json`),JSON.stringify(probe ? {tiny:{sample:{resetsAt:daily[SOL]?.resetsAt,...probe}}} : {}));
   fs.writeFileSync(outcomes,history.map(JSON.stringify).join('\n'));
   const tt = {name:'ttadk',kind:'ttadk',home:path.join(tmp,'tt'),models:[SOL,'gpt-5.6-terra'],healthy:ttAvailable,
     reason:ttAvailable?null:'its daily token quota is used up',windows:[],usage:{used:ttAvailable?10:100,limit:100,resetsAt:now+resetMin*min}};
@@ -37,7 +42,7 @@ const route = ({lanes={}, familyQueue={}, resetMin=540, ttAvailable=false, daily
   fs.writeFileSync(cache,JSON.stringify({checkedAt:now,claude:[{label:'week',used:10,resetsAt:now+120*60*min,windowMins:10080}],
     codexAccounts:[tt,tr],errors:{},history:{}}));
   const flags = ['implement-hard','implement','debug','science'].includes(args[0]) ? ['--impact','service'] : [];
-  const raw = execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...args,...flags,'--allow-low-priority-queue','--dry','--json'],
+  const raw = execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...args,...flags,...(allowQueue?['--allow-low-priority-queue']:[]),'--dry','--json'],
     {env,encoding:'utf8',stdio:['ignore','pipe','pipe']});
   assert.equal(raw.trim().split('\n').length,1,'dry JSON stdout is a single document');
   return JSON.parse(raw);
@@ -91,6 +96,31 @@ try {
   r=route({lanes:{[ASTRA]:{...stuck,t:now-31*min,lowQueue:{...stuck.lowQueue,t:now-31*min}}}});
   const expired=r.eta.find(x=>x.model===ASTRA&&x.account==='trae');
   assert.equal(expired.confidence,'UNKNOWN');assert.equal(expired.stalled,false,'stale stuck telemetry is unknown');
+  const normal = {args:['implement'],allowQueue:false,ttAvailable:true};
+  const solEta = result => result.eta.find(x=>x.model===SOL&&x.account==='trae');
+  const old = now-10*min-1, staleQueue = {lanes:{[SOL]:lane(112,0,{state:'waiting',t:old})},
+    familyQueue:{gpt:{t:old,state:'queued',position:139,drainPerMin:0,lowPriority:true}},
+    queueStatus:{thread:{at:old,modelId:SOL,state:'waiting'}}};
+  r=route({...normal,...staleQueue});
+  assert.equal(solEta(r).confidence,'UNKNOWN');
+  assert.equal(solEta(r).stalled,false);
+  r=route({...normal,...staleQueue, familyQueue:{gpt:{...staleQueue.familyQueue.gpt,t:now}},
+    probe:{t:now,state:'started',startMs:5000,sawQueue:false}});
+  assert.deepEqual([r.pick.account,r.pick.model],['trae',SOL]);
+  assert.equal(solEta(r).startDelayMin,0);
+  assert.equal(solEta(r).unknown,false);
+  assert.equal(solEta(r).basis,'observed-start');
+  r=route({...normal,probe:{t:now,state:'queued',position:112,drainPerMin:0}});
+  assert.equal(r.pick.account,'ttadk');
+  assert.equal(solEta(r).confidence,'STALLED');
+  r=route({...normal,probe:{t:now,state:'queued',position:112,drainPerMin:28}});
+  assert.equal(r.pick.account,'trae');
+  assert.equal(solEta(r).startDelayMin,4);
+  r=route({...normal,probe:{t:old,state:'queued',position:112,drainPerMin:0}});
+  assert.equal(solEta(r).confidence,'UNKNOWN');
+  r=route({...normal,queueStatus:{thread:{at:now,modelId:SOL,state:'waiting'}},
+    probe:{t:now-1,state:'started',startMs:5000,sawQueue:false}});
+  assert.equal(solEta(r).confidence,'STALLED','a newer same-model waiter supersedes the probe');
   r=route({daily:{[SOL]:bucket(),[ASTRA]:{...bucket(),resetsAt:now-1}},
     lanes:{[ASTRA]:lane(18,6),[SOL]:lane(null,null,{state:'ready',lastProgressAt:now})}});
   const moving=r.eta.find(x=>x.model===ASTRA&&x.account==='trae');

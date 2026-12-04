@@ -19,6 +19,8 @@ import { personalBudget, weeklyProjection } from './pipeline/quota.mjs';
 import { activePersonalPriority, PERSONAL_PRIORITY_FILE } from './pipeline/personal-priority.mjs';
 import { availableTtadkModels } from './ttadk-model-access.mjs';
 import { modelLoad } from './company-load.mjs';
+import { readLowPriorityProbe } from './trae-low-priority-probe.mjs';
+import { freshTraeQueueTime, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
 import { readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
@@ -40,7 +42,7 @@ const readHealth = file => { try { return JSON.parse(fs.readFileSync(file,'utf8'
 const recentAstraQueue = (home, health, now) => {
   const queues=home?readHealth(path.join(home,'queue-status.json')):{}, models=home?readHealth(path.join(home,'thread-models.json')):{};
   const lanes=home?readHealth(path.join(home,'lane-state.json')):{}, families=home?readHealth(path.join(home,'queue-state.json')):{};
-  const sources=[], times=[], fresh=t=>nonnegative(t)&&t<=now&&now-t<=1800000;
+  const sources=[], times=[], fresh=t=>freshTraeQueueTime(t,now);
   if(![queues,models,lanes,families].every(object)) return {value:{blocked:true,sources:['unreadable recent-turn queue metadata']},sampledAt:now};
   for(const [thread,q] of Object.entries(queues)) if(object(q)&&fresh(q.at??q.t)
     &&isAstra(q.modelId??q.model??models[thread])
@@ -525,19 +527,25 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         || (freshQuota && Object.values(daily).some(b=>object(b)&&nonnegative(b.used)&&typeof b.limit==='number'&&b.limit>0&&b.resetsAt>now) && !Object.hasOwn(daily,m) && !['astra','sol','gpt-5.6-sol'].includes(policyModel(m)));
       const mode = kind !== 'trae' ? 'standard' : freshQuota && object(q) && nonnegative(q.used) && typeof q.limit==='number' && q.limit>0 && q.resetsAt>now ? (q.depleted || q.used >= q.limit || q.remaining === 0 ? 'low-priority' : 'priority') : explicitFree ? 'bucket-free' : 'UNKNOWN';
       const direct = telemetry?.[m], directLoad = modelLoad(load,m,now);
+      const queueMs = kind === 'trae' ? TRAE_QUEUE_FRESH_MS : 1800000;
+      const waiterAt = object(queueStatus) ? Object.entries(queueStatus).reduce((latest,[thread,row]) => {
+        const t = row?.at ?? row?.t;
+        return freshTraeQueueTime(t,now) && (['queued','waiting','stalled'].includes(row.state) || row.stalled === true)
+          && modelId(row.modelId ?? row.model ?? threadModels?.[thread]) === m ? Math.max(latest ?? 0,t) : latest;
+      },null) : null;
+      const probe = kind === 'trae' && home && mode === 'low-priority' ? readLowPriorityProbe(home,m,q.resetsAt,now) : null;
       lanes.push({ id:`${name}:${m}:hub`, accountId:name, modelId:m, harness: isClaude?'claude-bg':'hub', efforts:declared(['low','medium','high','xhigh','max']),
         modeEvidence:stamp(mode,kind==='trae'?sample:at,1800000), selectable:true, capabilities:Object.fromEntries(Object.entries(caps).map(([k,v])=>[k,declared(v)])),
-        readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,1800000):null,
-        position:stamp(direct?.position,direct?.t,1800000), drainPerMin:stamp(direct?.drainPerMin,direct?.t,1800000), progressAt:stamp(direct?.lastProgressAt,direct?.t,1800000),
-        ownWaiting: stamp(!object(queueStatus) || Object.entries(queueStatus).some(([thread,q]) =>
-          q && now >= q.at && now-q.at <= 1800000 && ['queued','waiting'].includes(q.state)
-          && (q.modelId ?? q.model ?? threadModels?.[thread]) === m), now),
-        lowQueue: stamp(direct?.lowQueue, direct?.lowQueue?.t, 1800000),
-        lowStart: stamp(direct?.lowStart?.minutes, direct?.lowStart?.t, 1800000),
-        queueState:stamp(direct?.state,direct?.t,1800000),
-        ...(isAstra(m)&&astraRecent?{recentQueue:stamp(astraRecent.value,astraRecent.sampledAt,1800000),hubHealthy:stamp(a.healthy)}:{}),
+        readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,queueMs):null,
+        position:stamp(direct?.position,direct?.t,queueMs), drainPerMin:stamp(direct?.drainPerMin,direct?.t,queueMs), progressAt:stamp(direct?.lastProgressAt,direct?.lastProgressAt,queueMs),
+        ownWaiting: waiterAt === null ? stamp(object(queueStatus) ? false : null,now,queueMs) : stamp(true,waiterAt,queueMs),
+        lowQueue: stamp(direct?.lowQueue, direct?.lowQueue?.t, queueMs),
+        lowStart: stamp(direct?.lowStart?.minutes, direct?.lowStart?.t, queueMs),
+        ...(probe ? {lowProbe:stamp(probe,probe.t,queueMs)} : {}),
+        queueState:stamp(direct?.state,direct?.t,queueMs),
+        ...(isAstra(m)&&astraRecent?{recentQueue:stamp(astraRecent.value,astraRecent.sampledAt,queueMs),hubHealthy:stamp(a.healthy)}:{}),
         loadPercent:stamp(directLoad?.percent,directLoad?.t,1800000), loadSource: directLoad?.source??'UNKNOWN',
-        familyQueue:stamp(familyQueue?.[family],familyQueue?.[family]?.t,1800000) });
+        familyQueue:stamp(familyQueue?.[family],familyQueue?.[family]?.t,queueMs) });
     }
   };
   accounts.forEach((a)=>add(a)); add({},true);

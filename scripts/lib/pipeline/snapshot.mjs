@@ -4,6 +4,7 @@ import { normalizeTraeDaily } from '../trae-quota-aliases.mjs';
 import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback.mjs';
 import { activePersonalPriority } from './personal-priority.mjs';
 import { RUN_USAGE_HISTORY_MS } from './ttadk-reserve.mjs';
+import { TRAE_QUEUE_FRESH_MS } from '../trae-queue-evidence.mjs';
 
 export const FRESHNESS = freeze({ cacheMs: 600000, telemetryMs: 1800000, quotaMs: 1800000 });
 // A frozen object alone is not proof that the normalization boundary ran.
@@ -120,23 +121,27 @@ export function createSnapshot(raw, options = {}) {
   }), 'accounts');
   const lanes = byId(rows(raw.lanes, 'lanes').map((l) => {
     const prefix = `lanes.${l.id}`;
+    const queueMs = accounts.find(a => a.id === l.accountId)?.kind === 'trae' ? TRAE_QUEUE_FRESH_MS : FRESHNESS.telemetryMs;
     const modeEvidence = obs(l.modeEvidence ?? l.mode, `${prefix}.mode`, (m) => ['standard', 'priority', 'low-priority', 'bucket-free'].includes(m), FRESHNESS.quotaMs);
     return { id: l.id, accountId: l.accountId, modelId: modelId(l.modelId), harness: idOK(l.harness) ? l.harness : 'UNKNOWN',
       efforts: obs(l.efforts, `${prefix}.efforts`, (x) => strings(x) && x.every((e) => EFFORTS.includes(e))),
       mode: modeEvidence.value ?? 'UNKNOWN', modeEvidence, selectable: l.selectable === true, evidenced: l.evidenced === true,
-      readyAt: obs(l.readyAt, `${prefix}.readyAt`, nonnegative, FRESHNESS.telemetryMs),
+      readyAt: obs(l.readyAt, `${prefix}.readyAt`, nonnegative, queueMs),
       capabilities: caps(l.capabilities, `${prefix}.capabilities`),
-      position: obs(l.position, `${prefix}.position`, nonnegative, FRESHNESS.telemetryMs),
-      drainPerMin: obs(l.drainPerMin, `${prefix}.drainPerMin`, nonnegative, FRESHNESS.telemetryMs),
-      queueState: obs(l.queueState ?? l.state, `${prefix}.queueState`, (v) => ['queued', 'waiting', 'ready'].includes(v), FRESHNESS.telemetryMs),
-      progressAt: obs(l.progressAt, `${prefix}.progressAt`, (v) => nonnegative(v) && v <= decisionAt && decisionAt - v <= FRESHNESS.telemetryMs, FRESHNESS.telemetryMs),
+      position: obs(l.position, `${prefix}.position`, nonnegative, queueMs),
+      drainPerMin: obs(l.drainPerMin, `${prefix}.drainPerMin`, nonnegative, queueMs),
+      queueState: obs(l.queueState ?? l.state, `${prefix}.queueState`, (v) => ['queued', 'waiting', 'ready'].includes(v), queueMs),
+      progressAt: obs(l.progressAt, `${prefix}.progressAt`, (v) => nonnegative(v) && v <= decisionAt && decisionAt - v <= queueMs, queueMs),
       loadPercent: obs(l.loadPercent, `${prefix}.loadPercent`, nonnegative, FRESHNESS.telemetryMs),
       loadSource: ['model', 'family', 'account'].includes(l.loadSource) ? l.loadSource : 'UNKNOWN',
-      ownWaiting:obs(l.ownWaiting,`${prefix}.ownWaiting`,bool,FRESHNESS.telemetryMs),
-      lowQueue:obs(l.lowQueue,`${prefix}.lowQueue`,object,FRESHNESS.telemetryMs),
-      lowStart:obs(l.lowStart,`${prefix}.lowStart`,nonnegative,FRESHNESS.telemetryMs),
-      familyQueue:obs(l.familyQueue,`${prefix}.familyQueue`,object,FRESHNESS.telemetryMs),
-      recentQueue:obs(l.recentQueue,`${prefix}.recentQueue`,v=>object(v)&&typeof v.blocked==='boolean',FRESHNESS.telemetryMs),
+      ownWaiting:obs(l.ownWaiting,`${prefix}.ownWaiting`,bool,queueMs),
+      lowQueue:obs(l.lowQueue,`${prefix}.lowQueue`,object,queueMs),
+      lowStart:obs(l.lowStart,`${prefix}.lowStart`,nonnegative,queueMs),
+      ...(l.lowProbe === undefined ? {} : { lowProbe:obs(l.lowProbe,`${prefix}.lowProbe`,v=>object(v) && (v.state === 'started'
+        ? nonnegative(v.startMs) && bool(v.sawQueue) : v.state === 'queued'
+          && (v.position === null || nonnegative(v.position)) && (v.drainPerMin === null || nonnegative(v.drainPerMin))),queueMs) }),
+      familyQueue:obs(l.familyQueue,`${prefix}.familyQueue`,object,queueMs),
+      recentQueue:obs(l.recentQueue,`${prefix}.recentQueue`,v=>object(v)&&typeof v.blocked==='boolean',queueMs),
       ...(l.hubHealthy===undefined?{}:{hubHealthy:obs(l.hubHealthy,`${prefix}.hubHealthy`,bool,FRESHNESS.cacheMs)}),
       bucketIds: unique(array(l.bucketIds).filter(idOK)), costs: rows(l.costs ?? [], `${prefix}.costs`).map((c) => ({
         bucketId: c.bucketId, unit: c.unit, amount: nonnegative(c.amount) ? c.amount : null,

@@ -2,6 +2,7 @@ import { isAstra, array, object, finite, nonnegative, company, freeze, matchesMo
 import { ASTRA, SOL, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
+import { freshTraeQueueTime, traeQueueValue } from '../trae-queue-evidence.mjs';
 
 export function personalFallbackPolicy(raw, now) {
   if (!nonnegative(now) || !object(raw) || typeof raw.enabled !== 'boolean' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.since ?? '')
@@ -87,8 +88,10 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
       const lanes = snapshot.lanes.filter(lane => lane.accountId === account.id && lane.modelId === id);
       if (!model || model.effortsStatus !== 'KNOWN' || !lanes.length
         || lanes.some(lane => !known(lane.efforts) || lane.harness === 'UNKNOWN')) return null;
-      if (lanes.some(lane => known(lane.recentQueue)?.blocked
-        && array(known(lane.recentQueue)?.sources).some(source => String(source).startsWith('unreadable ')))) return null;
+      if (lanes.some(lane => {
+        const recent = traeQueueValue(lane.recentQueue,snapshot.decisionAt);
+        return recent?.blocked && array(recent.sources).some(source => String(source).startsWith('unreadable '));
+      })) return null;
     }
   }
   const capacityCodes = ['DAY_QUOTA_EXHAUSTED', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'];
@@ -102,19 +105,20 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
   const unavailable = row => {
     const { account, lane } = candidateParts(snapshot, row.candidate);
     if (unavailableDayQuota(account, lane, snapshot) || row.predicates.some(predicate => !predicate.ok && capacityCodes.includes(predicate.reason?.code))) return true;
-    if (known(lane.position) === 0 && known(lane.queueState) === 'ready') return false;
-    const position = known(lane.position), drain = known(lane.drainPerMin);
+    const queueValue = account.kind === 'trae' ? o => traeQueueValue(o,snapshot.decisionAt) : known;
+    if (queueValue(lane.position) === 0 && queueValue(lane.queueState) === 'ready') return false;
+    const position = queueValue(lane.position), drain = queueValue(lane.drainPerMin);
     if (!row.estimate.stalled && position >= 0 && position !== null && drain > 0
-      && ['queued', 'waiting', 'ready'].includes(known(lane.queueState))
+      && ['queued', 'waiting', 'ready'].includes(queueValue(lane.queueState))
       && position / drain <= policy.queueWaitMinutes) return false;
     const usage = known(account.quota.find(bucket => bucket.bucketId === row.candidate.modelId)?.usage);
     const exhausted = usage && usage.resetsAt > snapshot.decisionAt && (usage.depleted || usage.used >= usage.limit);
-    const family = known(lane.familyQueue), recent = known(lane.recentQueue);
+    const family = queueValue(lane.familyQueue), recent = queueValue(lane.recentQueue);
     const recentQueue = recent?.blocked === true || family?.position > 0 || family?.high?.position > 0
-      && family.high.t <= snapshot.decisionAt && snapshot.decisionAt - family.high.t <= 1800000
+      && freshTraeQueueTime(family.high.t,snapshot.decisionAt)
       || ['queued', 'waiting'].includes(family?.state);
     return row.estimate.stalled
-      || exhausted && (known(lane.position) > 0 || ['queued', 'waiting'].includes(known(lane.queueState)) || recentQueue);
+      || exhausted && (position > 0 || ['queued', 'waiting'].includes(queueValue(lane.queueState)) || recentQueue);
   };
   if (!max.every(unavailable)) return null;
   const alternatives = max.map(row => ({ account: row.candidate.accountId, model: row.candidate.modelId,

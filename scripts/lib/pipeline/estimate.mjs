@@ -1,4 +1,5 @@
-import { lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
+import { lowPriorityProbe, lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
+import { freshTraeQueueTime, traeQueueValue } from '../trae-queue-evidence.mjs';
 import { workMinutes, requestsFor, laneEta, ttadkEta, patienceMinutes, ETA } from '../eta.mjs';
 import { known, freeze, reason } from './common.mjs';
 import { company, policyModel, isAstra } from './common.mjs';
@@ -50,26 +51,29 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
 }
 
 function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
-  const ready = known(l.readyAt), position = known(l.position), drainPerMin = known(l.drainPerMin);
-  const state = known(l.queueState);
+  const queueValue = a.kind === 'trae' ? o => traeQueueValue(o, now) : known;
+  const ready = queueValue(l.readyAt), position = queueValue(l.position), drainPerMin = queueValue(l.drainPerMin);
+  const state = queueValue(l.queueState);
   const directlyQueued = a.kind === 'trae' && position > 0 && ['queued', 'waiting'].includes(state);
-  const progressing = known(l.progressAt) !== null && !directlyQueued;
+  const progressing = queueValue(l.progressAt) !== null && !directlyQueued;
   const directReady = position === 0 && state === 'ready', directClear = progressing || directReady;
   // Direct progress wins over coarse congested-sibling/account load evidence.
   const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
-  const dq=known(a.quota.find(q=>q.bucketId===l.modelId)?.usage), fq=known(l.familyQueue);
-  const observedLowQueue = a.kind === 'trae' && (known(l.lowQueue)?.position > 0
-    || fq?.lowPriority === true && fq.position > 0);
+  const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
+  const probe = depleted && lowPriorityProbe(l, now);
+  const dq=known(a.quota.find(q=>q.bucketId===l.modelId)?.usage), fq=probe ? null : queueValue(l.familyQueue);
+  const observedLowQueue = a.kind === 'trae' && (probe ? probe.state === 'queued'
+    : queueValue(l.lowQueue)?.position > 0 || fq?.lowPriority === true && fq.position > 0);
   const effectiveMode = observedLowQueue ? 'low-priority' : l.mode;
   const highPriority = availablePriorityQuota(effectiveMode, dq, now);
   const congested = !highPriority && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
-  const familyPosition = finite(fq?.position) ? fq.position : finite(fq?.high?.position) && fq.high.t <= now && now - fq.high.t <= 1800000 ? fq.high.position : null;
+  const familyPosition = finite(fq?.position) ? fq.position : finite(fq?.high?.position) && freshTraeQueueTime(fq.high.t, now) ? fq.high.position : null;
   const familyDrain = finite(fq?.drainPerMin) ? fq.drainPerMin : null;
   const familyQueueWait = familyPosition > 0 && familyDrain > 0 ? familyPosition / familyDrain : null;
   const familyStalled = !directClear && familyPosition > 0 && familyDrain === 0;
-  const queued=observedLowQueue||position>0||['queued','waiting'].includes(state)
+  const queued=probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state)
     ||!directClear&&(fq?.position>0||['queued','waiting'].includes(fq?.state));
-  const recent = a.kind === 'trae' && isAstra(l.modelId) ? known(l.recentQueue) : null;
+  const recent = a.kind === 'trae' && isAstra(l.modelId) && !probe ? queueValue(l.recentQueue) : null;
   const recentAstraQueue = recent?.blocked === true;
   const unreadableRecent = recentAstraQueue && Array.isArray(recent.sources) && recent.sources.length > 0
     && recent.sources.every(source => /^unreadable recent-turn /.test(source));
@@ -87,8 +91,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
       bucketDepleted: l.mode === 'low-priority'&&!astraNoLoad, congested: congested && !directReady, progressing,
       unknown: ready === null && !directClear && !(position !== null && drainPerMin > 0) && !astraNoLoad, startDelayMin: ready === null ? 0 : Math.max(0, (ready - now) / 60000) });
   // Startup for a new depleted turn is distinct from throughput of running turns.
-  const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
-  const low = (depleted || observedLowQueue) && lowPriorityStart(l);
+  const low = (depleted || observedLowQueue) && lowPriorityStart(l, now);
   if (!capacityReset && low?.stalled) {
     raw = {startDelayMin:null,completionMin:null,stalled:true,basis:'stalled'};
   } else if (!capacityReset && low && low.minutes !== null) {
