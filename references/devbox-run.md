@@ -331,6 +331,15 @@ The summary/log records every patch path and the previous job from the slot
 receipt or controller take journal (if both are unavailable, legacy slots explicitly say unknown). These patch files are not
 removed by slot reuse or this change's GC.
 
+For `video-agent` snapshots containing the VAK devbox verifier, the runner
+checks the warm VAK install stamp against the installed vendored render-host
+entry and its `compatibility.json` before launching the command. A slot may
+have a clean source checkout but keep `node_modules` written by a different
+job. If the install does not match the pinned lockfile or the manifest is
+missing, the runner drops only `.data/devbox-verify/install.sha` in the leased
+worktree. VAK's verifier then runs its normal `npm ci`; the runner does not
+remove `node_modules` or modify the host-wide npm cache.
+
 ## CPU budgets and unit sharding
 
 On enrolled CN hosts the runner refreshes admission metrics before requesting a slot

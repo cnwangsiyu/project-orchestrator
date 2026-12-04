@@ -373,7 +373,7 @@ with patch.object(pathlib.Path,'resolve',resolve):
   assert.equal(hash(remoteScripts['input-exists']), 'c7833da1018f3e20a66668d29ee5566123efc51e3fec9a3419a1fc8951bdfccf', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.checkout), '162239ccf56fc01ed8ccb1239f1821525146932fa4f2744e800779c2aba9130e', 'checkout snapshot includes pinned donor completeness check');
   assert.equal(hash(remoteScripts.submodule), 'c6143ab3755aeb71b0f56d09d3e465d2e291b9f55491809330c53941b3c3d6a0', 'submodule snapshot includes pinned donor completeness and offline legacy-clone pin import');
-  assert.equal(hash(remoteScripts.run), 'ca3049171a6dabe13f0be9d6d77b1f9dd2b3b41c60a2b675a3ce740ed441c999', 'run wire snapshot includes the scoped cwd permission handling');
+  assert.equal(hash(remoteScripts.run), 'bfce33624c54a39cac49d872952c869a8153bda7c66d70100a0c1881ec8b8a6d', 'run wire snapshot includes the leased VAK install check');
   assert.equal(hash(remoteScripts.cleanup), '3136aefe64ad220eff3bae5b7fc07eb9c5080247c812efbc3679041ec9c06ac4', 'cleanup wire snapshot includes guarded read-only owned-tree TMPDIR removal');
   assert.equal(hash(remoteScripts.reconnect), 'f295dcd2e9b544f8880451391c4eb59e36748e9be32410c200ea986482b09a73', 'reconnect wire snapshot includes guarded read-only owned-tree TMPDIR recovery');
   for (const [operation, source] of Object.entries(remoteScripts)) assert.equal(treeScript(operation, source, '', {}), source, 'legacy script unchanged: ' + operation);

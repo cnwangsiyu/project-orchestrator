@@ -20,6 +20,7 @@ import { controlOptions, muxFailure, muxRetrySafe } from './lib/devbox-ssh.mjs';
 import { retentionPython } from './lib/devbox-retention.mjs';
 import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
+import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -1146,7 +1147,7 @@ sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: pythonHeader + retentionPython + runDataCleanupPython + runTmpdirPython + `import ctypes, subprocess, shlex, shutil
+  run: pythonHeader + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, subprocess, shlex, shutil
 if d.get('root'):
     disk=os.statvfs(d['root'])
     if disk.f_bavail*disk.f_frsize<53*1073741824:
@@ -1223,6 +1224,7 @@ def stop_group(sig):
 try:
     if cancelled or (ctl/'cancel').exists(): result=143
     else:
+        if d.get('validateVakInstall'): validate_vak_install(d['workspace'])
         d['env']={**d['env'],'TMPDIR':create_run_tmpdir(ctl)}
         bootstrap='if [ -f "$HOME/devbox-env.sh" ]; then . "$HOME/devbox-env.sh"; else export PATH="$HOME/.local/node/bin:$HOME/.local/bin:$PATH"; fi'
         exports='; '.join('export '+key+'='+shlex.quote(value) for key,value in d['env'].items())
@@ -3071,7 +3073,7 @@ async function shard(opts) {
         const caches = { GRADLE_USER_HOME: `${root}/shared/gradle`, npm_config_cache: `${root}/shared/npm`, PNPM_STORE_DIR: `${root}/shared/pnpm`, CCACHE_DIR: `${root}/shared/ccache`, CCACHE_MAXSIZE: '20G', PIP_CACHE_DIR: `${root}/shared/pip`, DEVBOX_TOOLCHAINS: `${root}/shared/toolchains` };
         const commandStart = Date.now();
         const commandMarker = `DEVBOX_COMMAND_STARTED_${path.posix.basename(data.control)}`;
-        const result = await ssh(row, 'run', { ...data, stream: true, command: job, commandMarker, cpus: attempt.cpus, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
+        const result = await ssh(row, 'run', { ...data, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
           state, timeout: remaining(), onOutput: emit, deferOutputEnd: true,
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
@@ -3891,6 +3893,7 @@ async function main(args) {
     if (opts.unitSerialReason) opts.workers = undefined;
     const coordinateWorkers = opts.workers && opts.shards === 1;
     if (coordinateWorkers) batchBy = `${opts.task}-batch-${runId}`;
+    opts.validateVakInstall = opts.project === 'video-agent' && opts.snapshot.files.includes('scripts/verify-devbox-remote.mjs');
     delete opts.snapshot.files;
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
     if (opts.units && !opts.workers && !opts.unitSerialReason)
