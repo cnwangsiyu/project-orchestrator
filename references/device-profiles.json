@@ -1,5 +1,28 @@
 {
   "schema": 1,
+  "leaseProfiles": {
+    "dora-android": {
+      "kind": "dora-android",
+      "platform": "android",
+      "host": "Bytedances-Mac-mini-main.local",
+      "country": "CN",
+      "maxLeaseSec": 1800,
+      "card": "C-20261204-dora-android",
+      "fixture": {
+        "registration": "dora-android-blank-r20261204a93c",
+        "identity": "android-sdk-default-debug-dora-fixture",
+        "inputSha256": "08f61e179a9985adda5eabbca3ccf69940d59c3cc24990d8288a6bd4f8a55c00",
+        "certSha256": "7da789c91bd24de1aee162b4f9e900e60a482afb0e80b03c70faa09a33ac71af",
+        "bundle": "org.example.doratrial.r20261204a93c",
+        "activity": ".MainActivity",
+        "version": "1.0/1",
+        "minSdk": 30,
+        "targetSdk": 34,
+        "tag": "DoraTrialA93C",
+        "marker": "R-DORA-A93C resumed"
+      }
+    }
+  },
   "devices": {
     "iphone8": {
       "model": "iPhone 8 (iPhone10,1)",

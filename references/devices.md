@@ -70,6 +70,22 @@ The claim changes only after installed bundle, version and display name readback
 - For an existing owned WDA session, `safe-state --wda-bundle ID --wda-name NAME --wda-session ID` opens a serial-bound USB forward. It checks the calibrated 414×896 pt geometry, reads unique Settings controls and performs radio changes only for an explicit restore or preset. The Volume Adjustable element is read-only. The Webview T380 preset `webview-silent` means airplane on, Wi-Fi off, Bluetooth on and volume 0. The VAK `vak-offline` preset leaves volume outside the preset. Use an alternative runner with `--observe FILE` when the bound calibration does not apply. An alert or ambiguous control makes affected fields `UNVERIFIED`.
 - Record Mac mute independently in the owning harness and restore it separately. Keep only explicitly approved network, proxy and app-specific changes in the owning harness.
 
+## Dora remote Android (`dora-android`)
+
+Card **C-20261204-dora-android** covers one idle public physical Android in the CN pool, for at most 1,800 seconds without renewal. Use the main mini's scoped executor, not the default ADB server:
+
+```sh
+res device dora-run dora-android --by HOLDER --project PROJECT --task TASK \
+  --serial SERIAL --model MODEL --sdk SDK --artifact /task/signed.apk --sha256 SIGNED_SHA256 \
+  --screenshot /task/dora.png --log /task/dora.log [--seconds 90..1800]
+```
+
+Have the signed, registered artifact and shared signing receipt ready before taking the lease. Only the unique blank `org.example.doratrial.r20261204a93c` fixture is allowed: SDK default debug key, certificate SHA-256 `7da789c9…71af`, no permissions, no network or login. Check the PNG visually for `R-DORA-A93C` and no other content. The JSON result gives per-step wall times and cleanup readbacks; the log contains only the fixture's PID/tag-matched resume marker.
+
+The wrapper verifies Dora occupancy and generation before registering a lease-scoped profile in memory. No permanent `res add`, endpoint/serial log or shared ADB transport is used. The profile, serial, generation, private endpoint and installed-app claim are not reusable outside the wrapper. The typed sequence is install without replace, verified launch, foreground, screenshot, PID-filtered logcat, and `uninstall`. That last verb is only an internal lease step: it requires prior absence, this lease's successful install, current ownership and the exact installed APK hash. It cannot be used on an account/protected app, S21, iPhone or an arbitrary installed APK.
+
+On error or interrupt the wrapper cancels dependent steps, attempts only verifiably owned cleanup, disconnects and stops its private ADB, releases the same Dora generation and checks both detail and occupied inventory before deregistering. An ambiguous acquisition is never blindly released or retried. `UNVERIFIED` means stop and reconcile with the owner, not try another phone. If the controller is forcibly killed before it can call the provider, the private ADB shuts down on pipe EOF and Dora's original deadline bounds the server-side lease.
+
 ## S21
 
 - `wake` uses a non-toggle wake key and dumpsys readback. `ensure-unlocked` tries Android's non-credential dismiss-keyguard command, then reads keyguard state. It never enters a passcode. A black screenshot may reflect `FLAG_SECURE`.

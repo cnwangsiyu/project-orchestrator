@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidLauncherComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
-import { profiles, cableProbe, cableCommand } from './res/device-host.mjs';
+import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
+import { doraCli, doraUsage } from './res/dora-device.mjs';
 import { readCardLog } from './board/card-log.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1437,6 +1438,14 @@ async function main() {
   if (!verb || verb === '--help' || id === '--help') {
     console.log('res device VERB ID --by HOLDER --project PROJECT --task TASK [options]');
     for (const [action, names] of Object.entries(options)) console.log(`  ${action} ${names.map(name => '--' + name).join(' ')}`);
+    console.log(doraUsage);
+    return;
+  }
+  if (verb === 'dora-run') {
+    if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'dora-run requires the transient dora-android profile');
+    const result = await doraCli(args, { profile: leaseProfiles[id], root, lock });
+    emit(result);
+    if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
   const parsed = parse(verb, args, true);

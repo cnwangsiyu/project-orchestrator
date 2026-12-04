@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { sshArgs } from '../mini2-run.mjs';
 import { shellQuote } from './device-platform.mjs';
 
-export const profiles = JSON.parse(fs.readFileSync(new URL('../../references/device-profiles.json', import.meta.url))).devices;
+const config = JSON.parse(fs.readFileSync(new URL('../../references/device-profiles.json', import.meta.url)));
+export const { devices: profiles, leaseProfiles } = config;
 export const cableProbe = fileURLToPath(new URL('./mini2_link.py', import.meta.url));
 
 export function cableCommand(link, executable, args) {
