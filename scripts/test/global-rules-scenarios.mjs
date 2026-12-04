@@ -25,6 +25,7 @@ try {
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
   assert.equal(digest.version, '2026-12-04.2');
+  assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
   assert.match(digest.text, /admitted TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*high-priority TRAE Astra/);
   assert.match(digest.worker, /15-minute confirmed no-work deadline.*second hop.*5-minute notice.*30-minute maximum/);
   assert.match(digest.worker, /dismiss-debug-dialog, and if that tap immediately raises the app's own .* confirmation, tap its Confirm once; log both\. Never tap CREATE A GROUP/);

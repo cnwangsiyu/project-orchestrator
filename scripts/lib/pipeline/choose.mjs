@@ -91,6 +91,24 @@ export function orderCandidates(task, snapshot, rows) {
     const immediatePriority = poolRows.filter(r => ready(r) && r.estimate.startDelayMin === 0 && r.estimate.balance?.admission?.highPriority === true);
     if (immediatePriority.length) cohort = cohort.filter(r => !poolRows.includes(r) || immediatePriority.includes(r));
   }
+  // C-20261204-hard-company-sol: apply the qualified company ladder before
+  // comparing ETAs, including when ranking an owner's floor-preserving --best.
+  if (task.tier === 'hard' && task.category !== 'image-read' && !interactive && !adversarial(task) && !mandatoryClaude.length) {
+    const serving = cohort.filter(r => r.ok && !stalled(r) && companyRowCanServe(snapshot, r));
+    const match = (kind, models) => serving.filter(r => parts(r).account.kind === kind
+      && models.includes(policyModel(r.candidate.modelId)));
+    const models = hardPreference(task);
+    const hubs = models.flatMap(rung => rung === ASTRA
+      ? [match('trae', [ASTRA])] : [match('trae', [SOL]), match('ttadk', [SOL])]);
+    const preferred = [...hubs, ...models.map(rung => match('cursor', [rung])), match('ttadk', [ASTRA])].find(rows => rows.length);
+    if (preferred) cohort = preferred;
+    else {
+      const personal = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
+        && snapshot.personalAccounts.includes(r.candidate.accountId) && [ASTRA, SOL].includes(policyModel(r.candidate.modelId)));
+      const standingAstra = personal.filter(r => r.predicates.some(p => p.personalFallback?.astraApprovalRef));
+      if (personal.length) cohort = standingAstra.length ? standingAstra : personal;
+    }
+  }
   const priority = snapshot.personalPriority;
   if (priority?.mode === 'prefer-first') {
     // Honor the admitted window before finish ties or the company ladder remove it.
@@ -135,9 +153,6 @@ export function orderCandidates(task, snapshot, rows) {
     && parts(r).account.kind === 'trae' && isAstra(r.candidate.modelId)
     && r.estimate.balance?.admission?.highPriority === true) : [];
   if (normalAstra.length) cohort = normalAstra;
-  const hardAstra = task.tier === 'hard' ? cohort.filter(r => r.ok && ready(r) && isAstra(r.candidate.modelId)
-    && r.predicates.some(p => p.personalFallback?.astraApprovalRef && p.personalFallback.preferOverLowerCompany)) : [];
-  if (hardAstra.length) cohort = hardAstra;
   if (interactive) {
     const channel = r => {
       const kind = parts(r).account.kind;
@@ -248,8 +263,6 @@ export function orderCandidates(task, snapshot, rows) {
   }
   const companyClass = (r) => company(candidateParts(snapshot,r.candidate).account) || (companyDevice(snapshot) && !isReview(task) && matchingApproval(task,snapshot,r.candidate,'personal-quota',true)) ? 0 : 1;
   if (cohort.some((r) => companyClass(r) === 0)) cohort = cohort.filter((r) => companyClass(r) === 0);
-  const standingAstra = cohort.filter(r => r.ok && ready(r) && r.predicates?.some(p => p.personalFallback?.astraApprovalRef));
-  if (task.tier === 'hard' && standingAstra.length) cohort = cohort.filter(r => company(candidateParts(snapshot,r.candidate).account) || standingAstra.includes(r));
   const spare=(r)=>{const a=candidateParts(snapshot,r.candidate).account,b=known(a.budget);return a.kind!=='claude'||tolerateClaude(task,b);};
   if(cohort.some(spare)) cohort=cohort.filter(spare);
   const noCompany=!companyDevice(snapshot);
@@ -360,7 +373,7 @@ export function orderDispatch(task, snapshot, rows) {
   if (!strong.length) return baseline;
   const selectedStrong = strong.find(r => r.candidate.id === selected?.id);
   if (selectedStrong) return freeze({ ...baseline, terms: { ...baseline.terms, traeStrongDeadline: true } });
-  if (!personal) return baseline;
+  if (task.tier === 'hard' || !personal) return baseline;
   const equivalent = strong.filter(r => traeStrongModels[r.candidate.modelId] === personal.modelId);
   const currentSol = strong.filter(r => r.candidate.modelId === 'gpt-6.2-sol');
   const traeStrong = equivalent.length ? equivalent : currentSol;

@@ -103,22 +103,25 @@ try {
     const raw = fixture([ASTRA]); queued(raw, 45);
     assert.equal(run(raw, task({ category: 'implement-hard', impact: 'service' })).primary.candidate.accountId, 'ttadk');
   });
-  for(const condition of ['stalled','late','exhausted','restricted'])check(`hard Astra fallback beats ready lower-class company Sol: ${condition}`,()=>{
-    // Keep this baseline fallback test outside the TTADK 6.1 exception.
+  for(const condition of ['stalled','late','exhausted','restricted'])check(`ready company Sol keeps priority over hard personal Astra: ${condition}`,()=>{
     const raw=fixture([SOL,ASTRA],'chatgpt','gpt-6.2-sol'),lane=companyAstra(raw);
     if(condition==='late')lane.drainPerMin=10;
     if(condition==='exhausted') {
-      Object.assign(lane,{readyAt:NOW,queueState:'ready',position:0});
+      Object.assign(lane,{position:16,drainPerMin:1});
       raw.accounts[1].quota=[{bucketId:lane.modelId,usage:{used:58,limit:58,depleted:true,resetsAt:NOW+3600000}}];
     }
     if(condition==='restricted')raw.health=[{accountId:'trae',modelId:lane.modelId,restricted:true,generation:'astra-only',until:NOW+3600000}];
-    const {p,v}=launchesPersonal(raw,task({category:'implement-hard',impact:'service'}));
-    assert.equal(p.primary.candidate.modelId,ASTRA);assert.equal(p.primary.personalFallback.preferOverLowerCompany,true);
-    assert.match(v.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.2-sol available as lower-class alternative/);
-    assert.match(v.why.join('\n'),/task estimate.*chosen lane: personal.*start now.*alternatives:.*start now/);
+    queued(raw, 16);
+    const t=task({category:'implement-hard',impact:'service'});
+    const p=run(raw,t),v=view(p,raw);
+    assert.equal(p.primary.candidate.accountId,'ttadk');assert.equal(p.primary.candidate.modelId,'gpt-6.2-sol');
+    assert.ok(p.trace.candidates.filter(r=>r.candidate.accountId==='main'&&r.candidate.modelId===ASTRA)
+      .every(r=>!r.predicates.find(p=>p.ruleId==='pScopedApproval').personalFallback?.astraApprovalRef));
+    assert.match(v.why.join('\n'),/task estimate.*chosen lane: company.*start now/);
     assert.ok(v.notes.some(s=>/task estimate.*lane: start now/.test(s)));
     assert.ok(!v.why.some(s=>/est\. ~|estimated completion/.test(s)));
-    assert.ok(['ttadk','trae'].includes(run(raw).primary.candidate.accountId),'non-hard tasks still use a startable company row');
+    deny(raw,'ttadk');deny(raw,'trae');
+    assert.equal(launchesPersonal(raw,t).p.primary.candidate.modelId,ASTRA);
   });
   check('any ready or short-wait company Astra vetoes personal Astra, across accounts and releases',()=>{
     for(const wait of [0,4,5]) {

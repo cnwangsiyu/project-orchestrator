@@ -70,6 +70,11 @@ try {
   assert.equal(route('lookup', 'light').pick.model, 'gpt-6.1-terra');
   assert.equal(route('implement', 'normal').pick.model, 'gpt-6.2-sol');
   assert.equal(route('implement-hard', 'hard').pick.model, 'gpt-6.2-astra');
+  const hardSol = route('implement-hard', 'hard-sol', ['--exclude-model', 'gpt-6.2-astra'], false);
+  assert.equal(hardSol.pick?.account, 'cursor', JSON.stringify(hardSol.plan.trace.candidates
+    .filter(r => r.candidate.modelId === 'gpt-6.2-sol').map(r => [r.candidate.effort, r.predicates.filter(p => !p.ok).map(p => p.reason.code)])));
+  assert.equal(hardSol.pick.model, 'gpt-6.2-sol');
+  assert.equal(cursor(hardSol.pick.workerArgs, 'Run hard fixture on the Sol fallback').status, 0);
   for (const [category, opts] of [['implement', ['--needs-steering']], ['implement', ['--sandbox', 'workspace-write', '--network', 'off']],
     ['review', ['--security', '--defensive']], ['build-run', ['--impact', 'throwaway']]])
     assert.notEqual(route(category, 'excluded', opts).pick?.account, 'cursor');

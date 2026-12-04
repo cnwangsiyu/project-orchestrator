@@ -92,6 +92,21 @@ try {
     const raw=fixture();exhaust(raw,astra);
     assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,oldAstra);
   });
+  check('hard release picks company Sol over a faster personal Astra, then falls back when company is out',()=>{
+    const raw=fixture(),t=spec({category:'implement-hard',impact:'release'});
+    raw.accounts.find(a=>a.id==='ttadk').providerDenied=false;
+    for (const model of [sol,oldSol,astra,oldAstra]) exhaust(raw,model,{wait:16});
+    raw.etaHistory=[['ttadk',oldSol,75],['main',astra,5]].flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({
+      attemptId:`${accountId}-${i}`,accountId,modelId,category:'implement-hard',effort:'xhigh',attributed:true,minutes
+    })));
+    const companyPlan=run(raw,t).plan, companyPick=companyPlan.primary.candidate;
+    assert.deepEqual([companyPick.accountId,companyPick.modelId],['ttadk',oldSol],JSON.stringify(companyPlan.trace.candidates
+      .filter(r=>r.candidate.accountId==='ttadk').map(r=>[r.candidate.effort,r.estimate.startDelayMin,r.predicates.filter(p=>!p.ok).map(p=>p.reason.code)])));
+    denyCompany(raw);
+    const {plan}=run(raw,t);
+    assert.deepEqual([plan.primary.candidate.accountId,plan.primary.candidate.modelId],['main',astra]);
+    assert.equal(plan.primary.personalFallback.astraApprovalRef,policy.hardAstraDecisionRef);
+  });
   for (const [account, model] of [['ttadk', oldSol], ['cursor', sol]]) for (const wait of [15,16,800])
   check(`${account} ${wait}-minute start observes the company service boundary`,()=>{
     const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id===account).providerDenied=false;

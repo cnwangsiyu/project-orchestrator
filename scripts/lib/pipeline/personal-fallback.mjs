@@ -1,5 +1,5 @@
 import { isAstra, array, object, finite, nonnegative, company, freeze, matchesModel, known, policyModel } from './common.mjs';
-import { traeStrongModels, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
+import { ASTRA, SOL, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 
@@ -67,6 +67,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
   if (!policy?.enabled || !policy.allowHardPersonalAstra || task.tier !== 'hard' || task.reviewClass
     || account?.kind !== 'chatgpt' || !isAstra(candidate.modelId) || candidate.effort !== 'xhigh'
     || !task.qualityFailures || task.contentLabels.some(label => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(label))) return null;
+  if (rows.some(row => hardCompanyCanServe(snapshot, row))) return null;
   const attempts = task.previousAttempts.filter(attempt => attempt.taskId === task.taskId
     && (attempt.role ?? 'primary') === task.role && attempt.state !== 'planned');
   if (attempts.some(attempt => attempt.actual?.effort === 'max'
@@ -120,7 +121,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
     effort: 'max', lane: row.candidate.laneId, stalled: row.estimate.stalled, position: known(candidateParts(snapshot, row.candidate).lane.position) }));
   return freeze({ approvalRef: policy.userDecisionRef, since: policy.since, queueWaitMinutes: policy.queueWaitMinutes,
     quotaApproved: !task.requirements.resetRedemption, astraApprovalRef: policy.hardAstraDecisionRef,
-    preferOverLowerCompany: true, maxUnavailable: true, alternatives,
+    maxUnavailable: true, alternatives,
     text: `max was unavailable on qualified company lanes; xhigh on personal Astra instead under standing hard-task approval ${policy.hardAstraDecisionRef}. `
       + `Stalled/exhausted max alternatives: ${alternatives.map(lane => `${lane.model}/max@${lane.account} position=${lane.position ?? '?'}`).join('; ')}.` });
 }
@@ -138,6 +139,9 @@ export function companyRowCanServe(snapshot, row) {
     && (row.estimate.startDelayMin === null || row.estimate.startDelayMin <= TRAE_QUEUE_SKIP_MIN)
     && (account.kind !== 'trae' || row.estimate.balance?.admission?.allowed === true);
 }
+
+const hardCompanyCanServe = (snapshot, row) => [ASTRA, SOL].includes(policyModel(row.candidate.modelId))
+  && companyRowCanServe(snapshot, row);
 
 // Quota permission does not change candidate qualification or any separate gate.
 // Use the dispatch admission result, including admitted TRAE queues, rather than
@@ -190,19 +194,13 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
 
 export function standingPersonalFallback(task, snapshot, candidate, rows) {
   const policy = snapshot.personalFallback, account = candidateParts(snapshot, candidate).account;
+  const hardAstra = task.tier === 'hard' && isAstra(candidate.modelId);
+  if (hardAstra && rows.some(row => hardCompanyCanServe(snapshot, row))) return null;
   if (policy?.enabled && snapshot.decisionAt >= Date.parse('2026-12-03T00:00:00Z')
     && snapshot.accounts.some(a => company(a) || a.kind === 'UNKNOWN')) {
     const grant = companyCannotServeFallback(task, snapshot, candidate, rows);
     if (grant) return grant;
-    const hardAstra = task.tier === 'hard' && isAstra(candidate.modelId);
-    const serving = rows.filter(r => companyRowCanServe(snapshot, r));
-    // Preserve the existing hard-class grant and strong-company Sol override.
-    // Admitted same-class queues otherwise keep company priority, even beyond
-    // the older five-minute personal overflow threshold.
-    const strongSol = hardAstra && serving.some(r => (r.candidate.modelId === traeStrongFallbackModel
-      || traeStrongModels[r.candidate.modelId] && policyModel(traeStrongModels[r.candidate.modelId]) === 'sol')
-      && r.estimate.balance?.admission?.highPriority === true);
-    if (!strongSol && serving.some(r => !hardAstra || isAstra(r.candidate.modelId))) return null;
+    if (!hardAstra && rows.some(r => companyRowCanServe(snapshot, r))) return null;
   }
   const astra = isAstra(candidate.modelId);
   if (!policy?.enabled || account?.kind !== 'chatgpt' || candidate.family !== 'gpt'
@@ -220,8 +218,8 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
     && (!h.family || h.family === c.family) && (h.restricted || h.recovery === 'awaiting-probe'));
   const explanations = companies.length ? [] : ['no company accounts registered'], options = [];
   const relevant = rows.filter(r => r.predicates.every(p => p.ok || ['pAvailable', 'pExclusions', 'pScopedApproval'].includes(p.ruleId)));
-  // Hard tasks compare capacity within the best company model class first.
-  // A startable lower-class company lane is an alternative, not an Astra veto.
+  // The hard-tier company ladder is unavailable; retain the Astra capacity
+  // evidence for the standing approval and its explanation.
   const topClass = astra && task.tier === 'hard' ? relevant.filter(r => isAstra(r.candidate.modelId)) : [];
   if (topClass.length) {
     const reasons = [];
@@ -241,13 +239,10 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
         reasons.push(`${a.id}/${r.candidate.modelId} predicted start ~${Math.round(r.estimate.startDelayMin)} min > ${policy.queueWaitMinutes} min`);
       else return null; // Ready/short-wait and unknown top-class capacity keep the gate.
     }
-    const lower = [...new Set(relevant.filter(r => !isAstra(r.candidate.modelId) && r.predicates.every(p => p.ok)
-      && !r.estimate.stalled && r.estimate.confidence !== 'UNKNOWN' && r.estimate.startDelayMin <= policy.queueWaitMinutes)
-      .map(r => r.candidate.modelId))];
     return freeze({approvalRef:policy.userDecisionRef,since:policy.since,queueWaitMinutes:policy.queueWaitMinutes,
       quotaApproved:candidate.effort !== 'max' && !task.requirements.resetRedemption,
-      astraApprovalRef:policy.hardAstraDecisionRef,preferOverLowerCompany:true,
-      text:`personal fallback (standing user OK ${policy.since}): personal Astra for hard task: company Astra ${[...new Set(reasons)].join('; ')}${lower.length?`; company ${lower.join(', ')} available as lower-class alternative`:''}; personal Astra for hard-tier task (standing user OK ${policy.since}: ${policy.hardAstraDecisionRef})`});
+      astraApprovalRef:policy.hardAstraDecisionRef,
+      text:`personal fallback (standing user OK ${policy.since}): personal Astra for hard task: company Astra ${[...new Set(reasons)].join('; ')}; personal Astra for hard-tier task (standing user OK ${policy.since}: ${policy.hardAstraDecisionRef})`});
   }
   for (const a of companies) {
     const pool = relevant.filter(r => r.candidate.accountId === a.id);

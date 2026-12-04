@@ -2124,7 +2124,7 @@ for (const [sc, args] of ERRORS) {
     console.log(`${ok ? 'ok  ' : 'FAIL'} defensive route log records the flag, TTADK GPT and no adversarial lane`);
   } catch (e) { fail++; console.log(`FAIL defensive route log: ${e.message}`); }
 }
-// BC-172: hard-class capacity, not identical task-work medians, decides the fallback.
+// C-20261204-hard-company-sol replaces BC-172's hard personal Astra precedence.
 {
   try {
     const home=fs.mkdtempSync(path.join(tmp,'bc172-'));
@@ -2132,26 +2132,24 @@ for (const [sc, args] of ERRORS) {
     const daily={[ASTRA]:{used:58,limit:58,remaining:0,depleted:true,resetsAt:now+6*h}};
     const solReady={t:now,state:'ready',position:0};
     fs.writeFileSync(path.join(home,'lane-state.json'),JSON.stringify({[ASTRA]:{t:now,state:'queued',position:501,drainPerMin:0},[SOL]:solReady}));
-    // Use the lower hard-tier model outside the scoped TTADK 6.1 override to exercise baseline BC-172.
     S.bc172={claude:cl(10,120),codex:[acc('main',20,120,[],{models:[personalAstra,ttSol]}),
       tt({models:[ttSol]}),tr({home,models:[SOL,ASTRA],modelIds:{[SOL]:SOL,[ASTRA]:ASTRA},quota:{daily}})]};
     const enabled={PERSONAL_FALLBACK_FILE:path.join(path.dirname(ROUTE),'../references/personal-fallback.json')};
     const hard=parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled));
-    assert.equal(hard.pick.account,'main');assert.equal(hard.pick.model,personalAstra);assert.equal(hard.pick.effort,'xhigh');
-    assert.equal(hard.pick.approvalRef,'standing:personal-fallback-2026-11-17');assert.deepEqual(hard.needsUserOK,[]);
-    assert.match(hard.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.1-sol, gpt-6.2-sol available as lower-class alternative/);
-    assert.match(hard.why.join('\n'),/task estimate.*chosen lane: personal.*start now/);
+    assert.equal(hard.pick.account,'trae');assert.equal(hard.pick.model,SOL);assert.equal(hard.pick.effort,'xhigh');
+    assert.deepEqual(hard.needsUserOK,[]);
+    assert.match(hard.why.join('\n'),/task estimate.*chosen lane: company.*start now/);
     assert.match(hard.why.join('\n'),/alternatives:.*gpt-6-astra@trae stalled.*gpt-6.2-sol@ttadk start now/);
     assert.equal(parseRouteJSON(run('bc172',['implement','--dry'],enabled)).pick.account,'trae');
     assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'])).pick.account,'trae','disabled fallback policy keeps the eligible company choice');
     daily[ASTRA]={...daily[ASTRA],used:20,remaining:38,depleted:false};
     S.bc172.codex.at(-1).quota.daily=daily;
     fs.writeFileSync(path.join(home,'lane-state.json'),JSON.stringify({[ASTRA]:{t:now,state:'ready',position:0,drainPerMin:1},[SOL]:solReady}));
-    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.account,'trae','ready company Astra wins');
+    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.model,ASTRA,'ready company Astra wins');
     S.bc172.codex.at(-1).models=[SOL];S.bc172.codex.at(-1).modelIds={[SOL]:SOL};
     assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.account,'trae','eligible TRAE Sol remains ahead of TTADK');
-    console.log('ok   BC-172 hard Astra fallback, lower-class alternative, unchanged non-hard/absent/ready-company cases and task/start-wait wording');
-  } catch(e) {fail++;console.log(`FAIL BC-172 hard Astra fallback: ${e.stack}`);}
+    console.log('ok   C-20261204-hard-company-sol: company Astra then company Sol, unchanged normal routing and task/start-wait wording');
+  } catch(e) {fail++;console.log(`FAIL hard company Sol: ${e.stack}`);}
 }
 // C-20261201-25: a fresh strong TRAE bucket can replace a ready personal pick.
 {
@@ -2196,21 +2194,22 @@ for (const [sc, args] of ERRORS) {
     daily[SOL] = bucket(17, 80);
     daily[FALLBACK_SOL] = bucket(1, 80);
     daily[ASTRA] = bucket(58, 58);
+    fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
+      [ASTRA]: { t: now, state: 'queued', position: 32, drainPerMin: 2 },
+    }));
     const hardCurrentSol = route('implement-hard');
     assert.deepEqual([hardCurrentSol.pick.account, hardCurrentSol.pick.model, hardCurrentSol.queuePatienceMin], ['trae', SOL, 15]);
     daily[SOL] = bucket(80, 80);
     const hardFallbackSol = route('implement-hard');
     assert.deepEqual([hardFallbackSol.pick.account, hardFallbackSol.pick.model, hardFallbackSol.queuePatienceMin], ['trae', FALLBACK_SOL, 15]);
-    assert.deepEqual([hardFallbackSol.queueAlternative.account, hardFallbackSol.queueAlternative.model], ['trae', ASTRA]);
+    assert.equal(hardFallbackSol.queueAlternative.decision, 'C-20261201-25');
+    assert.notEqual(hardFallbackSol.queueAlternative.account, 'main', 'the company-only forecast is not the live re-route');
     daily[FALLBACK_SOL] = bucket(80, 80);
-    fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
-      [ASTRA]: { t: now, state: 'queued', position: 32, drainPerMin: 2 },
-    }));
     const hardPersonal = route('implement-hard');
     assert.deepEqual([hardPersonal.pick.account, hardPersonal.pick.model], ['main', personalAstra]);
     daily[SOL] = bucket(17, 80);
     const escalation = route('debug', '--failures', '2', '--actual', `codex:${SOL}:xhigh@main`);
-    assert.deepEqual([escalation.pick.account, escalation.pick.model], ['main', personalAstra]);
+    assert.deepEqual([escalation.pick.account, escalation.pick.model], ['trae', SOL]);
     assert.equal(escalation.queuePatienceMin, null);
     trae.healthy = trae.live = false;
     const down = route('implement');

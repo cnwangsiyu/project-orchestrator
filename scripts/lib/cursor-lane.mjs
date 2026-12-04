@@ -4,6 +4,8 @@ import { processAlive, processIdentity, sameProcessIdentity } from './process-id
 import { readRegularFile, replaceRegularFile, withLock } from './shared-file.mjs';
 
 export const CURSOR_MODELS = Object.freeze({ light: 'gpt-6.1-terra', normal: 'gpt-6.2-sol', hard: 'gpt-6.2-astra' });
+export const cursorModelAllowed = (tier, model) => model === CURSOR_MODELS[tier]
+  || tier === 'hard' && model === CURSOR_MODELS.normal;
 export const CURSOR_CATEGORIES = Object.freeze(['implement', 'implement-hard', 'review', 'review-high', 'second-opinion', 'lookup', 'extract']);
 export const CURSOR_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 

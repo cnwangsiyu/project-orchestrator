@@ -71,7 +71,7 @@ export const PERSONAL = {
 export const claudeBrowserPolicy = t => t.category === 'browser'
   ? (t.browserKind === 'poll' ? ['haiku', 'low'] : ['sonnet', 'medium']) : null;
 export function modelPreference(t,a,s = null) {
-  if (a.kind === 'cursor') return [policyModel(CURSOR_MODELS[t.tier])];
+  if (a.kind === 'cursor') return t.tier === 'hard' ? hardPreference(t) : [policyModel(CURSOR_MODELS[t.tier])];
   const browser = claudeBrowserPolicy(t);
   if (a.kind === 'claude' && browser) return [browser[0]];
   if(adversarial(t)) return ['kimi-k3','deepseek-v4.1-flash','opus'];

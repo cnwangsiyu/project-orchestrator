@@ -140,6 +140,26 @@ try {
     fs.rmSync(queueDecisionFile(f.row));
   }
   console.log('PASS hard queue defaults keep the actual tier and effort; an exact downgrade ID stays selectable');
+  f=fixture(true,[SOL,'gpt-6.2-astra']);
+  addLane(f,'trae',ASTRA,{readyAt:null,queueState:'queued',position:501,drainPerMin:0,mode:'low-priority'});
+  f.raw.personalPriority={account:'main',mode:'prefer-first',userDecisionRef:'standing:personal-priority-fixture',
+    quote:'fixture personal seat is already approved',from:new Date(now-min).toISOString(),until:new Date(now+min).toISOString(),revoked:false};
+  f.raw.accounts.find(a=>a.id==='main').budget.weekly={used:10,projected:20,resetsAt:now+2*min};
+  f.row.effort='xhigh';
+  const hardSolArgs=JSON.parse(f.launch.defaults['route-args']);
+  hardSolArgs[0]='implement-hard';
+  f.launch.defaults['route-args']=JSON.stringify(hardSolArgs);
+  fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+  const hardSolNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,emit});
+  assert.equal(hardSolNotice.options[0].account,'ttadk');
+  assert.ok(hardSolNotice.options.some(o=>o.account==='main'&&o.model==='gpt-6.2-astra'&&o.bestEligible),
+    'personal Astra is also executable');
+  const hardSolBest=chooseBest(hardSolNotice);
+  assert.equal(hardSolBest.status,3,hardSolBest.reason);
+  assert.equal(hardSolBest.option.account,'ttadk');
+  assert.equal(hardSolBest.option.model,SOL);
+  fs.rmSync(queueDecisionFile(f.row));
+  console.log('PASS hard --best chooses startable company Sol before personal Astra');
   f=fixture(true, []);
   const savedArgs=JSON.parse(f.launch.defaults['route-args']);
   savedArgs[0]='implement-hard';
@@ -347,7 +367,7 @@ try {
   const hardMidContext={...f.context,snapshot:createSnapshot(f.raw),task:createTaskSpec({...f.context.task,category:'implement-hard',tier:'hard'})};
   const hardOptions=queueOptions(f.row,hardMid,f.launch,now,hardMidContext);
   assert.ok(hardOptions.some(o=>o.model==='gpt-6.2-astra'&&o.approvalRef===companyCannotServeApprovalRef&&!o.needsUserApproval),
-    'mid-turn hard queues list standing-approved personal Astra even with ready TTADK Sol');
+    'mid-turn hard queues list standing-approved personal Astra when ready Sol cannot meet the actual Astra floor');
   const hardPlan=queueOptionPlan(hardMidContext,f.row,hardMid,hardOptions.find(o=>o.model==='gpt-6.2-astra').candidateId,'fixture-mid-hard');
   assert.equal(hardPlan.plan.task.previousAttempts[0].usefulWork,true);
   assert.equal(hardPlan.plan.task.previousAttempts[0].state,'interrupted');
@@ -466,4 +486,4 @@ try {
     else assert.doesNotMatch(r.stdout,/delivered only when/);
     assert.ok(!fs.readFileSync(rpc,'utf8').includes('turn/interrupt'));
   }
-} finally {for (const k of Object.keys(process.env)) delete process.env[k];for (const [k,v] of envBefore)process.env[k]=v;fs.rmSync(tmp,{recursive:true,force:true});}
+} finally {for (const k of Object.keys(process.env)) delete process.env[k];for (const [k,v] of envBefore)process.env[k]=v;fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}

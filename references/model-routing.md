@@ -98,7 +98,10 @@ personal fallback when every company lane cannot serve; an environment failure
 does not advance the quality ladder.
 
 The policy retains `allowHardPersonalAstra`, `hardAstraDecisionRef` and the user's
-hard-task decision “特别难的任务用 astra 也不用问我，直接用吧”. Personal Astra outside
+hard-task decision “特别难的任务用 astra 也不用问我，直接用吧”. Card
+**C-20261204-hard-company-sol** replaces that grant's old scheduling preference:
+qualified company Sol precedes personal Astra in hard-tier dispatch and
+`queue-choice --best`. Personal Astra outside
 that hard-tier grant still requires its own decision. Personal Claude/Fable,
 personal max, reset redemption and explicit review/security classes retain their
 separate gates. Historical snapshots before 2026-12-03 retain the prior
@@ -170,14 +173,14 @@ TRAE foreground tier lists are:
 |---|---|
 | Light | GPT-5.6-Terra, GPT-5.5, DeepSeek-V4.1-Flash |
 | Normal | TRAE Sol (6.2 and 6.1), TTADK Sol, scoped Cursor Sol, then high-priority TRAE Astra; eligible personal Sol precedes GPT-5.6-Sol/Terra/Flash |
-| Hard | Both Astra pools, then both Sol pools |
+| Hard | Admitted TRAE Astra (6.2 and 6), admitted TRAE Sol (6.2 and 6.1), TTADK Sol, scoped Cursor Astra/Sol, eligible personal Astra/Sol, then qualified downgrades |
 
-For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. A proper-tier company lane within three minutes of the fastest measured finish still wins. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
+For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. The three-minute company finish tie still applies outside the hard-tier order. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
 
 Use the tier preference table to resolve equivalent qualified lanes. An admitted
 same-tier TRAE lane precedes TTADK even with a slower finish estimate, except
-when TTADK quota is projected to expire unused. The company/personal finish tie
-remains separate. Admission is per TRAE model. With high-priority quota, ignore
+when TTADK quota is projected to expire unused on the normal tier. Actual retry
+floors still apply to the hard-tier order. Admission is per TRAE model. With high-priority quota, ignore
 load; only a measured/estimated queue strictly above 15 minutes or an observed
 stall excludes the lane. With depleted, absent or unknown priority, a start
 within 15 minutes must be confirmed and load strictly above 120% excludes the
@@ -190,7 +193,7 @@ Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the use
 TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
 only when no qualified TRAE, TTADK or scoped Cursor Sol can serve, before
 GPT-5.6-Sol/Terra/Flash or personal.
-Astra remains outside light-tier work. Hard work continues Astra → Sol. Astra's
+Astra remains outside light-tier work. Astra's
 fresh high-priority units plus healthy, non-stalled queue evidence can qualify it
 without a load reading. Recent queue and worker-health records keep model
 attribution; Sol progress does not clear an Astra stall.

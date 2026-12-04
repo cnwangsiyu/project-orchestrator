@@ -2,7 +2,7 @@
 import { claimResetRedemption, resetApprovalRef } from './lib/reset-redemption.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
-import { claimCursor, cursorProfile, cursorScope, CURSOR_EFFORTS, CURSOR_MODELS } from './lib/cursor-lane.mjs';
+import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
 import { runCursor } from './lib/cursor-worker.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
 import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
@@ -678,7 +678,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   const category = ROUTE_ARGS?.[0] ?? routedMetadata?.category;
   const tier = routedMetadata?.tier;
   if (!cursorScope(category, flags, opts.sandbox) || opts.sandbox === 'danger-full-access' || !CURSOR_EFFORTS.includes(opts.effort)
-    || CURSOR_MODELS[tier] !== opts.model || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !text)
+    || !cursorModelAllowed(tier, opts.model) || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !text)
     die('Cursor launch needs a supported routed one-shot tuple, cwd, separate log and output files, and a prompt');
   const previous = cmd === 'turn' ? savedLaunch(account, opts.thread) : null;
   const owner = tracker.owner;

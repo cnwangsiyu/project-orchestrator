@@ -14,7 +14,7 @@ const source = JSON.parse(fs.readFileSync(new URL('./fixtures/free-trae-fresh-tt
 const ASTRA = 'gpt-6-astra', SOL = 'gpt-6.1-sol';
 const policy = { enabled: true, since: '2026-11-14', userDecisionRef: 'standing:personal-fallback-2026-11-14',
   queueWaitMinutes: 5, allowHardPersonalAstra: true, hardAstraDecisionRef: 'standing:hard-astra-2026-11-14' };
-const fixture = ({ astraQuotaAvailable = false } = {}) => {
+const fixture = ({ astraQuotaAvailable = false, solAvailable = false } = {}) => {
   const raw = structuredClone(source); raw.personalFallback = policy;
   const lane = raw.lanes.find(lane => lane.accountId === 'trae' && lane.modelId === ASTRA);
   if (astraQuotaAvailable) {
@@ -26,6 +26,12 @@ const fixture = ({ astraQuotaAvailable = false } = {}) => {
   }
   lane.readyAt.value = null; lane.position.value = 1399; lane.drainPerMin.value = 0;
   lane.queueState.value = 'waiting'; lane.progressAt.value = null;
+  if (!solAvailable) for (const l of raw.lanes.filter(l => ['trae', 'ttadk'].includes(l.accountId) && l.modelId === SOL)) {
+    const observed = value => ({ ...l.readyAt, value });
+    Object.assign(l, { position: observed(16), drainPerMin: observed(1), queueState: observed('queued') });
+    if (l.accountId === 'trae') l.lowStart = 16;
+    l.readyAt.value = null; l.progressAt.value = null;
+  }
   return raw;
 };
 const task = (model = ASTRA, effort = 'xhigh', excluded = false) => createTaskSpec({ category: 'implement-hard', impact: 'service',
@@ -34,6 +40,10 @@ const task = (model = ASTRA, effort = 'xhigh', excluded = false) => createTaskSp
     actualStatus: 'KNOWN', actual: { accountId: 'trae', modelId: model, effort } }] });
 let active;
 try {
+  const companySol = routePure(task(SOL), createSnapshot(fixture({ solAvailable: true })));
+  assert.equal(companySol.primary.candidate.accountId, 'trae');
+  assert.equal(companySol.primary.candidate.modelId, SOL);
+  assert.equal(companySol.primary.candidate.effort, 'max', 'company Sol max wins before personal Astra xhigh');
   for (const model of [SOL, ASTRA]) for (const excluded of [false, true]) for (const failures of [1, 9]) {
     const scopedTask = structuredClone(task(model, 'xhigh', excluded)); scopedTask.qualityFailures = failures;
     const snapshot = createSnapshot(fixture()), plan = routePure(scopedTask, snapshot);

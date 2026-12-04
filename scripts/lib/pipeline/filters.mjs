@@ -1,6 +1,6 @@
 import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
-import { cursorScope, CURSOR_MODELS } from '../cursor-lane.mjs';
+import { cursorScope, cursorModelAllowed } from '../cursor-lane.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
@@ -89,7 +89,7 @@ export function pAvailable(t, s, c) {
 export function pCapabilities(t, s, c) {
   const { account: a, model: m, lane: l } = candidateParts(s, c);
   if (a?.kind === 'cursor' && (!cursorScope(t.category, t.flags, t.sandbox) || t.needsRes
-    || c.modelId !== CURSOR_MODELS[t.tier]
+    || !cursorModelAllowed(t.tier, c.modelId)
     || t.contentLabels.some(label => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(label))))
     return deny('pCapabilities', 'CURSOR_ONE_SHOT_SCOPE', 'Cursor is for scoped one-shot tasks with workspace or read-only access.', c);
   if (t.needsRes && a?.kind === 'claude')

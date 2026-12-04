@@ -427,7 +427,7 @@ test('company routing prefers admitted same-tier TRAE and admitted Playwright', 
       ['slow finish', TRAE_QUEUE_SKIP_MIN - 1, 40, false, 'trae'],
       ['queue boundary', TRAE_QUEUE_SKIP_MIN, 40, false, 'trae'],
       ['past boundary', TRAE_QUEUE_SKIP_MIN + 1, 40, false, 'ttadk'],
-      ...(!browser && !desktop ? [['expiry', 0, 40, true, 'ttadk']] : []),
+      ...(!browser && !desktop ? [['expiry', 0, 40, true, category === 'implement-hard' ? 'trae' : 'ttadk']] : []),
     ]) {
       const raw = fixture([['ttadk', 'ttadk', [modelId]], ['trae', 'trae', [modelId]]]);
       const resetsAt = NOW + 3600000;
@@ -552,14 +552,14 @@ test('prefer-first c wins before the measured company finish tie band', () => {
   const max = preferred.plan.trace.candidates.find(r => r.candidate.accountId === 'c' && r.candidate.effort === 'max');
   assert.ok(!max.predicates.some(p => p.personalFallback?.approvalRef === ref));
 });
-test('expected finish only compares work with sufficient own account/model history', () => {
+test('hard company ladder precedes ETA even when personal work would finish sooner', () => {
   // Pure snapshots and scoped fixture approvals: no caller home, policy or outcomes.
   const main = 'gpt-6.2-astra', companySol = 'gpt-6.2-sol';
   const replay = ({ company = [], companyStart = 0, lowStart = false, companySolRuns = [], pooled = [] } = {}) => {
     const raw = fixture([['main', 'chatgpt', [main]], ['trae', 'trae', [ASTRA, ...(companySolRuns.length ? [companySol] : [])]]]);
     for (const l of raw.lanes.filter(l => l.accountId === 'trae'))
       Object.assign(l, { loadPercent: 10, loadSource: 'model' });
-    if (companyStart && !lowStart) Object.assign(raw.lanes[1], { position: companyStart * 10, drainPerMin: 10, state: 'queued' });
+    if (companyStart && !lowStart) Object.assign(raw.lanes[1], { readyAt:null, position: companyStart * 10, drainPerMin: 10, queueState: 'queued' });
     if (lowStart) {
       Object.assign(raw.lanes[1], { mode: 'low-priority', lowStart: companyStart });
       raw.accounts[1].quota = [{ bucketId: ASTRA, usage: { used: 58, limit: 58, remaining: 0, resetsAt: NOW + 60 * 60000 } }];
@@ -588,22 +588,21 @@ test('expected finish only compares work with sufficient own account/model histo
   assert.deepEqual(observed.pick, ['trae', ASTRA]);
   assert.equal(observed.estimate.workBasis, 'category history');
   assert.equal(observed.estimate.workMin, 76.8);
-  assert.match(observed.why, /work time not compared.*trae\/gpt-6-astra \(pooled estimate\).*start delay only/);
-  assert.match(observed.why, /work time compared between lanes with measured account\/model history/);
+  assert.match(observed.why, /chosen lane: company.*personal .*start now/);
+  assert.doesNotMatch(observed.why, /work time compared between lanes/);
   const insufficient = replay({ company: [90, 95], pooled: [99] });
   assert.deepEqual(insufficient.pick, ['trae', ASTRA]);
   assert.equal(insufficient.estimate.confidence, 'fallback', 'unattributed samples cannot satisfy the own-history minimum');
   const slower = replay({ company: [54, 55, 56] });
   assert.equal(slower.estimate.confidence, 'measured');
-  assert.deepEqual(slower.pick, ['main', main], 'measured company work over 3 minutes slower loses');
+  assert.deepEqual(slower.pick, ['trae', ASTRA], 'the company hard rung precedes an earlier personal finish');
   assert.doesNotMatch(slower.why, /work time not compared/);
-  assert.deepEqual(replay({ company: [53, 54.5, 56] }).pick, ['trae', ASTRA], 'the 3-minute company band is inclusive');
-  assert.deepEqual(replay({ company: [44, 45, 46] }).pick, ['trae', ASTRA], 'faster measured company work wins');
+  assert.deepEqual(replay({ companyStart: 16 }).pick, ['main', main], 'an over-boundary company start does not displace personal');
   for (const [lowStart, basis] of [[false, 'queue'], [true, 'observed-start']]) {
     const delayed = replay({ companyStart: 4, lowStart, pooled: [1, 2, 3] });
     assert.equal(delayed.estimate.basis, basis);
     assert.equal(delayed.estimate.startDelayMin, 4);
-    assert.deepEqual(delayed.pick, ['trae', ASTRA], 'TRAE stays in its normal rung until the shared ten-minute threshold is exceeded');
+    assert.deepEqual(delayed.pick, ['trae', ASTRA], 'TRAE retains the hard rung within the shared 15-minute boundary');
   }
 });
 test('incomparable costs omit term for the entire cohort and sort transitively', () => {
