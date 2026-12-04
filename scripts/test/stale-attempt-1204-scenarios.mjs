@@ -81,7 +81,9 @@ try {
     const c=enumerateCandidates(task,snapshot).candidates.find(c=>c.modelId===old);
     const e=estimateCandidate(task,snapshot,c);assert.equal(e.balance.admission.highPriority,false);
     assert.equal(e.balance.admission.allowed,false);assert.notEqual(e.startDelayMin,0);
-    assert.equal(e.stalled,drain!==1);if(drain===1)assert.equal(e.startDelayMin,780);
+    assert.equal(e.stalled,drain===0);
+    if(drain===null)assert.equal(e.balance.admission.startUnconfirmed,true);
+    if(drain===1)assert.equal(e.startDelayMin,780);
   });
   check('numeric exhaustion selects the low-priority mode even without a depleted flag',()=>{
     quota.codexAccounts[0].quota.daily[old]={used:58,limit:58,remaining:0,resetsAt:now+12*60*min};write('quota.json',quota);

@@ -27,7 +27,9 @@ const env = { ...process.env, ROUTE_NOW: String(now), QUOTA_CACHE: cache,
   CODEX_ACCOUNTS: path.join(tmp, 'no-registry.json'), ROUTE_LOG_FILE: path.join(tmp, 'no-routes.jsonl'),
   QUOTA_LOG_FILE: path.join(tmp, 'no-quota-log.jsonl'), PERSONAL_FALLBACK_FILE: path.join(tmp, 'fallback.json') };
 function fixture({ daily = { gpt_6_2: bucket }, sampledAt = now, telemetry = { t: now, state: 'ready', position: 0, lowStart: {t:now,minutes:0}, lastProgressAt: now }, load = 47 } = {}) {
-  fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({ [SOL]: telemetry }));
+  fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
+    [SOL]: telemetry, [OLD]: { t: now, state: 'ready', position: 0 },
+  }));
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: [], codexAccounts: [
     { name: 'ttadk', kind: 'ttadk', home: path.join(tmp, 'ttadk'), models: [OLD], healthy: true, live: true, windows: [],
       usage: { used: 10, limit: 100, resetsAt: now + 8 * hour } },
@@ -56,10 +58,12 @@ try {
   assert.equal(result.plan.primary.candidate.accountId, 'trae');
   assert.equal(result.plan.primary.candidate.modelId, SOL);
   assert.equal(result.plan.primary.candidate.effort, 'high');
-  // Unknown queue time is eligible at low priority. Explicit over-threshold load skips the lane.
+  // Without a measured start, use the serving older Sol pool.
   const unknown = fixture({ telemetry: {} });
-  assert.equal(unknown.plan.primary.candidate.modelId, SOL);
-  assert.equal(unknown.plan.primary.estimate.confidence, 'UNKNOWN');
+  assert.deepEqual([unknown.plan.primary.candidate.accountId, unknown.plan.primary.candidate.modelId], ['trae', OLD]);
+  const estimate = unknown.plan.trace.candidates.find(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===SOL).estimate;
+  assert.equal(estimate.confidence, 'UNKNOWN');
+  assert.equal(estimate.balance.admission.startUnconfirmed, true);
   const unavailable = fixture({ telemetry: {}, load: 121 });
   assert.deepEqual([unavailable.plan.primary.candidate.accountId, unavailable.plan.primary.candidate.modelId], ['trae', OLD]);
   const explanation = renderPlan(unavailable.plan, unavailable).why.join('\n');

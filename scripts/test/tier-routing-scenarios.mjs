@@ -30,7 +30,7 @@ const active = { [SOL]: bucket(), [ASTRA]: bucket(), [SOL56]: bucket() };
 const depleted = { ...active, [SOL]: bucket(true) };
 const window = { label: 'week', used: 10, resetsAt: now + 120 * h, windowMins: 10080, scoped: false };
 const home = path.join(tmp, 'trae'); fs.mkdirSync(home);
-const run = (args, { models = ids, daily = depleted, company = false, companySpent = false, personalName = 'main', personalModels, mainDenied = false, traeHome = home, claudeUsed = 10, sampledAt = now } = {}) => {
+const run = (args, { models = ids, daily = depleted, company = false, companySpent = false, personalName = 'main', personalModels, mainDenied = false, traeHome = home, claudeUsed = 10, sampledAt = now, readyModel } = {}) => {
   const a = args.slice();
   if(a[0]==='review-high')a.push('--review-class',a.includes('--security')?'D':'B','--review-reason','tier review classification');
   const failures=Number(a[a.indexOf('--failures')+1])||0;
@@ -51,6 +51,7 @@ const run = (args, { models = ids, daily = depleted, company = false, companySpe
   // A measured slow depleted Sol lane makes Astra the earliest hard candidate in these order/fit scenarios.
   fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     ...(daily?.[SOL]?.depleted ? { [SOL]: { t: now, state: 'queued', position: 500, drainPerMin: 0.5 } } : {}),
+    ...(readyModel ? { [readyModel]: { t: now, state: 'ready', position: 0 } } : {}),
   }));
   const personal = { name: personalName, models: personalModels, allowed: !mainDenied, home: path.join(tmp, personalName), live: true, windows: [window], resets: { credits: [] } };
   const ttadk = { name: 'ttadk', kind: 'ttadk', home: path.join(tmp, 'ttadk'), healthy: true, live: true, seenAt: now,
@@ -187,8 +188,9 @@ try {
     [['lookup'], TERRA56, TERRA56], [['analysis'], SOL, TERRA56], [['implement'], SOL, TERRA56],
     [['debug'], ASTRA, ASTRA], [['image-read'], SOL, SOL],
   ]) {
-    assert.equal(run(args, { daily: null }).pick.model, plain, `${args.join(' ')} plain`);
-    assert.equal(run([...args, '--background'], { daily: null }).pick.model, background, `${args.join(' ')} background`);
+    const options = { daily: null, ...(args[0] === 'debug' ? { readyModel: ASTRA } : {}) };
+    assert.equal(run(args, options).pick.model, plain, `${args.join(' ')} plain`);
+    assert.equal(run([...args, '--background'], options).pick.model, background, `${args.join(' ')} background`);
   }
   const paused = path.join(tmp, 'paused'); fs.mkdirSync(paused);
   noteFailure(paused, `-32600: model \`${SOL}\` is unavailable because its metadata could not be resolved`, now, SOL);
@@ -209,7 +211,7 @@ try {
   const balancedFallback = run(['implement', '--exclude-model', `${SOL56},${TERRA56}`], { company: true });
   assert.equal(balancedFallback.pick.model, SOL); assert.equal(balancedFallback.pick.effort, 'high');
   assert.ok(balancedFallback.allNotes.some(n=>/no review/.test(n)),'ordinary fallback service work uses executable acceptance');
-  assert.equal(run(['debug'], { company: true, daily: null }).pick.account, 'trae');
+  assert.equal(run(['debug'], { company: true, daily: null, readyModel: ASTRA }).pick.account, 'trae');
   const onlyPro = run(['analysis'], { models: [PRO] }); assert.notEqual(onlyPro.pick.model, PRO); assert.ok(personalGate(onlyPro));
   for (const cat of ['lookup', 'extract', 'draft', 'analysis', 'implement', 'debug', 'science', 'review', 'review-high', 'design']) {
     for (const failures of [0, 1, 2, 4, 6]) {

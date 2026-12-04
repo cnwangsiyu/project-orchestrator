@@ -231,7 +231,8 @@ syncBuiltinESMExports();
   }
   const repairedState={...recovered,checkedAt:Date.now(),codexAccounts:recovered.codexAccounts.map(a=>({...a,live:true,healthy:true}))};
   const repaired=route(['analysis'],repairedState,'');
-  assert.equal(repaired.pick.account,'trae'); assert.equal(repaired.blocked,false); assert.equal(gate(repaired),false);
+  assert.equal(repaired.pick.account,'ttadk'); assert.equal(repaired.blocked,false); assert.equal(gate(repaired),false);
+  assert.equal(repaired.eta.find(e=>e.account==='trae'&&e.model==='gpt-6.1-sol').startDelayMin,null);
   const browserRegistry = JSON.stringify({...registry,ttadk:{...registry.ttadk,browser:true}});
   for (const mode of ['', 'tt-model-timeout']) {
     const browser = route(['browser','--fresh'], missing, mode, browserRegistry);
@@ -242,7 +243,7 @@ syncBuiltinESMExports();
   const design=route(['design'],repairedState,'');
   assert.equal(design.secondOpinion,null,'ordinary design no longer adds a reviewer');
   for(const broken of ['{"checkedAt":',{...missing,codexAccounts:null}]) {
-    const o=route(['analysis'],broken,''); assert.equal(o.blocked,false);assert.equal(o.pick.account,'trae');
+    const o=route(['analysis'],broken,''); assert.equal(o.blocked,false);assert.equal(o.pick.account,'ttadk');
   }
   const corruptRegistry=route(['analysis'],repairedState,'','{"ttadk":');
   assert.equal(corruptRegistry.blocked,true); assert.ok(!corruptRegistry.pick?.command);
