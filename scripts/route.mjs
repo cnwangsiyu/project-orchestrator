@@ -8,7 +8,7 @@ import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
 import { CURSOR_CATEGORIES } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
 import { withLock } from './lib/shared-file.mjs';
-import { acquireRoute, taskContext } from './lib/route-data.mjs';
+import { acquireDispatchRoute, taskContext } from './lib/route-data.mjs';
 import { loadDigest } from './lib/global-rules.mjs';
 import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
@@ -45,7 +45,7 @@ try {
       throw Object.assign(Error(`usage: route.mjs ${task.category} --browser-origins <comma list> [options]; name the allowed sites explicitly`), { code: 'BROWSER_ORIGINS_REQUIRED', exitCode: 2 });
     if (task.flags.owner !== undefined && !validOwner(task.flags.owner)) throw Error('--owner needs a public session ID');
     const owner = launcherIdentity(task.flags.owner).sessionId;
-    const context = acquireRoute({...task,owner:owner??'UNKNOWN'}, {root});
+    const context = await acquireDispatchRoute({...task,owner:owner??'UNKNOWN'}, {root});
     // Acquire providers before taking the short account-selection lock. The
     // pure snapshot carries the counter; only a nondry personal launch advances it.
     const select = () => routePure(context.task, context.snapshot);

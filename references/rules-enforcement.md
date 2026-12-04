@@ -135,6 +135,14 @@ labels before bootstrap; don't overwrite an existing agent without review. To re
 `launchctl bootout gui/$(id -u)/dev.project-orchestrator.hub.<account>`; it stops only owned children, not a reachable
 unmanaged hub retained in standby. No install/bootstrap/bootout command was run by this task.
 
+Updating the checkout does not reload a running Node supervisor. After landing a TRAE scheduler change, the
+global-rules owner should wait for TRAE turns to drain before reloading the TRAE LaunchAgent
+(`launchctl kickstart -k "gui/$(id -u)/dev.project-orchestrator.hub.trae"`). Do not do this mid-turn: the
+supervisor may own the app-server. Verify the new supervisor PID, `codex-worker --account trae list --limit 1`,
+and the scheduler-enabled line in `hub-launchd/trae.log`. When `usage` shows a depleted model with a future
+reset, verify a new attempt in `<TRAE home>/low-priority-probes/<model>.json`; do not expect attempts for
+nondepleted models, or when `TRAE_PROBE=0` or `TRAE_LOW_PRIORITY_PROBE=0`.
+
 The renderer defaults to absolute `process.execPath`; an explicit `--node` must be absolute, not `node` or a
 relative path. Under nvm/zsh `command -v node` can return a bare shell-resolved name. If overriding, obtain the
 binary with `node -p 'process.execPath'`; launchd cannot use the interactive shell's nvm function.

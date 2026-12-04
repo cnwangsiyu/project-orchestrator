@@ -19,12 +19,13 @@ import { personalBudget, weeklyProjection } from './pipeline/quota.mjs';
 import { activePersonalPriority, PERSONAL_PRIORITY_FILE } from './pipeline/personal-priority.mjs';
 import { availableTtadkModels } from './ttadk-model-access.mjs';
 import { modelLoad } from './company-load.mjs';
-import { readLowPriorityProbe } from './trae-low-priority-probe.mjs';
-import { freshTraeQueueTime, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
+import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } from './trae-low-priority-probe.mjs';
+import { freshTraeQueueTime, traeQueueValue, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
 import { readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
 import { routePure } from './pipeline/index.mjs';
+import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { modelPreference, policyEffort, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { readQueue } from './worker-queue.mjs';
 import { readLeases } from './resource-data.mjs';
@@ -78,7 +79,7 @@ export const BROWSER_ORIGINS = ['*.bytedance.net', '*.byted.org', '*.larkoffice.
 export function taskContext(env = process.env) {
   return { taskId: 'unnamed-task', requestId: env.ROUTE_REQUEST_ID || randomUUID(), sandboxCeiling: 'danger-full-access' };
 }
-export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE_NOW ?? Date.now()), root, readAccount = readRoutingAccount, readClaude = readRoutingClaude, readBrowserRuntime = probeBrowserRuntime } = {}) {
+export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE_NOW ?? Date.now()), root, readAccount = readRoutingAccount, readClaude = readRoutingClaude, readBrowserRuntime = probeBrowserRuntime, prior } = {}) {
   if (!nonnegative(now)) throw Error('ROUTE_NOW must be a finite epoch timestamp');
   const shared = env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
   const cachePath = env.QUOTA_CACHE || path.join(shared, 'quota.json'), routeLog = env.ROUTE_LOG_FILE || path.join(shared, 'route-log.jsonl');
@@ -89,20 +90,21 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   // An empty registry is the unconfigured state (readProfiles defaults to main).
   const personalAccounts = personalAccountIds(registry && Object.keys(registry).length ? registry : null);
   const collectedFrom = now;
-  const cached = readRoutingObservations(cachePath,now);
+  const cached = prior?.data ?? readRoutingObservations(cachePath,now);
   const data = object(cached) ? {...cached} : {};
   const invalidProfiles = new Set(Object.entries(object(registry)?registry:{}).filter(([,p])=>!object(p)).map(([name])=>name));
   const profiles = object(registry) ? {...registry} : {}, accounts = array(data?.codexAccounts).filter(object).map((a) => ({ ...a }));
   for (const [name, p] of Object.entries(profiles)) if (object(p) && !accounts.some((a) => a.name === name)) accounts.push({ name, kind: p.kind, stateUnknown: true });
   for(const a of accounts) if(!profiles[a.name]) profiles[a.name]={home:a.home,kind:a.kind,modelIds:a.modelIds,bin:a.bin};
+  else if (prior && a.modelIds) profiles[a.name] = {...profiles[a.name], modelIds:a.modelIds};
   // A frozen clock or supplied snapshot is an offline replay; never query the
   // host for it. Live decisions refresh each account independently. In particular
   // a cached hub-down reading is checked again even inside the cache TTL.
   // --dry previews the real decision, so it reads state exactly like a real route (owner 2026-11-15: a preview that
   // skips the refresh showed a stale blocked Claude lane that the real route would not). It only skips logging/rotation.
   const live = env.ROUTE_NOW === undefined && !env.ROUTE_SNAPSHOT_FILE;
-  if(live) saveRoutingObservations(cachePath,data);
-  if (live && !registryInvalid) for (const a of accounts) {
+  if (live && !prior) saveRoutingObservations(cachePath,data);
+  if (live && !prior && !registryInvalid) for (const a of accounts) {
     const p = profiles[a.name], at = a.seenAt ?? data.checkedAt;
     if (!object(p)) continue;
     const reset=a.quotaOut?.resetsAt??a.usage?.resetsAt;
@@ -141,20 +143,20 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   for(const a of accounts) if(a.kind==='trae') a.traeBrowser=traeBrowserReady() && a.traeBrowser !== false;
   // Runtime removal and host disconnects must be visible even inside the quota
   // cache TTL. Offline replay uses its supplied facts and never probes this host.
-  if (live && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
+  if (live && !prior && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
     const profile = profiles[a.name];
     if (['ttadk', 'chatgpt'].includes(a.kind ?? profile?.kind ?? 'chatgpt')) {
       try { a.browserRuntime = readBrowserRuntime(a.name, profile, { desktop: parsed.category === 'computer-use' }); }
       catch { a.browserRuntime = { ready: false, why: `${a.name} browser runtime probe failed`, checkedAt: Date.now() }; }
     }
   }
-  if (live && (parsed.flags.fresh || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
+  if (live && !prior && (parsed.flags.fresh || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
     try { const observed=readClaude(); if(!Array.isArray(observed)||!observed.length) throw Error('Claude usage incomplete');
       data.claude = observed; data.claudeSeenAt = Date.now(); data.claudeObservationStale=false;
     } catch { data.claudeObservationStale=true; }
   }
   data.codexAccounts=accounts;
-  if(live) saveRoutingObservations(cachePath,data);
+  if (live && !prior) saveRoutingObservations(cachePath,data);
   if (live) now=Math.max(now,Date.now()); // refreshed samples precede the live decision
   const rows = lines(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
   // A continuation reports a cumulative thread total. Keep the latest finished
@@ -530,13 +532,20 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       const astraRecent = kind === 'trae' && isAstra(m) ? recentAstraQueue(m,queueStatus,threadModels,telemetry,h,now) : null;
       const probe = kind === 'trae' && home && mode !== 'priority'
         ? readLowPriorityProbe(home,m,q?.resetsAt,now) : null;
+      // Older workers recorded a no-position ready sample only on work/progress,
+      // with no first-work timing when the provider never emitted queue/status.
+      const legacyStart = mode === 'low-priority' && direct?.state === 'ready' && direct.position == null
+        && !direct.startTracked && direct.lowStart == null && freshTraeQueueTime(direct.t,now)
+        && freshTraeQueueTime(direct.lastProgressAt,now);
+      const lowStart = legacyStart ? { ...stamp(0,direct.lastProgressAt,queueMs), source:'per-model-ready-progress' }
+        : stamp(direct?.lowStart?.minutes, direct?.lowStart?.t, queueMs);
       lanes.push({ id:`${name}:${m}:hub`, accountId:name, modelId:m, harness: isClaude?'claude-bg':'hub', efforts:declared(['low','medium','high','xhigh','max']),
         modeEvidence:stamp(mode,kind==='trae'?sample:at,1800000), selectable:true, capabilities:Object.fromEntries(Object.entries(caps).map(([k,v])=>[k,declared(v)])),
         readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,queueMs):null,
         position:stamp(direct?.position,direct?.t,queueMs), drainPerMin:stamp(direct?.drainPerMin,direct?.t,queueMs), progressAt:stamp(direct?.lastProgressAt,direct?.lastProgressAt,queueMs),
         ownWaiting: waiterAt === null ? stamp(object(queueStatus) ? false : null,now,queueMs) : stamp(true,waiterAt,queueMs),
         lowQueue: stamp(direct?.lowQueue, direct?.lowQueue?.t, queueMs),
-        lowStart: stamp(direct?.lowStart?.minutes, direct?.lowStart?.t, queueMs),
+        lowStart,
         ...(probe ? {lowProbe:stamp(probe,probe.t,queueMs)} : {}),
         queueState:stamp(direct?.state,direct?.t,queueMs),
         ...(isAstra(m)&&astraRecent?{recentQueue:stamp(astraRecent.value,astraRecent.sampledAt,queueMs),hubHealthy:stamp(a.healthy)}:{}),
@@ -596,4 +605,46 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       attributed:r.actualStatus==='KNOWN' && r.actual?.length===1 && r.decisions===1,
       accountId:r.actual?.[0]?.account??r.first?.account,effort:r.actual?.[0]?.effort??r.first?.effort,minutes:r.minutes,cause:r.cause})) });
   return finish(snapshot);
+}
+
+// Route synchronously with respect to admission, but keep the selector pure.
+// Only probe when immediate evidence could change the actual primary choice;
+// the tentative snapshot goes through the same floors, exclusions and gates.
+export async function acquireDispatchRoute(parsed, options = {}) {
+  const { env = process.env, runProbe = probeLowPriorityModel, ...acquireOptions } = options;
+  const acquire = prior => acquireRoute(parsed,{...acquireOptions,env,prior});
+  let context = acquire();
+  if (env.ROUTE_NOW !== undefined || env.ROUTE_SNAPSHOT_FILE || env.TRAE_PROBE === '0' || env.TRAE_LOW_PRIORITY_PROBE === '0') return context;
+  const deadline = performance.now() + ROUTE_PROBE_BUDGET_MS, tried = new Set();
+  const primary = plan => (plan.primary ?? plan.primaryProposal)?.candidate.laneId;
+  while (performance.now() < deadline) {
+    const { task, snapshot, profiles, now } = context;
+    const baseline = routePure(task,snapshot);
+    const eligible = new Map();
+    for (const lane of snapshot.lanes) {
+      const profile = profiles[lane.accountId];
+      if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
+      const account = snapshot.accounts.find(a => a.id === lane.accountId);
+      const resetsAt = dayExhaustion(account,lane,now)?.until;
+      if (!(resetsAt > now)) continue;
+      const evidence = key => traeQueueValue(lane[key],now);
+      if (evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')
+        || evidence('position') > 0 || ['queued','waiting'].includes(evidence('queueState'))) continue;
+      eligible.set(lane.id,{home:profile.home,hub:profile.hub,model:profile.modelIds?.[lane.modelId] ?? lane.modelId,resetsAt});
+    }
+    if (!eligible.size) break;
+    const immediate = {status:'KNOWN',value:{state:'started',startMs:0,sawQueue:false},sampledAt:now,receivedAt:now,
+      maxAgeMs:TRAE_QUEUE_FRESH_MS,source:'hypothetical-probe'};
+    const tentative = createSnapshot({...snapshot,lanes:snapshot.lanes.map(lane => eligible.has(lane.id) ? {...lane,lowProbe:immediate} : lane)},{now});
+    const preferred = primary(routePure(task,tentative));
+    if (!eligible.has(preferred)) break;
+    const routeBudgetMs = Math.floor(deadline - performance.now());
+    if (routeBudgetMs <= 0) break;
+    tried.add(preferred);
+    try { await runProbe({...eligible.get(preferred),routeBudgetMs}); } catch { /* No observation; retain the fallback. */ }
+    // Re-read the ledger, real queue telemetry and policy pauses after the RPC;
+    // keep the provider observations already acquired for this decision.
+    context = acquire(context);
+  }
+  return context;
 }

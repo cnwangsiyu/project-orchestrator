@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { acquireDispatchRoute } from '../lib/route-data.mjs';
+import { parseTaskSpec, routePure } from '../lib/pipeline/index.mjs';
+import { probeLowPriorityModel, readLowPriorityProbe } from '../lib/trae-low-priority-probe.mjs';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'trae-probe-admission-'));
+const root = fileURLToPath(new URL('../../',import.meta.url));
+const now = Date.now(), minute = 60_000, resetsAt = now + 60*minute;
+const SOL = 'gpt-6.2-sol', FLASH = 'deepseek-v4.1-flash', TERRA = 'gpt-5.6-terra';
+const write = (file,data) => fs.writeFileSync(file,JSON.stringify(data));
+
+async function route({ readyAt, staleProbe = false, queued = false, freshWaiter = false, model = SOL,
+  flags = [], overrides = {}, only = [SOL,FLASH,TERRA] } = {}) {
+  const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
+  const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
+    PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
+  const daily = { [SOL]:{used:80,limit:80,remaining:0,depleted:true,resetsAt} };
+  const profiles = {trae:{kind:'trae',home,hub,modelIds:{[SOL]:SOL}}};
+  write(env.CODEX_ACCOUNTS,profiles);
+  write(env.PERSONAL_FALLBACK_FILE,{enabled:false});
+  write(env.QUOTA_CACHE,{checkedAt:now,claude:[],codexAccounts:[
+    {name:'trae',kind:'trae',home,hub,models:only,healthy:true,live:true,windows:[],quota:{daily,sampledAt:now}},
+    {name:'ttadk',kind:'ttadk',models:[SOL,TERRA],healthy:false,live:true,allowed:false,windows:[],
+      quotaOut:{kind:'daily',resetsAt},usage:{used:100,limit:100,resetsAt}},
+  ]});
+  if (readyAt) write(path.join(home,'lane-state.json'),{[model]:{t:readyAt,state:'ready',position:null,lastProgressAt:readyAt,itemsPerMin:5.4}});
+  if (freshWaiter) write(path.join(home,'queue-status.json'),{thread:{model:SOL,t:now,state:'waiting',position:120}});
+  if (staleProbe) {
+    const dir = path.join(home,'low-priority-probes'), t = now-10*minute-1;
+    fs.mkdirSync(dir);
+    write(path.join(dir,`${SOL}.json`),{tiny:{attemptedAt:t,sample:{t,state:'started',startMs:1000,sawQueue:false,resetsAt}}});
+  }
+  const requests = [], durations = [];
+  let probed = 0, status = 'inProgress';
+  const task = parseTaskSpec(['implement','--impact','service','--dry',...flags],{taskId:'fixture',requestId:'fixture'});
+  const context = await acquireDispatchRoute(task,{
+    env,root,readClaude:() => { throw Error('unexpected live Claude refresh'); },
+    readAccount:() => { throw Error('unexpected live account refresh'); },
+    runProbe: options => {
+      probed++;
+      assert.equal(options.model,SOL);
+      assert.ok(options.routeBudgetMs > 0 && options.routeBudgetMs <= 20_000);
+      return probeLowPriorityModel({...options,timeoutMs:25,connect:async (endpoint, observe) => {
+        assert.equal(endpoint,hub);
+        const emit = (method,params) => observe({method,params:{threadId:'thread',turnId:'turn',...params}});
+        return { close() {}, async call(method,params,timeout) {
+          requests.push(method);
+          durations.push(timeout);
+          if (method === 'thread/start') {
+            assert.equal(params.ephemeral,true);
+            assert.equal(params.sandbox,'read-only');
+            assert.equal(params.approvalPolicy,'never');
+            return {thread:{id:'thread'}};
+          }
+          if (method === 'turn/start') {
+            assert.equal(params.effort,'low');
+            assert.deepEqual(params.sandboxPolicy,{type:'readOnly',networkAccess:false});
+            if (queued) {
+              emit('queue/status',{state:'queued',position:120,modelQuotaLowPriority:true});
+            } else {
+              status = 'completed';
+              emit('turn/completed',{turn:{id:'turn',status}});
+            }
+            return {turn:{id:'turn'}};
+          }
+          if (method === 'turn/interrupt') status = 'interrupted';
+          if (method === 'thread/read') return {thread:{turns:[{id:'turn',status}]}};
+        }};
+      }});
+    },
+  });
+  const plan = routePure(context.task,context.snapshot);
+  return {pick:plan.primary?.candidate,estimate:plan.trace?.candidates.find(r => r.candidate.accountId === 'trae'
+    && r.candidate.modelId === SOL)?.estimate,probed,requests,durations,sample:readLowPriorityProbe(home,SOL,resetsAt,Date.now())};
+}
+const expectSol = r => {
+  assert.deepEqual([r.pick?.accountId,r.pick?.modelId,r.pick?.effort],['trae',SOL,'high']);
+  assert.equal(r.estimate.startDelayMin,0);
+  assert.equal(r.estimate.basis,'observed-start');
+};
+
+try {
+  for (const fallback of [FLASH,TERRA]) {
+    const only = [SOL,fallback];
+    const ready = await route({readyAt:now,only});
+    expectSol(ready);
+    assert.equal(ready.probed,0);
+    const unknown = await route({only,overrides:{TRAE_LOW_PRIORITY_PROBE:'0'}});
+    assert.equal(unknown.pick?.modelId,fallback);
+    assert.equal(unknown.probed,0);
+  }
+  for (const knobs of [{},{readyAt:now-10*minute-1,staleProbe:true},{readyAt:now,model:TERRA}]) {
+    const r = await route(knobs);
+    expectSol(r);
+    assert.equal(r.probed,1);
+    assert.deepEqual(r.requests,['thread/start','turn/start']);
+    assert.ok(r.durations.every(t => t > 0 && t <= 20_000));
+    assert.equal(r.sample.kind,'tiny');
+  }
+  const queued = await route({queued:true});
+  assert.ok([FLASH,TERRA].includes(queued.pick?.modelId));
+  assert.equal(queued.probed,1);
+  assert.equal(queued.estimate.stalled,true);
+  assert.equal(queued.sample.state,'queued');
+  assert.equal(queued.sample.drainPerMin,null);
+  assert.deepEqual(queued.requests,['thread/start','turn/start','turn/interrupt','thread/read']);
+  for (const knobs of [{freshWaiter:true,readyAt:now},{flags:['--exclude-lane',`trae:${SOL}`]},
+    {overrides:{ROUTE_NOW:String(now)}}]) {
+    const r = await route(knobs);
+    assert.ok([FLASH,TERRA].includes(r.pick?.modelId));
+    assert.equal(r.probed,0);
+  }
+  console.log('PASS depleted TRAE Sol uses exact-model ready evidence or a bounded tiny probe before a company downgrade');
+} finally {
+  fs.rmSync(tmp,{recursive:true,force:true});
+}

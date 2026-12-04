@@ -63,7 +63,7 @@ try {
   assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').basis,'unknown');
   r = route({familyQueue:{gpt:{t:now,state:'queued',position:537}},
     lanes:{[SOL]:lane(null,null,{state:'ready',lastProgressAt:now,itemsPerMin:2}),[ASTRA]:lane(537,0.7)}});
-  assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').basis,'unknown',
+  assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').basis,'observed-start',
     'Astra family queue cannot hide fresh Sol progress');
   r = route({ttAvailable:true,lanes:{[SOL]:lane(16,1),[ASTRA]:lane(16,1)}});
   assert.equal(r.pick.account,'ttadk','ready TTADK Sol wins when both TRAE queues exceed fifteen minutes');
@@ -205,6 +205,17 @@ try {
     admit.stop();
     assert.equal(readLaneState(telemetry,now)[model].lowStart?.minutes,upgraded ? undefined : 2);
   }
+  const immediate = createQueueRecorder(telemetry,'immediate-start',now-5000);
+  immediate({state:'ready',firstWork:true},now);
+  immediate({state:'ready',progress:true},now+min);
+  immediate.stop();
+  assert.deepEqual(readLaneState(telemetry,now+min)['immediate-start'].lowStart,{t:now,minutes:0});
+  const delayed = createQueueRecorder(telemetry,'delayed-start',now-11_000);
+  delayed({state:'ready',firstWork:true},now);
+  delayed({state:'ready',progress:true},now+min);
+  delayed.stop();
+  assert.equal(readLaneState(telemetry,now+min)['delayed-start'].startTracked,true);
+  assert.equal(readLaneState(telemetry,now+min)['delayed-start'].lowStart,undefined);
   const record = createQueueRecorder(telemetry,SOL);
   record({state:'queued',position:100},now-2*min); record({state:'queued',position:90},now);
   assert.equal(readLaneState(telemetry,now)[SOL].drainPerMin,5);

@@ -34,7 +34,9 @@ export function lowPriorityStart(lane, now, probe = lowPriorityProbe(lane, now))
   }
   if (traeQueueValue(lane.ownWaiting, now)) return { minutes:null, stalled:true, reason:'another turn is waiting on this model' };
   const minutes = traeQueueValue(lane.lowStart, now);
-  return minutes === null ? { minutes:null, reason:'low-priority start unmeasured' } : { minutes,basis:'observed-start' };
+  const newerQueue = ['queued','waiting'].includes(traeQueueValue(lane.queueState, now))
+    && lane.queueState.sampledAt >= lane.lowStart?.sampledAt;
+  return minutes === null || newerQueue ? { minutes:null, reason:'low-priority start unmeasured' } : { minutes,basis:'observed-start' };
 }
 
 // Only TRAE model buckets describe a provider low-priority lane. TTADK's

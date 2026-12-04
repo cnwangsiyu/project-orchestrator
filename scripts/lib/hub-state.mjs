@@ -73,7 +73,7 @@ export async function hubRPC(url, method = null, params = {}, timeoutMs = 1200) 
   });
 }
 
-export async function openHubProbeSession(url, onMessage, { timeoutMs = 5000 } = {}) {
+export async function openHubProbeSession(url, onMessage, { timeoutMs = 5000, remaining = () => timeoutMs } = {}) {
   const socket = new WebSocket(localHubEndpoint(url));
   const pending = new Map();
   let id = 0;
@@ -108,13 +108,14 @@ export async function openHubProbeSession(url, onMessage, { timeoutMs = 5000 } =
   const close = () => { lost(); socket.close(); };
   try {
     await new Promise((resolve,reject) => {
-      const timer = setTimeout(() => finish(Error('hub probe connection timed out')), timeoutMs);
+      const timer = setTimeout(() => finish(Error('hub probe connection timed out')), Math.min(timeoutMs, remaining()));
       function finish(error) { clearTimeout(timer); if (error) reject(error); else resolve(); }
       socket.addEventListener('open', () => finish(), {once:true});
       socket.addEventListener('error', () => finish(Error('hub probe connection failed')), {once:true});
       socket.addEventListener('close', () => finish(Error('hub probe connection closed')), {once:true});
     });
-    await call('initialize', {clientInfo:{name:'trae-queue-probe',version:'1'}});
+    if (remaining() <= 0) throw Error('hub probe connection timed out');
+    await call('initialize', {clientInfo:{name:'trae-queue-probe',version:'1'}}, Math.min(timeoutMs, remaining()));
     send({method:'initialized',params:{}});
     return {call,close};
   } catch (error) { close(); throw error; }

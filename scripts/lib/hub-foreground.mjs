@@ -98,6 +98,7 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
     let stable = false;
     writeHubState(home, name, { mode: 'HEALTHY', failures: priorFailures, t: healthyAt, retryAt: null, reason: 'NONE' });
     log(`launchd hub supervisor: ${name}${reachable ? ' (standby; reachable hub retained)' : ''}`);
+    if (lowPriority) log(`TRAE low-priority probe scheduler enabled: ${path.join(profile.home,'low-priority-probes')}`);
     lowPriority?.tick();
     while (!stopped && !failed) {
       await pause();

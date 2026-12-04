@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { poolOf } from './trae-health.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
-import { freshTraeQueueTime } from './trae-queue-evidence.mjs';
+import { freshTraeQueueTime, TRAE_PROBE_INSTANT_MS } from './trae-queue-evidence.mjs';
 
 export const BALANCE = Object.freeze({ reserveShare: 0.15, loadPercent: 60, queuePosition: 300,
   freshMin: 30, expiresH: 6, burnWindowMin: 120, burnMinSpanMin: 10, queueWriteMs: 60000 });
@@ -76,7 +76,8 @@ export const readLaneState = (home, now = Date.now()) => home ? Object.fromEntri
     const t = num(r.t), ageMin = age(t, now);
     if (ageMin == null) return [];
     return [[model.toLowerCase(), { t, ageMin, position: num(r.position), drainPerMin: num(r.drainPerMin),
-      lowQueue: r.lowQueue, lowStart: r.lowStart, lastProgressAt: num(r.lastProgressAt), itemsPerMin: num(r.itemsPerMin),
+      lowQueue: r.lowQueue, lowStart: r.lowStart, startTracked: r.startTracked,
+      lastProgressAt: num(r.lastProgressAt), itemsPerMin: num(r.itemsPerMin),
       state: ['queued', 'waiting', 'ready'].includes(r.state) ? r.state : 'unknown' }]];
   })) : {};
 const writeLaneState = (home, model, sample, now = Date.now()) => {
@@ -94,11 +95,12 @@ const writeLaneState = (home, model, sample, now = Date.now()) => {
       const dt = (t - prev.t) / 60000, drop = prev.position - sample.position;
       if (dt > 0 && drop >= 0) drainPerMin = drop / dt;
     }
-    rows[model] = { t, lowQueue: sample.lowQueue ?? prev?.lowQueue, lowStart: sample.lowStart ?? prev?.lowStart, position: num(sample.position), drainPerMin,
+    rows[model] = { t, lowQueue: sample.lowQueue ?? prev?.lowQueue, lowStart: sample.lowStart ?? prev?.lowStart,
+      startTracked: true, position: num(sample.position), drainPerMin,
       lastProgressAt: sample.progress ? t : sample.state === 'ready' ? prev?.lastProgressAt ?? null : null,
       itemsPerMin: num(sample.itemsPerMin) ?? (sample.state === 'ready' ? prev?.itemsPerMin ?? null : null),
       state: ['queued', 'waiting', 'ready'].includes(sample.state) ? sample.state : 'unknown' };
-    const clean = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, { t: v.t, lowQueue: v.lowQueue, lowStart: v.lowStart, position: v.position,
+    const clean = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, { t: v.t, lowQueue: v.lowQueue, lowStart: v.lowStart, startTracked: v.startTracked, position: v.position,
       drainPerMin: v.drainPerMin, lastProgressAt: v.lastProgressAt, itemsPerMin: v.itemsPerMin, state: v.state }]));
     const tmp = `${file}.${process.pid}`;
     try { fs.writeFileSync(tmp, JSON.stringify(clean)); fs.renameSync(tmp, file); }
@@ -138,7 +140,7 @@ export const writeQueueState = (home, family, pending, now = Date.now()) => {
 export const createQueueRecorder = (home, model, submittedAt = null) => {
   const family = poolOf(model), key = String(model ?? '').toLowerCase();
   let pending = null, timer = null, stopped = false;
-  let priorPosition = null, lowPriorityTurn = false, sawWork = false;
+  let priorPosition = null, lowPriorityTurn = null, sawQueue = false, sawWork = false;
   const flush = () => {
     timer = null;
     const delay = writeQueueState(home, family, pending);
@@ -152,6 +154,7 @@ export const createQueueRecorder = (home, model, submittedAt = null) => {
       ...(high ? { high } : {}) };
     let lowQueue, lowStart;
     if (!sawWork && typeof pending.lowPriority === 'boolean') lowPriorityTurn = pending.lowPriority;
+    if (!sawWork && (position > 0 || ['queued','waiting'].includes(pending.state))) sawQueue = true;
     if (pending.lowPriority === true && position > 0 && ['queued','waiting'].includes(pending.state)) {
       const drain = priorPosition && freshTraeQueueTime(priorPosition.t,t) && t > priorPosition.t && position <= priorPosition.position
         ? (priorPosition.position - position) * 60000 / (t - priorPosition.t) : null;
@@ -162,9 +165,11 @@ export const createQueueRecorder = (home, model, submittedAt = null) => {
       priorPosition = null;
     }
     if (event.firstWork && !sawWork) {
-      if (lowPriorityTurn && Number.isFinite(submittedAt) && submittedAt <= t)
-        lowStart = { t, minutes: (t - submittedAt) / 60000 };
-      if (lowPriorityTurn) lowQueue = { t, position: 0 };
+      const wait = Number.isFinite(submittedAt) && submittedAt <= t ? t - submittedAt : null;
+      // An immediate start may never emit queue/status (and thus no priority flag).
+      const immediate = lowPriorityTurn !== false && !sawQueue && wait !== null && wait <= TRAE_PROBE_INSTANT_MS;
+      if (wait !== null && (lowPriorityTurn === true || immediate)) lowStart = { t, minutes: immediate ? 0 : wait / 60000 };
+      if (lowPriorityTurn === true || immediate) lowQueue = { t, position: 0 };
       sawWork = true;
     }
     if (!timer) flush();

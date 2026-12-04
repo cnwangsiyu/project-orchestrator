@@ -9,6 +9,7 @@ import { isPolicyBlock } from './policy-block.mjs';
 
 const cadences = { tiny: TRAE_QUEUE_FRESH_MS, large: 3 * TRAE_QUEUE_FRESH_MS };
 const QUEUE_TIMEOUT_MS = 5 * 60_000;
+export const ROUTE_PROBE_BUDGET_MS = 20_000;
 const terminal = status => ['completed', 'failed', 'interrupted', 'cancelled'].includes(status);
 const idOK = id => typeof id === 'string' && /^[a-z0-9][\w.-]{0,99}$/i.test(id);
 const fileOf = (home, model) => path.join(home, 'low-priority-probes', `${model.toLowerCase()}.json`);
@@ -38,13 +39,18 @@ const prompt = kind => kind === 'tiny' ? 'Reply with the single word OK.'
     + Array.from({length:1240}, (_, i) => `row ${10000+i}: The yellow bird passed the green field beside the wooden fence.\n`).join('');
 
 export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal, now = Date.now,
-  connect = openHubProbeSession, timeoutMs = QUEUE_TIMEOUT_MS, canProbe = allowed }) {
+  connect = openHubProbeSession, timeoutMs = QUEUE_TIMEOUT_MS, routeBudgetMs, canProbe = allowed }) {
   if (!idOK(model) || !(resetsAt > now()) || signal?.aborted) return;
+  const routeProbe = routeBudgetMs !== undefined;
+  const budget = routeProbe ? Math.min(routeBudgetMs, ROUTE_PROBE_BUDGET_MS) : Infinity;
+  const deadline = performance.now() + budget, cleanupReserve = Math.min(3000, budget / 4);
+  const remaining = (cleanup = false) => Math.floor(deadline - performance.now() - (routeProbe && !cleanup ? cleanupReserve : 0));
+  if (remaining() <= 0) return;
   const file = fileOf(home, model);
   const release = acquireLock(file, {timeoutMs:0,ownerPid:true});
   if (!release) return;
   let session, dir, timer, kind, onAbort, ledger, pending, outcome;
-  let lastQueue, sawQueue = false, started = false, sentAt, turnEnded = false, closed = false;
+  let lastQueue, sawQueue = false, started = false, sentAt, turnEnded = false, closed = false, collecting = true;
   let finishTurn;
   const ended = new Promise(resolve => { finishTurn = resolve; });
   const save = () => writeJson(file, ledger);
@@ -66,7 +72,7 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
     try {
       if (!pending.turnId && turnId) { pending.turnId = turnId; save(); }
       const t = now();
-      if (turnEnded) return;
+      if (turnEnded || !collecting && message.method !== 'turn/completed') return;
       if (message.method === 'queue/status' && !started && ['queued','waiting'].includes(p.state ?? 'queued')) {
         // A positively identified high-priority turn is not a depleted-lane sample.
         if (p.modelQuotaLowPriority === false) { finishTurn('not-low-priority'); return; }
@@ -80,7 +86,7 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
         sample({t,state:'queued',position:lastQueue?.position ?? null,drainPerMin:lastQueue?.drainPerMin ?? null});
       } else if (message.method === 'turn/completed' && terminal(p.turn?.status)) {
         turnEnded = true;
-        if (p.turn.status === 'completed') startedAt(t);
+        if (p.turn.status === 'completed' && collecting) startedAt(t);
         if (isPolicyBlock({status:p.turn.status,error:p.turn.error})) {
           notePolicyRestriction(home, '983 (provider policy block on queue probe)', t, model);
           delete ledger[kind].sample;
@@ -93,17 +99,28 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
       }
     } catch { finishTurn('probe-state-write-failed'); }
   };
-  const priorSettled = async prior => {
-    const {thread} = await session.call('thread/read', {threadId:prior.threadId,includeTurns:true});
+  const call = (method, params, timeout, cleanup = false) => {
+    if (!routeProbe) return session.call(method,params,timeout);
+    const left = remaining(cleanup);
+    if (left <= 0) throw Error('route probe budget elapsed');
+    return session.call(method,params,Math.min(timeout ?? (cleanup ? 1000 : 5000), left));
+  };
+  const priorSettled = async (prior, cleanup = false) => {
+    const {thread} = await call('thread/read', {threadId:prior.threadId,includeTurns:true}, undefined, cleanup);
     const turns = thread?.turns, last = Array.isArray(turns) && turns.at(-1);
     return !!last && (!prior.turnId || prior.turnId === last.id) && terminal(last.status);
   };
   try {
     ledger = read(file);
-    const t = now(), due = k => t - (ledger[k]?.attemptedAt ?? -Infinity) >= cadences[k];
-    kind = !ledger.tiny && due('tiny') ? 'tiny' : due('large') ? 'large' : due('tiny') ? 'tiny' : null;
+    const t = now(), due = k => {
+      const attempt = ledger[k], reset = attempt?.attemptedResetsAt ?? attempt?.sample?.resetsAt;
+      return reset != null && reset !== resetsAt || t - (attempt?.attemptedAt ?? -Infinity) >= cadences[k];
+    };
+    if (routeProbe && readLowPriorityProbe(home,model,resetsAt,t)) return;
+    kind = routeProbe ? (due('tiny') ? 'tiny' : null)
+      : !ledger.tiny && due('tiny') ? 'tiny' : due('large') ? 'large' : due('tiny') ? 'tiny' : null;
     if ((!kind && !ledger.pending) || !canProbe(home, model, t)) return;
-    session = await connect(hub,observe);
+    session = await connect(hub,observe, routeProbe ? {remaining,timeoutMs:1500} : undefined);
     if (ledger.pending) {
       // A disconnected supervisor cannot assume its previous turn stopped.
       if (!await priorSettled(ledger.pending)) return;
@@ -111,20 +128,21 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
       save();
     }
     if (!kind || signal?.aborted || now() >= resetsAt || !canProbe(home,model,now())) return;
-    ledger[kind] = {...ledger[kind], attemptedAt:now(), outcome:'submitting'};
+    ledger[kind] = {...ledger[kind], attemptedAt:now(), attemptedResetsAt:resetsAt, outcome:'submitting'};
     save();
     dir = fs.mkdtempSync(path.join(os.tmpdir(),'trae-queue-probe-'));
-    const th = await session.call('thread/start', {cwd:dir,model,ephemeral:true,sandbox:'read-only',approvalPolicy:'never',
+    const th = await call('thread/start', {cwd:dir,model,ephemeral:true,sandbox:'read-only',approvalPolicy:'never',
       config:{web_search:'disabled'}, developerInstructions:'Reply with the requested word. Do not use any tools.'});
     const threadId = th.thread?.id ?? th.threadId;
-    if (!threadId || signal?.aborted || now() >= resetsAt) { outcome = 'not-submitted'; return; }
+    if (!threadId || signal?.aborted || now() >= resetsAt || remaining() <= 0) { outcome = 'not-submitted'; return; }
     pending = ledger.pending = {threadId};
     save();
     sentAt = now();
-    timer = setTimeout(() => finishTurn(sawQueue && !started ? 'queued-timeout' : 'probe-timeout'), timeoutMs);
+    const workMs = Math.min(timeoutMs, remaining());
+    timer = setTimeout(() => finishTurn(sawQueue && !started ? 'queued-timeout' : 'probe-timeout'), workMs);
     onAbort = () => finishTurn('supervisor-stopped');
     signal?.addEventListener('abort',onAbort,{once:true});
-    const accepted = session.call('turn/start', {threadId,model,effort:kind === 'tiny' ? 'low' : 'medium',
+    const accepted = call('turn/start', {threadId,model,effort:kind === 'tiny' ? 'low' : 'medium',
       sandboxPolicy:{type:'readOnly',networkAccess:false},
       input:[{type:'text',text:prompt(kind)}]}, timeoutMs + 5000).then(ts => {
       if (closed) return;
@@ -142,20 +160,21 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
     }
     if (pending && !pending.turnId && error.rpcError) turnEnded = true; // turn/start was explicitly rejected.
   } finally {
+    collecting = false;
     clearTimeout(timer);
     if (onAbort) signal?.removeEventListener('abort',onAbort);
     try {
       if (pending && !turnEnded && !pending.turnId) {
         try {
-          const {thread} = await session.call('thread/read',{threadId:pending.threadId,includeTurns:true});
+          const {thread} = await call('thread/read',{threadId:pending.threadId,includeTurns:true}, undefined, true);
           const last = thread?.turns?.at(-1);
           if (last) { pending.turnId ??= last.id; turnEnded = terminal(last.status); }
         } catch { /* Without turn identity keep the claim fenced. */ }
       }
       if (pending && !turnEnded && pending.turnId) {
         try {
-          await session.call('turn/interrupt',pending);
-          turnEnded = turnEnded || await priorSettled(pending);
+          await call('turn/interrupt',pending,undefined,true);
+          turnEnded = turnEnded || await priorSettled(pending,true);
         } catch { /* A terminal notification can confirm interruption even if the read fails. */ }
       }
       if (pending && turnEnded) delete ledger.pending;
