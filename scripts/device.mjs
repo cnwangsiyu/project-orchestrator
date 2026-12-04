@@ -632,9 +632,9 @@ function controller(id, profile, context, lease, checkLease, native) {
     return { pids: [], stopped: before.length > 0 };
   }
 
-  async function shot(out, operation = true) {
+  async function shot(out, operation = true, captureOptions) {
     if (out) outputAvailable(out);
-    const result = await device.screenshot(operation);
+    const result = await device.screenshot(operation, captureOptions);
     requireResult(result, 'screenshot');
     const evidence = screenCapture(result.stdout);
     if (out) writeNew(out, result.stdout);
@@ -650,7 +650,8 @@ function controller(id, profile, context, lease, checkLease, native) {
   async function launchAndroid(opts, app, env, args) {
     if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
-    let failure, result, foreground = UNKNOWN, foregroundError;
+    const interrupted = error => /^(?:LEASE|CANCELLED)/.test(error.kind ?? '');
+    let failure, result, startAttempted = false;
     try {
       let component = opts.activity && opts.bundle + '/' + opts.activity;
       if (!component) {
@@ -668,39 +669,74 @@ function controller(id, profile, context, lease, checkLease, native) {
       const start = ['am', 'start', '-W', '--user', user, ...intent, '-n', component];
       const command = ['adb', 'shell', ...start, ...(extras.length ? ['[extras redacted]'] : [])].join(' ');
       const privateValues = [...Object.values(env), ...args];
+      startAttempted = true;
       result = await device.shellResult([...start, ...extras], { operation: true, diagnosticCommand: command, privateValues });
       if (opts.out) writeNew(opts.out, commandEvidence(result, command, privateValues).console);
       if (androidCommandRejected(result)) fail(diagnose(result), 'Android launch rejected; see the command details', result.failureDetails());
     } catch (error) {
-      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      if (interrupted(error)) throw error;
       failure = error;
     }
 
-    try {
-      foreground = await device.foreground(opts.bundle, { wait: !failure });
-    } catch (error) {
-      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
-      foregroundError = error;
+    const observation = await device.launchForeground(opts.bundle, { wait: !failure });
+    const { foreground, focus, foregroundReadback } = observation;
+    const details = { ...result?.failureDetails(), ...observation };
+    async function failLaunch(issue, checkDialog = false) {
+      const evidence = { ...details, ...issue.details };
+      if (startAttempted) {
+        const dir = opts.out ? path.dirname(path.resolve(opts.out)) : process.cwd();
+        const out = path.join(dir, 'android-launch-' + randomUUID() + '.png');
+        try {
+          evidence.screenshot = await shot(out, false, { timeout: 5000, retry: false });
+        } catch (error) {
+          if (interrupted(error)) throw error;
+          evidence.screenshot = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
+        }
+      }
+      if (checkDialog) {
+        try {
+          const dialog = await device.postInstallDialog(focus);
+          if (dialog) {
+            evidence.systemDialog = dialog;
+            if (failure) evidence.launchStatus = issue.kind ?? 'FAILED';
+            issue = new DeviceError('SYSTEM_DIALOG', `Android ${dialog.marker} system dialog is in the foreground; no tap was attempted`);
+          }
+        } catch (error) {
+          if (interrupted(error)) throw error;
+          evidence.systemDialogReadback = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
+        }
+      }
+      const field = name => {
+        const owner = focus[name];
+        const label = owner?.window?.title ?? [owner?.packageName, owner?.activity].filter(Boolean).join('/');
+        const description = owner?.packageName && owner.packageName !== label && !label.startsWith(owner.packageName + '/')
+          ? `${owner.packageName}: ${label}` : label;
+        return `${name}=${masked(description || UNKNOWN)}`;
+      };
+      const readback = ['mCurrentFocus', 'mFocusedApp', 'topResumedActivity'].map(field).join(', ');
+      const screenshot = evidence.screenshot?.out ? `; screenshot: ${evidence.screenshot.out}`
+        : evidence.screenshot ? '; screenshot: UNVERIFIED' : '';
+      fail(issue.kind ?? 'FAILED', `${issue.message} (${readback})${screenshot}`, evidence);
     }
-    if (failure || foregroundError) {
-      const issue = failure ?? foregroundError;
-      issue.details = { ...issue.details, foreground,
-        ...(failure && foregroundError && { foregroundReadback: { status: foregroundError.kind ?? 'FAILED', ...foregroundError.details } }) };
-      throw issue;
+
+    if (failure) return failLaunch(failure, !!result && foreground !== true);
+    if (foreground !== true) {
+      const error = foregroundReadback?.window ?? foregroundReadback?.activity;
+      return failLaunch(new DeviceError(error?.status ?? 'FOREGROUND_MISMATCH',
+        'the Android package was not verified in the foreground'), true);
     }
-    const details = () => ({ ...result.failureDetails(), foreground });
-    if (foreground !== true) fail('FOREGROUND_MISMATCH', 'the Android package was not verified in the foreground', details());
     const output = result.stdout.toString() + '\n' + result.stderr.toString();
     if (!/^[ \t]*(?:Status:[ \t]*ok[ \t]*\r?$|Warning: Activity not started, (?:its current task has been brought to the front|intent has been delivered to currently running top-most instance)\b)/mi.test(output)) {
-      fail('LAUNCH_UNVERIFIED', 'Android did not confirm starting or reusing the activity', details());
+      return failLaunch(new DeviceError('LAUNCH_UNVERIFIED', 'Android did not confirm starting or reusing the activity'));
     }
     let pids;
-    try { pids = await device.pids(opts.bundle, app); }
-    catch (error) {
-      error.details = { ...error.details, foreground };
-      throw error;
+    try {
+      pids = await device.pids(opts.bundle, app);
+    } catch (error) {
+      if (interrupted(error)) throw error;
+      return failLaunch(error);
     }
-    if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch', details());
+    if (!pids.length) return failLaunch(new DeviceError('LAUNCH_UNVERIFIED', 'owned app PID absent after launch'));
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground,
       console: opts.out && path.resolve(opts.out) };
   }

@@ -7,58 +7,97 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
-const androidPackageName = owner => owner?.match(/^([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
-const androidRecord = /^(?:ActivityRecord|Window)\{\S+\s+u(\d+)\s+([^}\r\n]+)\}/;
+const androidPackageName = owner => owner?.match(/^(android|systemui|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
+const androidRecord = /^(?:ActivityRecord|Window)\{([a-f0-9]+)\s+u(\d+)\s+([^}\r\n]+)\}/i;
+const androidSystemOwners = new Set(['android', 'systemui', 'com.android.systemui', 'com.android.vending',
+  'com.android.packageinstaller', 'com.google.android.packageinstaller']);
+const androidSystemTitles = new Map([['google play protect', 'PLAY_PROTECT'], ['play protect', 'PLAY_PROTECT'],
+  ['blocked by play protect', 'PLAY_PROTECT'], ['app updated', 'APP_UPDATED']]);
 
 function androidOwners(output, displays, fields) {
-  const selected = new Set(), unscoped = new Set();
+  const selected = new Map(), unscoped = new Map();
   let display;
   for (const line of output.split(/\r?\n/).map(line => line.trim())) {
     if (line.startsWith('WINDOW MANAGER ')) display = undefined;
     const header = line.match(displays);
     if (header) display = Number(header[1]);
     const field = line.match(/^([\w]+)\s*[:=]\s*(.*)$/);
-    if (field && fields.includes(field[1]) && (display === 0 || display === undefined)) {
+    const name = field?.[1].toLowerCase();
+    if (name && fields.includes(name) && (display === 0 || display === undefined)) {
       const values = display === 0 ? selected : unscoped;
-      values.add(field[0]);
+      if (!values.has(name)) values.set(name, new Set());
+      values.get(name).add(field[2]);
     }
   }
-  return [...(selected.size ? selected : unscoped)];
+  return new Map([...unscoped, ...selected]);
 }
 
-function androidOwner(lines, field) {
-  const values = lines.map(line => line.match(/^([\w]+)\s*[:=]\s*(.*)$/))
-    .filter(([, name]) => field.test(name)).map(([, , value]) => value);
+function androidOwner(rows, field, windowPackages) {
   const owners = new Map();
-  for (const value of values) {
+  for (const value of rows.get(field.toLowerCase()) ?? []) {
+    if (value === 'null') continue;
     const record = value.match(androidRecord);
     if (!record) {
-      if (value !== 'null') owners.set('unknown', { user: null, packageName: null });
+      owners.set('unknown', { field, user: null, packageName: null });
       continue;
     }
-    const [, user, title] = record;
-    const owner = title.replace(/^Splash Screen\s+/, '').split(/[\s/]/)[0];
-    const packageName = androidPackageName(owner) ?? null;
-    owners.set(user + ':' + packageName, { user: Number(user), packageName });
+    const [, id, user, title] = record;
+    const component = title.replace(/^Splash Screen\s+/, '').split(/\s/)[0];
+    const [owner, className, extra] = component.split('/');
+    const componentPackage = androidPackageName(owner);
+    const packageName = windowPackages?.has(id) ? windowPackages.get(id) : componentPackage ?? null;
+    const activity = componentPackage === packageName && !extra && /^[A-Za-z_.][A-Za-z0-9_.$]*$/.test(className ?? '') ? className : null;
+    const dialog = androidSystemOwners.has(packageName) && (androidSystemTitles.get(title.toLowerCase())
+      ?? (componentPackage === packageName && androidSystemTitles.get(title.slice(component.length).trim().toLowerCase())));
+    // Window titles can contain user content. Retain only component identifiers and known OS titles.
+    const safeTitle = dialog ? (dialog === 'APP_UPDATED' ? 'App updated' : 'Play Protect')
+      : /^(?:NotificationShade|StatusBar|Keyguard|NavigationBar\d*)$/.test(title) ? title
+        : activity ? `${owner}/${activity}` : componentPackage === packageName ? owner : null;
+    const window = field === 'mCurrentFocus' ? { id, title: safeTitle } : undefined;
+    owners.set(user + ':' + packageName, { field, user: Number(user), packageName, activity, window,
+      ...(dialog && { dialog }) });
   }
   const otherUser = [...owners.values()].find(owner => owner.user !== 0 && owner.user !== null);
   return otherUser ?? (owners.size === 1 ? owners.values().next().value
-    : owners.size ? { user: null, packageName: null, ambiguous: true } : null);
+    : owners.size ? { field, user: null, packageName: null, ambiguous: true, candidates: [...owners.values()] } : null);
 }
 
-function androidWindowFocus(output) {
+function androidWindowPackages(output) {
+  const packages = new Map();
+  let id;
+  for (const line of output.split(/\r?\n/)) {
+    if (/^\s*Window #\d+\b/.test(line)) id = line.match(/Window\{([a-f0-9]+)\s/i)?.[1];
+    else if (/^\s*WINDOW MANAGER\b/.test(line)) id = undefined;
+    if (!id) continue;
+    const pkg = line.match(/^\s*mOwnerUid=\d+\b[^\r\n]*?\bpackage=([A-Za-z0-9_.]+)(?:\s|$)/)?.[1];
+    if (androidPackageName(pkg)) {
+      packages.set(id, packages.has(id) && packages.get(id) !== pkg ? null : pkg);
+      id = undefined;
+    }
+  }
+  return packages;
+}
+
+function androidWindowFocus(output, detailed = false) {
   const topDisplay = output.match(/^\s*mTopFocusedDisplayId\s*=\s*(\d+)\b/m)?.[1];
-  if (topDisplay && topDisplay !== '0') return { current: null, app: null, otherDisplay: true };
-  const rows = androidOwners(output, /^Display:\s*mDisplayId=(\d+)\b/, ['mCurrentFocus', 'mFocusedApp']);
-  return { current: androidOwner(rows, /^mCurrentFocus$/), app: androidOwner(rows, /^mFocusedApp$/) };
+  const rows = androidOwners(output, /^Display:\s*mDisplayId=(\d+)\b/, ['mcurrentfocus', 'mfocusedapp']);
+  return { current: androidOwner(rows, 'mCurrentFocus', detailed ? androidWindowPackages(output) : undefined), app: androidOwner(rows, 'mFocusedApp'),
+    hasWindowReadback: rows.has('mcurrentfocus') || rows.has('mfocusedapp'),
+    ...(topDisplay !== undefined && { topFocusedDisplayId: Number(topDisplay), otherDisplay: topDisplay !== '0' }) };
+}
+
+function androidFocusObservation(windowOutput, activityOutput, detailed = false) {
+  const { current, app, otherDisplay, topFocusedDisplayId, hasWindowReadback } = androidWindowFocus(windowOutput, detailed);
+  const rows = androidOwners(activityOutput, /^Display\s+#(\d+)\b/,
+    ['topresumedactivity', 'resumedactivity', 'mresumedactivity']);
+  const activity = androidOwner(rows, 'topResumedActivity') ?? androidOwner(rows, 'ResumedActivity') ?? androidOwner(rows, 'mResumedActivity');
+  return { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, topFocusedDisplayId, otherDisplay, hasWindowReadback };
 }
 
 export function androidForeground(windowOutput, activityOutput, bundle) {
-  const { current, app, otherDisplay } = androidWindowFocus(windowOutput);
+  const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay } =
+    androidFocusObservation(windowOutput, activityOutput);
   if (otherDisplay) return UNKNOWN;
-  const rows = androidOwners(activityOutput, /^Display\s+#(\d+)\b/,
-    ['topResumedActivity', 'ResumedActivity', 'mResumedActivity']);
-  const activity = androidOwner(rows, /^topResumedActivity$/i) ?? androidOwner(rows, /^(?:m)?ResumedActivity$/i);
   const observed = current ?? app ?? activity;
   if (!observed) return UNKNOWN;
   if (observed.user !== null && observed.user !== 0) return false;
@@ -68,6 +107,21 @@ export function androidForeground(windowOutput, activityOutput, bundle) {
   // A stale activity behind a different focused window cannot authorize actions.
   if (activity?.ambiguous || activity?.packageName && activity.packageName !== bundle) return UNKNOWN;
   return true;
+}
+
+export function androidLaunchFocus(windowOutput, activityOutput, bundle) {
+  const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay, hasWindowReadback, ...display } =
+    androidFocusObservation(windowOutput ?? '', activityOutput ?? '', true);
+  const focus = { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, ...display };
+  const observed = current ?? app ?? activity;
+  let foreground = UNKNOWN;
+  // A real foreign/unknown window can cover a resumed target. Never promote a
+  // lower field over it. A lower user-0 activity may lag the window during launch.
+  if (hasWindowReadback && !otherDisplay && observed) {
+    if ([current, app, activity].some(owner => owner?.user != null && owner.user !== 0)) foreground = false;
+    else if (observed.packageName) foreground = observed.packageName === bundle;
+  }
+  return { foreground, focus };
 }
 
 export function diagnose(result) {
@@ -468,8 +522,45 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     return { state, ready: state === UNKNOWN ? UNKNOWN : state < profile.thermal.stateBelow, source: 'xctrace thermal intervals' };
   }
 
+  function androidUiDump(bundle, timeout, mode = 'debug-dialog') {
+    const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
+    // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
+    return invoke('sh', ['-c', `
+set -e
+xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
+printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
+`, mode, target, bundle, parser, mode], { timeout });
+  }
+
   return {
     ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
+    launchForeground: async (bundle, { wait = true } = {}) => {
+      const deadline = performance.now() + (wait ? 8000 : 5000);
+      let attempts = 0, observed;
+      do {
+        const foregroundReadback = {};
+        const read = async (key, ...args) => {
+          try {
+            const timeout = Math.min(2500, Math.floor(deadline - performance.now()));
+            if (timeout <= 0) return;
+            const result = await shellResult(['dumpsys', ...args], { timeout });
+            if (!androidCommandRejected(result)) return result.stdout.toString();
+            foregroundReadback[key] = { status: diagnose(result), exitCode: result.code,
+              ...(result.timedOut && { timedOut: true }) };
+          } catch (error) {
+            if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+            foregroundReadback[key] = { status: error.kind ?? 'FAILED' };
+          }
+        };
+        const window = await read('window', 'window');
+        const activities = await read('activity', 'activity', 'activities');
+        observed = { ...androidLaunchFocus(window, activities, bundle), attempts: ++attempts,
+          ...(Object.keys(foregroundReadback).length && { foregroundReadback }) };
+        if (!wait || observed.foreground === true || performance.now() + 500 >= deadline) break;
+        await delay(500);
+      } while (performance.now() < deadline);
+      return observed;
+    },
     foreground: async (bundle, { expected = true, wait = true } = {}) => {
       const deadline = wait ? performance.now() + 10_000 : Infinity;
       const read = (args, label) => shell(['dumpsys', ...args], label, { timeout: 2500 });
@@ -487,15 +578,28 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       const output = await shell(['dumpsys', 'window'], 'Android focused window');
       return androidWindowFocus(output);
     },
+    postInstallDialog: async focus => {
+      const current = focus.mCurrentFocus;
+      if (focus.topFocusedDisplayId > 0 || current?.user !== 0 || !androidSystemOwners.has(current.packageName)) return null;
+      let marker = current.dialog;
+      if (!marker) {
+        const sameWindow = async () => {
+          const window = await shell(['dumpsys', 'window'], 'Android focused system window', { timeout: 2500 });
+          const fresh = androidWindowFocus(window, true);
+          return !fresh.otherDisplay && fresh.current?.user === 0 && fresh.current.packageName === current.packageName
+            && fresh.current.window?.id === current.window?.id;
+        };
+        if (!await sameWindow()) return null;
+        const result = await androidUiDump(current.packageName, 3500, 'post-install');
+        if (result.code !== 0 || result.timedOut) return null;
+        marker = result.stdout.toString().trim();
+        if (!['PLAY_PROTECT', 'APP_UPDATED'].includes(marker) || !await sameWindow()) return null;
+      }
+      return { marker, packageName: current.packageName, activity: current.activity, window: current.window };
+    },
     debugDialog: async bundle => {
-      const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
-      // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
       for (let attempt = 1; attempt <= 3; attempt++) {
-        const result = await invoke('sh', ['-c', `
-set -e
-xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
-printf '%s' "$xml" | python3 -B -c "$3" "$2"
-`, 'debug-dialog', target, bundle, parser], { timeout: 8000 });
+        const result = await androidUiDump(bundle, 8000);
         if (result.code === 0 && !result.timedOut) return { ...JSON.parse(result.stdout), attempts: attempt };
         if ((!result.timedOut && ![42, 43].includes(result.code))
           || ['TOOL_UNAVAILABLE', 'TRANSPORT'].includes(diagnose(result))) {
@@ -527,8 +631,8 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
     hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
-    screenshot: (operation = true) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation })
-      : adb(['exec-out', 'screencap', '-p'], { retry: true, operation }),
+    screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation })
+      : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     settings: async () => {
       const safely = async (probe) => {

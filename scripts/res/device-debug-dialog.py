@@ -144,8 +144,28 @@ def inspect(root, package):
     return state
 
 
+def post_install_marker(root, package):
+    # This path reports a fixed label only. Do not return text, hierarchy or tap data.
+    titles = {
+        'google play protect': 'PLAY_PROTECT', 'play protect': 'PLAY_PROTECT',
+        'blocked by play protect': 'PLAY_PROTECT', 'app updated': 'APP_UPDATED',
+    }
+    markers = {
+        titles.get(n.get('text', '').strip().lower())
+        for top in root if top.get('package') == package
+        for n in top.iter('node') if n.get('package') == package
+        and n.get('resource-id', '').split('/')[-1] in {'alertTitle', 'dialog_title', 'title'}
+    } - {None}
+    return next(iter(markers)) if len(markers) == 1 else ''
+
+
 try:
-    print(json.dumps(inspect(read_dump(), sys.argv[1])))
+    root = read_dump()
+    package = sys.argv[1]
+    if sys.argv[2:] == ['post-install']:
+        print(post_install_marker(root, package))
+    else:
+        print(json.dumps(inspect(root, package)))
 except (ET.ParseError, ValueError, RecursionError):
     print('invalid UIAutomator hierarchy', file=sys.stderr)
     sys.exit(42)

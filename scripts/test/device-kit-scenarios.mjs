@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { androidForeground, androidProcessIds, androidScreen, diagnose } from '../res/device-platform.mjs';
+import { androidForeground, androidLaunchFocus, androidProcessIds, androidScreen, diagnose } from '../res/device-platform.mjs';
 import { cableCommand } from '../res/device-host.mjs';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
@@ -221,6 +221,7 @@ else if (tool === 'xcrun') {
   const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
   if (action === 'get-state') out('device');
   else if (action === 'exec-out') {
+    if (s.captureFailure) error('fixture screencap unavailable');
     if (s.dialogOnCapture) s.dialog = 'confirm-pending';
     s.captureBlack = false; save(); process.stdout.write(png);
   }
@@ -244,6 +245,13 @@ else if (tool === 'xcrun') {
     if (mode === 'invalid') { out('<hierarchy><node></hierarchy>'); process.exit(0); }
     if (mode === 'empty-tree') { out('<hierarchy></hierarchy>'); process.exit(0); }
     if (mode === 'device-error') error('ERROR: could not get idle state');
+    if (s.postInstallTitle) {
+      const owner = s.postInstallUiOwner ?? 'com.android.systemui';
+      if (s.postInstallNextWindow) { s.launchWindow = s.postInstallNextWindow; save(); }
+      out('<hierarchy><node package="' + owner + '"><node package="' + owner + '" resource-id="android:id/alertTitle" text="' +
+        s.postInstallTitle + '"/><node package="' + owner + '" text="fixture private UI text"/></node></hierarchy>');
+      process.exit(0);
+    }
     const pkg = s.dialogWrongPackage ? 'com.example.unrelated' : bundle;
     const node = (attrs, owner = pkg) => '<node package="' + owner + '" ' + attrs;
     const button = (text, y) => node('class="android.widget.Button" text="' + text + '" enabled="true" clickable="true" bounds="[20,' + y + '][180,' + (y + 40) + ']"/>',
@@ -329,6 +337,7 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'wm') { s.locked = false; save(); }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing'));
   else if (words[1] === 'window' && !words[2]) {
+    if (s.launchWindow) { out(s.launchWindow); process.exit(0); }
     const wrongFocus = s.dialogWrongFocus || s.background || s.dialog === 'confirm-pending' && s.confirmWrongFocus;
     const focus = s.focusSequence?.shift();
     if (focus) save();
@@ -342,6 +351,7 @@ else if (tool === 'xcrun') {
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') {
     if (s.androidForegroundError) error('fixture foreground readback failed');
+    if (s.launchActivities) { out(s.launchActivities); process.exit(0); }
     out(s.androidForegroundUnknown || s.focusSequence?.[0] === 'main' ? 'topResumedActivity=null' : 'topResumedActivity=ActivityRecord{f00 u' +
       (s.androidForegroundUser ?? 0) + ' ' + (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
   }
@@ -438,6 +448,22 @@ else if (tool === 'xcrun') {
   assert.equal(androidForeground(current('com.example.foreign') + '\n' + focusApp, resumed(bundle), bundle), false);
   assert.equal(androidForeground('mCurrentFocus=Window{f00 u0 NotificationShade}\n' + focusApp, resumed(bundle), bundle), 'UNVERIFIED');
   assert.equal(androidForeground('mCurrentFocus=Window{f00 u0 Splash Screen ' + bundle + '}', resumed(bundle), bundle), true);
+  const foreignOwner = 'com.example.foreign';
+  const actualMain = `mCurrentFocus=Window{f00 u0 ${bundle}:main/com.vendor.different.MainActivity}`;
+  const launchFocus = (window, activity) => androidLaunchFocus(window, activity, bundle);
+  const alias = launchFocus(actualMain, resumed(foreignOwner));
+  assert.equal(alias.foreground, true);
+  assert.equal(alias.focus.mCurrentFocus.activity, 'com.vendor.different.MainActivity');
+  assert.equal(alias.focus.mCurrentFocus.packageName, bundle);
+  assert.equal(launchFocus(`mCurrentFocus=null\n${focusApp}`, resumed(foreignOwner)).foreground, true);
+  assert.equal(launchFocus('mCurrentFocus=null\nmFocusedApp=null', resumed(bundle)).foreground, true);
+  assert.equal(launchFocus('mCurrentFocus=null\nmFocusedApp=null', resumed(bundle).replace('ResumedActivity:', 'TopResumedActivity=')).foreground, true);
+  assert.equal(launchFocus(current(foreignOwner) + '\n' + focusApp, resumed(bundle)).foreground, false);
+  assert.equal(launchFocus(current(bundle, 10), resumed(bundle)).foreground, false);
+  assert.equal(launchFocus('mCurrentFocus=Window{f00 u0 NotificationShade}\n' + focusApp, resumed(bundle)).foreground, 'UNVERIFIED');
+  assert.equal(launchFocus(display(2, 'mCurrentFocus=null'), resumed(bundle)).foreground, 'UNVERIFIED');
+  assert.equal(launchFocus(display(0, actualMain) + 'mTopFocusedDisplayId=2', resumed(bundle)).foreground, 'UNVERIFIED');
+  assert.equal(launchFocus(undefined, resumed(bundle)).foreground, 'UNVERIFIED');
   const dispatchBefore = calls().length;
   assert.equal(pass('launch', 's21', ...app).foreground, true);
   const dispatch = calls().slice(dispatchBefore);
@@ -455,10 +481,79 @@ else if (tool === 'xcrun') {
   assert.equal(JSON.parse(blocked('LAUNCH_UNVERIFIED', 'launch', 's21', ...app).stdout).details.foreground, true);
   update({ androidLaunch: { stdout: taskFront + '\nStatus: ok\nLaunchState: UNKNOWN (0)' } });
   assert.equal(pass('launch', 's21', ...app).foreground, true);
+  const isScreencap = row => row.tool === 'adb' && row.args.slice(2).join(' ') === 'exec-out screencap -p';
+  const isUiDump = row => row.tool === 'adb' && row.args[4] === 'uiautomator dump /dev/tty';
+  const isInput = row => row.tool === 'adb' && row.args[3]?.startsWith("'input'");
+  const retryStart = calls().length;
+  update({ focusSequence: ['splash-gap', 'main'] });
+  assert.equal(pass('launch', 's21', ...app).foreground, true);
+  const retryTrace = calls().slice(retryStart);
+  assert.equal(retryTrace.filter(isAndroidStart).length, 1);
+  assert.equal(retryTrace.filter(isAndroidForeground).length, 2);
+  assert.ok(!retryTrace.some(isScreencap) && !retryTrace.some(isUiDump));
+
+  function assertLaunchShot(got, where = dir) {
+    const details = JSON.parse(got.stdout).details;
+    assert.equal(fs.realpathSync(path.dirname(details.screenshot.out)), fs.realpathSync(where));
+    assert.equal(fs.statSync(details.screenshot.out).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(details.screenshot.out).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.ok(got.stderr.includes(details.screenshot.out));
+    return details;
+  }
   update({ androidForegroundUser: 10 });
   assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, false);
   update({ androidForegroundUser: 0, androidForegroundUnknown: true, nullFocus: true });
-  assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, 'UNVERIFIED');
+  const unknownFocus = assertLaunchShot(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app));
+  assert.equal(unknownFocus.foreground, 'UNVERIFIED');
+  assert.ok(unknownFocus.attempts > 1);
+  assert.deepEqual(unknownFocus.focus, { mCurrentFocus: null, mFocusedApp: null, topResumedActivity: null });
+
+  const systemStart = calls().length;
+  const receiptDir = fs.mkdtempSync(path.join(dir, 'launch-receipts-'));
+  const consolePath = path.join(receiptDir, 'console.txt');
+  update({ launchWindow: 'mCurrentFocus=Window{fb u0 App updated}\n' + focusApp +
+    '\n  Window #7 Window{fb u0 App updated}:\n    mOwnerUid=1000 showForAllUsers=false package=android appop=NONE',
+  launchActivities: resumed(bundle) });
+  const updated = blocked('SYSTEM_DIALOG', 'launch', 's21', ...app, '--out', consolePath);
+  const updatedDetails = assertLaunchShot(updated, receiptDir);
+  assert.equal(updatedDetails.foreground, false);
+  assert.equal(updatedDetails.systemDialog.marker, 'APP_UPDATED');
+  assert.deepEqual(updatedDetails.systemDialog.window, { id: 'fb', title: 'App updated' });
+  assert.equal(updatedDetails.focus.mFocusedApp.packageName, bundle);
+  assert.equal(updatedDetails.focus.topResumedActivity.activity, '.FixtureActivity');
+  assert.match(updated.stderr, /mCurrentFocus=android: App updated.*mFocusedApp=.*topResumedActivity=/);
+  assert.match(fs.readFileSync(consolePath, 'utf8'), /Status: ok/);
+  assert.ok(!calls().slice(systemStart).some(isUiDump));
+
+  update({ androidLaunch: { stdout: 'Error: activity start denied', code: 1 } });
+  const deniedByDialog = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(deniedByDialog.launchStatus, 'COMMAND_FAILED');
+  assert.equal(deniedByDialog.exitCode, 1);
+  update({ androidLaunch: { stdout: 'Status: ok' } });
+
+  update({ launchWindow: current('com.android.vending') + '\n' + focusApp,
+    postInstallTitle: 'Blocked by Play Protect', postInstallUiOwner: 'com.android.vending' });
+  const protect = blocked('SYSTEM_DIALOG', 'launch', 's21', ...app);
+  const protectDetails = assertLaunchShot(protect);
+  assert.equal(protectDetails.systemDialog.marker, 'PLAY_PROTECT');
+  assert.equal(protectDetails.systemDialog.packageName, 'com.android.vending');
+  assert.doesNotMatch(protect.stdout + protect.stderr, /fixture private UI text/);
+  assert.ok(calls().slice(systemStart).some(isUiDump));
+
+  update({ launchWindow: current('com.android.systemui') + '\n' + focusApp,
+    postInstallUiOwner: bundle, captureFailure: true });
+  const unrelated = blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app);
+  const unrelatedDetails = JSON.parse(unrelated.stdout).details;
+  assert.deepEqual(unrelatedDetails.screenshot, { status: 'UNVERIFIED', reason: 'COMMAND_FAILED' });
+  assert.equal(unrelatedDetails.focus.mCurrentFocus.packageName, 'com.android.systemui');
+  assert.equal(unrelatedDetails.systemDialog, undefined);
+
+  update({ postInstallUiOwner: 'com.android.systemui', postInstallNextWindow: actualMain, captureFailure: false });
+  const changed = assertLaunchShot(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app));
+  assert.equal(changed.systemDialog, undefined);
+  assert.ok(!calls().slice(systemStart).some(isInput));
+
+  update({ launchWindow: null, launchActivities: null, postInstallTitle: null, postInstallUiOwner: null, postInstallNextWindow: null });
 
   update({ androidForegroundUnknown: false, nullFocus: false, background: true });
   for (const [stdout, stderr, code] of [
@@ -483,8 +578,8 @@ else if (tool === 'xcrun') {
     androidForegroundError: true });
   const privateFailure = blocked('COMMAND_FAILED', 'launch', 's21', ...app, '--arg', privateArg);
   const privateDetails = JSON.parse(privateFailure.stdout).details;
-  assert.equal(privateDetails.foreground, 'UNVERIFIED');
-  assert.equal(privateDetails.foregroundReadback.exitCode, 1);
+  assert.equal(privateDetails.foreground, false);
+  assert.equal(privateDetails.foregroundReadback.activity.exitCode, 1);
   assert.ok(privateDetails.stdoutTail.length <= 2048);
   assert.match(privateDetails.stderrTail, /MASKED|REDACTED/i);
   assert.doesNotMatch(privateFailure.stdout + privateFailure.stderr, /opaque-fixture-argument|FAKE_VALUE/);
@@ -495,13 +590,16 @@ else if (tool === 'xcrun') {
   const unresolved = JSON.parse(blocked('LAUNCHER_UNRESOLVED', 'launch', 's21', ...app).stdout).details;
   assert.match(unresolved.command, /cmd package resolve-activity/);
   assert.equal(unresolved.foreground, false);
-  assert.ok(!calls().slice(badResolve).some(isAndroidStart));
+  assert.ok(!calls().slice(badResolve).some(row => isAndroidStart(row) || isScreencap(row)));
   update({ androidResolve: null, androidPresent: false, androidWorkProfile: true });
   const profileStart = calls().length;
   const profile = JSON.parse(blocked('APP_WRONG_PROFILE', 'launch', 's21', ...app).stdout).details;
   assert.deepEqual(profile.installedUsers, [10]);
   assert.ok(!calls().slice(profileStart).some(isAndroidStart));
   update({ androidPresent: true, androidWorkProfile: false, background: false });
+  update({ androidLaunch: { stdout: 'Status: ok' }, androidPID: 0 });
+  assert.equal(assertLaunchShot(blocked('LAUNCH_UNVERIFIED', 'launch', 's21', ...app)).foreground, true);
+  update({ androidLaunch: null, androidPID: 330 });
   const log = path.join(dir, 'android.log');
   assert.equal(pass('logs', 's21', ...app, '--out', log).pid, 330);
   assert.match(fs.readFileSync(log, 'utf8'), /fixture app logcat/);
@@ -1049,7 +1147,6 @@ else if (tool === 'xcrun') {
   assert.equal(pass('preflight', 's21', ...legacyApproved).ready, true);
   blocked('PROTECTED_APP', 'preflight', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'));
   blocked('USAGE', 'preflight', 's21', ...legacyApproved, '--wake');
-  const isUiDump = row => row.tool === 'adb' && row.args[4] === 'uiautomator dump /dev/tty';
   const lifecycleStart = calls().length;
   update({ focusSequence: ['splash-gap', 'main'], dumpMode: 'truncated' });
   assert.deepEqual(pass('launch', 's21', ...legacyApproved).pids, [330]);
