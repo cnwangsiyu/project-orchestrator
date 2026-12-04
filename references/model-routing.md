@@ -183,9 +183,16 @@ when TTADK quota is projected to expire unused on the normal tier. Actual retry
 floors still apply to the hard-tier order. Admission is per TRAE model. With high-priority quota, ignore
 load; only a measured/estimated queue strictly above 15 minutes or an observed
 stall excludes the lane. With depleted, absent or unknown priority, a start
-within 15 minutes must be confirmed and load strictly above 120% excludes the
-lane. Missing drain data is unknown, not a zero-minute start. Exactly 15
-minutes and 120% remain eligible.
+within 15 minutes must be confirmed. Load strictly above 100% excludes the lane
+only without a fresh probe for that account and model. With a fresh probe, use
+its start or queue result instead of load. Exactly 15 minutes and 100% remain
+eligible if the other admission checks pass. Queue evidence expires after 10
+minutes; family rollups do not establish admission, ETA, or stall.
+
+User, 2026-12-04: “降到 100% 吧”. In the 11:17–11:36 PT probes, Sol at
+22–88% load started in about 5 seconds. GPT-6-Astra at 129% load stayed at
+position 133 for about 10 minutes. GPT-6.2-Astra at 229% load moved from
+position 214 to 192, implying about 50 minutes of queue wait.
 The route explanation records the priority state, load, queue and threshold.
 
 Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the user on

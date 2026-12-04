@@ -62,12 +62,11 @@ try {
         raw.lanes.push({...raw.lanes[1],id:`main:${modelId}`,modelId});
       }
       const plan = run(raw,task({taskId:record.name,category:record.category,impact:record.impact}));
-      const waiting = record.familyQueue.state === 'waiting';
       assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId, plan.primary.candidate.effort],
-        waiting ? ['main', record.readyMainModels[0], record.effort] : ['trae', record.model, record.effort], record.name);
+        ['trae', record.model, record.effort], `${record.name}: the old family rollup is not attributable to the Sol lane`);
       const companyRows = plan.trace.candidates.filter(r => r.candidate.accountId === 'trae');
       assert.ok(companyRows.length > 0);
-      assert.ok(companyRows.every(r => rejected(r).includes('DAY_QUOTA_EXHAUSTED') === waiting), record.name);
+      assert.ok(companyRows.every(r => !rejected(r).includes('DAY_QUOTA_EXHAUSTED')), record.name);
     }
     const timed = fixture([latest]);
     timed.etaHistory = ['trae','main'].flatMap(accountId=>[1,2,3].map(i=>({attemptId:`${accountId}-${i}`,accountId,modelId:latest,
@@ -137,7 +136,7 @@ try {
       ['ready without submit evidence', { position: 0, queueState: 'ready' }, previous],
       ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, previous],
       ['own waiter', { lowStart: 1, ownWaiting: true }, previous],
-      ['unmeasured family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
+      ['unattributed family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
       ['at threshold', { position: 15, drainPerMin: 1, lowQueue:{position:15,drainPerMin:1} }, previous],
       ['over threshold', { position: 16, drainPerMin: 1, lowQueue: { position: 16, drainPerMin: 1 } }, previous],
       ['flat', { position: 301, drainPerMin: 0 }, previous],

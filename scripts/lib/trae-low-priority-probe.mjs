@@ -18,11 +18,12 @@ const read = file => {
 };
 
 export function readLowPriorityProbe(home, model, resetsAt, now) {
-  if (!idOK(model) || !(resetsAt > now)) return null;
+  if (!idOK(model) || resetsAt != null && !(resetsAt > now)) return null;
   try {
     const ledger = read(fileOf(home, model));
     return Object.keys(cadences).map(kind => ledger[kind]?.sample).filter(sample =>
-      sample?.resetsAt === resetsAt && freshTraeQueueTime(sample.t, now)).sort((a,b) => b.t - a.t)[0] ?? null;
+      sample?.resetsAt > now && (resetsAt == null || sample.resetsAt === resetsAt)
+      && freshTraeQueueTime(sample.t, now)).sort((a,b) => b.t - a.t)[0] ?? null;
   } catch { return null; }
 }
 
@@ -165,9 +166,11 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
       }
     } finally {
       closed = true;
-      session?.close();
-      if (dir) fs.rmSync(dir,{recursive:true,force:true});
-      release();
+      try { session?.close(); }
+      finally {
+        try { if (dir) fs.rmSync(dir,{recursive:true,force:true}); }
+        finally { release(); }
+      }
     }
   }
 }

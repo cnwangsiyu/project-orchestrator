@@ -55,7 +55,7 @@ try {
   check('unversioned Astra exclusion covers the upgraded TRAE lane', upgraded, SOL, 'trae', ['--exclude-model', 'astra']);
   check('upgraded Astra retains queue evidence across Sol success', tr => {
     upgraded(tr); noteFailure(home, 'stalled', now - minute, newer); noteSuccess(home, SOL, now);
-  }, SOL);
+  }, ASTRA);
   check('one unit remaining still qualifies', tr => { tr.quota.daily[ASTRA] = bucket(57); });
   check('Sol retry uses free Astra when no Sol company lane is free', (tr, raw) => {
     write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 16, drainPerMin: 1 } });
@@ -77,8 +77,8 @@ try {
     delete tr.healthy; tr.auth = true; tr.transport = true;
   });
   assert.equal(unknownHub.plan.primary.estimate.balance.astraUnitsEvidence, null);
-  check('priority Astra ignores load above 120%', tr => { tr.load[ASTRA] = { percent: 150, t: now }; });
-  check('depleted Astra skips above 120%', tr => { tr.load[ASTRA] = { percent: 121, t: now }; tr.quota.daily[ASTRA] = bucket(58); }, SOL);
+  check('priority Astra ignores load above 100%', tr => { tr.load[ASTRA] = { percent: 150, t: now }; });
+  check('depleted Astra skips above 100%', tr => { tr.load[ASTRA] = { percent: 101, t: now }; tr.quota.daily[ASTRA] = bucket(58); }, SOL);
   const loaded = check('published Astra load 55', tr => { tr.load[ASTRA] = { percent: 55, t: now }; });
   assert.match(loaded.why.join('\n'), /TRAE gpt-6-astra admission: high-priority yes; load 55%/);
   check('published low-priority load and short-start evidence are compatible', tr => {
@@ -91,7 +91,11 @@ try {
   for (const state of ['queued', 'waiting']) check(`fresh Astra lane ${state}`, () => {
     write('lane-state.json', { [ASTRA]: { t: now, position: 10, state, drainPerMin: state === 'waiting' ? 0 : 5 } });
   }, state === 'waiting' ? SOL : ASTRA);
-  check('fresh family queue retained', () => { write('queue-state.json', { gpt: { t: now, position: 16, drainPerMin: 1, state: 'queued' } }); }, SOL, 'ttadk');
+  check('unattributed family queue is not lane evidence', () => { write('queue-state.json', { gpt: { t: now, position: 16, drainPerMin: 1, state: 'queued' } }); });
+  check('another Astra release cannot stall this Astra', () => {
+    write('queue-status.json', { thread: { at: now - minute, modelId: 'gpt-6.2-astra', position: 133, state: 'waiting' } });
+    noteFailure(home, 'stalled', now - minute, 'gpt-6.2-astra');
+  });
   for (const state of ['queued', 'waiting', 'stalled']) check(`recent Astra turn ${state}`, () => {
     write('thread-models.json', { thread: 'GPT-6-Astra' });
     write('queue-status.json', { thread: { at: now - minute, position: 10, state, turnId: 'fixture' } });
@@ -108,9 +112,9 @@ try {
   for (const why of ['request queue size is exceed', 'stalled 1 min (queued for capacity?)', 'queuing for capacity', 'queues full', 'REQUEST_QUEUE_FULL']) check(`recent health ${why}`, () => {
     noteFailure(home, why, now - minute, 'GPT-6-Astra');
   }, SOL);
-  check('legacy health model attribution', () => {
+  check('an unattributed failure cannot inherit the family record model', () => {
     write('worker-health.json', { pools: { gpt: { model: ASTRA, failures: [{ t: now - minute, why: 'stalled' }] } } });
-  }, SOL);
+  });
   check('older Astra failure remains attributed after Sol failure', () => {
     noteFailure(home, 'request queue size is exceed', now - minute, ASTRA);
     noteFailure(home, 'gateway error', now - minute / 2, SOL);

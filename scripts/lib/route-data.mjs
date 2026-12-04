@@ -39,27 +39,21 @@ const lines = (file) => { try { return fs.readFileSync(file, 'utf8').split('\n')
 const readHealth = file => { try { return JSON.parse(fs.readFileSync(file,'utf8')); }
   catch(e) { return e.code==='ENOENT'?{}:null; } };
 // Public turn metadata only: no worker prompts, login/session files or provider calls.
-const recentAstraQueue = (home, health, now) => {
-  const queues=home?readHealth(path.join(home,'queue-status.json')):{}, models=home?readHealth(path.join(home,'thread-models.json')):{};
-  const lanes=home?readHealth(path.join(home,'lane-state.json')):{}, families=home?readHealth(path.join(home,'queue-state.json')):{};
+const recentAstraQueue = (model, queues, models, lanes, health, now) => {
   const sources=[], times=[], fresh=t=>freshTraeQueueTime(t,now);
-  if(![queues,models,lanes,families].every(object)) return {value:{blocked:true,sources:['unreadable recent-turn queue metadata']},sampledAt:now};
+  if(![queues,models,lanes].every(object)) return {value:{blocked:true,sources:['unreadable recent-turn queue metadata']},sampledAt:now};
   for(const [thread,q] of Object.entries(queues)) if(object(q)&&fresh(q.at??q.t)
-    &&isAstra(q.modelId??q.model??models[thread])
+    &&modelId(q.modelId??q.model??models[thread])===model
     &&(q.position>0||['queued','waiting','stalled'].includes(q.state)||q.stalled===true)) {
     sources.push('queue-status'); times.push(q.at??q.t);
   }
   for(const r of [health,...Object.values(object(health?.pools)?health.pools:{})]) if(object(r)) {
-    const at=r.lastFailureAt??r.t??r.pausedUntil;
-    if(r.queueSignals===undefined&&fresh(at)&&isAstra(r.model)&&isQueueOrStall(r.reason)) {
-      sources.push('worker-health'); times.push(at);
-    }
     if(r.queueSignals!==undefined&&!Array.isArray(r.queueSignals)) return {value:{blocked:true,sources:['unreadable recent-turn health metadata']},sampledAt:now};
-    for(const f of array(r.queueSignals)) if(object(f)&&fresh(f.t)&&isAstra(f.model)) {
+    for(const f of array(r.queueSignals)) if(object(f)&&fresh(f.t)&&modelId(f.model)===model) {
       sources.push('worker-health'); times.push(f.t);
     }
     if(r.failures!==undefined&&!Array.isArray(r.failures)) return {value:{blocked:true,sources:['unreadable recent-turn health metadata']},sampledAt:now};
-    for(const f of array(r.failures)) if(object(f)&&fresh(f.t)&&isAstra(f.modelId??f.model??r.model)
+    for(const f of array(r.failures)) if(object(f)&&fresh(f.t)&&modelId(f.modelId??f.model)===model
       &&(isQueueOrStall(f.why)||f.stalled===true)) {
       sources.push('worker-health'); times.push(f.t);
     }
@@ -514,10 +508,10 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         probeInFlight: Number.isFinite(r.probingAt) && r.probingAt <= now && now - r.probingAt < 600000, evidence: stamp(true) });
       else if (r?.pausedUntil > now) appendPause(r,{modelId:modelId(m)});
     }
-    const telemetry = home ? read(path.join(home,'lane-state.json'),{}) : {}, familyQueue=home?read(path.join(home,'queue-state.json'),{}):{}, load = object(a.load) ? a.load : {};
+    // queue-state.json is a family rollup, not attributable lane evidence.
+    const telemetry = home ? readHealth(path.join(home,'lane-state.json')) : {}, load = object(a.load) ? a.load : {};
     const queueStatus = kind === 'trae' && home ? readHealth(path.join(home,'queue-status.json')) : {};
     const threadModels = kind === 'trae' && home ? readHealth(path.join(home,'thread-models.json')) : {};
-    const astraRecent=kind==='trae'&&catalog.some(isAstra)?recentAstraQueue(home,h,now):null;
     for (const m of catalog) {
       const family = familyOf(m), vision = !['deepseek','kimi'].includes(family), modelCaps = baseCaps(vision);
       models.set(m, { id:m, efforts: ['low','medium','high','xhigh','max'], capabilities:modelCaps, largeOutput: family !== 'deepseek' });
@@ -533,7 +527,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         return freshTraeQueueTime(t,now) && (['queued','waiting','stalled'].includes(row.state) || row.stalled === true)
           && modelId(row.modelId ?? row.model ?? threadModels?.[thread]) === m ? Math.max(latest ?? 0,t) : latest;
       },null) : null;
-      const probe = kind === 'trae' && home && mode === 'low-priority' ? readLowPriorityProbe(home,m,q.resetsAt,now) : null;
+      const astraRecent = kind === 'trae' && isAstra(m) ? recentAstraQueue(m,queueStatus,threadModels,telemetry,h,now) : null;
+      const probe = kind === 'trae' && home && mode !== 'priority'
+        ? readLowPriorityProbe(home,m,q?.resetsAt,now) : null;
       lanes.push({ id:`${name}:${m}:hub`, accountId:name, modelId:m, harness: isClaude?'claude-bg':'hub', efforts:declared(['low','medium','high','xhigh','max']),
         modeEvidence:stamp(mode,kind==='trae'?sample:at,1800000), selectable:true, capabilities:Object.fromEntries(Object.entries(caps).map(([k,v])=>[k,declared(v)])),
         readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,queueMs):null,
@@ -544,8 +540,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ...(probe ? {lowProbe:stamp(probe,probe.t,queueMs)} : {}),
         queueState:stamp(direct?.state,direct?.t,queueMs),
         ...(isAstra(m)&&astraRecent?{recentQueue:stamp(astraRecent.value,astraRecent.sampledAt,queueMs),hubHealthy:stamp(a.healthy)}:{}),
-        loadPercent:stamp(directLoad?.percent,directLoad?.t,1800000), loadSource: directLoad?.source??'UNKNOWN',
-        familyQueue:stamp(familyQueue?.[family],familyQueue?.[family]?.t,queueMs) });
+        loadPercent:stamp(directLoad?.percent,directLoad?.t,1800000), loadSource: directLoad?.source??'UNKNOWN' });
     }
   };
   accounts.forEach((a)=>add(a)); add({},true);

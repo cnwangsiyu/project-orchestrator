@@ -14,8 +14,7 @@ export const lowPriorityProbe = (lane, now) => {
   return probe;
 };
 
-export function lowPriorityStart(lane, now) {
-  const probe = lowPriorityProbe(lane, now);
+export function lowPriorityStart(lane, now, probe = lowPriorityProbe(lane, now)) {
   if (probe?.state === 'started') {
     const minutes = !probe.sawQueue && probe.startMs <= TRAE_PROBE_INSTANT_MS ? 0 : probe.startMs / 60_000;
     return { minutes, basis:'observed-start' };
@@ -25,15 +24,13 @@ export function lowPriorityStart(lane, now) {
       return { minutes:null, stalled:true, reason:'low-priority probe queued without measured drain' };
     return { minutes:probe.position/probe.drainPerMin, basis:'queue', position:probe.position, drainPerMin:probe.drainPerMin };
   }
-  const family = traeQueueValue(lane.familyQueue, now);
-  const queues = [traeQueueValue(lane.lowQueue, now), family?.lowPriority === true && family].filter(q => q?.position > 0 || q?.position === 0 && q.drainPerMin > 0);
-  if (queues.some(q => q.drainPerMin === 0))
-    return { minutes:null, stalled:true, reason:'low-priority queue has zero drain' };
-  if (queues.some(q => !(Number.isFinite(q.position) && Number.isFinite(q.drainPerMin) && q.drainPerMin > 0)))
-    return { minutes:null, unmeasured:true, reason:'low-priority queue has no measured drain' };
-  if (queues.length) {
-    const slowest = queues.reduce((a,b) => a.position/a.drainPerMin >= b.position/b.drainPerMin ? a : b);
-    return { minutes:slowest.position/slowest.drainPerMin, basis:'queue', position:slowest.position, drainPerMin:slowest.drainPerMin };
+  const queue = traeQueueValue(lane.lowQueue, now);
+  if (queue?.position > 0 || queue?.position === 0 && queue.drainPerMin > 0) {
+    const { position, drainPerMin } = queue;
+    if (drainPerMin === 0) return { minutes:null, stalled:true, reason:'low-priority queue has zero drain' };
+    if (!(Number.isFinite(position) && Number.isFinite(drainPerMin) && drainPerMin > 0))
+      return { minutes:null, unmeasured:true, reason:'low-priority queue has no measured drain' };
+    return { minutes:position/drainPerMin, basis:'queue', position, drainPerMin };
   }
   if (traeQueueValue(lane.ownWaiting, now)) return { minutes:null, stalled:true, reason:'another turn is waiting on this model' };
   const minutes = traeQueueValue(lane.lowStart, now);

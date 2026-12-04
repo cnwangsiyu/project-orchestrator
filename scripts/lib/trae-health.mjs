@@ -38,6 +38,7 @@
 // Transient pauses (queue full) still just end: the next real task is the test.
 //   <trae home>/thread-models.json  {"<thread id>":"<model>"}  (so a later turn or wait on a thread knows its model)
 import fs from 'node:fs';
+import { freshTraeQueueTime } from './trae-queue-evidence.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -146,7 +147,7 @@ const step = (rec, why, now, model = null) => {
   // Keep only compact Astra queue/stall evidence when backoff resets failures.
   const queueSignals=[...(Array.isArray(rec.queueSignals)?rec.queueSignals:[]),
     ...(isAstra(model)&&isQueueOrStall(why)?[{t:now,model:modelId(model)}]:[])]
-    .filter(f=>object(f)&&Number.isFinite(f.t)&&f.t<=now&&now-f.t<=30*60000).slice(-20);
+    .filter(f=>object(f)&&freshTraeQueueTime(f.t,now)).slice(-20);
   // The backoff starts over when the last pause ended more than an hour ago.
   const streak = rec.pausedUntil && now - rec.pausedUntil > 60 * 60000 ? 0 : rec.streak ?? 0;
   const p = wasPaused ? null : pauseDecision(failures, now, streak);
@@ -212,9 +213,9 @@ export const noteSuccess = (home, model = null, now = Date.now()) => update(home
   const pool = poolOf(model);
   const pools = Object.fromEntries(Object.entries(rec.pools ?? {}).filter(([k,r]) => !pool || k !== pool || r?.kind === 'hard'));
   const pauses = rec.modelPauses ?? {};
-  const queueSignals=isAstra(model)?[]:[...(Array.isArray(rec.queueSignals)?rec.queueSignals:[]),
+  const queueSignals=[...(Array.isArray(rec.queueSignals)?rec.queueSignals:[]),
     ...Object.values(rec.pools??{}).flatMap(r=>Array.isArray(r.queueSignals)?r.queueSignals:[])]
-    .filter(f=>object(f)&&Number.isFinite(f.t)&&f.t<=now&&now-f.t<=30*60000).slice(-20);
+    .filter(f=>object(f)&&freshTraeQueueTime(f.t,now)&&modelId(f.model)!==modelId(model)).slice(-20);
   write(home, { ...(rec.kind === 'hard' || rec.kind === 'auth' ? rec : { failures: [], pausedUntil: null, reason: null, kind: null, streak: 0 }),
     pools: {}, modelPauses: {}, queueSignals,
     ...(Object.keys(pools).length ? { pools } : {}), ...(Object.keys(pauses).length ? { modelPauses: pauses } : {}) });

@@ -64,13 +64,13 @@ try {
   const estimate = unknown.plan.trace.candidates.find(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===SOL).estimate;
   assert.equal(estimate.confidence, 'UNKNOWN');
   assert.equal(estimate.balance.admission.startUnconfirmed, true);
-  const unavailable = fixture({ telemetry: {}, load: 121 });
+  const unavailable = fixture({ telemetry: {}, load: 101 });
   assert.deepEqual([unavailable.plan.primary.candidate.accountId, unavailable.plan.primary.candidate.modelId], ['trae', OLD]);
   const explanation = renderPlan(unavailable.plan, unavailable).why.join('\n');
-  assert.match(explanation, /gpt-6\.2-sol day quota exhausted.*load 121% > 120%/);
+  assert.match(explanation, /gpt-6\.2-sol day quota exhausted.*load 101% > 100% without a fresh model probe/);
   assert.doesNotMatch(explanation, /no qualified same-model TRAE lane/);
   assert.equal(fixture({ telemetry: { t: now, state: 'queued', position: 500, drainPerMin: 1 } }).plan.primary.candidate.modelId, OLD);
-  assert.equal(fixture({ load: 120 }).plan.primary.candidate.accountId, 'trae');
+  assert.equal(fixture({ load: 100 }).plan.primary.candidate.accountId, 'trae');
   // An alias must also recover fresh priority capacity from an older cache.
   result = fixture({ daily: { gpt_6_2: explicit }, telemetry: {} });
   assert.equal(result.plan.primary.candidate.accountId, 'trae');

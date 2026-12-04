@@ -2,7 +2,7 @@ import { isAstra, array, object, finite, nonnegative, company, freeze, matchesMo
 import { ASTRA, SOL, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
-import { freshTraeQueueTime, traeQueueValue } from '../trae-queue-evidence.mjs';
+import { traeQueueValue } from '../trae-queue-evidence.mjs';
 
 export function personalFallbackPolicy(raw, now) {
   if (!nonnegative(now) || !object(raw) || typeof raw.enabled !== 'boolean' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.since ?? '')
@@ -113,10 +113,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
       && position / drain <= policy.queueWaitMinutes) return false;
     const usage = known(account.quota.find(bucket => bucket.bucketId === row.candidate.modelId)?.usage);
     const exhausted = usage && usage.resetsAt > snapshot.decisionAt && (usage.depleted || usage.used >= usage.limit);
-    const family = queueValue(lane.familyQueue), recent = queueValue(lane.recentQueue);
-    const recentQueue = recent?.blocked === true || family?.position > 0 || family?.high?.position > 0
-      && freshTraeQueueTime(family.high.t,snapshot.decisionAt)
-      || ['queued', 'waiting'].includes(family?.state);
+    const recentQueue = queueValue(lane.recentQueue)?.blocked === true;
     return row.estimate.stalled
       || exhausted && (position > 0 || ['queued', 'waiting'].includes(queueValue(lane.queueState)) || recentQueue);
   };

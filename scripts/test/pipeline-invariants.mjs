@@ -405,7 +405,7 @@ test('normal and light ladders keep TRAE lanes unless the new thresholds are exc
   const depleted=clone(raw);depleted.lanes[2].mode='low-priority';
   assert.equal(run(task('analysis'),depleted).primary.candidate.modelId,SOL);
   const congested=clone(raw);congested.lanes[2].mode='low-priority';congested.lanes[2].loadPercent=130;
-  assert.equal(run(task('analysis'),congested).primary.candidate.modelId,SOL,'low-priority load above 120% cannot displace an admitted lane');
+  assert.equal(run(task('analysis'),congested).primary.candidate.modelId,SOL,'low-priority load above 100% cannot displace an admitted lane without a fresh probe');
   const hard=fixture([['company-b','trae',[SOL,ASTRA,terra]]]);
   Object.assign(hard.lanes[0],{mode:'low-priority',progressAt:NOW,state:'ready'});
   assert.equal(run(task('debug'),hard).primary.candidate.modelId,ASTRA,'unknown priority uses low-priority thresholds and keeps the hard Astra rung');
@@ -472,13 +472,13 @@ test('TRAE high-priority, low-priority and unknown admission use the user thresh
   };
   let result=route({priority:'yes',load:150,queueMin:2});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
   result=route({priority:'yes',load:150,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
-  result=route({priority:'no',load:110});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
-  result=route({priority:'no',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.loadExceeded,true);
+  result=route({priority:'no',load:100});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+  result=route({priority:'no',load:101});assert.equal(result.account,'ttadk');assert.equal(result.admission.loadExceeded,true);
   for (const priority of ['no', 'unknown']) {
-    result=route({priority,load:120,queueMin:15});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
-    result=route({priority,load:120,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+    result=route({priority,load:100,queueMin:15});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+    result=route({priority,load:100,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
   }
-  result=route({priority:'unknown',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.highPriority,false);assert.equal(result.admission.loadThresholdPercent,120);
+  result=route({priority:'unknown',load:101});assert.equal(result.account,'ttadk');assert.equal(result.admission.highPriority,false);assert.equal(result.admission.loadThresholdPercent,100);
 });
 test('light work keeps its ladder when depleted Sol would finish sooner', () => {
   const raw=fixture([['company-b','trae',[SOL,'gpt-5.6-terra']]]);

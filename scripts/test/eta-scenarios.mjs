@@ -25,7 +25,7 @@ const env = {HOME:home, RULES_SHARED:tmp, RES_DIR:path.join(tmp,'res'), PATH:`${
   TRAE_PROBE:'0', ROUTE_RR:path.join(tmp,'rotation')};
 const bucket = (depleted=true) => ({depleted, used:depleted?80:1, limit:80, remaining:depleted?0:79, resetsAt:now+360*min});
 const lane = (position, drainPerMin, extra={}) => ({t:now, state:'queued', position, drainPerMin, lowQueue:{t:extra.t??now,position,drainPerMin}, ...extra});
-const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, resetMin=540, ttAvailable=false,
+const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, load={}, resetMin=540, ttAvailable=false,
   daily={[SOL]:bucket(),[ASTRA]:bucket()}, args=['implement-hard'], allowQueue=true, history=[]}={}) => {
   fs.writeFileSync(path.join(traeHome,'lane-state.json'),JSON.stringify(lanes));
   fs.writeFileSync(path.join(traeHome,'queue-state.json'),JSON.stringify(familyQueue));
@@ -38,7 +38,7 @@ const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, resetMin=5
     reason:ttAvailable?null:'its daily token quota is used up',windows:[],usage:{used:ttAvailable?10:100,limit:100,resetsAt:now+resetMin*min}};
   const tr = {name:'trae',kind:'trae',home:traeHome,healthy:true,live:true,search:true,searchLive:true,windows:[],
     models:[SOL,ASTRA,'gpt-5.6-sol','gpt-5.6-terra','gpt-5.5','deepseek-v4.1-flash'],
-    quota:{sampledAt:now,daily}, load:{}};
+    quota:{sampledAt:now,daily}, load};
   fs.writeFileSync(cache,JSON.stringify({checkedAt:now,claude:[{label:'week',used:10,resetsAt:now+120*60*min,windowMins:10080}],
     codexAccounts:[tt,tr],errors:{},history:{}}));
   const flags = ['implement-hard','implement','debug','science'].includes(args[0]) ? ['--impact','service'] : [];
@@ -104,6 +104,13 @@ try {
   r=route({...normal,...staleQueue});
   assert.equal(solEta(r).confidence,'UNKNOWN');
   assert.equal(solEta(r).stalled,false);
+  for (const sibling of [ASTRA,'gpt-6.2-sol']) {
+    r=route({...normal,lanes:{[sibling]:stuck},
+      familyQueue:{gpt:{t:now,state:'waiting',position:106,drainPerMin:0,lowPriority:true,model:sibling}},
+      queueStatus:{thread:{at:now,modelId:sibling,state:'waiting',position:106}}});
+    assert.equal(solEta(r).confidence,'UNKNOWN',`a ${sibling} queue cannot stall ${SOL}`);
+    assert.equal(solEta(r).stalled,false);
+  }
   r=route({...normal,...staleQueue, familyQueue:{gpt:{...staleQueue.familyQueue.gpt,t:now}},
     probe:{t:now,state:'started',startMs:5000,sawQueue:false}});
   assert.deepEqual([r.pick.account,r.pick.model],['trae',SOL]);
@@ -111,12 +118,29 @@ try {
   assert.equal(solEta(r).unknown,false);
   assert.equal(solEta(r).basis,'observed-start');
   assert.equal(r.queuePatienceMin,15,'the admitted low-priority lane uses the confirmed no-work deadline');
+  const measured = {lanes:{[SOL]:lane(4,1)}};
+  for (const percent of [100,101]) {
+    r=route({...normal,...measured,load:{[SOL]:{t:now,percent}}});
+    assert.equal(r.pick.account,percent === 100 ? 'trae' : 'ttadk');
+  }
+  r=route({...normal,load:{[SOL]:{t:now,percent:101}},probe:{t:now,state:'started',startMs:5000,sawQueue:false}});
+  assert.equal(r.pick.account,'trae');
+  assert.equal(solEta(r).startDelayMin,0);
+  assert.match(r.why.join('\n'),/fresh model probe \(started\) overrides load/);
+  r=route({...normal,daily:{},load:{[SOL]:{t:now,percent:101}},
+    probe:{t:now,resetsAt:bucket().resetsAt,state:'started',startMs:5000,sawQueue:false}});
+  assert.equal(r.pick.account,'trae','a fresh probe can confirm a start when current bucket priority is unknown');
+  r=route({...normal,...measured,load:{[SOL]:{t:now,percent:101}},probe:{t:old,state:'started',startMs:5000,sawQueue:false}});
+  assert.equal(r.pick.account,'ttadk','a stale probe cannot override load');
   r=route({...normal,probe:{t:now,state:'queued',position:112,drainPerMin:0}});
   assert.equal(r.pick.account,'ttadk');
   assert.equal(solEta(r).confidence,'STALLED');
-  r=route({...normal,probe:{t:now,state:'queued',position:112,drainPerMin:28}});
+  r=route({...normal,load:{[SOL]:{t:now,percent:101}},probe:{t:now,state:'queued',position:112,drainPerMin:28}});
   assert.equal(r.pick.account,'trae');
   assert.equal(solEta(r).startDelayMin,4);
+  r=route({...normal,load:{[SOL]:{t:now,percent:101}},probe:{t:now,state:'queued',position:112,drainPerMin:2}});
+  assert.equal(r.pick.account,'ttadk');
+  assert.equal(solEta(r).startDelayMin,56);
   r=route({...normal,probe:{t:old,state:'queued',position:112,drainPerMin:0}});
   assert.equal(solEta(r).confidence,'UNKNOWN');
   r=route({...normal,queueStatus:{thread:{at:now,modelId:SOL,state:'waiting'}},

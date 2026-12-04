@@ -155,7 +155,7 @@ workers, long unattended runs) at `medium` effort, set in each session's respawn
 
 ## Load balancing between company accounts
 
-> **changed 2026-12-03:** The transfer triggers, reserve and family queue rules below are historical. The current pipeline walks quality order across both company accounts and applies priority-aware TRAE admission per model: known high-priority quota ignores load and skips only above a 10-minute queue or on stall; low or unknown priority skips only above 120% load, above a 10-minute queue or on stall. Unknown priority uses the low-priority rule. A confirmed 10-minute no-work handoff excludes the lane and reruns the normal ladder. The TTADK expiry exception remains. Bucket amounts, reset observations and measurements below remain dated evidence.
+> **Historical change, 2026-12-03:** The transfer triggers, reserve and family queue rules below were replaced by priority-aware admission per model, then using a 120% load cutoff and 10-minute queue boundary. For the current 100% load cutoff, probe precedence, and 15-minute queue boundary, see [Model Routing](model-routing.md). Bucket amounts, reset observations and measurements below remain dated evidence.
 
 TTADK is the default; eligible work can also use TRAE before TTADK runs out (user-approved 2026-11-13).
 TTADK has about **500M tokens/day**, shared by its models, resetting at **16:00 UTC**. TRAE has independent daily

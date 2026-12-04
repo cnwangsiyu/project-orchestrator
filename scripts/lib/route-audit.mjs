@@ -21,7 +21,8 @@ export function candidateAudit(plan, snapshot) {
       highPriority: admission?.highPriority ?? null, loadPercent: admission?.loadPercent ?? null,
       queueEstimateMin: admission?.queueEstimateMin ?? row.estimate.startDelayMin,
       admission: admission ? { allowed: admission.allowed, threshold: admission.threshold,
-        observedStall: admission.observedStall, queueExceeded: admission.queueExceeded, loadExceeded: admission.loadExceeded } : null };
+        observedStall: admission.observedStall, queueExceeded: admission.queueExceeded, loadExceeded: admission.loadExceeded,
+        ...(admission.probe ? { probe:admission.probe } : {}) } : null };
   });
 }
 

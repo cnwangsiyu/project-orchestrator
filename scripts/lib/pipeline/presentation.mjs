@@ -18,15 +18,17 @@ import { transportLaneFailures } from '../worker-completion.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
-  ? [b.queued && 'queue observed', b.reasons.find(r => /^(start cannot be confirmed|recent Astra queue|family queue|daily bucket depleted)/.test(r)),
+  ? [b.queued && 'queue observed', b.reasons.find(r => /^(start cannot be confirmed|recent Astra queue|daily bucket depleted)/.test(r)),
     b.load ? `${b.model} load ${b.load.percent}%` : 'no fresh model load reading'].filter(Boolean).join(', ') : null;
 const traeAdmissionText = b => {
   const a = b?.admission;
   if (!a) return null;
   const load = a.loadPercent === null ? 'unknown' : `${a.loadPercent}%`;
   const queue = a.observedStall ? 'observed stall' : a.queueEstimateMin === null ? 'unknown' : `${Math.round(a.queueEstimateMin * 10) / 10} min`;
-  const status = a.allowed ? 'eligible' : a.startUnconfirmed ? `skipped: start cannot be confirmed within ${a.queueThresholdMin} min` : 'skipped';
-  return `TRAE ${b.model} admission: high-priority ${a.highPriority ? 'yes' : 'no'}; load ${load}; queue estimate ${queue}; threshold ${a.threshold}; ${status}.`;
+  const status = a.allowed ? 'eligible' : a.loadExceeded && !a.observedStall
+    ? `skipped: load exceeds ${a.loadThresholdPercent}% without a fresh model probe`
+    : a.startUnconfirmed ? `skipped: start cannot be confirmed within ${a.queueThresholdMin} min` : 'skipped';
+  return `TRAE ${b.model} admission: high-priority ${a.highPriority ? 'yes' : 'no'}; load ${load}; queue estimate ${queue}; threshold ${a.threshold}; ${status}${a.probe ? `; fresh model probe (${a.probe}) overrides load` : ''}.`;
 };
 const startText = e => {
   const reason = traeWaitReason(e);

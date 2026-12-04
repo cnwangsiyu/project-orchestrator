@@ -30,7 +30,7 @@ export function unavailableDayQuota(account, lane, snapshot) {
   const low = lowPriorityStart(lane, snapshot.decisionAt);
   return { ...quota, reason: admission.observedStall ? (low.stalled ? low.reason : 'observed queue stall')
     : admission.queueExceeded ? `predicted start ~${Math.round(admission.queueEstimateMin)} min > ${admission.queueThresholdMin} min`
-    : admission.loadExceeded ? `${lane.modelId} load ${admission.loadPercent}% > ${admission.loadThresholdPercent}%`
+    : admission.loadExceeded ? `${lane.modelId} load ${admission.loadPercent}% > ${admission.loadThresholdPercent}% without a fresh model probe`
     : `start cannot be confirmed within ${admission.queueThresholdMin} min` };
 }
 

@@ -419,7 +419,7 @@ machine that runs browser workers.
   properties of undefined (reading 'timeoutMs')"; updating the app and restarting Chrome fixed it. codex-worker checks
   this before a browser thread starts and exits 7 with `browser-version-mismatch:` — ask the user to update the app.
 `route.mjs` sends browser and ui-browser work to TRAE when the Playwright token
-file exists and the qualifying model passes priority-aware admission (known high-priority quota ignores load and skips only above a 15-minute queue or on stall; low/unknown priority requires a confirmed start within 15 minutes and skips above 120% load or on stall), then to browser-ready TTADK, then to a browser-ready personal ChatGPT account (needs the user's OK), else personal Claude (also needs
+file exists and the qualifying model passes priority-aware admission (known high-priority quota ignores load and skips only above a 15-minute queue or on stall; low/unknown priority requires a confirmed start within 15 minutes and skips on stall or above 100% load without a fresh probe on that account and model), then to browser-ready TTADK, then to a browser-ready personal ChatGPT account (needs the user's OK), else personal Claude (also needs
 the user's OK). `computer-use` never uses TRAE: it keeps TTADK → personal ChatGPT (needs OK). On a
 new machine, set up the matching bridge for each account as described here.
 
