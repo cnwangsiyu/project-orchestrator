@@ -14,21 +14,29 @@ const androidSystemOwners = new Set(['android', 'systemui', 'com.android.systemu
 const androidSystemTitles = new Map([['google play protect', 'PLAY_PROTECT'], ['play protect', 'PLAY_PROTECT'],
   ['blocked by play protect', 'PLAY_PROTECT'], ['app updated', 'APP_UPDATED']]);
 
-function androidOwners(output, displays, fields) {
-  const selected = new Map(), unscoped = new Map();
+function androidOwners(output, fields, { activity = false, topFocusedDisplayId } = {}) {
+  const selected = new Map(), unscoped = new Map(), seenDisplays = new Set();
   let display;
-  for (const line of output.split(/\r?\n/).map(line => line.trim())) {
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim();
     if (line.startsWith('WINDOW MANAGER ')) display = undefined;
-    const header = line.match(displays);
-    if (header) display = Number(header[1]);
+    const header = line.match(/^Display(?:\s*:\s*mDisplayId\s*[:=]\s*|\s+#?)(\d+)\b/);
+    if (header) {
+      display = Number(header[1]);
+      seenDisplays.add(display);
+    }
     const field = line.match(/^([\w]+)\s*[:=]\s*(.*)$/);
-    const name = field?.[1].toLowerCase();
-    if (name && fields.includes(name) && (display === 0 || display === undefined)) {
-      const values = display === 0 ? selected : unscoped;
+    let name = field?.[1].toLowerCase();
+    // ActivityTaskManager prints this global summary after all display/task sections.
+    const summary = activity && display !== undefined && /^ {2}ResumedActivity:/.test(raw);
+    if (summary) name = 'globalresumedactivity';
+    if (fields.includes(name) && (summary || display === 0 || display === undefined)) {
+      const values = display === 0 && !summary ? selected : unscoped;
       if (!values.has(name)) values.set(name, new Set());
       values.get(name).add(field[2]);
     }
   }
+  if (topFocusedDisplayId !== 0 && [...seenDisplays].some(id => id !== 0)) unscoped.delete('globalresumedactivity');
   return new Map([...unscoped, ...selected]);
 }
 
@@ -78,19 +86,39 @@ function androidWindowPackages(output) {
   return packages;
 }
 
+function androidLiveWindowDump(output) {
+  const history = output.search(/^WINDOW MANAGER LAST ANR\b/m);
+  if (history < 0) return output;
+  // The saved ANR snapshot has its own WINDOW MANAGER DISPLAY CONTENTS header.
+  const after = output.slice(history);
+  const live = after.search(/^WINDOW MANAGER (?:POLICY|ANIMATOR|SESSIONS)\b/m);
+  return live < 0 ? '' : after.slice(live);
+}
+
+async function androidDisplayFocus(window, readDisplays) {
+  const live = androidLiveWindowDump(window ?? '');
+  const { current, hasWindowReadback } = androidWindowFocus(live);
+  if (current || (hasWindowReadback && /^WINDOW MANAGER DISPLAY CONTENTS\b/m.test(live))) return live;
+  // The window list does not prove focus; ask for the explicit display fields.
+  const displays = await readDisplays();
+  return displays ? `${live}\n${displays}` : live;
+}
+
 function androidWindowFocus(output, detailed = false) {
-  const topDisplay = output.match(/^\s*mTopFocusedDisplayId\s*=\s*(\d+)\b/m)?.[1];
-  const rows = androidOwners(output, /^Display:\s*mDisplayId=(\d+)\b/, ['mcurrentfocus', 'mfocusedapp']);
+  output = androidLiveWindowDump(output);
+  const topDisplay = output.match(/^\s*mTopFocusedDisplayId\s*[:=]\s*(-?\d+)\b/m)?.[1];
+  const rows = androidOwners(output, ['mcurrentfocus', 'mfocusedapp']);
   return { current: androidOwner(rows, 'mCurrentFocus', detailed ? androidWindowPackages(output) : undefined), app: androidOwner(rows, 'mFocusedApp'),
     hasWindowReadback: rows.has('mcurrentfocus') || rows.has('mfocusedapp'),
-    ...(topDisplay !== undefined && { topFocusedDisplayId: Number(topDisplay), otherDisplay: topDisplay !== '0' }) };
+    ...(topDisplay !== undefined && { topFocusedDisplayId: Number(topDisplay), otherDisplay: Number(topDisplay) !== 0 }) };
 }
 
 function androidFocusObservation(windowOutput, activityOutput, detailed = false) {
   const { current, app, otherDisplay, topFocusedDisplayId, hasWindowReadback } = androidWindowFocus(windowOutput, detailed);
-  const rows = androidOwners(activityOutput, /^Display\s+#(\d+)\b/,
-    ['topresumedactivity', 'resumedactivity', 'mresumedactivity']);
-  const activity = androidOwner(rows, 'topResumedActivity') ?? androidOwner(rows, 'ResumedActivity') ?? androidOwner(rows, 'mResumedActivity');
+  const rows = androidOwners(activityOutput, ['globalresumedactivity', 'resumedactivity', 'resumed', 'topresumedactivity', 'mresumedactivity'],
+    { activity: true, topFocusedDisplayId });
+  const activity = androidOwner(rows, 'GlobalResumedActivity') ?? androidOwner(rows, 'ResumedActivity')
+    ?? androidOwner(rows, 'Resumed') ?? androidOwner(rows, 'topResumedActivity') ?? androidOwner(rows, 'mResumedActivity');
   return { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, topFocusedDisplayId, otherDisplay, hasWindowReadback };
 }
 
@@ -162,6 +190,14 @@ export function androidCommandRejected(result) {
   return /^[ \t]*(?:Error:|Error type \d+\b|Exception occurred\b)/mi.test(output)
     || /\b(?:SecurityException|Permission Denial)\b/i.test(output)
     || [...output.matchAll(/^[ \t]*Status:[ \t]*([^\r\n]*)/gmi)].some(([, status]) => status.trim().toLowerCase() !== 'ok');
+}
+
+function androidDumpRejected(result) {
+  if (result.code !== 0 || result.timedOut) return true;
+  // A dump is not am start output: embedded intents, window titles and ANR
+  // history can contain error/status words without the dump itself failing.
+  const failure = /^(?:Permission Denial:|(?:java\.lang\.)?SecurityException\b|Error:|Exception occurred\b|Can't find service:|DUMP TIMEOUT\b|Error dumping service\b)/i;
+  return [result.stdout, result.stderr].some(output => failure.test(output.toString().trimStart()));
 }
 
 export function androidLauncherComponent(output, bundle) {
@@ -544,7 +580,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
             const timeout = Math.min(2500, Math.floor(deadline - performance.now()));
             if (timeout <= 0) return;
             const result = await shellResult(['dumpsys', ...args], { timeout });
-            if (!androidCommandRejected(result)) return result.stdout.toString();
+            if (!androidDumpRejected(result)) return result.stdout.toString();
             foregroundReadback[key] = { status: diagnose(result), exitCode: result.code,
               ...(result.timedOut && { timedOut: true }) };
           } catch (error) {
@@ -552,9 +588,14 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
             foregroundReadback[key] = { status: error.kind ?? 'FAILED' };
           }
         };
-        const window = await read('window', 'window');
+        const window = await androidDisplayFocus(await read('window', 'window'), () => read('windowDisplays', 'window', 'displays'));
         const activities = await read('activity', 'activity', 'activities');
-        observed = { ...androidLaunchFocus(window, activities, bundle), attempts: ++attempts,
+        let sample = androidLaunchFocus(window, activities, bundle);
+        // A partial final poll must not erase an observed different Android user.
+        if (activities === undefined && sample.foreground === true && observed?.focus.topResumedActivity?.user > 0) {
+          sample = { foreground: false, focus: observed.focus };
+        }
+        observed = { ...sample, attempts: ++attempts,
           ...(Object.keys(foregroundReadback).length && { foregroundReadback }) };
         if (!wait || observed.foreground === true || performance.now() + 500 >= deadline) break;
         await delay(500);
