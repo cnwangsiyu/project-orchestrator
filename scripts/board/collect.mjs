@@ -122,8 +122,8 @@ export function taskStatus(task, quota, now) {
     const daily = quotaRow && (quotaRow.id === 'ttadk' || quotaRow.id.startsWith('trae-'));
     const suffix = quotaRow ? daily ? '，该模型今日额度已用完' : '，该通道额度已用完'
       : task.queueDrainPerMinute === 0 ? '，队列没有前进' : '';
-    return stuck ? { state: 'stalled', stateReason: `排队 ${duration}${suffix}`, stateRank: 0 }
-      : { state: 'queued', stateReason: `排队 ${duration}`, stateRank: 3 };
+    return { state: stuck && task.ownerNotice ? 'stalled' : 'queued',
+      stateReason: `排队 ${duration}${stuck ? suffix : ''}`, stateRank: stuck && task.ownerNotice ? 0 : 3 };
   }
   const lastActivity = Date.parse(task.lastActivityAt ?? task.startedAt);
   const inactive = Number.isFinite(lastActivity) ? now - lastActivity : 0;
@@ -276,12 +276,13 @@ function derive(blocks, now) {
   const assigned = assignHolds(running, [...holds, ...devices.filter((r) => r.held)]);
   const quota = get('quota');
   const tasks = rows.map((row) => {
-    const { id, taskRef, routeRef, ...worker } = row;
+    const { id, taskRef, routeRef, queueEpisodeRef, ...worker } = row;
     const details = get(`tasks:${worker.project}`)[taskRef];
     const latestNote = notes.latest[taskRef];
     const title = details?.title;
+    const ownerNotice = notes.notices[queueEpisodeRef] ?? null;
     const task = { id, ...worker, title: title || worker.name, summary: details?.summary || (title ? title : latestNote) || worker.task,
-      latestNote, lastNotes: notes.notes[taskRef] ?? [], ownerNoticeOpen: notes.notices[taskRef] === true,
+      latestNote, lastNotes: notes.notes[taskRef] ?? [], ownerNotice, ownerNoticeOpen: ownerNotice?.open === true,
       queueWaitMinutes: worker.queueSince ? Math.max(0, (now - Date.parse(worker.queueSince)) / 60_000) : null,
       reroutedAt: notes.rerouted?.[taskRef] ?? null, routeWhy: get('routes')[routeRef], resources: assigned.get(id) ?? [] };
     return { ...task, ...taskStatus(task, quota, now) };

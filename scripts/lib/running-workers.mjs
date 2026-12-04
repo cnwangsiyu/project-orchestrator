@@ -58,7 +58,7 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
     catch { unresolved.push({ account: row.account, thread: row.thread, owner: row.owner, reason: 'follower gone; hub status UNKNOWN' }); }
     if (!live) return null;
     const queue = queueStatus(row, profiles);
-    const worker = { account: row.account, thread: row.thread, owner: row.owner ?? null, model: row.model ?? null,
+    const worker = { account: row.account, thread: row.thread, turn: row.turn ?? null, owner: row.owner ?? null, model: row.model ?? null,
       effort: row.effort ?? null, project: row.project ?? null, task: row.task ?? row.name ?? null,
       runId: row.runId, followerCommand: row.followerCommand ?? null, pid: row.pid,
       queue, queueStalled: queueStallLabel(queue, now, row),

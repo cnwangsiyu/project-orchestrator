@@ -35,6 +35,8 @@ const number = (value) => typeof value === 'number' && Number.isFinite(value) ? 
 const string = (value) => typeof value === 'string' ? value : '';
 const taskKey = ({ project, task }) => key(project, task);
 const nameKey = ({ project, name }) => key(project, name);
+const episodeRef = (row, since) => row.account && row.thread && row.turn && Number.isFinite(since)
+  ? key(row.owner, row.account, row.thread, row.turn, since) : null;
 export const ticket = (value) => /^([WT]\d+[a-z]?)(?=$|[-_\s])/.exec(value ?? '')?.[1];
 const rows = (value, label) => { if (!Array.isArray(value)) throw boardError(`${label} 格式无法识别`); return value; };
 const record = (value, label) => { if (!object(value)) throw boardError(`${label} 格式无法识别`); return value; };
@@ -75,6 +77,7 @@ function worker(row, state, startedAt = row.startedAt) {
     account, model: string(row.actualModel) || string(row.model), effort: string(row.effort), state,
     startedAt: iso(startedAt), lastActivityAt: iso(row.lastActivityAt), queueSince: iso(queue.since ?? queue.queuedAt ?? queue.at),
     queuePosition: number(queue.position), queueState: string(queue.state), queueStalled: Boolean(row.queueStalled),
+    queueEpisodeRef: ['queued', 'waiting'].includes(queue.state) ? episodeRef(row, queue.since) : null,
     queueDrainPerMinute: number(queue.drainPerMin), queueWorkedMinutes: number(queue.workedMinutesBefore),
     runningTools: number(queue.runningTools ?? row.runningTools) ?? 0,
     taskDir: string(row.taskDir) || null, outFile: string(row.outFile) || null,
@@ -515,13 +518,19 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     cards: async (signal) => summarizeCards(await readCardLog(data, now, signal), now),
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
+      const episodes = new Set(workers.map(row => row.queueEpisodeRef).filter(Boolean));
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {
         if (!row.project || !(row.task || row.name)) return;
         if (row.event === 'message' && typeof row.text === 'string') {
           const id = taskKey({ ...row, task: row.task || row.name });
-          if (row.kind === 'queue-stalled' && row.noticeId) {
-            const before = notices.get(row.noticeId);
-            if (!before || row.t >= before.t) notices.set(row.noticeId, { id, t: row.t, open: !row.ackAt });
+          if (row.kind === 'queue-stalled') {
+            const episode = episodeRef(row, row.queueSince);
+            if (!episodes.has(episode) || !row.id) return;
+            const before = notices.get(episode);
+            if (!before || row.t >= before.t) notices.set(episode, {
+              ref: key('queue-notice', row.id), t: row.t, at: iso(row.t), open: !row.ackAt,
+              text: string(row.summary) || row.text,
+            });
           } else {
             const list = notes.get(id) ?? [];
             list.push({ text: row.text, t: row.t }); notes.set(id, list);
@@ -542,9 +551,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const wanted = new Set([...workers, ...failed].map((row) => row.taskRef));
       const last = Object.fromEntries([...notes].filter(([k]) => wanted.has(k)).map(([k, list]) => [k,
         list.sort((a, b) => b.t - a.t).slice(0, 3).map((row) => row.text)]));
-      const openNotices = new Set([...notices.values()].filter((row) => row.open).map((row) => row.id));
       return { latest: Object.fromEntries(Object.entries(last).map(([k, list]) => [k, list[0]])), notes: last,
-        notices: Object.fromEntries([...wanted].map((id) => [id, openNotices.has(id)])),
+        notices: Object.fromEntries(notices),
         rerouted: Object.fromEntries([...rerouted].map(([id, at]) => [id, iso(at)])), failed };
     },
     routes: async (signal, workers) => {

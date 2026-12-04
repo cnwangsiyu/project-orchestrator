@@ -65,6 +65,7 @@ globalThis.WebSocket = class {
       if(this.interrupted&&config.cancel==='completed') {
         turn.status='completed';turn.items.push({type:'agentMessage',text:'DONE original completed during queue choice'});
       }
+      if (config.sameTurnRequeue && this.midWorked && m.method === 'thread/read') delete turn.items;
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
         : m.method === 'thread/start' ? { thread: { id: threadId } }
         : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { turns: [turn] } } : {};
@@ -101,6 +102,40 @@ globalThis.WebSocket = class {
             name: defaults.name, project: defaults.project, model, effort: flag('effort'), pid: process.pid }, queue, { defaults });
           if (config.disconnect) setTimeout(() => this.onclose?.(), 30);
           setTimeout(() => {}, 10000);
+          return;
+        }
+        if (config.sameTurnRequeue) {
+          const realNow = Date.now, base = realNow(), minute = 60000;
+          const decisionFile = queueDecisionFile({account,thread:threadId,turn:'turn'});
+          const step = async (name, offset, update) => {
+            Date.now = () => base + offset;
+            update();
+            await new Promise(setImmediate);
+            let state;
+            try { state = JSON.parse(fs.readFileSync(decisionFile)); } catch {}
+            fs.appendFileSync(config.rpc, JSON.stringify({method:'fixture/episode-check',name,
+              status:state?.status,noticeCount:state?.noticeCount,noticeId:state?.noticeId,since:state?.since})+'\n');
+          };
+          const replay = async () => {
+            const ready = () => notify('queue/status',{state:'ready'});
+            const waiting = position => notify('queue/status',{state:'waiting',position});
+            await step('initial',0,()=>waiting(1));
+            await step('cleared',4*minute,ready);
+            await step('work',4*minute,()=>{
+              const item={id:'mid-tool',type:'commandExecution'};
+              notify('item/started',{item:{...item,status:'inProgress'}});
+              notify('item/completed',{item:{...item,status:'completed'}});
+              this.midWorked=true;
+            });
+            await step('requeue',28*minute,()=>waiting(143));
+            await step('just-before',33*minute-1,()=>waiting(139));
+            await step('first',33*minute,()=>waiting(125));
+            await step('before-reminder',43*minute-1,()=>waiting(115));
+            await step('reminder',43*minute,()=>waiting(112));
+            await step('repeat',53*minute,()=>waiting(106));
+            notify('turn/completed',{turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE original completed'}]}});
+          };
+          void replay().finally(()=>{Date.now=realNow;});
           return;
         }
         if(config.queueOwnerSelect) {

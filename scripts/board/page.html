@@ -170,7 +170,7 @@ function reconcile(parent, nodes) {
 function status(task) {
   if (task.state === 'failed') return ['bad', '失败', 0];
   if (task.state === 'interrupted') return ['warn', '中断', 0];
-  if (task.state === 'stalled') return ['warn', '卡住', task.stateRank ?? 0];
+  if (task.state === 'stalled') return ['warn', task.ownerNotice ? '卡住' : '长时间无活动', task.stateRank ?? 0];
   if (task.state === 'finished-not-exited') return ['idle', '已完成未退出', task.stateRank ?? 1];
   if (task.state === 'queued') return ['idle', '排队', task.stateRank ?? 3];
   return ['ok', '运行中', task.stateRank ?? 2];
@@ -216,21 +216,33 @@ function taskNode(task) {
   const [tone, label] = status(task);
   row.dot.className = `dot ${tone}`;
   row.state.className = `pill ${tone}`;
-  row.state.textContent = label;
+  const noticeAnchor = task.ownerNotice ? `queue-notice-${task.id}-${task.ownerNotice.ref}` : null;
+  update(row.state, [label, task.state === 'stalled' ? noticeAnchor : null], ([label, anchor]) => {
+    if (!anchor) return [label];
+    const link = el('a', '', label);
+    link.href = `#${anchor}`;
+    link.addEventListener('click', () => { row.details.open = true; });
+    return [link];
+  });
   row.title.textContent = task.title.startsWith(task.task) || task.title === task.name && task.name.includes(task.task)
     ? task.title : `${task.task} ${task.title}`;
   row.desc.textContent = [task.stateReason, task.summary].filter(Boolean).join(' · ');
   const held = resources(task);
   const lane = [accountLabel(task.account), task.model || '模型未知', task.effort || '强度未知'].filter(Boolean).join(' · ');
   update(row.meta, [lane, ...held], ([label, ...items]) => [el('span', 'pill acc', label), ...items.map((item) => el('span', 'pill', item))]);
-  const queue = task.queueSince || task.queueState || task.queueStalled ? [task.queueStalled || task.state === 'stalled' ? '卡住' : task.state === 'queued' ? '排队中' : task.queueState || '运行中',
+  const queue = task.queueSince || task.queueState || task.queueStalled ? [task.state === 'stalled' && noticeAnchor ? '卡住' : task.state === 'queued' ? '排队中' : task.queueState || '运行中',
     task.queuePosition != null ? `位置 ${task.queuePosition}` : '', Number.isFinite(task.queueWaitMinutes) ? `已等 ${duration(task.queueWaitMinutes * 60_000)}` : ''].filter(Boolean).join(' · ') : '未排队';
   const noteText = task.lastNotes?.length ? task.lastNotes.map((note, i) => `${i + 1}. ${note}`).join('；') : task.latestNote;
-  update(row.dl, [task.owner, task.startedAt, task.routeWhy, held.join('、'), noteText, queue, task.ownerNoticeOpen, task.reroutedAt],
+  update(row.dl, [task.owner, task.startedAt, task.routeWhy, held.join('、'), noteText, queue, task.ownerNotice, task.reroutedAt],
     ([owner, started, route, held, notes, queue, notice, rerouted]) => [['负责', owner], ['时间', time(started, fullClock)], ['为什么在这条通道', route],
       ...(rerouted ? [['改派', `已改派 ${time(rerouted)}`]] : []),
-      ['队列状态', queue], ['负责会话通知', notice ? '有一条未处理通知' : '没有未处理通知'], ['占用', held || '无'], ['最近三条进展', notes]]
-      .flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v || '—')]));
+      ['队列状态', queue], ['负责会话通知', notice ? `${time(notice.at)} · ${notice.open ? '未读' : '已读'} · ${notice.text}` : '当前队列没有已发送的通知', noticeAnchor],
+      ['占用', held || '无'], ['最近三条进展', notes]]
+      .flatMap(([k, v, anchor]) => {
+        const detail = el('dd', '', v || '—');
+        if (anchor) detail.id = anchor;
+        return [el('dt', '', k), detail];
+      }));
   return row.details;
 }
 function releaseDetails(value) {
@@ -413,7 +425,7 @@ function render() {
   const { at, tasks, machines, devices, cards, health, sessionHealth = [], recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
   const old = historyTarget == null ? age(at) : 0;
   const running = tasks.filter((t) => t.state === 'running').length;
-  const stalled = tasks.filter((t) => t.state === 'stalled' || t.queueStalled).length;
+  const stalled = tasks.filter((t) => t.state === 'stalled' && t.ownerNotice).length;
   const failed = tasks.filter((t) => t.state === 'failed').length;
   const spent = quota.items.filter((q) => q.exhausted && (!q.resetsAt || Date.parse(q.resetsAt) > viewNow())).length;
   const machineFaults = machines.filter((m) => m.fault).length;

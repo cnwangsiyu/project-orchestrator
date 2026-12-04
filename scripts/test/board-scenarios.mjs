@@ -80,16 +80,17 @@ for (const [input, level, reasons] of [
 
 const reset = now + 2 * 3600_000;
 const w = { account: 'trae', model: 'gpt-6.2-sol', effort: 'high', project, task: 'W746-check', name: 'W746-check', owner: 'VAK 主对话',
+  thread: 'board-thread', turn: 'board-turn', runId: 'board-run',
   startedAt: now - 400_000, lastActivityAt: now - 1000, queueStalled: true,
   queue: { state: 'waiting', since: now - 390_000, position: 3, drainPerMin: 0, workedMinutesBefore: 4 } };
-const old = { ...w, task: 'W749', name: 'W749-old' };
+const old = { ...w, task: 'W749', name: 'W749-old', thread: 'old-thread', runId: 'old-run' };
 const quotaQueued = { ...w, account: 'ttadk', model: 'kimi-k3', task: 'W752-quota', name: 'W752-quota',
   startedAt: now - 40 * 60_000, queueStalled: false, queue: { state: 'queued', since: now - 39 * 60_000, position: 700 } };
 const inactive = { ...w, task: 'W753-inactive', name: 'W753-inactive', startedAt: now - 30 * 60_000,
   lastActivityAt: now - 21 * 60_000, queueStalled: false, queue: {} };
 const tooling = { ...w, task: 'W754-tool', name: 'W754-tool', startedAt: now - 35 * 60_000,
   lastActivityAt: now - 30 * 60_000, queueStalled: false, queue: { runningTools: 1 } };
-const flatQueued = { ...w, task: 'W754-flat', name: 'W754-flat', startedAt: now - 3 * 60_000,
+const flatQueued = { ...w, task: 'W754-flat', name: 'W754-flat', thread: 'flat-thread', runId: 'flat-run', startedAt: now - 3 * 60_000,
   lastActivityAt: now - 1000, queueStalled: true, queue: { state: 'queued', since: now - 2 * 60_000, drainPerMin: 0 } };
 const reroutedNew = { ...w, task: 'W755-retry', name: 'W755-new', startedAt: now - 5 * 60_000,
   lastActivityAt: now - 1000, queueStalled: false, queue: {} };
@@ -236,7 +237,10 @@ try {
     { ...w, t: now - 2, event: 'message', text: `token=${fakeToken} run ${fakeHost} fd12::1234 test.user@example.invalid serial=${fakeSerial}` },
     { ...w, t: now - 4_000, event: 'message', text: '第三条进展' },
     { ...w, t: now - 3_000, event: 'message', text: '最新进展' },
-    { ...w, t: now - 2_000, event: 'message', kind: 'queue-stalled', noticeId: 'notice-1', ackAt: null, text: '队列等待需要处理' },
+    { ...w, id: 'event-1', t: now - 2_000, event: 'message', kind: 'queue-stalled', queueSince: w.queue.since,
+      noticeId: 'notice-1', ackAt: null, text: '队列等待需要处理' },
+    { ...flatQueued, id: 'event-stale', t: now - 1_000, event: 'message', kind: 'queue-stalled',
+      queueSince: flatQueued.queue.since - 60_000, noticeId: 'notice-stale', ackAt: null, text: '上一段队列的通知' },
     { ...old, t: now - 2_500, event: 'message', kind: 'queue-stalled', noticeId: 'notice-closed',
       ackAt: new Date(now - 2_000).toISOString(), text: '已处理的队列通知' },
     { ...w, t: now - 14_000, event: 're-routed', account: 'trae' },
@@ -292,6 +296,8 @@ try {
   assert.equal(task.stateReason, '排队 6 分钟，队列没有前进');
   assert.equal(Math.round(task.queueWaitMinutes * 10) / 10, 6.5); assert.equal(task.queueWorkedMinutes, 4);
   assert.equal(task.ownerNoticeOpen, true); assert.equal(task.lastNotes.length, 3);
+  assert.match(task.ownerNotice.ref, /^[a-f0-9]{24}$/);
+  assert.equal(task.ownerNotice.text, '队列等待需要处理');
   assert.equal(task.title, '编辑后画面检查'); assert.equal(task.summary, '检查第 3 组'); assert.equal(task.routeWhy, '公司通道优先');
   assert.match(task.latestNote, /MASKED|隐藏/);
   assert.equal(first.tasks.find((row) => row.task === old.task).title, '旧任务标题');
@@ -300,6 +306,8 @@ try {
   assert.match(first.tasks.find((row) => row.task === inactive.task).stateReason, /21 分钟没有 worker 活动/);
   assert.equal(first.tasks.find((row) => row.task === tooling.task).state, 'running');
   assert.equal(first.tasks.find((row) => row.task === flatQueued.task).stateReason, '排队 2 分钟，队列没有前进');
+  assert.equal(first.tasks.find((row) => row.task === flatQueued.task).state, 'queued');
+  assert.equal(first.tasks.find((row) => row.task === flatQueued.task).ownerNotice, null, 'do not link an earlier episode of the same turn');
   assert.equal(first.tasks.filter((row) => row.task === reroutedNew.task).length, 1);
   assert.equal(first.tasks.find((row) => row.task === reroutedNew.task).name, reroutedNew.name);
   assert.equal(first.tasks.find((row) => row.task === reroutedNew.task).reroutedAt, new Date(now - 12_500).toISOString());

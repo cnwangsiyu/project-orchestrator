@@ -217,8 +217,11 @@ export function automaticQueueOption(row,queue,launch,context,noticeId) {
 }
 
 function noticeTiming(state, queue, now, policy) {
-  const stalled = now - (queue.lastAdvanceAt ?? queue.since) >= (policy.queueWaitMinutes ?? 5)*60000;
-  if (state?.since !== queue.since) return { due: true, stalled };
+  // Mid-turn reminders track how long work has been paused, not whether the
+  // position is moving. The initial admission notice is still immediate.
+  const stalled = now - (queue.workStarted ? queue.since : queue.lastAdvanceAt ?? queue.since)
+    >= (policy.queueWaitMinutes ?? 5)*60000;
+  if (state?.since !== queue.since) return { due: !queue.workStarted || stalled, stalled };
   if (state.choice || state.choiceExecutedAt || !['waiting','ended'].includes(state.status)) return { due: false };
   const wait = state.status === 'waiting' ? state.explicitWait : null;
   const snoozed = wait && now < wait.until;
@@ -234,7 +237,7 @@ export function queueNoticeDue(row, queue, now, policy) {
     && !queueBusy(queue, now) && noticeTiming(readQueueDecision(row), queue, now, policy).due;
 }
 
-export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePolicy(now),emit=appendEvent,context,validate}={}) {
+export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePolicy(now),emit=appendEvent,context,validate,confirmBeforeAction=false}={}) {
   if (!queueNoticeDue(row,queue,now,policy)) return null;
   if (row.effort == null) row = { ...row, effort: launchEffort(row, launch) };
   const file=queueDecisionFile(row),old=read(file),same=old?.since===queue.since;
@@ -248,7 +251,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     context??=queueRouteContext(row,launch,now);
     options=queueOptions(row,queue,launch,now,context,noticeId);
     const count=same ? old.noticeCount+(old.pendingNotice&&!renewing?0:1) : 1;
-    if (!answered && policy.queueAutoChoiceAfterNotices>0 && count>=policy.queueAutoChoiceAfterNotices)
+    if (!queue.workStarted && !answered && policy.queueAutoChoiceAfterNotices>0 && count>=policy.queueAutoChoiceAfterNotices)
       autoOption=options.find(o=>o.automaticDefault) ?? null;
   }
   catch(e) { optionError=e.message; options=[{id:'wait',type:'wait',lane:`${row.account}:${row.model}`,model:row.model,effort:row.effort,
@@ -289,10 +292,11 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const account = context?.snapshot.accounts.find(a => a.id === row.account);
     const bucket = account?.quota.find(q => q.bucketId === row.model);
     const resetAt = known(bucket?.usage)?.resetsAt ?? known(bucket?.partialReset) ?? known(account?.denialResetAt);
-    const relay = wait ? snoozed ? ' Owner chose wait; queue options or reset changed.' : ' Owner wait period expired.'
-      : ' secretary-relay: owner queue decision still pending.';
+    const reminderText = wait ? snoozed ? ' You chose to wait; queue options or the reset changed.' : ' Your wait period expired.'
+      : ' Your queue decision is still pending.';
+    const confirmation = confirmBeforeAction ? ' Confirm live turn status before interrupting.' : '';
     const count=same?(old.pendingNotice&&!renewing?old.noticeCount:(old.noticeCount??1)+1):1;
-    const text=`queue-stalled: ${count===2?'SECOND NOTICE; ':count>2?`NOTICE ${count}; `:''}task=${row.name??row.task} thread=${row.thread} turn=${row.turn} owner=${row.owner} lane=${row.account}:${row.model} model=${row.model} effort=${row.effort}; queued ${((now-queue.since)/60000).toFixed(1)} min position=${queue.position??'?'} drain=${queue.drainPerMin??'?'} /min. Owner may choose now.${context?.source?.derived?' Switch options derived from saved launch metadata (category, project and actual effort).':''}${count>1?relay:''}${optionError?` Options incomplete: ${optionError}.`:''}\n`
+    const text=`queue-stalled: ${count===2?'SECOND NOTICE; ':count>2?`NOTICE ${count}; `:''}task=${row.name??row.task} thread=${row.thread} turn=${row.turn} owner=${row.owner} lane=${row.account}:${row.model} model=${row.model} effort=${row.effort}; queued ${((now-queue.since)/60000).toFixed(1)} min position=${queue.position??'?'} drain=${queue.drainPerMin??'?'} /min. You can choose how to proceed.${count>1?reminderText:''}${confirmation}${context?.source?.derived?' Switch options derived from saved launch metadata (category, project and actual effort).':''}${optionError?` Options incomplete: ${optionError}.`:''}\n`
       +options.map(o=>`${o.id}: ${o.lane} ${o.model}/${o.effort}; start=${o.expectedStartDelayMin??'?'} min; ${o.quotaNote}; ${o.belowTier?'below tier; explicit choice only; ':''}${o.releaseFallback?`${o.releaseFallback}; `:''}${o.context}; ${o.interruptionNote}; user approval=${o.needsUserApproval?'required':'no'}; ${o.command}${o.approvalCommand?`; after user approval: ${o.approvalCommand}; append --user-ok <returned approval id> to the choice command`:''}`).join('\n');
     const optionKinds = same && !renewing ? {...old.optionKinds} : {};
     for (const option of [...(same && !renewing ? old.options : []), ...options])
@@ -304,14 +308,16 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     // leaves a pending notice to retry, rather than an acknowledged silent wait.
     writeJson(file,prepared);
     const phase=queue.workStarted?'mid-turn':'initial-queue';
-    const workedMinutesBefore=queue.workedMinutesBefore??null,queuedMinutes=Math.max(0,(now-queue.since)/60000);
+    const workedMinutesBefore=Number.isFinite(queue.workedMinutesBefore)?queue.workedMinutesBefore:null;
+    const queuedMinutes=Math.max(0,(now-queue.since)/60000);
     const choiceCommand=command([process.execPath,`${root}/scripts/codex-worker.mjs`,'queue-choice','--notice',noticeId,'--best','--owner',row.owner]);
-    const summary=`queue-stalled notice ${count} for ${String(row.name??row.task).slice(0,80)} at ${row.account}/${row.model}; ${queuedMinutes.toFixed(1)} min queued.${count>1?relay:''}`;
-    const event=emit({...row,event:'message',kind:'queue-stalled',severity:'risk',wake:material,verifyQueueNotice:!!validate,
+    const work = queue.workStarted ? ` Mid-turn after ${workedMinutesBefore==null?'unknown':workedMinutesBefore.toFixed(1)} min of work.` : '';
+    const summary=`queue-stalled notice ${count} for ${String(row.name??row.task).slice(0,80)} at ${row.account}/${row.model}; ${queuedMinutes.toFixed(1)} min queued.${work}${count>1?reminderText:''}${confirmation}`;
+    const event=emit({...row,event:'message',kind:'queue-stalled',severity:'risk',wake:material || !!queue.workStarted && reminder,verifyQueueNotice:!!validate,
       choiceCommand,summary,text:`${choiceCommand}\nphase=${phase}; worked before queue=${workedMinutesBefore??'?'} min; ${text}`,options,noticeId,noticeCount:count,
       phase,workedMinutesBefore,queuedMinutes,
       queueEpisode:JSON.stringify([row.account,row.thread,row.turn]),queueSince:queue.since,queuePosition:queue.position??null,
-      queuedMinutes:(now-queue.since)/60000,drainPerMin:queue.drainPerMin??null,secretaryRelay:count>1});
+      drainPerMin:queue.drainPerMin??null});
     if(event) writeJson(file,{...prepared,pendingNotice:false});
     return event;
   });
@@ -380,6 +386,7 @@ export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
   return withLock(file,()=>{
     const state=read(file);
     if(state?.status!=='waiting' || state.row.owner!==row.owner || since!==undefined && state.since!==since || policy && !policy.enabled) return null;
+    if (state.queue?.workStarted && (!state.choice || state.choice.decidedBy === 'auto')) return null;
     if(!state.choice) {
       const threshold=policy?.queueAutoChoiceAfterNotices;
       if(!policy?.enabled || !(threshold>0) || state.noticeCount<threshold || state.pendingNotice || state.ownerAnswered

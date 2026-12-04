@@ -2205,7 +2205,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if(automatic) {
           const policy=queuePolicy();
           const threshold=policy?.queueAutoChoiceAfterNotices;
-          if(!policy?.enabled || !(threshold>0) || state.noticeCount<threshold || REROUTE_DEPTH>=2)
+          if(midTurn || !policy?.enabled || !(threshold>0) || state.noticeCount<threshold || REROUTE_DEPTH>=2)
             throw Error('automatic queue choice is disabled or outside its limits');
           if (!cancelSent) {
             const current=readQueue(PROF.home,threadId);
@@ -2294,22 +2294,29 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if(queueNoticeDue(ownerRow,candidate,t,policy)) {
           noticeCheck=true;
           const revision=itemRevision, since=queueSince, episodeSince=queue.since;
-          void call('thread/read',{threadId,includeTurns:true},{audit:false,timeoutMs:3000}).then(response=>{
-            const turn=response.thread?.turns?.find(turn=>turn.id===turnId);
-            const now=Date.now();
-            const validate=()=>{
-              const latest=currentQueue();
-              return !done&&!handingOff&&!reporting&&itemRevision===revision&&queueSince===since
-                && sameQueueEpisode(latest,ownerRow,episodeSince)&&queueWaiting(latest)&&!queueBusy(latest,Date.now(),recentNoteAt())
-                && !queueChoiceSafety(turn,latest,{runningTools:runningTools.size,reporting,workStarted});
-            };
-            if (!validate()) return;
-            const event=notifyQueueOwner(ownerRow,{...currentQueue(),drainPerMin:candidate.drainPerMin},ownerLaunch,{now,policy,validate});
+          const publish = turn => {
+            const now=Date.now(), midTurn=!!candidate.workStarted;
+            if (['completed','failed','interrupted'].includes(turn?.status)) return;
+            const unsafe = queue => queueChoiceSafety(turn,queue,{runningTools:runningTools.size,reporting,workStarted});
+            // A mid-turn reminder is advisory. Missing or stale tool history
+            // must not silence it; any actual interruption still revalidates.
+            const validate=(latest=currentQueue())=>!done&&!handingOff&&!reporting&&itemRevision===revision&&queueSince===since
+              && sameQueueEpisode(latest,ownerRow,episodeSince)&&queueWaiting(latest)&&!runningTools.size
+              && !!latest.workStarted===midTurn&&!queueBusy(latest,Date.now(),recentNoteAt())
+              && (midTurn || !unsafe(latest));
+            const latest=currentQueue();
+            if (!validate(latest)) return;
+            const event=notifyQueueOwner(ownerRow,{...latest,drainPerMin:candidate.drainPerMin},ownerLaunch,
+              {now,policy,validate,confirmBeforeAction:midTurn && !!unsafe(latest)});
             if(event&&event.wake)console.log(event.summary);
-            if (!done && !handingOff && !reporting) {
+            if (!midTurn && validate()) {
               const automatic=claimQueueChoice(ownerRow,{policy,since:episodeSince,now});if(automatic)void chooseQueued(automatic);
             }
-          }).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});
+          };
+          void call('thread/read',{threadId,includeTurns:true},{audit:false,timeoutMs:3000}).then(
+            response=>publish(response.thread?.turns?.find(turn=>turn.id===turnId)),
+            error=>{if(candidate.workStarted) publish(null);else throw error;}
+          ).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});
         }
       }
       if (!STRONG_QUEUE) return false;
@@ -2396,7 +2403,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (observedQueueSince!=null) lastAdvanceAt??=observedQueueSince;
     if (state==='ready') {
       if (queueSince) console.log(`queue cleared after ${Math.max(1, Math.round((t - queueSince) / 60000))}m`);
-      clearQueueEpisode(t,!!runningTools.size || currentQueue()?.state==='tool-active',false);
+      clearQueueEpisode(t,false,false);
       recordQueue?.(p,t);
       return;
     }
@@ -2405,7 +2412,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (PROF?.home) saveQueue(PROF.home, threadId, queue);
     recordQueue?.(p, t);
     if (queueWaiting(queue)) { runningSince = null; completedItems = 0; if (checkPatience(t, pos)) return; }
-    else { queueSince = null; settleQueueChoice(ownerRow,'ended'); return; }
+    else {
+      queueSince = observedQueueSince = queuePosition = lastPrintedQueue = lastAdvanceAt = null;
+      patienceSamples = [];
+      settleQueueChoice(ownerRow,'ended');
+      return;
+    }
     if (noticePolicyAtFollow && queueBusy(queue,t,recentNoteAt())) return;
     const prev = lastPrintedQueue;
     const moved = !prev || prev.state !== state

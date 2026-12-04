@@ -217,8 +217,8 @@ try {
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+9*min,policy,context:f.context,emit}),null);
   const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+10*min,policy,context:f.context,emit});
   assert.equal(second.wake,false,'identical stalled reminder does not wake an armed watcher');
-  assert.equal(second.noticeCount,2); assert.equal(second.wake,false,'identical stalled reminder does not wake an armed watcher');assert.match(second.text,/SECOND NOTICE/);assert.ok(second.secretaryRelay);
-  assert.match(eventLine(second),/secretary-relay: owner queue decision still pending/);
+  assert.equal(second.noticeCount,2);assert.match(second.text,/SECOND NOTICE/);
+  assert.match(eventLine(second),/Your queue decision is still pending/);
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+19*min,policy,context:f.context,emit}),null);
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+20*min,policy,context:f.context,emit}).noticeCount,3);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,notice.options.find(o=>o.model==='opus').id,null,now).exitCode,8);
@@ -355,7 +355,7 @@ try {
     assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).status,'ended');
     assert.throws(()=>requestQueueChoice(f.row,endedNotice.noticeId,'wait'),/stale, ended/);
   }
-  console.log('PASS queue notice options, owner choices, approval gates, +10m repeats, secretary relay, and work/disabled guards');
+  console.log('PASS queue notice options, owner choices, approval gates, +10m repeats, and work/disabled guards');
 
   // Real worker follower, fake hub, and the exact one-line owner command.
   f=fixture(true,[SOL,'gpt-6.2-astra']);
@@ -419,12 +419,14 @@ try {
     assert.equal(r.error,undefined,label);assert.equal(r.status,cancelCase?7:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
-    const suppressed=['mid-tool-running','mid-tool-race','mid-note','mid-stale','work-started'].includes(label);
-    assert.equal(interrupts.length,firstAuto||label==='legacy-disabled'||selection&& !['wait'].includes(selection.id) && !['mid-no-fresh','mid-ended-pending'].includes(label)?1:0,label);
-    if(label==='legacy-disabled'||suppressed)assert.equal(fs.existsSync(queueDecisionFile(f.row)),false,label);
-    else assert.ok(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).noticeCount>=1,label);
+    const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
+    const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
+    assert.equal(interrupts.length,firstAuto||label==='legacy-disabled'||manualInterrupt?1:0,label);
+    const decisionFile=queueDecisionFile(f.row);
+    assert.equal(fs.existsSync(decisionFile),!suppressed,`${label}: queue notice state`);
+    const decision=suppressed?null:JSON.parse(fs.readFileSync(decisionFile));
+    if(decision) assert.ok(decision.noticeCount>=1,label);
     if(mid&&!suppressed) {
-      const decision=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));
       assert.equal(decision.queue.workStarted,true,label);
       assert.equal(decision.queue.workedMinutesBefore,24,label);
       assert.ok(decision.noticeCount>=1,label);
@@ -458,6 +460,8 @@ try {
       assert.match(decisionEvents[0].text,/^Automatic queue decision/);
       assert.ok(!('secretaryRelay' in decisionEvents[0]));
     }
+    if(label==='mid-tool-race')assert.ok(readEvents().some(e=>e.noticeId===JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).noticeId
+      && /Confirm live turn status before interrupting/.test(e.summary)), 'unconfirmed snapshots permit a reminder, not interruption');
     if(label==='mid-resume')assert.ok(calls.some(c=>c.method==='thread/resume'&&c.params.model===TERRA));
     if(label==='mid-fresh')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='mid-complete-race') {
@@ -478,6 +482,33 @@ try {
     console.log(`PASS one-step queue choice ${label}`);
   }
   assert.ok(readEvents().some(e=>e.kind==='queue-stalled'&&e.wake));
+  process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
+  f=fixture();
+  fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));
+  saveQueue(f.profiles.trae.home,f.row.thread,{state:'ready',turnId:f.row.turn});
+  const requeueRpc=path.join(tmp,'same-turn.rpc.jsonl');
+  const requeued=spawnSync(process.execPath,['--import',path.join(root,'scripts/test/fixtures/reroute-transport.mjs'),
+    path.join(root,'scripts/codex-worker.mjs'),'--account','trae','start','--cwd',tmp,'--model',SOL,'--effort','high',
+    '--sandbox','workspace-write','--name',f.row.name,'--owner',owner,'--project','fixture',
+    '--route-args',f.launch.defaults['route-args'],'Read the same brief.'],
+    {env:{...process.env,REROUTE_FIXTURE:JSON.stringify({source:SOL,rpc:requeueRpc,sameTurnRequeue:true})},encoding:'utf8',timeout:10000});
+  assert.equal(requeued.status,0,requeued.stderr+requeued.stdout);
+  const requeueCalls=fs.readFileSync(requeueRpc,'utf8').trim().split('\n').map(JSON.parse);
+  const steps=Object.fromEntries(requeueCalls.filter(c=>c.method==='fixture/episode-check').map(c=>[c.name,c]));
+  assert.equal(steps.initial.status,'waiting');
+  assert.equal(steps.cleared.status,'ended');
+  assert.equal(steps['just-before'].noticeId,steps.initial.noticeId);
+  assert.notEqual(steps.first.noticeId,steps.initial.noticeId);
+  assert.equal(steps.first.noticeCount,1);
+  assert.equal(steps['before-reminder'].noticeCount,1);
+  assert.equal(steps.reminder.noticeCount,2);
+  assert.equal(steps.repeat.noticeCount,3);
+  const requeueNotices=readEvents().filter(e=>e.kind==='queue-stalled' && e.phase==='mid-turn');
+  assert.deepEqual(requeueNotices.map(e=>[e.noticeId,e.queuedMinutes,e.workedMinutesBefore,e.wake,e.owner]),
+    [5,15,25].map(waited=>[steps.first.noticeId,waited,24,true,owner]));
+  assert.equal(requeueCalls.filter(c=>c.method==='turn/interrupt').length,0);
+  assert.equal(requeueCalls.filter(c=>c.method==='thread/start').length,1);
+  console.log('PASS same-turn requeue starts a new owner-only episode at 5m and wakes again every 10m');
   // Give the steer fixture a fresh event store: prior fake turns reused its IDs and ended.
   process.env.RULES_SHARED=path.join(tmp,'steer-shared');
   // A steer is accepted without interrupting, but acceptance is not an answer while queued.
