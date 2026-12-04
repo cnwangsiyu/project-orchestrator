@@ -14,6 +14,8 @@ import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
 import { companyDowngrade, normalTierOverflow } from './pipeline/policy.mjs';
+import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
+import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
 import { flagArgs } from './route-args.mjs';
 import { nextRouteArgs, routeFlag, setRouteFlag, turnHasWork, turnHasRunningTools } from './worker-reroute.mjs';
@@ -121,7 +123,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   const view=renderPlan(plan,{...context,snapshot,owner:row.owner,digest:loadDigest()});
   const validation=validatePlan(plan,snapshot);
   if (plan.kind==='launch'&&!validation.ok) return {...view,blocked:true,needsUserOK:['Selected option fails current scope/review checks.'],validation};
-  return {...view, belowTier};
+  return {...view, belowTier, candidateAudit:candidateAudit(plan,snapshot)};
 }
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview') {
@@ -156,7 +158,9 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
     const faster = Number.isFinite(sourceWork) && (queueDelay !== null
       ? r.estimate.completionMin < sourceWork + queueDelay
       : r.estimate.startDelayMin === 0 && r.estimate.workMin <= sourceWork);
-    const automaticEligible = strict && company(account) && route.pick?.workerArgs && !route.signing
+    const standingPersonal = account.kind === 'chatgpt'
+      && companyUnavailableQueueGrant(route.pick,context.snapshot.personalFallback,(context.now-queue.since)/60000);
+    const automaticEligible = strict && (company(account) || standingPersonal) && route.pick?.workerArgs && !route.signing
       && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
       && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
       && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)

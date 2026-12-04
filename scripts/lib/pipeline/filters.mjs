@@ -6,10 +6,10 @@ import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
   mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, traeStrongDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
-import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
+import { standingPersonalFallback, hardPersonalXhighFallback, companyRowCanServe } from './personal-fallback.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
-import { unavailableDayQuota, previousReleaseFallback } from './release-fallback.mjs';
+import { unavailableDayQuota, previousReleaseFallback, independentReleasePool } from './release-fallback.mjs';
 import { rejectedQualityAttempt } from '../worker-result.mjs';
 
 const pass = (id) => result(id);
@@ -109,7 +109,7 @@ export function pCapabilities(t, s, c) {
     if ([a, l].some((part) => known(part?.capabilities?.[scope]) !== true)) return deny('pCapabilities', 'CAPABILITY_SCOPE', `Exact target access is missing: ${scope}.`, c);
   return pass('pCapabilities');
 }
-export function pTierFloor(t, s, c) {
+export function pTierFloor(t, s, c, context = {}) {
   const account = candidateParts(s,c).account;
   const rung = policyModel(c.modelId);
   const browser = claudeBrowserPolicy(t);
@@ -121,13 +121,23 @@ export function pTierFloor(t, s, c) {
     if (account.kind === 'claude') return pass('pTierFloor');
   }
   const releaseFallback = previousReleaseFallback(t, s, c);
-  if (['astra', 'sol'].includes(rung) && c.modelId !== newestRelease(known(account?.catalog) ?? [], rung) && !releaseFallback)
+  if (['astra', 'sol'].includes(rung) && c.modelId !== newestRelease(known(account?.catalog) ?? [], rung) && !releaseFallback && !independentReleasePool(s, c))
     return deny('pTierFloor', 'MODEL_SUPERSEDED', 'A newer release is listed for this account.', c);
   const explicitEscalation = t.selectionCause === 'quality-escalation' && matchesModel(t.qualityEscalation?.modelId, c.modelId)
     && t.qualityEscalation?.policyVersion === s.policyVersion && !!t.qualityEscalation?.evidenceId;
   const ownerDowngrade = t.queueOwnerChoice?.candidateId === c.id && t.queueOwnerChoice.owner
     && t.queueOwnerChoice.decisionId && account.kind === 'trae' && t.queueOwnerChoice.allowLowerFloor && !releaseFallback;
-  if (rung === 'astra' && t.tier !== 'hard' && t.category !== 'image-read' && !explicitEscalation) return deny('pTierFloor', 'ASTRA_SUBSTITUTION_HARD_ONLY', 'Astra substitutions are reserved for hard tasks.', c);
+  const normalAstra = rung === 'astra' && t.tier === 'normal' && account.kind === 'trae';
+  if (normalAstra && t.category !== 'image-read' && !explicitEscalation) {
+    if (!estimateCandidate(t, s, c).balance?.admission?.highPriority)
+      return deny('pTierFloor', 'NORMAL_ASTRA_PRIORITY_REQUIRED', 'C-20261204-astra-normal requires high-priority TRAE Astra quota.', c);
+    const solRows = context.companyRows?.length ? context.companyRows : enumerateCandidates(t, s).candidates
+      .filter(candidate => company(candidateParts(s, candidate).account) && policyModel(candidate.modelId) === 'sol')
+      .map(candidate => ({ candidate, predicates: evaluateCandidate(t, s, candidate, { ...context, companyRows: [] }), estimate: estimateCandidate(t, s, candidate) }));
+    if (solRows.some(row => policyModel(row.candidate.modelId) === 'sol' && companyRowCanServe(s, row)))
+      return deny('pTierFloor', 'NORMAL_ASTRA_SOL_SERVING', 'C-20261204-astra-normal uses TRAE Astra only after qualified Sol pools cannot serve.', c);
+  }
+  if (rung === 'astra' && t.tier !== 'hard' && !normalAstra && t.category !== 'image-read' && !explicitEscalation) return deny('pTierFloor', 'ASTRA_SUBSTITUTION_HARD_ONLY', 'Astra substitutions require hard work or the scoped normal TRAE overflow.', c);
   const hardNonGPT = adversarial(t) && isReview(t) && !t.writes && !t.runsTests && ['kimi', 'deepseek'].includes(c.family);
   if (t.tier === 'hard' && !['astra', 'sol', 'opus', 'fable'].includes(rung) && !hardNonGPT && !ownerDowngrade)
     return deny('pTierFloor', 'TIER_QUALITY_FLOOR', 'Candidate is outside the established hard-task floor.', c);
@@ -230,9 +240,17 @@ export function pContent(t, s, c) {
 }
 export function pModelFit(t, s, c, context = {}) {
   const account = candidateParts(s,c).account;
+  const environmentFloor = t.infraRetry && !t.qualityFailures ? t.environmentFailures?.at(-1)?.actual : null;
+  if (environmentFloor && c.family === 'gpt' && policyModel(environmentFloor.modelId) === 'sol' && isAstra(c.modelId))
+    return deny('pModelFit', 'ENVIRONMENT_RETRY_NO_TIER_UPGRADE', 'Environment recovery preserves the Sol tier instead of escalating to Astra.', c);
   if (t.infraRetry && !t.qualityFailures && t.environmentFailures?.some(a => company(s.accounts.find(account => account.id === a.actual?.accountId)))
-    && !company(candidateParts(s,c).account))
-    return deny('pModelFit', 'ENVIRONMENT_RETRY_COMPANY_ONLY', 'An environment-blocked company turn retries on company lanes without advancing the quality ladder.', c);
+    && !company(account)) {
+    const companyRows = context.companyRows?.length ? context.companyRows : enumerateCandidates(t, s).candidates
+      .filter(candidate => company(candidateParts(s, candidate).account))
+      .map(candidate => ({candidate, predicates:evaluateCandidate(t,s,candidate,{...context,companyRows:[]}), estimate:estimateCandidate(t,s,candidate)}));
+    if (!standingPersonalFallback(t, s, c, companyRows)?.quotaApproved)
+      return deny('pModelFit', 'ENVIRONMENT_RETRY_COMPANY_ONLY', 'An environment-blocked company turn retries on company lanes without advancing the quality ladder.', c);
+  }
   if(c.modelId==='gpt-5.6-luna'||candidateParts(s,c).account.kind==='trae'&&c.modelId.startsWith('gemini')) return deny('pModelFit','MODEL_RETIRED','This model is retired from current routing; historical tuples remain valid history.',c);
   if (c.family === 'deepseek' && !adversarial(t) && isReview(t) && (t.stakes === 'high' || t.impact === 'release' || t.contentLabels.includes('defensive-confirmation'))) return deny('pModelFit', 'MODEL_FIT_SENSITIVE_REVIEW', 'Sensitive reviews require an established strong reviewer family.', c);
   if (c.family === 'kimi' && candidateParts(s, c).account?.kind !== 'ttadk') return deny('pModelFit', 'KIMI_TTADK_ONLY', 'The established Kimi route is TTADK only.', c);

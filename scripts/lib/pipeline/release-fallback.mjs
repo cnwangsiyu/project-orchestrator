@@ -2,6 +2,17 @@ import { company, known, matchesModel, newestRelease, policyModel } from './comm
 import { candidateParts } from './candidates.mjs';
 import { lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
 import { estimateCandidate, traeLaneAdmission } from './estimate.mjs';
+import { traeQuotaBucket } from '../trae-quota-aliases.mjs';
+
+// Separate TRAE daily pools are candidates even while a newer release is listed.
+// Previous-attempt predicates still enforce every real quality-failure floor.
+export function independentReleasePool(snapshot, candidate) {
+  const { account } = candidateParts(snapshot, candidate), rung = policyModel(candidate.modelId);
+  if (account?.kind !== 'trae' || !['sol', 'astra'].includes(rung)) return false;
+  const newest = newestRelease(known(account.catalog) ?? [], rung);
+  return candidate.modelId !== newest && traeQuotaBucket(candidate.modelId) !== candidate.modelId
+    && traeQuotaBucket(newest) !== newest && traeQuotaBucket(candidate.modelId) !== traeQuotaBucket(newest);
+}
 
 const quotaFor = (account, id) => account.quota.find(q => q.bucketId === id)
   ?? (account.kind === 'ttadk' ? account.quota[0] : null);

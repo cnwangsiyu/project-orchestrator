@@ -182,6 +182,10 @@ try {
   assert.equal(strongHop.decision, 'C-20261201-25');
   assert.equal(strongHop.from.waitedMin, 10);
   assert.equal(strongHop.from.workStarted, false);
+  assert.equal(strongHop.waitMinutes,10);
+  assert.equal(strongHop.cancellationResult,'confirmed-interrupted-no-work');
+  assert.ok(strong.rows.some(row=>row.kind==='queue-cancellation'&&row.cancellationResult==='confirmed-interrupted-no-work'));
+  assert.ok(strong.rows.some(row=>row.kind==='worker-first-work'&&Number.isFinite(row.firstWorkAt)&&row.account===strongHop.to.account));
   assert.deepEqual([strongHop.to.account, strongHop.to.model], ['main', strongOptions.source],
     'the last eligible company lane falls through to personal');
   assert.equal(strong.calls.filter(call => call.method === 'turn/interrupt').length, 1);

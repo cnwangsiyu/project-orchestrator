@@ -1,5 +1,12 @@
 // Provider quota names can arrive before modelQuotas includes their catalog ID.
-const aliases = { gpt_6_2: 'gpt-6.2-sol' };
+const aliases = Object.freeze({
+  gpt_6: 'gpt-6-astra',
+  gpt_6_1: 'gpt-6.1-sol',
+  gpt_6_2: 'gpt-6.2-sol',
+  gpt_6_2_astra: 'gpt-6.2-astra',
+});
+
+export const traeQuotaBucket = model => Object.entries(aliases).find(([, id]) => id === model)?.[0] ?? model;
 
 export function normalizeTraeDaily(daily) {
   if (!daily || typeof daily !== 'object' || Array.isArray(daily)) return {};

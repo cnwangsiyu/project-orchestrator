@@ -46,6 +46,8 @@ export function presentRoute(plan, view, context) {
   const t = plan.task, f = t.flags, seat = plan.primary ?? plan.primaryProposal, c = seat?.candidate;
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
+  if (plan.kind==='launch' && t.tier==='normal' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
+    why.push('C-20261204-astra-normal: Sol pools cannot serve; high-priority TRAE Astra precedes downgrades and personal quota.');
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
   const strongDeadline = plan.kind === 'launch' && plan.trace?.comparator?.traeStrongDeadline;

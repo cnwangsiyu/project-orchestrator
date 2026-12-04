@@ -3,11 +3,11 @@ import { CURSOR_MODELS } from '../cursor-lane.mjs';
 import { EFFORTS, company, adversarial, known, policyModel, isAstra, isReview } from './common.mjs';
 import { mandatoryReview } from '../review-policy-data.mjs';
 export const SOL='sol', ASTRA='astra';
-// Company hard-tier trial: 2026-11-16 through the 2026-11-23 review.
+// Astra remains the hard-tier first choice; normal TRAE overflow is separately scoped.
 export const TIERS = {hard:[ASTRA,SOL],normal:[SOL,'gpt-5.6-sol','gpt-5.6-terra','deepseek-v4.1-flash'],light:['gpt-5.6-terra','gpt-5.5','deepseek-v4.1-flash']};
 // The normal ladder also contains company fallback rungs shared with light work.
 export const companyDowngrade = model => TIERS.light.includes(policyModel(model))
-  || /(?:^doubao-|-(?:terra|luna)$)/.test(model);
+  || policyModel(model) === 'gpt-5.6-sol' || /(?:^doubao-|-(?:terra|luna)$)/.test(model);
 export const normalTierOverflow = task => ['normal', 'hard'].includes(task.tier)
   && task.contentLabels.includes('ordinary') && !task.reviewClass && !task.flags.signing
   && !task.flags['allow-low-priority-queue'] && (!task.queueOwnerChoice || task.queueOwnerChoice.requireFloor) && !task.requirements.resetRedemption;
@@ -19,6 +19,7 @@ export const TRAE_QUEUE_SKIP_MIN = 10;
 export const traeStrongModels = Object.freeze({
   'gpt-6.2-sol': 'gpt-6.2-sol',
   'gpt-6-astra': 'gpt-6.2-astra',
+  'gpt-6.2-astra': 'gpt-6.2-astra',
 });
 export const traeStrongFallbackModel = 'gpt-6.1-sol';
 export const traeStrongSource = (kind, model) => kind === 'trae'
@@ -81,7 +82,7 @@ export function modelPreference(t,a,s = null) {
     // existing Sol assumption for count-only retries; declared Astra catalogs use
     // the trial preference and choose.mjs still checks whether the lane is free.
     if(t.tier==='hard') return known(a.catalog)?.some(isAstra)?hardPreference(t):[SOL,ASTRA];
-    return [...TIERS[t.tier],...(t.tier==='light'?[SOL,'gpt-5.6-sol']:[]),...(a.kind==='ttadk'?['gemini-3.1-pro-preview']:[])];
+    return [...TIERS[t.tier],...(t.tier==='normal' && a.kind==='trae'?[ASTRA]:[]),...(t.tier==='light'?[SOL,'gpt-5.6-sol']:[]),...(a.kind==='ttadk'?['gemini-3.1-pro-preview']:[])];
   }
   const preference=(PERSONAL[t.category]??[]).map(([m])=>m);
   if (a.kind === 'chatgpt' && t.tier === 'hard' && s?.personalFallback?.enabled && s.personalFallback.allowHardPersonalAstra

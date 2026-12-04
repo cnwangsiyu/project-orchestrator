@@ -131,18 +131,18 @@ try {
       const plan = run(raw);
       assert.ok(!rejected(rowFor(plan, 'trae', latest)).includes('DAY_QUOTA_EXHAUSTED'), condition);
       assert.equal(plan.kind, 'launch', condition);
-      assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId], ['trae', latest], condition);
+      assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId], ['trae', condition === 'sibling' ? latest : previous], condition);
     }
     for (const [label, telemetry, expected] of [
-      ['ready without submit evidence', { position: 0, queueState: 'ready' }, latest],
-      ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, latest],
+      ['ready without submit evidence', { position: 0, queueState: 'ready' }, previous],
+      ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, previous],
       ['own waiter', { lowStart: 1, ownWaiting: true }, previous],
       ['unmeasured family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
-      ['at threshold', { position: 10, drainPerMin: 1, lowQueue:{position:10,drainPerMin:1} }, latest],
+      ['at threshold', { position: 10, drainPerMin: 1, lowQueue:{position:10,drainPerMin:1} }, previous],
       ['over threshold', { position: 11, drainPerMin: 1, lowQueue: { position: 11, drainPerMin: 1 } }, previous],
       ['flat', { position: 301, drainPerMin: 0 }, previous],
-      ['unmeasured', { position: null, queueState: null }, latest],
-      ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, latest],
+      ['unmeasured', { position: null, queueState: null }, previous],
+      ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, previous],
     ]) {
       const raw = exhaust(fixture());
       Object.assign(raw.lanes[0], telemetry);
@@ -159,7 +159,7 @@ try {
     }
     let p = run(fixture());
     assert.equal(p.primary.candidate.modelId, latest);
-    assert.ok(rejected(rowFor(p, 'trae', previous)).includes('MODEL_SUPERSEDED'));
+    assert.ok(!rejected(rowFor(p, 'trae', previous)).includes('MODEL_SUPERSEDED'), 'independent old pool remains qualified');
     const raw = exhaust(fixture()); p = run(raw);
     assert.equal(p.kind, 'launch'); assert.equal(p.primary.candidate.accountId, 'trae'); assert.equal(p.primary.candidate.modelId, previous);
     assert.equal(p.primary.candidate.effort, 'xhigh'); assert.equal(validatePlan(p, createSnapshot(raw)).ok, true);
@@ -181,14 +181,16 @@ try {
       assert.equal(run(fixture(), t).primary.candidate.modelId, previous);
     }
     for (const change of [
-      r => r.accounts[0].quota.splice(1, 1),
-      r => r.accounts[0].quota[1].usage.resetsAt = now - 1,
       r => exhaust(r, previous),
       r => r.health.push({ accountId: 'trae', modelId: previous, restricted: true }),
       r => r.health.push({ accountId: 'trae', family: 'gpt', restricted: true }),
       r => r.accounts[0].transport = false,
       r => Object.assign(r.lanes[1], { queueState: 'waiting', position: 1, drainPerMin: 0, readyAt: null }),
-    ]) { const r = exhaust(fixture()); change(r); assert.ok(rejected(rowFor(run(r), 'trae', previous)).length); }
+    ]) { const r = exhaust(fixture()); change(r); const row=rowFor(run(r),'trae',previous);assert.ok(rejected(row).length || row.estimate.stalled); }
+    for (const change of [r => r.accounts[0].quota.splice(1,1), r => r.accounts[0].quota[1].usage.resetsAt = now - 1]) {
+      const r=exhaust(fixture());change(r);
+      assert.ok(!rejected(rowFor(run(r),'trae',previous)).includes('MODEL_SUPERSEDED'), 'unknown quota uses low-priority admission rather than hiding the pool');
+    }
     const three = exhaust(fixture(['gpt-6.3-sol', latest, previous]));
     assert.equal(run(three).primary.candidate.modelId, latest);
     assert.ok(rejected(rowFor(run(three), 'trae', previous)).includes('MODEL_SUPERSEDED'));
@@ -198,7 +200,7 @@ try {
     const mixed = exhaust(fixture());
     mixed.accounts.push({ ...structuredClone(mixed.accounts[0]), id: 'ttadk', kind: 'ttadk', quota: [] });
     mixed.lanes.push({ ...structuredClone(fixture().lanes[0]), id: `ttadk:${latest}`, accountId: 'ttadk' });
-    assert.equal(run(mixed).primary.candidate.accountId, 'ttadk');
+    assert.equal(run(mixed).primary.candidate.accountId, 'trae');
     const attempt = { id: 'prior', taskId: 'release-replay', role: 'primary', actualStatus: 'KNOWN', actual: { accountId: 'trae', modelId: latest, effort: 'xhigh' },
       state: 'cancelled-no-work', usefulWork: false, cancellationEvidenceId: 'fixture-cancel', failureKind: 'infra' };
     assert.equal(run(raw, task({ previousAttempts: [attempt] })).primary.candidate.modelId, previous);
@@ -210,7 +212,7 @@ try {
     const mixedOptions = queueOptions(row, queue, {}, now, { ...context, snapshot: createSnapshot(mixed) });
     const currentIndex = mixedOptions.findIndex(o => o.account === 'ttadk' && o.model === latest);
     const previousIndex = mixedOptions.findIndex(o => o.account === 'trae' && o.model === previous);
-    assert.ok(currentIndex >= 0 && currentIndex < previousIndex, 'healthy company newest release comes before the previous release in a notice');
+    assert.ok(previousIndex >= 0 && previousIndex < currentIndex, 'ready independent TRAE pool keeps the qualified company comparator in a notice');
     for (const workStarted of [false, true]) {
       const options = queueOptions(row, { ...queue, workStarted }, {}, now, context);
       const option = options.find(o => o.account === 'trae' && o.model === previous);

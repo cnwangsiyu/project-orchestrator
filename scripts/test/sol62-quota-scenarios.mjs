@@ -61,11 +61,11 @@ try {
   assert.equal(unknown.plan.primary.candidate.modelId, SOL);
   assert.equal(unknown.plan.primary.estimate.confidence, 'UNKNOWN');
   const unavailable = fixture({ telemetry: {}, load: 121 });
-  assert.equal(unavailable.plan.primary.candidate.accountId, 'ttadk');
+  assert.deepEqual([unavailable.plan.primary.candidate.accountId, unavailable.plan.primary.candidate.modelId], ['trae', OLD]);
   const explanation = renderPlan(unavailable.plan, unavailable).why.join('\n');
-  assert.match(explanation, /TRAE gpt-6\.2-sol admission: high-priority no; load 121%.*skipped/);
+  assert.match(explanation, /gpt-6\.2-sol day quota exhausted.*load 121% > 120%/);
   assert.doesNotMatch(explanation, /no qualified same-model TRAE lane/);
-  assert.equal(fixture({ telemetry: { t: now, state: 'queued', position: 500, drainPerMin: 1 } }).plan.primary.candidate.accountId, 'ttadk');
+  assert.equal(fixture({ telemetry: { t: now, state: 'queued', position: 500, drainPerMin: 1 } }).plan.primary.candidate.modelId, OLD);
   assert.equal(fixture({ load: 120 }).plan.primary.candidate.accountId, 'trae');
   // An alias must also recover fresh priority capacity from an older cache.
   result = fixture({ daily: { gpt_6_2: explicit }, telemetry: {} });

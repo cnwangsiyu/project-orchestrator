@@ -14,6 +14,7 @@ import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
+import { candidateAudit } from './lib/route-audit.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv[2] === 'help') {
@@ -78,7 +79,8 @@ try {
         personalApproved:out.executable&&!!out.pick&&!out.pick.company,approvalRef:out.pick?.approvalRef??task.flags['user-ok']??null,
         astraApprovalRef:out.pick?.astraApprovalRef??null,
         reviewClass:plan.task.reviewClass,reviewReason:plan.task.reviewReason,reviewScope:plan.task.reviewScope,reviewOverride:task.flags['review-override']??null,reviewRequired:task.flags['review-required']??null,profileOverride:task.flags['profile-override']??null,
-        company:out.pick?.company?out.pick.account:null,owner:owner??null,quota:out.quotaSummary,balance:out.balance};
+        company:out.pick?.company?out.pick.account:null,owner:owner??null,quota:out.quotaSummary,balance:out.balance,
+        candidates:candidateAudit(plan,context.snapshot)};
       try { fs.mkdirSync(path.dirname(context.routeLog),{recursive:true}); fs.appendFileSync(context.routeLog,JSON.stringify(rec)+'\n'); recorded = true; }
       catch(e) { console.error(`route log write failed: ${e.code??e.message}`); }
     }

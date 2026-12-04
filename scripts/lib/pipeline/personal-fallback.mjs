@@ -1,5 +1,5 @@
 import { isAstra, array, object, finite, nonnegative, company, freeze, matchesModel, known, policyModel } from './common.mjs';
-import { traeStrongModels, traeStrongFallbackModel } from './policy.mjs';
+import { traeStrongModels, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 
@@ -128,6 +128,17 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
 export const companyCannotServeApprovalRef = 'standing:personal-when-company-cannot-serve-2026-12-03';
 export const companyCannotServeDecision = '个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧';
 
+export const companyUnavailableQueueGrant = (pick, policy, waitedMin) => policy?.enabled === true
+  && waitedMin >= TRAE_QUEUE_SKIP_MIN && pick?.approvalRef === companyCannotServeApprovalRef
+  && pick.personalFallback?.quotaApproved === true && pick.personalFallback.approvalRef === pick.approvalRef;
+
+export function companyRowCanServe(snapshot, row) {
+  const account = candidateParts(snapshot, row.candidate).account;
+  return company(account) && row.predicates.every(p => p.ok) && !row.estimate.capacityReset && !row.estimate.stalled
+    && (row.estimate.startDelayMin === null || row.estimate.startDelayMin <= TRAE_QUEUE_SKIP_MIN)
+    && (account.kind !== 'trae' || row.estimate.balance?.admission?.allowed === true);
+}
+
 // Quota permission does not change candidate qualification or any separate gate.
 // Use the dispatch admission result, including admitted TRAE queues, rather than
 // interpreting depleted priority quota as a provider refusal.
@@ -164,9 +175,11 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
         continue;
       }
       const admission = row.estimate.balance?.admission;
-      if (!row.estimate.capacityReset && !row.estimate.stalled && (a.kind !== 'trae' || admission?.allowed === true)) return null;
+      if (companyRowCanServe(snapshot, row)) return null;
       accountReasons.add(row.estimate.capacityReset ? 'capacity reset pending'
-        : row.estimate.stalled ? 'stalled' : admission?.threshold ?? 'not admitted');
+        : row.estimate.stalled ? 'stalled' : row.estimate.startDelayMin > TRAE_QUEUE_SKIP_MIN
+          ? `predicted start ${row.estimate.startDelayMin} min > ${TRAE_QUEUE_SKIP_MIN} min`
+          : admission?.threshold ?? 'not admitted');
     }
     explanations.push(`${a.id}: ${[...accountReasons].join(', ')}`);
   }
@@ -182,9 +195,7 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
     const grant = companyCannotServeFallback(task, snapshot, candidate, rows);
     if (grant) return grant;
     const hardAstra = task.tier === 'hard' && isAstra(candidate.modelId);
-    const serving = rows.filter(r => company(candidateParts(snapshot, r.candidate).account)
-      && r.predicates.every(p => p.ok) && !r.estimate.stalled && !r.estimate.capacityReset
-      && (candidateParts(snapshot, r.candidate).account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true));
+    const serving = rows.filter(r => companyRowCanServe(snapshot, r));
     // Preserve the existing hard-class grant and strong-company Sol override.
     // Admitted same-class queues otherwise keep company priority, even beyond
     // the older five-minute personal overflow threshold.

@@ -35,7 +35,7 @@ const run = (args, { models = ids, daily = depleted, company = false, companySpe
   if(a[0]==='review-high')a.push('--review-class',a.includes('--security')?'D':'B','--review-reason','tier review classification');
   const failures=Number(a[a.indexOf('--failures')+1])||0;
   if(failures&&!a.includes('--actual')) {
-    const fallback=a.includes(SOL)&&a.includes('--exclude-model');
+    const fallback=a.includes('--exclude-model')&&a[a.indexOf('--exclude-model')+1].split(',').includes(SOL);
     const previous=fallback?SOL56:(failures>=2||a[0]==='debug'?ASTRA:SOL);
     const effort=failures>=3?'max':failures>=2||a[0]==='debug'?'xhigh':'high';
     a.push('--actual',`codex:${previous}:${effort}@trae`);
@@ -97,7 +97,7 @@ try {
     [['review-high'], 'hard', ASTRA], [['design'], 'hard', ASTRA],
     [['analysis', '--stakes', 'high'], 'hard', ASTRA], [['lookup', '--stakes', 'high'], 'hard', ASTRA],
     [['implement', '--failures', '1'], 'hard', ASTRA], [['implement', '--stakes', 'low', '--failures', '1'], 'hard', ASTRA],
-    [['implement'], 'normal', SOL56], [['analysis'], 'normal', SOL56], [['review'], 'normal', SOL56],
+    [['implement'], 'normal', ASTRA], [['analysis'], 'normal', ASTRA], [['review'], 'normal', ASTRA],
     [['lookup'], 'light', TERRA56], [['extract'], 'light', TERRA56], [['draft'], 'light', TERRA56],
     [['analysis', '--stakes', 'low'], 'light', TERRA56], [['analysis', '--background'], 'light', TERRA56],
   ]) {
@@ -134,10 +134,10 @@ try {
     assert.deepEqual([overflow.kind, overflow.pick.account, overflow.needsUserOK.length], ['launch', 'main', 0]);
     assert.match(overflow.why.join(' '), /2026-11-24.*可以按照路由规则走个人的几个模型，不需要授权/);
     const tie = run(['implement'], { ...spent, daily: { ...spent.daily, [SOL56]: bucket() } });
-    assert.deepEqual([tie.pick.account, tie.pick.model], ['trae', SOL56]);
+    assert.deepEqual([tie.pick.account, tie.pick.model], ['main', 'gpt-6.2-sol']);
   } finally { fs.unlinkSync(priorityFile); }
   const proper = run(['implement'], { ...spent, daily: { ...spent.daily, [SOL56]: bucket() } });
-  assert.deepEqual([proper.pick.account, proper.pick.model], ['trae', SOL56]);
+  assert.deepEqual([proper.pick.account, proper.pick.model], ['main', 'gpt-6.2-sol']);
   const denied = run(['implement'], { ...spent, mainDenied: true });
   assert.deepEqual([denied.kind, denied.pick.account, denied.pick.model], ['launch', 'trae', FLASH]);
   assert.match(denied.why.join(' '), /main quota denied by provider.*company downgrade/);
@@ -149,11 +149,13 @@ try {
   const bOverflow = run(['implement'], { ...spent, personalName: 'b' });
   assert.equal(bOverflow.pick.account, 'b');
   assert.equal(onlyB.pick?.account === 'b' && onlyB.kind === 'launch', run(['implement', '--exclude-account', 'ttadk,trae,claude'], spent).kind === 'launch');
-  assert.equal(run(['implement'], { daily: { ...depleted, [SOL56]: bucket(true) } }).pick.account, 'main');
-  assert.equal(run(['implement', '--exclude-model', `${SOL56},${TERRA56}`]).pick.account, 'main');
+  assert.equal(run(['implement'], { daily: { ...depleted, [SOL56]: bucket(true) } }).pick.model, ASTRA);
+  assert.equal(run(['implement', '--exclude-model', `${SOL56},${TERRA56}`]).pick.model, ASTRA);
   for (const args of [['analysis'], ['lookup'], ['draft']]) {
     for (const models of [ids.filter((id) => id !== SOL), [ASTRA, FLASH, PRO]]) {
-      const r = run(args, { models }); assert.notEqual(r.pick.model, ASTRA); assert.notEqual(r.pick.model, PRO);
+      const r = run(args, { models });
+      if(args[0]==='analysis')assert.equal(r.pick.model,ASTRA);else assert.notEqual(r.pick.model,ASTRA);
+      assert.notEqual(r.pick.model, PRO);
     }
   }
   for (const args of [['debug'], ['design'], ['implement-hard'], ['analysis', '--stakes', 'high']]) {
@@ -190,7 +192,7 @@ try {
   }
   const paused = path.join(tmp, 'paused'); fs.mkdirSync(paused);
   noteFailure(paused, `-32600: model \`${SOL}\` is unavailable because its metadata could not be resolved`, now, SOL);
-  assert.equal(run(['analysis'], { traeHome: paused }).pick.model, SOL56);
+  assert.equal(run(['analysis'], { traeHome: paused }).pick.model, ASTRA);
   assert.equal(run(['debug'], { traeHome: paused }).pick.model, ASTRA);
   assert.equal(run(['implement', '--failures', '1'], { traeHome: paused }).pick.model, ASTRA);
   noteFailure(paused, `-32600: model \`${TERRA56}\` is unavailable because its metadata could not be resolved`, now, TERRA56);
@@ -220,7 +222,7 @@ try {
   }
   assert.ok(run(['analysis', '--exclude-model', 'gpt', '--exclude-account', 'main']).allNotes.some((n) => /can't emit one very large file in a single turn \(output limit\).*split the work or exclude deepseek/.test(n)));
   // Sol review P1: normal-tier availability candidates must not become a weaker-GPT retry ladder.
-  const unavailable = ['analysis', '--exclude-model', SOL];
+  const unavailable = ['analysis', '--exclude-model', `${SOL},${ASTRA}`, '--exclude-account', 'main'];
   const first = run(unavailable, { daily: active }), next = run([...unavailable, '--failures', '1'], { daily: active });
   assert.deepEqual([first.pick.model, first.pick.effort], [SOL56, 'high']);
   assert.deepEqual([next.pick.model, next.pick.effort], [SOL56, 'xhigh']);
@@ -250,7 +252,7 @@ try {
   assert.ok(personalGate(skip)); assert.equal(skip.pick.command,null);
   assert.ok(skip.plan.rejected.some(r=>r.reason?.text.includes('day quota exhausted')));
   const normalSkip = run(['analysis', '--exclude-model', SOL], { daily: { ...active, [SOL56]: bucket(true) } });
-  assert.deepEqual([normalSkip.pick.account, normalSkip.pick.model], ['main', SOL]);
+  assert.deepEqual([normalSkip.pick.account, normalSkip.pick.model], ['trae', ASTRA]);
   assert.ok(normalSkip.why.length>0);
   const second = run(['review-high', '--author', 'codex']);
   assert.equal(second.pick.vendor,'claude'); assert.equal(second.blocked,false);
@@ -262,7 +264,7 @@ try {
   const quality = run(['analysis', '--failures', '4'], { daily: active });
   assert.equal(quality.tier,'normal');assert.equal(quality.pick,null,'attested Astra max cannot fall below its actual floor'); assert.ok(!quality.plan.reasons?.some(r=>r.code==='PREVIOUS_ATTEMPT_UNKNOWN'));
   assert.equal(run(['analysis'], { daily: active }).pick.model, SOL);
-  assert.equal(run(['analysis', '--exclude-model', SOL], { daily: active }).pick.model, SOL56);
+  assert.equal(run(['analysis', '--exclude-model', SOL], { daily: active }).pick.model, ASTRA);
 
   // Re-review P1: current hard-tier capacity must see Astra even when the initial CODE tier could not.
   const astraOnly = [

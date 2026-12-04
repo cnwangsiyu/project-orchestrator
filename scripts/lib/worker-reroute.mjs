@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
 import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
+import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { checkedMaskPath } from './masking-scope.mjs';
@@ -166,7 +167,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       fs.mkdirSync(path.dirname(rulesLog()),{recursive:true});
       fs.appendFileSync(rulesLog(),JSON.stringify({kind:'route',t:Date.now(),name:opts.name,project:routeFlag(args,'project'),
         category:route.category,pick:route.pick,second:route.secondOpinion,approvalRef:route.pick?.approvalRef??null,
-        routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner})+'\n');
+        routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner,
+        candidates:route.candidateAudit ?? []})+'\n');
     }
     persist();
   } catch (e) {
@@ -198,7 +200,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const standingPersonal = (p) => p === pick && reason === 'queue-too-slow' && !policy && fallback?.enabled
     && from.waitedMin >= fallback.queueWaitMinutes && p.personalFallback?.quotaApproved
     && p.approvalRef === p.personalFallback.approvalRef
-    && (p.approvalRef === fallback.userDecisionRef || p.approvalRef?.startsWith('standing:personal-priority-'));
+    && (p.approvalRef === fallback.userDecisionRef || p.approvalRef?.startsWith('standing:personal-priority-')
+      || companyUnavailableQueueGrant(p,fallback,from.waitedMin));
   const strongNext = strongHandoff && route.plan?.kind === 'launch'
     && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
     && route.plan.primary?.candidate.accountId === pick.account
@@ -217,7 +220,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
-    from, to, reason, ...(strongNext ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
+    from, to, reason, ...(strongNext ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1,
+    waitMinutes:from.waitedMin ?? null, firstWorkAt:from.firstWorkAt ?? null, cancellationResult:from.cancellationResult ?? null,
+    toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
   fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
   fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
   if (!sizeHandoff) onHandoff();

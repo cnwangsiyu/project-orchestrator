@@ -68,6 +68,7 @@ import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mj
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
   isModelAccessFailure, noteModelAccessFailure, readModelPauses, startModelProbe, modelProbeResult } from './lib/trae-health.mjs';
 import { createQueueRecorder } from './lib/company-load.mjs';
+import { queueAuditRecord } from './lib/route-audit.mjs';
 import { saveQueue, readQueue, readQueueDecision, queueWaiting, queueBusy, sameQueueEpisode, lastQueueNoteAt } from './lib/worker-queue.mjs';
 import { loadDigest, workerInstructions, auditLaunch, rulesLog, rulesShared } from './lib/global-rules.mjs';
 import { assertExclusiveNewThread } from './lib/personal-launch-admission.mjs';
@@ -1350,6 +1351,12 @@ let exitCode = null;
 let activeTurn = null, attemptThreadId = null, workStarted = false, hopProgressRecorded = false, preserveQueueNotice = false;
 let streamCompletion = null;
 let workStartedAt = null;
+let firstWorkSubmittedAt = null;
+const recordQueueAudit = (kind, details) => {
+  try { fs.appendFileSync(rulesLog(), JSON.stringify(queueAuditRecord(kind, {
+    now:Date.now(), name:opts.name, project:opts.project, account:account ?? 'main', model:opts.model,
+    effort:opts.effort, depth:Number(opts['auto-reroute-depth'] ?? 0), ...details })) + '\n'); } catch {}
+};
 let sessionPath = null, actualModel = null, actualModelSource = null, actualModelProvider = null, modelMismatch = false;
 const delegatedModels = [], earlyNotifications = [];
 const strictReviewModel = opts['require-model'] === true || opts['require-model'] === 'on'
@@ -1390,8 +1397,10 @@ const observeModel = (observation, threadId, turnId) => {
 const markWorkStarted = () => {
   workStartedAt ??= Date.now();
   if(!workStarted&&activeTurn) {
+    recordQueueAudit('worker-first-work', { thread:activeTurn.threadId, turn:activeTurn.turnId,
+      firstWorkAt:workStartedAt, submittedAt:firstWorkSubmittedAt });
     settleQueueChoice({account:account??'main',thread:activeTurn.threadId,turn:activeTurn.turnId},'ended');
-    if(PROF?.home)saveQueue(PROF.home,activeTurn.threadId,{state:'ready',position:0,turnId:activeTurn.turnId,workStarted:true,at:Date.now()});
+    if(PROF?.home)saveQueue(PROF.home,activeTurn.threadId,{state:'ready',position:0,turnId:activeTurn.turnId,workStarted:true,firstWorkAt:workStartedAt,at:Date.now()});
   }
   workStarted = true;
   if (!hopProgressRecorded && opts['reroute-hop-at']) {
@@ -1544,6 +1553,7 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
     account: account ?? 'main', position: queue.position ?? null, waitedMin: queue.waitedMin ?? 0,
     predictedStartMin: queue.predictedStartMin ?? null,
     workStarted:!!selection?.midTurn || queue.workStarted === true,
+    firstWorkAt:workStartedAt, cancellationResult:queue.cancellationResult ?? null,
     threadId: queue.threadId ?? cancelledTurn?.threadId ?? attemptThreadId, turnId: queue.turnId ?? cancelledTurn?.turnId ?? null };
   try {
     const args = selection?.sourceArgs ?? ROUTE_ARGS;
@@ -2042,6 +2052,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
 const LONG_COMMAND_MAX_MIN = Number(process.env.CODEX_WORKER_LONG_COMMAND_MAX_MIN ?? 240);
 const runningCommands = new Set(); let quietNoted = false;
 const follow = (threadId, turnId, items = [], submittedAt = null) => {
+  firstWorkSubmittedAt = submittedAt;
   clearTimeout(setupAlarm);
   const runningTools = new Set(items.filter(item => isToolItem(item) && turnHasRunningTools({items:[item]})).map(item => item.id));
   for (const item of items) if (item.type==='commandExecution' && runningTools.has(item.id)) runningCommands.add(item.id);
@@ -2158,7 +2169,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const startRevision=itemRevision;
     let option=state.choice.option ?? state.options.find(o=>o.id===state.choice.optionId);
     if (option?.type==='wait') {settleQueueChoice(ownerRow,'waiting');console.log(`queue-choice: ${opts.name} keeps waiting`);return;}
-    handingOff=true;let cancelSent=false,terminalTurn=null;
+    handingOff=true;let cancelSent=false,cancellationConfirmed=false,terminalTurn=null;
     const bounded = promise => new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error('queue choice control RPC timed out; cancellation is unconfirmed')),3000);
       promise.then(value=>{clearTimeout(timer);resolve(value);},error=>{clearTimeout(timer);reject(error);});
@@ -2223,16 +2234,22 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if(after&&['completed','failed'].includes(after.status)){terminalTurn=after;throw Error('turn ended during queue choice');}
       if(!after||!Array.isArray(after.items)||after.status!=='interrupted'||itemRevision!==startRevision||runningTools.size||turnHasRunningTools(after)
         ||!midTurn&&(turnHasWork(after)||workStarted))throw Error('cancellation unconfirmed; no replacement launched');
-      if(PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,at:Date.now()});
+      const cancellationResult = midTurn ? 'confirmed-interrupted' : 'confirmed-interrupted-no-work';
+      cancellationConfirmed = true;
+      recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,firstWorkAt:workStartedAt,
+        waitMinutes:(Date.now()-state.since)/60000,cancellationResult});
+      if(PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,firstWorkAt:workStartedAt,cancellationResult,at:Date.now()});
       if(option.type==='park') {settleQueueChoice(ownerRow,'parked',Date.now(),option);outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});console.log('queue-choice: parked; no replacement launched');finish(0);return;}
       if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,secretaryRelay:true,
         noticeId:state.noticeId,decidedBy:'auto',text:`secretary-relay: automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
-      await autoReroute('queue-too-slow',{position:state.queue.position,waitedMin:(Date.now()-state.since)/60000},false,
+      await autoReroute('queue-too-slow',{position:state.queue.position,waitedMin:(Date.now()-state.since)/60000,cancellationResult},false,
         {option,sourceArgs,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',selectRoute:select,midTurn,resume:option.context==='same thread / resume',
           onApplied:()=>settleQueueChoice(ownerRow,'selected',Date.now(),option),
           onFailure:exitCode=>{if(readQueueDecision(ownerRow)?.status==='choosing')settleQueueChoice(ownerRow,'ended',Date.now(),null,
             {exitCode,reason:'source was cancelled but replacement dispatch failed; see reroute.json for recovery'});}});
     } catch(e) {
+      if (cancelSent && !cancellationConfirmed) recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,
+        firstWorkAt:workStartedAt,waitMinutes:(Date.now()-state.since)/60000,cancellationResult:terminalTurn?.status ?? 'unconfirmed'});
       if(terminalTurn&&!reporting) {
         handingOff=false;reporting=true;queueSince=observedQueueSince=null;
         settleQueueChoice(ownerRow,'ended');
@@ -2305,6 +2322,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     // Keep the deadline referenced: a hub that never acknowledges cancellation must not leave the wrapper hanging.
     const cancel = async () => {
       const deadline = setTimeout(() => {
+        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'timeout-unconfirmed'});
         console.error('queue-cancel-unconfirmed: cancellation timed out; check the original turn before dispatching its replacement');
         finish(7);
       }, 3000);
@@ -2333,12 +2351,15 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if (!ROUTE_ARGS) { finish(7); return; }
         const after = (await readTurns(threadId)).find((turn) => turn.id === turnId);
         if (!after || !Array.isArray(after.items) || after.status !== 'interrupted' || turnHasWork(after) || workStarted) {
+          recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
           console.error('queue-cancel-unconfirmed: turn not confirmed interrupted without progress; no replacement launched'); finish(7); return;
         }
-        if (PROF?.home) saveQueue(PROF.home, threadId, { state: 'cancelled', position: null, turnId, at: Date.now() });
+        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'confirmed-interrupted-no-work'});
+        if (PROF?.home) saveQueue(PROF.home, threadId, { state: 'cancelled', position: null, turnId, cancellationResult:'confirmed-interrupted-no-work', at: Date.now() });
         clearTimeout(deadline);
-        await autoReroute('queue-too-slow', { position: pos, waitedMin, predictedStartMin: predicted });
+        await autoReroute('queue-too-slow', { position: pos, waitedMin, predictedStartMin: predicted,cancellationResult:'confirmed-interrupted-no-work' });
       } catch {
+        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
         console.error('queue-cancel-unconfirmed: interrupt/read failed; check the original turn before dispatching its replacement'); finish(7);
       }
     };
@@ -2370,7 +2391,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       return;
     }
     const queue = { state, lastActivityAt, lastAdvanceAt, modelId: opts.model ?? threadModel(PROF?.home, threadId), position: pos, modelQuotaLowPriority: p.modelQuotaLowPriority === true, since: observedQueueSince, turnId,workStarted,
-      workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,runningTools:runningTools.size,at: t };
+      workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,firstWorkAt:workStartedAt,runningTools:runningTools.size,at: t };
     if (PROF?.home) saveQueue(PROF.home, threadId, queue);
     recordQueue?.(p, t);
     if (queueWaiting(queue)) { runningSince = null; completedItems = 0; if (checkPatience(t, pos)) return; }

@@ -1,0 +1,150 @@
+#!/usr/bin/env node
+// Frozen public quota/queue fixtures; no provider calls, login data or live writes.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createSnapshot, createTaskSpec, routePure, validatePlan } from '../lib/pipeline/index.mjs';
+import { normalizeTraeDaily } from '../lib/trae-quota-aliases.mjs';
+import { candidateAudit, queueAuditRecord } from '../lib/route-audit.mjs';
+import { queueOptions } from '../lib/queue-decision.mjs';
+import { companyCannotServeApprovalRef, companyUnavailableQueueGrant } from '../lib/pipeline/personal-fallback.mjs';
+
+const root = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'routing-fixes-1204-')));
+const now = Date.parse('2026-12-04T06:10:30Z'), min = 60000, reset = now + 12 * 60 * min;
+const sol = 'gpt-6.2-sol', oldSol = 'gpt-6.1-sol', astra = 'gpt-6.2-astra', oldAstra = 'gpt-6-astra';
+const flash = 'deepseek-v4.1-flash', old = 'gpt-5.6-sol', terra = 'gpt-5.6-terra';
+const ids = [sol, oldSol, astra, oldAstra, old, terra, flash], efforts = ['medium','high','xhigh','max'];
+const policy = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json')));
+const spec = extra => createTaskSpec({ category:'implement', impact:'service', project:'fixture', taskId:'routing-fixes', requestId:'routing-fixes', sandboxCeiling:'danger-full-access', ...extra });
+function fixture() {
+  const accounts = [['trae','trae',ids],['ttadk','ttadk',[oldSol]],['cursor','cursor',[sol]],['main','chatgpt',[sol,astra]]];
+  return { schemaVersion:'pipeline-v1',decisionAt:now,collectedFrom:now,collectedThrough:now,personalFallback:policy,
+    accounts:accounts.map(([id,kind,catalog])=>({id,kind,catalog,auth:true,transport:true,health:true,providerDenied:kind==='ttadk'||kind==='cursor',denialResetAt:reset,capabilities:{},
+      quota:catalog.map(bucketId=>({bucketId,unit:'requests',priority:'available',usage:{used:0,limit:80,remaining:80,depleted:false,resetsAt:reset}}))})),
+    models:ids.map(id=>({id,efforts,capabilities:{}})),
+    lanes:accounts.flatMap(([accountId,kind,catalog])=>catalog.map(modelId=>({id:`${accountId}:${modelId}`,accountId,modelId,
+      harness:kind==='cursor'?'cursor':'hub',efforts,mode:'priority',selectable:true,readyAt:now,position:0,drainPerMin:1,
+      queueState:'ready',loadPercent:10,loadSource:'model',capabilities:{}}))),
+    health:[],approvals:[],dependencies:[],resources:{held:false,ownedReturned:true} };
+}
+const lane=(raw,id,account='trae')=>raw.lanes.find(l=>l.accountId===account&&l.modelId===id);
+const quota=(raw,id,account='trae')=>raw.accounts.find(a=>a.id===account).quota.find(q=>q.bucketId===id);
+function exhaust(raw,id,{wait=5,load=19}={}) {
+  Object.assign(quota(raw,id),{priority:'depleted'});
+  Object.assign(quota(raw,id).usage,{used:80,remaining:0,depleted:true});
+  Object.assign(lane(raw,id),{mode:'low-priority',readyAt:null,position:wait,drainPerMin:1,queueState:'queued',loadPercent:load});
+}
+function denyCompany(raw) {
+  raw.accounts.filter(a=>['trae','ttadk','cursor'].includes(a.kind)).forEach(a=>{a.providerDenied=true;});
+}
+function run(raw,t=spec()) {
+  const snapshot=createSnapshot(raw),plan=routePure(t,snapshot);
+  if(plan.kind==='launch') assert.equal(validatePlan(plan,snapshot).ok,true);
+  return {plan,snapshot};
+}
+function pick(raw,t=spec()) { const {plan}=run(raw,t); assert.equal(plan.kind,'launch',JSON.stringify(plan.trace.candidates.filter(r=>r.candidate.effort==='high').map(r=>({account:r.candidate.accountId,model:r.candidate.modelId,codes:r.predicates.filter(p=>!p.ok).map(p=>p.reason.code)})))); return plan.primary.candidate; }
+let count=0;
+function check(name,fn) { fn();count++;console.log(`PASS ${name}`); }
+try {
+  check('all four TRAE 6.x aliases preserve separate daily pools',()=>{
+    const raw={gpt_6:{used:0,limit:58},gpt_6_1:{used:33.59205,limit:80},gpt_6_2:{used:80,limit:80},gpt_6_2_astra:{used:0,limit:58}};
+    const daily=normalizeTraeDaily(raw);
+    assert.deepEqual(Object.keys(daily).sort(),[sol,oldSol,astra,oldAstra].sort());
+    for(const [alias,id] of [['gpt_6',oldAstra],['gpt_6_1',oldSol],['gpt_6_2',sol],['gpt_6_2_astra',astra]]) {
+      const explicit={used:1,limit:58};
+      assert.equal(normalizeTraeDaily({[alias]:raw[alias],[id]:explicit})[id],explicit);
+      assert.equal(normalizeTraeDaily({[id]:explicit,[alias]:raw[alias]})[id],explicit);
+    }
+  });
+  check('exhausted queued 6.2-Sol chooses ready 6.1-Sol with 46/80 left',()=>{
+    const raw=fixture();exhaust(raw,sol);Object.assign(quota(raw,oldSol).usage,{used:33.59205,remaining:46.40795});
+    assert.equal(pick(raw).modelId,oldSol);
+    const {plan,snapshot}=run(raw);const rows=candidateAudit(plan,snapshot);
+    assert.equal(rows.find(r=>r.model===oldSol&&r.account==='trae'&&r.effort==='high').bucket,'gpt_6_1');
+    assert.equal(rows.find(r=>r.model===sol&&r.account==='trae'&&r.effort==='high').highPriority,false);
+    assert.ok(rows.every(r=>r.predicates.every(p=>['pass','exclude'].includes(p.result)&&p.code)));
+  });
+  check('ready separate old Sol pool is eligible while new Sol still has quota',()=>{
+    const raw=fixture();Object.assign(lane(raw,sol),{readyAt:null,position:5,queueState:'queued'});
+    assert.equal(pick(raw).modelId,oldSol);
+  });
+  check('hard 6.2-Astra 0/58 at 495 percent load is admitted',()=>{
+    const raw=fixture();Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});lane(raw,astra).loadPercent=495;
+    assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,astra);
+  });
+  check('hard ready old Astra pool precedes exhausted new Astra',()=>{
+    const raw=fixture();exhaust(raw,astra);
+    assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,oldAstra);
+  });
+  for(const wait of [10,11,800]) check(`TTADK ${wait}-minute start observes the company service boundary`,()=>{
+    const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id==='ttadk').providerDenied=false;
+    Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:wait,queueState:'queued'});
+    const {plan}=run(raw);assert.equal(plan.primary.candidate.accountId,wait<=10?'ttadk':'main');
+    if(wait>10)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
+  });
+  for(const fallback of [flash,old,terra]) check(`ready Cursor Sol precedes company downgrade ${fallback} and personal`,()=>{
+    const raw=fixture();denyCompany(raw);
+    const trae=raw.accounts.find(a=>a.id==='trae');trae.providerDenied=false;trae.catalog=[fallback];
+    raw.accounts.find(a=>a.id==='cursor').providerDenied=false;
+    assert.equal(pick(raw).accountId,'cursor');
+  });
+  check('environment-blocked company recovery can use authorized same-tier personal',()=>{
+    const raw=fixture();denyCompany(raw);
+    const t=spec({previousAttempts:[{id:'env',taskId:'routing-fixes',role:'primary',actualStatus:'KNOWN',actual:{accountId:'trae',modelId:sol,effort:'high'},state:'failed',failureKind:'infra',environmentBlocked:true}]});
+    const {plan}=run(raw,t);assert.equal(plan.kind,'launch');assert.equal(plan.primary.candidate.accountId,'main');assert.equal(plan.primary.candidate.modelId,sol);
+    assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
+    raw.accounts.find(a=>a.id==='trae').providerDenied=false;
+    exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});
+    assert.equal(pick(raw,t).modelId,sol,'environment failure does not escalate to company Astra');
+  });
+  check('normal Sol pools precede high-priority Astra',()=>{assert.equal(pick(fixture()).modelId,sol);});
+  check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
+    const raw=fixture();exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});
+    Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});
+    assert.equal(pick(raw).modelId,astra);
+  });
+  check('normal Astra needs priority quota and light excludes Astra',()=>{
+    const raw=fixture();exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
+    assert.equal(pick(raw).accountId,'main');
+    const light=pick(fixture(),spec({category:'lookup'}));assert.ok(![astra,oldAstra].includes(light.modelId));
+  });
+  check('separate pools never step down after a genuine newer-release quality failure',()=>{
+    const raw=fixture();exhaust(raw,sol);
+    const {plan}=run(raw,spec({previousAttempts:[{id:'quality',taskId:'routing-fixes',role:'primary',actualStatus:'KNOWN',actual:{accountId:'trae',modelId:sol,effort:'high'},state:'failed',failureKind:'quality',qualityFailure:true}]}));
+    assert.ok(plan.trace.candidates.filter(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===oldSol).every(r=>r.predicates.some(p=>p.reason?.code==='RETRY_BELOW_ACTUAL_FLOOR')));
+  });
+  check('automatic no-work personal choice starts at 10 minutes and preserves other gates',()=>{
+    const approved={approvalRef:companyCannotServeApprovalRef,personalFallback:{approvalRef:companyCannotServeApprovalRef,quotaApproved:true}};
+    assert.equal(companyUnavailableQueueGrant(approved,policy,9),false);
+    assert.equal(companyUnavailableQueueGrant(approved,policy,10),true);
+    assert.equal(companyUnavailableQueueGrant(approved,{...policy,enabled:false},11),false);
+    assert.equal(companyUnavailableQueueGrant({...approved,approvalRef:'unscoped'},policy,11),false);
+    const raw=fixture();denyCompany(raw);
+    const profiles=Object.fromEntries(raw.accounts.map(a=>[a.id,{kind:a.kind,home:tmp,hub:'ws://127.0.0.1:1'}]));
+    const row={owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',account:'trae',model:sol,effort:'high',thread:'fixture',turn:'turn',name:'routing-fixes',project:'fixture'};
+    const args=['implement','--impact','service','--project','fixture','--name',row.name,'--cwd',tmp,'--task-dir',tmp];
+    const context={task:spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name}}),snapshot:createSnapshot(raw),profiles,root,now,args};
+    const launch={defaults:{'route-args':JSON.stringify(args)}};
+    const options=(age,extra={})=>queueOptions(row,{state:'queued',since:now-age*min,position:100,drainPerMin:0,...extra},launch,now,context);
+    assert.ok(!options(9).some(o=>o.automaticDefault));
+    const personal=options(10).find(o=>o.automaticDefault);assert.equal(personal.account,'main');assert.equal(personal.approvalRef,companyCannotServeApprovalRef);
+    assert.ok(!options(11,{workStarted:true}).some(o=>o.automaticDefault));
+    context.task=spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name,signing:true}});
+    assert.ok(!options(11).some(o=>o.automaticDefault));
+  });
+  check('route CLI persists candidate reasons and numeric bucket evidence',()=>{
+    const raw=fixture();const snapshot=path.join(tmp,'snapshot.json'),log=path.join(tmp,'route.jsonl');fs.writeFileSync(snapshot,JSON.stringify(raw));
+    const result=spawnSync(process.execPath,[path.join(root,'scripts/route.mjs'),'implement','--impact','service','--name','routing-fixes','--json'],{encoding:'utf8',
+      env:{...process.env,HOME:tmp,RULES_SHARED:tmp,ROUTE_SNAPSHOT_FILE:snapshot,ROUTE_NOW:String(now),ROUTE_LOG_FILE:log,QUOTA_CACHE:path.join(tmp,'missing.json'),CODEX_ACCOUNTS:path.join(tmp,'missing-accounts.json')}});
+    assert.equal(result.status,0,result.stderr);
+    const record=JSON.parse(fs.readFileSync(log,'utf8').trim());assert.ok(record.candidates.length>0);
+    const astraRow=record.candidates.find(r=>r.account==='trae'&&r.model===astra&&r.effort==='high');
+    assert.equal(astraRow.bucket,'gpt_6_2_astra');assert.ok(astraRow.reasonCodes.includes('NORMAL_ASTRA_SOL_SERVING'));
+    const work=queueAuditRecord('worker-first-work',{now,name:'fixture',firstWorkAt:now,submittedAt:now-3*min});assert.equal(work.waitMinutes,3);
+    assert.equal(queueAuditRecord('queue-cancellation',{now,cancellationResult:'unconfirmed'}).firstWorkAt,null);
+  });
+  console.log(`PASS ${count} routing-fixes-1204 scenarios`);
+} finally {fs.rmSync(tmp,{recursive:true,force:true});}

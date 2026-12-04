@@ -1,10 +1,11 @@
 import { policyModel, newestRelease, isAstra, EFFORTS, company, companyDevice, adversarial, compare, freeze, stable, known, isReview } from './common.mjs';
-import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable } from './release-fallback.mjs';
+import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, independentReleasePool } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
 import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
+import { companyRowCanServe } from './personal-fallback.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
 // Use the existing company ladder to scope the new grant. A Flash entry in the
@@ -81,12 +82,12 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   }
   const ready=r=>!stalled(r)&&!r.estimate.capacityReset
     &&(parts(r).account.kind==='trae'?r.estimate.balance?.admission?.allowed===true:r.estimate.startDelayMin===0);
-  // A ready Cursor seat is overflow for company hubs and precedes personal quota.
-  const readyCursor = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'cursor');
-  if (readyCursor.length) {
-    const readyHubs = cohort.filter(r => r.ok && ready(r) && ['trae', 'ttadk'].includes(parts(r).account.kind));
-    if (readyHubs.length) cohort = cohort.filter(r => parts(r).account.kind !== 'cursor');
-    else if (!mandatoryClaude.length) cohort = readyCursor;
+  // A free high-priority pool precedes a depleted pool's low-priority queue,
+  // even when that depleted pool belongs to the newer release.
+  for (const rung of ['sol', 'astra']) {
+    const poolRows = cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && policyModel(r.candidate.modelId) === rung);
+    const immediatePriority = poolRows.filter(r => ready(r) && r.estimate.startDelayMin === 0 && r.estimate.balance?.admission?.highPriority === true);
+    if (immediatePriority.length) cohort = cohort.filter(r => !poolRows.includes(r) || immediatePriority.includes(r));
   }
   const priority = snapshot.personalPriority;
   if (priority?.mode === 'prefer-first') {
@@ -101,6 +102,20 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId);
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
+  // Tier filtering must happen before a lower-tier hub can displace Cursor.
+  const readyCursor = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'cursor');
+  if (readyCursor.length) {
+    const readyHubs = cohort.filter(r => r.ok && ready(r) && ['trae', 'ttadk'].includes(parts(r).account.kind)
+      && (!normalTierOverflow(task) || !belowTier(r)));
+    if (readyHubs.length) cohort = cohort.filter(r => parts(r).account.kind !== 'cursor');
+    else if (!mandatoryClaude.length) cohort = readyCursor;
+  }
+  // C-20261204-astra-normal: qualification has already established that Sol
+  // cannot serve and this TRAE Astra has high-priority quota.
+  const normalAstra = task.tier === 'normal' ? cohort.filter(r => r.ok && ready(r)
+    && parts(r).account.kind === 'trae' && isAstra(r.candidate.modelId)
+    && r.estimate.balance?.admission?.highPriority === true) : [];
+  if (normalAstra.length) cohort = normalAstra;
   const hardAstra = task.tier === 'hard' ? cohort.filter(r => r.ok && ready(r) && isAstra(r.candidate.modelId)
     && r.predicates.some(p => p.personalFallback?.astraApprovalRef && p.personalFallback.preferOverLowerCompany)) : [];
   if (hardAstra.length) cohort = hardAstra;
@@ -136,13 +151,14 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   const releaseRows = cohort.filter(r => r.ok && company(parts(r).account)
     && ['sol','astra'].includes(policyModel(r.candidate.modelId)));
   const previous = releaseRows.filter(r => previousReleaseFallback(task,snapshot,r.candidate)?.dayLimited);
-  if (previous.length) {
+  if (previous.length && !releaseRows.some(r => independentReleasePool(snapshot, r.candidate))) {
     const current = releaseRows.filter(r => r.candidate.modelId === newestRelease(known(parts(r).account.catalog) ?? [],policyModel(r.candidate.modelId))
       && !releaseUnavailable(task,snapshot,r.candidate));
     const preferred = current.length ? current : previous;
     cohort = cohort.filter(r => !company(parts(r).account) || preferred.includes(r));
   } else for (const rung of ['sol', 'astra']) {
     const rows = cohort.filter(r => r.ok && company(parts(r).account) && policyModel(r.candidate.modelId) === rung);
+    if (rows.some(r => independentReleasePool(snapshot, r.candidate))) continue;
     const current = rows.filter(r => r.candidate.modelId === newestRelease(known(parts(r).account.catalog) ?? [], rung)
       && !releaseUnavailable(task, snapshot, r.candidate));
     const previous = rows.filter(r => previousReleaseFallback(task, snapshot, r.candidate));
@@ -261,7 +277,9 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     const deviceLane=noCompany?[pref<0?preference.length:pref,
       account.kind==='chatgpt'?(rotate.length?rotationRank(c.accountId):personalOrder.get(c.accountId)??Infinity):0]:[0,0];
     const deadlineRank=account.kind==='chatgpt'?personalOrder.get(c.accountId)??Infinity:known(account.budget)?.deadline??Infinity;
-    return [...common, ...deviceLane, ...(task.tier==='light'&&!task.background?[finishTerm,pref < 0 ? preference.length : pref]:[]), ...scheduling, pref < 0 ? preference.length : pref, accountOrder, deadlineRank, c.accountId, c.laneId, EFFORTS.indexOf(c.effort), c.id];
+    const releaseRank = ['sol', 'astra'].includes(policyModel(c.modelId))
+      && c.modelId !== newestRelease(known(account.catalog) ?? [], policyModel(c.modelId)) ? 1 : 0;
+    return [...common, ...deviceLane, ...(task.tier==='light'&&!task.background?[finishTerm,pref < 0 ? preference.length : pref]:[]), ...scheduling, pref < 0 ? preference.length : pref, accountOrder, deadlineRank, c.accountId, releaseRank, c.laneId, EFFORTS.indexOf(c.effort), c.id];
   };
   const decorated = cohort.map((r) => ({ ...r, orderingTerms: terms(r) }));
   decorated.sort((a, b) => {
@@ -297,7 +315,7 @@ export function orderDispatch(task, snapshot, rows) {
     const selectedPolicyModel = c.id === selected?.id && (Object.hasOwn(traeStrongModels, c.modelId) || solFallback);
     if (!r.ok || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
       || laneTransportDemoted(snapshot, c)) return false;
-    if (account.kind === 'ttadk') return (solFallback || selectedPolicyModel) && !account.fallbackUnavailable;
+    if (account.kind === 'ttadk') return (solFallback || selectedPolicyModel) && !account.fallbackUnavailable && companyRowCanServe(snapshot, r);
     const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
     if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol || selectedPolicyModel)
       || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true) return false;

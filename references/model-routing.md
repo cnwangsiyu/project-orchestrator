@@ -17,7 +17,7 @@ the model inside a pool, quota decides the pool.
 | Claude **Haiku 5.5** | 0.05 | Cheapest Claude; beats Luna on code (TB4 33–39%, FrontierCode 46%) | Lookups, file finding, summaries, polling (as a background worker) | Anything needing judgment |
 | Claude **Fable 5.1** | 5 | Long-horizon reasoning, but at or below Opus 5.5 on most coding benchmarks for ~3x the cost; its own weekly cap (≤50% of the week, and it also counts toward the all-models week) | Only after Opus `xhigh` visibly fell short, or the longest single-thread reasoning; tell the user first | Default anything |
 | Codex **Sol 6.1** | 1 | Near Astra at ~1/5 the usage (AA index: `high` 50 at $0.59/task, `xhigh` 52 at $0.76; Opus `high` 52 at $3.46); 500K context | The coding workhorse: implementation, build/test/deploy runs, debugging, code review, log analysis | `low` effort for any coding (TB4 31%) |
-| Codex **Astra** | 5 (10x on cached input) | Frontier, +2–5 points over Sol; best on Terminal-Bench-Science (64.6%) | Hard work on a free company lane (2026-11-16 trial); escalation after Sol; a strongest-GPT second opinion; numerical or scientific work | Personal default without scoped OK; small tasks (it over-tests and asks questions) |
+| Codex **Astra** | 5 (10x on cached input) | Frontier, +2–5 points over Sol; best on Terminal-Bench-Science (64.6%) | Hard work on a qualified company lane; normal TRAE overflow under C-20261204-astra-normal; escalation after Sol; a strongest-GPT second opinion; numerical or scientific work | Personal default without scoped OK; small tasks (it over-tests and asks questions) |
 | Codex **Terra 6.1** | 0.5 | Writing and visual understanding; not a coding model (TB4 32% at `medium`) | Bulk prose drafts, translation, reading screenshots or images, writing when Claude has no spare | Coding; desktop work (Terra is not qualified for the supported TTADK/ChatGPT runtime) |
 | Codex **Luna** (`gpt-6-luna`, personal ChatGPT) | 0.05 | Extraction and classification; very weak at coding (TB4 13% at `max`) | Personal lookup/extract; image-gen starts at low because the image tool does the work (standing permission, no question) | Any code change or code reasoning |
 
@@ -48,16 +48,20 @@ after 30 seconds and contain no environment or provider configuration values.
 `quota.mjs` text/JSON and `codex-worker status` expose fresh per-account Codex
 browser runtime readiness independently of the usage cache.
 
-Each account uses its newest catalog release for the Sol and Astra policy choices.
-As observed on 2026-11-23, main and b list `gpt-6.2-sol` and `gpt-6.2-astra`;
-the catalog does not make b eligible for new personal work. TRAE offers
-`gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6-astra`; its current Sol choice is 6.2.
-The provider daily-quota name `gpt_6_2` maps to `gpt-6.2-sol`, including when
-the provider's model-to-quota mapping omits that entry. TTADK offers
-`gpt-6.1-sol` and has no Astra entry. Company-lane comparison uses the qualified
-Sol/Astra class, not identical release IDs across accounts.
-The separate 5.6-Sol fallback retains its own quota bucket and tier.
-Scoped Astra approvals and the hard-tier standing decision cover the family.
+Personal accounts use their newest qualified catalog release. Company TRAE pools
+are independent first-class candidates within the Sol/Astra tier: TRAE offers
+`gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6-astra`, plus `gpt-6.2-astra`.
+`gpt_6_2` maps to `gpt-6.2-sol`, `gpt_6_1` to `gpt-6.1-sol`,
+`gpt_6` to `gpt-6-astra`, and `gpt_6_2_astra` to `gpt-6.2-astra`, including
+when the provider omits its model-to-quota mapping. Do not hide a same-tier
+older release with its own daily bucket. Prefer startable high-priority pools
+across both releases before a depleted pool's low-priority queue, a tier downgrade,
+or personal quota. Equally available pools retain the current-release tie-break.
+TTADK offers `gpt-6.1-sol`; company comparisons use the qualified model class.
+Personal account eligibility follows the current registry, including main and b;
+historical c entries do not declare a current account. GPT-5.6-Sol has its own
+bucket and counts as a downgrade for normal/hard work, alongside Terra and Flash.
+Actual quality-failure floors and independent approval gates remain binding.
 
 On 2026-11-24 the user directed “继续推进所有遗留任务吧，不用等公司额度重置” and “以效率优先，不以节省额度优先”.
 After checking approvals, tier and actual effort floors, compare start delay plus runtime. Three confirmed, successful, attributable outcomes for the category, account, model and effort supply a median. Historic outcomes measure launch through acceptance and may include queue time. Use category/effort history or the tier heuristic when the cohort is sparse. Prefer company within three minutes of the fastest estimate. Measured starts precede unmeasured alternatives. A stalled queue has no finite start estimate.
@@ -72,37 +76,34 @@ why note. Inferred history is used only with `--failures > 0`, and only actual
 accepted/terminal launches of the same project, name and category count. Route
 decisions and planned/dry/unlaunched records never establish a retry floor.
 Explicit `--actual` applies even at zero failures. Every replacement must satisfy all actual
-floors, exclusions and confirmed-cancellation requirements. Automatic hops are
-company-only, owner-preserving, and capped at two.
+floors, exclusions and confirmed-cancellation requirements. Automatic hops preserve the owner and are capped at two. A confirmed no-work
+handoff can use an eligible personal lane under the standing quota decision when
+company cannot serve; it must pass the same launch gates as initial routing.
 
-Personal quota asks first on devices with a registered TTADK or TRAE account,
-except for the dated priority window or the standing personal Codex fallback
-approved on 2026-11-17. The fallback's
-default is `references/personal-fallback.json`; `_shared/personal-fallback.json`
-overrides it (`PERSONAL_FALLBACK_FILE` selects a fixture/alternate file). Set
-`enabled: false` to revoke it. The data records `userDecisionRef`, `since`,
-`enabled` and `queueWaitMinutes` (default **5 minutes**, user: “干脆 5 分钟就算久好了，最近 codex 余额有点多”).
-The quota gate passes when all qualified company options are exhausted, restricted
-or excluded after infrastructure failures, or the best company option is a TRAE low-priority lane with predicted
-start **over 5 minutes**, including a flat/stalled queue, and no faster company
-option exists. Company capacity available within the threshold still wins.
-Manual exclusions of healthy company accounts retain the scoped quota gate.
-UNKNOWN/stale status alone keeps the question; retained explicit exhaustion or
-restriction evidence can support fallback without freshening status or surviving
-a known quota reset. Depleted TRAE requires fresh evidence from low-priority traffic.
-The same data records `allowHardPersonalAstra`, `hardAstraDecisionRef` and the
-user's decision “特别难的任务用 astra 也不用问我，直接用吧”. Personal Astra's gate
-passes for `tier === 'hard'` only while these fallback conditions hold, and the
-plan names the hard-tier Astra standing decision; qualified ready personal Astra
-is preferred for a hard-tier fallback. Normal-tier Astra still asks;
-company capacity within the threshold still wins. Set `allowHardPersonalAstra: false`
-to revoke just the Astra permission, or `enabled: false` to revoke the whole policy.
-Personal Claude/Fable, personal max, reset redemption and explicit
-review/security classes retain their separate gates. Fallback plans explain the
-company blockers/queue wait and record
-`approvalRef: standing:personal-fallback-2026-11-17`; launch-audit accepts the
-routed seat without `--user-ok`. Replay snapshots carry their own policy data.
-User rule 2026-12-03 “个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧”: when company lanes cannot serve the task, eligible personal ChatGPT lanes use standing quota permission at the normal tier and effort; startable company lanes, including admitted TRAE queues, keep priority, and reset redemption, personal max, Fable and existing Claude approval gates remain separate.
+The standing personal Codex policy defaults to `references/personal-fallback.json`;
+`_shared/personal-fallback.json` overrides it (`PERSONAL_FALLBACK_FILE` selects an
+alternate or fixture). `enabled: false` revokes the policy. The stored
+`queueWaitMinutes` is the notice interval and historical fallback threshold;
+current admission and handoff deadlines are specified below.
+
+User rule 2026-12-03 “个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧”:
+when qualified company lanes cannot serve, eligible personal ChatGPT lanes use
+`standing:personal-when-company-cannot-serve-2026-12-03` at the ordinary tier and
+effort. Company options with an estimated start strictly above the admission
+boundary cannot serve, including TTADK. Admitted short company queues keep
+priority. Unknown/stale status alone cannot establish unavailability; explicit
+current denial, restrictions, exclusions or task incompatibility can.
+Environment recovery keeps its model/effort floor and may use the same standing
+personal fallback when every company lane cannot serve; an environment failure
+does not advance the quality ladder.
+
+The policy retains `allowHardPersonalAstra`, `hardAstraDecisionRef` and the user's
+hard-task decision “特别难的任务用 astra 也不用问我，直接用吧”. Personal Astra outside
+that hard-tier grant still requires its own decision. Personal Claude/Fable,
+personal max, reset redemption and explicit review/security classes retain their
+separate gates. Historical snapshots before 2026-12-03 retain the prior
+`standing:personal-fallback-2026-11-17` behavior. Routed fallback seats carry the
+applicable approval reference without adding an invented `--user-ok`.
 
 Without company accounts, personal ChatGPT is the default lane with standing
 permission; eligible accounts with deadlines within 48 hours rotate under the
@@ -168,27 +169,39 @@ TRAE foreground tier lists are:
 | Tier | Qualified preference |
 |---|---|
 | Light | GPT-5.6-Terra, GPT-5.5, DeepSeek-V4.1-Flash |
-| Normal | Current Sol, GPT-5.6-Sol, GPT-5.6-Terra, DeepSeek-V4.1-Flash |
-| Hard | Astra on a free company lane, then current Sol |
+| Normal | Both Sol pools; high-priority TRAE Astra when Sol cannot serve; GPT-5.6-Sol, GPT-5.6-Terra, DeepSeek-V4.1-Flash |
+| Hard | Both Astra pools, then both Sol pools |
 
 For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. A proper-tier company lane within three minutes of the fastest measured finish still wins. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
 
 Use the tier preference table to resolve equivalent qualified lanes. Admission is per TRAE model. When its existing quota evidence says high-priority quota remains, load does not exclude it; only a measured/estimated queue strictly above 10 minutes or an observed stall does. With depleted, absent or unknown high-priority evidence, apply the low-priority rule: exclude only for load strictly above 120%, queue strictly above 10 minutes, or an observed stall. Unknown priority is low priority. A queue exactly at 10 minutes or load exactly at 120% remains eligible. The route explanation records high-priority yes/no, model load, queue estimate and the applicable threshold.
 
-Trial from **2026-11-16**, revisit **2026-11-23** with hard-tier first-pass success
-and rework/fix rounds by model. Start hard tasks on company Astra when it passes
-the same priority-aware admission rule. TRAE does not normally publish Astra load,
-so high-priority units plus healthy, non-stalled queue evidence can qualify it
-without a load reading; depleted or unknown priority uses the low-priority rule.
-Recent queue-status and worker-health records retain model attribution; Sol success
-does not clear an Astra queue signal. If Astra exceeds its queue/load threshold or
-stalls, try eligible Sol on TRAE, then TTADK under the existing same-model expiry
-rule. Depletion alone does not exclude a lane. The trial
-leaves normal/light tiers, image-read, adversarial and capability rules unchanged.
+Card **C-20261204-astra-normal** (“普通任务也用”): for normal-tier work,
+TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
+when qualified Sol pools cannot serve, before GPT-5.6-Sol/Terra/Flash or personal.
+Astra remains outside light-tier work. Hard work continues Astra → Sol. Astra's
+fresh high-priority units plus healthy, non-stalled queue evidence can qualify it
+without a load reading. Recent queue and worker-health records keep model
+attribution; Sol progress does not clear an Astra stall.
 
-The 10-minute start deadline uses that same threshold. After confirmed no-work,
-cancel the queued turn, exclude its lane/model and rerun the normal ladder. Do not
-jump directly to personal; personal is selected only if it is the next eligible candidate.
+Queue timing has three distinct scopes. The enabled fallback policy issues a
+notice after **5 minutes** (or immediately when a faster eligible company lane
+is discovered). **10 minutes** is the admission boundary on every company
+provider and the initial no-work handoff deadline: a queue exactly at the
+boundary is admitted; above it the company lane cannot serve. At the deadline,
+confirm no work and no active tools, cancel and read back termination, return
+owned resources, exclude the source lane, then rerun the qualified order.
+Automatic selection may use personal only when it is genuinely next under the
+standing company-cannot-serve grant. Explicit waits, active/mid-turn work,
+signing, review gates and the two-hop limit remain protected. Legacy fallback
+policy disabled or optimistic unknown-capacity routes use a bounded patience
+calculation with a **30-minute maximum**; it never extends the enabled initial
+no-work deadline or terminates a working turn.
+
+Route audit records candidate pass/exclude codes, daily bucket names, priority,
+load and queue estimates. First-work and cancellation events record timestamps,
+cancellation readback results and each hop's observed wait, with unknown values
+kept null. Only names and numbers are recorded.
 
 Retries retain every actual model/effort floor. After Sol fails, prefer its next
 effort on a free company lane, including ungated `max`, then qualified Astra at
@@ -196,8 +209,8 @@ an effort meeting the Sol floor. After Astra fails, increase Astra effort
 (`high` → `xhigh` → `max`); Sol cannot satisfy an actual Astra floor. Exhausted
 Astra `max` cannot restart on Sol or repeat its quality step automatically.
 Personal Astra outside the hard-tier standing fallback and personal `max` still need independent scoped approvals.
-Count-only retries without actual history retain the pre-trial Sol category/effort
-assumption; the trial never invents an earlier Astra attempt from today's catalog.
+Count-only retries without actual history retain the established Sol category/effort
+assumption; the company preference never invents an earlier Astra attempt from today's catalog.
 The retained Sol preference uses known actuals for the same task and role;
 planned records and attempts from another task or role do not change it.
 
@@ -286,7 +299,7 @@ Project review defaults: `references/project-risk-profiles.json` has a `default`
 
 ## Failure and launch details (changed 2026-11-15)
 
-`--failure-kind quality|tool|infra` defaults to quality and is recorded on the route. For browser/desktop tool failures, carry `--failures` and the known `--actual` tuple: the failed channel is excluded rather than raising effort there. Browser order remains observed free TRAE → TTADK → browser-ready personal ChatGPT (ask) → Claude (ask); desktop omits TRAE/Claude. Earlier quality failures keep their floor. `--dry` uses cached observations without refresh/probes and prints the cache age.
+`--failure-kind quality|tool|infra` defaults to quality and is recorded on the route. For browser/desktop tool failures, carry `--failures` and the known `--actual` tuple: the failed channel is excluded rather than raising effort there. Browser order remains observed free TRAE → TTADK → browser-ready personal ChatGPT (ask) → Claude (ask); desktop omits TRAE/Claude. Earlier quality failures keep their floor. `--dry` acquires and refreshes the same public observations as a live route; it skips route logging and account rotation. Frozen-clock or supplied-snapshot replay remains offline.
 
 Browser routes require explicit `--browser-origins` (`--origins` alias); project `browserOrigins` merge with policy defaults and the supplied sites. Desktop scope accepts `--computer-use-apps` (`--apps` alias). These flags are preserved in worker launches and route args. Claude launches use `--trusted-cwd`, otherwise the configured project root; the prompt names the working directory. An unconfigured root keeps the supplied working directory and prints a note to verify trust or pass --trusted-cwd. Browser workers check the installed extension/host or the Playwright connect before the turn, within a few seconds; `--no-browser-preflight` skips it.
 
