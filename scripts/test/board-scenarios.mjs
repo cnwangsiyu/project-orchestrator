@@ -602,7 +602,7 @@ try {
   assert.match(page.body, /已改派 \$\{time\(rerouted\)\}/);
   assert.match(page.body, /@media\(max-width:480px\)[^{]*\{[^}]*\.row\{grid-template-columns:auto minmax\(0,1fr\)/);
   assert.match(page.body, /\.time-controls button:focus-visible/);
-  assert.match(page.body, /复制给秘书/);
+  assert.match(page.body, /复制状态查询/);
   assert.match(page.body, /每分钟共享采样 · 调度和板面共用/);
   assert.match(page.body, /申请时计算/);
   assert.match(page.body, /持有者未知/);

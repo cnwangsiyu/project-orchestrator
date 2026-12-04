@@ -9,6 +9,6 @@
   "utilisationTuningNote": "Weighted local claims have no fixed lane count. The numeric load/memory fields above interpret legacy samples only. No dynamic admission threshold tuning is approved; enforcement belongs to res, never telemetry.",
   "approvedRanges": null,
   "approvalEvidence": null,
-  "gateApprovalEvidence": "2026-11-13 secretary option A, heavy-build-contract.md Gate change",
+  "gateApprovalEvidence": "2026-11-13 option A, heavy-build-contract.md Gate change",
   "note": "Live v1.2 limit = 12 + 8 * lanes held by others, capped at 20; STALE and verified caller-owned locks do not count. Memory stays 16 GiB. Sampler persists limit/lanes_held; review uses per-sample limits and preserves authoritative rounded-boundary verdicts. This is observation policy, not a second controller; legacy output or different caller contexts require explicit comparison. Further tuning ranges remain unapproved."
 }

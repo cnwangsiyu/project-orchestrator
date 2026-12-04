@@ -31,7 +31,7 @@ if (args[0]?.endsWith('/nightly-review.mjs')) {
 }
 if (args[0]?.endsWith('/route.mjs')) {
   if (args[1] !== 'claude-tools' && scenario === 'deferred') {console.log(JSON.stringify({kind:'defer',deferred:'company accounts unavailable'}));process.exit(0);}
-  const vendor=args[1]==='claude-tools'||process.env.NIGHTLY_MODE==='claude'?'claude':'codex';
+  const vendor=process.env.NIGHTLY_MODE==='claude'?'claude':'codex';
   const account=vendor==='claude'?'claude':['personal','standing-personal'].includes(scenario)?'personal':scenario.startsWith('ttadk')?'ttadk':'trae';
   const model=vendor==='claude'?(args[1]==='claude-tools'?'sonnet':'opus'):args.includes('--exclude-model')?'second-model':scenario==='seat-shape'?'routed-model':'first-model';
   const effort=vendor==='claude'?'medium':scenario==='seat-shape'?'medium':'high';
@@ -87,7 +87,7 @@ if (scenario === 'long') {
 if (scenario !== 'no-report') {
   fs.writeFileSync(value('--out'), 'fixture final report');
   fs.writeFileSync(path.join(attempt, 'report.md'), 'fixture report ' + path.basename(attempt));
-  fs.writeFileSync(path.join(attempt, 'notify.json'), JSON.stringify({ actions: [], decisions: ['decisions', 'secretary-relay'].includes(scenario) ? [{id: 'd1', question: '是否调整?', options: [{label: '维持', description: '保留当前策略'}, {label: '调整', description: '另行评估'}], recommended: 0, default: '不回答则保持现状'}] : [] }));
+  fs.writeFileSync(path.join(attempt, 'notify.json'), JSON.stringify({ actions: [], decisions: ['decisions', 'owner-offline'].includes(scenario) ? [{id: 'd1', question: '是否调整?', options: [{label: '维持', description: '保留当前策略'}, {label: '调整', description: '另行评估'}], recommended: 0, default: '不回答则保持现状'}] : [] }));
 }
 console.log('turn completed');
 `;
@@ -106,7 +106,9 @@ if (args[0] === 'agents') {
   if (scenario === 'agents-hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); await new Promise(() => {}); }
   if (scenario === 'agents-error') { console.error('fixture session service unavailable'); process.exit(2); }
   if (scenario === 'agents-malformed') { console.log('[null]'); process.exit(0); }
-  console.log(JSON.stringify([{name: 'Routing 主对话', sessionId: 'routing-session', project: 'routing'}, {name: 'P 主对话', sessionId: 'p-session', project: 'p'}, {name: '工作秘书 mini', sessionId: scenario === 'secretary-relay' ? undefined : 'secretary-session', host: 'mini'}, ...sessions()])); process.exit(0);
+  const owner = {name: '全局规则主对话', sessionId: 'routing-session', project: 'routing'};
+  if (scenario === 'owner-offline' && !fs.existsSync(path.join(home, 'owner-online'))) delete owner.sessionId;
+  console.log(JSON.stringify([owner, {name: 'P 主对话', sessionId: 'p-session', project: 'p'}, ...sessions()])); process.exit(0);
 }
 if (scenario === 'notify-fail') process.exit(7);
 const prompt = args.includes('--fixture-brief')?fs.readFileSync(args[args.indexOf('--fixture-brief')+1],'utf8'):args.at(-1), match = /ack --file '([^']+)'/.exec(prompt);
@@ -145,7 +147,7 @@ function cleanReview() {
   return {reviews: {window: {byProject: {p: {dispatches: 10, reviews: 1, targetPct: 10, requiredReviews: 0, secondReviewers: 0, reReviews: 0, yield: {blocking: 0, known: 1, unknown: 0}}}}},
     outcomes: {coverage: {completed: 10, autoCompleted: 10}, byVendor: {}}, companyHealth: [],
     globalRules: {unrouted: [], launchMismatches: [], personalQuotaWithoutOK: [], coverage: {decisionsWithoutLaunchEvidence: 0},
-      acknowledgements: [{project: 'p', orchestrator: 'P 主对话', session: 'p-session', current: true}, {project: 'routing', orchestrator: 'Routing 主对话', session: 'routing-session', current: true}]}, workerInbox: []};
+      acknowledgements: [{project: 'p', orchestrator: 'P 主对话', session: 'p-session', current: true}, {project: 'routing', orchestrator: '全局规则主对话', session: 'routing-session', current: true}]}, workerInbox: []};
 }
 function cleanResources() {
   return {coverage: {coveragePct: 100}, utilisation: {cpu: {meanIdlePct: 50, hoursIdleAbove50WithReadyTasks: 0, hoursOverGate: 0},
@@ -163,7 +165,9 @@ function fixture(scenario, fixtureDay = day) {
   fs.writeFileSync(path.join(shared, 'log.tsv'), scenario.startsWith('imbalance') ?
     `${at(3600000)}\ttake\theavy-lane-1\tw (p/task)\tfixture\n${at(1800000)}\twaiter-start\theavy-lane-any\tw (p/task)\tpid=1\n${at(60000)}\twaiter-acquire\theavy-lane-any\tw (p/task)\tlane=heavy-lane-1\n` : '');
   fs.writeFileSync(path.join(shared, 'codex-accounts.json'), JSON.stringify({ trae: { kind: 'trae' }, ttadk: { kind: 'ttadk' }, personal: { kind: 'chatgpt' } }));
-  fs.writeFileSync(path.join(home, 'review-fixture.json'), JSON.stringify(cleanReview()));
+  const review = cleanReview();
+  if (scenario === 'owner-offline') review.globalRules.acknowledgements.pop();
+  fs.writeFileSync(path.join(home, 'review-fixture.json'), JSON.stringify(review));
   fs.writeFileSync(path.join(home, 'resource-fixture.json'), JSON.stringify(cleanResources()));
   const baseline = computeNightly({day: fixtureDay, review: cleanReview(), resources: cleanResources()});
   const previous = new Date(`${fixtureDay}T12:00:00`); previous.setDate(previous.getDate() - 1);
@@ -171,7 +175,7 @@ function fixture(scenario, fixtureDay = day) {
   fs.mkdirSync(path.join(shared, 'routing-review'), { recursive: true });
   fs.writeFileSync(path.join(shared, 'routing-review', prevDay + '.metrics.json'), JSON.stringify({unknownClasses: baseline.unknownClasses}));
   const dir = path.join(shared, 'routing-review'), run = path.join(dir, `${fixtureDay}.run`);
-  const env = { ...process.env, HOME: home, NIGHTLY_DIR: dir, NIGHTLY_DAY: fixtureDay, NIGHTLY_MODE: 'auto', NIGHTLY_PERSONAL_OK: '0', NIGHTLY_USER_OK:'',
+  const env = { ...process.env, HOME: home, ZDOTDIR: home, NIGHTLY_DIR: dir, NIGHTLY_DAY: fixtureDay, NIGHTLY_MODE: 'auto', NIGHTLY_PERSONAL_OK: '0', NIGHTLY_USER_OK:'',
     NIGHTLY_EXCLUDE: '', NIGHTLY_EXCLUDE_MODEL: '', NIGHTLY_DEADLINE: '23:59', NIGHTLY_POLL_MS: '100',
     NIGHTLY_PROBE_MS: '2000', NIGHTLY_RESULT_RETRIES: '2', NIGHTLY_LIVENESS_RETRIES: '3', NIGHTLY_RERUN: '0',
     RULES_SHARED: shared, FIXTURE_SCENARIO: scenario, FIXTURE_LIVE_PID: String(process.pid) };
@@ -180,7 +184,7 @@ function fixture(scenario, fixtureDay = day) {
   // The launchd zsh wrapper is exercised on macOS; Linux runs its Node payload
   // with the same fixture PATH rather than requiring a macOS-only shell.
   const execute = (overrides = {}, args = []) => spawnSync(process.platform === 'darwin' ? '/bin/zsh' : process.execPath,
-    [process.platform === 'darwin' ? script : script.replace(/\.sh$/, '.mjs'), ...args],
+    process.platform === 'darwin' ? ['-l', script, ...args] : [script.replace(/\.sh$/, '.mjs'), ...args],
     { env: { ...env, PATH: `${bin}:/usr/local/bin:/usr/bin:/bin`, ...overrides }, encoding: 'utf8', timeout: 30000 });
   return { home, dir, run, env, execute, status: () => json(path.join(run, 'status.json')),
     calls: () => fs.readFileSync(path.join(home, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse),
@@ -235,18 +239,36 @@ try {
 
   const decisions = fixture('decisions'); assert.equal(decisions.execute().status, 0);
   const delivered = fs.readFileSync(path.join(decisions.home, '.claude/orchestrator/_shared/worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  const secretary = delivered.filter(e => e.owner === 'secretary-session'); assert.equal(secretary.length, 1);
-  assert.match(secretary[0].text, /维持（推荐）[\s\S]*调整[\s\S]*不回答则保持现状/);
-  console.log('PASS one decision message to mini secretary with options, recommendation and explicit default');
-  const relay = fixture('secretary-relay'); const relayResult = relay.execute();
-  assert.equal(relayResult.status, 0, relayResult.stdout + relayResult.stderr);
-  const relayRoutes = relay.calls().filter(a => a[1] === 'claude-tools');
-  assert.equal(relayRoutes.length, 1); assert.match(relayRoutes[0][relayRoutes[0].indexOf('--name') + 1], /secretary/);
-  assert.equal(json(path.join(relay.run, 'attempt-1/delivery.json')).sent.find(r => r.recipient === '工作秘书 mini').delivery, 'secretary-relay');
-  const relayPrompt = fs.readFileSync(path.join(relay.run, 'attempt-1', 'launch-routing-nightly-review-' + day + '-secretary-1/brief.md'), 'utf8');
-  assert.match(relayPrompt, /Only relay[\s\S]*不回答则保持现状/);
-  assert.doesNotMatch(relayPrompt, /Finish the nightly|AskUserQuestion|PushNotification/);
-  console.log('PASS missing secretary session uses one minimal relay, with no ordinary finisher or cards');
+  const ownerDecisions = delivered.filter(e => e.owner === 'routing-session'); assert.equal(ownerDecisions.length, 1);
+  assert.match(ownerDecisions[0].text, /全局规则主对话[\s\S]*维持（推荐）[\s\S]*调整[\s\S]*不回答则保持现状/);
+  assert.equal(decisions.calls().filter(a => a[0]?.endsWith('/route.mjs')).length, 1);
+  console.log('PASS main launchd entrypoint sends one rules-owner decision bundle without any relay');
+
+  const offline = fixture('owner-offline'); const blocked = offline.execute();
+  assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+  assert.equal(offline.status().state, 'blocked');
+  const receipt = () => json(path.join(offline.run, 'attempt-1/delivery.json'));
+  assert.equal(receipt().unresolved[0].recipient, '全局规则主对话');
+  const findingEventId = receipt().sent.find(e => e.recipient === 'P 主对话').eventId;
+  fs.writeFileSync(path.join(offline.home, 'owner-online'), '');
+  assert.equal(offline.execute().status, 0);
+  assert.equal(receipt().sent.find(e => e.recipient === 'P 主对话').eventId, findingEventId);
+  assert.equal(offline.count('start-count'), 1);
+  assert.equal(offline.calls().filter(a => a[0]?.endsWith('/route.mjs')).length, 1);
+  console.log('PASS unresolved rules owner retains receipt and retries only inbox delivery when identity returns');
+
+  const deadline = fixture('deadline');
+  const deadlineRun = () => deadline.execute({ NIGHTLY_DEADLINE: '00:00' }, ['--deadline-check']);
+  const deadlineResult = deadlineRun(); assert.equal(deadlineResult.status, 0, deadlineResult.stdout + deadlineResult.stderr);
+  const deadlineReceipt = json(path.join(deadline.run, 'deadline-status.json'));
+  assert.equal(deadlineReceipt.sent[0].owner, 'routing-session');
+  assert.equal(deadlineReceipt.sent[0].delivery, 'inbox');
+  assert.equal(deadlineRun().status, 0);
+  const deadlineEvents = fs.readFileSync(path.join(deadline.home, '.claude/orchestrator/_shared/worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(deadlineEvents.length, 1);
+  assert.equal(deadlineEvents[0].id, deadlineReceipt.sent[0].eventId);
+  assert.equal(deadline.count('start-count'), 0);
+  console.log('PASS deadline launchd entrypoint publishes a single owner status without launching a worker');
 
 
   const monday = fixture('no-findings', '2026-11-16'); assert.equal(monday.execute().status, 0);

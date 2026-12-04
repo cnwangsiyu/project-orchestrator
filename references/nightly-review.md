@@ -23,9 +23,8 @@ ends with the script table and no messages. No scheduler, launchd or settings ch
    edit policy/source, commit, push, clean up, sign packages, message sessions, or ask user cards.
 4. **Publish and deliver:** the launcher combines the script table/findings with the model analysis in
    `routing-review/<date>.md`. It queues each orchestrator's own items in the worker-event inbox. All user
-   decisions are one nightly message to the mini secretary, who raises the cards. No ordinary Claude finisher
-   runs. Only when the secretary's exact name is known but its session ID is unavailable, a minimal routed
-   `claude-tools` relay sends that one decision message to the secretary and records a receipt.
+   decisions go directly to the global-rules owner's worker-event inbox as one nightly bundle. The owner
+   raises the cards directly with the user. No finisher or relay worker runs.
 
 `NIGHTLY_MODE=auto` follows these stages. `dry` uses a read-only worker only if findings/Monday require it,
 then publishes its final text without delivery. `plan` prints a dry route and the conditional workflow without
@@ -119,7 +118,7 @@ For a Monday `weekly-full-review` action, supply `project` matching the recipien
 weekly evidence path (optionally followed by `#field`).
 Decisions have 2–4 options, a valid recommendation index and one explicit default: `不回答则保持现状`, or
 `不回答则 <明确日期时间和时区> 起按推荐项执行`. A deadline does not authorize actions requiring a separate explicit
-approval. The secretary handles cards, responses and later follow-up; the nightly launcher never waits for answers.
+approval. The global-rules owner handles cards, responses and follow-up; the nightly launcher never waits for answers.
 
 ## Delivery and identity
 
@@ -132,12 +131,12 @@ message explicitly instructs the recipient to read it, including every option/de
 
 Recipients use the existing union of ledger/rules acknowledgement names, local named sessions and
 `_shared/orchestrators.txt` (one exact name per line, `#` comments). Session IDs come from hook acknowledgements or
-local public session metadata; a job ID or a name is not substituted for a session ID. Resolve the mini secretary
-by its exact roster/session name (prefer the unique mini entry); ambiguous/missing identity is BLOCKED. Offline or
-remote orchestrators without a usable inbox identity are recorded unresolved for the owner; never guess a target.
+local public session metadata; a job ID or a name is not substituted for a session ID. Resolve the global-rules
+owner by its exact title (`全局规则主对话`) or routing project metadata, as for deadline/failure notices.
+Offline or remote orchestrators without a usable inbox identity are recorded unresolved; never guess a target.
 
 There is one compact findings message per affected orchestrator, containing only its items. Unattributed/global
-items go to the routing/global-rules owner. There is one decision bundle per night to the secretary. Retained event
+items and the single nightly decision bundle go to the routing/global-rules owner. Retained event
 run IDs deduplicate replays after a receipt-write interruption. A receipt records **queued in inbox, recipient
 confirmation unknown**. It does not acknowledge the recipient's event or claim acceptance. A delivery-only retry
 reuses the analysis and event IDs, and does not start another review worker.

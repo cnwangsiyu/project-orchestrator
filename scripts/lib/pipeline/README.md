@@ -33,7 +33,7 @@ TTADK, personal ChatGPT Astra, Fable and reset redemption keep their separate de
 proposals contain no executable commands; gated second reviewers do not stop
 an eligible company primary, and remain required before acceptance.
 On devices without company accounts, personal ChatGPT is the normal lane with
-standing permission. A provider denial removes the affected account. Rank main and b by remaining weekly percentage per hour until reset. Known weekly readings precede unknown, with main first on ties. The secretary handles reset cards after provider denial under the standing approval of 2026-11-24.
+standing permission. A provider denial removes the affected account. Rank main and b by remaining weekly percentage per hour until reset. Known weekly readings precede unknown, with main first on ties. The owning orchestrator raises any reset card directly with the user under the standing approval of 2026-11-24.
 
 The by-quota exclusive window covers all configured personal accounts. Compare qualified lanes by expected finish, with a three-minute company tie band. Measured starts take precedence over unknown starts. Confirm an infrastructure interruption before rerouting the original task.
 The window stays active across card resets until its explicit expiry or revocation.

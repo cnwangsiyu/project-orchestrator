@@ -190,7 +190,7 @@ function taskNode(task) {
     const title = el('b'), desc = el('span'), state = el('span'), meta = el('span', 'meta');
     const summary = el('summary', 'row', dot, el('span', 't', title, desc), state, meta);
     const dl = el('dl');
-    const copy = el('button', 'copy', '复制给秘书'); copy.type = 'button';
+    const copy = el('button', 'copy', '复制状态查询'); copy.type = 'button';
     const details = el('details', '', summary, el('div', 'detail', dl, copy));
     row = { details, dot, title, desc, state, meta, dl, copy };
     copy.addEventListener('click', async () => {

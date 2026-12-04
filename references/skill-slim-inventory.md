@@ -46,7 +46,7 @@ duplicate payload. Safety and user decisions remain independently mapped below.
 | 661–694 | Build/cache/device scope and acceptance | Keep boundary decisions; move exact cache flags/paths | SKILL.md safety; resources.md#build-and-cache-execution; global-rules.md |
 | 695–705 | Shared resource authority/priorities | Keep judgment; move command formats | SKILL.md #shared-resources; res-contract.md; resources.md |
 | 706–729 | Conflict integration/merge/user changes | Keep | SKILL.md integration/safety; worker-operations.md#workspaces |
-| 730–748 | Permission planning and communication | Keep; align cards with secretary/direct-no-group distinction | SKILL.md safety/integration; global-rules.md |
+| 730–748 | Permission planning and communication | Keep; each owner raises cards directly, not through group chat | SKILL.md safety/integration; global-rules.md |
 | 749–770 | Tools/Claude launch/injection/audit | Move; replace exact launch construction with printed executable output | worker-operations.md#identity-launch-and-follow; rules-enforcement.md; worker-operations.md (TaskSpec/route --table) |
 | 771–781 | Settings and prepared workspace | Move; keep settings non-mutation boundary | worker-operations.md#orchestrator-models/#workspaces |
 | 782–810 | Res commands/notes and git worktrees | Move; discard obsolete policy-force/session-only reclaim advice | res-contract.md; resources.md; worker-operations.md#workspaces; SKILL.md safety |
@@ -64,7 +64,7 @@ destination. Generic mentions such as “ask the user” are safety/authorizatio
 | 4 | Turn the current conversation into the orchestrator ("主对话") for one project: the user only | SKILL.md introduction |
 | 41 | **Judge from first principles, with the whole picture** (user, 2026-11-10: "我给所有主对话都用的是最强模型， | SKILL.md orchestrator behaviour; worker-operations.md#orchestrator-models |
 | 42 | 我希望他们具有敏锐的判断力，也知道最全的 context，遇到问题多从第一性原理来思考问题并及时提出更根本的解法，别只陷在细节里出不来"). | SKILL.md orchestrator behaviour; worker-operations.md#orchestrator-models |
-| 73 | User, 2026-11-13: the routing/global-rules orchestrator owns global policy here (「都交给他来负责，让他统一管理」); the secretary only relays, keeps ledgers and asks decision cards, never owns or changes policy. | SKILL.md policy ownership; global-rules.md; rules-enforcement.md |
+| 73 | User, 2026-11-13: the routing/global-rules orchestrator owns global policy here (「都交给他来负责，让他统一管理」). | SKILL.md policy ownership; global-rules.md; rules-enforcement.md |
 | 80 | - **TRAE:** [account rules](references/codex-workers.md#trae-cli-as-the-second-company-account-user-2026-11-08) separate restrictions from concurrency/quota, never reduce concurrency for queues, enforce only QPM/TPM limits for LLM use (no total-cost caps), and name the concrete worker model in reports. | SKILL.md routing/quota; codex-workers.md TRAE account rules |
 | 83 | - **Orchestrator models:** [account/model health](references/nightly-review.md#account-and-model-health) records persistent `jobs/&lt;id&gt;/state.json` `respawnFlags`, VAK/routing on Fable, Webview/Lynx on Opus since 2026-11-11, and a user check on/after 2026-11-17 09:00 PST. | SKILL.md all-opus rule; worker-operations.md Orchestrator models (old assignments/check superseded) |
 | 108 | &lt;a id="judge-not-labour"&gt;&lt;/a&gt;**Protect the orchestrator's context: judge, don't labour** (user, 2026-11-05; repeated 2026-11-11 and reaffirmed 2026-11-13: "主对话别自己去干活，只做判断，活让 worker 去干"; the nightly review now also counts source edits — Edit/Write or shell writes in a code checkout — and test/build runs by the orchestrator itself). This session is the | SKILL.md orchestrator behaviour; worker-operations.md |
@@ -107,7 +107,7 @@ destination. Generic mentions such as “ask the user” are safety/authorizatio
 | 568 | Its rules, from goals the user set on 2026-11-03: | SKILL.md routing/quota; model-evidence.md Quota policy |
 | 596 | no worker space caps (user, 2026-11-13). Auto-clean only self-made build clones/templates/caches, and only when the | SKILL.md project state; worker-operations.md#workspaces; resources.md#review-and-retention |
 | 600 | &lt;a id="build-discipline"&gt;&lt;/a&gt;**Build and device environment discipline** (user-approved; heavy-build lock live 2026-11-13, | SKILL.md #build-discipline; resources.md#heavy-lock-contract; res-contract.md (installed state authoritative) |
-| 622 | metrics return 1, no acquisition). User-approved entry load (2026-11-13, secretary option A): | res-contract.md; resources.md#build-and-cache-execution; resources.md wrapper flags / res take-build --help; global-rules.md Worker Rules |
+| 622 | metrics return 1, no acquisition). User-approved entry load (2026-11-13, option A): | res-contract.md; resources.md#build-and-cache-execution; resources.md wrapper flags / res take-build --help; global-rules.md Worker Rules |
 | 681 | stays ambiguous without task evidence. Send each project its cases; tune only within evidenced, dated user-approved | SKILL.md safety; resources.md#build-and-cache-execution; global-rules.md |
 | 702 | and wait; never use a held resource. Schedule devices **short/urgent first, long/low-priority later** (user, 2026-11-13); | SKILL.md #shared-resources; res-contract.md; resources.md |
 | 717 | pre-approved merging verified task branches into branches the ledger marks as project-owned: have | SKILL.md integration/safety; worker-operations.md#workspaces |
@@ -121,7 +121,7 @@ Count: **55 original attribution/quotation lines**.
 
 New approved rules: 2026-11-16 reading delegation lives in SKILL.md Orchestrator behaviour and
 one digest Orchestrator Rules line; all main conversations use opus with routed Astra/Fable
-reasoning in both files and worker-operations.md; secretary cards/status-from-tools in both files.
+reasoning in both files and worker-operations.md; direct owner cards and status from tools in both files.
 Older “strongest main model”, Fable assignments and planned Fable restoration are explicitly
 superseded, with historical details retained in worker-operations.md#orchestrator-models.
 
@@ -131,7 +131,7 @@ superseded, with historical details retained in worker-operations.md#orchestrato
 |---|---|---|
 | 26–31, 130–151, 811–840 | Tracked/background launches, notification rather than foreground wait; reattach/re-arm, no duplicate worker | SKILL.md behaviour; worker-operations.md; worker-inbox.md (45 s debounce, deferred info/progress, waking risk/scope/ask) |
 | 59–70, 167–177 | Reconcile one project owner/ledger; idle hints are advisory, no bypass/automatic dispatch | SKILL.md project state; resources.md Live Idle Hints; worker-operations.md |
-| 73–87, 551–556 | Rules/global res owned by global-rules, secretary relay only; owner-controlled installation/rollout, unresolved recipients | SKILL.md integration; global-rules.md; rules-enforcement.md; nightly-review.md unchanged |
+| 73–87, 551–556 | Rules/global res owned by global-rules; owner-controlled installation/rollout, unresolved recipients | SKILL.md integration; global-rules.md; rules-enforcement.md; nightly-review.md |
 | 108–165 | Main judges/delegates execution and bulky reads; parallel independent tasks, coupled work together; no worker subagents/model switches | SKILL.md behaviour; global-rules.md |
 | 178–217, 859 | Self-contained scope/git/access/acceptance/checklist; NOT-READY blocks dispatch; avoid overwriting --out deliverable | SKILL.md briefs; worker-operations.md; worker-inbox.md |
 | 218–225, 726–728 | Never touch out-of-scope/user uncommitted files; byte-for-byte restore/report accidents, stage own files, no broad add/stash/reset | SKILL.md project state/safety/integration; global-rules.md Worker Rules (verbatim restoration) |
@@ -141,7 +141,7 @@ superseded, with historical details retained in worker-operations.md#orchestrato
 | 239–242, 416–425, 528 | No internal/private source/logs in public searches; TTADK search via local proxy | SKILL.md credentials; global-rules.md Worker Rules; codex-workers.md TTADK |
 | 243–264 | Only existing manifest/hash own-test packages and dated allowlisted identities; H6, DH59R4RNRY/3JVMQQBHUR/2027-09, repo debug keystore; owner registry, workers read-only | SKILL.md own-test signing; global-rules.md; codex-workers.md; rules-enforcement.md |
 | 249–256, 261–264, 742–743 | New identity/entry BLOCKED/new card; designated stdin/FD secret input only, no argv/env/log, no production/other-keychain signing; receipts, masked scans and re-lock | SKILL.md own-test signing; global-rules.md Worker Rules full text; rules-enforcement.md |
-| 257–275, 455–457, 530–535, 730–743 | Exact signed-in origins/browser/apps/tools preflight; public/local headless is not console access; tools/access missing BLOCKED; no permission laundering/worker action handoff to user | SKILL.md safety; codex-workers.md browser/preflight; global-rules.md; secretary cards rule |
+| 257–275, 455–457, 530–535, 730–743 | Exact signed-in origins/browser/apps/tools preflight; public/local headless is not console access; tools/access missing BLOCKED; no permission laundering/worker action handoff to user | SKILL.md safety; codex-workers.md browser/preflight; global-rules.md direct owner cards rule |
 | 276–282 | Final artifact/server/session/build/core/runtime/loader/CI/permissions qualify Done; provider fakes only, device run finishes | SKILL.md #done-on-target |
 | 283–286 | Flag ON/OFF from clean isolated state on final package; never wipe user data; missing proof NOT-READY | SKILL.md #feature-flags-before-merge; review-rubric.md |
 | 287–290, 859 | Baseline/control/threshold/window/rollback/restoration fixed before deploy; unexpected evidence needs stronger judgment; exact continuation checklist | SKILL.md #deploy-release-briefs; injected deploy/build checklist |
@@ -176,7 +176,7 @@ superseded, with historical details retained in worker-operations.md#orchestrato
 - Hook-delivered changes/seen-version acknowledgement: rules-enforcement.md, no manual rules-ack.
 - Automatic provisional outcomes/reviewer markers: scripts/lib/worker-outcome.mjs; rubric/manual instructions corrected.
 - Inbox: info/progress deferred, risk/scope/ask wake, watch default 45 seconds.
-- Current all-opus/strong-worker/secretary rules: approved brief, reflected in SKILL.md and digest; no session-settings mutation here.
+- Current all-opus/strong-worker/direct owner rules: approved brief, reflected in SKILL.md and digest; no session-settings mutation here.
 - Stale resource wording “slot then blocking lane” corrected to atomic pair; env=test alone never establishes remote execution.
 - Digest remains version 2026-11-16.4 and 60 lines. Worker Rules payload is untouched.
 - Help verification found route/codex-worker/outcome/heavy-build have no --help implementation; use

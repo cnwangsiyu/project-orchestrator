@@ -19,7 +19,7 @@ Company remote build services count as company CI.
   the user's working tree, never unpushed commits.
 - Tool-managed CLI auth only. No logins, no `kinit`, no copying credentials from the mini to the remote machine.
   If a dependency source on the remote side asks for credentials it does not have, stop and report.
-- Stop and ask through the secretary on any payment, quota request, account or permission application, approval
+- Stop and ask the owning orchestrator to raise a user card on any payment, quota request, account or permission application, approval
   ticket, or terms. `airb init` (AirBuild) is such a step: it applies for a workspace and uploads the local SSH key.
 - Signing, device installs and device tests stay on the mini.
 - Deleting old remote checkouts or backups is a separate user decision.

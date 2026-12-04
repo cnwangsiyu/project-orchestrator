@@ -1869,7 +1869,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     recordPersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main', error: turn.error, thread: threadId, turn: turn.id,
       observation: denialObservation });
     personalDenied = !!activePersonalProviderDenial({ shared: rulesShared(), account: account ?? 'main', observation: denialObservation });
-    const message = `${account ?? 'main'} provider usageLimitExceeded denial. Route new work to an eligible account. The secretary handles reset cards under the standing approval of 2026-11-24.`;
+    const message = `${account ?? 'main'} provider usageLimitExceeded denial. Route new work to an eligible account. The owning orchestrator raises any reset card directly with the user under the standing approval of 2026-11-24.`;
     if (personalDenied) console.log(message);
     if (personalDenied && tracker?.owner) appendWorkerAlert({ ...tracker.metadata(), thread: threadId, turn: turn.id,
       event: 'message', kind: 'risk', severity: 'risk', wake: true, text: message }, `${account ?? 'main'}-provider-denial:${threadId}:${turn.id}`);
@@ -2243,8 +2243,8 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         waitMinutes:(Date.now()-state.since)/60000,cancellationResult});
       if(PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,firstWorkAt:firstWorkObservedAt,cancellationResult,at:Date.now()});
       if(option.type==='park') {settleQueueChoice(ownerRow,'parked',Date.now(),option);outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});console.log('queue-choice: parked; no replacement launched');finish(0);return;}
-      if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,secretaryRelay:true,
-        noticeId:state.noticeId,decidedBy:'auto',text:`secretary-relay: automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
+      if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
+        noticeId:state.noticeId,decidedBy:'auto',text:`Automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
       await autoReroute('queue-too-slow',{position:state.queue.position,waitedMin:(Date.now()-state.since)/60000,cancellationResult},false,
         {option,sourceArgs,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',selectRoute:select,midTurn,resume:option.context==='same thread / resume',
           onApplied:()=>settleQueueChoice(ownerRow,'selected',Date.now(),option),

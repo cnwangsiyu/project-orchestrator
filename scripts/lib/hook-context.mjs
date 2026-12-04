@@ -56,18 +56,22 @@ export const registeredWorker = async (sessionId, shared = rulesShared()) => {
   return false;
 };
 
+export const retiredOrchestratorTitle = title =>
+  typeof title === 'string' && /^(?:工作秘书|秘书|secretary)(?:主对话)?(?:$|[\s（(])/i.test(title.trim());
+
 export const orchestratorRoster = async (shared = rulesShared()) =>
   new Set((await readSmall(path.join(shared, 'orchestrators.txt'))).split('\n')
-    .map(line => line.trim()).filter(line => line && !line.startsWith('#')));
+    .map(line => line.trim()).filter(line => line && !line.startsWith('#') && !retiredOrchestratorTitle(line)));
 
 export const orchestratorTitle = (title, roster) =>
-  typeof title === 'string' && (/主对话$/.test(title.trim()) || roster?.has(title.trim()));
+  typeof title === 'string' && !retiredOrchestratorTitle(title) && (/主对话$/.test(title.trim()) || roster?.has(title.trim()));
 
 export const orchestrator = async (input, seen) => {
+  const title = input.session_title ?? input.session_name ?? input.title ?? input.name;
+  if (retiredOrchestratorTitle(title ?? seen[input.session_id]?.title)) return false;
   // Explicit worker metadata wins over a shared skill cwd, transcript marker or cached recognition.
   if (input.agent_id || process.env.CODEX_WORKER_THREAD === input.session_id || await registeredWorker(input.session_id)) return false;
   if (seen[input.session_id]?.orchestrator) return true;
-  const title = input.session_title ?? input.session_name ?? input.title ?? input.name;
   if (orchestratorTitle(title)) return true;
   if (typeof input.cwd === 'string' && path.resolve(input.cwd) === SKILL_ROOT) return true;
   return orchestratorTitle(title, await orchestratorRoster()) || await transcriptHint(input.transcript_path);

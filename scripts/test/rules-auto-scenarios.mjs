@@ -152,12 +152,17 @@ fs.writeFile=(file,...args)=>String(file).includes('rules-seen.json.')
   fs.writeFileSync(path.join(project, 'ledger.md'), `Orchestrator session: combined 主对话\nrules-ack ${v1}\n`);
   const legacy = path.join(ledgerRoot, 'legacy'); fs.mkdirSync(legacy);
   fs.writeFileSync(path.join(legacy, 'ledger.md'), `- **Orchestrator session**: "Legacy 主对话"\n- **rules-ack**: \`${v2}\`\n`);
-  fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# roster\ncombined 主对话\nRemote 主对话\n');
+  const retired = path.join(ledgerRoot, 'former-owner'); fs.mkdirSync(retired);
+  fs.writeFileSync(path.join(retired, 'ledger.md'), 'Orchestrator session: 工作秘书主对话\n');
+  const seenPath = path.join(shared, 'rules-seen.json');
+  fs.writeFileSync(seenPath, JSON.stringify({...seen(), 'retired-session': {...seen().combined, title: 'secretary mini'}}));
+  fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# roster\ncombined 主对话\nRemote 主对话\n工作秘书 mini\n');
   const list = spawnSync(process.execPath, [path.join(scripts, 'rules-worker-digest.mjs'), '--acks'], { env, encoding: 'utf8' });
   assert.equal(list.status, 0); assert.match(list.stdout, /session\thost\tproject\/title\tversion seen\tseen at/);
   assert.match(list.stdout, /combined\t.*fixture.*2026-11-16.11\t\d{4}-.*\thook/);
   assert.match(list.stdout, /Legacy 主对话.*2026-11-16.10.*UNKNOWN.*ledger/);
   assert.match(list.stdout, /Remote 主对话.*UNKNOWN.*roster/);
+  assert.doesNotMatch(list.stdout, /secretary|秘书|retired-session|former-owner/i);
   const audit = auditGlobalRules({ records: [], version: v3, since: 0, ledgerRoot, shared });
   const automatic = audit.acknowledgements.find((ack) => ack.session === 'combined');
   assert.equal(automatic.source, 'hook'); assert.equal(automatic.version, v3); assert.equal(automatic.current, true);

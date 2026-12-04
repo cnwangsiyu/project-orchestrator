@@ -10,8 +10,7 @@ case "$MODE" in
     result=0
     /bin/bash "$TASK_DIR/inventory.sh" "$@" || result=$?
     cat >&2 <<'TEXT'
-DRY: would coordinate with every name in ~/.claude/orchestrator/_shared/orchestrators.txt
-(excluding Orchestrator 主对话), using:
+DRY: would coordinate with every project recipient in the inventory's orchestrators list, using:
 「夜间 mini 健康清理候选如下（PID、启动时间、父子树、CPU/RSS、保护理由）。claim anything you still need?
 请在 20 分钟内逐项回复 claim 或 release；没有回复、离线或含糊回复会视为 claim。
 Chrome 若放行，结束 GUI 树后会立即重启并核验 Native Host。headless 测试树单独判断。」

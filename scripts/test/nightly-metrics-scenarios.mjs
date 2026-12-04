@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { computeNightly, resourceLogMetrics, thresholds, metricTable, nightlyBrief } from '../lib/nightly-metrics.mjs';
-import { nightlyRecipients, secretaryRecipient, deliveryPlan, decisionMessage, deliverNightly } from '../lib/nightly-delivery.mjs';
-import { appendEvent, readEvents, inbox, eventLine } from '../lib/worker-events.mjs';
+import { nightlyRecipients, rulesOwner, deliveryPlan, decisionMessage, deliverNightly } from '../lib/nightly-delivery.mjs';
+import { readEvents, inbox, eventLine } from '../lib/worker-events.mjs';
 
 const now = Date.parse('2026-11-17T12:00:00Z');
 const review = {
@@ -63,7 +63,7 @@ const crowded = {...computed, metrics: Array.from({length: 100}, (_, i) => ({id:
 assert.equal(metricTable(crowded).split('\n').length, 40);
 console.log('PASS new UNKNOWN classes trigger once, Monday exception, table always <=40 lines');
 
-const recipients = nightlyRecipients(review, [{name: '工作秘书 mini', sessionId: 'secretary-session', host: 'mini'}], 'Remote 主对话\n# comment');
+const recipients = nightlyRecipients(review, [], 'Remote 主对话\n# comment');
 const historyLog = fs.readFileSync(new URL('./fixtures/nightly-resource-log.tsv', import.meta.url), 'utf8');
 const history = resourceLogMetrics(historyLog, registry, now);
 const migratedRegistry = registry + 'heavy-build\tslot\topen\t-\tMain dynamic-local\n';
@@ -108,11 +108,14 @@ const abandonedWait = '2026-11-16T12:00:00Z\twaiter-start\theavy-lane-any\tw (ro
 assert.equal(resourceLogMetrics(abandonedWait, registry, now).queues['heavy-lane-any'].p90Minutes, 2);
 assert.equal(resourceLogMetrics(historyLog, registry + 'devbox-cn-5\tremote\topen\t-\tfixture\n', now).devboxHeavyPool.occupancyPct, 5);
 console.log('PASS resource log replay: crossing/open holds, repeated waits/rejoin, dynamic pool, strict imbalance thresholds and script-only owned delivery');
-const refreshed = nightlyRecipients(review, [{name: 'Video 主对话', sessionId: 'new-video-session'},
-  {name: '工作秘书 mini', sessionId: 'secretary-session'}, {name: 'routing-nightly-secretary-relay', sessionId: 'relay-worker'}]);
+const withLegacyAck = structuredClone(review);
+withLegacyAck.globalRules.acknowledgements.unshift({project: 'routing', orchestrator: '工作秘书 mini', session: 'retired-session'});
+const refreshed = nightlyRecipients(withLegacyAck, [{name: 'Video 主对话', sessionId: 'new-video-session'},
+  {name: '工作秘书主对话', sessionId: 'retired-agent'}, {name: 'routing-nightly-worker', sessionId: 'review-worker'}], 'secretary\nRemote 主对话');
 assert.equal(refreshed.find(r => r.project === 'video-agent').owner, 'new-video-session');
-assert.equal(secretaryRecipient(refreshed).owner, 'secretary-session');
-assert.ok(!refreshed.some(r => r.owner === 'relay-worker'));
+assert.equal(rulesOwner(refreshed).owner, 'routing-session');
+assert.deepEqual(refreshed.map(r => r.name), ['Video 主对话', '全局规则主对话', 'Remote 主对话']);
+assert.equal(rulesOwner([{project: 'routing', owner: 'routing-alias'}]).owner, 'routing-alias');
 const r = structuredClone(review); r.globalRules.unrouted = [{project: 'video-agent', name: 'v1'}, {project: 'routing', name: 'r1'}, {project: 'video-agent', name: 'v2'}, {project: 'routing', name: 'r2'}];
 const result = computeNightly({...base, review: r});
 const decision = {id: 'd1', question: '是否调整?', options: [{label: '保持', description: '沿用当前策略'}, {label: '调整', description: '另行评估'}], recommended: 0, default: '不回答则保持现状'};
@@ -121,13 +124,15 @@ assert.equal(plan.messages.length, 3);
 assert.match(plan.messages.find(m => m.owner === 'video-session').text, /v1, v2/);
 assert.doesNotMatch(plan.messages.find(m => m.owner === 'video-session').text, /r1|r2/);
 assert.match(plan.messages.find(m => m.owner === 'routing-session').text, /r1, r2/);
-assert.match(plan.messages.find(m => m.secretary).text, /保持（推荐）[\s\S]*不回答则保持现状/);
+const decisionBundle = plan.messages.find(m => m.type === 'decisions');
+assert.equal(decisionBundle.owner, 'routing-session');
+assert.match(decisionBundle.text, /全局规则主对话[\s\S]*保持（推荐）[\s\S]*不回答则保持现状/);
 assert.throws(() => decisionMessage(base.day, [{...decision, default: ''}], '/report'), /explicit default/);
 assert.throws(() => deliveryPlan(result, {actions: [{orchestrator: 'Video 主对话', findingIds: ['made-up'], text: 'act'}]}, recipients, '/report'), /owned/);
 const weeklyResult = computeNightly({...base, day: '2026-11-16'});
 const weeklyPlan = deliveryPlan(weeklyResult, {actions: [{orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'video-agent', evidence: ['/fixtures/week.json#video-agent'], text: 'own weekly proposal'}]}, recipients, '/report');
 assert.equal(weeklyPlan.messages.length, 1); assert.equal(weeklyPlan.messages[0].owner, 'video-session');
-console.log('PASS recipient isolation, one secretary decision bundle, validated defaults and model action scope');
+console.log('PASS recipient isolation, one direct rules-owner decision bundle, validated defaults and model action scope');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-delivery-'));
 const saved = process.env.RULES_SHARED; process.env.RULES_SHARED = tmp;
@@ -137,20 +142,20 @@ try {
   receipt = await deliverNightly(plan, {day: base.day, outFile: path.join(tmp, 'outbox.json')});
   assert.equal(readEvents().length, 3, 'replay after receipt loss stays deduplicated');
   assert.equal(inbox(readEvents(), 'video-session').pending.length, 1);
-  assert.equal(inbox(readEvents(), 'secretary-session').pending.length, 1);
-  assert.match(eventLine(inbox(readEvents(), 'secretary-session').pending[0]), /不回答则保持现状/);
+  const ownerInbox = inbox(readEvents(), 'routing-session').pending;
+  assert.equal(ownerInbox.length, 2, 'findings and decisions have distinct deduplication IDs');
+  assert.match(eventLine(ownerInbox.find(e => e.runId.endsWith('/decisions'))), /不回答则保持现状/);
   const longText = '选项说明'.repeat(1000) + '\n不回答则保持现状';
-  const longReceipt = await deliverNightly({messages: [{owner: 'long-secretary', recipient: '工作秘书 mini', secretary: true, text: longText}], unresolved: []},
-    {day: base.day, outFile: path.join(tmp, 'outbox.json')});
+  const longReceipt = await deliverNightly({messages: [{...decisionBundle, text: longText}], unresolved: []},
+    {day: '2026-11-18', outFile: path.join(tmp, 'outbox.json')});
   assert.equal(longReceipt.delivery, 'sent');
-  const longEvent = readEvents().find(e => e.owner === 'long-secretary');
+  const longEvent = readEvents().find(e => e.id === longReceipt.sent[0].eventId);
   assert.ok(longEvent.text.length < 2000); assert.match(longEvent.text, /必须读取/);
   assert.equal(fs.readFileSync(longEvent.outFile, 'utf8'), longText + '\n');
-  let relays = 0;
-  receipt = await deliverNightly({messages: [{...plan.messages.at(-1), owner: null}], unresolved: []}, {
-    day: base.day, outFile: '/outbox', append: appendEvent, relaySecretary: async m => { relays++; assert.equal(m.recipient, '工作秘书 mini'); }});
-  assert.equal(relays, 1); assert.equal(receipt.sent[0].delivery, 'secretary-relay');
-  receipt = await deliverNightly({messages: [{owner: null, recipient: null, secretary: true}], unresolved: []}, {day: base.day, outFile: '/outbox'});
+  const missingOwner = deliveryPlan(computed, {decisions: [decision]}, [], '/report');
+  receipt = await deliverNightly(missingOwner, {day: base.day, outFile: path.join(tmp, 'outbox.json')});
   assert.equal(receipt.delivery, 'blocked');
-  console.log('PASS real fixture inbox API, replay dedup, secretary-only relay and missing-identity block');
+  assert.equal(receipt.unresolved[0].recipient, '全局规则主对话');
+  assert.equal(readEvents().length, 4);
+  console.log('PASS fixture inbox API, replay dedup, long outbox and missing-owner block without fallback');
 } finally { if (saved === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = saved; fs.rmSync(tmp, {recursive: true, force: true}); }

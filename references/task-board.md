@@ -1,21 +1,21 @@
 # Task Board And Shared User Queue
 
 Current task status has one source of truth: `~/.claude/orchestrator/<project>/board.json`.
-The secretary reads `scripts/status.mjs` rather than polling orchestrators or copying their tasks.
-`ledger.md` retains the resource map, history and decisions, not current status. The secretary's
-own ledger contains only its unique items, never copies of project tasks or the shared user queue.
+Each orchestrator answers its project's status and ledger questions from tools:
+`scripts/status.mjs` for current status and the project ledger for resource maps, history and decisions.
+Do not copy current tasks or the shared user queue into ledgers.
 
 ## Ownership And Storage
 
 - Tools write `auto`: worker identity, activity, progress and results. No model turn is needed.
 - The orchestrator writes title, next action, blocker, dependencies, deadline, note and state judgement.
-- The secretary writes queue card/answer/close events; answers preserve the user's words verbatim.
+- The owning orchestrator raises its cards directly and writes queue card/answer/close events; answers preserve the user's words verbatim.
 - Stop hooks use the board to surface work the orchestrator needs to advance. Worker inbox delivery remains the first priority.
 
 Set `ORCH_ROOT` to replace `~/.claude/orchestrator`; shared storage defaults to `<root>/_shared`.
 Existing `RULES_SHARED` overrides are honored. With a standalone scratch `RULES_SHARED` directory,
 boards are isolated in its `projects/` child; when it ends in `_shared`, boards use its parent.
-Tests must set scratch paths and never use real hubs or live orchestrator/secretary data.
+Tests must set scratch paths and never use real hubs or live orchestrator data.
 
 Board writes use a directory lock plus a same-directory temporary file, fsync and rename.
 Orchestrator mutations (`set`, `link`, `remove`) wait at most 1.8 seconds for the board lock,
@@ -189,6 +189,5 @@ Unavailable resource observations are UNKNOWN, not free.
 Once after installation, each orchestrator imports its current tasks with `board set`, links
 existing worker threads, and moves outstanding user decisions into the queue. Remove those
 current-status sections from the ledger, retaining historical decisions and resource maps.
-The secretary removes copied project tasks and user-wait lists from its ledger, records existing
-cards in the shared queue, and reads `status`/`user-queue list` thereafter. Do not auto-import old
-prose or duplicate cards: the owners reconcile each outstanding decision once.
+Use `status`/`user-queue list` thereafter. Do not auto-import old prose or duplicate cards:
+the owners reconcile each outstanding decision once.

@@ -79,8 +79,8 @@ workers and reattaches followers without duplicates; [operations](references/wor
 
 **One status source, one user queue.** Read [task board](references/task-board.md) for schema,
 commands and migration. Use `scripts/status.mjs` instead of copied task ledgers or status-only
-model turns. Raise user decisions with `scripts/user-queue.mjs`; the secretary cards/answers them,
-and the existing session hook delivers answers once. The secretary keeps only its unique ledger items.
+model turns. Each orchestrator raises its own user cards directly and records their answers with
+`scripts/user-queue.mjs`; the existing session hook delivers answers once.
 
 Map resources lazily: checkouts/worktrees, owned and shared branches, MRs, documents, tickets,
 pipelines, devices, tools and skills. Delegate wide discovery. On every wake/patrol, cheaply
@@ -159,7 +159,7 @@ ones under the memory policy. [Operations](references/worker-operations.md#brief
 **Report:** `report.md` opens with <=20-line `## Summary` (outcome, change/commits, checks, decisions,
 risks); final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED` with actual model/effort/account.
 Ask has an unsettled next-action decision/default; notes only risk/scope/decisions/landed commits/
-peer-work findings. Relay blockers through the secretary; [talkback](references/worker-inbox.md) has mechanics.
+peer-work findings. Send blockers to the owning orchestrator; [talkback](references/worker-inbox.md) has mechanics.
 
 ## Routing judgment and quota
 
@@ -187,7 +187,7 @@ Use [worker operations](references/worker-operations.md) for flags, `--verbose` 
 for computed floors/ETA/seats and [model evidence](references/model-evidence.md) for history. Never override picks.
 
 **Follow the result:** launch runnable authorized work; convey `why` and `tellUser` promptly.
-Ask through the secretary for each `needsUserOK`; a gated second reviewer need not hold a runnable
+The owning orchestrator asks the user directly for each `needsUserOK`; a gated second reviewer need not hold a runnable
 company primary, but acceptance waits for the required reviewer set. On DEFER, present the
 question, record explicit `deferUntil`/owner in the ledger and schedule a retry while other work
 continues. Never silently hold low-stakes/background work or wait for reset while an authorized
@@ -287,10 +287,10 @@ from normal package managers/registries install into task workspaces/user caches
 without a card (user, 2026-11-15). Login, secrets, production mutations, unapproved personal quota
 and system security boundaries remain.
 
-**The secretary is the single outlet for user cards** (2026-11-16) and answers current status from
-boards/status tools, not copied ledgers. Relay exact worker action/error/scope/evidence; after approval the worker retries. If it
+**Each orchestrator raises its own user cards directly** and answers project status and ledger questions from
+tools, not copied ledgers. Include exact worker action/error/scope/evidence; after approval the worker retries. If it
 cannot, report BLOCKED/redesign, never hand non-secret work to the user or launder a denial. Where
-no secretary group exists, communicate directly. Prior explicit authorization avoids repeated asks.
+Use the owning orchestrator's direct conversation. Prior explicit authorization avoids repeated asks.
 
 <a id="worker-credential-safety"></a>**Credentials are boundaries.** No worker may read/copy/load/
 inject login sessions, tokens, cookies, CLI auth files, .netrc, browser profiles, outside-project
@@ -395,7 +395,7 @@ rules/signing/devices/browser/nightly/docs go to global-rules 主对话 with act
 log path and workaround; keep authorized work moving.
 
 <a id="global-rule-rollout"></a>**Global policy belongs to the routing/global-rules 主对话**
-(user, 2026-11-13), including `res`. The secretary only relays/keeps ledgers and cards. Read the
+(user, 2026-11-13), including `res`. Read the
 versioned [digest](references/global-rules.md) at startup/resume/compact and hook-delivered changes.
 Hooks deliver and acknowledge changes in `_shared/rules-seen.json`; no manual `rules-ack`.
 The owner checks acknowledgements and sends extra action/link notes only for required stop,

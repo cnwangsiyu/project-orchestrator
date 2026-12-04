@@ -57,8 +57,16 @@ try {
   assert.ok(output.hookSpecificOutput.additionalContext.includes(digest.text));
   assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'rules-seen.json'))).s1.version, digest.version);
   assert.match(invoke(event({ source: 'compact' })).hookSpecificOutput.additionalContext, /No changes since/);
-  fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# comment\nRoster owner\n');
+  fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# comment\nRoster owner\n工作秘书 mini\n');
   assert.ok(invoke(event({ session_id: 's2', session_title: 'Roster owner' })));
+  assert.equal(invoke(event({ session_id: 'retired-roster', session_title: '工作秘书 mini' })), null);
+  assert.equal(invoke(event({ session_id: 'retired-title', session_title: '工作秘书主对话' })), null);
+  const seenPath = path.join(shared, 'rules-seen.json');
+  const withRetired = JSON.parse(fs.readFileSync(seenPath));
+  withRetired.retired = { ...withRetired.s1, title: 'Secretary', version: '2026-11-30.1' };
+  fs.writeFileSync(seenPath, JSON.stringify(withRetired));
+  assert.equal(invoke(event({ session_id: 'retired', source: 'resume' })), null);
+  assert.equal(JSON.parse(fs.readFileSync(seenPath)).retired.version, '2026-11-30.1');
   const transcript = path.join(tmp, '.claude/projects/fixture/session.jsonl');
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(transcript, JSON.stringify({ tool_input: { file_path: '/skills/project-orchestrator/SKILL.md' } }));

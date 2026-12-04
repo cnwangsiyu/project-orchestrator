@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { scanLogFindings } from './lib/nightly-audit.mjs';
 import { checkedLogStat, readLogText, redactLogFile } from './lib/log-redaction.mjs';
 import { computeNightly, nightlyBrief, nightlyReport, metricTable } from './lib/nightly-metrics.mjs';
-import { nightlyRecipients, deliveryPlan, deliverNightly } from './lib/nightly-delivery.mjs';
+import { nightlyRecipients, rulesOwner, deliveryPlan, deliverNightly } from './lib/nightly-delivery.mjs';
 import { rulesAcknowledgements } from './lib/rules-acknowledgements.mjs';
 
 const skill = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -140,11 +140,8 @@ const launchable = r => r?.kind==='launch'&&typeof r.pick?.command==='string'&&r
   && ['codex','claude'].includes(r.pick.vendor)&&typeof r.pick.model==='string'&&typeof r.pick.effort==='string';
 const workerPath=(pick,key,fallback)=>{const args=pick.workerArgs,index=Array.isArray(args)?args.indexOf(`--${key}`):-1;return index>=0&&typeof args[index+1]==='string'?args[index+1]:fallback;};
 function brief(taskDir,text) {fs.mkdirSync(taskDir,{recursive:true});fs.writeFileSync(path.join(taskDir,'brief.md'),text+'\n');}
-async function claude(name, prompt, routed, sessionFile) {
-  const taskDir=routed?attemptDir:path.join(sessionFile?path.dirname(sessionFile):dir,`launch-${name}`);
-  const r = routed || await route('claude-tools', [], name,taskDir);
-  if (!launchable(r) || r.pick.vendor !== 'claude') return { code: 1, text: 'notification route blocked' };
-  brief(taskDir,[prompt,...(r.notes??[])].join('\n'));
+async function claude(name, prompt, r, sessionFile) {
+  brief(attemptDir,[prompt,...(r.notes??[])].join('\n'));
   if (sessionFile) atomic(sessionFile, { name, model: r.pick.model, effort: r.pick.effort, id: null, sessionId: null });
   let misses = 0; const started=Date.now();
   const result = await command('sh', ['-c',r.pick.command], { monitor: sessionFile && (async () => {
@@ -185,16 +182,6 @@ async function sessionLiveness(file) {
   return { state: 'blocked', note: 'Claude session 未提供可验证的工作状态；PID 存活不能证明进展' };
 }
 
-async function confirmSessionEnd(file) {
-  let ended;
-  for (let i = 0; i < livenessRetries; i++) {
-    ended = await sessionLiveness(file);
-    if (!ended || ended.state === 'blocked') return ended;
-    if (i + 1 < livenessRetries) await sleep();
-  }
-  return ended;
-}
-
 function deadlineAt() {
   const time = process.env.NIGHTLY_DEADLINE || '05:00';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw Error('NIGHTLY_DEADLINE must be local HH:MM');
@@ -228,7 +215,7 @@ async function recipients(data = path.join(attemptDir || runDir, 'data')) {
 async function deliverStatus(file, message, name) {
   if (read(file)?.delivery === 'sent') return 0;
   const rows = await recipients();
-  const owner = rows.find(r => ['routing', 'orchestrator'].includes(r.project)) ?? rows.find(r => /全局规则/.test(r.name ?? ''));
+  const owner = rulesOwner(rows);
   const plan = { messages: owner?.owner ? [{ owner: owner.owner, recipient: owner.name, text: message }] : [],
     unresolved: owner?.owner ? [] : [{ text: message, recipient: 'routing owner' }] };
   atomic(`${file}.outbox.json`, plan);
@@ -446,26 +433,6 @@ async function waitDelivery(file, sessionFile) {
   }
 }
 
-async function relaySecretary(message) {
-  const ack = path.join(attemptDir, 'secretary-relay.json');
-  const identity = path.join(attemptDir, 'secretary-relay-session.json');
-  if (read(ack)?.delivery === 'sent') return;
-  if (read(identity)) {
-    const ended = await confirmSessionEnd(identity);
-    if (!ended || ended.state === 'blocked') {
-      const failed = await waitDelivery(ack, identity);
-      if (failed) throw Error(failed.note);
-      return;
-    }
-  }
-  atomic(ack, { delivery: 'pending' });
-  const r = await claude(`routing-nightly-review-${day}-secretary-${status.attempt}`,
-    `Only relay the following single message to the secretary named ${message.recipient} through SendMessage. No review, edits, notification broadcast or user cards. Do not wait for decisions. After sending, run ${ackCommand(ack)}.\n${message.text}`, null, identity);
-  if (r.code && read(ack)?.delivery !== 'sent') throw Error(r.observed?.note || 'secretary relay failed');
-  const failed = await waitDelivery(ack, identity);
-  if (failed) throw Error(failed.note);
-}
-
 async function finish() {
   const result = read(path.join(attemptDir, 'metrics.json'));
   if (!result) { update('report', 'failed', 'missing deterministic metrics'); return 1; }
@@ -481,16 +448,16 @@ async function finish() {
     atomic(path.join(attemptDir, 'delivery.json'), { delivery: 'sent', sent: [], note: 'script-only/dry report; no messages' });
     update('finish', 'done', '脚本表格已交付；无通知或 finisher'); return 0;
   }
-  update('notify', 'running', '直接投递 worker-event inbox；决定交秘书');
+  update('notify', 'running', '直接投递 worker-event inbox；决定交全局规则主对话');
   const rows = await recipients(path.dirname(result.metrics[0]?.evidence?.[0]?.split('#')[0] ?? path.join(attemptDir, 'data/review-data-24h.json')));
   const outbox = path.join(attemptDir, 'outbox.json');
   const plan = deliveryPlan(result, notify, rows, path.join(dir, `${day}.md`));
   atomic(outbox, plan);
-  const receipt = await deliverNightly(plan, { day, outFile: outbox, relaySecretary });
+  const receipt = await deliverNightly(plan, { day, outFile: outbox });
   atomic(path.join(attemptDir, 'delivery.json'), receipt);
   if (receipt.delivery !== 'sent') { update('notify', 'blocked', receipt.note); return 1; }
   fs.appendFileSync(path.join(dir, `${day}.md`), `\nDelivery: ${receipt.sent.map(r => `${r.recipient}: ${r.delivery} (unconfirmed)`).join('; ') || 'no messages'}.\n`);
-  update('finish', 'done', '报告和 inbox 已交付；秘书独立出卡'); return 0;
+  update('finish', 'done', '报告和 inbox 已交付；全局规则主对话直接出卡'); return 0;
 }
 
 function newAttempt() {
@@ -514,7 +481,7 @@ async function review() {
   if (mode === 'plan') {
     process.env.ROUTE_LOG = '0';
     log(`plan: review ${JSON.stringify(await route('analysis', ['--stakes', 'high']))}`);
-    log('plan: model only for model-requiring findings or Monday; script-only imbalance advice goes directly to inbox, secretary relay only if needed'); return 0;
+    log('plan: model only for model-requiring findings or Monday; findings and decisions go to their owners directly by inbox'); return 0;
   }
   fs.mkdirSync(runDir, { recursive: true });
   const lock = path.join(runDir, 'launcher.lock');

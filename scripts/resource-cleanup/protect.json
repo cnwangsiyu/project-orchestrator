@@ -34,7 +34,6 @@
   "coordination": {
     "roster": "~/.claude/orchestrator/_shared/orchestrators.txt",
     "exclude_names": ["Orchestrator 主对话"],
-    "secretary": "工作秘书",
     "rule": "Every roster member must explicitly release each target identity. Missing, offline, ambiguous, timeout and claim replies all veto that identity. New targets require new coordination. New roster members veto until they answer."
   },
   "chrome": {

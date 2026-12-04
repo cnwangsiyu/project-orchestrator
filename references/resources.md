@@ -73,7 +73,7 @@ That fallback is **not** admission evidence. The installed shared `res heavy-che
 pages only when the sysctl is explicitly missing, not denied or erroneous. Rounded printed readings at exactly 12/20/16
 can have either verdict; retain the controller's state, do not recompute from rounded decimals. No second semaphore.
 
-**Gate change approved 2026-11-13 (secretary option A):** **limit = 12 + 8 * lanes held by others, capped at 20**;
+**Gate change approved 2026-11-13 (option A):** **limit = 12 + 8 * lanes held by others, capped at 20**;
 entry requires load1m <= limit and available memory >=16 GiB. STALE and the caller's own verified
 locks do not count; two other lanes leave no capacity in v1.2. v1.3 can admit a third only at its strict 8/32 gate.
 Unknown lane/PID identity is UNKNOWN, never permission for 20.
@@ -592,7 +592,7 @@ Outside bounds, thin/conflicting evidence, admission-context or estimator drift 
 ## Cleanup
 
 `bash scripts/resource-cleanup.sh` is read-only inventory + proposed coordination text, no models/messages/writes/
-signals. It ports the secretary's design and tests in `scripts/resource-cleanup/`; `protect.json` remains the safety
+signals. Its implementation and tests are in `scripts/resource-cleanup/`; `protect.json` remains the safety
 policy. Installed apply mode requires explicit user authorization, inherited `MINI_CLEANUP_MODE=apply` **and** an
 executor `--apply`. Never set apply inside a dry session. The 04:30 launcher uses a date marker and flock, starts
 one cleanup coordinator and never auto-stops an old worker; an old cleanup session requires its owner to review/end it.
@@ -616,7 +616,7 @@ or new recipients veto the entire tree. Claims are reread before each signal; fr
 activity, services, leases and original tree membership. TERM then same-identity survivors only after revalidation.
 No pkill/killall/process-group signals. Dry-run plans may be empty even when reports contain bad cases.
 
-Continuous sampler JSONL is adapted to the secretary inventory history schema via `--resource-log`; the identical
+Continuous sampler JSONL is adapted to the cleanup inventory history schema via `--resource-log`; the identical
 PID/start/command-hash contract is used by both. For explicit inventory histories, filenames must be this job's
 `inventory*.json`, not sessions/credentials. Apply writes checkpoint audits and an execution flock under
 `~/.claude/orchestrator/_shared/resource-cleanup/`. Unfinished process/disk audits or Chrome recovery block new work.
@@ -625,7 +625,7 @@ Chrome is the sole user-GUI exception: sustained high-CPU GUI Chrome plus full t
 After termination starts, `finally` attempts direct binary `nohup ... --restore-last-session`, checks a new main
 process and NEW Native Host ping/status log, and retries once. This is startup evidence, not tool connectivity:
 the coordinator must reconnect through the already authorized browser tool and perform a read-only check; failure
-is BLOCKED to the secretary, without reading cookies/profiles or login storage. Partial failure/normal interruption
+is BLOCKED to the global-rules owner, without reading cookies/profiles or login storage. Partial failure/normal interruption
 still triggers restoration. TERM/HUP/INT are controlled exceptions that unwind through recovery; repeated termination
 signals are ignored during that restoration. Original handlers are restored afterwards. SIGKILL of the executor,
 crash or power loss cannot guarantee `finally` runs.
@@ -677,7 +677,7 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.user.resource
 Renderer records the actual absolute Node path and PATH (launchd has no interactive shell/nvm), XML-escapes paths,
 refuses overwriting staged plists and leaves cleanup `dry`. No RunAtLoad or KeepAlive. StartInterval 300 and 04:30
 follow local macOS scheduling; sleeping machines may produce gaps or a late calendar run, so use actual timestamps.
-Do not also install the secretary's old 04:30 agent: one owner/coordinator only. Review/transfer any existing job
+Do not install a second 04:30 agent: one owner/coordinator only. Review/transfer any existing job
 before bootstrapping these. Applying cleanup needs a separate authorization after complete dry-run/coordination and
 browser recovery qualification; merely installing these dry templates is not approval to signal/delete anything.
 For hub rendering, omit `--node` to use absolute `process.execPath`; never substitute `$(command -v node)` under

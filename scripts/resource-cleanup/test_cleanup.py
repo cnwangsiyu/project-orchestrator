@@ -51,6 +51,12 @@ def claims(snap):
 
 
 class ProtectionTests(unittest.TestCase):
+    def test_retired_session_not_in_release_roster(self):
+        with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT) as tmp, patch.object(inv, "SHARED", Path(tmp)):
+            (Path(tmp) / "orchestrators.txt").write_text(
+                "# Fixture\nVideo 主对话\n工作秘书 mini\n秘书主对话\nSecretary\nOrchestrator 主对话\n")
+            self.assertEqual(inv.roster(), (["Video 主对话"], []))
+
     def test_res_lock_inventory_retains_pid_host_and_start(self):
         with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT) as tmp, patch.object(inv, "SHARED", Path(tmp)):
             shared = Path(tmp)

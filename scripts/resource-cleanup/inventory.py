@@ -219,7 +219,8 @@ def roster():
     try:
         names = [x.strip() for x in (SHARED / "orchestrators.txt").read_text().splitlines()
                  if x.strip() and not x.lstrip().startswith("#")]
-        return sorted(set(x for x in names if x != "Orchestrator 主对话")), []
+        return sorted({x for x in names if x != "Orchestrator 主对话"
+                       and not re.match(r"^(?:工作秘书|秘书|secretary)(?:主对话)?(?:$|[\s（(])", x, re.IGNORECASE)}), []
     except OSError as e:
         return [], ["orchestrator roster: " + str(e)]
 

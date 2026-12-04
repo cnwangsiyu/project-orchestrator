@@ -1,33 +1,34 @@
 // Named recipients come from the existing ledger/ack, local session and roster union.
 import { appendEvent, readEvents, validOwner } from './worker-events.mjs';
+import { retiredOrchestratorTitle } from './hook-context.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-const secretaryName = name => /^(?:工作秘书|秘书|secretary)(?:主对话)?(?:$|[\s（(])/i.test(name ?? '');
 
 export function nightlyRecipients(review, agents = [], roster = '') {
   const named = new Map();
   for (const a of review?.globalRules?.acknowledgements ?? []) {
+    if (retiredOrchestratorTitle(a.orchestrator)) continue;
     const previous = named.get(a.orchestrator);
     if (!previous || (a.at ?? 0) >= (previous.at ?? 0)) named.set(a.orchestrator, a);
   }
   const rows = [...named.values()].map(a => ({ name: a.orchestrator, owner: a.session, project: a.project, host: a.host }));
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!/主对话$/.test(a?.name ?? '') && !secretaryName(a?.name)) continue;
+    if (!/主对话$/.test(a?.name ?? '') || retiredOrchestratorTitle(a.name)) continue;
     const match = rows.find(r => r.name === a.name || a.sessionId && r.owner === a.sessionId);
     // Only sessionId can be used by hooks; a job id is not a session identity.
     if (match) match.owner = a.sessionId ?? match.owner;
     else rows.push({ name: a.name, owner: a.sessionId ?? null, project: a.project ?? null, host: a.host ?? null });
   }
-  for (const name of roster.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'))) if (!rows.some(r => r.name === name)) rows.push({ name, owner: null });
+  for (const name of roster.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#') && !retiredOrchestratorTitle(s))) {
+    if (!rows.some(r => r.name === name)) rows.push({ name, owner: null });
+  }
   return rows;
 }
 
-export function secretaryRecipient(recipients) {
-  const matches = recipients.filter(r => secretaryName(r.name));
-  const mini = matches.filter(r => /mini/i.test(`${r.name} ${r.host ?? ''}`));
-  if (mini.length === 1) return mini[0];
-  if (matches.length === 1) return matches[0];
-  return null;
+export function rulesOwner(recipients) {
+  return recipients.find(r => r.name === '全局规则主对话')
+    ?? recipients.find(r => r.project === 'routing')
+    ?? recipients.find(r => r.project === 'orchestrator');
 }
 
 export function decisionMessage(day, decisions, reportPath) {
@@ -37,14 +38,14 @@ export function decisionMessage(day, decisions, reportPath) {
       || !d.options.every(o => typeof o.label === 'string' && typeof o.description === 'string')
       || typeof d.default !== 'string' || !/^不回答则(?:保持现状|\s+.+起按推荐项执行)$/.test(d.default)) throw Error(`decision ${d.id ?? '?'} requires options, recommendation and explicit default`);
   }
-  return `夜间复盘 ${day}：请秘书为以下 ${decisions.length} 个决定向用户出卡；报告 ${reportPath}。\n` + decisions.map(d =>
+  return `夜间复盘 ${day}：请全局规则主对话直接为以下 ${decisions.length} 个决定向用户出卡；报告 ${reportPath}。\n` + decisions.map(d =>
     `${d.id}: ${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o.label}${i === d.recommended ? '（推荐）' : ''}：${o.description}`).join('\n')}\n${d.default}`).join('\n\n');
 }
 
 export function deliveryPlan(result, notify, recipients, reportPath) {
   const groups = new Map(), unresolved = [];
   const resolve = key => typeof key === 'string' && key ? recipients.find(r => r.owner === key || r.name === key || r.project === key) : undefined;
-  const routing = resolve('routing') ?? resolve('orchestrator') ?? recipients.find(r => /全局规则/.test(r.name ?? ''));
+  const routing = rulesOwner(recipients);
   const push = (recipient, text, findingId) => {
     if (!recipient || !validOwner(recipient.owner)) { unresolved.push({ recipient: recipient?.name ?? 'unknown routing owner', findingId, text }); return; }
     if (!groups.has(recipient.owner)) groups.set(recipient.owner, { owner: recipient.owner, name: recipient.name, items: [] });
@@ -78,28 +79,24 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
   }
   const messages = [...groups.values()].map(g => ({ owner: g.owner, recipient: g.name,
     text: `夜间复盘 ${result.day}：${g.items.join('; ')}。报告 ${reportPath}。无需回复。` }));
-  const secretary = secretaryRecipient(recipients);
-  if (notify.decisions?.length) messages.push({ owner: validOwner(secretary?.owner) ? secretary.owner : null,
-    recipient: secretary?.name ?? null, secretary: true, text: decisionMessage(result.day, notify.decisions, reportPath) });
+  if (notify.decisions?.length) messages.push({ owner: routing?.owner ?? null,
+    recipient: routing?.name ?? '全局规则主对话', type: 'decisions', text: decisionMessage(result.day, notify.decisions, reportPath) });
   return { messages, unresolved };
 }
 
-export async function deliverNightly(plan, { day, outFile, append = appendEvent, events = readEvents, relaySecretary } = {}) {
+export async function deliverNightly(plan, { day, outFile, append = appendEvent, events = readEvents } = {}) {
   const sent = [], unresolved = [...plan.unresolved];
   for (const m of plan.messages) {
-    if (m.secretary && !m.owner) {
-      if (!m.recipient || !relaySecretary) { unresolved.push(m); continue; }
-      await relaySecretary(m); sent.push({ recipient: m.recipient, delivery: 'secretary-relay', confirmed: false }); continue;
-    }
     if (!validOwner(m.owner)) { unresolved.push(m); continue; }
-    const runId = `nightly/${day}/${m.owner}/${m.secretary ? 'decisions' : 'findings'}`;
+    const type = m.type ?? 'findings';
+    const runId = `nightly/${day}/${m.owner}/${type}`;
     // A replay after a receipt-write crash must not duplicate the retained event.
     let event = events().find(r => r.runId === runId && r.owner === m.owner && r.event === 'message');
     if (!event) {
       // The hook renders at most 2000 chars. A longer message keeps its complete body in the outbox artifact.
       let messageFile = outFile;
       if (m.text.length > 1900) {
-        messageFile = `${outFile}.${encodeURIComponent(m.owner)}.${m.secretary ? 'decisions' : 'findings'}.txt`;
+        messageFile = `${outFile}.${encodeURIComponent(m.owner)}.${type}.txt`;
         fs.mkdirSync(path.dirname(messageFile), {recursive: true});
         fs.writeFileSync(messageFile, m.text + '\n', {mode: 0o600});
       }

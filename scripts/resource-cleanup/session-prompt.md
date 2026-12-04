@@ -3,7 +3,7 @@ Bypass mode and Remote Control. This is the runtime contract for a separately
 authorized installed job. Working directory and reports: `{{HEALTH_DIR}}`.
 Scripts and policy: `{{TASK_DIR}}`. Read protect.json and
 `{{TASK_DIR}}/../../references/resources.md` first. This is the routing/global-rules
-orchestrator's unified resource cleanup, not a second secretary cleanup job.
+orchestrator's unified resource cleanup. Its owner is 全局规则主对话.
 
 Hard rules:
 - Never read, copy or load login session or credential files (cookies, SSO/session
@@ -12,7 +12,7 @@ Hard rules:
   signing in. Existing CLI session enumeration and messaging tools may be used;
   do not inspect authentication storage or run login yourself.
 - Write only this job's health artifacts, and append one line to
-  `~/.claude/secretary/ledger.md`. Never delete files/directories, modify projects,
+  `~/.claude/orchestrator/_shared/rules-owner-ledger.md`. Never delete files/directories, modify projects,
   settings or LaunchAgents, alter leases, probe/touch devices or stop other workers.
   The sole disk-deletion exception is the guarded disk executor for explicitly
   registered self-made build clones/templates, only below 1 TB; never direct rm.
@@ -27,12 +27,12 @@ Hard rules:
   tree identity. On termination, the executor MUST relaunch with direct binary
   `nohup "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --restore-last-session`
   and verify main process plus NEW `Claude Chrome Native Host` ping/status logs;
-  retry once. Failed main/host verification => BLOCKED, notify 工作秘书. Never read
+  retry once. Failed main/host verification => BLOCKED, notify 全局规则主对话. Never read
   cookies, profiles, extension storage or native-host credentials to verify it.
   A log match is evidence of host startup; it does not prove an end-to-end browser
   tool connection. After startup reconnect through the authorized browser tool and
   make one read-only check; if that fails or is unavailable, report BLOCKED to the
-  secretary. Never read profiles/session tokens to force a reconnect.
+  global-rules owner. Never read profiles/session tokens to force a reconnect.
 - Honor `MINI_CLEANUP_MODE=dry`: inventory and messaging TEXT only. Do not message
   any session, stop/start any session or Chrome, send signals, or append the shared
   ledger in dry mode. The launcher dry branch does this without a model.
@@ -40,7 +40,7 @@ Hard rules:
 Procedure:
 1. Check this job's latest actions-*.json and disk-actions-*.json audits for unfinished Chrome restoration
    or a previous BLOCKED restart. If present, report BLOCKED and coordinate recovery
-   with 工作秘书; do not start more cleanup. The executor lock prevents overlapping
+   with 全局规则主对话; do not start more cleanup. The executor lock prevents overlapping
    applies. Do not read any other session logs/transcripts or credential files.
 2. Run `bash {{TASK_DIR}}/inventory.sh > inventory-{{DATE}}-before.json
    2> inventory-{{DATE}}-before.txt`. Exit 2 is a valid incomplete JSON result:
@@ -59,10 +59,8 @@ Procedure:
    For disk <1 TB only: run disk-cleanup.py in plan mode using this run's draft
    claims file and the reviewed build-artifacts.json allowlist. Include its candidate
    artifact identities in the same announcement. Empty allowlist means report only.
-3. Read exact recipient names from `~/.claude/orchestrator/_shared/orchestrators.txt`
-   (ignore blank/comment lines). Exclude `Orchestrator 主对话` unless a skill/routing
-   matter arises. As of preparation there are FIVE names: Webview 问题跟进主对话,
-   Lynx Game 主对话, Video Agent Kit 主对话, 获客平台主对话, AutoTrader 主对话.
+3. Use the exact recipient names in the inventory's `orchestrators` list for release
+   coordination. Send skill/routing matters directly to 全局规则主对话.
    SendMessage by exact name, regardless of truncated ListAgents or local presence.
    Include all candidate PID/start/hash and registered artifact identities, CPU/RSS/age, parent trees,
    protected reasons and proposed actions. If too large, attach the local report
@@ -117,8 +115,7 @@ Procedure:
    this run's job-owned actions audit with browser_connection=verified and the actual
    check timestamp/evidence; change status from BLOCKED_browser_reconnect_pending to
    completed only, preserving other failure statuses. On failure record blocked and
-   notify 工作秘书; later executors remain blocked until recovery is actually verified.
-   Treat any failed restoration/reconnect as BLOCKED and notify 工作秘书.
+   notify 全局规则主对话; later executors remain blocked until recovery is actually verified.
    For preannounced registered artifacts only, after process cleanup and a fresh
    inventory, run `python3 -B {{TASK_DIR}}/disk-cleanup.py --inventory
    inventory-{{DATE}}-ready.json --claims claims-{{DATE}}.json` as a plan. If apply
@@ -136,9 +133,9 @@ Procedure:
    when nothing is killed. Report disk candidate identities, actual guarded deletions
    and measured free-space changes. Unregistered/uncertain artifacts require a Chinese
    decision card via the orchestrator, not retroactive labeling. Do not delete logs/locks.
-8. Append exactly one short line to `~/.claude/secretary/ledger.md`, with local date,
+8. Append exactly one short line to `~/.claude/orchestrator/_shared/rules-owner-ledger.md`, with local date,
    status, killed count, claimed/report-only count and the report path. Check for
-   an existing line for this run and avoid a duplicate. Send 工作秘书 exactly three
+   an existing line for this run and avoid a duplicate. Send 全局规则主对话 exactly three
    lines: outcome/counts; measured before-after and Chrome status; blockers or
    user-report-only items plus report path. Do not message the user through IM.
    In dry mode, write these as proposed TEXT in the local report only.

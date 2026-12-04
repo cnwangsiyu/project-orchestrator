@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { rulesShared } from './global-rules.mjs';
 import { parseSeen, validRulesSession, SEEN_LIMIT } from './rules-delivery.mjs';
+import { retiredOrchestratorTitle } from './hook-context.mjs';
 
 // Public metadata only. Shared hook receipts take precedence; ledger lines remain a migration fallback.
 export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rulesShared()), shared = rulesShared() } = {}) => {
@@ -10,14 +11,14 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
   try {
     if (fs.statSync(file).size > SEEN_LIMIT) throw Error('large seen file');
     automatic = Object.entries(parseSeen(fs.readFileSync(file, 'utf8')))
-      .filter(([id, row]) => validRulesSession(id) && row?.orchestrator === true)
+      .filter(([id, row]) => validRulesSession(id) && row?.orchestrator === true && !retiredOrchestratorTitle(row.title))
       .map(([session, row]) => ({ session, orchestrator: row.title || session, title: row.title ?? null,
         project: row.project ?? null, host: row.host ?? null, version: row.version ?? null, at: row.at ?? null,
         current: row.version === version, status: 'KNOWN', source: 'hook', file }));
   } catch {}
   const legacy = [];
   try { for (const entry of fs.readdirSync(ledgerRoot, { withFileTypes: true })) {
-    if (entry.name === '_shared' || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+    if (entry.name === '_shared' || retiredOrchestratorTitle(entry.name) || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
     if (entry.isSymbolicLink()) {
       try { if (!fs.statSync(path.join(ledgerRoot, entry.name)).isDirectory()) continue; } catch {}
     }
@@ -28,6 +29,7 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
     }
     const plain = text.replaceAll('**', '').replaceAll('`', '');
     const orchestrator = plain.match(/^\s*(?:[-*+]\s+)?Orchestrator session:\s*(.+)$/mi)?.[1]?.trim().replace(/^"|"$/g, '') ?? entry.name;
+    if (retiredOrchestratorTitle(orchestrator)) continue;
     const ack = [...plain.matchAll(/\brules-ack\s*:?[ \t]*(\d{4}-\d{2}-\d{2}\.\d+)\b/g)].at(-1)?.[1] ?? null;
     legacy.push({ project: entry.name, orchestrator, version: ack, current: ack === version, status: 'KNOWN', ledger });
   } } catch { legacy.push({ project: '(ledger root)', orchestrator: '(unknown owner)', version: null,
@@ -44,7 +46,7 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
   rows.push(...automatic.filter((row) => !used.has(row.session)));
   let roster = ''; try { roster = fs.readFileSync(path.join(shared, 'orchestrators.txt'), 'utf8'); } catch {}
   for (const name of roster.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))) {
-    if (rows.some((row) => row.orchestrator === name || row.session === name)) continue;
+    if (retiredOrchestratorTitle(name) || rows.some((row) => row.orchestrator === name || row.session === name)) continue;
     rows.push({ orchestrator: name, title: name, session: null, project: null, host: null, version: null, at: null,
       current: null, status: 'UNKNOWN', source: 'roster' });
   }

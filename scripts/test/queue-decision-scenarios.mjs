@@ -426,7 +426,11 @@ try {
       assert.equal(state.decision.decidedBy,'auto'); assert.equal(state.decision.option.account,'ttadk');
       const audit=fs.readFileSync(process.env.ROUTE_LOG_FILE,'utf8').trim().split('\n').map(JSON.parse);
       for(const kind of ['route','launch','reroute']) assert.ok(audit.some(r=>r.kind===kind && r.decidedBy==='auto' && r.ownerDecision===state.noticeId),kind);
-      assert.equal(readEvents().filter(e=>e.noticeId===state.noticeId && e.decidedBy==='auto' && e.secretaryRelay && e.wake).length,1);
+      const decisionEvents = readEvents().filter(e=>e.noticeId===state.noticeId && e.decidedBy==='auto' && e.wake);
+      assert.equal(decisionEvents.length,1);
+      assert.equal(decisionEvents[0].owner,f.row.owner);
+      assert.match(decisionEvents[0].text,/^Automatic queue decision/);
+      assert.ok(!('secretaryRelay' in decisionEvents[0]));
     }
     if(label==='mid-resume')assert.ok(calls.some(c=>c.method==='thread/resume'&&c.params.model===TERRA));
     if(label==='mid-fresh')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
