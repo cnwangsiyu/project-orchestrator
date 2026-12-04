@@ -364,7 +364,9 @@ export function orderDispatch(task, snapshot, rows) {
     if (account.kind === 'ttadk') return (solFallback || selectedPolicyModel) && !account.fallbackUnavailable && companyRowCanServe(snapshot, r);
     const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
     if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol || selectedPolicyModel)
-      || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true) return false;
+      || known(account.health) !== true || known(account.transport) !== true) return false;
+    if (selectedPolicyModel && lane.mode === 'low-priority') return r.estimate.balance?.admission?.allowed === true;
+    if (lane.mode !== 'priority') return false;
     const usage = known(account.quota.find(q => q.bucketId === c.modelId)?.usage);
     return usage && usage.resetsAt > snapshot.decisionAt && usage.used < usage.limit
       && !usage.depleted && (usage.remaining == null || usage.remaining > 0)

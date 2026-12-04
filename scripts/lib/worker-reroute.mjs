@@ -114,7 +114,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
-    && traeStrongSource(sourceKind, from.model) && from.waitedMin >= TRAE_QUEUE_SKIP_MIN
+    && (traeStrongSource(sourceKind, from.model) || depth > 0 && ['trae','ttadk'].includes(sourceKind))
+    && from.waitedMin >= TRAE_QUEUE_SKIP_MIN
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);

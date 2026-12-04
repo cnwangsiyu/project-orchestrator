@@ -48,10 +48,10 @@ export function presentRoute(plan, view, context) {
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
   const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)
-    && !t.background && !f.signing && !t.queueOwnerChoice
+    && !t.background && !f.signing && (!t.queueOwnerChoice || t.queueOwnerChoice.requireFloor && !t.queueOwnerChoice.midTurn)
     && t.previousAttempts.some(a => a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow');
   const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || queueSuccessor);
-  const ownerQueue = !strongDeadline && snapshot.personalFallback?.enabled;
+  const ownerQueue = snapshot.personalFallback?.enabled;
   if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
@@ -64,11 +64,11 @@ export function presentRoute(plan, view, context) {
   }
   if(ownerQueue) {
     const i=notes.findIndex(line=>line.startsWith('Queue patience:'));
-    if(i>=0) {
-      const count=snapshot.personalFallback.queueAutoChoiceAfterNotices;
-      notes[i]=count>0 ? `Notify the owner on first queue observation. A faster eligible company lane can be selected after ${count} notice(s).`
-        : 'Notify the owner on first queue observation and await their choice.';
-    }
+    const count=snapshot.personalFallback.queueAutoChoiceAfterNotices;
+    const notice=count>0 ? `Notify the owner on first queue observation. A faster eligible company lane can be selected after ${count} notice(s).`
+      : 'Notify the owner on first queue observation and await their choice.';
+    if(i>=0) notes[i]=notice;
+    else if(strongDeadline) notes.push(notice);
   }
   if (plan.kind === 'launch' && snapshot.personalPriority?.mode === 'exclusive'
     && company(candidateParts(snapshot, c).account))

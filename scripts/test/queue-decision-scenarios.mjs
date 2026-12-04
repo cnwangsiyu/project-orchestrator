@@ -373,7 +373,7 @@ try {
   assert.equal(hardPlan.plan.task.previousAttempts[0].state,'interrupted');
   assert.equal(hardPlan.blocked,false);
   console.log('PASS mid-turn hard queue lists personal Astra with honest interrupted-work evidence');
-  for(const [label,selection,ttReady] of [['first-auto',null,true],['mid-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+  for(const [label,selection,ttReady] of [['first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -391,14 +391,16 @@ try {
       fs.writeFileSync(path.join(bin,'claude'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$QUEUE_CLAUDE_ARGS"\nexit 0\n',{mode:0o755});
       process.env.PATH=`${bin}:${callerPath}`;process.env.QUEUE_CLAUDE_ARGS=path.join(tmp,'claude-args.log');
     }
-    const mid=label.startsWith('mid-'),age=label==='first-auto'||label==='mid-note'||selection?0:['mid-threshold','mid-reporting'].includes(label)?4:['no-switch','continued'].includes(label)?40:6;
+    const firstAuto=label.endsWith('first-auto'), strongAuto=label==='strong-first-auto';
+    const mid=label.startsWith('mid-'),age=firstAuto||label==='mid-note'||selection?0:['mid-threshold','mid-reporting'].includes(label)?4:['no-switch','continued'].includes(label)?40:6;
     saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:now-age*min});
-    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:!['first-auto','mid-auto'].includes(label)?{...policy,queueAutoChoiceAfterNotices:0}:policy));
+    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:!firstAuto&&label!=='mid-auto'?{...policy,queueAutoChoiceAfterNotices:0}:policy));
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',SOL,
       '--effort','high','--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
       ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
-        : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':'30','--log',log,'--out',out,'Read the same brief.'];
+        : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':strongAuto?'15':'30',
+      ...(strongAuto?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const cancelCase=label.startsWith('cancel-');
     const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:10000,queueAgeMin:age,complete:!cancelCase,completeDelayMs:3500,
       queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
@@ -418,7 +420,7 @@ try {
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['mid-tool-running','mid-tool-race','mid-note','mid-stale','work-started'].includes(label);
-    assert.equal(interrupts.length,label==='first-auto'||label==='legacy-disabled'||selection&& !['wait'].includes(selection.id) && !['mid-no-fresh','mid-ended-pending'].includes(label)?1:0,label);
+    assert.equal(interrupts.length,firstAuto||label==='legacy-disabled'||selection&& !['wait'].includes(selection.id) && !['mid-no-fresh','mid-ended-pending'].includes(label)?1:0,label);
     if(label==='legacy-disabled'||suppressed)assert.equal(fs.existsSync(queueDecisionFile(f.row)),false,label);
     else assert.ok(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).noticeCount>=1,label);
     if(mid&&!suppressed) {
@@ -441,9 +443,13 @@ try {
       const result=calls.find(c=>c.method==='fixture/choice-result');
       assert.equal(result?.status,0,result?.stderr??label);assert.equal(JSON.parse(result.stdout).applied,true,label);
     }
-    if(label==='first-auto') {
+    if(firstAuto) {
       const state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));
       assert.equal(state.decision.decidedBy,'auto'); assert.equal(state.decision.option.account,'ttadk');
+      if (strongAuto) {
+        const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+        assert.equal(recovery.route.queuePatienceMin,15,'the successor keeps the confirmed no-work deadline');
+      }
       const audit=fs.readFileSync(process.env.ROUTE_LOG_FILE,'utf8').trim().split('\n').map(JSON.parse);
       for(const kind of ['route','launch','reroute']) assert.ok(audit.some(r=>r.kind===kind && r.decidedBy==='auto' && r.ownerDecision===state.noticeId),kind);
       const decisionEvents = readEvents().filter(e=>e.noticeId===state.noticeId && e.decidedBy==='auto' && e.wake);
@@ -468,7 +474,7 @@ try {
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='claude-approved')assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');
     if(cancelCase)assert.equal(calls.filter(c=>c.method==='thread/start').length,1,'unconfirmed cancellation cannot launch a replacement');
-    if((!selection&&!['legacy-disabled','first-auto'].includes(label))||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
+    if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     console.log(`PASS one-step queue choice ${label}`);
   }
   assert.ok(readEvents().some(e=>e.kind==='queue-stalled'&&e.wake));

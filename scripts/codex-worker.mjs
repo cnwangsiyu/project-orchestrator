@@ -2306,7 +2306,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
             if (!validate()) return;
             const event=notifyQueueOwner(ownerRow,{...currentQueue(),drainPerMin:candidate.drainPerMin},ownerLaunch,{now,policy,validate});
             if(event&&event.wake)console.log(event.summary);
-            if (!STRONG_QUEUE) {
+            if (!done && !handingOff && !reporting) {
               const automatic=claimQueueChoice(ownerRow,{policy,since:episodeSince,now});if(automatic)void chooseQueued(automatic);
             }
           }).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});

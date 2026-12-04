@@ -110,6 +110,7 @@ try {
   assert.equal(solEta(r).startDelayMin,0);
   assert.equal(solEta(r).unknown,false);
   assert.equal(solEta(r).basis,'observed-start');
+  assert.equal(r.queuePatienceMin,15,'the admitted low-priority lane uses the confirmed no-work deadline');
   r=route({...normal,probe:{t:now,state:'queued',position:112,drainPerMin:0}});
   assert.equal(r.pick.account,'ttadk');
   assert.equal(solEta(r).confidence,'STALLED');
