@@ -76,6 +76,9 @@ import { activeClaudeWorkers, pushWorkerRules, rememberWorkerRules, workerRulesL
 import { isPolicyBlock, policyBlockRecord, appendPolicyBlock, policyBlockAction } from './lib/policy-block.mjs';
 import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
+import { runHubReload } from './lib/hub-reload.mjs';
+import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
+import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
@@ -124,7 +127,7 @@ const writeAccounts = (reg) => {
   const t = `${ACCOUNTS}.${process.pid}`; fs.writeFileSync(t, JSON.stringify(reg, null, 1)); fs.renameSync(t, ACCOUNTS);
 };
 const argv = process.argv.slice(2);
-const commands = new Set(['hub', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
+const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
   'mine', 'watch', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
@@ -133,6 +136,11 @@ const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
   process.exit(0);
+}
+if (argv[0] === 'hub-reload' || argv[0] === '--account' && argv[2] === 'hub-reload') {
+  try { process.exit(await runHubReload(argv.filter((_, i) => i !== (argv[0] === 'hub-reload' ? 0 : 2)),
+    { script: path.resolve(process.argv[1]), profiles: readAccounts })); }
+  catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 const commandArgs = [...argv];
 const commandAccountIndex = commandArgs.indexOf('--account');
@@ -1298,10 +1306,13 @@ const ready = () => fetch(hub.replace(/^ws/, 'http') + '/readyz', { signal: Abor
 const proxied = PROF?.kind === 'ttadk' && !!PROF.searchPort;
 if (cmd === 'hub' && opts.foreground) {
   try {
-    process.exit(await runHubForeground({ account, profile: PROF, hub, home: os.homedir(),
+    process.exit(await runHubForeground({ account, profile: PROF, hub, home: os.homedir(), entry: path.resolve(process.argv[1]),
       script: fileURLToPath(import.meta.url), interval: Number(opts['check-ms'] ?? 10000), configError: foregroundAccountMissing }));
   } catch (error) { die(`foreground hub: ${error.message}`, 1); }
 }
+const draining = () => hubDrainActive(os.homedir(), hub);
+if (['hub', 'start', 'turn', 'proxy', 'search-proxy'].includes(cmd) && draining())
+  die('hub is draining for a code reload; retry once the hub is healthy', 1);
 if (cmd === 'proxy' || cmd === 'search-proxy') {
   if (PROF?.kind !== 'ttadk') die('proxy is for a TTADK account (--account <name>, set up by ttadk-setup)');
   if (!proxied) die(`account ${account} has no proxy yet: rerun ttadk-setup`, 1);
@@ -1310,7 +1321,7 @@ if (cmd === 'proxy' || cmd === 'search-proxy') {
 }
 // Every model call of this account goes through the proxy: bring it up before work starts; exit 6 when that fails, so
 // the orchestrator re-routes without TTADK.
-if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !(await ensureSearchProxy(PROF))) {
+if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !draining() && !(await ensureSearchProxy(PROF))) {
   console.log(`proxy-unavailable: TTADK's local proxy is not running (codex-worker --account ${account} proxy; log ${PROF.home}/search-proxy.log); re-route with route.mjs ... --exclude-account ${account}`);
   process.exit(6);
 }
@@ -1319,6 +1330,7 @@ if (cmd === 'hub') {
   if (hubListReachable({ script: fileURLToPath(import.meta.url), account })) {
     console.log(`hub up at ${hub}${await searchNote()}`); process.exit(0);
   }
+  if (draining()) die('hub is draining for a code reload; retry once the hub is healthy', 1);
   const logPath = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'hub.log');
   const out = fs.openSync(logPath, 'a');
   // From $HOME, never the caller's cwd: a hub outlives the session that started it, and once that directory is gone
@@ -1447,7 +1459,13 @@ if (setupMs) {
   if (controlCommand) console.error(line); else console.log(line);
 }
 const write = (obj) => ws.send(JSON.stringify(obj));
-const call = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
+const admittedTurns = new Map();
+const turnReceiptId = (threadId, turnId) => JSON.stringify([threadId, turnId]);
+const call = (method, params, options) => method === 'turn/start'
+  ? admitHubTurn(os.homedir(), hub, params.threadId, () => sendRPC(method, params, options),
+    (turnId, clear) => admittedTurns.set(turnReceiptId(params.threadId, turnId), clear))
+  : sendRPC(method, params, options);
+const sendRPC = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
   const id = ++nextId; setupPhase = method;
   const timer = timeoutMs ? setTimeout(() => { pending.delete(id); reject(Error(`${method} timed out`)); }, timeoutMs) : null;
   if (logFile && audit) try { appendWorkerLog(JSON.stringify({ rpc: 'sent', id, method,
@@ -1739,6 +1757,11 @@ const recordPolicyBlock = (model, error) => {
 };
 // Prints the outcome and exits: status, usage, the final message's first line (whole message to --out).
 const report = async (threadId, turn, final, usage, observation = {}) => {
+  if (!observation.unconfirmed && terminalHubTurn(turn.status)) {
+    const receipt = turnReceiptId(threadId, turn.id);
+    try { admittedTurns.get(receipt)?.(); } catch { /* The reload census can reconcile it. */ }
+    admittedTurns.delete(receipt);
+  }
   // Historical wait followers may never set activeTurn. Retire the notice from
   // confirmed turn evidence, before asynchronous readback/reporting can yield.
   if(!observation.unconfirmed&&['completed','failed','interrupted'].includes(turn.status))
@@ -2668,7 +2691,8 @@ try {
       ? { state: q.state, position: q.position, since: q.since } : 'no queue info';
     const browserRuntime = ['ttadk','chatgpt'].includes(PROF?.kind ?? 'chatgpt')
       ? probeBrowserRuntime(account ?? 'main', { ...PROF, home: PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex') }) : null;
-    console.log(JSON.stringify({ thread: opts.thread, name: r.thread?.name, turns: turns.length, last: lastTurn && { id: lastTurn.id, status: lastTurn.status, error: lastTurn.error }, queue, browserRuntime }));
+    console.log(JSON.stringify({ thread: opts.thread, name: r.thread?.name, turns: turns.length, last: lastTurn && { id: lastTurn.id, status: lastTurn.status, error: lastTurn.error }, queue, browserRuntime,
+      hubCode: hubCodeStatus(os.homedir(), account ?? 'main', { hub }) }));
     finish(0);
   } else if (cmd === 'list') {
     const r = await call('thread/list', {

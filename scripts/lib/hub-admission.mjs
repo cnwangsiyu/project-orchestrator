@@ -1,0 +1,91 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { hubDirectory } from './hub-revision.mjs';
+import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
+import { processAlive } from './process-identity.mjs';
+
+// Use the local port, not the account alias. Unmanaged/non-local endpoints cannot be reloaded.
+function admissionDir(home, hub) {
+  const url = new URL(hub);
+  if (url.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
+  return path.join(hubDirectory(home), `admission-${url.port || '80'}`);
+}
+
+function drainActive(dir) {
+  try {
+    const row = JSON.parse(readRegularFile(path.join(dir, 'drain.json')));
+    if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || !Number.isSafeInteger(row.expiresAt)) throw Error('invalid hub drain metadata');
+    // If the owner dies during launchctl, keep the fence for the rest of its restart budget.
+    return processAlive(row.pid) || Date.now() < row.expiresAt;
+  } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+
+export function hubDrainActive(home, hub) {
+  const dir = admissionDir(home, hub);
+  return Boolean(dir && drainActive(dir));
+}
+
+export function tryHubDrain(home, hub, budgetMs) {
+  const location = admissionDir(home, hub);
+  if (!location) throw Error('not a managed local WebSocket endpoint');
+  fs.mkdirSync(location, { recursive: true, mode: 0o700 });
+  const dir = fs.realpathSync.native(location), file = path.join(dir, 'drain.json');
+  try {
+    replaceRegularFile(file, JSON.stringify({ pid: process.pid, expiresAt: Date.now() + budgetMs }), { exclusive: true });
+  } catch (error) {
+    if (error.code !== 'EEXIST' && !fs.existsSync(file)) throw error;
+    if (drainActive(dir)) return null;
+    // Never race a second reloader to reclaim a stale flag. Starts can resume
+    // when its dead owner's budget expires; the owner can then clear the flag.
+    throw Error('abandoned drain flag; owner must verify launchd and clear it before another reload');
+  }
+  return () => fs.unlinkSync(file);
+}
+
+export const terminalHubTurn = status => ['completed', 'failed', 'interrupted', 'cancelled'].includes(status);
+const remove = file => fs.rmSync(file, { force: true });
+
+export function readHubStarts(home, hub, startedTick) {
+  const dir = admissionDir(home, hub);
+  if (!dir) throw Error('not a managed local WebSocket endpoint');
+  let names;
+  try { names = fs.readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  // Receipts predating the owned app-server could not submit on this generation's socket.
+  return names.flatMap(name => {
+    if (!/^start-\d+-[\da-f-]+\.json$/.test(name)) return [];
+    const file = path.join(dir, name);
+    try {
+      const row = JSON.parse(readRegularFile(file));
+      if (typeof row.tick !== 'string' || !/^\d+$/.test(row.tick) || typeof row.threadId !== 'string') throw Error('invalid hub turn receipt');
+      return BigInt(row.tick) >= BigInt(startedTick) ? [{ ...row, clear: () => remove(file) }] : [];
+    } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  });
+}
+
+export async function admitHubTurn(home, hub, threadId, submit, remember) {
+  const location = admissionDir(home, hub);
+  if (!location) return submit();
+  fs.mkdirSync(location, { recursive: true, mode: 0o700 });
+  const dir = fs.realpathSync.native(location);
+  const receipt = path.join(dir, `start-${process.pid}-${randomUUID()}.json`);
+  // Publish before checking the flag. Either the start sees the flag, or the reloader
+  // sees the receipt. Keep it through terminal confirmation, even after the start ack.
+  const row = { tick: process.hrtime.bigint().toString(), threadId };
+  replaceRegularFile(receipt, JSON.stringify(row), { exclusive: true });
+  const clear = () => remove(receipt);
+  try {
+    if (drainActive(dir)) throw Object.assign(Error('hub is draining for a code reload; retry the turn once the hub is healthy'), { code: 'HUB_DRAINING' });
+    const result = await submit();
+    const turnId = result?.turn?.id ?? result?.turnId;
+    if (typeof turnId === 'string' && turnId) {
+      replaceRegularFile(receipt, JSON.stringify({ ...row, turnId }));
+      remember(turnId, clear);
+    }
+    return result;
+  } catch (error) {
+    // A dropped connection (or crashed launcher) does not prove the start was rejected.
+    if (error.code === 'HUB_DRAINING' || error.rpcError) clear();
+    throw error;
+  }
+}

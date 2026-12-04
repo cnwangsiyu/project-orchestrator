@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { lowPriorityProbeScheduler, probeLowPriorityModel, readLowPriorityProbe } from '../lib/trae-low-priority-probe.mjs';
+import { tryHubDrain } from '../lib/hub-admission.mjs';
 import { openHubProbeSession } from '../lib/hub-state.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(),'low-priority-probe-test-'));
@@ -12,7 +13,8 @@ let t = Date.parse('2026-12-04T18:00Z'), now = () => t;
 const resetsAt = t + 120 * min;
 const file = path.join(home,'low-priority-probes',`${model}.json`);
 const ledger = () => JSON.parse(fs.readFileSync(file,'utf8'));
-const options = {home,model,resetsAt,now,timeoutMs:30};
+const hub = 'ws://127.0.0.1:1';
+const options = {home,hub,model,resetsAt,now,timeoutMs:30,admissionHome:home};
 const requests = [];
 let phase = 'instant', status, unconfirmed = false, submitted;
 const transport = async (_hub,observe) => {
@@ -56,6 +58,13 @@ const run = extra => probeLowPriorityModel({...options,connect:transport,...extr
 const turnRequests = () => requests.filter(r=>r.method === 'turn/start');
 
 try {
+  const release = tryHubDrain(home, hub, 1000);
+  try {
+    await run();
+    assert.equal(turnRequests().length, 0);
+    assert.equal(ledger().pending, undefined);
+    assert.equal(ledger().tiny, undefined, 'draining does not consume a probe cadence');
+  } finally { release(); }
   await run();
   assert.equal(turnRequests()[0].params.effort,'low');
   assert.deepEqual(readLowPriorityProbe(home,model,resetsAt,t),

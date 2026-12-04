@@ -41,6 +41,12 @@ untracked files, and changed submodules all count as dirty. Parents are consider
 first so a new gitlink can be followed by a detached submodule update. A parent
 already dirty from an independently advanced submodule remains skipped.
 
+The rules owner's explicit live-switch script also has a post-switch step: after
+verifying the installed HEAD, call `codex-worker.mjs hub-reload --all --background`
+from the installed skill path. See [Reload hubs after a live switch](rules-enforcement.md#reload-hubs-after-a-live-switch)
+for the exact command, health readback, and one-time adoption. The SessionStart
+coordinator does not run launchd operations.
+
 The mini's live landing checkout is eligible when clean on `main`. The updater
 owns `<shared>/autoupdate/<checkout-id>.lock` across fetch/apply, checks Git's
 `index.lock`, and lets Git's own index/ref locks serialize racing owner landings.

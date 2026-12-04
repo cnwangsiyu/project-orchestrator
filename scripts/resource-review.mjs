@@ -7,6 +7,7 @@ import { assessThresholds, inspectLockInterval, reviewLockTiming } from './lib/r
 import { reviewExtras } from './lib/resource-extras.mjs';
 import { RES_CONTRACT_VERSION, laneAdmission } from './lib/resource-locks.mjs';
 import { resourceUtilisation, utilisationLines } from './lib/resource-utilisation.mjs';
+import { hubCodeWarning } from './lib/hub-revision.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
@@ -203,6 +204,10 @@ export function formatReview(r) {
   for (const entry of r.hubSupervisors?.observations ?? []) {
     lines.push(`Hub supervisor ${entry.account}: ${entry.at}, ${entry.state?.mode ?? 'UNKNOWN'}, failures=${entry.state?.failures ?? 'UNKNOWN'}, reason=${entry.state?.reason ?? 'UNKNOWN'}, retry=${entry.state?.retryAt ? new Date(entry.state.retryAt).toISOString() : 'owner repair required'}; tell global-rules owner.`);
     for (const log of entry.logs ?? []) if (log.oversized) lines.push(`Hub log oversized: ${log.name}, ${log.bytes} bytes; reviewed cap=${r.hubSupervisors.latest?.logLimitBytes ?? 'UNKNOWN'} bytes; owner inspects, telemetry never truncates.`);
+  }
+  for (const entry of r.hubSupervisors?.latest?.entries ?? []) {
+    const warning = hubCodeWarning(entry.account, entry.code);
+    if (warning) lines.push(warning);
   }
   for (const error of r.hubSupervisors?.latest?.errors ?? []) lines.push(`Hub supervisor probe UNKNOWN: ${error}`);
   for (const h of r.hubs?.outageObservations ?? []) lines.push(`Hub outage observation: ${h.at}; ${h.state}; missing ports=${h.missingPorts.join(',')}; duration unknown from this observation alone.`);

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { acquireLock, readRegularFile, writeJson } from './shared-file.mjs';
 import { openHubProbeSession } from './hub-state.mjs';
+import { admitHubTurn, terminalHubTurn as terminal } from './hub-admission.mjs';
 import { freshTraeQueueTime, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { poolOf, readPause, readPoolPauses, readModelPauses, notePolicyRestriction } from './trae-health.mjs';
 import { isPolicyBlock } from './policy-block.mjs';
@@ -10,7 +11,6 @@ import { isPolicyBlock } from './policy-block.mjs';
 const cadences = { tiny: TRAE_QUEUE_FRESH_MS, large: 3 * TRAE_QUEUE_FRESH_MS };
 const QUEUE_TIMEOUT_MS = 5 * 60_000;
 export const ROUTE_PROBE_BUDGET_MS = 20_000;
-const terminal = status => ['completed', 'failed', 'interrupted', 'cancelled'].includes(status);
 const idOK = id => typeof id === 'string' && /^[a-z0-9][\w.-]{0,99}$/i.test(id);
 const fileOf = (home, model) => path.join(home, 'low-priority-probes', `${model.toLowerCase()}.json`);
 const read = file => {
@@ -39,7 +39,7 @@ const prompt = kind => kind === 'tiny' ? 'Reply with the single word OK.'
     + Array.from({length:1240}, (_, i) => `row ${10000+i}: The yellow bird passed the green field beside the wooden fence.\n`).join('');
 
 export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal, now = Date.now,
-  connect = openHubProbeSession, timeoutMs = QUEUE_TIMEOUT_MS, routeBudgetMs, canProbe = allowed }) {
+  connect = openHubProbeSession, timeoutMs = QUEUE_TIMEOUT_MS, routeBudgetMs, canProbe = allowed, admissionHome = os.homedir() }) {
   if (!idOK(model) || !(resetsAt > now()) || signal?.aborted) return;
   const routeProbe = routeBudgetMs !== undefined;
   const budget = routeProbe ? Math.min(routeBudgetMs, ROUTE_PROBE_BUDGET_MS) : Infinity;
@@ -49,7 +49,7 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
   const file = fileOf(home, model);
   const release = acquireLock(file, {timeoutMs:0,ownerPid:true});
   if (!release) return;
-  let session, dir, timer, kind, onAbort, ledger, pending, outcome;
+  let session, dir, timer, kind, onAbort, ledger, pending, outcome, priorAttempt, clearAdmission;
   let lastQueue, sawQueue = false, started = false, sentAt, turnEnded = false, closed = false, collecting = true;
   let finishTurn;
   const ended = new Promise(resolve => { finishTurn = resolve; });
@@ -128,7 +128,8 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
       save();
     }
     if (!kind || signal?.aborted || now() >= resetsAt || !canProbe(home,model,now())) return;
-    ledger[kind] = {...ledger[kind], attemptedAt:now(), attemptedResetsAt:resetsAt, outcome:'submitting'};
+    priorAttempt = ledger[kind];
+    ledger[kind] = {...priorAttempt, attemptedAt:now(), attemptedResetsAt:resetsAt, outcome:'submitting'};
     save();
     dir = fs.mkdtempSync(path.join(os.tmpdir(),'trae-queue-probe-'));
     const th = await call('thread/start', {cwd:dir,model,ephemeral:true,sandbox:'read-only',approvalPolicy:'never',
@@ -142,9 +143,12 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
     timer = setTimeout(() => finishTurn(sawQueue && !started ? 'queued-timeout' : 'probe-timeout'), workMs);
     onAbort = () => finishTurn('supervisor-stopped');
     signal?.addEventListener('abort',onAbort,{once:true});
-    const accepted = call('turn/start', {threadId,model,effort:kind === 'tiny' ? 'low' : 'medium',
+    const accepted = admitHubTurn(admissionHome, hub, threadId, () => call('turn/start', {threadId,model,effort:kind === 'tiny' ? 'low' : 'medium',
       sandboxPolicy:{type:'readOnly',networkAccess:false},
-      input:[{type:'text',text:prompt(kind)}]}, timeoutMs + 5000).then(ts => {
+      input:[{type:'text',text:prompt(kind)}]}, timeoutMs + 5000), (_, clear) => {
+      clearAdmission = clear;
+      if (turnEnded) clear();
+    }).then(ts => {
       if (closed) return;
       pending.turnId ??= ts.turn?.id ?? ts.turnId;
       save();
@@ -153,6 +157,11 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
     outcome = await Promise.race([accepted,ended]);
   } catch (error) {
     outcome = 'unavailable';
+    if (error.code === 'HUB_DRAINING' && pending) {
+      turnEnded = true;
+      outcome = null;
+      if (priorAttempt) ledger[kind] = priorAttempt; else delete ledger[kind];
+    }
     if (error.rpcError && isPolicyBlock({status:'failed',error:error.rpcError})) {
       notePolicyRestriction(home, '983 (provider policy block on queue probe)', now(), model);
       if (kind && ledger?.[kind]) delete ledger[kind].sample;
@@ -177,12 +186,15 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
           turnEnded = turnEnded || await priorSettled(pending,true);
         } catch { /* A terminal notification can confirm interruption even if the read fails. */ }
       }
-      if (pending && turnEnded) delete ledger.pending;
+      if (pending && turnEnded) {
+        delete ledger.pending;
+        try { clearAdmission?.(); } catch { /* The reload census can reconcile it. */ }
+      }
       if (outcome && kind && ledger?.[kind]) {
         ledger[kind].outcome = pending && !turnEnded ? `${outcome}-settlement-unconfirmed` : outcome;
         ledger[kind].finishedAt = now();
         save();
-      }
+      } else if (pending && turnEnded) save();
     } finally {
       closed = true;
       try { session?.close(); }

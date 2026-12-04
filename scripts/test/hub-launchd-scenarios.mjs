@@ -9,6 +9,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { hubDirectory, HUB_LOG_LIMIT, readHubDiagnostics, readHubState, writeHubLog } from '../lib/hub-state.mjs';
+import { readHubRuntime } from '../lib/hub-revision.mjs';
 import { formatReview, review } from '../resource-review.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -99,6 +100,9 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
   let run = start('main'); await waitFile(marker, run);
   assert.equal(JSON.parse(fs.readFileSync(starts, 'utf8').trim()).noAutoUpgrade, '1');
   const hubPid = Number(fs.readFileSync(marker, 'utf8'));
+  const runtime = readHubRuntime(tmp, 'main');
+  assert.equal(runtime.pid, run.child.pid); assert.equal(runtime.childPid, hubPid);
+  assert.equal(runtime.entry, worker); assert.equal(runtime.hub, 'ws://127.0.0.1:1');
   run.child.kill('SIGTERM'); assert.equal((await run.exited)[0], 0);
   assert.ok(!fs.existsSync(marker)); assert.throws(() => process.kill(hubPid, 0));
   console.log('ok   unreachable hub starts as an owned foreground child and stops with its supervisor');
@@ -106,6 +110,7 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
   reset(); fs.writeFileSync(marker, 'external');
   run = start('b'); await waitLog('b', false, 0, 'standby; reachable hub retained', run);
   assert.equal(run.child.exitCode, null); assert.ok(!fs.existsSync(starts));
+  assert.equal(readHubRuntime(tmp, 'b').childPid, null);
   run.child.kill('SIGTERM'); assert.equal((await run.exited)[0], 0);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'external');
   console.log('ok   successful empty-list probe retains reachable hub without restart/duplicate/kill');

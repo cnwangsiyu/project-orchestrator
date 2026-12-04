@@ -15,6 +15,7 @@ import path from 'node:path';
 import { readState, readProfiles, analyze, leanLines, winState, weekly, fmt, fmtAgo, POLICY, SHARED } from './lib/state.mjs';
 import { PERSONAL_PRIORITY_FILE, personalPriorityWindow } from './lib/pipeline/personal-priority.mjs';
 import { probeHub } from './lib/hub-state.mjs';
+import { hubCodeWarning, readHubLiveCode } from './lib/hub-revision.mjs';
 import { runningWorkers } from './lib/running-workers.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 import { readQuotaWarnings, checkQuotaWarnings } from './lib/worker-quota-warnings.mjs';
@@ -47,8 +48,8 @@ if (args.includes('--running')) {
   }
   process.exit(0);
 }
-const hubCheckedAt = Date.now();
-const hubs = await Promise.all(Object.entries(profiles).map(([account, profile]) => probeHub({ home: os.homedir(), account, hub: profile.hub })));
+const hubCheckedAt = Date.now(), liveHubCode = readHubLiveCode(os.homedir());
+const hubs = await Promise.all(Object.entries(profiles).map(([account, profile]) => probeHub({ home: os.homedir(), account, hub: profile.hub, live: liveHubCode })));
 for (const hub of hubs.filter(h => h.state !== 'up')) try {
   const result = notifyMonitorFailure(`hub/${hub.account}/${hub.state}`, { event: hub.state === 'down' ? 'failed' : 'stalled' });
   if (result.unknown) console.error(`Monitoring notification UNKNOWN: ${result.unknown}`);
@@ -108,7 +109,11 @@ for (const runtime of Object.values(browserReadiness)) console.log(`  browser ${
 const cw = weekly(data.claude);
 for (const w of data.claude ?? []) row('claude', '', w, w === cw ? st.claude.week : winState(w, null));
 if (!data.claude) console.log(`  claude unavailable: ${data.errors.claude ?? 'unknown error'}`);
-for (const hub of hubs) console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running`);
+for (const hub of hubs) {
+  console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running; loaded=${hub.code.loadedRevision ?? 'UNKNOWN'} live=${hub.code.liveRevision ?? 'UNKNOWN'}`);
+  const warning = hubCodeWarning(hub.account, hub.code);
+  if (warning) console.log(`    WARNING: ${warning}`);
+}
 for (const row of running.unresolved) console.log(`  running UNKNOWN ${row.account}/${row.thread}: ${row.reason}`);
 for (const r of st.codex.rows) {
   const tag = `${r.a.name}${r.a.email ? ` ${r.a.email}` : ''} `;

@@ -3,6 +3,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { readHubState, writeHubState, writeHubLog } from './hub-state.mjs';
+import { readLiveHubCode, writeHubRuntime } from './hub-revision.mjs';
 import { lowPriorityProbeScheduler } from './trae-low-priority-probe.mjs';
 import { traeQuota } from './state.mjs';
 
@@ -17,10 +18,12 @@ export const hubListReachable = ({ script, account, env = process.env, timeoutMs
 };
 
 // launchd owns this long-lived parent and its foreground children, not a Claude session.
-export const runHubForeground = async ({ account, profile, hub, script, home, interval = 10000,
+export const runHubForeground = async ({ account, profile, hub, script, entry = script, home, interval = 10000,
   configError = false, baseBackoffMs = 30000, maxFailures = 5, stableMs = 60000, probeTimeoutMs = 6000 }) => {
   if (!Number.isFinite(interval) || interval < 10) throw Error('invalid hub check interval');
   const name = account ?? 'main';
+  const revision = readLiveHubCode(path.dirname(path.dirname(script)))?.revision ?? null;
+  let startedAt = Date.now(), startedTick = process.hrtime.bigint().toString();
   const lowPriority = profile?.kind === 'trae' && profile.home && process.env.TRAE_PROBE !== '0' && process.env.TRAE_LOW_PRIORITY_PROBE !== '0'
     ? lowPriorityProbeScheduler({home:profile.home,hub,readQuota:async signal => {
       const {stdout} = await runFile(process.execPath,[script,'--account',name,'usage'],{timeout:12_000,signal});
@@ -85,6 +88,8 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
     if (!reachable) {
       const env = { ...process.env, ...sharedCliEnv };
       if (profile?.kind === 'trae') delete env.CODEX_HOME;
+      startedAt = Date.now();
+      startedTick = process.hrtime.bigint().toString();
       hubChild = launch(profile?.kind === 'trae' ? profile.bin ?? 'traex' : 'codex', ['app-server', '--listen', hub], env);
       log(`hub recovered: ${name}; tell the global-rules owner`, true);
       let ready = false;
@@ -96,6 +101,7 @@ export const runHubForeground = async ({ account, profile, hub, script, home, in
     }
     const healthyAt = Date.now(), priorFailures = readHubState(home, name)?.failures ?? 0;
     let stable = false;
+    writeHubRuntime(home, name, { pid: process.pid, childPid: hubChild?.pid ?? null, startedAt, startedTick, revision, hub, entry });
     writeHubState(home, name, { mode: 'HEALTHY', failures: priorFailures, t: healthyAt, retryAt: null, reason: 'NONE' });
     log(`launchd hub supervisor: ${name}${reachable ? ' (standby; reachable hub retained)' : ''}`);
     if (lowPriority) log(`TRAE low-priority probe scheduler enabled: ${path.join(profile.home,'low-priority-probes')}`);

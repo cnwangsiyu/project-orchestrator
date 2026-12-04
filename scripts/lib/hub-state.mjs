@@ -3,13 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { rulesShared } from './global-rules.mjs';
 import { notifyMonitorFailure } from './monitor-notify.mjs';
+import { hubDirectory, hubAccountId as accountId, hubCodeStatus, readHubLiveCode } from './hub-revision.mjs';
 
+export { hubDirectory };
 export const HUB_LOG_LIMIT = 8 * 2 ** 20;
-export const hubDirectory = (home) => path.join(home, '.claude/orchestrator/_shared/hub-launchd');
-const accountId = (account) => {
-  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(account)) throw Error('invalid hub account ID');
-  return account;
-};
 const stateFile = (home, account) => path.join(hubDirectory(home), `${accountId(account)}.state.json`);
 
 export function readHubState(home, account) {
@@ -121,7 +118,8 @@ export async function openHubProbeSession(url, onMessage, { timeoutMs = 5000, re
   } catch (error) { close(); throw error; }
 }
 
-export async function probeHub({ home, account, hub, timeoutMs = 1200, health, probe } = {}) {
+export async function probeHub({ home, account, hub, timeoutMs = 1200, health, probe, live } = {}) {
+  const code = hubCodeStatus(home, account, { live, hub });
   let supervisor = null;
   try { supervisor = readHubState(home, account); } catch {}
   let endpoint;
@@ -131,20 +129,20 @@ export async function probeHub({ home, account, hub, timeoutMs = 1200, health, p
       || url.username || url.password) throw Error('non-local hub');
     url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
     url.pathname = `${url.pathname.replace(/\/$/, '')}/healthz`; endpoint = String(url);
-  } catch { return { account, state: 'down', supervisor, health: false, probe: false, reason: 'hub endpoint unavailable' }; }
+  } catch { return { account, state: 'down', supervisor, code, health: false, probe: false, reason: 'hub endpoint unavailable' }; }
   const [http, rpc] = await Promise.allSettled([
     health ? health(endpoint) : fetch(endpoint, { signal: AbortSignal.timeout(timeoutMs) }).then(r => r.ok),
     probe ? probe() : hubRPC(hub, null, {}, timeoutMs),
   ]);
   const healthy = http.status === 'fulfilled' && http.value === true, reachable = rpc.status === 'fulfilled' && rpc.value !== false;
   const state = reachable ? 'up' : healthy ? 'slow-probe' : 'down';
-  return { account, state, supervisor, health: healthy, probe: reachable,
+  return { account, state, supervisor, code, health: healthy, probe: reachable,
     reason: state === 'down' && supervisor?.mode === 'HEALTHY' ? 'supervisor says HEALTHY; current probes failed' : null };
 }
 
-export function writeHubLog(home, account, chunk, error = false, limit = HUB_LOG_LIMIT) {
+export function writeHubLog(home, account, chunk, error = false, limit = HUB_LOG_LIMIT, reload = false) {
   if (!Number.isSafeInteger(limit) || limit <= 0) throw Error('invalid hub log limit');
-  const file = path.join(hubDirectory(home), `${accountId(account)}${error ? '.err' : ''}.log`);
+  const file = path.join(hubDirectory(home), `${accountId(account)}${reload ? '.reload' : error ? '.err' : ''}.log`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
   if (data.length > limit) data = data.subarray(data.length - limit);
@@ -169,11 +167,11 @@ export function writeHubLog(home, account, chunk, error = false, limit = HUB_LOG
 
 // Metadata only: never read hub/proxy log contents or account/login files.
 export function readHubDiagnostics(home, accounts = ['ttadk', 'trae', ...configuredPersonalAccounts(accountRegistryPath(process.env, home))]) {
-  const errors = [];
+  const errors = [], live = readHubLiveCode(home);
   const entries = accounts.map((account) => {
     let state = null;
     try { state = readHubState(home, account);if(!state) errors.push(`${account}: supervisor state UNKNOWN (missing)`); } catch { errors.push(`${account}: supervisor state UNKNOWN`); }
-    const logs = ['.log', '.err.log', '.log.1', '.err.log.1'].map((suffix) => {
+    const logs = ['.log', '.err.log', '.log.1', '.err.log.1', '.reload.log', '.reload.log.1'].map((suffix) => {
       const file = path.join(hubDirectory(home), `${accountId(account)}${suffix}`);
       try {
         const stat = fs.lstatSync(file);
@@ -181,7 +179,7 @@ export function readHubDiagnostics(home, accounts = ['ttadk', 'trae', ...configu
         return { name: path.basename(file), bytes: stat.size, oversized: stat.size > HUB_LOG_LIMIT };
       } catch (error) { if (error.code !== 'ENOENT') errors.push(`${account}: log size UNKNOWN`); return { name: path.basename(file), bytes: null, oversized: null }; }
     });
-    return { account, state, logs };
+    return { account, state, code: hubCodeStatus(home, account, { live }), logs };
   });
   return { complete: errors.length === 0, entries, errors, logLimitBytes: HUB_LOG_LIMIT, source: 'job-owned hub supervisor state and log sizes only' };
 }

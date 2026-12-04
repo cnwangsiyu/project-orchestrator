@@ -135,13 +135,38 @@ labels before bootstrap; don't overwrite an existing agent without review. To re
 `launchctl bootout gui/$(id -u)/dev.project-orchestrator.hub.<account>`; it stops only owned children, not a reachable
 unmanaged hub retained in standby. No install/bootstrap/bootout command was run by this task.
 
-Updating the checkout does not reload a running Node supervisor. After landing a TRAE scheduler change, the
-global-rules owner should wait for TRAE turns to drain before reloading the TRAE LaunchAgent
-(`launchctl kickstart -k "gui/$(id -u)/dev.project-orchestrator.hub.trae"`). Do not do this mid-turn: the
-supervisor may own the app-server. Verify the new supervisor PID, `codex-worker --account trae list --limit 1`,
-and the scheduler-enabled line in `hub-launchd/trae.log`. When `usage` shows a depleted model with a future
-reset, verify a new attempt in `<TRAE home>/low-priority-probes/<model>.json`; do not expect attempts for
-nondepleted models, or when `TRAE_PROBE=0` or `TRAE_LOW_PRIORITY_PROBE=0`.
+### Reload hubs after a live switch
+
+Updating a checkout does not reload a running Node supervisor. In the rules owner's live-switch script, **after**
+the installed checkout is switched and its new HEAD verified, schedule the reload through the same installed entry
+used by the LaunchAgents (not through the candidate worktree):
+
+```bash
+"$node" "$skill/scripts/codex-worker.mjs" hub-reload --all --max-wait 4h --background
+```
+
+`$node` is the absolute Node binary and `$skill` is the stable installed skill path used to render the agents.
+The command prints a scheduling receipt and returns without waiting for turns. Read `hub-launchd/<account>.reload.log`
+for each terminal result. `hub-reload --account <name> [--max-wait 4h]` runs in the foreground; `--all` checks
+registered accounts and skips unloaded labels. A matching revision is a no-op. For a stale owned hub, the command
+waits up to the drain deadline, then fences kit turn admission, rechecks loaded threads and submitted starts, and
+runs one `launchctl kickstart -k`. It keeps the fence through `list --limit 1` and new PID/revision verification
+(up to 45 seconds after kickstart), then logs both generations. Unknown activity or a lost start acknowledgement
+never counts as idle. Do not use independent/raw app-server clients on these managed ports: their RPCs do not
+honor the kit's admission fence.
+
+One-time adoption: a pre-reload supervisor reports loaded code `UNKNOWN`, and its in-process probes don't honor
+this fence. The owner must schedule an idle maintenance window, pause all admission (including legacy launchers
+and probes), positively verify no running or starting turns, and perform the initial reload before using automation.
+No automatic bootstrap or unmanaged-hub restart is attempted. If an in-flight submission is unconfirmed, reconcile
+it with the hub or handle it in owner maintenance; do not delete receipts to force a restart. After a reload process
+crash, an abandoned `admission-<port>/drain.json` can be removed by the owner only after checking that the owner
+PID is gone, its expiry has passed, and launchd and the hub are settled.
+
+`quota.mjs`, worker `status`, and nightly resource health show the loaded and/or live revisions. Health warns after
+one hour of known revision mismatch. For TRAE scheduler changes also verify the scheduler-enabled line in
+`hub-launchd/trae.log`. A new attempt in `<TRAE home>/low-priority-probes/<model>.json` is expected only for eligible
+depleted models with a future reset and with neither `TRAE_PROBE` nor `TRAE_LOW_PRIORITY_PROBE` disabled.
 
 The renderer defaults to absolute `process.execPath`; an explicit `--node` must be absolute, not `node` or a
 relative path. Under nvm/zsh `command -v node` can return a bare shell-resolved name. If overriding, obtain the
