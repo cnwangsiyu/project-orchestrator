@@ -89,6 +89,31 @@ if (action === 'check') {
     state.devices[device][id] = { ...old, replacement: loan };
     writeState(state);
   });
+} else if (action === 'cancel-self' || action === 'restore-pending-self') {
+  const restoring = action === 'restore-pending-self';
+  const [deviceValue, idValue, expectedValue, name, version] = args;
+  if (args.length !== (restoring ? 5 : 3)) fail('device-app pending replacement arguments invalid');
+  const device = deviceId(deviceValue), id = bundle(idValue);
+  const expected = JSON.parse(expectedValue);
+  withLock(() => {
+    const state = readState(), old = record(state, device, id);
+    const loan = old?.replacement;
+    if (loan?.phase !== 'pending' || !loan.approvedCard || !loan.original
+      || loan.owner !== old.project || loan.project !== old.project || loan.approvedBy !== old.project
+      || loan.task !== old.task || JSON.stringify(old) !== JSON.stringify(expected)) {
+      fail('completion requires the unchanged same-project pending replacement');
+    }
+    if (restoring) {
+      if (name !== loan.original.name || version !== loan.original.version) {
+        fail('restore readback does not match the recorded original APK');
+      }
+      old.name = name;
+      old.version = version;
+      old.at = Math.floor(Date.now() / 1000);
+    }
+    delete old.replacement;
+    writeState(state);
+  });
 } else if (action === 'claim') {
   const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = ''] = args;
   if (args.length < 6 || args.length > 10) fail('device-app claim internal arguments invalid');

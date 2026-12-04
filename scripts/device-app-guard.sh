@@ -5,11 +5,11 @@
 set -euo pipefail
 
 usage() {
-  echo 'usage: device-app-guard.sh --device ID --bundle BID --project P --expect-name NAME --actual-name NAME|- --actual-version VERSION|-' >&2
+  echo 'usage: device-app-guard.sh --device ID --bundle BID --project P --expect-name NAME --actual-name NAME|- --actual-version VERSION|- [--pending-test-sha256 SHA256]' >&2
   exit 2
 }
 
-device= bundle= project= expected= actual_name= actual_version=
+device= bundle= project= expected= actual_name= actual_version= pending_test_sha=
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
@@ -19,6 +19,7 @@ while [ "$#" -gt 0 ]; do
     --expect-name) expected="$2" ;;
     --actual-name) actual_name="$2" ;;
     --actual-version) actual_version="$2" ;;
+    --pending-test-sha256) pending_test_sha="$2" ;;
     *) usage ;;
   esac
   shift 2
@@ -31,6 +32,23 @@ res="${DEVICE_APP_RES:-$(cd "$(dirname "$0")" && pwd)/res/res}"
 check=$("$res" device-app check --device "$device" --bundle "$bundle" --project "$project" --expect-name "$expected" 2>&1) || true
 case "$check" in
   OWNED-BY-YOU)
+    if [ -n "$pending_test_sha" ]; then
+      if "$res" device-app list --device "$device" 2>/dev/null | node -e '
+const [bundle, project, expected, actualName, actualVersion, sha] = process.argv.slice(1);
+const row = JSON.parse(require("fs").readFileSync(0, "utf8")).find(value => value.bundle === bundle);
+const loan = row?.replacement;
+if (!(row?.project === project && row.name === expected && loan?.phase === "pending"
+  && loan.owner === project && loan.project === project && loan.approvedBy === project
+  && loan.task === row.task && loan.approvedCard && loan.original
+  && loan.name === actualName && loan.version === actualVersion
+  && /^[a-f0-9]{64}$/.test(sha) && loan.sha256 === sha)) process.exit(3);
+' "$bundle" "$project" "$expected" "$actual_name" "$actual_version" "$pending_test_sha"; then
+        echo "DEVICE-APP-GUARD PASS: $project owns recorded pending test APK for $bundle ($actual_name $actual_version)"
+        exit 0
+      fi
+      echo 'DEVICE-APP-GUARD REFUSED: observed APK does not match the pending same-project replacement' >&2
+      exit 3
+    fi
     # Check returns OUR ownership and the expected registered display name.
     # The registry is JSON so ask list for the last registered version only.
     registered=$("$res" device-app list --device "$device" 2>/dev/null | node -e '
