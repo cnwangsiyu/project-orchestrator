@@ -152,7 +152,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   return freeze({ candidateId: candidate.id, startDelayMin: unknown ? null : raw.startDelayMin,
     completionMin: stalled ? null : raw?.completionMin ?? workMin, stalled, basis: raw?.basis ?? 'unknown', confidence: stalled ? 'STALLED' : unknown ? 'UNKNOWN'
       : rows === exact ? 'measured' : 'fallback',
-    // Admission under the ten-minute rule keeps the lane in its normal route
+    // Admission under the queue threshold keeps the lane in its normal route
     // rung; ETA output still reports the real measured/estimated queue wait.
     routingStartDelayMin: admission?.allowed ? 0 : unknown ? null : raw?.startDelayMin,
     routingCompletionMin: admission?.allowed && finite(raw?.completionMin)

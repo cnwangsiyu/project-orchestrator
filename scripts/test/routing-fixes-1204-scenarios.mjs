@@ -77,8 +77,8 @@ try {
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
     assert.equal(pick(raw).modelId,oldSol);
   });
-  for (const wait of [null,9,10]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:11});
+  for (const wait of [null,14,15]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
+    const raw=fixture();exhaust(raw,sol,{wait:16});
     Object.assign(lane(raw,oldSol),{readyAt:null,position:wait,drainPerMin:wait===null?null:1,queueState:wait===null?null:'queued'});
     raw.etaHistory=[oldSol,flash].flatMap(modelId=>[1,2,3].map(i=>({attemptId:`${modelId}-${i}`,accountId:'trae',modelId,
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
@@ -92,11 +92,12 @@ try {
     const raw=fixture();exhaust(raw,astra);
     assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,oldAstra);
   });
-  for(const wait of [10,11,800]) check(`TTADK ${wait}-minute start observes the company service boundary`,()=>{
-    const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id==='ttadk').providerDenied=false;
-    Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:wait,queueState:'queued'});
-    const {plan}=run(raw);assert.equal(plan.primary.candidate.accountId,wait<=10?'ttadk':'main');
-    if(wait>10)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
+  for (const [account, model] of [['ttadk', oldSol], ['cursor', sol]]) for (const wait of [15,16,800])
+  check(`${account} ${wait}-minute start observes the company service boundary`,()=>{
+    const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id===account).providerDenied=false;
+    Object.assign(lane(raw,model,account),{readyAt:null,position:wait,queueState:'queued'});
+    const {plan}=run(raw);assert.equal(plan.primary.candidate.accountId,wait<=15?account:'main');
+    if(wait>15)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
   });
   for(const fallback of [flash,old,terra]) check(`ready Cursor Sol precedes company downgrade ${fallback} and personal`,()=>{
     const raw=fixture();denyCompany(raw);
@@ -110,17 +111,37 @@ try {
     const {plan}=run(raw,t);assert.equal(plan.kind,'launch');assert.equal(plan.primary.candidate.accountId,'main');assert.equal(plan.primary.candidate.modelId,sol);
     assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
     raw.accounts.find(a=>a.id==='trae').providerDenied=false;
-    exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});
+    exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
     assert.equal(pick(raw,t).modelId,sol,'environment failure does not escalate to company Astra');
   });
-  check('normal Sol pools precede high-priority Astra',()=>{assert.equal(pick(fixture()).modelId,sol);});
+  for (const [account, model] of [['trae', sol], ['ttadk', oldSol], ['cursor', sol], ['trae', astra]]) {
+    for (const category of ['implement', 'review']) check(`normal ${category} selects ${account}/${model} in Sol-before-Astra order`,()=>{
+      const raw=fixture();
+      raw.accounts.filter(a=>['ttadk','cursor'].includes(a.kind)).forEach(a=>{a.providerDenied=false;});
+      if (model!==sol || account!=='trae') {
+        exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
+      }
+      if (account==='cursor' || model===astra) {
+        Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:16,queueState:'queued'});
+      }
+      if (model===astra) raw.accounts.find(a=>a.id==='cursor').providerDenied=true;
+      raw.etaHistory=[['trae',sol,60],['ttadk',oldSol,40],['cursor',sol,5],['trae',astra,1]]
+        .flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({attemptId:`${accountId}-${modelId}-${i}`,accountId,modelId,
+          category,effort:'high',attributed:true,minutes})));
+      const {plan}=run(raw,spec({category}));
+      const primary=plan.primary?.candidate;
+      assert.deepEqual([primary?.accountId,primary?.modelId],[account,model],JSON.stringify(
+        plan.trace.candidates.filter(r=>r.candidate.effort==='high').map(r=>[r.candidate.accountId,r.candidate.modelId,
+          r.estimate.startDelayMin,r.predicates.filter(p=>!p.ok).map(p=>p.reason.code)])));
+    });
+  }
   check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});
+    const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
     Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});
     assert.equal(pick(raw).modelId,astra);
   });
   check('normal Astra needs priority quota and light excludes Astra',()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:11});exhaust(raw,oldSol,{wait:11});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
+    const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
     assert.equal(pick(raw).accountId,'main');
     const light=pick(fixture(),spec({category:'lookup'}));assert.ok(![astra,oldAstra].includes(light.modelId));
   });
@@ -129,12 +150,12 @@ try {
     const {plan}=run(raw,spec({previousAttempts:[{id:'quality',taskId:'routing-fixes',role:'primary',actualStatus:'KNOWN',actual:{accountId:'trae',modelId:sol,effort:'high'},state:'failed',failureKind:'quality',qualityFailure:true}]}));
     assert.ok(plan.trace.candidates.filter(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===oldSol).every(r=>r.predicates.some(p=>p.reason?.code==='RETRY_BELOW_ACTUAL_FLOOR')));
   });
-  check('automatic no-work personal choice starts at 10 minutes and preserves other gates',()=>{
+  check('automatic no-work personal choice starts at 15 minutes and preserves other gates',()=>{
     const approved={approvalRef:companyCannotServeApprovalRef,personalFallback:{approvalRef:companyCannotServeApprovalRef,quotaApproved:true}};
-    assert.equal(companyUnavailableQueueGrant(approved,policy,9),false);
-    assert.equal(companyUnavailableQueueGrant(approved,policy,10),true);
-    assert.equal(companyUnavailableQueueGrant(approved,{...policy,enabled:false},11),false);
-    assert.equal(companyUnavailableQueueGrant({...approved,approvalRef:'unscoped'},policy,11),false);
+    assert.equal(companyUnavailableQueueGrant(approved,policy,14),false);
+    assert.equal(companyUnavailableQueueGrant(approved,policy,15),true);
+    assert.equal(companyUnavailableQueueGrant(approved,{...policy,enabled:false},16),false);
+    assert.equal(companyUnavailableQueueGrant({...approved,approvalRef:'unscoped'},policy,16),false);
     const raw=fixture();denyCompany(raw);
     const profiles=Object.fromEntries(raw.accounts.map(a=>[a.id,{kind:a.kind,home:tmp,hub:'ws://127.0.0.1:1'}]));
     const row={owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',account:'trae',model:sol,effort:'high',thread:'fixture',turn:'turn',name:'routing-fixes',project:'fixture'};
@@ -142,11 +163,11 @@ try {
     const context={task:spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name}}),snapshot:createSnapshot(raw),profiles,root,now,args};
     const launch={defaults:{'route-args':JSON.stringify(args)}};
     const options=(age,extra={})=>queueOptions(row,{state:'queued',since:now-age*min,position:100,drainPerMin:0,...extra},launch,now,context);
-    assert.ok(!options(9).some(o=>o.automaticDefault));
-    const personal=options(10).find(o=>o.automaticDefault);assert.equal(personal.account,'main');assert.equal(personal.approvalRef,companyCannotServeApprovalRef);
-    assert.ok(!options(11,{workStarted:true}).some(o=>o.automaticDefault));
+    assert.ok(!options(14).some(o=>o.automaticDefault));
+    const personal=options(15).find(o=>o.automaticDefault);assert.equal(personal.account,'main');assert.equal(personal.approvalRef,companyCannotServeApprovalRef);
+    assert.ok(!options(16,{workStarted:true}).some(o=>o.automaticDefault));
     context.task=spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name,signing:true}});
-    assert.ok(!options(11).some(o=>o.automaticDefault));
+    assert.ok(!options(16).some(o=>o.automaticDefault));
   });
   check('route CLI persists candidate reasons and numeric bucket evidence',()=>{
     const raw=fixture();const snapshot=path.join(tmp,'snapshot.json'),log=path.join(tmp,'route.jsonl');fs.writeFileSync(snapshot,JSON.stringify(raw));

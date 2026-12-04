@@ -169,16 +169,25 @@ TRAE foreground tier lists are:
 | Tier | Qualified preference |
 |---|---|
 | Light | GPT-5.6-Terra, GPT-5.5, DeepSeek-V4.1-Flash |
-| Normal | Both Sol pools; high-priority TRAE Astra when Sol cannot serve; GPT-5.6-Sol, GPT-5.6-Terra, DeepSeek-V4.1-Flash |
+| Normal | TRAE Sol (6.2 and 6.1), TTADK Sol, scoped Cursor Sol, then high-priority TRAE Astra; eligible personal Sol precedes GPT-5.6-Sol/Terra/Flash |
 | Hard | Both Astra pools, then both Sol pools |
 
 For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. A proper-tier company lane within three minutes of the fastest measured finish still wins. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
 
-Use the tier preference table to resolve equivalent qualified lanes. Admission is per TRAE model. When its existing quota evidence says high-priority quota remains, load does not exclude it; only a measured/estimated queue strictly above 10 minutes or an observed stall does. With depleted, absent or unknown high-priority evidence, apply the low-priority rule: exclude only for load strictly above 120%, queue strictly above 10 minutes, or an observed stall. Unknown priority is low priority. A queue exactly at 10 minutes or load exactly at 120% remains eligible. The route explanation records high-priority yes/no, model load, queue estimate and the applicable threshold.
+Use the tier preference table to resolve equivalent qualified lanes. An admitted
+same-tier TRAE lane precedes TTADK even with a slower finish estimate, except
+when TTADK quota is projected to expire unused. The company/personal finish tie
+remains separate. Admission is per TRAE model. With high-priority quota, ignore
+load; only a measured/estimated queue strictly above 15 minutes or an observed
+stall excludes the lane. With depleted, absent or unknown priority, also
+exclude load strictly above 120%. Exactly 15 minutes and 120% remain eligible.
+The route explanation records the priority state, load, queue and threshold.
 
-Card **C-20261204-astra-normal** (“普通任务也用”): for normal-tier work,
+Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the user on
+2026-12-04: “另外，普通任务中，优先 trae 的 sol 模型，然后 ttadk 的 sol 模型，没有其他模型可用再考虑用 astra 吧，因为 trae 的 astra 高优额度更稀缺一些，长时间都处于满负载状态”. For normal-tier work,
 TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
-when qualified Sol pools cannot serve, before GPT-5.6-Sol/Terra/Flash or personal.
+only when no qualified TRAE, TTADK or scoped Cursor Sol can serve, before
+GPT-5.6-Sol/Terra/Flash or personal.
 Astra remains outside light-tier work. Hard work continues Astra → Sol. Astra's
 fresh high-priority units plus healthy, non-stalled queue evidence can qualify it
 without a load reading. Recent queue and worker-health records keep model
@@ -186,8 +195,9 @@ attribution; Sol progress does not clear an Astra stall.
 
 Queue timing has three distinct scopes. The enabled fallback policy issues a
 notice after **5 minutes** (or immediately when a faster eligible company lane
-is discovered). **10 minutes** is the admission boundary on every company
-provider and the initial no-work handoff deadline: a queue exactly at the
+is discovered). User, 2026-12-04: “把十分钟的排队等待时间改成 15 分钟吧”.
+**15 minutes** is the admission boundary on every company provider and the
+confirmed no-work handoff deadline, including the second hop. A queue exactly at the
 boundary is admitted; above it the company lane cannot serve. At the deadline,
 confirm no work and no active tools, cancel and read back termination, return
 owned resources, exclude the source lane, then rerun the qualified order.
@@ -242,7 +252,7 @@ without exporting tokens, reading credential files or clearing restrictions.
 Current acquisition refreshes individual stale/negative account readings through
 authenticated read-only status commands; it never exports credentials or clears
 restriction generations. No runnable company lane waits for a future quota
-reset. In normal order, browser and ui-browser prefer observed free TRAE Playwright capacity, then
+reset. Before ETA ordering, browser and ui-browser prefer admitted TRAE Playwright capacity, then
 usable TTADK → browser-ready personal ChatGPT → Claude in Chrome. Personal ChatGPT asks on company devices; ordinary Claude asks on every device. Desktop: TTADK → browser-ready personal ChatGPT (ask), never TRAE/Claude. --signing uses ordinary full-access Codex-family workers subject to quota gates for registered
 own-test packages and allowlisted identities; the resident Claude signer is retired.
 

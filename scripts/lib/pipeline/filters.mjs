@@ -199,7 +199,7 @@ export function pPreviousFloor(t, s, c, context = {}) {
     && c.family === 'gpt' && !['sol', 'astra'].includes(policyModel(c.modelId)))
     return deny('pPreviousFloor', 'RETRY_LIGHT_REQUIRES_SOL', 'A failed light quality rung requires the Sol retry or a stronger model.', c);
   for (const a of relevant) {
-    // A confirmed no-work ten-minute handoff is capacity evidence, not a
+    // A confirmed no-work handoff at the queue deadline is capacity evidence, not a
     // quality attempt. Re-run the ordinary ladder with the source lane excluded.
     if (a.rerouteDecision === traeStrongDecision && a.state === 'cancelled-no-work'
       && a.usefulWork === false && a.cancellationEvidenceId) continue;

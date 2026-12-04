@@ -47,7 +47,7 @@ export function presentRoute(plan, view, context) {
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
   if (plan.kind==='launch' && t.tier==='normal' && t.category!=='image-read' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
-    why.push('C-20261204-astra-normal: Sol pools cannot serve; high-priority TRAE Astra precedes downgrades and personal quota.');
+    why.push('C-20261204-astra-normal: no qualified company Sol lane can serve; high-priority TRAE Astra precedes downgrades and personal quota.');
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
   const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)

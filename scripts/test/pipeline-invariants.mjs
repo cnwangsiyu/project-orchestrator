@@ -13,6 +13,7 @@ import { estimateCandidate } from '../lib/pipeline/estimate.mjs';
 import { resWorkerSandbox, resWorkerSandboxVerified } from '../lib/worker-launch.mjs';
 import { orderCandidates } from '../lib/pipeline/choose.mjs';
 import { VERSION, EFFORTS, stable } from '../lib/pipeline/common.mjs';
+import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
 
 const NOW = 1800000000000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', FLASH = 'deepseek-v4.1-flash', KIMI = 'kimi-k3';
 const clone = (x) => structuredClone(x);
@@ -409,6 +410,53 @@ test('normal and light ladders keep TRAE lanes unless the new thresholds are exc
   Object.assign(hard.lanes[0],{mode:'low-priority',progressAt:NOW,state:'ready'});
   assert.equal(run(task('debug'),hard).primary.candidate.modelId,ASTRA,'unknown priority uses low-priority thresholds and keeps the hard Astra rung');
 });
+test('company routing prefers admitted same-tier TRAE and admitted Playwright', () => {
+  const picks = [];
+  const expected = [];
+  for (const [category, modelId, effort] of [
+    ['implement', SOL, 'high'], ['implement-hard', ASTRA, 'xhigh'],
+    ['lookup', 'gpt-5.6-terra', 'medium'], ['review', SOL, 'high'],
+    ['browser', SOL, 'medium'], ['ui-browser', SOL, 'high'], ['computer-use', SOL, 'medium'],
+  ]) {
+    const browser = ['browser', 'ui-browser'].includes(category), desktop = category === 'computer-use';
+    const spec = task(category, browser ? { allowedOrigins: ['https://example.test'] }
+      : desktop ? { allowedApps: ['com.example.calc'], impact: 'throwaway' } : {});
+    for (const [label, wait, work, expiring, choice] of [
+      ['equal', 0, 5, false, 'trae'],
+      ['similar', 0, 7, false, 'trae'],
+      ['slow finish', TRAE_QUEUE_SKIP_MIN - 1, 40, false, 'trae'],
+      ['queue boundary', TRAE_QUEUE_SKIP_MIN, 40, false, 'trae'],
+      ['past boundary', TRAE_QUEUE_SKIP_MIN + 1, 40, false, 'ttadk'],
+      ...(!browser && !desktop ? [['expiry', 0, 40, true, 'ttadk']] : []),
+    ]) {
+      const raw = fixture([['ttadk', 'ttadk', [modelId]], ['trae', 'trae', [modelId]]]);
+      const resetsAt = NOW + 3600000;
+      const usage = { used: 1, limit: 80, remaining: 79, depleted: false, resetsAt };
+      raw.accounts[1].quota = [{ bucketId: modelId, unit: 'model-bucket', usage, priority: 'available' }];
+      if (expiring) {
+        raw.accounts[0].quota = [{ bucketId: 'daily', unit: 'requests', usage }];
+        raw.accounts[0].burn = { resetsAt, projectedAtReset: 2 };
+      }
+      Object.assign(raw.lanes[1], { readyAt: wait ? null : NOW, position: wait, drainPerMin: 1,
+        queueState: wait ? 'queued' : 'ready', loadPercent: 150, loadSource: 'model' });
+      raw.etaHistory = [['ttadk', 5], ['trae', work]].flatMap(([accountId, minutes]) =>
+        [1, 2, 3].map(i => ({ attemptId: `${accountId}-${i}`, accountId, modelId, category, effort, minutes, attributed: true })));
+      const plan = run(spec, raw);
+      const row = accountId => plan.trace?.candidates.find(r => r.candidate.accountId === accountId
+        && r.candidate.effort === effort);
+      assert.equal(plan.kind, 'launch', `${category}/${label}: ${JSON.stringify(plan.reasons)}`);
+      assert.equal(plan.primary.candidate.effort, effort, category);
+      assert.equal(row('ttadk').estimate.workMin, 5, category);
+      assert.equal(row('trae').estimate.workMin, work, category);
+      if (expiring) assert.equal(row('ttadk').estimate.expiryOpportunity, true);
+      if (desktop) assert.ok(row('trae').predicates.some(p => p.reason?.code === 'CAPABILITY_DESKTOP_TOOL'));
+      const name = `${category}/${label}`;
+      picks.push(`${name}: ${plan.primary.candidate.accountId}`);
+      expected.push(`${name}: ${desktop ? 'ttadk' : choice}`);
+    }
+  }
+  assert.deepEqual(picks, expected);
+});
 test('TRAE high-priority, low-priority and unknown admission use the user thresholds', () => {
   const route = ({ priority, load, queueMin = 0 }) => {
     const raw=fixture([['ttadk','ttadk',[SOL]],['trae','trae',[SOL]]]), l=raw.lanes[1];
@@ -422,10 +470,13 @@ test('TRAE high-priority, low-priority and unknown admission use the user thresh
     return {account:plan.primary.candidate.accountId,admission:row.estimate.balance.admission};
   };
   let result=route({priority:'yes',load:150,queueMin:2});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
-  result=route({priority:'yes',load:150,queueMin:12});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  result=route({priority:'yes',load:150,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
   result=route({priority:'no',load:110});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
   result=route({priority:'no',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.loadExceeded,true);
-  result=route({priority:'no',load:110,queueMin:11});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  for (const priority of ['no', 'unknown']) {
+    result=route({priority,load:120,queueMin:15});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+    result=route({priority,load:120,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  }
   result=route({priority:'unknown',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.highPriority,false);assert.equal(result.admission.loadThresholdPercent,120);
 });
 test('light work keeps its ladder when depleted Sol would finish sooner', () => {
