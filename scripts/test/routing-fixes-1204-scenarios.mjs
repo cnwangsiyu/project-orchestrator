@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createSnapshot, createTaskSpec, routePure, validatePlan, renderPlan } from '../lib/pipeline/index.mjs';
 import { normalizeTraeDaily } from '../lib/trae-quota-aliases.mjs';
 import { candidateAudit, queueAuditRecord } from '../lib/route-audit.mjs';
-import { queueOptions } from '../lib/queue-decision.mjs';
+import { queueOptions, queueOptionPlan } from '../lib/queue-decision.mjs';
 import { companyCannotServeApprovalRef, companyUnavailableQueueGrant } from '../lib/pipeline/personal-fallback.mjs';
 
 const root = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
@@ -111,14 +111,15 @@ try {
   check(`${account} ${wait}-minute start observes the company service boundary`,()=>{
     const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id===account).providerDenied=false;
     Object.assign(lane(raw,model,account),{readyAt:null,position:wait,queueState:'queued'});
-    const {plan}=run(raw);assert.equal(plan.primary.candidate.accountId,wait<=15?account:'main');
+    const {plan}=run(raw,spec({category:account==='cursor'?'review':'implement'}));
+    assert.equal(plan.primary.candidate.accountId,wait<=15?account:'main');
     if(wait>15)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
   });
   for(const fallback of [flash,old,terra]) check(`ready Cursor Sol precedes company downgrade ${fallback} and personal`,()=>{
     const raw=fixture();denyCompany(raw);
     const trae=raw.accounts.find(a=>a.id==='trae');trae.providerDenied=false;trae.catalog=[fallback];
     raw.accounts.find(a=>a.id==='cursor').providerDenied=false;
-    assert.equal(pick(raw).accountId,'cursor');
+    assert.equal(pick(raw,spec({category:'review'})).accountId,'cursor');
   });
   check('environment-blocked company recovery can use authorized same-tier personal',()=>{
     const raw=fixture();denyCompany(raw);
@@ -130,7 +131,7 @@ try {
     assert.equal(pick(raw,t).modelId,sol,'environment failure does not escalate to company Astra');
   });
   for (const [account, model] of [['trae', sol], ['ttadk', oldSol], ['cursor', sol], ['trae', astra]]) {
-    for (const category of ['implement', 'review']) check(`normal ${category} selects ${account}/${model} in Sol-before-Astra order`,()=>{
+    for (const category of account==='cursor'?['review']:['implement', 'review']) check(`normal ${category} selects ${account}/${model} in Sol-before-Astra order`,()=>{
       const raw=fixture();
       raw.accounts.filter(a=>['ttadk','cursor'].includes(a.kind)).forEach(a=>{a.providerDenied=false;});
       if (model!==sol || account!=='trae') {
@@ -139,7 +140,7 @@ try {
       if (account==='cursor' || model===astra) {
         Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:16,queueState:'queued'});
       }
-      if (model===astra) raw.accounts.find(a=>a.id==='cursor').providerDenied=true;
+      if (model===astra && category==='review') raw.accounts.find(a=>a.id==='cursor').providerDenied=true;
       raw.etaHistory=[['trae',sol,60],['ttadk',oldSol,40],['cursor',sol,5],['trae',astra,1]]
         .flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({attemptId:`${accountId}-${modelId}-${i}`,accountId,modelId,
           category,effort:'high',attributed:true,minutes})));
@@ -219,6 +220,24 @@ try {
     assert.ok(!options(16,{workStarted:true}).some(o=>o.automaticDefault));
     context.task=spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name,signing:true}});
     assert.ok(!options(16).some(o=>o.automaticDefault));
+  });
+  check('queue-choice does not offer Cursor for Git writes or revalidate a stale Cursor option',()=>{
+    const raw=fixture();denyCompany(raw);
+    raw.accounts.find(a=>a.id==='cursor').providerDenied=false;
+    const row={owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',account:'trae',model:sol,effort:'high',thread:'fixture',turn:'turn',name:'routing-fixes',project:'fixture'};
+    const queue={state:'queued',since:now-15*min,position:100,drainPerMin:0};
+    const profiles=Object.fromEntries(raw.accounts.map(a=>[a.id,{kind:a.kind,home:tmp,hub:'ws://127.0.0.1:1'}]));
+    const context={task:spec({category:'review',flags:{cwd:tmp,'task-dir':tmp}}),snapshot:createSnapshot(raw),profiles,root,now};
+    const options=()=>queueOptions(row,queue,null,now,context);
+    const cursor=options().find(o=>o.account==='cursor');
+    assert.ok(cursor?.bestEligible,'a review can use the ready Cursor lane');
+    for (const task of [spec({flags:{cwd:tmp,'task-dir':tmp}}), spec({category:'review',flags:{cwd:tmp,'task-dir':tmp,'needs-git-write':true}})]) {
+      context.task=task;
+      assert.ok(!options().some(o=>o.account==='cursor'));
+      const stale=queueOptionPlan(context,row,queue,cursor.candidateId,'stale-cursor');
+      assert.ok(stale.blocked && !stale.pick?.command);
+      assert.ok(stale.plan.reasons.some(r=>r.code==='CAPABILITY_GIT_WRITE'));
+    }
   });
   check('route CLI persists candidate reasons and numeric bucket evidence',()=>{
     const raw=fixture();const snapshot=path.join(tmp,'snapshot.json'),log=path.join(tmp,'route.jsonl');fs.writeFileSync(snapshot,JSON.stringify(raw));

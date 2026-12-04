@@ -6,11 +6,16 @@ import { readRegularFile, replaceRegularFile, withLock } from './shared-file.mjs
 export const CURSOR_MODELS = Object.freeze({ light: 'gpt-6.1-terra', normal: 'gpt-6.2-sol', hard: 'gpt-6.2-astra' });
 export const cursorModelAllowed = (tier, model) => model === CURSOR_MODELS[tier]
   || tier === 'hard' && model === CURSOR_MODELS.normal;
-export const CURSOR_CATEGORIES = Object.freeze(['implement', 'implement-hard', 'review', 'review-high', 'second-opinion', 'lookup', 'extract']);
+export const CURSOR_CATEGORIES = Object.freeze(['review', 'review-high', 'second-opinion', 'lookup', 'extract']);
 export const CURSOR_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 
+export const needsGitWrite = (category, flags) =>
+  ['implement', 'implement-hard'].includes(category) || Boolean(flags['needs-git-write']);
+export const CURSOR_GIT_WRITE_UNAVAILABLE = 'The Cursor workspace sandbox cannot write Git metadata for commits or worktrees.';
+
 export function cursorScope(category, flags, sandbox) {
-  return CURSOR_CATEGORIES.includes(category) && ['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox)
+  return CURSOR_CATEGORIES.includes(category) && !needsGitWrite(category, flags)
+    && ['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox)
     && !['needs-steering', 'needs-res', 'needs-cli', 'security', 'adversarial', 'signing', 'device-lease',
       'browser-origins', 'computer-use-apps', 'shared-lock'].some(flag => flags[flag])
     && flags.network === undefined && flags.impact !== 'release';

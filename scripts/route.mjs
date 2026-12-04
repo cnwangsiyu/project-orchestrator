@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
-import { CURSOR_CATEGORIES } from './lib/cursor-lane.mjs';
+import { CURSOR_CATEGORIES, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
 import { withLock } from './lib/shared-file.mjs';
 import { acquireDispatchRoute, taskContext } from './lib/route-data.mjs';
@@ -36,8 +36,11 @@ try {
   const task = parseTaskSpec(process.argv.slice(2), taskContext());
   if (task.kind === 'table') {
     const table = task.categories.map(category => ({ category, engine: 'candidate-pipeline', note: ['implement','implement-hard','debug','science'].includes(category)?WORKER_NOTES.routeImpact:WORKER_NOTES.routeTuple }));
-    for (const row of table) if (CURSOR_CATEGORIES.includes(row.category))
-      row.note += ' Cursor CLI company lane (GPT-6.2 Sol / Astra / 6.1 Terra), one-shot only, after TRAE/TTADK, before personal.';
+    for (const row of table) {
+      if (CURSOR_CATEGORIES.includes(row.category))
+        row.note += ' Cursor CLI company lane (GPT-6.2 Sol / Astra / 6.1 Terra), one-shot only, after TRAE/TTADK, before personal.';
+      else if (needsGitWrite(row.category, {})) row.note += ` ${CURSOR_GIT_WRITE_UNAVAILABLE}`;
+    }
     console.log(process.argv.includes('--json') ? JSON.stringify(table) : table.map(r => `${r.category}  ${r.note}`).join('\n'));
   } else {
     if (task.needsRes && task.flags['task-dir']) validateResTaskDir(task.taskDir, task.flags.name);

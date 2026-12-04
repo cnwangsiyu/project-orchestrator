@@ -2,7 +2,7 @@
 import { claimResetRedemption, resetApprovalRef } from './lib/reset-redemption.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
-import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
+import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
 import { runCursor } from './lib/cursor-worker.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
 import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
@@ -673,10 +673,11 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   }
   if (!['start', 'turn'].includes(cmd)) die('Cursor supports start, turn (resume), and interrupt. Use mine for status.');
   const flags = Object.fromEntries(['needs-steering', 'needs-res', 'needs-cli', 'security', 'adversarial', 'signing',
-    'device-lease', 'browser-origins', 'computer-use-apps', 'shared-lock', 'network', 'impact']
+    'device-lease', 'browser-origins', 'computer-use-apps', 'shared-lock', 'network', 'impact', 'needs-git-write']
     .map(flag => [flag, opts[flag] ?? (ROUTE_ARGS ? routeFlag(ROUTE_ARGS, flag) ?? undefined : undefined)]));
   const category = ROUTE_ARGS?.[0] ?? routedMetadata?.category;
   const tier = routedMetadata?.tier;
+  if (routedMetadata?.needsGitWrite === true || needsGitWrite(category, flags)) die(CURSOR_GIT_WRITE_UNAVAILABLE);
   if (!cursorScope(category, flags, opts.sandbox) || opts.sandbox === 'danger-full-access' || !CURSOR_EFFORTS.includes(opts.effort)
     || !cursorModelAllowed(tier, opts.model) || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !text)
     die('Cursor launch needs a supported routed one-shot tuple, cwd, separate log and output files, and a prompt');

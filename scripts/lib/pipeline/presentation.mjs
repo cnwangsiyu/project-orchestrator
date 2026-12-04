@@ -222,7 +222,8 @@ export function presentRoute(plan, view, context) {
     if(!executable) return out;
     const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
     const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
-      company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef};
+      company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,
+      ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
     const audit=command(['node',`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
       '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
     if(vendor==='claude') {

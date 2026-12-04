@@ -196,6 +196,10 @@ try {
   fs.writeFileSync(process.env.ROUTE_LOG_FILE,JSON.stringify({kind:'route',routeId:'route:fixture',project:f.row.project,name:f.row.name,routeArgs:exact}));
   assert.deepEqual(queueSourceArgs(f.row,legacy),{args:exact});
   assert.deepEqual(queueSourceArgs(f.row,{defaults:{...legacy.defaults,'route-args':'truncated['}}),{args:exact});
+  const secondSeat = {defaults:{...legacy.defaults,'routed-seat':JSON.stringify({
+    ...JSON.parse(legacy.defaults['routed-seat']),category:'review',role:'second',needsGitWrite:true})}};
+  const secondArgs = queueSourceArgs(f.row,secondSeat);
+  assert.ok(secondArgs.derived && secondArgs.args.includes('--needs-git-write'), 'seats without standalone argv retain the Git requirement');
   fs.rmSync(queueDecisionFile(f.row)); fs.rmSync(process.env.ROUTE_LOG_FILE);
   let notice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit});
   const short=hookEventLine({...notice,summary:'long description '.repeat(200)});

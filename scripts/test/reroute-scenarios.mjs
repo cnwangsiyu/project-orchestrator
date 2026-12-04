@@ -85,6 +85,12 @@ const run = (label, config = {}, flags = [], options = {}) => {
   const bin = path.join(dir, 'bin'); fs.mkdirSync(bin);
   for (const cli of ['codex', 'claude']) fs.writeFileSync(path.join(bin, cli), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'traecli'), '#!/bin/sh\nprintf \'Not logged in\\n\'\nexit 1\n', { mode: 0o755 });
+  if (options.cursorReady) {
+    const cursorBin = path.join(dir, 'cursor-worker', 'bin');
+    fs.mkdirSync(cursorBin, { recursive: true });
+    fs.writeFileSync(path.join(cursorBin, '..', 'lane.json'), '{}');
+    fs.writeFileSync(path.join(cursorBin, 'run-cursor'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+  }
   const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache,
     ROUTE_LOG_FILE: log, RULES_SHARED: dir, PERSONAL_FALLBACK_FILE: path.join(dir, 'fallback-off.json'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(dir, 'rotation'),
     REROUTE_FIXTURE: JSON.stringify({ sourceAccount, source, rpc, ...(options.authGuard ? { authGuard: guard } : {}), ...config }),
@@ -168,12 +174,16 @@ try {
   assert.equal(routeFlag(next, 'exclude-lane'), `ttadk:gemini,trae:${SOL}`); assert.equal(routeFlag(next, 'fresh'), null);
   assert.equal(routeFlag(next, 'exclude-account'), 'b'); assert.equal(routeFlag(next, 'auto-reroute-depth'), '2');
   assert.throws(() => parseRouteArgs('{}')); assert.throws(() => parseRouteArgs('[1]'));
-  const hopped = run('queue');
+  const hopped = run('queue', {}, [], { cursorReady: true });
   assert.equal(hopped.status, 0, hopped.stderr + hopped.stdout); assert.match(hopped.stdout, /rerouted:.*queued 90.*waited 2\.0 min/);
   assert.match(fs.readFileSync(path.join(hopped.task, 'final.md'), 'utf8'), /DONE automatic replacement/);
   assert.equal(hopped.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
   const hop = hopped.rows.find((r) => r.kind === 'reroute'); assert.ok(hop.automatic); assert.equal(hop.from.model, SOL);
   assert.ok(hopped.rows.some((r) => r.kind === 'launch' && r.model === hop.to.model));
+  assert.notEqual(hop.to.account, 'cursor');
+  const retry = JSON.parse(fs.readFileSync(path.join(hopped.task, 'reroute.json'))).route;
+  const cursorRows = retry.plan.trace.candidates.filter(r => r.candidate.accountId === 'cursor');
+  assert.ok(cursorRows.length && cursorRows.every(r => r.predicates.some(p => p.reason?.code === 'CAPABILITY_GIT_WRITE')));
   const strongOptions = { strong: true, source: 'gpt-6.2-sol' };
   const strong = run('strong-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], strongOptions);
   assert.equal(strong.status, 0, strong.stderr + strong.stdout);

@@ -199,7 +199,8 @@ Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the use
 2026-12-04: “另外，普通任务中，优先 trae 的 sol 模型，然后 ttadk 的 sol 模型，没有其他模型可用再考虑用 astra 吧，因为 trae 的 astra 高优额度更稀缺一些，长时间都处于满负载状态”. For normal-tier work,
 TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
 only when no qualified TRAE, TTADK or scoped Cursor Sol can serve, before
-GPT-5.6-Sol/Terra/Flash or personal.
+GPT-5.6-Sol/Terra/Flash or personal. Cursor is not eligible for `implement`,
+`implement-hard` or any route with `--needs-git-write` (commits or worktrees).
 Astra remains outside light-tier work. Astra's
 fresh high-priority units plus healthy, non-stalled queue evidence can qualify it
 without a load reading. Recent queue and worker-health records keep model

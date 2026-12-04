@@ -1,6 +1,6 @@
 import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
-import { cursorScope, cursorModelAllowed } from '../cursor-lane.mjs';
+import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from '../cursor-lane.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
@@ -88,6 +88,8 @@ export function pAvailable(t, s, c) {
 }
 export function pCapabilities(t, s, c) {
   const { account: a, model: m, lane: l } = candidateParts(s, c);
+  if (a?.kind === 'cursor' && needsGitWrite(t.category, t.flags))
+    return deny('pCapabilities', 'CAPABILITY_GIT_WRITE', CURSOR_GIT_WRITE_UNAVAILABLE, c);
   if (a?.kind === 'cursor' && (!cursorScope(t.category, t.flags, t.sandbox) || t.needsRes
     || !cursorModelAllowed(t.tier, c.modelId)
     || t.contentLabels.some(label => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(label))))

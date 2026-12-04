@@ -559,11 +559,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       if (cursor) {
         const capacity = cursorAvailability(cursor, now);
         const catalog = Object.values(CURSOR_MODELS);
-        const capabilities = { search: true };
+        const capabilities = { search: true, 'git-write': false };
         normalized.push({ id: 'cursor', kind: 'cursor', catalog, auth: true, transport: !capacity.full, health: true,
           capabilities, providerDenied: capacity.cooldownUntil > now, denialResetAt: capacity.cooldownUntil });
         for (const model of catalog) {
-          if (!models.has(model)) models.set(model, { id: model, efforts: CURSOR_EFFORTS, capabilities });
+          if (!models.has(model)) models.set(model, { id: model, efforts: CURSOR_EFFORTS, capabilities: { search: true } });
           lanes.push({ id: `cursor:${model}:cli`, accountId: 'cursor', modelId: model, harness: 'cursor-cli',
             efforts: CURSOR_EFFORTS, mode: 'standard', selectable: true, capabilities,
             readyAt: capacity.ready ? now : null });

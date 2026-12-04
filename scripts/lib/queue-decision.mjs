@@ -63,6 +63,7 @@ export function queueSourceArgs(row, launch) {
   const flags = { project, name: defaults.name ?? row.name, impact: decision?.impact ?? (['implement','implement-hard','debug','science'].includes(category) ? 'service' : undefined),
     stakes: decision?.stakes ?? (seat?.tier === 'hard' ? 'high' : undefined), env: decision?.env, failures: decision?.failures,
     'failure-kind': decision?.failureKind, 'review-class': decision?.reviewClass, 'review-reason': decision?.reviewReason, 'review-scope': decision?.reviewScope,
+    'needs-git-write': seat?.needsGitWrite === true,
     'exclude-account': decision?.excluded?.join(',') || undefined,
     'exclude-lane': decision?.excludedLanes?.join(',') || undefined,
     'auto-check': decision?.autoCheck, 'runs-tests': decision?.runsTests, 'no-local-build': decision?.noLocalBuild,

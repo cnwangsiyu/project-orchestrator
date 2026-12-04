@@ -68,14 +68,20 @@ let running;
 try {
   cached([]);
   assert.equal(route('lookup', 'light').pick.model, 'gpt-6.1-terra');
-  assert.equal(route('implement', 'normal').pick.model, 'gpt-6.2-sol');
-  assert.equal(route('implement-hard', 'hard').pick.model, 'gpt-6.2-astra');
-  const hardSol = route('implement-hard', 'hard-sol', ['--exclude-model', 'gpt-6.2-astra'], false);
+  assert.equal(route('review', 'normal').pick.model, 'gpt-6.2-sol');
+  assert.equal(route('review', 'hard', ['--stakes', 'high']).pick.model, 'gpt-6.2-astra');
+  for (const [category, flags] of [['implement', []], ['implement-hard', []], ['lookup', ['--needs-git-write']]]) {
+    const git = route(category, 'git-write', flags);
+    assert.notEqual(git.pick?.account, 'cursor');
+    const cursorRows = git.plan.trace.candidates.filter(r => r.candidate.accountId === 'cursor');
+    assert.ok(cursorRows.length && cursorRows.every(r => r.predicates.some(p => p.reason?.code === 'CAPABILITY_GIT_WRITE')));
+  }
+  const hardSol = route('review', 'hard-sol', ['--stakes', 'high', '--exclude-model', 'gpt-6.2-astra'], false);
   assert.equal(hardSol.pick?.account, 'cursor', JSON.stringify(hardSol.plan.trace.candidates
     .filter(r => r.candidate.modelId === 'gpt-6.2-sol').map(r => [r.candidate.effort, r.predicates.filter(p => !p.ok).map(p => p.reason.code)])));
   assert.equal(hardSol.pick.model, 'gpt-6.2-sol');
   assert.equal(cursor(hardSol.pick.workerArgs, 'Run hard fixture on the Sol fallback').status, 0);
-  for (const [category, opts] of [['implement', ['--needs-steering']], ['implement', ['--sandbox', 'workspace-write', '--network', 'off']],
+  for (const [category, opts] of [['review', ['--needs-steering']], ['review', ['--sandbox', 'workspace-write', '--network', 'off']],
     ['review', ['--security', '--defensive']], ['build-run', ['--impact', 'throwaway']]])
     assert.notEqual(route(category, 'excluded', opts).pick?.account, 'cursor');
 
@@ -89,13 +95,22 @@ try {
   }
   cached([{ name: 'main', kind: 'chatgpt', home: file('main'), models: ['gpt-6.2-sol'], live: true, healthy: true,
     windows: [{ label: 'week', used: 10, resetsAt: Date.now() + 3600000, windowMins: 10080 }] }]);
-  assert.equal(route('implement', 'before-personal', ['--exclude-account', 'trae,ttadk']).pick.account, 'cursor');
+  assert.equal(route('review', 'before-personal', ['--exclude-account', 'trae,ttadk']).pick.account, 'cursor');
   cached([]);
 
   const start = route('lookup', 'cursor-unit', ['--sandbox', 'read-only', '--exclude-account', 'trae,ttadk'], false).pick.workerArgs;
+  // A stale saved route or a directly constructed launch cannot bypass the router.
+  for (const [category, flags] of [['implement', []], ['lookup', ['--needs-git-write']]]) {
+    const oldRoute = [...start], index = oldRoute.indexOf('--route-args') + 1;
+    const [, ...args] = JSON.parse(oldRoute[index]);
+    oldRoute[index] = JSON.stringify([category, ...args, ...flags]);
+    const rejected = cursor(oldRoute, 'Do not launch Git-writing fixture');
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /cannot write Git metadata/);
+  }
   const launch = cursor(start, 'Read fixture read-only');
   assert.equal(launch.status, 0, launch.stderr);
-  const completed = events().find(row => row.event === 'finished');
+  const completed = events().findLast(row => row.event === 'finished');
   assert.equal(completed.owner, owner);
   assert.equal(completed.account, 'cursor');
   assert.match(completed.thread, /^chat-/);
@@ -139,7 +154,7 @@ try {
   assert.equal(missingRecovery.route.pick.account, 'ttadk');
   assert.notEqual(route('lookup', 'cursor-model-cooled').pick?.account, 'cursor');
   cached([]);
-  assert.equal(route('implement', 'cursor-other-model').pick.account, 'cursor');
+  assert.equal(route('review', 'cursor-other-model').pick.account, 'cursor');
   fs.unlinkSync(file('model-availability.json'));
 
   const quota = route('lookup', 'quota-test', ['--sandbox', 'read-only', '--exclude-account', 'trae'], false).pick.workerArgs;
