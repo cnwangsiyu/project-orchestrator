@@ -952,7 +952,7 @@ res note <id> --by <session> --note "<pitfall and workaround>"
                                       append a dated pitfall to notes/<id>.md (shown on every take)
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
-res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>]]
+res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>] | --prepare-replacement <sha256> --approved-card <card>]
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
 Devices show their live link (usbmux / devicectl / adb). take refuses a device that is not connected
@@ -4840,7 +4840,7 @@ cmd_note() {
 
 cmd_device_app() {
   local action="${1:-}"; shift || true
-  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish=
+  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card=
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || die "device-app $action needs a value for $1"
@@ -4857,6 +4857,7 @@ cmd_device_app() {
       --reason) reason="$2" ;;
       --prepare-replacement) prepare="$2" ;;
       --finish-replacement) finish="$2" ;;
+      --approved-card) [ -n "$2" ] || die 'device-app claim needs a card ID'; card="$2" ;;
       *) die "unknown device-app option '$1'" ;;
     esac
     shift 2
@@ -4869,11 +4870,11 @@ cmd_device_app() {
   case "$action" in
     check)
       [ -n "$bundle_id$app_project" ] || die 'device-app check needs --device, --bundle and --project'
-      [ -z "$app_name$app_version$app_task$holder$transfer$reason$prepare$finish" ] || die 'device-app check accepts only --device, --bundle, --project and --expect-name'
+      [ -z "$app_name$app_version$app_task$holder$transfer$reason$prepare$finish$card" ] || die 'device-app check accepts only --device, --bundle, --project and --expect-name'
       node "$helper" check "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$expect_name"
       ;;
     list)
-      [ -z "$bundle_id$app_project$expect_name$app_name$app_version$app_task$holder$transfer$reason$prepare$finish" ] || die 'device-app list accepts only --device'
+      [ -z "$bundle_id$app_project$expect_name$app_name$app_version$app_task$holder$transfer$reason$prepare$finish$card" ] || die 'device-app list accepts only --device'
       node "$helper" list "$RES_DIR" "$device_id"
       ;;
     claim)
@@ -4881,6 +4882,12 @@ cmd_device_app() {
       [ -z "$expect_name" ] || die 'device-app claim does not accept --expect-name'
       [ -d "$LOCKS/$device_id.d" ] || die "device-app claim requires holding '$device_id'"
       [ "$(field "$device_id" by)" = "$holder" ] || die "device-app claim requires '$holder' to hold '$device_id'"
+      if [ -n "$card" ]; then
+        [ -n "$prepare" ] && [ -z "$transfer$reason$finish" ] || die '--approved-card requires same-project replacement preparation'
+        exec node "$(dirname "$helper")/../device.mjs" prepare-replacement "$device_id" \
+          --by "$holder" --project "$app_project" --task "$app_task" --bundle "$bundle_id" \
+          --name "$app_name" --version "$app_version" --sha256 "$prepare" --approved-card "$card"
+      fi
       if [ -n "$prepare$finish" ]; then
         [ -z "$prepare" ] || [ -z "$finish" ] || die 'replacement preparation and completion are distinct'
         local lease_project lease_task

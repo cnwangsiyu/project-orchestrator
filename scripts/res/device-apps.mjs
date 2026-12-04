@@ -69,6 +69,20 @@ if (action === 'check') {
   if (!loan || current.project !== leaseProject || current.task !== leaseTask) {
     fail('replacement does not belong to the lease project/task');
   }
+} else if (action === 'prepare-self') {
+  const [deviceValue, idValue, expectedValue, loanValue] = args;
+  if (args.length !== 4) fail('device-app preparation arguments invalid');
+  const device = deviceId(deviceValue), id = bundle(idValue);
+  const expected = JSON.parse(expectedValue), loan = JSON.parse(loanValue);
+  withLock(() => {
+    const state = readState(), old = record(state, device, id);
+    if (!old || old.replacement || JSON.stringify(old) !== JSON.stringify(expected)
+      || old.project !== loan.owner || old.project !== loan.project || old.task !== loan.task) {
+      fail('same-project replacement requires the unchanged owner project and task');
+    }
+    state.devices[device][id] = { ...old, replacement: loan };
+    writeState(state);
+  });
 } else if (action === 'claim') {
   const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = ''] = args;
   if (args.length < 6 || args.length > 10) fail('device-app claim internal arguments invalid');
@@ -97,8 +111,10 @@ if (action === 'check') {
       if (loan.phase === 'pending' && loan.project === caller && loan.task === task
         && loan.name === name && loan.version === version) {
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
-          approvedBy: loan.approvedBy, reason: loan.reason };
-      } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name)) {
+          approvedBy: loan.approvedBy, reason: loan.reason,
+          ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }) };
+      } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name
+        && (!loan.approvedCard || loan.original.version === version))) {
         fail('replacement readback does not match the recorded transfer');
       }
     } else if (old?.replacement || (old && old.project !== caller && !transfer)) {
@@ -110,9 +126,7 @@ if (action === 'check') {
       : { project: caller, name, version, task, at: Math.floor(Date.now() / 1000),
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };
-    const temporary = `${statePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(temporary, statePath);
+    writeState(state);
   });
   if (conflict) {
     console.error(`OWNED-BY-OTHER ${conflict.project} (${conflict.name} ${conflict.version})`);
@@ -121,4 +135,10 @@ if (action === 'check') {
   console.log(`${prepareHash ? 'PREPARED' : 'CLAIMED'} ${device} ${id}`);
 } else {
   fail('unknown device-app action');
+}
+
+function writeState(state) {
+  const temporary = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(temporary, statePath);
 }

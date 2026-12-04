@@ -146,7 +146,8 @@ else if (tool === 'iproxy') {
   out("application-label:'" + display + "'");
 } else if (tool === 'apksigner') {
   if (process.env.JAVA_HOME !== process.env.RES_ANDROID_JAVA_HOME || s.apkSignerFailure) error('fixture JDK or signer failure');
-  out('Signer #1 certificate SHA-256 digest: ' + 'ab'.repeat(32));
+  const signer = s.candidateSignerMismatch && path.basename(args.at(-1)) !== 'base.apk' ? 'cd' : 'ab';
+  out('Signer #1 certificate SHA-256 digest: ' + signer.repeat(32));
 }
 else if (tool === 'xcrun') {
   if (args[0] === 'xctrace') {
@@ -274,7 +275,10 @@ else if (tool === 'xcrun') {
     if (words[words.indexOf('--user') + 1] !== '0' || words.at(-1) !== bundle) error('unexpected launcher query');
     out(s.androidResolve ?? 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n' + bundle + '/.FixtureActivity');
   }
-  else if (words[0] === 'pm' && words[1] === 'path') out('package:/data/app/' + (s.apkPath ?? 'fixture') + '/base.apk');
+  else if (words[0] === 'pm' && words[1] === 'path') {
+    const appDir = 'package:/data/app/' + (s.apkPath ?? 'fixture');
+    out(appDir + '/base.apk' + (s.splitApk ? '\n' + appDir + '/split_config.apk' : ''));
+  }
   else if (words[0] === 'pidof') {
     if (!s.androidPID) process.exit(1);
     out(s.androidPID);
@@ -659,19 +663,20 @@ else if (tool === 'xcrun') {
   const countInstallActions = () => calls().filter(row => row.tool === 'pymobiledevice3'
     && (row.args[1] === 'install' || row.args[2] === 'kill')).length;
   const beforeMismatch = countInstallActions();
-  blocked('ARTIFACT_MISMATCH', 'install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', '0'.repeat(64));
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', iosPin);
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', '0'.repeat(64));
   assert.equal(countInstallActions(), beforeMismatch);
   fs.writeFileSync(plan, JSON.stringify([
-    ['install', ...account, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
+    ['install', ...approved, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
     ['launch', ...approved],
   ]));
   const beforeBadPlan = calls().length;
   const badPlan = blocked('ARTIFACT_MISMATCH', 'run', 'iphone8', '--plan', plan);
   assert.equal(JSON.parse(badPlan.stdout).details.cancelled, 1);
   assert.ok(!calls().slice(beforeBadPlan).some(row => row.args.includes('launch')));
-  assert.equal(pass('install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
   assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '2.0/2');
-  assert.equal(pass('install', 'iphone11', ...account, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('install', 'iphone11', ...approved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
   assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '2.0/2');
 
   const claim = (...args) => spawnSync(res, ['device-app', 'claim', '--device', 'iphone11',
@@ -729,7 +734,7 @@ else if (tool === 'xcrun') {
   const androidAccount = ['--bundle', env.FIXTURE_BUNDLE, '--name', accountName];
   register('s21', project, '2.0/2');
   blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...approval('C-fixture-approved'));
-  assert.equal(pass('install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest()).version, '2.0/2');
+  blocked('PROTECTED_APP', 'install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest());
 
   const accountCard = 'C-fixture-android';
   const androidScopes = { deviceTestPackage: env.FIXTURE_BUNDLE, devices: ['s21'],
@@ -745,6 +750,8 @@ else if (tool === 'xcrun') {
   register('s21', project, '2.0 (2)');
   env.FIXTURE_NAME = accountName;
   const androidApproved = [...androidAccount, ...approval(accountCard)];
+  blocked('PROTECTED_APP', 'install', 's21', ...androidAccount, ...approval('C-fixture-other'), '--artifact', apk, '--sha256', digest());
+  assert.equal(pass('install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest()).version, '2.0/2');
   const secondUrl = androidScopes.deviceTestReadOnlyUrl[1];
   const androidRun = path.join(dir, 'open-android.json');
   const androidEvidence = name => path.join(dir, name + '.log');
@@ -885,6 +892,69 @@ else if (tool === 'xcrun') {
   const legacyApproved = [...musically, ...approval(legacyCard)];
   blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
   appendCards(card(legacyCard, 'scope', project, legacyScope));
+
+  const selfCard = 'C-self-replacement';
+  addCard(selfCard, { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE });
+  const selfName = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName];
+  const prepareSelf = (version, ...flags) => spawnSync(res, ['device-app', 'claim', '--device', 's21', ...context,
+    ...selfName, '--version', version, '--prepare-replacement', androidLoanSHA, ...flags],
+  { cwd: dir, env, encoding: 'utf8', timeout: 45_000 });
+  const selfClaim = () => JSON.parse(fs.readFileSync(registryPath)).devices.s21[env.FIXTURE_BUNDLE];
+  const selfInstall = [...selfName, '--artifact', androidLoan, '--sha256', androidLoanSHA];
+  const selfRestore = [...musically, '--artifact', apk, '--sha256', digest(), '--restore-for', project];
+  const androidWrites = () => calls().filter(row => row.tool === 'adb' &&
+    (['install', 'uninstall', 'install-multiple'].includes(row.args[2])
+      || /'(?:uninstall|clear|force-stop)'/.test(row.args.at(-1))));
+  const preSelfWrites = androidWrites().length;
+  blocked('TRANSFER_REQUIRED', 'install', 's21', ...selfRestore, ...approval(selfCard));
+  assert.notEqual(prepareSelf('2.0/2').status, 0);
+  for (const id of ['C-fixture-other', 'C-fixture-missing', accountCard]) {
+    const result = prepareSelf('2.0/2', ...approval(id));
+    assert.notEqual(result.status, 0);
+    assert.equal(JSON.parse(result.stdout).status, 'PROTECTED_APP', result.stderr);
+  }
+  update({ splitApk: true });
+  assert.equal(JSON.parse(prepareSelf('2.0/2', ...approval(selfCard)).stdout).status, 'ORIGINAL_UNVERIFIED');
+  update({ splitApk: false });
+  assert.equal(JSON.parse(prepareSelf('3.0/3', ...approval(selfCard)).stdout).status, 'SIGNATURE_OR_VERSION');
+  assert.equal(selfClaim().replacement, undefined);
+  const selfPrepared = prepareSelf('2.0/2', ...approval(selfCard));
+  assert.equal(selfPrepared.status, 0, selfPrepared.stderr);
+  const original = { name: accountName, version: '2.0/2', sha256: digest() };
+  assert.deepEqual(selfClaim().replacement, {
+    phase: 'pending', owner: project, project, task, name: androidSwapName, version: '2.0/2',
+    sha256: androidLoanSHA, approvedBy: project, approvedCard: selfCard, original,
+  });
+  blocked('TRANSFER_REQUIRED', 'install', 's21', ...selfRestore, ...approval(selfCard));
+  for (const flags of [[], approval('C-fixture-other'), approval(legacyCard)]) {
+    blocked('PROTECTED_APP', 'install', 's21', ...selfInstall, ...flags);
+  }
+  update({ candidateSignerMismatch: true });
+  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...selfInstall, '--replace-approved-by', project, ...approval(selfCard));
+  update({ candidateSignerMismatch: false, androidAPK: 'version-two|' + accountName });
+  blocked('ARTIFACT_MISMATCH', 'install', 's21', ...selfInstall, ...approval(selfCard));
+  update({ androidAPK: 'version-two' });
+  assert.equal(androidWrites().length, preSelfWrites);
+  assert.equal(pass('install', 's21', ...selfInstall, ...approval(selfCard)).approvedCard, selfCard);
+  assert.equal(selfClaim().replacement.phase, 'active');
+  assert.deepEqual(selfClaim().replacement.original, original);
+  blocked('PROTECTED_APP', 'install', 's21', ...selfRestore);
+  blocked('PROTECTED_APP', 'install', 's21', ...selfRestore, ...approval('C-fixture-other'));
+  blocked('ARTIFACT_MISMATCH', 'install', 's21', ...musically, '--artifact', androidLoan, '--sha256', androidLoanSHA,
+    '--restore-for', project, ...approval(selfCard));
+  assert.equal(androidWrites().length, preSelfWrites + 1);
+  assert.equal(pass('install', 's21', ...selfRestore, ...approval(selfCard)).sha256, original.sha256);
+  assert.equal(selfClaim().version, original.version);
+  assert.equal(selfClaim().project, project);
+  assert.equal(selfClaim().task, task);
+  assert.equal(selfClaim().replacement, undefined);
+  blocked('TRANSFER_REQUIRED', 'install', 's21', ...selfRestore, ...approval(selfCard));
+  assert.deepEqual(androidWrites().slice(preSelfWrites).map(row => row.args.slice(2)),
+    [['install', '-r', androidLoan], ['install', '-r', apk]]);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .filter(line => line.includes(`approved-card=${selfCard} `))
+    .map(line => line.match(/action=(\S+).*replacement=(\S+)/)?.slice(1)), [['install', 'replace'], ['install', 'restore']]);
+
   update({ awake: true, locked: false });
   assert.equal(pass('preflight', 's21', ...legacyApproved).ready, true);
   blocked('PROTECTED_APP', 'preflight', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'));

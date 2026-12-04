@@ -336,7 +336,7 @@ export function platform(profile, target, invoke, cache) {
         const updated = details?.match(/^\s*lastUpdateTime=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)[ \t]*$/m)?.[1];
         const fingerprint = code && updated && createHash('sha256')
           .update(JSON.stringify([code, updated, paths.sort()])).digest('hex');
-        return { base: base[0], code, fingerprint };
+        return { base: base[0], code, fingerprint, split: paths.length > 1 };
       };
       const observed = await probe();
       if (!observed) { cache?.drop(bundle); return null; }
@@ -370,7 +370,7 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         if (!metadata) throw Error('installed package label and version could not be verified');
       }
       if (metadata.bundle !== bundle) throw Error('installed APK identity mismatch');
-      const app = { ...metadata, ...apkProvenance(output) };
+      const app = { ...metadata, ...apkProvenance(output), split: observed.split };
       if (observed.fingerprint) {
         if (app.code !== observed.code || (await probe())?.fingerprint !== observed.fingerprint) {
           throw Error('installed package changed during verification');

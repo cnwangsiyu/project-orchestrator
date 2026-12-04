@@ -23,6 +23,7 @@ const options = {
   wake: ['bundle', 'name', 'out', 'approved-card'],
   'screen-state': ['out'],
   'ensure-unlocked': ['bundle', 'name', 'out'],
+  'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'approved-card'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card'],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt'],
@@ -417,10 +418,10 @@ function controller(id, profile, context, lease, checkLease, native) {
         && row.deviceTestKeys.every(value => androidKeys.has(value))));
   }
 
-  async function accountApproval(opts, action, replacement = false) {
+  async function accountApproval(opts, action, packageOperation = false) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
-    if ((!replacement && !allowed.has(action) && (device.ios || action !== 'preflight'))
+    if ((!packageOperation && !allowed.has(action) && (device.ios || action !== 'preflight'))
       || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
@@ -457,23 +458,37 @@ function controller(id, profile, context, lease, checkLease, native) {
     .find(row => row.bundle === bundle);
 
   function replacementFor(opts) {
-    const approver = opts['replace-approved-by'], restoreFor = opts['restore-for'];
-    if (!approver && !restoreFor) return null;
-    if ((approver && restoreFor) || !namePattern.test(approver ?? restoreFor)
+    const explicit = opts['replace-approved-by'], restoreFor = opts['restore-for'];
+    const owner = explicit ?? restoreFor;
+    if ((explicit && restoreFor) || (owner && !namePattern.test(owner))
       || !bundlePattern.test(opts.bundle ?? '') || !textLine(opts.name)) {
-      fail('USAGE', 'replacement and restore require one owner option and exact bundle and display name');
+      fail('USAGE', 'install requires an exact bundle and display name, with at most one owner option');
     }
     const { bundle, ...row } = registryRow(opts.bundle) ?? {};
+    const loan = row.replacement;
+    if (!owner && !loan) return null;
+    // Only a prepared same-owner loan can infer the approver from the lease.
+    const approver = explicit ?? (!restoreFor && loan?.approvedCard ? context.project : undefined);
+    if (!approver && !restoreFor) fail('TRANSFER_REQUIRED', 'use the recorded replacement or restore operation for this claim');
     if (row.project !== (approver ?? context.project)) {
       fail('WRONG_OWNER', 'replacement owner does not match the current registry; report to both orchestrators');
     }
-    const loan = row.replacement;
     const matches = restoreFor
       ? loan?.phase === 'active' && loan.owner === restoreFor && loan.name === opts.name && row.task === context.task
       : loan?.phase === 'pending' && loan.approvedBy === approver && loan.project === context.project
         && loan.task === context.task && loan.name === opts.name && loan.sha256 === opts.sha256;
     if (!matches) fail('TRANSFER_REQUIRED', 'no matching recorded replacement transfer for this app and task');
+    if (loan.approvedCard && loan.approvedCard !== opts['approved-card']) {
+      fail('PROTECTED_APP', 'install and restore require the same --approved-card recorded at preparation');
+    }
     return { row, loan, restoreFor };
+  }
+
+  function logAccountAction(action, bundle, cardId, extras = '') {
+    checkLease();
+    const at = runLocal('date', ['+%Y-%m-%d %H:%M']);
+    const detail = `action=${action} project=${context.project} task=${context.task} bundle=${bundle} approved-card=${cardId}${extras}`;
+    fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
   }
 
   async function owned(opts, action, replacement) {
@@ -484,7 +499,8 @@ function controller(id, profile, context, lease, checkLease, native) {
     const separatelyProtected = profile.protectedApps.includes(bundle)
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
-    const inPlace = ['install', 'preflight'].includes(action) && profile.inPlaceOnlyApps?.includes(bundle);
+    const packageOperation = action === 'install' || action === 'prepare-replacement';
+    const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let cardId;
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
@@ -492,8 +508,8 @@ function controller(id, profile, context, lease, checkLease, native) {
       cardId = await accountApproval(opts, action);
     } else if (!device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
-    } else if (replacement && protectedApp) {
-      if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids replacement for ${bundle}`);
+    } else if (packageOperation && protectedApp) {
+      if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
       cardId = await accountApproval(opts, action, true);
     } else if (accountHost && !separatelyProtected && !inPlace) {
       cardId = await accountApproval(opts, action);
@@ -522,7 +538,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
       }
     }
-    const app = await device.installed(bundle, { fresh: action === 'install', allowMissingVersion });
+    const app = await device.installed(bundle, { fresh: packageOperation, allowMissingVersion });
     if (!app && !device.ios && action === 'launch') {
       const users = await androidPackageQuery(['pm', 'list', 'users'], 'Android user inventory');
       const ids = [...users.matchAll(/^[ \t]*UserInfo\{(\d+):/gm)].map(([, user]) => user);
@@ -556,12 +572,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
-    if (cardId) {
-      checkLease();
-      const at = runLocal('date', ['+%Y-%m-%d %H:%M']);
-      const detail = `action=${action} project=${context.project} task=${context.task} bundle=${bundle} approved-card=${cardId}`;
-      fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
-    }
+    if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return app;
   }
 
@@ -1076,6 +1087,36 @@ function controller(id, profile, context, lease, checkLease, native) {
       const result = await launch(opts, await owned(opts, 'verify-developer'));
       return { ...result, developer: 'approved app launch passed' };
     },
+    'prepare-replacement': async opts => {
+      const { bundle, name, version, sha256 } = opts;
+      if (!bundlePattern.test(bundle ?? '') || !textLine(name) || name.length > 240 || !/^.+\/\d+$/.test(version ?? '') || version.length > 240
+        || !provenancePattern.test(sha256 ?? '')) {
+        fail('USAGE', 'preparation requires exact bundle, name, version/build and SHA-256');
+      }
+      if (device.ios || !profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
+        fail('PROTECTED_APP', 'same-project preparation requires an Android in-place account app');
+      }
+      const { bundle: _, ...row } = registryRow(bundle) ?? {};
+      if (row.project !== context.project || row.task !== context.task) {
+        fail('WRONG_OWNER', 'same-project replacement requires the registered project and task to hold the lease');
+      }
+      if (row.replacement) fail('TRANSFER_REQUIRED', 'a replacement is already recorded for this app');
+      const app = await owned({ ...opts, name: row.name }, 'prepare-replacement');
+      if (!app.sha256 || !app.signers.length || app.split) {
+        fail('ORIGINAL_UNVERIFIED', 'original must be a verifiable signed single APK');
+      }
+      // Both directions must work with install -r; a versionCode increase cannot be undone that way.
+      if (BigInt(app.code) !== BigInt(version.split('/').at(-1))) {
+        fail('SIGNATURE_OR_VERSION', 'replacement must preserve versionCode so the original can be restored with install -r');
+      }
+      const original = { name: app.name, version: app.version, sha256: app.sha256 };
+      const loan = { phase: 'pending', owner: context.project, project: context.project, task: context.task,
+        name, version, sha256, approvedBy: context.project, approvedCard: opts['approved-card'], original };
+      checkLease();
+      runLocal(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'prepare-self', root,
+        id, bundle, JSON.stringify(row), JSON.stringify(loan)]);
+      return { device: id, bundle, replacement: loan };
+    },
     install: async opts => {
       if (!opts.artifact || !path.isAbsolute(opts.artifact) || !provenancePattern.test(opts.sha256 ?? '')) {
         fail('USAGE', 'install needs an absolute host-side --artifact and pinned --sha256');
@@ -1084,10 +1125,17 @@ function controller(id, profile, context, lease, checkLease, native) {
       const allowed = device.ios ? device.legacy ? ['.app', '.ipa'] : ['.app'] : ['.apk'];
       if (!allowed.includes(path.extname(opts.artifact))) fail('USAGE', `supported install input: ${allowed.join(', ')}`);
       const replacement = replacementFor(opts);
-      if (!replacement && bundlePattern.test(opts.bundle ?? '') && registryRow(opts.bundle)?.replacement) {
-        fail('TRANSFER_REQUIRED', 'use the recorded replacement or restore operation for this claim');
-      }
       const app = await owned(opts, 'install', replacement);
+      const original = replacement?.loan.original;
+      if (original) {
+        if (app.split || (replacement.restoreFor ? app.sha256 !== replacement.loan.sha256
+          : app.sha256 !== original.sha256 || app.version !== original.version || app.name !== original.name)) {
+          fail('ARTIFACT_MISMATCH', 'installed APK differs from the recorded replacement baseline');
+        }
+        if (replacement.restoreFor && (opts.sha256 !== original.sha256 || opts.name !== original.name)) {
+          fail('ARTIFACT_MISMATCH', 'restore must use the exact recorded original APK');
+        }
+      }
       const sha256 = await device.hash(opts.artifact);
       if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact SHA-256 mismatch');
       const candidate = await device.artifact(opts.artifact, !!replacement);
@@ -1095,12 +1143,17 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (replacement && !replacement.restoreFor && candidate.version !== replacement.loan.version) {
         fail('ARTIFACT_MISMATCH', 'artifact version differs from the recorded transfer');
       }
+      if (original && replacement.restoreFor && candidate.version !== original.version) {
+        fail('ARTIFACT_MISMATCH', 'artifact version differs from the recorded original');
+      }
       if (opts.signer && !candidate.signers?.includes(opts.signer)) {
         fail('SIGNATURE_OR_VERSION', 'artifact signer does not match the pinned fingerprint');
       }
       if (!device.ios) {
-        if (app && (!app.signers.length || app.signers.join() !== candidate.signers.join() || BigInt(candidate.code) < BigInt(app.code))) {
-          fail('SIGNATURE_OR_VERSION', 'APK signer differs from installed signer or versionCode would downgrade');
+        if (app && (!app.signers.length || app.signers.join() !== candidate.signers.join()
+          || (original ? BigInt(candidate.code) !== BigInt(app.code) : BigInt(candidate.code) < BigInt(app.code)))) {
+          fail('SIGNATURE_OR_VERSION', original ? 'APK signer or versionCode differs from the installed APK'
+            : 'APK signer differs from installed signer or versionCode would downgrade');
         }
       }
       if (replacement && device.ios) {
@@ -1121,6 +1174,10 @@ function controller(id, profile, context, lease, checkLease, native) {
         const { bundle, ...current } = registryRow(opts.bundle) ?? {};
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
+      if (opts['approved-card']) {
+        const mode = replacement ? ` replacement=${replacement.restoreFor ? 'restore' : 'replace'}` : '';
+        logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
+      }
       const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000, operation: true })
         : device.legacy ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000, operation: true })
           : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
@@ -1132,11 +1189,12 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
       const actual = await device.installed(opts.bundle, { fresh: true });
       if (!actual || actual.bundle !== candidate.bundle || actual.name !== candidate.name || actual.version !== candidate.version
-        || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256)) {
+        || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256 || original && actual.split)) {
         fail('INSTALL_UNVERIFIED', 'installed app does not match the pinned artifact; later steps cancelled');
       }
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
-        version: actual.version, sha256, signers: candidate.signers ?? [], observedAt: new Date().toISOString() };
+        version: actual.version, sha256, signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
+        ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }) };
       const recipient = replacement?.restoreFor ?? context.project;
       const recipientTask = replacement?.restoreFor ? replacement.loan.task : context.task;
       if (replacement) {
