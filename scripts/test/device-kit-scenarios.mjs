@@ -782,7 +782,7 @@ else if (tool === 'xcrun') {
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
   update({ cmdDumpFailure: true });
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
-  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...androidAccount, '--artifact', apk, '--sha256', digest());
+  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest());
   update({ pullFailure: false, cmdDumpFailure: false });
   assert.equal(pass('open-url', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--url', readOnlyUrl).foreground, true);
   assert.equal(pass('open-url', 's21', ...androidApproved, '--url', secondUrl, '--receipt', androidRun).foreground, true);
