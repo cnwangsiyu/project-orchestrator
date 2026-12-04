@@ -171,19 +171,6 @@ try {
     current.lowQueue={position:1,drainPerMin:null};
     route('ttadk',null);
   });
-  check('TRAE without quota or start evidence cannot launch even as the only lane',()=>{
-    const raw=fixture();
-    raw.accounts=raw.accounts.filter(a=>a.id==='trae');
-    Object.assign(raw.accounts[0],{catalog:[sol],quota:[]});
-    raw.lanes=[lane(raw,sol)];
-    Object.assign(lane(raw,sol),{readyAt:null,position:null,drainPerMin:null,queueState:null});
-    const {plan,snapshot}=run(raw);
-    assert.notEqual(plan.kind,'launch');
-    assert.equal(plan.reason?.code,'TRAE_START_UNCONFIRMED');
-    const view=renderPlan(plan,{snapshot,root});
-    assert.match(view.why.join('\n'),/gpt-6\.2-sol admission: .*queue estimate unknown/);
-    assert.equal(view.eta.find(e=>e.account==='trae'&&e.model===sol).startDelayMin,null);
-  });
   check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
     const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
     Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});

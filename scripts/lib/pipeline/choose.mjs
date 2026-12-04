@@ -337,7 +337,8 @@ export function orderDispatch(task, snapshot, rows) {
     || task.selectionCause === 'quality-escalation' || task.background || flags.signing
     || task.deviceId || flags['device-lease'] || flags['shared-lock'] || flags.account
     || flags['allow-low-priority-queue'] || task.queueOwnerChoice || task.previousAttempts.at(-1)?.terminalProviderDenial
-    || snapshot.personalPriority?.mode === 'prefer-first') return baseline;
+    || snapshot.personalPriority?.mode === 'prefer-first' && baseline.winner?.predicates.some(p =>
+      p.personalFallback?.approvalRef === snapshot.personalPriority.userDecisionRef)) return baseline;
 
   const strong = rows.filter(r => {
     const c = r.candidate, { account, lane } = candidateParts(snapshot, c);

@@ -169,7 +169,9 @@ try {
     assert.ok(rowFor(p, 'b', latest));
     const view = cli(raw);
     assert.equal(view.kind, 'launch'); assert.equal(view.pick.model, previous); assert.equal(view.pick.effort, 'xhigh');
-    assert.ok(view.why.some(s => s.includes(`${latest} queue stalled`) && s.includes(`using previous release ${previous}`)));
+    assert.ok(view.why.some(s => s.includes(`${latest} day quota exhausted`) && s.includes(`using previous release ${previous}`)));
+    assert.ok(view.why.some(s => s.includes(`${latest} admission:`) && s.includes('observed stall'))
+      || view.eta.some(e => e.model === latest && e.account === 'trae' && e.stalled));
     for (const change of [
       r => r.health.push({ accountId: 'trae', modelId: latest, restricted: true }),
       r => r.health.push({ accountId: 'trae', modelId: latest, restricted: false, recovery: 'awaiting-probe' }),

@@ -27,7 +27,8 @@ export function unavailableDayQuota(account, lane, snapshot) {
   if (!quota || account.kind !== 'trae') return quota;
   const admission = traeAdmissionForLane(account, lane, snapshot.decisionAt);
   if (admission.allowed) return null;
-  return { ...quota, reason: admission.observedStall ? lowPriorityStart(lane).reason ?? 'observed queue stall'
+  const low = lowPriorityStart(lane);
+  return { ...quota, reason: admission.observedStall ? (low.stalled ? low.reason : 'observed queue stall')
     : admission.queueExceeded ? `predicted start ~${Math.round(admission.queueEstimateMin)} min > ${admission.queueThresholdMin} min`
     : admission.loadExceeded ? `${lane.modelId} load ${admission.loadPercent}% > ${admission.loadThresholdPercent}%`
     : `start cannot be confirmed within ${admission.queueThresholdMin} min` };
