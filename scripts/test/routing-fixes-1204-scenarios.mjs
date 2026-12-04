@@ -71,6 +71,12 @@ try {
     const raw=fixture();Object.assign(lane(raw,sol),{readyAt:null,position:5,queueState:'queued'});
     assert.equal(pick(raw).modelId,oldSol);
   });
+  check('ready high-priority Sol precedes a faster lower-tier company model',()=>{
+    const raw=fixture();exhaust(raw,sol);
+    raw.etaHistory=[oldSol,flash].flatMap(modelId=>[1,2,3].map(i=>({attemptId:`${modelId}-${i}`,accountId:'trae',modelId,
+      category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
+    assert.equal(pick(raw).modelId,oldSol);
+  });
   check('hard 6.2-Astra 0/58 at 495 percent load is admitted',()=>{
     const raw=fixture();Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});lane(raw,astra).loadPercent=495;
     assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,astra);

@@ -100,6 +100,10 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   const readyPersonal = r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
     && snapshot.personalAccounts.includes(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
   const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId);
+  const immediateTierPool = cohort.some(r => r.ok && ready(r) && parts(r).account.kind==='trae'
+    && r.estimate.startDelayMin===0 && r.estimate.balance?.admission?.highPriority===true
+    && ['sol','astra'].includes(policyModel(r.candidate.modelId)));
+  if (normalTierOverflow(task) && immediateTierPool) cohort=cohort.filter(r=>!belowTier(r));
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
   // Tier filtering must happen before a lower-tier hub can displace Cursor.
