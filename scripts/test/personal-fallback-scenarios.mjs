@@ -14,7 +14,10 @@ import { VERSION } from '../lib/pipeline/common.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-fallback-'));
-const NOW = Date.now(), SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
+// Historical standing fallback; the broader 2026-12-03 rule has its own suite.
+const NOW = Date.parse('2026-12-02T12:00:00Z'), SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
+const clock = path.join(tmp, 'clock.mjs');
+fs.writeFileSync(clock, `Date.now = () => ${NOW};\n`);
 const policy = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json'), 'utf8'));
 for (const [configured, expected] of [[undefined,1],[0,0],[3,3],[-1,0],[1.5,0]]) {
   assert.equal(personalFallbackPolicy({...policy,queueAutoChoiceAfterNotices:configured},NOW).queueAutoChoiceAfterNotices,expected);
@@ -82,10 +85,10 @@ try {
     assert.ok(!p.gates.some(g => g.kind === 'astra'));
   });
   check('hard personal Astra requires the same long-queue fallback conditions', () => {
-    for (const minutes of [4, 5, 6]) {
+    for (const minutes of [4, 5, 6, 11]) {
       const raw = fixture([ASTRA]); deny(raw, 'ttadk'); queued(raw, minutes);
       const t = task({ category: 'debug', impact: 'service', tier: 'hard' });
-      if (minutes > 5) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
+      if (minutes > 10) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
       else assert.equal(run(raw, t).primary.candidate.accountId, 'trae');
     }
   });
@@ -201,9 +204,9 @@ try {
       usage: { used: 100, limit: 100, resetsAt: NOW + 3600000 } }];
     assert.match(launchesPersonal(raw).v.why.join('\n'), /daily quota exhausted until/);
   });
-  for (const minutes of [4, 5, 6, 45]) check(`TRAE low-priority predicted start ${minutes} min (threshold 5)`, () => {
+  for (const minutes of [4, 5, 6, 11, 45]) check(`TRAE low-priority predicted start ${minutes} min (admission threshold 10)`, () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, minutes);
-    if (minutes > 5) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
+    if (minutes > 10) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
     else { const p = run(raw); assert.equal(p.kind, 'launch'); assert.equal(p.primary.candidate.accountId, 'trae'); }
   });
   for (const extra of [{ drainPerMin: 0 }, { queueState: 'waiting', position: 0 }]) check(`flat/stalled low-priority queue: ${JSON.stringify(extra)}`, () => {
@@ -247,9 +250,10 @@ try {
     const p = run(raw); assert.equal(p.kind, 'blocked'); assert.ok(p.gates.some(g => g.kind === 'personal-quota'));
   });
   check('missing threshold defaults to 5, configurable threshold is respected', () => {
-    const raw = fixture(); deny(raw, 'ttadk'); queued(raw, 6); raw.personalFallback = { ...policy }; delete raw.personalFallback.queueWaitMinutes;
+    const raw = fixture(); deny(raw, 'ttadk'); queued(raw, 45); raw.personalFallback = { ...policy }; delete raw.personalFallback.queueWaitMinutes;
     assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 5); launchesPersonal(raw);
-    raw.personalFallback.queueWaitMinutes = 7; assert.equal(run(raw).primary.candidate.accountId, 'trae');
+    raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 7);
+    queued(raw, 6); assert.equal(run(raw).primary.candidate.accountId, 'trae');
   });
   check('UNKNOWN-only company status keeps quota question', () => {
     for (const field of ['auth', 'transport', 'health', 'catalog']) {
@@ -332,7 +336,7 @@ try {
       const name = hard ? 'pfb-cli-hard' : 'pfb-cli';
       const snapshotFile = path.join(tmp, name + '.json'), log = path.join(tmp, name + '.jsonl'), profiles = path.join(tmp, 'accounts.json');
       fs.writeFileSync(snapshotFile, JSON.stringify(raw)); fs.writeFileSync(profiles, JSON.stringify({ main: { kind: 'chatgpt' } }));
-      const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, ROUTE_SNAPSHOT_FILE: snapshotFile, ROUTE_NOW: String(NOW),
+      const env = { ...process.env, NODE_OPTIONS: `--import=${clock}`, HOME: tmp, RULES_SHARED: tmp, ROUTE_SNAPSHOT_FILE: snapshotFile, ROUTE_NOW: String(NOW),
         CODEX_ACCOUNTS: profiles, QUOTA_CACHE: path.join(tmp, 'quota.json'), ROUTE_LOG_FILE: log, ROUTE_LOG: '1', QUOTA_LOG: '0',
         QUOTA_LOG_FILE: path.join(tmp, 'quota-log.jsonl'), TRAE_PROBE: '0' };
       const cli = (script, args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { env, encoding: 'utf8', timeout: 10000 });

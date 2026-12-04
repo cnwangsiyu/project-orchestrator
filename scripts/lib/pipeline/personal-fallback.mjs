@@ -1,4 +1,5 @@
-import { isAstra, array, object, finite, nonnegative, company, freeze, matchesModel, known } from './common.mjs';
+import { isAstra, array, object, finite, nonnegative, company, freeze, matchesModel, known, policyModel } from './common.mjs';
+import { traeStrongModels, traeStrongFallbackModel } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 
@@ -124,8 +125,74 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
       + `Stalled/exhausted max alternatives: ${alternatives.map(lane => `${lane.model}/max@${lane.account} position=${lane.position ?? '?'}`).join('; ')}.` });
 }
 
+export const companyCannotServeApprovalRef = 'standing:personal-when-company-cannot-serve-2026-12-03';
+export const companyCannotServeDecision = '个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧';
+
+// Quota permission does not change candidate qualification or any separate gate.
+// Use the dispatch admission result, including admitted TRAE queues, rather than
+// interpreting depleted priority quota as a provider refusal.
+function companyCannotServeFallback(task, snapshot, candidate, rows) {
+  const policy = snapshot.personalFallback, account = candidateParts(snapshot, candidate).account;
+  if (account?.kind !== 'chatgpt' || candidate.family !== 'gpt') return null;
+  const astraApprovalRef = isAstra(candidate.modelId) && task.tier === 'hard' && policy.allowHardPersonalAstra
+    ? policy.hardAstraDecisionRef : null;
+  const explanations = [];
+  for (const a of snapshot.accounts) {
+    if (!company(a) && a.kind !== 'UNKNOWN') continue;
+    if (task.exclusions.some(e => e.scope === 'account' && e.value === a.id && (!e.accountId || e.accountId === a.id))) {
+      explanations.push(`${a.id}: excluded for this task`);
+      continue;
+    }
+    if (a.fallbackUnavailable) {
+      explanations.push(`${a.id}: ${a.fallbackUnavailable.kind}`);
+      continue;
+    }
+    const pool = rows.filter(r => r.candidate.accountId === a.id);
+    // An omitted/unknown catalog cannot establish that company cannot serve.
+    if (a.kind === 'UNKNOWN' || !known(a.catalog) || !pool.length) return null;
+    const accountReasons = new Set();
+    for (const row of pool) {
+      const failures = row.predicates.filter(p => !p.ok);
+      const taskFailures = failures.filter(p => !['pAvailable', 'pScopedApproval'].includes(p.ruleId));
+      if (taskFailures.length) {
+        taskFailures.forEach(p => accountReasons.add(p.reason.code));
+        continue;
+      }
+      if (failures.length) {
+        if (failures.some(p => !['DAY_QUOTA_EXHAUSTED', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'].includes(p.reason?.code))) return null;
+        failures.forEach(p => accountReasons.add(p.reason.code));
+        continue;
+      }
+      const admission = row.estimate.balance?.admission;
+      if (!row.estimate.capacityReset && !row.estimate.stalled && (a.kind !== 'trae' || admission?.allowed === true)) return null;
+      accountReasons.add(row.estimate.capacityReset ? 'capacity reset pending'
+        : row.estimate.stalled ? 'stalled' : admission?.threshold ?? 'not admitted');
+    }
+    explanations.push(`${a.id}: ${[...accountReasons].join(', ')}`);
+  }
+  return freeze({ approvalRef: companyCannotServeApprovalRef, since: '2026-12-03', quote: companyCannotServeDecision,
+    quotaApproved: true, astraApprovalRef,
+    text: `company cannot serve (${[...new Set(explanations)].join('; ') || 'no company accounts registered'}) → personal ${account.id}/${candidate.modelId} under user rule 2026-12-03` });
+}
+
 export function standingPersonalFallback(task, snapshot, candidate, rows) {
   const policy = snapshot.personalFallback, account = candidateParts(snapshot, candidate).account;
+  if (policy?.enabled && snapshot.decisionAt >= Date.parse('2026-12-03T00:00:00Z')
+    && snapshot.accounts.some(a => company(a) || a.kind === 'UNKNOWN')) {
+    const grant = companyCannotServeFallback(task, snapshot, candidate, rows);
+    if (grant) return grant;
+    const hardAstra = task.tier === 'hard' && isAstra(candidate.modelId);
+    const serving = rows.filter(r => company(candidateParts(snapshot, r.candidate).account)
+      && r.predicates.every(p => p.ok) && !r.estimate.stalled && !r.estimate.capacityReset
+      && (candidateParts(snapshot, r.candidate).account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true));
+    // Preserve the existing hard-class grant and strong-company Sol override.
+    // Admitted same-class queues otherwise keep company priority, even beyond
+    // the older five-minute personal overflow threshold.
+    const strongSol = hardAstra && serving.some(r => (r.candidate.modelId === traeStrongFallbackModel
+      || traeStrongModels[r.candidate.modelId] && policyModel(traeStrongModels[r.candidate.modelId]) === 'sol')
+      && r.estimate.balance?.admission?.highPriority === true);
+    if (!strongSol && serving.some(r => !hardAstra || isAstra(r.candidate.modelId))) return null;
+  }
   const astra = isAstra(candidate.modelId);
   if (!policy?.enabled || account?.kind !== 'chatgpt' || candidate.family !== 'gpt'
     || (astra && !(task.tier === 'hard' && policy.allowHardPersonalAstra))

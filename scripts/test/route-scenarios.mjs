@@ -2240,7 +2240,11 @@ for (const [sc, args] of ERRORS) {
       ttadk.usage = usage(99.5);
       check(category, 'trae', baselineModel);
       daily[FALLBACK_SOL] = bucket(80, 80);
-      check(category, 'main', baselineModel);
+      if (category === 'implement-hard') {
+        // Depleted priority quota still admits the ready Astra company lane.
+        const admitted = route(category);
+        assert.deepEqual([admitted.pick.account, admitted.pick.model], ['trae', ASTRA]);
+      } else check(category, 'main', baselineModel);
     }
     // On a ready hard-tier tie, TTADK's company account rank precedes even free TRAE.
     ttadk.usage = usage(80);

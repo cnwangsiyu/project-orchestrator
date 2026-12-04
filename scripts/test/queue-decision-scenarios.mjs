@@ -8,6 +8,7 @@ import {createSnapshot,parseTaskSpec,createTaskSpec} from '../lib/pipeline/index
 import {notifyQueueOwner,queueSourceArgs,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption} from '../lib/queue-decision.mjs';
 import {queueStallLabel} from '../lib/queue-stall-watch.mjs';
 import {saveQueue} from '../lib/worker-queue.mjs';
+import {companyCannotServeApprovalRef} from '../lib/pipeline/personal-fallback.mjs';
 import {readEvents,eventLine,hookEventLine} from '../lib/worker-events.mjs';
 const root=new URL('../../',import.meta.url).pathname.replace(/\/$/,''),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-decisions-'));
 const now=Date.now(),min=60000,owner='c2987dae-1fac-5a84-a312-a29117f1b8c7',SOL='gpt-6.1-sol',TERRA='gpt-5.6-terra',ASTRA='gpt-6-astra';
@@ -183,7 +184,7 @@ try {
   assert.ok(notice.choiceCommand.includes('--notice '+notice.noticeId+' --best'));
   assert.equal(notice.wake,true);assert.match(notice.text,/queued 6.0 min position=100 drain=0/);
   assert.ok(notice.options.some(o=>o.account==='trae'&&o.model===TERRA&&o.context==='same thread / resume'));
-  assert.ok(notice.options.some(o=>o.account==='main'&&o.approvalRef===policy.userDecisionRef&&!o.needsUserApproval));
+  assert.ok(notice.options.some(o=>o.account==='main'&&o.approvalRef===companyCannotServeApprovalRef&&!o.needsUserApproval));
   const bOption = notice.options.find(o => o.account === 'b' && o.bestEligible);
   assert.ok(bOption);
   assert.equal(queueOptionPlan(f.context,f.row,f.queue,bOption.candidateId,notice.noticeId).pick.account,'b');
@@ -345,7 +346,7 @@ try {
   const hardMid={...f.queue,workStarted:true,workedMinutesBefore:24};
   const hardMidContext={...f.context,snapshot:createSnapshot(f.raw),task:createTaskSpec({...f.context.task,category:'implement-hard',tier:'hard'})};
   const hardOptions=queueOptions(f.row,hardMid,f.launch,now,hardMidContext);
-  assert.ok(hardOptions.some(o=>o.model==='gpt-6.2-astra'&&o.approvalRef===policy.userDecisionRef&&!o.needsUserApproval),
+  assert.ok(hardOptions.some(o=>o.model==='gpt-6.2-astra'&&o.approvalRef===companyCannotServeApprovalRef&&!o.needsUserApproval),
     'mid-turn hard queues list standing-approved personal Astra even with ready TTADK Sol');
   const hardPlan=queueOptionPlan(hardMidContext,f.row,hardMid,hardOptions.find(o=>o.model==='gpt-6.2-astra').candidateId,'fixture-mid-hard');
   assert.equal(hardPlan.plan.task.previousAttempts[0].usefulWork,true);
@@ -438,7 +439,7 @@ try {
     if(label==='personal'){
       assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='main'));
       const reroute=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
-      assert.equal(reroute.route.pick.approvalRef,policy.userDecisionRef);assert.equal(reroute.route.needsUserOK.length,0);
+      assert.equal(reroute.route.pick.approvalRef,companyCannotServeApprovalRef);assert.equal(reroute.route.needsUserOK.length,0);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='claude-approved')assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');

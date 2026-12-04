@@ -88,6 +88,19 @@ try {
   assert.ok(panel.browserReadiness.main.checkedAt>=result.data.checkedAt);
   console.log('PASS quota keeps hub connectivity separate from stale usage and counts an active event while usage fails');
 
+  const priorityFile = path.join(shared, 'personal-priority-window.json');
+  const priority = { account: 'main', mode: 'exclusive', from: '2026-11-21T00:00:00Z', until: null,
+    userDecisionRef: 'standing:personal-priority-fixture', quote: 'fixture priority', revoked: false };
+  for (const variant of [null, { ...priority, revoked: true }, { ...priority, account: 'retired-account' }, 'invalid json']) {
+    if (variant === null) { if (fs.existsSync(priorityFile)) fs.unlinkSync(priorityFile); }
+    else fs.writeFileSync(priorityFile, typeof variant === 'string' ? variant : JSON.stringify(variant));
+    const output = JSON.parse((await promisify(execFile)(process.execPath, [path.join(skill, 'scripts/quota.mjs'), '--json'],
+      { env: { ...env, USAGE_FAIL: '1' }, encoding: 'utf8' })).stdout);
+    assert.equal(output.codexPick, 'main');
+    assert.equal(output.codexOut, false);
+  }
+  console.log('PASS quota CLI treats missing, revoked, unknown-account and malformed retired priority windows as no window');
+
   console.log('\nall pass');
 } finally {
   for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve));

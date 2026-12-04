@@ -65,10 +65,10 @@ try { checkQuotaWarnings({ data }); running.quotaWarnings = readQuotaWarnings();
 catch (error) { running.quotaWarningError = error.message; }
 try {
   const raw = JSON.parse(fs.readFileSync(path.join(process.env.RULES_SHARED || SHARED, PERSONAL_PRIORITY_FILE), 'utf8'));
-  const window = personalPriorityWindow(raw);
-  if (!window) throw Error('invalid personal priority window');
-  data.personalPriority = window;
-} catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const window = personalPriorityWindow(raw, data.codexAccounts?.filter(a => (a.kind ?? 'chatgpt') === 'chatgpt').map(a => a.name) ?? []);
+  if (window && !window.revoked) data.personalPriority = window;
+  else delete data.personalPriority;
+} catch { delete data.personalPriority; } // Retired, missing or invalid windows impose no preference.
 const st = analyze(data);
 const lean = leanLines(st, data);
 // Runtime installation is independent of the ten-minute usage cache. Report

@@ -102,6 +102,8 @@ review/security classes retain their separate gates. Fallback plans explain the
 company blockers/queue wait and record
 `approvalRef: standing:personal-fallback-2026-11-17`; launch-audit accepts the
 routed seat without `--user-ok`. Replay snapshots carry their own policy data.
+User rule 2026-12-03 “个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧”: when company lanes cannot serve the task, eligible personal ChatGPT lanes use standing quota permission at the normal tier and effort; startable company lanes, including admitted TRAE queues, keep priority, and reset redemption, personal max, Fable and existing Claude approval gates remain separate.
+
 Without company accounts, personal ChatGPT is the default lane with standing
 permission; eligible accounts with deadlines within 48 hours rotate under the
 CLI counter, otherwise the earliest deadline wins. Ordinary Claude still asks. `--urgent --user-ok <reference>` only references a real matching scoped approval; it does not establish one; image generation and Claude-only tools retain standing
