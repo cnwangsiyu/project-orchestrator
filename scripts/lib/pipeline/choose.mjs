@@ -100,10 +100,10 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   const readyPersonal = r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
     && snapshot.personalAccounts.includes(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
   const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId);
-  const immediateTierPool = cohort.some(r => r.ok && ready(r) && parts(r).account.kind==='trae'
-    && r.estimate.startDelayMin===0 && r.estimate.balance?.admission?.highPriority===true
+  const admittedTierPool = cohort.some(r => r.ok && ready(r) && parts(r).account.kind==='trae'
+    && r.estimate.balance?.admission?.highPriority===true
     && ['sol','astra'].includes(policyModel(r.candidate.modelId)));
-  if (normalTierOverflow(task) && immediateTierPool) cohort=cohort.filter(r=>!belowTier(r));
+  if (normalTierOverflow(task) && admittedTierPool) cohort=cohort.filter(r=>!belowTier(r));
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
   // Tier filtering must happen before a lower-tier hub can displace Cursor.
@@ -116,7 +116,7 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   }
   // C-20261204-astra-normal: qualification has already established that Sol
   // cannot serve and this TRAE Astra has high-priority quota.
-  const normalAstra = task.tier === 'normal' ? cohort.filter(r => r.ok && ready(r)
+  const normalAstra = task.tier === 'normal' && task.category !== 'image-read' ? cohort.filter(r => r.ok && ready(r)
     && parts(r).account.kind === 'trae' && isAstra(r.candidate.modelId)
     && r.estimate.balance?.admission?.highPriority === true) : [];
   if (normalAstra.length) cohort = normalAstra;

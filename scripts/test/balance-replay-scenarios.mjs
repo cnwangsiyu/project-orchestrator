@@ -120,7 +120,7 @@ try {
   assert.ok(pausePick.balance.candidates[0].reasons.includes('model paused'));
   assert.equal(run(['implement', '--exclude-account', 'trae'], options).pick.account, 'ttadk');
   const next = run(['implement', '--exclude-model', SOL]);
-  assert.deepEqual([next.pick.account, next.pick.model], ['trae', SOL56]);
+  assert.deepEqual([next.pick.account, next.pick.model], ['trae', 'gpt-6-astra']);
   for (const args of [['computer-use','--apps','com.example.calc'], ['implement-hard', '--security']]) {
     assert.equal(run(args).pick.account, 'ttadk', args.join(' '));
   }

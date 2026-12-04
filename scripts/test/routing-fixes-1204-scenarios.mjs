@@ -77,6 +77,13 @@ try {
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
     assert.equal(pick(raw).modelId,oldSol);
   });
+  for (const wait of [null,9,10]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
+    const raw=fixture();exhaust(raw,sol,{wait:11});
+    Object.assign(lane(raw,oldSol),{readyAt:null,position:wait,drainPerMin:wait===null?null:1,queueState:wait===null?null:'queued'});
+    raw.etaHistory=[oldSol,flash].flatMap(modelId=>[1,2,3].map(i=>({attemptId:`${modelId}-${i}`,accountId:'trae',modelId,
+      category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
+    assert.equal(pick(raw).modelId,oldSol);
+  });
   check('hard 6.2-Astra 0/58 at 495 percent load is admitted',()=>{
     const raw=fixture();Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});lane(raw,astra).loadPercent=495;
     assert.equal(pick(raw,spec({category:'implement-hard'})).modelId,astra);

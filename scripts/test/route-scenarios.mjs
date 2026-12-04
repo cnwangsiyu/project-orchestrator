@@ -1226,9 +1226,9 @@ for (const [sc, args] of ERRORS) {
     [q.daily['gpt-6.1-sol'].depleted, true], [q.daily['gpt-6.1-sol'].used, 80], [q.daily['gpt-6.1-sol'].limit, 80],
     [q.daily['gpt-6.1-sol'].remaining, 0], [q.daily['gpt-6.1-sol'].resetsAt, (sec + 6 * 3600) * 1000], [q.daily['gpt-6.1-sol'].quotaKey, 'gpt_6_1'],
     [q.daily['gpt-6-astra'].depleted, false], [q.daily['gpt-6-astra'].remaining, 30],
-    [q.daily.gpt_6.remaining, 6], [q.daily.gpt_6.depleted, false], [q.daily.gpt_6.resetsAt, null],
+    [q.daily.gpt_6, undefined], // Explicit Astra mapping wins over the fallback alias.
     [q.weekly.used, 1000], [q.weekly.limit, 2000], [q.weekly.remaining, 1000], [q.weekly.depleted, false], [q.weekly.resetsAt, (sec + day) * 1000],
-    [noModel.daily.gpt_6_1.depleted, true], [noModel.weekly, null],
+    [noModel.daily['gpt-6.1-sol'].depleted, true], [noModel.weekly, null],
     [traeQuota({ dailyUsage: [], usage: null }), null], [traeQuota({}), null], [traeQuota(null), null], [traeQuota('nope'), null],
   ];
   const bucket = (used, extra = {}) => ({ used, limit: 100, remaining: 100 - used, depleted: used >= 100, resetsAt: now + 6 * h, ...extra });
@@ -1291,20 +1291,20 @@ for (const [sc, args] of ERRORS) {
   const route = (sc, args = ['implement']) => parseRouteJSON(run(sc, args));
   const note = (r, re) => r.allNotes.some((n) => re.test(n));
   for (const [sc, args, want] of [
-    ['quotaAstra', ['implement'], 'gpt-5.6-sol'],
-    ['quotaPreferred', ['implement'], 'gpt-5.6-sol'],
+    ['quotaAstra', ['implement'], 'gpt-6-astra'],
+    ['quotaPreferred', ['implement'], 'gpt-6-astra'],
     ['quotaPreferred', ['implement', '--failures', '1'], 'gpt-6-astra'],
     ['quotaPreferred', ['implement', '--stakes', 'high'], 'gpt-6-astra'],
-    ['quotaPreferred', ['review'], 'gpt-5.6-sol'],
+    ['quotaPreferred', ['review'], 'gpt-6-astra'],
     ['quotaPreferred', ['review-high'], 'gpt-6-astra'],
-    ['quotaPreferred', ['build-run'], 'gpt-5.6-sol'],
+    ['quotaPreferred', ['build-run'], 'gpt-6-astra'],
     ['quotaPreferred', ['image-read'], 'gpt-6-astra'], // 5.6-Sol vision is not qualified
     ['quotaPreferred', ['implement', '--security'], 'deepseek-v4.1-flash'],
-    ['quotaPreferred', ['implement', '--exclude-model', 'gpt-5.6-sol'], 'gpt-6.1-sol'],
-    ['quota56Depleted', ['implement'], 'gpt-6.1-sol'],
-    ['quota56Expired', ['implement'], 'gpt-5.6-sol'],
+    ['quotaPreferred', ['implement', '--exclude-model', 'gpt-5.6-sol'], 'gpt-6-astra'],
+    ['quota56Depleted', ['implement'], 'gpt-6-astra'],
+    ['quota56Expired', ['implement'], 'gpt-6-astra'],
     ['quota56Paused', ['implement'], 'gpt-6.1-sol'],
-    ['quotaBoth', ['implement'], 'gpt-5.6-sol'],
+    ['quotaBoth', ['implement'], 'gpt-6.1-sol'],
     ['quotaBoth', ['implement', '--failures', '4'], undefined], // Availability fallbacks do not become retry rungs.
     ['quotaBoth', ['implement-hard'], undefined], // both hard buckets depleted: keep a hard model, never demote to 5.6/DeepSeek
     ['quotaBoth', ['lookup'], 'deepseek-v4.1-flash'],
@@ -1318,23 +1318,23 @@ for (const [sc, args] of ERRORS) {
     ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6.1-sol'], undefined],
     // Retain the escalation floor when the required Sol bucket is depleted.
     ['quotaBoth', ['lookup', '--failures', '1'], undefined],
-    ['quotaBoth', ['build-run'], 'gpt-5.6-sol'],
+    ['quotaBoth', ['build-run'], 'gpt-6.1-sol'],
     ['quotaMissing', ['implement'], 'gpt-6.1-sol'],
     ['quotaMissingModel', ['implement'], 'gpt-6.1-sol'], // fresh slow Sol telemetry beats an unknown bucket
-    ['quotaUnknownAstra', ['implement'], 'gpt-5.6-sol'],
-    ['quotaNoAstra', ['implement'], 'gpt-5.6-sol'],
-    ['quotaPausedAstra', ['implement'], 'gpt-5.6-sol'],
-    ['quotaSecondFallback', ['implement'], 'gpt-5.6-sol'],
-    ['quotaAstra', ['implement', '--exclude-model', 'gpt-6-astra'], 'gpt-5.6-sol'],
+    ['quotaUnknownAstra', ['implement'], 'gpt-6.1-sol'],
+    ['quotaNoAstra', ['implement'], 'gpt-6.1-sol'],
+    ['quotaPausedAstra', ['implement'], 'gpt-6.1-sol'],
+    ['quotaSecondFallback', ['implement'], 'gpt-6.1-sol'],
+    ['quotaAstra', ['implement', '--exclude-model', 'gpt-6-astra'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--exclude-model', 'gpt'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--security'], 'deepseek-v4.1-flash'],
     ['quotaAstra', ['implement', '--failures', '1'], 'gpt-6-astra'],
     ['quotaFallbackBusy', ['implement', '--failures', '2'], 'gpt-6-astra'],
     ['quotaAllBusy', ['implement'], undefined],
     ['quotaTT', ['implement'], 'gpt-6.1-sol'], // healthy TTADK remains first
-    ['quotaExpiredSol', ['implement'], 'gpt-6.1-sol'], // expiry does not erase fresh model queue evidence
-    ['quotaExpiredAstra', ['implement'], 'gpt-5.6-sol'],
-    ['quotaExpiredFallback', ['implement'], 'gpt-5.6-sol'], // The fallback bucket has passed its reset.
+    ['quotaExpiredSol', ['implement'], 'gpt-6-astra'], // expiry does not erase fresh model queue evidence
+    ['quotaExpiredAstra', ['implement'], 'gpt-6.1-sol'],
+    ['quotaExpiredFallback', ['implement'], 'gpt-6.1-sol'], // The fallback bucket has passed its reset.
   ]) {
     // Exercise company reset timing with all personal alternatives explicitly excluded.
     const r = route(sc, want === undefined ? [...args,'--exclude-account','main,b,claude'] : args);
@@ -1362,7 +1362,7 @@ for (const [sc, args] of ERRORS) {
   cases.push(
     [route('quotaPreferred').pick?.effort, idle.pick?.effort],
     [route('quotaPreferred', ['implement', '--failures', '1']).blocked, false],
-    [route('quotaPreferred').pick?.command.includes('--model GPT-5.6-SOL'), true],
+    [route('quotaPreferred').pick?.command.includes('--model GPT-6-ASTRA'), true],
     [route('quotaPreferred', ['lookup']).pick?.command.includes('-m DEEPSEEK-V4.1-FLASH'), true],
     [route('quotaPreferred', ['implement', '--failures', '1']).allNotes.some((n) => /rework thread rule.*continued original thread because/.test(n)), true],
     [route('quotaPreferred').allNotes.some((n) => /rework thread rule/.test(n)), false],
@@ -2149,7 +2149,7 @@ for (const [sc, args] of ERRORS) {
     const bucket = (used, limit) => ({ used, limit, remaining: limit - used, depleted: used === limit, resetsAt: now + 6 * h });
     const daily = { [SOL]: bucket(79, 80), [FALLBACK_SOL]: bucket(1, 80), [ASTRA]: bucket(1, 58) };
     const trae = tr({ home, models: [SOL, FALLBACK_SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
-      [SOL]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now },
+      [SOL]: { percent: 150, t: now }, [FALLBACK_SOL]: { percent:150,t:now }, 'gpt-5.6-terra': { percent: 30, t: now },
     } });
     const main = acc('main', 20, 120, [], { models: [SOL, personalAstra] });
     S.traeStrong = { claude: cl(10, 120), codex: [main, trae] };
@@ -2170,16 +2170,17 @@ for (const [sc, args] of ERRORS) {
     }));
     const hard = route('implement-hard');
     assert.deepEqual([hard.pick.account, hard.pick.model, hard.queuePatienceMin], ['trae', ASTRA, 10]);
-    assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['trae', SOL]);
+    assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['trae', FALLBACK_SOL]);
     assert.equal(route('implement', '--exclude-account', 'trae').pick.account, 'main');
     daily[SOL] = bucket(80, 80);
     const normalFallback = route('implement');
     assert.deepEqual([normalFallback.pick.account, normalFallback.pick.model, normalFallback.queuePatienceMin], ['trae', FALLBACK_SOL, 10]);
+    // This forecast uses current eligibility; the live handoff reruns after excluding Sol.
     assert.deepEqual([normalFallback.queueAlternative.account, normalFallback.queueAlternative.model], ['trae', 'gpt-5.6-terra']);
     daily[FALLBACK_SOL] = bucket(80, 80);
     const normalPersonal = route('implement');
-    assert.deepEqual([normalPersonal.pick.account, normalPersonal.pick.model], ['main', SOL]);
-    assert.equal(normalPersonal.queuePatienceMin, null);
+    assert.deepEqual([normalPersonal.pick.account, normalPersonal.pick.model], ['trae', ASTRA]);
+    assert.equal(normalPersonal.queuePatienceMin, 10);
     daily[SOL] = bucket(17, 80);
     daily[FALLBACK_SOL] = bucket(1, 80);
     daily[ASTRA] = bucket(58, 58);
