@@ -3,13 +3,15 @@ import { known } from './common.mjs';
 export function lowPriorityStart(lane) {
   const family = known(lane.familyQueue);
   const queues = [known(lane.lowQueue), family?.lowPriority === true && family].filter(q => q?.position > 0 || q?.position === 0 && q.drainPerMin > 0);
+  if (queues.some(q => q.drainPerMin === 0))
+    return { minutes:null, stalled:true, reason:'low-priority queue has zero drain' };
   if (queues.some(q => !(Number.isFinite(q.position) && Number.isFinite(q.drainPerMin) && q.drainPerMin > 0)))
-    return { minutes:null, stalled:true, reason:'low-priority queue has no measured drain' };
+    return { minutes:null, unmeasured:true, reason:'low-priority queue has no measured drain' };
   if (queues.length) {
     const slowest = queues.reduce((a,b) => a.position/a.drainPerMin >= b.position/b.drainPerMin ? a : b);
     return { minutes:slowest.position/slowest.drainPerMin, basis:'queue', position:slowest.position, drainPerMin:slowest.drainPerMin };
   }
-  if (known(lane.ownWaiting)) return { minutes:null, reason:'another turn is waiting on this model' };
+  if (known(lane.ownWaiting)) return { minutes:null, stalled:true, reason:'another turn is waiting on this model' };
   const minutes = known(lane.lowStart);
   return minutes === null ? { minutes:null, reason:'low-priority start unmeasured' } : { minutes,basis:'observed-start' };
 }

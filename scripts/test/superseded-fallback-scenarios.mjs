@@ -109,7 +109,7 @@ try {
         const q = predecessor.accounts[0].quota.find(q => q.bucketId === previous);
         Object.assign(q.usage,{used:1,remaining:79,depleted:false});
         const previousLane = predecessor.lanes.find(l => l.accountId === 'trae' && l.modelId === previous);
-        Object.assign(previousLane, { mode: 'priority', queueState: 'queued', position: 11, drainPerMin: 1 });
+        Object.assign(previousLane, { mode: 'priority', queueState: 'queued', position: 16, drainPerMin: 1 });
         assert.equal(run(predecessor,spec).primary.candidate.accountId,'main','ready main takes precedence over the measured Terra downgrade');
         predecessor.accounts.find(a => a.id === 'main').transport = false;
         assert.equal(run(predecessor,spec).primary.candidate.modelId,terra,'measured ready Terra precedes an unmeasured previous release when main is unavailable');
@@ -138,8 +138,8 @@ try {
       ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, previous],
       ['own waiter', { lowStart: 1, ownWaiting: true }, previous],
       ['unmeasured family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
-      ['at threshold', { position: 10, drainPerMin: 1, lowQueue:{position:10,drainPerMin:1} }, previous],
-      ['over threshold', { position: 11, drainPerMin: 1, lowQueue: { position: 11, drainPerMin: 1 } }, previous],
+      ['at threshold', { position: 15, drainPerMin: 1, lowQueue:{position:15,drainPerMin:1} }, previous],
+      ['over threshold', { position: 16, drainPerMin: 1, lowQueue: { position: 16, drainPerMin: 1 } }, previous],
       ['flat', { position: 301, drainPerMin: 0 }, previous],
       ['unmeasured', { position: null, queueState: null }, previous],
       ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, previous],
@@ -154,7 +154,8 @@ try {
       if (quota === 'unknown') raw.accounts[0].quota = [];
       Object.assign(raw.lanes[0], { mode:'low-priority', position:null, queueState:null, readyAt:null, drainPerMin:null });
       const plan = run(raw);
-      assert.equal(plan.primary.candidate.accountId, 'trae', quota);
+      assert.equal(plan.primary.candidate.accountId, 'main', quota);
+      assert.equal(rowFor(plan, 'trae', latest).estimate.balance.admission.startUnconfirmed,true,quota);
       assert.ok(!rejected(rowFor(plan, 'trae', latest)).includes('DAY_QUOTA_EXHAUSTED'), quota);
     }
     let p = run(fixture());

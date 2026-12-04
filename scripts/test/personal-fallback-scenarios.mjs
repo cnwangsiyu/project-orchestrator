@@ -70,7 +70,7 @@ try {
     const raw = fixture();
     raw.accounts[0].quota = [{ bucketId:'ttadk-daily',unit:'tokens',usage:{used:980,limit:1000,resetsAt:NOW+3600000} }];
     raw.runUsage = [80,130,300].map(cumulativeInput=>({t:NOW-1000,accountId:'ttadk',category:'analysis',cumulativeInput}));
-    queued(raw,12);
+    queued(raw,16);
     assert.equal(run(raw).primary.candidate.accountId,'ttadk');
   });
   check('company exhausted: personal Codex launches without task approval', () => {
@@ -85,10 +85,10 @@ try {
     assert.ok(!p.gates.some(g => g.kind === 'astra'));
   });
   check('hard personal Astra requires the same long-queue fallback conditions', () => {
-    for (const minutes of [4, 5, 6, 11]) {
+    for (const minutes of [4, 5, 6, 15, 16]) {
       const raw = fixture([ASTRA]); deny(raw, 'ttadk'); queued(raw, minutes);
       const t = task({ category: 'debug', impact: 'service', tier: 'hard' });
-      if (minutes > 10) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
+      if (minutes > 15) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
       else assert.equal(run(raw, t).primary.candidate.accountId, 'trae');
     }
   });
@@ -204,9 +204,9 @@ try {
       usage: { used: 100, limit: 100, resetsAt: NOW + 3600000 } }];
     assert.match(launchesPersonal(raw).v.why.join('\n'), /daily quota exhausted until/);
   });
-  for (const minutes of [4, 5, 6, 11, 45]) check(`TRAE low-priority predicted start ${minutes} min (admission threshold 10)`, () => {
+  for (const minutes of [4, 5, 6, 15, 16, 45]) check(`TRAE low-priority predicted start ${minutes} min (admission threshold 15)`, () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, minutes);
-    if (minutes > 10) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
+    if (minutes > 15) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
     else { const p = run(raw); assert.equal(p.kind, 'launch'); assert.equal(p.primary.candidate.accountId, 'trae'); }
   });
   for (const extra of [{ drainPerMin: 0 }, { queueState: 'waiting', position: 0 }]) check(`flat/stalled low-priority queue: ${JSON.stringify(extra)}`, () => {

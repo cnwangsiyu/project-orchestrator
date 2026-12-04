@@ -17,19 +17,16 @@ import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
-// An optimistic zero used by the pipeline is not proof that a TRAE lane is
-// free. Keep selection and queue policy on the original estimate.
-const displayEstimate = e => e.balance && !e.balance.freeNow && !e.capacityReset && e.startDelayMin === 0
-  ? { ...e, startDelayMin:null, basis:'unknown', confidence:'UNKNOWN' } : e;
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
-  ? [b.queued && 'queue observed', b.reasons.find(r => /^(recent Astra queue|family queue|daily bucket depleted)/.test(r)),
+  ? [b.queued && 'queue observed', b.reasons.find(r => /^(start cannot be confirmed|recent Astra queue|family queue|daily bucket depleted)/.test(r)),
     b.load ? `${b.model} load ${b.load.percent}%` : 'no fresh model load reading'].filter(Boolean).join(', ') : null;
 const traeAdmissionText = b => {
   const a = b?.admission;
   if (!a) return null;
   const load = a.loadPercent === null ? 'unknown' : `${a.loadPercent}%`;
   const queue = a.observedStall ? 'observed stall' : a.queueEstimateMin === null ? 'unknown' : `${Math.round(a.queueEstimateMin * 10) / 10} min`;
-  return `TRAE ${b.model} admission: high-priority ${a.highPriority ? 'yes' : 'no'}; load ${load}; queue estimate ${queue}; threshold ${a.threshold}; ${a.allowed ? 'eligible' : 'skipped'}.`;
+  const status = a.allowed ? 'eligible' : a.startUnconfirmed ? `skipped: start cannot be confirmed within ${a.queueThresholdMin} min` : 'skipped';
+  return `TRAE ${b.model} admission: high-priority ${a.highPriority ? 'yes' : 'no'}; load ${load}; queue estimate ${queue}; threshold ${a.threshold}; ${status}.`;
 };
 const startText = e => {
   const reason = traeWaitReason(e);
@@ -132,12 +129,17 @@ export function presentRoute(plan, view, context) {
   const walked = chosenBalance ? balanceCandidates.slice(0,balanceCandidates.findIndex(b=>b.model===c.modelId)+1) : balanceCandidates;
   const balance = balanceCandidates.length ? {...(chosenBalance ?? {}),selected:!!(chosenBalance?.freeNow||chosenBalance?.eligible),candidates:walked} : null;
   if(seat?.estimate.expiryOpportunity) { const hint=candidateParts(snapshot,c).account.kind==='ttadk'?'TTADK quota expiring unused: good time for existing qualified work':`TRAE ${c.modelId} priority bucket expiring unused at ${new Date(seat.estimate.expiryEvidence.resetsAt).toISOString()}; quality order preserved`; why.push(hint);quota.push(hint); }
-  if(chosenBalance) why.push(traeAdmissionText(chosenBalance));
-  if(c && candidateParts(snapshot,c).account.kind==='ttadk' && balanceCandidates.length) {
-    const relevant=balanceCandidates.find(b=>policyModel(b.model)===policyModel(c.modelId));
-    if (relevant) why.push(traeAdmissionText(relevant));
-    why.push(relevant?`stays on TTADK: ${relevant.model}: ${!relevant.admission?.allowed?'TRAE threshold not met':'TRAE lane demoted by normal route order, transport evidence, or required capability'}`:`stays on TTADK: ${c.modelId} has no qualified same-class TRAE lane for the required capability/catalog.`);
+  if(chosenBalance) {
+    why.push(traeAdmissionText(chosenBalance));
+    for (const b of balanceCandidates.filter(b=>b.model!==c.modelId && b.admission?.startUnconfirmed
+      && policyModel(b.model)===policyModel(c.modelId))) why.push(traeAdmissionText(b));
   }
+  if(c && candidateParts(snapshot,c).account.kind==='ttadk' && balanceCandidates.length) {
+    const peers=balanceCandidates.filter(b=>policyModel(b.model)===policyModel(c.modelId));
+    for (const b of peers) why.push(traeAdmissionText(b));
+    if (!peers.length) why.push(`stays on TTADK: ${c.modelId} has no qualified same-class TRAE lane for the required capability/catalog.`);
+  }
+  if (!c) for (const b of balanceCandidates.filter(b => b.admission?.startUnconfirmed)) why.push(traeAdmissionText(b));
   if(f.dry) notes.push(`--dry: preview only — no route decision is recorded, so do not launch from this output; run again without --dry. State is read as a real route would read it. Cache age: ${context.cacheAgeMs===null||context.cacheAgeMs===undefined?'UNKNOWN':`${Math.round(context.cacheAgeMs/1000)} seconds`}.`);
   if(context.refreshRequired) notes.push('--fresh: account status refreshed through authenticated read-only interfaces.');
   const staleAccounts=snapshot.accounts.filter(a=>a.auth.source==='last-good-stale').map(a=>a.id);
@@ -173,11 +175,11 @@ export function presentRoute(plan, view, context) {
     ? {...r, estimate:estimateCandidate(t,snapshot,r.candidate,{capacityReset:true})} : r);
   const eta = estimatedRows.filter((r)=>r.predicates.every((p)=>p.ok || ['PROVIDER_QUOTA_DENIED','DAY_QUOTA_EXHAUSTED'].includes(p.reason?.code)))
     .filter((r)=>!seat || r.candidate.effort===seat.candidate.effort).map((r)=>{
-      const estimate = displayEstimate(r.estimate), { lane } = candidateParts(snapshot,r.candidate);
+      const estimate = r.estimate, { lane } = candidateParts(snapshot,r.candidate);
       return { ...estimate, model:r.candidate.modelId, account:r.candidate.accountId, effort:r.candidate.effort,
         unknown:estimate.confidence==='UNKNOWN', lane:{position:known(lane.position),drainPerMin:known(lane.drainPerMin)} };
     });
-  const chosenEstimate = seat && displayEstimate(seat.estimate);
+  const chosenEstimate = seat?.estimate;
   const low = !!strongDeadline || c && company(candidateParts(snapshot,c).account) && seat.estimate.patienceMin!==null;
   let patience = strongDeadline ? TRAE_QUEUE_SKIP_MIN : low ? seat.estimate.patienceMin ?? 30 : null;
   const altRows = estimatedRows.filter((r)=>r.candidate.accountId!==c?.accountId || r.candidate.modelId!==c?.modelId)

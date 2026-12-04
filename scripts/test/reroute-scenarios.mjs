@@ -206,7 +206,7 @@ try {
   assert.equal(fallbackSol.status, 0, fallbackSol.stderr + fallbackSol.stdout);
   const fallbackSolHop = fallbackSol.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([fallbackSolHop.from.model, fallbackSolHop.to.account, fallbackSolHop.to.model], ['gpt-6.1-sol', 'main', 'gpt-6.2-sol']);
-  const ttOptions = { strong: true, source: SOL, ttName: 'ttadk-strong', ttReady: true, traeQueuePosition:16 };
+  const ttOptions = { strong: true, source: SOL, ttName: 'ttadk-strong', ttReady: true, traeQueuePosition:9 };
   const ttBeforeDeadline = run('strong-ttadk-before-deadline', {
     queueAgeMin: 14, samples: [[0, 1000], [14 * min, 999]], complete: true,
   }, [], ttOptions);

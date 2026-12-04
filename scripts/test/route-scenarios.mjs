@@ -1443,7 +1443,7 @@ for (const [sc, args] of ERRORS) {
     ['progressing turn uses threshold admission', progress.why.some((s) => /TRAE .* admission:/.test(s)), true],
     ['progressing patience set', typeof progress.queuePatienceMin === 'number' && progress.queuePatienceMin > 0, true],
     ['progressing launch passes patience/alt', /--queue-patience-min \d+ --alt /.test(progress.pick?.command), true],
-    ['queue exactly at ten minutes remains eligible', soon.pick?.model, 'gpt-6-astra'],
+    ['queue exactly at fifteen minutes remains eligible', soon.pick?.model, 'gpt-6-astra'],
     ['resource-bound exhausted lanes', bound.kind, 'defer'],
     ['owner-approved queue respects hard floor', ['gpt-6.1-sol', 'gpt-6-astra'].includes(boundQueue.pick?.model), true],
     ['owner-approved queue retains lock instruction', boundQueue.allNotes.some(s => /take the lease\/lock only after the first model response/.test(s)), true],

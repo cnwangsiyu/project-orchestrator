@@ -143,7 +143,7 @@ try {
     checkOverflow(); // Stalled rows can pass eligibility predicates but cannot serve the retry.
     Object.assign(astra, { readyAt: NOW, position: 0, drainPerMin: 1, queueState: 'ready' });
     Object.assign(sol, { position: null, drainPerMin: null, queueState: null });
-    assert.equal(run(raw, retry).view.pick.model, companySol, 'unknown queue time admits low-priority Sol');
+    checkOverflow(); // Unknown start no longer admits a low-priority Sol lane.
     Object.assign(sol, { position: 16, drainPerMin: 1, queueState: 'queued' });
     checkOverflow();
     sol.position = 15;

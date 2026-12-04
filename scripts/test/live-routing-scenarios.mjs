@@ -32,8 +32,8 @@ for (const lane of startable.lanes.filter(l=>l.accountId==='trae' && l.mode==='l
 const copy=()=>structuredClone(startable);
 try {
   const original = cli(['implement-hard','--impact','service'],captured);
-  assert.equal(original.pick?.account,'trae','a depleted hard lane below the low-priority threshold remains eligible');
-  assert.match(original.why.join('\n'),/high-priority no; load unknown; queue estimate 0 min; threshold low-priority\/unknown/);
+  assert.equal(original.pick?.account,'main','the captured depleted hard lane has no confirmed short start');
+  assert.ok(original.balance.candidates.some(b=>b.admission.startUnconfirmed));
   const quality=parseRouteJSON(fs.readFileSync(new URL('./fixtures/quality-first-2026-11-15.json',import.meta.url),'utf8'));
   for(const args of [['analysis'],['research'],['implement','--impact','service'],['docs'],['review']]) {
     const o=cli(args,quality);assert.equal(o.pick.model,'gpt-6.1-sol');assert.equal(o.pick.account,'trae',args.join(' '));

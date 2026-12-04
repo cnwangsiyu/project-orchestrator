@@ -58,16 +58,16 @@ try {
   }, SOL);
   check('one unit remaining still qualifies', tr => { tr.quota.daily[ASTRA] = bucket(57); });
   check('Sol retry uses free Astra when no Sol company lane is free', (tr, raw) => {
-    write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 11, drainPerMin: 1 } });
+    write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 16, drainPerMin: 1 } });
     raw.codexAccounts.find(a=>a.kind==='ttadk').healthy=false;
   }, ASTRA, 'trae',
     ['--failures', '1', '--actual', `codex:${SOL}:xhigh@trae`]);
   check('sibling load cannot stand in for Astra', tr => { tr.load[SOL].percent = 95; });
-  check('no load, depleted bucket', tr => { tr.quota.daily[ASTRA] = bucket(58); });
-  check('no load, explicit zero remaining', tr => { tr.quota.daily[ASTRA].remaining = 0; });
-  check('no load, expired units', tr => { tr.quota.daily[ASTRA].resetsAt = now - 1; });
-  check('no load, stale quota sample', tr => { tr.quota.sampledAt = now - 30 * minute - 1; });
-  check('no load, missing bucket', tr => { delete tr.quota.daily[ASTRA]; });
+  check('no load, depleted and no measured start', tr => { tr.quota.daily[ASTRA] = bucket(58); }, SOL);
+  check('no load, explicit zero remaining and no measured start', tr => { tr.quota.daily[ASTRA].remaining = 0; }, SOL);
+  check('no load, expired units', tr => { tr.quota.daily[ASTRA].resetsAt = now - 1; }, SOL);
+  check('no load, stale quota sample and no measured start', tr => { tr.quota.sampledAt = now - 30 * minute - 1; }, SOL, 'ttadk');
+  check('no load, missing bucket', tr => { delete tr.quota.daily[ASTRA]; }, SOL);
   check('healthy hub required', tr => { tr.healthy = false; }, SOL, 'ttadk');
   const unhealthy = check('explicit transport permits an unmeasured Astra start even with unhealthy hub evidence', tr => {
     tr.healthy = false; tr.auth = true; tr.transport = true;
@@ -91,7 +91,7 @@ try {
   for (const state of ['queued', 'waiting']) check(`fresh Astra lane ${state}`, () => {
     write('lane-state.json', { [ASTRA]: { t: now, position: 10, state, drainPerMin: state === 'waiting' ? 0 : 5 } });
   }, state === 'waiting' ? SOL : ASTRA);
-  check('fresh family queue retained', () => { write('queue-state.json', { gpt: { t: now, position: 11, drainPerMin: 1, state: 'queued' } }); }, SOL, 'ttadk');
+  check('fresh family queue retained', () => { write('queue-state.json', { gpt: { t: now, position: 16, drainPerMin: 1, state: 'queued' } }); }, SOL, 'ttadk');
   for (const state of ['queued', 'waiting', 'stalled']) check(`recent Astra turn ${state}`, () => {
     write('thread-models.json', { thread: 'GPT-6-Astra' });
     write('queue-status.json', { thread: { at: now - minute, position: 10, state, turnId: 'fixture' } });
@@ -137,6 +137,7 @@ try {
   check('corrupt lane telemetry cannot assert a clear lane', () => { fs.writeFileSync(path.join(home, 'lane-state.json'), '{bad'); }, SOL);
   check('missing load does not exclude a depleted Astra', tr => {
     delete tr.load[SOL]; tr.quota.daily[ASTRA] = bucket(58);
+    write('lane-state.json', { [ASTRA]: { t: now, position: 0, state: 'ready' } });
   });
   console.log(`Astra telemetry: ${checks} scenarios passed`);
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

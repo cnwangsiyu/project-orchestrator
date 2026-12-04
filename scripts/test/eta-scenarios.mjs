@@ -73,7 +73,7 @@ try {
   assert.equal(r.kind,'launch');assert.ok(r.pick.command);
   const stale = {[SOL]:lane(500,0.5,{t:now-31*min}),[ASTRA]:lane(500,0.5,{t:now+min})};
   r = route({lanes:stale,resetMin:40});
-  assert.equal(r.pick.model,ASTRA); assert.equal(r.deferred,null,'stale/future lanes cannot force a scheduled wait');
+  assert.equal(r.pick.model,SOL); assert.equal(r.deferred,null,'stale/future lanes cannot force a scheduled wait');
   // Fresh stuck telemetry is positive evidence, even at a queue position below 300.
   const stuck=lane(181,0,{state:'waiting',lastProgressAt:null});
   r=route({lanes:{[ASTRA]:stuck,[SOL]:lane(null,null,{state:'ready',lastProgressAt:now})}});

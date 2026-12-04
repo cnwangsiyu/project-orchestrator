@@ -179,8 +179,10 @@ same-tier TRAE lane precedes TTADK even with a slower finish estimate, except
 when TTADK quota is projected to expire unused. The company/personal finish tie
 remains separate. Admission is per TRAE model. With high-priority quota, ignore
 load; only a measured/estimated queue strictly above 15 minutes or an observed
-stall excludes the lane. With depleted, absent or unknown priority, also
-exclude load strictly above 120%. Exactly 15 minutes and 120% remain eligible.
+stall excludes the lane. With depleted, absent or unknown priority, a start
+within 15 minutes must be confirmed and load strictly above 120% excludes the
+lane. Missing drain data is unknown, not a zero-minute start. Exactly 15
+minutes and 120% remain eligible.
 The route explanation records the priority state, load, queue and threshold.
 
 Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the user on

@@ -30,6 +30,14 @@ const dedupe = (xs) => [...new Map(xs.map((x) => [fingerprint(x), x])).values()]
 const proposal = (task, row) => ({ role: task.role, task, candidate: row.candidate, estimate: row.estimate,
   personalFallback: row.predicates.find(p => p.ruleId === 'pScopedApproval')?.personalFallback ?? null, dependsOnRoles: [] });
 const gatesOf = (rows) => dedupe(rows.flatMap((r) => r.predicates.flatMap((p) => p.gates ?? (p.gate ? [p.gate] : []))));
+const unconfirmedStart = (task, row) => !task.flags['allow-low-priority-queue']
+  && row?.estimate.balance?.admission?.startUnconfirmed === true;
+function orderStartable(task, snapshot, rows, order) {
+  const ranked = order(task, snapshot, rows);
+  if (!unconfirmedStart(task, ranked.winner)) return ranked;
+  const confirmed = order(task, snapshot, rows.filter(row => !unconfirmedStart(task, row)));
+  return confirmed.winner ? confirmed : ranked;
+}
 
 /** Pure selection only: no state reads, dispatch, logging, timers or lock claims. */
 export function routePure(taskSpec, stateSnapshot, history = []) {
@@ -55,12 +63,12 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
       let entry=reviewerCache.get(row.candidate.family);
       if(!entry) {
         const review=assess(reviewerTask, snapshot, {primary:row.candidate,author});
-        entry={review,ranked:orderCandidates(reviewerTask,snapshot,review.rows.filter(r=>r.ok))};
+        entry={review,ranked:orderStartable(reviewerTask,snapshot,review.rows.filter(r=>r.ok),orderCandidates)};
         reviewerCache.set(row.candidate.family,entry);
         reviewerRejections.push(...review.rows.flatMap(r=>r.predicates.filter(p=>!p.ok)));
       }
       const {review,ranked}=entry;
-      if (ranked.winner && !ranked.winner.estimate.stalled) { reviewers = [proposal(reviewerTask, ranked.winner)]; reviewerGates = gatesOf([ranked.winner]); }
+      if (ranked.winner && !ranked.winner.estimate.stalled && !unconfirmedStart(reviewerTask, ranked.winner)) { reviewers = [proposal(reviewerTask, ranked.winner)]; reviewerGates = gatesOf([ranked.winner]); }
       else {
         const gated = review.rows.filter((r) => r.predicates.filter((p) => !p.ok).every((p) => p.gate));
         const proposedReviewer=orderCandidates(reviewerTask,snapshot,gated).winner;
@@ -81,9 +89,9 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     const { account, lane } = candidateParts(snapshot, row.candidate);
     return unavailableDayQuota(account, lane, snapshot);
   };
-  const rankedNow = orderDispatch(task, snapshot, complete);
+  const rankedNow = orderStartable(task, snapshot, complete, orderDispatch);
   const optedQueue = task.flags['allow-low-priority-queue'] && rankedNow.winner && depleted(rankedNow.winner);
-  const startable = rankedNow.winner && (!rankedNow.winner.estimate.stalled || optedQueue);
+  const startable = rankedNow.winner && (!rankedNow.winner.estimate.stalled || optedQueue) && !unconfirmedStart(task, rankedNow.winner);
   // Only explicit quota denial may project recovery. All other hard predicates
   // must pass now; retries, background and resource-bound dispatch never wait.
   const resetAllowed = !task.background && !task.failures && task.previousAttempts.every((a)=>a.state==='cancelled-no-work'&&a.cancellationEvidenceId&&a.usefulWork===false)
@@ -158,6 +166,10 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     ...fields, deferUntil:null, trigger:'lane-progress', reason:reason('choose','ETA_STALLED','The qualified lane/reviewer set is STALLED in fresh telemetry; wait for progress and replan before launching.',
       [winner.candidate.id,...winner.reviewers.filter(s=>s.estimate.stalled).map(s=>s.candidate.id)]),
     runnerUp:null,gates:[{id:`capacity:${task.taskId}`,kind:'capacity-decision',phase:'prelaunch',state:'needsOK',scope:null,reason:reason('choose','CAPACITY_DECISION','No authorized lane can start: choose whether to wait for lane progress or change scope.',[task.taskId]),evidenceIds:[]}],timerOwner:task.owner });
+  if (unconfirmedStart(task, winner)) return makePlan('defer', task, snapshot, {
+    ...fields, deferUntil: null, trigger: 'lane-progress', reason: reason('choose', 'TRAE_START_UNCONFIRMED',
+      `TRAE start cannot be confirmed within ${winner.estimate.balance.admission.queueThresholdMin} min.`, [winner.candidate.id]),
+    timerOwner: task.owner });
   if (winner) {
     if(!company(candidateParts(snapshot,winner.candidate).account)&&!isAstra(winner.candidate.modelId)) {
       const alternatives=assessment.rows.filter(r=>isAstra(r.candidate.modelId)

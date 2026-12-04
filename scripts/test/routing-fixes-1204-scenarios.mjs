@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createSnapshot, createTaskSpec, routePure, validatePlan } from '../lib/pipeline/index.mjs';
+import { createSnapshot, createTaskSpec, routePure, validatePlan, renderPlan } from '../lib/pipeline/index.mjs';
 import { normalizeTraeDaily } from '../lib/trae-quota-aliases.mjs';
 import { candidateAudit, queueAuditRecord } from '../lib/route-audit.mjs';
 import { queueOptions } from '../lib/queue-decision.mjs';
@@ -135,6 +135,55 @@ try {
           r.estimate.startDelayMin,r.predicates.filter(p=>!p.ok).map(p=>p.reason.code)])));
     });
   }
+  check('own-route replay: measured low-priority 6.2-Sol beats faster TTADK; 6.1-Sol start is unknown',()=>{
+    const raw=fixture();
+    const ttadk=raw.accounts.find(a=>a.id==='ttadk');
+    ttadk.providerDenied=false;
+    ttadk.catalog=[sol];
+    Object.assign(lane(raw,oldSol,'ttadk'),{id:`ttadk:${sol}`,modelId:sol,position:null,drainPerMin:null,progressAt:now});
+    raw.accounts.find(a=>a.id==='cursor').providerDenied=false;
+    exhaust(raw,oldSol,{wait:null,load:26});exhaust(raw,sol,{wait:1,load:97});
+    const measured=0.07489444444444444, current=lane(raw,sol);
+    for (const id of [oldSol,sol]) Object.assign(lane(raw,id),{position:null,drainPerMin:null,queueState:null,
+      familyQueue:{state:'ready',position:null,t:now}});
+    current.lowQueue={position:1,drainPerMin:1/measured};
+    raw.etaHistory=[['ttadk',sol,24.715400000000002],['trae',oldSol,44.81578333333333],
+      ['trae',sol,35.15161666666667],['main',sol,29.56185]]
+      .flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({attemptId:`${accountId}-${modelId}-${i}`,accountId,modelId,
+        category:'implement',effort:'high',attributed:true,minutes})));
+    const route=(account, start)=>{
+      const {plan,snapshot}=run(raw);
+      assert.deepEqual([plan.primary.candidate.accountId,plan.primary.candidate.modelId,plan.primary.candidate.effort],[account,sol,'high']);
+      const estimate=model=>plan.trace.candidates.find(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===model
+        && r.candidate.effort==='high').estimate;
+      assert.equal(estimate(oldSol).balance.admission.startUnconfirmed,true);
+      assert.equal(estimate(oldSol).balance.admission.allowed,false);
+      assert.equal(estimate(sol).balance.admission.allowed,start!==null);
+      for(const [model,wait] of [[oldSol,null],[sol,start]]) {
+        assert.equal(estimate(model).startDelayMin,wait);
+        assert.equal(estimate(model).balance.admission.queueEstimateMin,wait);
+      }
+      const view=renderPlan(plan,{snapshot,root});
+      assert.doesNotMatch(view.why.join('\n'),/TRAE lane demoted by normal route order/);
+      assert.match(view.why.join('\n'),/gpt-6\.1-sol admission: .*queue estimate unknown; .*start cannot be confirmed within 15 min/);
+    };
+    route('trae',measured);
+    current.lowQueue={position:1,drainPerMin:null};
+    route('ttadk',null);
+  });
+  check('TRAE without quota or start evidence cannot launch even as the only lane',()=>{
+    const raw=fixture();
+    raw.accounts=raw.accounts.filter(a=>a.id==='trae');
+    Object.assign(raw.accounts[0],{catalog:[sol],quota:[]});
+    raw.lanes=[lane(raw,sol)];
+    Object.assign(lane(raw,sol),{readyAt:null,position:null,drainPerMin:null,queueState:null});
+    const {plan,snapshot}=run(raw);
+    assert.notEqual(plan.kind,'launch');
+    assert.equal(plan.reason?.code,'TRAE_START_UNCONFIRMED');
+    const view=renderPlan(plan,{snapshot,root});
+    assert.match(view.why.join('\n'),/gpt-6\.2-sol admission: .*queue estimate unknown/);
+    assert.equal(view.eta.find(e=>e.account==='trae'&&e.model===sol).startDelayMin,null);
+  });
   check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
     const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
     Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});

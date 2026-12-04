@@ -1,7 +1,7 @@
 import { company, known, matchesModel, newestRelease, policyModel } from './common.mjs';
 import { candidateParts } from './candidates.mjs';
 import { lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
-import { estimateCandidate, traeLaneAdmission } from './estimate.mjs';
+import { estimateCandidate, traeAdmissionForLane } from './estimate.mjs';
 import { traeQuotaBucket } from '../trae-quota-aliases.mjs';
 
 // Separate TRAE daily pools are candidates even while a newer release is listed.
@@ -25,16 +25,12 @@ const restricted = (snapshot, c) => snapshot.health.some(h => h.accountId === c.
 export function unavailableDayQuota(account, lane, snapshot) {
   const quota = dayExhaustion(account, lane, snapshot.decisionAt);
   if (!quota || account.kind !== 'trae') return quota;
-  const evidence = lowPriorityStart(lane), usage = known(account.quota.find(q=>q.bucketId===lane.modelId)?.usage);
-  const load = lane.loadSource === 'model' ? known(lane.loadPercent) : null;
-  const observedStall = /another turn is waiting|no measured drain/.test(evidence.reason ?? '')
-    || known(lane.recentQueue)?.blocked === true;
-  const admission = traeLaneAdmission({ mode:lane.mode, usage, now:snapshot.decisionAt, loadPercent:load,
-    queueEstimateMin:evidence.minutes, observedStall });
+  const admission = traeAdmissionForLane(account, lane, snapshot.decisionAt);
   if (admission.allowed) return null;
-  return { ...quota, reason: admission.observedStall ? evidence.reason ?? 'observed queue stall'
-    : admission.queueExceeded ? `predicted start ~${Math.round(evidence.minutes)} min > ${admission.queueThresholdMin} min`
-    : `${lane.modelId} load ${load}% > ${admission.loadThresholdPercent}%` };
+  return { ...quota, reason: admission.observedStall ? lowPriorityStart(lane).reason ?? 'observed queue stall'
+    : admission.queueExceeded ? `predicted start ~${Math.round(admission.queueEstimateMin)} min > ${admission.queueThresholdMin} min`
+    : admission.loadExceeded ? `${lane.modelId} load ${admission.loadPercent}% > ${admission.loadThresholdPercent}%`
+    : `start cannot be confirmed within ${admission.queueThresholdMin} min` };
 }
 
 // A capacity exception for the immediately previous release, never a new

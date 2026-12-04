@@ -68,7 +68,7 @@ try {
   for (const s0 of [base, fresh]) for (const state of ['hot', 'queued', 'stalled', 'waiting', 'unknown']) {
     try {
       const s = structuredClone(s0); unavailable(s, ASTRA, state);
-      const admitted=state==='queued'||state==='unknown'||s0===fresh&&state==='hot';
+      const admitted=state==='queued'||s0===fresh&&['hot','unknown'].includes(state);
       const message=`${s0===fresh?'high-priority':'low-priority'} ${state}`;
       pick(hard, s, admitted?ASTRA:SOL, 'trae', undefined, message);
       unavailable(s, SOL, 'hot'); pick(hard, s, admitted?ASTRA:SOL, admitted?'trae':'ttadk', undefined, message);
@@ -122,7 +122,9 @@ try {
     .filter(g => g.kind === 'personal-quota').map(g => ({ ...g.scope, allowPersonalWithCompany: true }));
   unknown.approvals = [{ id: 'personal-yes', userDecisionRef: 'synthetic-user-decision',
     grantedAt: now - 1000, expiresAt: now + 60000, revoked: false, scopes: unknownScopes }];
-  assert.equal(cli(approvedArgs, unknown).pick.account, 'trae', 'unknown priority/load follows the low-priority thresholds and is not skipped without a violation'); checks++;
+  const uncertain = cli(approvedArgs, unknown);
+  assert.equal(uncertain.balance.candidates.find(b=>b.model===ASTRA).admission.startUnconfirmed,true);
+  checks++;
   for (const variant of [{ state: 'planned' }, { role: 'reviewer' }, { taskId: 'another-task' }]) {
     const prior = { id: 'ignored', taskId: 'ignored-history', role: 'primary', state: 'failed', actualStatus: 'KNOWN',
       actual: { accountId: 'trae', modelId: SOL, effort: 'xhigh' }, ...variant };

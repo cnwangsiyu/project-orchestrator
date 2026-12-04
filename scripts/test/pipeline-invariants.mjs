@@ -366,15 +366,15 @@ test('equal-quality company ETA and explicit personal bypass', () => {
   assert.equal(run(t, raw).primary.candidate.accountId, 'personal');
 });
 test('light zero-priority and background expiring TTADK policy', () => {
-  const raw = fixture(); raw.lanes[1].mode = 'bucket-free'; raw.lanes[1].readyAt = NOW + 600000;
-  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-b'); // Exactly ten minutes remains inside the low-priority admission boundary.
-  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b','ten-minute bucket-free lane stays eligible');
+  const raw = fixture(); raw.lanes[1].mode = 'bucket-free'; raw.lanes[1].readyAt = NOW + 900000;
+  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-b'); // Exactly fifteen minutes remains inside the low-priority admission boundary.
+  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b','fifteen-minute bucket-free lane stays eligible');
   raw.accounts[0].quota = [{ bucketId: 'daily', unit: 'tokens', usage: { used: 10, limit: 100, resetsAt: NOW + 3600000 }, priority: 'available' }];
   raw.accounts[0].burn = { projectedAtReset: 40, resetsAt: NOW + 3600000 };
   assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b');
 });
 test('unknown ETA remains optimistic, bounded and explicitly uncertain', () => {
-  const raw = fixture([['a', 'trae', [SOL]]]); raw.lanes[0].mode = 'low-priority'; raw.lanes[0].readyAt = null;
+  const raw = fixture([['a', 'ttadk', [SOL]]]); raw.lanes[0].readyAt = null;
   const p = run(task(), raw); assert.equal(p.kind, 'launch'); assert.equal(p.primary.estimate.confidence, 'UNKNOWN');
   assert.equal(p.primary.estimate.startDelayMin, null); assert.equal(p.primary.estimate.patienceMin, 30);
 });
@@ -466,7 +466,8 @@ test('TRAE high-priority, low-priority and unknown admission use the user thresh
     const snapshot=createSnapshot(raw), plan=routePure(task(),snapshot);
     const row=plan.trace.candidates.find(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===SOL&&r.candidate.effort==='medium');
     const why=renderPlan(plan,{snapshot,root:'/fixture'}).why.join(' ');
-    assert.match(why,new RegExp(`high-priority ${priority==='yes'?'yes':'no'}; load ${load}%; queue estimate ${queueMin} min; threshold`));
+    assert.equal(row.estimate.startDelayMin,row.estimate.balance.admission.queueEstimateMin);
+    assert.match(why,new RegExp(`high-priority ${priority==='yes'?'yes':'no'}; load ${load}%; queue estimate (?:${queueMin} min|unknown); threshold`));
     return {account:plan.primary.candidate.accountId,admission:row.estimate.balance.admission};
   };
   let result=route({priority:'yes',load:150,queueMin:2});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);

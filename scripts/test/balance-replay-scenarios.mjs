@@ -63,20 +63,20 @@ try {
     lanes: { [SOL]: { position, drainPerMin, t, state: 'queued' } },
   });
 
-  // Unknown or stale queue time leaves the lane eligible, with uncertainty
-  // still visible in the ETA. A measured queue has an exact ten-minute limit.
+  // Unknown or stale low-priority start cannot confirm capacity. A measured
+  // queue has an exact fifteen-minute limit.
   for (const sample of [{}, queue(9999, 1, now - 31 * min), queue(421, null)]) {
     const r = run(['implement'], { ...options, daily: { [SOL]: bucket(0) }, loads: {}, queue: sample });
-    assert.deepEqual([r.pick.account, r.pick.model], ['trae', SOL]);
+    assert.deepEqual([r.pick.account, r.pick.model], ['ttadk', SOL]);
     assert.equal(traeEta(r).startDelayMin, null);
     assert.equal(traeEta(r).confidence, 'UNKNOWN');
     assert.match(r.shortWhy.join('\n'), /start wait unknown/);
   }
-  for (const minutes of [1, 10, 11]) {
+  for (const minutes of [1, 15, 16]) {
     const r = run(['implement'], { ...options, queue: queue(minutes, 1), logged: true });
-    assert.deepEqual([r.pick.account, r.pick.model], [minutes > 10 ? 'ttadk' : 'trae', SOL]);
+    assert.deepEqual([r.pick.account, r.pick.model], [minutes > 15 ? 'ttadk' : 'trae', SOL]);
     assert.equal(traeEta(r).startDelayMin, minutes);
-    assert.equal(r.balance.candidates[0].admission.queueExceeded, minutes > 10);
+    assert.equal(r.balance.candidates[0].admission.queueExceeded, minutes > 15);
     assert.deepEqual(r.logged.balance.candidates, r.balance.candidates);
   }
 
@@ -93,7 +93,8 @@ try {
   for (const daily of [day, { [SOL]: bucket(0) }, null]) {
     for (const percent of [120, 121]) {
       const high = daily === day;
-      const r = run(['implement'], { ...options, daily, loads: { [SOL]: load(percent) } });
+      const r = run(['implement'], { ...options, daily, loads: { [SOL]: load(percent) },
+        queue: { lanes: { [SOL]: { t: now, position: 0, state: 'ready' } } } });
       const { admission } = r.balance.candidates[0];
       assert.equal(admission.highPriority, high);
       assert.equal(admission.loadExceeded, !high && percent > 120);
@@ -145,9 +146,9 @@ try {
     category: 'implement', stakes: 'normal', now }).eligible, false);
 
   // Replay reconstructed historical observations under current quality and readiness policy.
-  // These observations mostly lack measurements that would skip TRAE.
-  // The review on row 48 retains TTADK.
-  const ttadkRows = new Set([48]);
+  // Historical low-priority traces often lack the evidence needed to confirm
+  // a short start. Do not reverse those observed TTADK choices on a fake zero.
+  const ttadkRows = [];
   const before = { ttadk: 0, trae: 0, main: 0 }, after = { ...before }, replay = { ttadk: 0, trae: 0 };
   let changed = 0;
   const solReset = Date.parse('2026-11-13T22:00:00Z');
@@ -167,15 +168,15 @@ try {
     const r = run(args, { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
       loads, ttShare: b.ttadkRemainingShare, burn: b.burn, projected: b.burn?.beforeReset === true,
       queue: b.queue ? { [b.family]: b.queue } : {} });
-    const expected = ttadkRows.has(row.row) ? 'ttadk' : 'trae';
-    assert.equal(r.pick.account, expected, `evidence row ${row.row}`);
+    if (r.pick.account === 'ttadk') ttadkRows.push(row.row);
     replay[r.pick.account]++; after[r.pick.account]++;
     if (r.pick.account !== row.account) changed++;
     if (r.pick.account === 'trae') assert.ok(!daily[r.pick.model]?.depleted || r.balance.freeNow || r.queuePatienceMin !== null, `row ${row.row} must prove free capacity or bound queue patience`);
   }
+  assert.deepEqual(ttadkRows, [18,20,21,22,25,26,27,28,30,33,34,35,37,39,40,42,43,48,50,51,53,55,56,59]);
   assert.deepEqual(before, { ttadk: 49, trae: 11, main: 2 });
-  assert.deepEqual(replay, { ttadk: 1, trae: 38 });
-  assert.deepEqual(after, { ttadk: 13, trae: 47, main: 2 }); assert.equal(changed, 36);
+  assert.deepEqual(replay, { ttadk: 24, trae: 15 });
+  assert.deepEqual(after, { ttadk: 36, trae: 24, main: 2 }); assert.equal(changed, 13);
   console.log(`PASS reconstructed evidence: 39 replayed rows -> ${replay.ttadk} TTADK / ${replay.trae} TRAE; 23 rows without snapshots retained; total ${after.ttadk} TTADK / ${after.trae} TRAE / ${after.main} personal; ${changed} transfers`);
   console.log('PASS queue and load thresholds, tier walking, quota freshness, tool scope, rejection logs and burn boundaries');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
