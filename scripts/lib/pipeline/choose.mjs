@@ -104,7 +104,7 @@ export function orderCandidates(task, snapshot, rows) {
     if (preferred) cohort = preferred;
     else {
       const personal = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
-        && snapshot.personalAccounts.includes(r.candidate.accountId) && [ASTRA, SOL].includes(policyModel(r.candidate.modelId)));
+        && [ASTRA, SOL].includes(policyModel(r.candidate.modelId)));
       const standingAstra = personal.filter(r => r.predicates.some(p => p.personalFallback?.astraApprovalRef));
       if (personal.length) cohort = standingAstra.length ? standingAstra : personal;
     }

@@ -72,7 +72,7 @@ try {
     const timed = fixture([latest]);
     timed.etaHistory = ['trae','main'].flatMap(accountId=>[1,2,3].map(i=>({attemptId:`${accountId}-${i}`,accountId,modelId:latest,
       category:'implement-hard',effort:'xhigh',attributed:true,minutes:accountId==='main'?5:20})));
-    assert.equal(run(timed).primary.candidate.accountId,'main');
+    assert.equal(run(timed).primary.candidate.accountId,'trae','admitted company Sol precedes a faster personal lane on hard work');
     timed.etaHistory.filter(r=>r.accountId==='trae').forEach(r=>r.minutes=8);
     assert.equal(run(timed).primary.candidate.accountId,'trae');
     // Repeat the two route-log shapes with over-threshold low-priority load so the personal overflow path is exercised.
