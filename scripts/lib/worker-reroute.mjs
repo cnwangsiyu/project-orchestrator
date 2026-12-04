@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
 import { readLeases } from './resource-data.mjs';
-import { traeStrongDecision, traeStrongPatienceMin, traeStrongSource } from './pipeline/policy.mjs';
+import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { checkedMaskPath } from './masking-scope.mjs';
@@ -106,7 +106,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
-    && traeStrongSource(sourceKind, from.model) && typeof alternative.model === 'string' && from.waitedMin >= traeStrongPatienceMin
+    && traeStrongSource(sourceKind, from.model) && from.waitedMin >= TRAE_QUEUE_SKIP_MIN
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
@@ -199,12 +199,12 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && from.waitedMin >= fallback.queueWaitMinutes && p.personalFallback?.quotaApproved
     && p.approvalRef === p.personalFallback.approvalRef
     && (p.approvalRef === fallback.userDecisionRef || p.approvalRef?.startsWith('standing:personal-priority-'));
-  const strongPersonal = strongHandoff && route.plan?.kind === 'launch'
+  const strongNext = strongHandoff && route.plan?.kind === 'launch'
     && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
     && route.plan.primary?.candidate.accountId === pick.account
-    && personalAccounts.includes(pick.account) && pick.model === alternative.model && !pick.company;
-  if (strongHandoff && !strongPersonal
-    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongPersonal || eligiblePersonal)) && !(selection&&p.approvalRef))
+    && (pick.company || personalAccounts.includes(pick.account) && !pick.company);
+  if (strongHandoff && !strongNext
+    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongNext || eligiblePersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser; persist();
@@ -212,12 +212,12 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
-  if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
-    :strongPersonal ? `why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} did not start in ${traeStrongPatienceMin} min → personal ${pick.account}`
+  if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} did not start in ${TRAE_QUEUE_SKIP_MIN} min → next lane ${pick.account}/${pick.model}`);
+  else if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
-    from, to, reason, ...(strongPersonal ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
+    from, to, reason, ...(strongNext ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1, toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
   fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
   fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
   if (!sizeHandoff) onHandoff();

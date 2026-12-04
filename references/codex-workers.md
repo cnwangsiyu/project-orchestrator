@@ -419,7 +419,7 @@ machine that runs browser workers.
   properties of undefined (reading 'timeoutMs')"; updating the app and restarting Chrome fixed it. codex-worker checks
   this before a browser thread starts and exits 7 with `browser-version-mismatch:` — ask the user to update the app.
 `route.mjs` sends browser and ui-browser work to TRAE when the Playwright token
-file exists and the qualifying model can start now at load <60% without a queue/stall, then to browser-ready TTADK, then to a browser-ready personal ChatGPT account (needs the user's OK), else personal Claude (also needs
+file exists and the qualifying model passes priority-aware admission (known high-priority quota ignores load and skips only above a 10-minute queue or on stall; low/unknown priority skips only above 120% load, above a 10-minute queue or on stall), then to browser-ready TTADK, then to a browser-ready personal ChatGPT account (needs the user's OK), else personal Claude (also needs
 the user's OK). `computer-use` never uses TRAE: it keeps TTADK → personal ChatGPT (needs OK). On a
 new machine, set up the matching bridge for each account as described here.
 
@@ -460,8 +460,8 @@ to the Chrome profile directory; an ordinary sandboxed test shell does not.
 
 A non-TRAE Codex worker can operate the user's signed-in Chrome through the ChatGPT app's **Chrome plugin**. It can also operate
 desktop apps through the **computer-use plugin**. Both use the local pieces the ChatGPT desktop app uses, and both work
-with any model provider, TTADK included. Routing (user, 2026-11-15): `browser` and `ui-browser` go to an observed free TRAE
-Playwright lane (token present, candidate model load <60%, no queue/stall), then browser-ready TTADK Codex, a browser-ready personal ChatGPT account, and Claude. The
+with any model provider, TTADK included. Routing (updated by user, 2026-12-03): `browser` and `ui-browser` go to an eligible TRAE
+Playwright lane (token present and the candidate passes the priority-aware 10-minute/120% admission rule), then browser-ready TTADK Codex, a browser-ready personal ChatGPT account, and Claude. The
 two personal steps need the user's OK; re-run route.mjs after an account failure instead of choosing one by hand.
 
 ### Prerequisites (once per machine)

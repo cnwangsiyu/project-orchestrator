@@ -24,7 +24,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   const hardStrong = options.strong && source === ASTRA;
   const fallbackStrong = options.strong && source === 'gpt-6.1-sol';
   const ttName = options.ttName ?? 'ttadk';
-  const sourceAccount = options.personalSource ? 'c' : options.ttName ?? 'trae';
+  const sourceAccount = options.sourceAccount ?? (options.personalSource ? 'c' : options.ttName ?? 'trae');
   const ttHome = path.join(home, 'tt'); fs.mkdirSync(ttHome);
   fs.writeFileSync(profiles, JSON.stringify({ trae: { kind: 'trae', home: traeHome, hub: 'ws://127.0.0.1:1' },
     ...(options.personalSource ? { c: { kind: 'chatgpt', home: ttHome, hub: 'ws://127.0.0.1:1' } } : {}),
@@ -43,7 +43,8 @@ const run = (label, config = {}, flags = [], options = {}) => {
   }
   const models = options.noModels ? [] : options.defer ? [SOL, ASTRA] : [SOL, ASTRA, 'gpt-5.6-sol', 'gpt-5.6-terra', 'deepseek-v4.1-flash'];
   const tr = { name: 'trae', kind: 'trae', home: traeHome, healthy: true, live: true, windows: [], models,
-    quota: { sampledAt: now, daily: options.canonical ? { [SOL]: { depleted: true }, [ASTRA]: { depleted: true } } : {} }, load: {} };
+    quota: { sampledAt: now, daily: options.canonical ? { [SOL]: { depleted: true }, [ASTRA]: { depleted: true } } : {} },
+    load: options.canonical ? { [SOL]: { percent: 130, t: now }, [ASTRA]: { percent: 130, t: now } } : {} };
   const tt = { name: ttName, kind: 'ttadk', home: ttHome, models: options.ttModels ?? (options.companyReviews ? ['kimi-k3'] : options.defer || options.canonical || options.ttName ? [SOL] : []),
     healthy: !!(options.companyReviews || options.ttReady), live: true, reason: options.companyReviews || options.ttReady ? null : 'its daily token quota is used up',
     windows: [], usage: { used: options.companyReviews || options.ttReady ? 10 : 100, limit: 100, resetsAt: now + 5 * min } };
@@ -52,22 +53,24 @@ const run = (label, config = {}, flags = [], options = {}) => {
     windows: [{ label: 'week', used: 20, resetsAt: now + 120 * 60 * min, windowMins: 10080 }] }] : [];
   if (options.strong) {
     tr.models = [source, 'gpt-5.6-terra'];
-    tr.quota.daily[source] = { used: 17, limit: 80, remaining: 63, depleted: false, resetsAt: now + 360 * min };
+    const sourceDepleted = options.ttName && sourceAccount !== 'trae';
+    tr.quota.daily[source] = { used: sourceDepleted ? 80 : 17, limit: 80,
+      remaining: sourceDepleted ? 0 : 63, depleted: sourceDepleted, resetsAt: now + 360 * min };
     tr.load = { [source]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now } };
   }
   if (options.strong && options.ttName) {
     assert.equal(source, SOL);
     fs.writeFileSync(path.join(ttHome, 'lane-state.json'), JSON.stringify({
-      [source]: { t: now, state: 'queued', position: 6, drainPerMin: 1 },
+      [source]: { t: now, state: 'queued', position: options.traeQueuePosition ?? 20, drainPerMin: 1 },
     }));
     fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
-      [source]: { t: now, state: 'queued', position: 20, drainPerMin: 1 },
+      [source]: { t: now, state: 'queued', position: 6, drainPerMin: 1 },
     }));
   }
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
     codexAccounts: [...personal, tt, tr, ...(config.everyHop || options.peerReady ? [{...tt,name:'peer',kind:'trae',models:[ASTRA],healthy:true,live:true,reason:null,usage:{used:10,limit:100,resetsAt:now+3600000}}] : [])], errors: {}, history: {} }));
   if (hardStrong) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
-    [source]: { t: now, state: 'queued', position: 40, drainPerMin: 2 },
+    [source]: { t: now, state: 'queued', position: 20, drainPerMin: 2 },
   }));
   if (options.defer) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({ [SOL]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
   if (options.canonical) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
@@ -179,7 +182,8 @@ try {
   assert.equal(strongHop.decision, 'C-20261201-25');
   assert.equal(strongHop.from.waitedMin, 10);
   assert.equal(strongHop.from.workStarted, false);
-  assert.deepEqual([strongHop.to.account, strongHop.to.model], ['main', strongOptions.source]);
+  assert.deepEqual([strongHop.to.account, strongHop.to.model], ['main', strongOptions.source],
+    'the last eligible company lane falls through to personal');
   assert.equal(strong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
   const repeatedStrong = strong.repeat();
   assert.equal(repeatedStrong.status, 7, repeatedStrong.stderr + repeatedStrong.stdout);
@@ -211,8 +215,16 @@ try {
   assert.deepEqual([ttStrongHop.from.account, ttStrongHop.from.model, ttStrongHop.from.waitedMin, ttStrongHop.from.workStarted],
     [ttOptions.ttName, SOL, 10, false]);
   assert.deepEqual([ttStrongHop.to.account, ttStrongHop.to.model, ttStrongHop.decision, ttStrongHop.automatic],
-    ['main', 'gpt-6.2-sol', 'C-20261201-25', true]);
+    ['main', 'gpt-6.2-sol', 'C-20261201-25', true], 'personal is used when no company lane remains eligible');
   assert.equal(ttStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
+  const companyNextOptions = { strong: true, source: SOL, sourceAccount: 'trae', ttName: 'ttadk-next',
+    ttReady: true, traeQueuePosition: 7 };
+  const companyNext = run('strong-company-next-10-minutes',
+    { queueAgeMin: 10, samples: [[0, 100], [10 * min, 100]] }, [], companyNextOptions);
+  assert.equal(companyNext.status, 0, companyNext.stderr + companyNext.stdout);
+  const companyNextHop = companyNext.rows.find(row => row.kind === 'reroute');
+  assert.deepEqual([companyNextHop.from.account, companyNextHop.to.account, companyNextHop.to.model],
+    ['trae', companyNextOptions.ttName, SOL], 'a confirmed no-work lane advances to the next company candidate');
   const beforeDeadline = run('strong-before-deadline', {
     queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
   }, [], strongOptions);
@@ -255,7 +267,7 @@ try {
   assert.ok(!fs.existsSync(path.join(quotaUnconfirmed.task, 'reroute.json')));
   console.log('ok   TTADK quota updates routing even when the source cannot be replaced safely');
   for (const [error, reason, expiredAt, account, model] of [
-    ['unexpected status 401 Unauthorized: ak-model permission expired at 2026-07-17 12:30:00 +0000 UTC', 'expired', Date.UTC(2026, 6, 17, 12, 30), 'gateway', ASTRA],
+    ['unexpected status 401 Unauthorized: ak-model permission expired at 2026-07-17 12:30:00 +0000 UTC', 'expired', Date.UTC(2026, 6, 17, 12, 30), 'trae', SOL],
     [{ statusCode: 403, message: 'Model permission was denied' }, 'denied', undefined, 'trae', SOL],
   ]) {
     const label = 'model-' + reason;

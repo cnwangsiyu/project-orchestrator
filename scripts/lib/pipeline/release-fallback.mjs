@@ -1,7 +1,7 @@
 import { company, known, matchesModel, newestRelease, policyModel } from './common.mjs';
 import { candidateParts } from './candidates.mjs';
 import { lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
-import { estimateCandidate } from './estimate.mjs';
+import { estimateCandidate, traeLaneAdmission } from './estimate.mjs';
 
 const quotaFor = (account, id) => account.quota.find(q => q.bucketId === id)
   ?? (account.kind === 'ttadk' ? account.quota[0] : null);
@@ -14,10 +14,16 @@ const restricted = (snapshot, c) => snapshot.health.some(h => h.accountId === c.
 export function unavailableDayQuota(account, lane, snapshot) {
   const quota = dayExhaustion(account, lane, snapshot.decisionAt);
   if (!quota || account.kind !== 'trae') return quota;
-  const evidence = lowPriorityStart(lane);
-  const patience = snapshot.personalFallback?.queueWaitMinutes ?? 5;
-  if (evidence.minutes !== null && evidence.minutes <= patience) return null;
-  return { ...quota, reason: evidence.reason ?? `predicted start ~${Math.round(evidence.minutes)} min > ${patience} min` };
+  const evidence = lowPriorityStart(lane), usage = known(account.quota.find(q=>q.bucketId===lane.modelId)?.usage);
+  const load = lane.loadSource === 'model' ? known(lane.loadPercent) : null;
+  const observedStall = /another turn is waiting|no measured drain/.test(evidence.reason ?? '')
+    || known(lane.recentQueue)?.blocked === true;
+  const admission = traeLaneAdmission({ mode:lane.mode, usage, now:snapshot.decisionAt, loadPercent:load,
+    queueEstimateMin:evidence.minutes, observedStall });
+  if (admission.allowed) return null;
+  return { ...quota, reason: admission.observedStall ? evidence.reason ?? 'observed queue stall'
+    : admission.queueExceeded ? `predicted start ~${Math.round(evidence.minutes)} min > ${admission.queueThresholdMin} min`
+    : `${lane.modelId} load ${load}% > ${admission.loadThresholdPercent}%` };
 }
 
 // A capacity exception for the immediately previous release, never a new

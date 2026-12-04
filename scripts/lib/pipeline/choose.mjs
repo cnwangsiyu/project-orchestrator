@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable } from
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeStrongPersonalModel } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
@@ -22,8 +22,8 @@ export function companyWouldDowngrade(task, snapshot, companyRows) {
   return !!best && companyDowngrade(best.candidate.modelId);
 }
 
-const start = r => r.estimate.startDelayMin;
-const finish = r => r.estimate.completionMin;
+const start = r => r.estimate.routingStartDelayMin ?? r.estimate.startDelayMin;
+const finish = r => r.estimate.routingCompletionMin ?? r.estimate.completionMin;
 const hasOwnWork = r => r.estimate.workBasis === 'account/model history';
 const finishDelta = (a, b) => hasOwnWork(a) && hasOwnWork(b) ? finish(a) - finish(b) : start(a) - start(b);
 const earliest = (rows, minutes) => {
@@ -79,8 +79,8 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
       && r.candidate.accountId !== deniedSource.actual?.accountId && !stalled(r) && !r.estimate.capacityReset);
     if (sibling.length) cohort = sibling;
   }
-  const ready=r=>!stalled(r)&&!r.estimate.capacityReset&&r.estimate.startDelayMin===0
-    &&(parts(r).account.kind!=='trae'||r.estimate.balance?.freeNow===true);
+  const ready=r=>!stalled(r)&&!r.estimate.capacityReset
+    &&(parts(r).account.kind==='trae'?r.estimate.balance?.admission?.allowed===true:r.estimate.startDelayMin===0);
   // A ready Cursor seat is overflow for company hubs and precedes personal quota.
   const readyCursor = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'cursor');
   if (readyCursor.length) {
@@ -107,8 +107,9 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
   // Compare observed starts before applying model or quota preferences. Anchor
   // the company tie band at one leader; don't chain successive three-minute ties.
   const timed = cohort.filter(r => r.ok && !stalled(r) && !r.estimate.capacityReset
-    && Number.isFinite(start(r)) && Number.isFinite(finish(r)) && r.estimate.confidence !== 'UNKNOWN'
-    && (parts(r).account.kind !== 'trae' || ready(r) || ['queue','observed-start'].includes(r.estimate.basis)));
+    && Number.isFinite(start(r)) && Number.isFinite(finish(r))
+    && (r.estimate.confidence !== 'UNKNOWN' || parts(r).account.kind === 'trae' && ready(r))
+    && (parts(r).account.kind !== 'trae' || ready(r)));
   const finishRanked = timed.length > 0 && !adversarial(task) && (!task.flags['allow-low-priority-queue']
     || timed.some(r => !unavailableDayQuota(parts(r).account,parts(r).lane,snapshot)));
   let finishComparison = null;
@@ -165,6 +166,12 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     else if (personalOverflow.length) cohort = personalOverflow;
     else if (companyServing.length) cohort = companyServing;
   }
+  // The adversarial family lock is a policy order, not a capacity heuristic.
+  // Apply it before the ordinary company-rung admission preference.
+  if(adversarial(task)&&cohort.length) {
+    const rank=r=>['kimi-k3','deepseek-v4.1-flash','opus'].indexOf(r.candidate.modelId);
+    const first=Math.min(...cohort.map(rank));cohort=cohort.filter(r=>rank(r)===first);
+  }
   // Tier preference precedes quota; only observed free lanes get that preference.
   // Exclusions, capabilities and actual retry floors already bounded these rows.
   const companyRows=cohort.filter(r=>company(parts(r).account));
@@ -186,10 +193,6 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
     const fallbackModels=task.tier==='hard'&&!adversarial(task)&&task.category!=='image-read'?[SOL,ASTRA]:models;
     const fallback=fallbackModels.find(id=>companyRows.some(r=>policyModel(r.candidate.modelId)===id));
     if(fallback) cohort=cohort.filter(r=>!company(parts(r).account)||policyModel(r.candidate.modelId)===fallback);
-  }
-  if(adversarial(task)&&cohort.length) {
-    const rank=r=>['kimi-k3','deepseek-v4.1-flash','opus'].indexOf(r.candidate.modelId);
-    const first=Math.min(...cohort.map(rank));cohort=cohort.filter(r=>rank(r)===first);
   }
   const companyClass = (r) => company(candidateParts(snapshot,r.candidate).account) || (companyDevice(snapshot) && !isReview(task) && matchingApproval(task,snapshot,r.candidate,'personal-quota',true)) ? 0 : 1;
   if (cohort.some((r) => companyClass(r) === 0)) cohort = cohort.filter((r) => companyClass(r) === 0);
@@ -272,19 +275,13 @@ export function orderCandidates(task, snapshot, rows, { preferFreeTrae = true } 
 }
 // Apply the standing preference only where it replaces a proper-tier personal pick.
 export function orderDispatch(task, snapshot, rows) {
-  const fallback = traeStrongRetry(task);
-  if (fallback) {
-    const fallbackModel = traeStrongPersonalModel(fallback);
-    const personal = rows.filter(r => snapshot.personalAccounts.includes(r.candidate.accountId)
-      && r.candidate.modelId === fallbackModel
-      && !r.estimate.stalled && r.estimate.startDelayMin === 0);
-    return orderCandidates(task, snapshot, personal);
-  }
-
   const baseline = orderCandidates(task, snapshot, rows);
-  const personal = baseline.winner?.candidate;
+  const selected = baseline.winner?.candidate;
+  const personal = snapshot.personalAccounts.includes(baseline.winner?.candidate.accountId)
+    ? baseline.winner.candidate
+    : orderCandidates(task, snapshot, rows.filter(r => snapshot.personalAccounts.includes(r.candidate.accountId))).winner?.candidate;
   const flags = task.flags;
-  if (snapshot.decisionAt < Date.parse(traeStrongSince) || !snapshot.personalAccounts.includes(personal?.accountId)
+  if (snapshot.decisionAt < Date.parse(traeStrongSince)
     || !['normal', 'hard'].includes(task.tier)
     || !task.contentLabels.includes('ordinary') || task.qualityFailures
     || task.selectionCause === 'quality-escalation' || task.background || flags.signing
@@ -295,26 +292,31 @@ export function orderDispatch(task, snapshot, rows) {
   const strong = rows.filter(r => {
     const c = r.candidate, { account, lane } = candidateParts(snapshot, c);
     const solRung = modelPreference(task, account, snapshot).includes(SOL);
-    const equivalent = traeStrongModels[c.modelId] === personal.modelId;
+    const equivalent = personal && traeStrongModels[c.modelId] === personal.modelId;
     const solFallback = c.modelId === traeStrongFallbackModel && solRung;
+    const selectedPolicyModel = c.id === selected?.id && (Object.hasOwn(traeStrongModels, c.modelId) || solFallback);
     if (!r.ok || r.estimate.stalled || r.estimate.capacityReset || r.reviewers.some(s => s.estimate.stalled)
       || laneTransportDemoted(snapshot, c)) return false;
-    if (account.kind === 'ttadk') return solFallback && !account.fallbackUnavailable;
+    if (account.kind === 'ttadk') return (solFallback || selectedPolicyModel) && !account.fallbackUnavailable;
     const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
-    if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol)
+    if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol || selectedPolicyModel)
       || lane.mode !== 'priority' || known(account.health) !== true || known(account.transport) !== true) return false;
     const usage = known(account.quota.find(q => q.bucketId === c.modelId)?.usage);
     return usage && usage.resetsAt > snapshot.decisionAt && usage.used < usage.limit
-      && !usage.depleted && (usage.remaining == null || usage.remaining > 0);
+      && !usage.depleted && (usage.remaining == null || usage.remaining > 0)
+      && r.estimate.balance?.admission?.allowed === true;
   });
   if (!strong.length) return baseline;
+  const selectedStrong = strong.find(r => r.candidate.id === selected?.id);
+  if (selectedStrong) return freeze({ ...baseline, terms: { ...baseline.terms, traeStrongDeadline: true } });
+  if (!personal) return baseline;
   const equivalent = strong.filter(r => traeStrongModels[r.candidate.modelId] === personal.modelId);
   const currentSol = strong.filter(r => r.candidate.modelId === 'gpt-6.2-sol');
   const traeStrong = equivalent.length ? equivalent : currentSol;
   // On the shared 6.1 rung, use the company comparator without the free-TRAE shortcut.
   const preferred = traeStrong.length ? orderCandidates(task, snapshot, traeStrong)
     : orderCandidates(task, snapshot, strong, { preferFreeTrae: false });
-  return freeze({ ...preferred, terms: { ...preferred.terms, traeStrongFallback: personal } });
+  return freeze({ ...preferred, terms: { ...preferred.terms, traeStrongDeadline: true } });
 }
 
 export const choose = (task, snapshot, rows) => orderCandidates(task, snapshot, rows).winner;

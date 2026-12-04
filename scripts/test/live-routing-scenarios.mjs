@@ -32,18 +32,20 @@ for (const lane of startable.lanes.filter(l=>l.accountId==='trae' && l.mode==='l
 const copy=()=>structuredClone(startable);
 try {
   const original = cli(['implement-hard','--impact','service'],captured);
-  assert.notEqual(original.pick?.account,'trae','raw captured progress alone cannot qualify the exhausted hard lane');
+  assert.equal(original.pick?.account,'trae','a depleted hard lane below the low-priority threshold remains eligible');
+  assert.match(original.why.join('\n'),/high-priority no; load unknown; queue estimate 0 min; threshold low-priority\/unknown/);
   const quality=parseRouteJSON(fs.readFileSync(new URL('./fixtures/quality-first-2026-11-15.json',import.meta.url),'utf8'));
   for(const args of [['analysis'],['research'],['implement','--impact','service'],['docs'],['review']]) {
     const o=cli(args,quality);assert.equal(o.pick.model,'gpt-6.1-sol');assert.equal(o.pick.account,'trae',args.join(' '));
   }
-  const hotSol=structuredClone(quality);hotSol.lanes.find(l=>l.accountId==='trae'&&l.modelId==='gpt-6.1-sol').loadPercent.value=70;
+  const hotSol=structuredClone(quality);hotSol.lanes.find(l=>l.accountId==='trae'&&l.modelId==='gpt-6.1-sol').loadPercent.value=130;
   assert.equal(cli(['analysis'],hotSol).pick.account,'ttadk');assert.equal(cli(['analysis'],hotSol).pick.model,'gpt-6.1-sol');
   for(const args of [['lookup'],['build-run','--env','test','--no-local-build'],['analysis','--background']]) {
-    const o=cli(args,quality);assert.equal(o.pick.model,'gpt-5.6-terra');assert.equal(o.pick.account,'ttadk');
+    const o=cli(args,quality);assert.equal(o.pick.model,'gpt-5.6-terra');assert.equal(o.pick.account,'trae');
   }
-  const noTerra=structuredClone(quality);noTerra.accounts.find(a=>a.id==='ttadk').catalog.value=noTerra.accounts.find(a=>a.id==='ttadk').catalog.value.filter(m=>m!=='gpt-5.6-terra');
-  noTerra.lanes=noTerra.lanes.filter(l=>l.accountId!=='ttadk'||l.modelId!=='gpt-5.6-terra');
+  const noTerra=structuredClone(quality);
+  for (const account of noTerra.accounts) account.catalog.value=account.catalog.value.filter(m=>m!=='gpt-5.6-terra');
+  noTerra.lanes=noTerra.lanes.filter(l=>l.modelId!=='gpt-5.6-terra');
   assert.equal(cli(['lookup'],noTerra).pick.model,'gpt-5.5');
   const ownExpiry=structuredClone(quality);ownExpiry.accounts=ownExpiry.accounts.filter(a=>a.kind!=='ttadk');ownExpiry.lanes=ownExpiry.lanes.filter(l=>l.accountId!=='ttadk');
   const qTrae=ownExpiry.accounts.find(a=>a.kind==='trae');qTrae.quota.push({bucketId:'gpt-5.6-terra',unit:'model-bucket',usage:{status:'KNOWN',value:{used:2,limit:80,resetsAt:quality.decisionAt+600000},sampledAt:quality.decisionAt,receivedAt:quality.decisionAt,maxAgeMs:1800000,source:'fixture'},priority:{status:'KNOWN',value:'available',sampledAt:quality.decisionAt,receivedAt:quality.decisionAt,maxAgeMs:1800000,source:'fixture'}});
@@ -52,18 +54,18 @@ try {
   console.log('PASS day3 quality ladder precedes bucket priority on both company accounts and background work');
   for(const args of [['analysis'],['research'],['implement','--impact','service'],['docs'],['image-read'],['browser'],['ui-browser','--impact','service']]) {
     const o=cli(args,freeTrae);assert.equal(o.kind,'launch');assert.equal(o.pick.account,'trae',args.join(' '));
-    assert.match(o.why.join('\n'),/TRAE lane free/);
+    assert.match(o.why.join('\n'),/TRAE .* admission: high-priority (?:yes|no); load .*; queue estimate .*; threshold /);
     if (['browser','ui-browser'].includes(args[0])) {
       assert.equal(o.pick.model,'gpt-6.1-sol');
-      assert.match(o.shortWhy.join('\n'),/gpt-6.1-sol load 42%/);
+      assert.match(o.shortWhy.join('\n'),/gpt-6.1-sol admission:.*load 42%/);
       assert.doesNotMatch(o.shortWhy.join('\n'),/load 70%/, "do not attribute an alternate model's load to the chosen model");
-      assert.match(o.why.join('\n'),/gpt-5.6-terra@trae start wait unknown[^;]*gpt-5.6-terra load 70%/);
+      assert.match(o.why.join('\n'),/gpt-5.6-terra@trae start now/);
     }
     for(const variant of ['hot','queued','stalled']) {
       const x=structuredClone(freeTrae);
       for(const l of x.lanes.filter(l=>l.accountId==='trae')) {
 
-        if(variant==='hot') l.loadPercent.value=70;
+        if(variant==='hot') l.loadPercent.value=130;
         else {l.position.value=181;l.queueState.value='waiting';l.familyQueue.value.position=181;
           if(variant==='stalled') {l.drainPerMin.value=0;l.progressAt.value=null;}}
       }
@@ -78,7 +80,7 @@ try {
   assert.equal(expiring.plan.primary.estimate.balance.freeNow,true);
   assert.ok(expiring.plan.trace.candidates.some(r=>r.candidate.accountId==='ttadk'
     && r.candidate.modelId==='gpt-6.1-sol' && r.estimate.expiryOpportunity===true));
-  assert.match(expiring.why.join('\n'),/TRAE lane free/);
+  assert.match(expiring.why.join('\n'),/TRAE .* admission: high-priority (?:yes|no); load .*; queue estimate .*; threshold /);
   assert.equal(cli(['computer-use','--apps','com.apple.calculator'],freeTrae).pick.account,'ttadk');
   const maxArgs=['debug','--impact','service','--failures','1','--actual','codex:gpt-6.1-sol:xhigh@trae'];
   const siblingQueue=structuredClone(freeTrae);
@@ -87,7 +89,7 @@ try {
     if(l.modelId==='gpt-6-astra') {l.position.value=181;l.drainPerMin.value=0;l.progressAt.value=null;l.queueState.value='waiting';}
   }
   const ownFree=cli(maxArgs,siblingQueue);assert.equal(ownFree.pick.account,'trae');assert.equal(ownFree.pick.model,'gpt-6.1-sol');
-  assert.match(ownFree.why.join('\n'),/gpt-6.1-sol load 42%/,'a sibling Astra queue cannot override direct free Sol progress');
+  assert.match(ownFree.why.join('\n'),/gpt-6.1-sol admission:.*load 42%/,'a sibling Astra queue cannot override direct free Sol progress');
   const max=cli(maxArgs,freeTrae);assert.equal(max.pick.account,'trae');assert.equal(max.pick.model,'gpt-6.1-sol');assert.equal(max.pick.effort,'max');
   assert.ok(!max.plan.trace.candidates.filter(r=>['trae','ttadk'].includes(r.candidate.accountId)&&r.candidate.modelId==='gpt-6.1-sol'&&r.candidate.effort==='max').some(r=>r.predicates.some(p=>p.reason?.code==='MAX_EFFORT_OK_REQUIRED')));
   for(const bad of ['missing','stalled']) {
@@ -103,7 +105,7 @@ try {
   const proxyState=structuredClone(freeTrae),proxyHome=path.join(tmp,'ttadk home');
   for(const part of [...proxyState.accounts,...proxyState.lanes]) if((part.accountId??part.id)==='ttadk') part.capabilities.search.value=true;
   fs.writeFileSync(env.CODEX_ACCOUNTS,JSON.stringify({ttadk:{kind:'ttadk',home:proxyHome}}));
-  const proxyCommand=cli(['lookup'],proxyState).pick.command;
+  const proxyCommand=cli(['lookup','--exclude-account','trae'],proxyState).pick.command;
   const inner=execFileSync('/bin/sh',['-c',`printf '%s' ${proxyCommand.match(/-- sh -c (.*)$/)[1]}`],{encoding:'utf8'});
   assert.match(inner,/proxy.*&& CODEX_HOME=.* codex exec/,'the selected home applies to exec after proxy setup');
   fs.rmSync(env.CODEX_ACCOUNTS);

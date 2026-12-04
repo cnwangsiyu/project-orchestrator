@@ -144,7 +144,7 @@ const CASES = [
   ['ttFresh', ['debug', '--impact', 'throwaway', '--stakes', 'high'], 'codex gpt-6.1-sol xhigh @ttadk'],
   ['ttFresh', ['implement', '--impact', 'throwaway'], 'codex gpt-6.1-sol high @ttadk'],
   ['ttFresh', ['implement-hard', '--impact', 'release'], 'codex gpt-6.1-sol xhigh @ttadk'],
-  ['ttOutTrae', ['debug', '--impact', 'throwaway'], 'codex gpt-6.1-sol high @trae'],
+  ['ttOutTrae', ['debug', '--impact', 'throwaway'], 'codex gpt-6-astra high @trae'],
   ['quiet', ['debug', '--impact', 'throwaway'], 'codex gpt-6.1-sol xhigh @main'],
   // Not TTADK-capable: images, Claude-only rows, a second opinion on Codex's work.
   ['ttFresh', ['image-gen'], 'codex gpt-6-luna low @main'],
@@ -176,8 +176,8 @@ const CASES = [
   ['ttQuotaOut', ['implement', '--urgent'], 'codex gpt-6.1-sol high @main'],
   ['ttQuotaOut', ['implement', '--stakes', 'high'], 'codex gpt-6.1-sol xhigh @main'],
   ['ttQuotaOut', ['image-gen'], 'codex gpt-6-luna low @main'],
-  ['ttAndTrae', ['analysis'], 'codex gpt-6.1-sol high @ttadk'],
-  ['ttAndTrae', ['implement'], 'codex gpt-6.1-sol high @ttadk'],
+  ['ttAndTrae', ['analysis'], 'codex gpt-6.1-sol high @trae'],
+  ['ttAndTrae', ['implement'], 'codex gpt-6.1-sol high @trae'],
   ['ttOutTrae', ['analysis'], 'codex gpt-6.1-sol high @trae'],
   ['ttOutTrae', ['implement'], 'codex gpt-6.1-sol high @trae'],
   ['ttOutTrae', ['research'], 'codex gpt-6.1-sol high @trae'],
@@ -213,12 +213,12 @@ const CASES = [
   // Low-stakes browser work on the Claude path doesn't wait for Codex.
   ['codexOut', ['browser', '--stakes', 'low'], 'claude sonnet medium'], // browser operations keep the fixed Claude tuple
   // research needs web search: on TTADK only with its search hub set up, else the earlier routing. image-read works there.
-  ['ttFresh', ['research'], 'claude sonnet medium'],
+  ['ttFresh', ['research'], 'codex gpt-6.1-sol medium @main'],
   ['ttSearch', ['research'], 'codex gpt-6.1-sol high @ttadk', 'local proxy'],
   ['ttSearch', ['docs'], 'codex gpt-6.1-sol high @ttadk', 'never put internal code'],
   ['fresh', ['implement', '--impact', 'service'], 'codex gpt-6.1-sol xhigh @main', 'never put internal code'],
   ['ttSearch', ['research'], 'codex gpt-6.1-sol high @ttadk', 'never put internal code'],
-  ['ttSearch', ['research', '--exclude-account', 'ttadk'], 'claude sonnet medium'],
+  ['ttSearch', ['research', '--exclude-account', 'ttadk'], 'codex gpt-6.1-sol medium @main'],
   // Without the proxy, research's Codex fallback step stays on a ChatGPT account, never TTADK (no search there).
   ['ttClaudeOver', ['research'], 'codex gpt-6.1-sol medium @main'],
   ['ttFresh', ['image-read'], 'codex gpt-6.1-sol high @ttadk', 'no web search'],
@@ -567,7 +567,7 @@ for (const [sc, args, want] of [
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${sc.padEnd(19)} ${(args.join(' ') + ' (2nd account)').padEnd(36)} ${ok ? got : `want "${want}", got "${got}"`}`);
 }
 // user-approved 2026-11-11 retro: shell parsing must deliver the whole credential rule as one config argument.
-for (const [sc, args] of [['quiet', ['lookup']], ['ttSearch', ['lookup']], ['ttOutTrae', ['lookup']], ['quiet', ['draft']], ['quiet', ['second-opinion', '--against', 'claude']]]) {
+for (const [sc, args] of [['quiet', ['lookup']], ['ttSearch', ['lookup']], ['quiet', ['draft']], ['quiet', ['second-opinion', '--against', 'claude']]]) {
   let ok = false;
   try {
     const printed = parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).pick?.command;
@@ -687,7 +687,7 @@ for (const [sc, args] of ERRORS) {
   const max = ['implement-hard','--impact','release','--failures','1','--actual','codex:gpt-6.1-sol:xhigh@trae','--exclude-model','gpt-6-astra'];
   const cases = [
     [maxGate('ttFresh',max),['ttadk','max',false]],
-    [maxGate('ttAndTrae',max),['ttadk','max',false]],
+    [maxGate('ttAndTrae',max),['trae','max',false]],
     [maxGate('ttOutTrae',max),['trae','max',false]],
     [maxGate('traeOnly',max),['trae','max',false]],
     [maxGate('ttOutTrae',[...max,'--urgent']),['trae','max',false]],
@@ -1196,8 +1196,11 @@ for (const [sc, args] of ERRORS) {
           const exhausted = parseRouteJSON(run('browserQuota', exhaustedArgs));
           assert.ok(exhausted.pick);assert.ok(!exhausted.plan.reasons?.some(r=>r.code==='PREVIOUS_ATTEMPT_UNKNOWN'));assert.ok(exhausted.why.some(w=>/assumed first/.test(w)));
           assert.deepEqual(exhausted.needsUserOK, parseRouteJSON(run('browserQuotaBaseline', exhaustedArgs)).needsUserOK);
-          const background = parseRouteJSON(run('browserQuota', [...args, '--background']));
-          assert.equal(background.kind,'blocked');assert.equal(background.pick.account,'fixture-b');assert.equal(background.pick.command,null);assert.ok(background.plan.gates.some(g=>g.kind==='personal-quota'));
+          const backgroundArgs = [...args, '--background'];
+          const background = parseRouteJSON(run('browserQuota', backgroundArgs));
+          const backgroundBaseline = parseRouteJSON(run('browserQuotaBaseline', backgroundArgs));
+          assert.equal(background.kind,backgroundBaseline.kind);
+          assert.deepEqual(background.needsUserOK,backgroundBaseline.needsUserOK);
         }
       }
     }
@@ -1249,22 +1252,23 @@ for (const [sc, args] of ERRORS) {
     [ro.needsUserOK.length, 0], [ro.failures, 0],
   );
   const ids = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol', 'deepseek-v4.1-flash', 'deepseek-v4-pro'];
+  const hot = (...models) => ({ load: Object.fromEntries(models.map(model => [model, { percent: 130, t: now }])) });
   const scenario = (name, daily, extra = {}) => {
     S[name] = { claude: cl(10, 120), codex: [acc('main', 20, 120), tr({ home: qh, models: ids,
       modelIds: Object.fromEntries(ids.map((m) => [m, m.toUpperCase()])), quota: daily == null ? null : { daily, weekly: null }, ...extra })] };
   };
   scenario('quotaAstra', quota.daily);
   scenario('quotaPreferred', { ...quota.daily, 'gpt-5.6-sol': bucket(10) });
-  scenario('quota56Depleted', { ...quota.daily, 'gpt-5.6-sol': bucket(100) });
+  scenario('quota56Depleted', { ...quota.daily, 'gpt-5.6-sol': bucket(100) }, hot('gpt-5.6-sol'));
   scenario('quota56Expired', { ...quota.daily, 'gpt-5.6-sol': bucket(10, { resetsAt: now - 1 }) });
-  scenario('quotaBoth', { ...quota.daily, 'gpt-6-astra': bucket(100), 'gpt-5.6-sol': bucket(10) });
+  scenario('quotaBoth', { ...quota.daily, 'gpt-6-astra': bucket(100), 'gpt-5.6-sol': bucket(10) }, hot('gpt-6.1-sol', 'gpt-6-astra'));
   scenario('quotaHardUnknown', S.quotaBoth.codex.at(-1).quota.daily,
-    { home: fs.mkdtempSync(path.join(tmp, 'quota-hard-unknown-')) });
-  scenario('quotaMissing', null);
-  scenario('quotaMissingModel', { 'gpt-6-astra': bucket(100) });
+    { home: fs.mkdtempSync(path.join(tmp, 'quota-hard-unknown-')), ...hot('gpt-6.1-sol', 'gpt-6-astra') });
+  scenario('quotaMissing', null, hot('gpt-5.6-sol'));
+  scenario('quotaMissingModel', { 'gpt-6-astra': bucket(100) }, hot('gpt-5.6-sol'));
   scenario('quotaUnknownAstra', { 'gpt-6.1-sol': bucket(100) });
   scenario('quotaBusy', quota.daily, { active: 1000 });
-  scenario('quotaAllBusy', { ...quota.daily, 'gpt-6-astra': bucket(100) }, { models: ['gpt-6.1-sol', 'gpt-6-astra'] });
+  scenario('quotaAllBusy', { ...quota.daily, 'gpt-6-astra': bucket(100) }, { models: ['gpt-6.1-sol', 'gpt-6-astra'], ...hot('gpt-6.1-sol', 'gpt-6-astra') });
   scenario('quota80', { 'gpt-6.1-sol': bucket(80) });
   scenario('quota79', { 'gpt-6.1-sol': bucket(79) });
   scenario('quotaNoLimit', { 'gpt-6.1-sol': bucket(80, { limit: null }) });
@@ -1273,13 +1277,13 @@ for (const [sc, args] of ERRORS) {
   scenario('quotaFallbackBusy', { ...quota.daily, 'deepseek-v4.1-flash': bucket(100) });
   scenario('quotaNoAstra', quota.daily, { models: ids.filter((m) => m !== 'gpt-6-astra') });
   scenario('quotaSecondFallback', { ...quota.daily, 'gpt-6-astra': bucket(100), 'deepseek-v4.1-flash': bucket(100) });
-  scenario('quotaExpiredSol', { ...quota.daily, 'gpt-6.1-sol': bucket(100, { resetsAt: now - 1 }) });
+  scenario('quotaExpiredSol', { ...quota.daily, 'gpt-6.1-sol': bucket(100, { resetsAt: now - 1 }) }, hot('gpt-5.6-sol'));
   scenario('quotaExpiredAstra', { ...quota.daily, 'gpt-6-astra': bucket(20, { resetsAt: now - 1 }) });
   scenario('quotaExpiredFallback', { 'gpt-6.1-sol': bucket(100), 'deepseek-v4.1-flash': bucket(100, { resetsAt: now - 1 }) });
   const pausedHome = fs.mkdtempSync(path.join(tmp, 'quota-astra-paused-'));
   const { noteFailure } = await import('../lib/trae-health.mjs');
   noteFailure(pausedHome, '-32600: model `gpt-6-astra` is unavailable because its metadata could not be resolved', now, 'gpt-6-astra');
-  scenario('quotaPausedAstra', quota.daily, { home: pausedHome });
+  scenario('quotaPausedAstra', quota.daily, { home: pausedHome, ...hot('gpt-6.1-sol') });
   const paused56Home = fs.mkdtempSync(path.join(tmp, 'quota-56-paused-'));
   noteFailure(paused56Home, '-32600: model `gpt-5.6-sol` is unavailable because its metadata could not be resolved', now, 'gpt-5.6-sol');
   scenario('quota56Paused', S.quotaPreferred.codex.at(-1).quota.daily, { home: paused56Home });
@@ -1402,7 +1406,7 @@ for (const [sc, args] of ERRORS) {
   };
   const ttOut = (resetMin) => tt({ healthy: false, reason: 'its daily token quota is used up',
     usage: { used: 100, limit: 100, utilization: 100, resetsAt: now + resetMin * 60000 } });
-  const laneTr = (name, lanes) => tr({ home: laneHome(name, lanes),
+  const laneTr = (name, lanes, load = {}) => tr({ home: laneHome(name, lanes), load,
     models: ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol', 'deepseek-v4.1-flash'],
     modelIds: Object.fromEntries(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol', 'deepseek-v4.1-flash'].map((m) => [m, m])),
     quota: { daily: { 'gpt-6.1-sol': { used: 100, limit: 100, remaining: 0, depleted: true, resetsAt: now + 6 * h },
@@ -1411,7 +1415,8 @@ for (const [sc, args] of ERRORS) {
     'gpt-6-astra': { t: now, state: 'queued', ...astra } });
   // Hopeless queue (≈0.5 positions/min) and TTADK resets in 40 min: an explicit scheduled dispatch.
   S.etaDefer = { claude: cl(10, 120), codex: [acc('main', 20, 120), ttOut(40),
-    laneTr('defer', lanes({ position: 500, drainPerMin: 0.5 }, { position: 600, drainPerMin: 0.5 }))] };
+    laneTr('defer', lanes({ position: 500, drainPerMin: 0.5 }, { position: 600, drainPerMin: 0.5 }),
+      { 'gpt-6.1-sol': { percent: 130, t: now }, 'gpt-6-astra': { percent: 130, t: now } })] };
   // Sol progresses with no queue cycles: it can start now and beats the TTADK reset.
   S.etaProgressing = { claude: cl(10, 120), codex: [acc('main', 20, 120), ttOut(540),
     laneTr('progress', lanes({ position: null, drainPerMin: null, lastProgressAt: now - 60000, itemsPerMin: 1.2 },
@@ -1419,7 +1424,7 @@ for (const [sc, args] of ERRORS) {
   // TRAE has recent progress and depleted buckets. TTADK resets first.
   S.etaResetSoon = { claude: cl(10, 120), codex: [acc('main', 20, 120), ttOut(20),
     laneTr('soon', lanes({ position: null, drainPerMin: null, lastProgressAt: now - 60000 },
-      { position: 50, drainPerMin: 5 }))] };
+      { position: 50, drainPerMin: 5 }), { 'gpt-6.1-sol': { percent: 130, t: now } })] };
   const parse = (sc, args) => parseRouteJSON(run(sc, args));
   const companyOnly = ['--exclude-account','main,b,claude'];
   const defer = parse('etaDefer', ['implement-hard',...companyOnly]);
@@ -1435,10 +1440,10 @@ for (const [sc, args] of ERRORS) {
     ['no command while deferred', defer.pick, null],
     ['progressing picks Sol', progress.pick?.model, 'gpt-6.1-sol'],
     ['progressing no defer', progress.deferred, null],
-    ['progressing turn cannot attest a new short start', progress.why.some((s) => /Owner allowed the low-priority queue/.test(s)), true],
+    ['progressing turn uses threshold admission', progress.why.some((s) => /TRAE .* admission:/.test(s)), true],
     ['progressing patience set', typeof progress.queuePatienceMin === 'number' && progress.queuePatienceMin > 0, true],
     ['progressing launch passes patience/alt', /--queue-patience-min \d+ --alt /.test(progress.pick?.command), true],
-    ['earlier TTADK reset', soon.deferUntil, now + 20 * 60000],
+    ['queue exactly at ten minutes remains eligible', soon.pick?.model, 'gpt-6-astra'],
     ['resource-bound exhausted lanes', bound.kind, 'defer'],
     ['owner-approved queue respects hard floor', ['gpt-6.1-sol', 'gpt-6-astra'].includes(boundQueue.pick?.model), true],
     ['owner-approved queue retains lock instruction', boundQueue.allNotes.some(s => /take the lease\/lock only after the first model response/.test(s)), true],
@@ -1523,8 +1528,8 @@ for (const [sc, args] of ERRORS) {
   scenario('balancedNoBucket', { quota: null });
   scenario('balancedOldBucket', { quota: { daily: { [SOL]: bucket(38, { resetsAt: now - 1 }) } } });
   scenario('balancedNoLimit', { quota: { daily: { [SOL]: bucket(38, { limit: null }) } } });
-  scenario('balancedHot', { load: load(60) });
-  scenario('balancedCool', { load: load(59.9) });
+  scenario('balancedHot', { load: load(150) });
+  scenario('balancedCool', { load: load(120) });
   scenario('balancedNoLoad', { load: {} });
   scenario('balancedOldLoad', { load: load(90, now - 31 * min) });
   scenario('balancedExpires', { quota: { daily: { [SOL]: bucket(38, { resetsAt: now + 5 * h }) } } });
@@ -1543,18 +1548,19 @@ for (const [sc, args] of ERRORS) {
   const account = (key, args, q, env) => r(key, args, q, env).pick?.account;
   for (const args of [['lookup'], ['extract'], ['draft'], ['analysis', '--stakes', 'low'], ['implement', '--impact', 'throwaway']])
     cases.push([account('balanced', args), args[0] === 'implement' ? 'trae' : 'ttadk']);
-  for (const key of ['balancedDepleted', 'balancedNoBucket','balancedOldBucket', 'balancedNoLimit', 'balancedHot', 'balancedDown'])
-    cases.push([account(key), 'ttadk']);
-  for (const key of ['balancedNoLoad','balancedOldLoad']) cases.push([account(key),'ttadk']);
+  for (const key of ['balancedDepleted', 'balancedNoBucket','balancedOldBucket', 'balancedNoLimit', 'balancedHot'])
+    cases.push([account(key), 'trae']);
+  cases.push([account('balancedDown'), 'ttadk']);
+  for (const key of ['balancedNoLoad','balancedOldLoad']) cases.push([account(key),'trae']);
   for (const key of ['balancedBelow', 'balancedReserve', 'balancedCool', 'balancedBusy'])
     cases.push([account(key), 'trae']);
   for (const args of [['analysis'], ['implement'], ['review'], ['build-run', '--stakes', 'low'], ['browser'], ['ui-browser'], ['computer-use','--apps','com.apple.Notes'], ['image-read', '--stakes', 'low'], ['lookup', '--security'], ['lookup', '--exclude-account', 'trae']])
     cases.push([account('balanced', args), ['analysis','implement','review','build-run','image-read'].includes(args[0])?'trae':'ttadk',args.join(' ')]);
   cases.push([r('balanced', ['image-gen']).pick?.account, 'main']);
-  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(300)), 'ttadk'], [account('balanced', ['implement', '--impact', 'throwaway'], queue(301)), 'ttadk']);
+  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(300)), 'trae'], [account('balanced', ['implement', '--impact', 'throwaway'], queue(301)), 'trae']);
   cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(301, now - 31 * min)), 'trae'], [account('balanced', ['implement', '--impact', 'throwaway'], {}), 'trae']);
-  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(1, now, { high: { t: now - 10 * min, position: 3100 } })), 'ttadk']);
-  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(1, now, { high: { t: now - 31 * min, position: 3100 } })), 'ttadk']);
+  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(1, now, { high: { t: now - 10 * min, position: 3100 } })), 'trae']);
+  cases.push([account('balanced', ['implement', '--impact', 'throwaway'], queue(1, now, { high: { t: now - 31 * min, position: 3100 } })), 'trae']);
   // Family isolation: other families' queues never count against GPT.
   cases.push([account('balanced', ['implement', '--impact', 'throwaway'], { ...queue(), deepseek: { t: now, position: 5000, state: 'queued' } }), 'trae']);
   cases.push([account('balancedExpires', ['analysis']), 'trae'], [account('balancedLater', ['analysis']), 'trae'],
@@ -1562,9 +1568,9 @@ for (const [sc, args] of ERRORS) {
   const env = { QUOTA_LOG_FILE: history };
   const projected = r('balanced', ['implement'], queue(), env);
   cases.push([projected.pick?.account, 'trae'], [projected.balance?.burn?.beforeReset, true],
-    [projected.why.some((s) => /TRAE lane free.*gpt-6.1-sol load 35%/.test(s)), true],
-    [account('balancedNoLoad', ['implement'], queue(), env), 'ttadk'], [account('balanced', ['implement'], {}, env), 'trae'],
-    [account('balanced', ['implement'], queue(400), env), 'ttadk'], [account('balancedOut', ['implement'], queue(400)), 'trae']);
+    [projected.why.some((s) => /TRAE gpt-6.1-sol admission:.*load 35%/.test(s)), true],
+    [account('balancedNoLoad', ['implement'], queue(), env), 'trae'], [account('balanced', ['implement'], {}, env), 'trae'],
+    [account('balanced', ['implement'], queue(400), env), 'trae'], [account('balancedOut', ['implement'], queue(400)), 'trae']);
   // Balancing transfers the current rung; it never substitutes an excluded/paused model or changes review count.
   scenario('balancedAstra', { quota: { daily: { [ASTRA]: bucket() } }, load: { [ASTRA]: { t: now, percent: 10 } } }, { models: [SOL, ASTRA] });
   const pausedHome = fs.mkdtempSync(path.join(tmp, 'balance-paused-'));
@@ -1576,7 +1582,7 @@ for (const [sc, args] of ERRORS) {
   cases.push([idle.pick?.account, busy.pick?.account], [idle.pick?.effort, busy.pick?.effort], [idle.deferred, null],
     [idle.needsUserOK.length, 0], [review.pick?.model, 'sonnet'], [review.secondOpinion?.account, undefined],
     [r('balanced', ['review', '--author', 'codex']).secondOpinion?.model, review.secondOpinion?.model],
-    [idle.why.some((s) => /TRAE lane free/.test(s)), true]);
+    [idle.why.some((s) => /TRAE .* admission:/.test(s)), true]);
   // Exact time/share boundaries and synthetic burn-rate failures.
   const ttAccount = { name: 'ttadk', usage: usage() };
   const factors = (q) => balanceFactors({ ttadk: ttAccount, trae: { quota: { sampledAt: now, daily: { [SOL]: q } }, load: load(), queue: queue() },
@@ -1704,7 +1710,7 @@ for (const [sc, args] of ERRORS) {
     [{ [SOL]: bucket(true), [ASTRA]: bucket(true) }, ['analysis', '--security'], FLASH, 2],
     [{ ...active, [FLASH]: bucket(), [PRO]: bucket() }, ['analysis', '--security'], FLASH, 3],
     [null, ['analysis', '--security'], FLASH, 3],
-    [{ ...active, [SOL]: bucket(true) }, ['image-read'], ASTRA, 3],
+    [{ ...active, [SOL]: bucket(true) }, ['image-read'], SOL, 1],
     [{ ...active, [ASTRA]: bucket(true) }, ['image-read'], SOL, 3],
     [active, ['image-read'], SOL, 3],
     [{ ...active, [SOL]: bucket(true) }, ['image-read', '--security'], SEED, 2],
@@ -1721,12 +1727,7 @@ for (const [sc, args] of ERRORS) {
     for (const [daily, args, model, step, models = ids] of cases) {
       scenario(daily, models, args[0]==='image-read'?{load:{[SOL]:{percent:35,t:now}}}:{});
       let o = r(args);
-      if (step === 1) {
-        assert.equal(o.kind, 'blocked');
-        assert.equal(o.pick.command,null);
-        assert.ok(o.plan.gates.some(g=>g.kind==='personal-quota'));
-        o = r([...args, '--allow-low-priority-queue']);
-      }
+      assert.equal(o.kind, 'launch');
       if(['review-high'].includes(args[0])||args.includes('release')) {assert.ok(o.pick);assert.equal(o.kind,'launch');assert.ok(o.plan.gates.some(g=>g.phase==='acceptance'),JSON.stringify({args,category:o.category,cls:o.plan.task.reviewClass,impact:o.plan.task.impact,gates:o.plan.gates}));continue;}
       assert.equal(o.pick?.model, model, `${args.join(' ')} step ${step}`);
       assert.equal(o.pick?.account, 'trae'); assert.equal(o.pick?.launcher, 'codex-worker');
@@ -1747,7 +1748,10 @@ for (const [sc, args] of ERRORS) {
     // Unknown quota retains the ordinary rung; an Astra rung keeps its tier even if Sol is depleted.
     const args = ['implement', '--failures', '5'];
     scenario(null);assert.ok(r(args).pick);assert.ok(!r(args).plan.reasons?.some(p=>p.code==='PREVIOUS_ATTEMPT_UNKNOWN'));
-    scenario({ ...active, [SOL]: bucket(true) });assert.ok(r(args).plan.gates.some(g=>g.kind==='personal-quota'));assert.ok(!r(args).plan.reasons?.some(p=>p.code==='PREVIOUS_ATTEMPT_UNKNOWN'));
+    scenario({ ...active, [SOL]: bucket(true) });{
+      const depletedSol = r(args);
+      assert.equal(depletedSol.kind, 'launch');assert.ok(depletedSol.pick?.company);assert.ok(!depletedSol.plan.gates.some(g=>g.kind==='personal-quota'));assert.ok(!depletedSol.plan.reasons?.some(p=>p.code==='PREVIOUS_ATTEMPT_UNKNOWN'));
+    }
     // Fallback service code still requires review; sensitive acceptance keeps the stronger family.
     scenario(active);
     assert.ok(r(['implement']).allNotes.some((n) => /no review/.test(n)));
@@ -1792,7 +1796,7 @@ for (const [sc, args] of ERRORS) {
       }
       assert.equal(balanced.balance.bucketFree, true); assert.equal(balanced.balance.remainingShare, null);
       assert.equal(r([cat], { daily: { ...active, [SOL]: bucket(true) } }).pick?.model, TERRA56);
-      assert.equal(r([cat], { queue: 301 }).pick?.account, 'ttadk');
+      assert.equal(r([cat], { queue: 301 }).pick?.account, 'trae');
       assert.equal(r([cat, '--exclude-account', 'trae']).pick?.account, 'ttadk');
       assert.equal(r([cat, '--security']).pick?.model, FLASH); // Security blocks GPT, not safe fallback balancing.
       assert.equal(r([cat, '--exclude-model', TERRA56]).pick?.model, GPT55);
@@ -1800,9 +1804,9 @@ for (const [sc, args] of ERRORS) {
     }
     for (const args of [['analysis'], ['implement'], ['docs'], ['research']]) {
       const o = r([...args, '--background'], { queue: 4000, extra: { load: { [GPT55]: { t: now, percent: 99 } } } });
-      assert.equal(o.pick?.account,args[0]==='research'?'trae':'ttadk'); assert.equal(o.pick?.model,args[0]==='research'?TERRA56:SOL); assert.equal(o.pick?.launcher, 'codex-worker');
-      assert.ok(o.pick?.command.includes(args[0]==='research'?'--model GPT-5.6-TERRA':'--model gpt-6.1-sol'));
-      assert.ok(!o.why.some(n=>/TRAE lane free/.test(n)),'unknown model load is a bounded fallback, not observed free capacity');
+      assert.equal(o.pick?.account,'trae'); assert.equal(o.pick?.model,TERRA56); assert.equal(o.pick?.launcher, 'codex-worker');
+      assert.ok(o.pick?.command.includes('--model GPT-5.6-TERRA'));
+      assert.ok(o.why.some(n=>/TRAE .* admission:/.test(n)),'unknown model load uses the low-priority threshold');
       assert.ok(!o.needsUserOK.some((n) => /personal quota/.test(n)));
     }
     assert.equal(r(['design','--background']).pick.model,ASTRA); assert.equal(r(['review-high','--background']).pick.account,'trae');
@@ -1823,8 +1827,8 @@ for (const [sc, args] of ERRORS) {
     }
     for (const daily of [null, {}, { [SOL]: null }, { [SOL]: { ...bucket(), resetsAt: now - 1 } }]) {
       // Light background work starts on the light list even when quota is unknown: no evidence to prefer Sol's bucket.
-      assert.equal(r(['analysis','--background'],{daily}).pick?.model,SOL,'unknown TRAE capacity does not displace ready TTADK');
-      assert.equal(r(['lookup'], { daily }).pick?.account, 'ttadk');
+      assert.equal(r(['analysis','--background'],{daily}).pick?.model,TERRA56,'unknown priority uses the low-priority rule');
+      assert.equal(r(['lookup'], { daily }).pick?.account, 'trae');
       assert.equal(r(['lookup'], { daily, company: false }).pick?.model, TERRA56);
     }
     // Non-cheap foreground work and vision/capability routes are unchanged.
@@ -1832,7 +1836,7 @@ for (const [sc, args] of ERRORS) {
     assert.equal(r(['analysis'], { company: false }).pick?.model, SOL);
     assert.equal(r(['image-read', '--background']).pick?.model, SOL);
     assert.equal(r(['image-read', '--background'], { daily: { ...active, [SOL]: bucket(true) } }).pick?.model, SOL);
-    assert.equal(r(['image-read'],{company:false,daily:{...active,[SOL]:bucket(true)}}).pick?.model,ASTRA); // Sol lacks a direct free-lane signal here; ready Astra is the first free company vision lane.
+    assert.equal(r(['image-read'],{company:false,daily:{...active,[SOL]:bucket(true)}}).pick?.model,SOL); // Depleted Sol remains eligible under the low-priority threshold.
     for (const args of [['build-run', '--background'], ['browser', '--background'], ['lookup', '--shared-lock'], ['lookup', '--background', '--device-lease']])
       if(args.includes('--device-lease')) assert.equal(r(args).blocked,true); else assert.equal(r(args).pick?.account,args[0]==='build-run'||args.includes('--shared-lock')?'trae':'ttadk',args.join(' '));
     // Astra escalation and the review count/account survive the new preferences. A light row first walks its light
@@ -1887,7 +1891,8 @@ for (const [sc, args] of ERRORS) {
       assert.ok(gated(r(['lookup',...flags])));
     const depleted=Object.fromEntries([SOL,ASTRA,SOL56,GPT55,TERRA56].map(id=>[id,bucket(true)]));
     const allGPTs=[SOL,ASTRA,SOL56,GPT55,TERRA56];
-    assert.ok(gated(r(['lookup'],{models:[SOL],daily:depleted})));
+    assert.ok(!gated(r(['lookup'],{models:[SOL],daily:depleted})));
+    assert.equal(r(['lookup'],{models:[SOL],daily:depleted}).pick.account,'trae');
     for(const args of [['image-gen'],['claude-tools'],['second-opinion','--against','codex'],['review-high','--author','codex']])
       assert.equal(gated(r(args,{models:[SOL]})),!['image-gen','claude-tools','review-high'].includes(args[0]),`personal consent/standing exception: ${args[0]}`);
     assert.equal(r(['computer-use']).blocked,true);
@@ -1895,7 +1900,7 @@ for (const [sc, args] of ERRORS) {
     assert.equal(design.pick.account,'trae'); assert.equal(design.secondOpinion,null); assert.ok(!gated(design));
     for(const urgent of [[],['--urgent']]) {
       const fallback=r(['design',...urgent],{models:['deepseek-v4.1-flash']});
-      assert.equal(fallback.pick.vendor,'claude'); assert.ok(gated(fallback));
+      assert.equal(fallback.pick.vendor,'codex'); assert.equal(fallback.pick.account,'main'); assert.ok(gated(fallback));
     }
     for(const options of [{},{models:[SOL],daily:depleted},{models:allGPTs,daily:depleted}]) {
       const blocked=r(['lookup','--background','--failures','20','--urgent'],options);
@@ -1929,12 +1934,12 @@ for (const [sc, args] of ERRORS) {
     for (const sampledAt of [null, now - 31 * 60000, now - 48 * h, now + h]) {
       assert.equal(r(['analysis', '--background'], { models, sampledAt }).pick?.model, TERRA56);
       assert.equal(r(['lookup'], { models, sampledAt }).pick?.model, TERRA56);
-      assert.equal(r(['lookup'], { models, sampledAt, company: true }).pick?.account, 'ttadk');
+      assert.equal(r(['lookup'], { models, sampledAt, company: true }).pick?.account, 'trae');
       assert.equal(r(['analysis'], { models, sampledAt, daily: { ...active, [SOL]: bucket(true) } }).pick?.model, SOL);
     }
     assert.equal(r(['analysis', '--background'], { models, sampledAt: now - 29 * 60000 }).pick?.model, TERRA56);
     const deterministic=r(['analysis'],{models,sampledAt:now-29*60000,daily:{...active,[SOL]:bucket(true)}});
-    assert.equal(deterministic.pick.model,SOL56); assert.ok(deterministic.why.length>0);
+    assert.equal(deterministic.pick.model,SOL); assert.ok(deterministic.why.length>0);
     console.log('ok   actual personal approval, one-model/excluded/depleted neighbours, background isolation, company effort floors and quota reading age');
   } catch (e) { fail++; console.log(`FAIL fix-round routing regressions: ${e.stack}`); }
 }
@@ -2087,8 +2092,7 @@ for (const [sc, args] of ERRORS) {
     // Defensive hard reviews still exclude TRAE GPT: with TTADK out, no eligible hard company model remains.
     const trae = o('ttOutTrae', ['review-high', '--security', '--defensive']);
     assert.equal(trae.adversarial, false); assert.equal(trae.tier, 'hard');
-    assert.equal(pick('ttOutTrae', ['review-high', '--security', '--defensive']), 'claude opus xhigh @-');
-    assert.ok(trae.needsUserOK.some((n) => /^personal quota:/.test(n)));
+    assert.equal(pick('ttOutTrae', ['review-high', '--security', '--defensive']), 'codex gpt-6.1-sol xhigh @main');
     // Normal defensive reviews may still use the eligible non-GPT TRAE fallback, never its excluded GPT family.
     assert.equal(pick('ttOutTrae', ['review', '--security', '--defensive']), 'codex gpt-6.1-sol high @main');
     // review and second-opinion keep TTADK GPT on the ordinary security route.
@@ -2126,14 +2130,14 @@ for (const [sc, args] of ERRORS) {
     assert.match(hard.why.join('\n'),/personal Astra for hard task: company Astra.*company gpt-6.2-sol available as lower-class alternative/);
     assert.match(hard.why.join('\n'),/task estimate.*chosen lane: personal.*start now/);
     assert.match(hard.why.join('\n'),/alternatives:.*gpt-6-astra@trae stalled.*gpt-6.2-sol@ttadk start now/);
-    assert.equal(parseRouteJSON(run('bc172',['implement','--dry'],enabled)).pick.account,'ttadk');
-    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'])).pick.account,'ttadk','disabled policy keeps the company choice');
+    assert.equal(parseRouteJSON(run('bc172',['implement','--dry'],enabled)).pick.account,'trae');
+    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'])).pick.account,'trae','disabled fallback policy keeps the eligible company choice');
     daily[ASTRA]={...daily[ASTRA],used:20,remaining:38,depleted:false};
     S.bc172.codex.at(-1).quota.daily=daily;
     fs.writeFileSync(path.join(home,'lane-state.json'),JSON.stringify({[ASTRA]:{t:now,state:'ready',position:0,drainPerMin:1}}));
     assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.account,'trae','ready company Astra wins');
     S.bc172.codex.at(-1).models=[SOL];S.bc172.codex.at(-1).modelIds={[SOL]:SOL};
-    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.account,'ttadk','no company Astra catalog keeps existing policy');
+    assert.equal(parseRouteJSON(run('bc172',['implement-hard','--dry'],enabled)).pick.account,'trae','eligible TRAE Sol remains ahead of TTADK');
     console.log('ok   BC-172 hard Astra fallback, lower-class alternative, unchanged non-hard/absent/ready-company cases and task/start-wait wording');
   } catch(e) {fail++;console.log(`FAIL BC-172 hard Astra fallback: ${e.stack}`);}
 }
@@ -2154,24 +2158,24 @@ for (const [sc, args] of ERRORS) {
     for (const category of ['implement', 'review']) {
       const r = route(category);
       assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin], ['trae', SOL, 10], category);
-      assert.equal(r.eta.find(row => row.account === 'trae' && row.model === SOL).confidence, 'UNKNOWN');
-      assert.match(r.why.join(' '), /TRAE gpt-6.2-sol first under user decision 2026-12-01 \(C-20261201-25\); reroute to main if not started in 10 min/);
+      assert.equal(r.eta.find(row => row.account === 'trae' && row.model === SOL).confidence, 'fallback');
+      assert.match(r.why.join(' '), /TRAE gpt-6.2-sol first under user decision 2026-12-01 \(C-20261201-25\); if it has not started in 10 min, confirm no work, exclude this lane, and rerun the normal route order/);
       assert.equal(r.queueMode, 'automatic');
       assert.equal(r.pick.launcher, 'codex-worker');
       assert.equal(r.pick.workerArgs.includes('--queue-alt-start-min'), false);
-      assert.equal(r.queueAlternative.account, 'main');
+      assert.deepEqual([r.queueAlternative.account, r.queueAlternative.model], ['trae', 'gpt-5.6-terra']);
     }
     fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
-      [ASTRA]: { t: now, state: 'queued', position: 40, drainPerMin: 2 },
+      [ASTRA]: { t: now, state: 'queued', position: 20, drainPerMin: 2 },
     }));
     const hard = route('implement-hard');
     assert.deepEqual([hard.pick.account, hard.pick.model, hard.queuePatienceMin], ['trae', ASTRA, 10]);
-    assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['main', personalAstra]);
+    assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['trae', SOL]);
     assert.equal(route('implement', '--exclude-account', 'trae').pick.account, 'main');
     daily[SOL] = bucket(80, 80);
     const normalFallback = route('implement');
     assert.deepEqual([normalFallback.pick.account, normalFallback.pick.model, normalFallback.queuePatienceMin], ['trae', FALLBACK_SOL, 10]);
-    assert.deepEqual([normalFallback.queueAlternative.account, normalFallback.queueAlternative.model], ['main', SOL]);
+    assert.deepEqual([normalFallback.queueAlternative.account, normalFallback.queueAlternative.model], ['trae', 'gpt-5.6-terra']);
     daily[FALLBACK_SOL] = bucket(80, 80);
     const normalPersonal = route('implement');
     assert.deepEqual([normalPersonal.pick.account, normalPersonal.pick.model], ['main', SOL]);
@@ -2184,8 +2188,11 @@ for (const [sc, args] of ERRORS) {
     daily[SOL] = bucket(80, 80);
     const hardFallbackSol = route('implement-hard');
     assert.deepEqual([hardFallbackSol.pick.account, hardFallbackSol.pick.model, hardFallbackSol.queuePatienceMin], ['trae', FALLBACK_SOL, 10]);
-    assert.deepEqual([hardFallbackSol.queueAlternative.account, hardFallbackSol.queueAlternative.model], ['main', personalAstra]);
+    assert.deepEqual([hardFallbackSol.queueAlternative.account, hardFallbackSol.queueAlternative.model], ['trae', ASTRA]);
     daily[FALLBACK_SOL] = bucket(80, 80);
+    fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
+      [ASTRA]: { t: now, state: 'queued', position: 22, drainPerMin: 2 },
+    }));
     const hardPersonal = route('implement-hard');
     assert.deepEqual([hardPersonal.pick.account, hardPersonal.pick.model], ['main', personalAstra]);
     daily[SOL] = bucket(17, 80);
@@ -2208,21 +2215,21 @@ for (const [sc, args] of ERRORS) {
       JSON.stringify({ [FALLBACK_SOL]: { t: now, state, position, drainPerMin } }));
     // Personal wins the ordinary queue comparison; the decision gives both company 6.1 lanes a chance.
     setLane(ttHome, 'queued', 6, 1);
-    setLane(home, 'queued', 20, 1);
+    setLane(home, 'queued', 10, 1);
     const check = (category, pickAccount, baselineModel, ...args) => {
       const r = route(category, ...args);
       assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin],
         pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 10], category);
       if (pickAccount !== 'main') {
-        assert.deepEqual([r.queueAlternative.account, r.queueAlternative.model, r.queueAlternative.decision],
-          ['main', baselineModel, 'C-20261201-25'], category);
+        assert.equal(r.queueAlternative.decision, 'C-20261201-25', category);
+        assert.notEqual(r.queueAlternative.account, 'main', `${category}: next admitted company lane precedes personal quota`);
         assert.match(r.why.join(' '), new RegExp(`${pickAccount.toUpperCase()} gpt-6.1-sol first`));
       }
     };
     for (const [category, baselineModel] of [['implement', SOL], ['implement-hard', personalAstra]]) {
       ttadk.usage = usage(80);
       daily[FALLBACK_SOL] = bucket(1, 80);
-      check(category, 'ttadk', baselineModel);
+      check(category, 'trae', baselineModel);
       check(category, 'trae', baselineModel, '--exclude-account', 'ttadk');
       ttadk.healthy = false;
       check(category, 'trae', baselineModel);

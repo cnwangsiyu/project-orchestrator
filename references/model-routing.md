@@ -171,22 +171,22 @@ TRAE foreground tier lists are:
 
 For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. A proper-tier company lane within three minutes of the fastest measured finish still wins. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
 
-Use the tier preference table to resolve equivalent qualified lanes. For an exhausted TRAE bucket, a fresh timed submit-to-first-work observation for that model on low priority, or a low-priority queue position divided by its measured drain, must show a start within the configured wait. Any waiting turn of ours on that model, or an undrained positive low-priority queue, prevents short-start admission.
+Use the tier preference table to resolve equivalent qualified lanes. Admission is per TRAE model. When its existing quota evidence says high-priority quota remains, load does not exclude it; only a measured/estimated queue strictly above 10 minutes or an observed stall does. With depleted, absent or unknown high-priority evidence, apply the low-priority rule: exclude only for load strictly above 120%, queue strictly above 10 minutes, or an observed stall. Unknown priority is low priority. A queue exactly at 10 minutes or load exactly at 120% remains eligible. The route explanation records high-priority yes/no, model load, queue estimate and the applicable threshold.
 
 Trial from **2026-11-16**, revisit **2026-11-23** with hard-tier first-pass success
-and rework/fix rounds by model. Start hard tasks on company Astra when
-its lane can start now with fresh model load <60% and no queue/stall. TRAE does
-not normally publish Astra load: for Astra only, fresh daily units remaining,
-a healthy hub and no fresh queue/stall evidence in lane/family telemetry or
-recent Astra turns qualify instead. Recent queue-status and worker-health records
-retain model attribution; Sol success does not clear an Astra queue signal.
-Without published load, depleted, stale or missing Astra units do not qualify.
-The why line names the units/no-queue evidence instead of quoting a sibling load. If Astra is
-congested, queued or stalled (including a depleted daily bucket's low-priority
-lane), try free Sol on TRAE, then TTADK under the existing same-model expiry rule.
-Depletion alone does not exclude a free lane. If neither model is observed free,
-retain the existing Sol fallback, ETA and personal approval behavior. The trial
+and rework/fix rounds by model. Start hard tasks on company Astra when it passes
+the same priority-aware admission rule. TRAE does not normally publish Astra load,
+so high-priority units plus healthy, non-stalled queue evidence can qualify it
+without a load reading; depleted or unknown priority uses the low-priority rule.
+Recent queue-status and worker-health records retain model attribution; Sol success
+does not clear an Astra queue signal. If Astra exceeds its queue/load threshold or
+stalls, try eligible Sol on TRAE, then TTADK under the existing same-model expiry
+rule. Depletion alone does not exclude a lane. The trial
 leaves normal/light tiers, image-read, adversarial and capability rules unchanged.
+
+The 10-minute start deadline uses that same threshold. After confirmed no-work,
+cancel the queued turn, exclude its lane/model and rerun the normal ladder. Do not
+jump directly to personal; personal is selected only if it is the next eligible candidate.
 
 Retries retain every actual model/effort floor. After Sol fails, prefer its next
 effort on a free company lane, including ungated `max`, then qualified Astra at

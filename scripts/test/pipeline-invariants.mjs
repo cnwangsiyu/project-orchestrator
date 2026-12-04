@@ -126,7 +126,7 @@ test('personal Luna image generation keeps its standing exception on a company d
 });
 
 test('B2 ordinary full-access company signing works on both roles', () => {
-  for (const role of ['primary', 'second']) { const p = run(task('build-run', { flags: { signing: true }, role, sandbox:'danger-full-access',sandboxCeiling:'danger-full-access' }), fixture()); assert.equal(p.kind,'launch'); assert.equal(p.primary.candidate.accountId,'company-a'); }
+  for (const role of ['primary', 'second']) { const p = run(task('build-run', { flags: { signing: true }, role, sandbox:'danger-full-access',sandboxCeiling:'danger-full-access' }), fixture()); assert.equal(p.kind,'launch'); assert.equal(p.primary.candidate.accountId,'company-b'); }
 });
 test('full-access res routes use res directly without the bounded launcher profile', () => {
   const context = { taskId: 'task-1', requestId: 'request-1', sandboxCeiling: 'danger-full-access' };
@@ -366,11 +366,11 @@ test('equal-quality company ETA and explicit personal bypass', () => {
 });
 test('light zero-priority and background expiring TTADK policy', () => {
   const raw = fixture(); raw.lanes[1].mode = 'bucket-free'; raw.lanes[1].readyAt = NOW + 600000;
-  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-a'); // Foreground ETA retains the ready TTADK lane; Sol is not a light transfer candidate.
-  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-a','ready company lane precedes delayed bucket-free lane');
+  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-b'); // Exactly ten minutes remains inside the low-priority admission boundary.
+  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b','ten-minute bucket-free lane stays eligible');
   raw.accounts[0].quota = [{ bucketId: 'daily', unit: 'tokens', usage: { used: 10, limit: 100, resetsAt: NOW + 3600000 }, priority: 'available' }];
   raw.accounts[0].burn = { projectedAtReset: 40, resetsAt: NOW + 3600000 };
-  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-a');
+  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b');
 });
 test('unknown ETA remains optimistic, bounded and explicitly uncertain', () => {
   const raw = fixture([['a', 'trae', [SOL]]]); raw.lanes[0].mode = 'low-priority'; raw.lanes[0].readyAt = null;
@@ -391,7 +391,7 @@ test('fresh stalled lanes rank after runnable lanes and never get an optimistic 
   const approved=approve(personal,task('debug'),candidate(createSnapshot(personal),'personal',SOL,'xhigh'),'personal-quota',true);
   assert.equal(run(approved,personal).primary.candidate.accountId,'personal','scoped runnable personal capacity also ranks before a stalled company lane');
 });
-test('normal and light ladders use demonstrated free capacity; unknown load gains no free-lane preference', () => {
+test('normal and light ladders keep TRAE lanes unless the new thresholds are exceeded', () => {
   const terra='gpt-5.6-terra', sol56='gpt-5.6-sol';
   const raw=fixture([['company-b','trae',[SOL,sol56,terra]]]);
   Object.assign(raw.lanes[0],{mode:'low-priority',progressAt:NOW,state:'ready'});
@@ -399,15 +399,34 @@ test('normal and light ladders use demonstrated free capacity; unknown load gain
   Object.assign(raw.lanes[2],{mode:'priority',loadPercent:20,loadSource:'model'});
   for(const category of ['analysis','research','implement','docs','review','lookup','extract','draft','build-run','browser']) {
     const p=run(task(category,category==='browser'?{allowedOrigins:['https://example.test']}:{}),raw);assert.equal(p.kind,'launch',category);
-    assert.equal(p.primary.candidate.modelId,terra,category);
+    assert.equal(p.primary.candidate.modelId,p.task.tier==='light'?terra:SOL,category);
   }
   const depleted=clone(raw);depleted.lanes[2].mode='low-priority';
   assert.equal(run(task('analysis'),depleted).primary.candidate.modelId,SOL);
-  const congested=clone(raw);congested.lanes[2].loadPercent=70;
-  assert.equal(run(task('analysis'),congested).primary.candidate.modelId,SOL,'congested priority cannot displace a progressing lane');
+  const congested=clone(raw);congested.lanes[2].mode='low-priority';congested.lanes[2].loadPercent=130;
+  assert.equal(run(task('analysis'),congested).primary.candidate.modelId,SOL,'low-priority load above 120% cannot displace an admitted lane');
   const hard=fixture([['company-b','trae',[SOL,ASTRA,terra]]]);
   Object.assign(hard.lanes[0],{mode:'low-priority',progressAt:NOW,state:'ready'});
-  assert.equal(run(task('debug'),hard).primary.candidate.modelId,SOL,'hard work never demotes to priority Terra');
+  assert.equal(run(task('debug'),hard).primary.candidate.modelId,ASTRA,'unknown priority uses low-priority thresholds and keeps the hard Astra rung');
+});
+test('TRAE high-priority, low-priority and unknown admission use the user thresholds', () => {
+  const route = ({ priority, load, queueMin = 0 }) => {
+    const raw=fixture([['ttadk','ttadk',[SOL]],['trae','trae',[SOL]]]), l=raw.lanes[1];
+    Object.assign(l,{mode:priority==='yes'?'priority':priority==='unknown'?'UNKNOWN':'bucket-free',loadPercent:load,loadSource:'model',
+      position:queueMin,drainPerMin:queueMin?1:0,queueState:queueMin?'queued':'ready'});
+    if(priority==='yes') raw.accounts[1].quota=[{bucketId:SOL,unit:'model-bucket',usage:{used:20,limit:80,remaining:60,depleted:false,resetsAt:NOW+3600000},priority:'available'}];
+    const snapshot=createSnapshot(raw), plan=routePure(task(),snapshot);
+    const row=plan.trace.candidates.find(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===SOL&&r.candidate.effort==='medium');
+    const why=renderPlan(plan,{snapshot,root:'/fixture'}).why.join(' ');
+    assert.match(why,new RegExp(`high-priority ${priority==='yes'?'yes':'no'}; load ${load}%; queue estimate ${queueMin} min; threshold`));
+    return {account:plan.primary.candidate.accountId,admission:row.estimate.balance.admission};
+  };
+  let result=route({priority:'yes',load:150,queueMin:2});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+  result=route({priority:'yes',load:150,queueMin:12});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  result=route({priority:'no',load:110});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+  result=route({priority:'no',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.loadExceeded,true);
+  result=route({priority:'no',load:110,queueMin:11});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  result=route({priority:'unknown',load:130});assert.equal(result.account,'ttadk');assert.equal(result.admission.highPriority,false);assert.equal(result.admission.loadThresholdPercent,120);
 });
 test('light work keeps its ladder when depleted Sol would finish sooner', () => {
   const raw=fixture([['company-b','trae',[SOL,'gpt-5.6-terra']]]);
@@ -532,7 +551,7 @@ test('expected finish only compares work with sufficient own account/model histo
     const delayed = replay({ companyStart: 4, lowStart, pooled: [1, 2, 3] });
     assert.equal(delayed.estimate.basis, basis);
     assert.equal(delayed.estimate.startDelayMin, 4);
-    assert.deepEqual(delayed.pick, ['main', main], 'startup greater than 3 minutes loses even with an optimistic pooled estimate');
+    assert.deepEqual(delayed.pick, ['trae', ASTRA], 'TRAE stays in its normal rung until the shared ten-minute threshold is exceeded');
   }
 });
 test('incomparable costs omit term for the entire cohort and sort transitively', () => {
@@ -621,7 +640,7 @@ test('adversarial policy lock precedes light conservation and ETA', () => {
   const raw = fixture([['a', 'ttadk', [KIMI]], ['b-company', 'trae', [FLASH]]]); raw.lanes[0].readyAt = NOW + 600000; raw.lanes[1].mode = 'bucket-free';
   const p = run(task('lookup', { flags: { adversarial: true } }), raw); assert.equal(p.primary.candidate.modelId, KIMI);
   const sameRung=fixture([['a','ttadk',[FLASH]],['b-company','trae',[FLASH]]]);
-  Object.assign(sameRung.lanes[1],{mode:'low-priority',progressAt:NOW,drainPerMin:5,queueState:'ready',loadPercent:70,loadSource:'model'});
+  Object.assign(sameRung.lanes[1],{mode:'low-priority',progressAt:NOW,drainPerMin:5,queueState:'ready',loadPercent:130,loadSource:'model'});
   const hot=run(task('review',{flags:{adversarial:true}}),sameRung);assert.equal(hot.primary.candidate.accountId,'a');
   sameRung.lanes[1].loadPercent=40;
   const free=run(task('review',{flags:{adversarial:true}}),sameRung);assert.equal(free.primary.candidate.accountId,'b-company');

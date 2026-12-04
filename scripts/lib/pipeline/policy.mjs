@@ -13,7 +13,9 @@ export const normalTierOverflow = task => ['normal', 'hard'].includes(task.tier)
   && !task.flags['allow-low-priority-queue'] && (!task.queueOwnerChoice || task.queueOwnerChoice.requireFloor) && !task.requirements.resetRedemption;
 export const traeStrongSince = '2026-12-01';
 export const traeStrongDecision = 'C-20261201-25';
-export const traeStrongPatienceMin = 10;
+// One user-owned boundary governs both initial TRAE lane admission and a
+// confirmed no-work handoff. Keep every consumer on this shared constant.
+export const TRAE_QUEUE_SKIP_MIN = 10;
 export const traeStrongModels = Object.freeze({
   'gpt-6.2-sol': 'gpt-6.2-sol',
   'gpt-6-astra': 'gpt-6.2-astra',
@@ -22,8 +24,6 @@ export const traeStrongFallbackModel = 'gpt-6.1-sol';
 export const traeStrongSource = (kind, model) => kind === 'trae'
   ? Object.hasOwn(traeStrongModels, model) || model === traeStrongFallbackModel
   : kind === 'ttadk' && model === traeStrongFallbackModel;
-export const traeStrongPersonalModel = attempt => attempt?.traeStrongPersonalModel
-  ?? traeStrongModels[attempt?.actual?.modelId ?? attempt?.actual?.model];
 export const traeStrongRetry = task => task.previousAttempts.find(a => a.rerouteDecision === traeStrongDecision
   && a.taskId === task.taskId && (a.role ?? 'primary') === task.role);
 export const tierApprovalRef = 'standing:normal-tier-main-2026-11-24';

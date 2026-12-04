@@ -33,17 +33,17 @@ const cli = (args, s = base) => {
 };
 const hard = ['implement-hard', '--impact', 'service'];
 let checks = 0;
-const pick = (args, s, model, account, effort) => {
+const pick = (args, s, model, account, effort, message) => {
   const o = cli(args, s);
   assert.equal(o.kind, 'launch', args.join(' '));
-  assert.equal(o.pick.model, model); assert.equal(o.pick.account, account);
+  assert.equal(o.pick.model, model, message); assert.equal(o.pick.account, account, message);
   if (effort) assert.equal(o.pick.effort, effort);
   assert.ok(o.pick.command); assert.ok(!o.plan.gates.some(g => ['astra', 'max-effort', 'personal-quota'].includes(g.kind)));
   checks++; return o;
 };
 const unavailable = (s, model, state) => {
   const l = lane(s, model);
-  if (state === 'hot') l.loadPercent.value = 60;
+  if (state === 'hot') l.loadPercent.value = 130;
   else if (state === 'unknown') {
     for (const key of ['readyAt', 'position', 'drainPerMin', 'queueState', 'progressAt', 'loadPercent', 'familyQueue']) l[key].value = null;
   } else {
@@ -66,10 +66,13 @@ try {
   assert.equal(free.plan.primary.estimate.noPrioritySpend, false);
   assert.equal(pick(hard, base, ASTRA, 'trae').plan.primary.estimate.noPrioritySpend, true);
   for (const s0 of [base, fresh]) for (const state of ['hot', 'queued', 'stalled', 'waiting', 'unknown']) {
-    const s = structuredClone(s0); unavailable(s, ASTRA, state);
-    const quotaOnly=s0===fresh&&state==='unknown';
-    pick(hard, s, quotaOnly?ASTRA:SOL, 'trae');
-    unavailable(s, SOL, 'hot'); pick(hard, s, quotaOnly?ASTRA:SOL, quotaOnly?'trae':'ttadk');
+    try {
+      const s = structuredClone(s0); unavailable(s, ASTRA, state);
+      const admitted=state==='queued'||state==='unknown'||s0===fresh&&state==='hot';
+      const message=`${s0===fresh?'high-priority':'low-priority'} ${state}`;
+      pick(hard, s, admitted?ASTRA:SOL, 'trae', undefined, message);
+      unavailable(s, SOL, 'hot'); pick(hard, s, admitted?ASTRA:SOL, admitted?'trae':'ttadk', undefined, message);
+    } catch (error) { error.message=`${s0===fresh?'high-priority':'low-priority'} ${state}: ${error.message}`; throw error; }
   }
   // Matching concrete Sol versions across accounts is unnecessary: each account
   // ranks its own newest release in the same workhorse position.
@@ -119,7 +122,7 @@ try {
     .filter(g => g.kind === 'personal-quota').map(g => ({ ...g.scope, allowPersonalWithCompany: true }));
   unknown.approvals = [{ id: 'personal-yes', userDecisionRef: 'synthetic-user-decision',
     grantedAt: now - 1000, expiresAt: now + 60000, revoked: false, scopes: unknownScopes }];
-  assert.equal(cli(approvedArgs, unknown).pick.vendor, 'claude', 'unobserved Astra retains the pre-trial approved personal fallback'); checks++;
+  assert.equal(cli(approvedArgs, unknown).pick.account, 'trae', 'unknown priority/load follows the low-priority thresholds and is not skipped without a violation'); checks++;
   for (const variant of [{ state: 'planned' }, { role: 'reviewer' }, { taskId: 'another-task' }]) {
     const prior = { id: 'ignored', taskId: 'ignored-history', role: 'primary', state: 'failed', actualStatus: 'KNOWN',
       actual: { accountId: 'trae', modelId: SOL, effort: 'xhigh' }, ...variant };
@@ -128,7 +131,7 @@ try {
     const o = routePure(task, createSnapshot(measured(base)));
     assert.equal(o.primary.candidate.modelId, ASTRA, 'records outside the actual retry floor do not displace free Astra'); checks++;
   }
-  console.log('PASS hard: free/depleted Astra, exact daily units, congestion >=60%, queue/stall/unknown, Sol TRAE/TTADK fallback, exclusions/capabilities/expiry');
+  console.log('PASS hard: priority-aware Astra admission, exact daily units, 120% load/10-minute queue/stall thresholds, Sol TRAE/TTADK fallback, exclusions/capabilities/expiry');
 
   for (const [previous, expected] of [['high', 'xhigh'], ['xhigh', 'max']]) {
     const args = [...hard, '--failures', '1', '--actual', `codex:${ASTRA}:${previous}@trae`];
@@ -157,7 +160,7 @@ try {
 
   for (const args of [['analysis'], ['implement', '--impact', 'service'], ['docs'], ['review'], ['image-read'], ['image-read', '--stakes', 'high']]) pick(args, base, SOL, 'trae');
   const quality = JSON.parse(fs.readFileSync(new URL('./fixtures/quality-first-2026-11-15.json', import.meta.url), 'utf8'));
-  for (const args of [['lookup'], ['extract'], ['draft'], ['analysis', '--background']]) pick(args, quality, 'gpt-5.6-terra', 'ttadk');
+  for (const args of [['lookup'], ['extract'], ['draft'], ['analysis', '--background']]) pick(args, quality, 'gpt-5.6-terra', 'trae');
   const mac = copy(); mac.accounts = mac.accounts.filter(a => !['trae', 'ttadk'].includes(a.kind));
   mac.lanes = mac.lanes.filter(l => mac.accounts.some(a => a.id === l.accountId));
   const personal = cli(hard, mac);

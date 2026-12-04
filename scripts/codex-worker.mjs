@@ -5,7 +5,7 @@ import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, CURSOR_EFFORTS, CURSOR_MODELS } from './lib/cursor-lane.mjs';
 import { runCursor } from './lib/cursor-worker.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
-import {modelPreference, traeStrongDecision, traeStrongPatienceMin, traeStrongSource} from './lib/pipeline/policy.mjs';
+import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // codex-worker: run and steer Codex workers through a shared Codex app-server ("hub") over WebSocket.
 //
@@ -770,7 +770,7 @@ tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
   && traeStrongSource(PROF?.kind, String(opts.model).toLowerCase())
-  && PATIENCE_MIN === traeStrongPatienceMin && !BACKGROUND;
+  && PATIENCE_MIN === TRAE_QUEUE_SKIP_MIN && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
 if (cmd === 'start') tracker?.warning();

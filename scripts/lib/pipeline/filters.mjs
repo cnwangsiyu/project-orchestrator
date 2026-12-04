@@ -4,7 +4,7 @@ import { cursorScope, CURSOR_MODELS } from '../cursor-lane.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
-  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision } from './policy.mjs';
+  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, traeStrongDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
@@ -189,6 +189,10 @@ export function pPreviousFloor(t, s, c, context = {}) {
     && c.family === 'gpt' && !['sol', 'astra'].includes(policyModel(c.modelId)))
     return deny('pPreviousFloor', 'RETRY_LIGHT_REQUIRES_SOL', 'A failed light quality rung requires the Sol retry or a stronger model.', c);
   for (const a of relevant) {
+    // A confirmed no-work ten-minute handoff is capacity evidence, not a
+    // quality attempt. Re-run the ordinary ladder with the source lane excluded.
+    if (a.rerouteDecision === traeStrongDecision && a.state === 'cancelled-no-work'
+      && a.usefulWork === false && a.cancellationEvidenceId) continue;
     // Category-qualified company recovery may step back from a personal model
     // that was merely executed/completed, while genuine quality rejection and
     // every company actual tuple still retain their established floor.

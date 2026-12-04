@@ -9,7 +9,7 @@ import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
 import { isAstra, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
-import { mandatoryClaudeReview, traeStrongPersonalModel, traeStrongRetry } from './policy.mjs';
+import { mandatoryClaudeReview } from './policy.mjs';
 
 function assess(task, snapshot, context = {}) {
   const { candidates, diagnostics } = enumerateCandidates(task, snapshot);
@@ -102,12 +102,10 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     && r.predicates.every(p => p.ok || ['ATTEMPT_RECONCILIATION_REQUIRED','PREVIOUS_ATTEMPT_UNKNOWN'].includes(p.reason?.code)));
   if (reconciliation) return makePlan('defer', task, snapshot, { ...fields, deferUntil: null, trigger: 'attempt-reconciliation',
     reason: reconciliation.predicates.find(p => p.reason?.code === 'ATTEMPT_RECONCILIATION_REQUIRED').reason });
-  const strongRetry = traeStrongRetry(task);
   if(!startable) {
     const personalRows=assessment.rows.filter(r=>!company(candidateParts(snapshot,r.candidate).account)&&!r.estimate.stalled
       && r.estimate.startDelayMin === 0 && r.predicates.filter(p => !p.ok).every(p => p.gate)
-      && (!strongRetry || r.candidate.modelId === traeStrongPersonalModel(strongRetry)
-        && snapshot.personalAccounts.includes(r.candidate.accountId)));
+      && snapshot.personalAccounts.includes(r.candidate.accountId));
     const personal=orderCandidates(task,snapshot,personalRows).winner;
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
       suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});

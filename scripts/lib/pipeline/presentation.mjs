@@ -11,7 +11,7 @@ import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
-  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, traeStrongPatienceMin, traeStrongRetry } from './policy.mjs';
+  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongRetry } from './policy.mjs';
 import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
@@ -24,6 +24,13 @@ const displayEstimate = e => e.balance && !e.balance.freeNow && !e.capacityReset
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
   ? [b.queued && 'queue observed', b.reasons.find(r => /^(recent Astra queue|family queue|daily bucket depleted)/.test(r)),
     b.load ? `${b.model} load ${b.load.percent}%` : 'no fresh model load reading'].filter(Boolean).join(', ') : null;
+const traeAdmissionText = b => {
+  const a = b?.admission;
+  if (!a) return null;
+  const load = a.loadPercent === null ? 'unknown' : `${a.loadPercent}%`;
+  const queue = a.observedStall ? 'observed stall' : a.queueEstimateMin === null ? 'unknown' : `${Math.round(a.queueEstimateMin * 10) / 10} min`;
+  return `TRAE ${b.model} admission: high-priority ${a.highPriority ? 'yes' : 'no'}; load ${load}; queue estimate ${queue}; threshold ${a.threshold}; ${a.allowed ? 'eligible' : 'skipped'}.`;
+};
 const startText = e => {
   const reason = traeWaitReason(e);
   return reason ? `${laneStartText(e)} — ${reason}` : laneStartText(e);
@@ -41,17 +48,17 @@ export function presentRoute(plan, view, context) {
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
-  const strongFallback = plan.kind === 'launch' && plan.trace?.comparator?.traeStrongFallback;
-  const ownerQueue = !strongFallback && snapshot.personalFallback?.enabled;
-  if (strongFallback) {
+  const strongDeadline = plan.kind === 'launch' && plan.trace?.comparator?.traeStrongDeadline;
+  const ownerQueue = !strongDeadline && snapshot.personalFallback?.enabled;
+  if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
-    why.push(`${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); reroute to ${strongFallback.accountId} if not started in ${traeStrongPatienceMin} min`);
+    why.push(`${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); if it has not started in ${TRAE_QUEUE_SKIP_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
   }
   const strongRetry = plan.kind === 'launch' && traeStrongRetry(t);
   if (strongRetry) {
     const source = snapshot.accounts.find(a => a.id === strongRetry.actual?.accountId)?.kind.toUpperCase() ?? strongRetry.actual?.accountId;
-    why.push(`${source} did not start within ${traeStrongPatienceMin} min; personal fallback under user decision ${traeStrongDecision}.`);
+    why.push(`${source} did not start within ${TRAE_QUEUE_SKIP_MIN} min; next lane ${c.accountId}/${c.modelId} selected by the normal route order under user decision ${traeStrongDecision}.`);
   }
   if(ownerQueue) {
     const i=notes.findIndex(line=>line.startsWith('Queue patience:'));
@@ -120,13 +127,11 @@ export function presentRoute(plan, view, context) {
   const walked = chosenBalance ? balanceCandidates.slice(0,balanceCandidates.findIndex(b=>b.model===c.modelId)+1) : balanceCandidates;
   const balance = balanceCandidates.length ? {...(chosenBalance ?? {}),selected:!!(chosenBalance?.freeNow||chosenBalance?.eligible),candidates:walked} : null;
   if(seat?.estimate.expiryOpportunity) { const hint=candidateParts(snapshot,c).account.kind==='ttadk'?'TTADK quota expiring unused: good time for existing qualified work':`TRAE ${c.modelId} priority bucket expiring unused at ${new Date(seat.estimate.expiryEvidence.resetsAt).toISOString()}; quality order preserved`; why.push(hint);quota.push(hint); }
-  if(chosenBalance?.freeNow) why.push(chosenBalance.astraUnitsEvidence
-    ? `TRAE lane free; Astra load not published; units ${chosenBalance.astraUnitsEvidence.used}/${chosenBalance.astraUnitsEvidence.limit} used; no queue observed; no recent Astra stall; TRAE hub healthy.`
-    : `TRAE lane free; ${c.modelId} load ${chosenBalance.load.percent}%; no queue or stall observed.`);
-  else if(chosenBalance) why.push(`TRAE ${c.modelId}: bounded fallback; immediate uncongested capacity is unmeasured.`);
+  if(chosenBalance) why.push(traeAdmissionText(chosenBalance));
   if(c && candidateParts(snapshot,c).account.kind==='ttadk' && balanceCandidates.length) {
     const relevant=balanceCandidates.find(b=>policyModel(b.model)===policyModel(c.modelId));
-    why.push(relevant?`stays on TTADK: ${relevant.model}: ${relevant.queued?'queue observed':relevant.congestion==='high'?'model congested':!relevant.freeNow?'no demonstrated immediate uncongested TRAE lane':'TRAE lane demoted by transport failures or required capability'}`:`stays on TTADK: ${c.modelId} has no qualified same-class TRAE lane for the required capability/catalog.`);
+    if (relevant) why.push(traeAdmissionText(relevant));
+    why.push(relevant?`stays on TTADK: ${relevant.model}: ${!relevant.admission?.allowed?'TRAE threshold not met':'TRAE lane demoted by normal route order, transport evidence, or required capability'}`:`stays on TTADK: ${c.modelId} has no qualified same-class TRAE lane for the required capability/catalog.`);
   }
   if(f.dry) notes.push(`--dry: preview only — no route decision is recorded, so do not launch from this output; run again without --dry. State is read as a real route would read it. Cache age: ${context.cacheAgeMs===null||context.cacheAgeMs===undefined?'UNKNOWN':`${Math.round(context.cacheAgeMs/1000)} seconds`}.`);
   if(context.refreshRequired) notes.push('--fresh: account status refreshed through authenticated read-only interfaces.');
@@ -168,21 +173,19 @@ export function presentRoute(plan, view, context) {
         unknown:estimate.confidence==='UNKNOWN', lane:{position:known(lane.position),drainPerMin:known(lane.drainPerMin)} };
     });
   const chosenEstimate = seat && displayEstimate(seat.estimate);
-  const low = !!strongFallback || c && company(candidateParts(snapshot,c).account) && seat.estimate.patienceMin!==null;
-  let patience = strongFallback ? traeStrongPatienceMin : low ? seat.estimate.patienceMin ?? 30 : null;
+  const low = !!strongDeadline || c && company(candidateParts(snapshot,c).account) && seat.estimate.patienceMin!==null;
+  let patience = strongDeadline ? TRAE_QUEUE_SKIP_MIN : low ? seat.estimate.patienceMin ?? 30 : null;
   const altRows = estimatedRows.filter((r)=>r.candidate.accountId!==c?.accountId || r.candidate.modelId!==c?.modelId)
     .filter((r)=>company(candidateParts(snapshot,r.candidate).account) && r.predicates.every((p)=>p.ok || p.reason?.code==='PROVIDER_QUOTA_DENIED'));
-  const alternative = strongFallback
-    ? estimatedRows.find(row => row.candidate.id === strongFallback.id)
-    : altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
+  const alternative = altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
     || (a.estimate.completionMin??Infinity)-(b.estimate.completionMin??Infinity))[0];
-  if(!strongFallback&&low&&alternative?.estimate.startDelayMin>0) patience=Math.min(patience,alternative.estimate.startDelayMin*.25);
+  if(!strongDeadline&&low&&alternative?.estimate.startDelayMin>0) patience=Math.min(patience,alternative.estimate.startDelayMin*.25);
   const altArgs = [...routeArgs];
   for(const key of ['--fresh','--exclude-lane']) { const i=altArgs.indexOf(key); if(i>=0) altArgs.splice(i,key==='--fresh'?1:2); }
   if(c) altArgs.push('--exclude-lane',[f['exclude-lane'],`${c.accountId}:${c.modelId}`].filter(Boolean).join(','));
   const queueAlternative = low ? { model:alternative?.candidate.modelId??null,account:alternative?.candidate.accountId??null,
     basis:alternative?.estimate.basis??null,startDelayMin:alternative?.estimate.startDelayMin??null,routeArgs:altArgs,
-    ...(strongFallback ? { decision: traeStrongDecision } : {}) } : null;
+    ...(strongDeadline ? { decision: traeStrongDecision } : {}) } : null;
   const listedCandidates = [c, ...(plan.reviewers ?? []).map(row => row.candidate),
     ...(plan.reviewerProposals ?? []).map(row => row.candidate), ...(plan.suggestions ?? []),
     ...(plan.gatedAlternatives ?? []).map(row => row.candidate), ...(low ? [alternative?.candidate] : [])];
@@ -201,7 +204,7 @@ export function presentRoute(plan, view, context) {
     const outputBase=`${outputDir}/codex${suffix}`;
     const paths=context.launchPaths?.[s.role]??{brief:`${taskDir}/brief.md`,out:`${outputBase}-last.md`,log:`${outputBase}.jsonl`};
     const seatLow=company(a)&&s.estimate.patienceMin!==null;
-    const seatPatience=primary && strongFallback ? patience : seatLow ? s.estimate.patienceMin??30 : null;
+    const seatPatience=primary && strongDeadline ? patience : seatLow ? s.estimate.patienceMin??30 : null;
     const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:launchSandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
@@ -235,7 +238,7 @@ export function presentRoute(plan, view, context) {
     if(task.needsRes) args.push('--needs-res', '--task-dir', taskDir);
     if(task.flags.network) args.push('--network',task.flags.network);
     if(seatPatience!==null) args.push('--queue-patience-min',String(seatPatience),'--alt',primary?queueAlt:'Return this result to the owner and replan the required reviewer set, preserving artifact and family independence.',...(primary?['--queue-alternative',JSON.stringify(queueAlternative)]:[]));
-    if(primary&&!strongFallback&&queueAlternative?.startDelayMin!==null && queueAlternative?.startDelayMin!==undefined) args.push('--queue-alt-start-min',String(queueAlternative.startDelayMin));
+    if(primary&&!strongDeadline&&queueAlternative?.startDelayMin!==null && queueAlternative?.startDelayMin!==undefined) args.push('--queue-alt-start-min',String(queueAlternative.startDelayMin));
     if(task.category==='computer-use') args.push('--computer-use-apps',task.allowedApps.join(','));
     if(['browser','ui-browser'].includes(task.category)) args.push('--browser-origins',task.allowedOrigins.join(','));
     if(task.flags['no-browser-preflight']) args.push('--no-browser-preflight');
@@ -404,7 +407,7 @@ export function presentRoute(plan, view, context) {
     background:t.background,tier:t.tier,kind:plan.kind,blocked,executable:plan.kind==='launch',routeId:plan.routeId,planHash:plan.planHash,
     deferred:plan.kind==='defer'?plan.reason.text:(!pick&&blocked?plan.reasons.map((r)=>r.text).join('; '):null),
     deferUntil:plan.deferUntil??null,deferReason:plan.reason?.text??null,deferRunnerUp:plan.runnerUp?{model:plan.runnerUp.modelId,account:plan.runnerUp.accountId}:null,
-    eta,queuePatienceMin:patience,queueMode:strongFallback?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
+    eta,queuePatienceMin:patience,queueMode:strongDeadline?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
     queueAlt,queueAlternative,pick,queueFallbackPolicy:snapshot.personalFallback?.enabled?snapshot.personalFallback:null,secondOpinion:plan.reviewers[0]?launch(plan.reviewers[0],plan.kind==='launch'):plan.reviewerProposals?.[0]?launch(plan.reviewerProposals[0],false):null,
     needsUserOK:[...new Set(needsUserOK)],tellUser:[...new Set(tellUser)],why,shortWhy,notes,shortNotes,fixedNotes,workerRulesVersion:sourceDigest.version,
     redeemFirst:card ? { ...card, account:c.accountId, approvalRef:redemption.approvalRef ?? null, message:redemption.reason.text } : null,balance,quota,quotaSummary,plan };

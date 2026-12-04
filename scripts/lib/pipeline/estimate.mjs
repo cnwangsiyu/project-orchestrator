@@ -2,9 +2,35 @@ import { lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
 import { workMinutes, requestsFor, laneEta, ttadkEta, patienceMinutes, ETA } from '../eta.mjs';
 import { known, freeze, reason } from './common.mjs';
 import { company, policyModel, isAstra } from './common.mjs';
-import { modelPreference } from './policy.mjs';
+import { modelPreference, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { candidateParts } from './candidates.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
+
+export const TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT = 120;
+
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+const availablePriorityQuota = (mode, usage, now) => mode === 'priority' && !!usage
+  && usage.resetsAt > now && usage.limit > 0 && usage.used < usage.limit
+  && usage.depleted !== true && (usage.remaining == null || usage.remaining > 0);
+
+// Unknown priority evidence deliberately takes the low-priority branch. Missing
+// load or queue estimates do not prove a threshold violation; observed stalls do.
+export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimateMin, observedStall = false, capacityReset = false }) {
+  const highPriority = availablePriorityQuota(mode, usage, now);
+  const loadExceeded = !highPriority && finite(loadPercent) && loadPercent > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
+  const queueExceeded = finite(queueEstimateMin) && queueEstimateMin > TRAE_QUEUE_SKIP_MIN;
+  return {
+    allowed: !capacityReset && !observedStall && !loadExceeded && !queueExceeded,
+    highPriority, loadExceeded, queueExceeded, observedStall,
+    loadPercent: finite(loadPercent) ? loadPercent : null,
+    queueEstimateMin: finite(queueEstimateMin) ? queueEstimateMin : null,
+    queueThresholdMin: TRAE_QUEUE_SKIP_MIN,
+    loadThresholdPercent: highPriority ? null : TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT,
+    threshold: highPriority
+      ? `high-priority: ignore load; skip above ${TRAE_QUEUE_SKIP_MIN} min queue or on observed stall`
+      : `low-priority/unknown: skip above ${TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT}% load, above ${TRAE_QUEUE_SKIP_MIN} min queue, or on observed stall`,
+  };
+}
 
 export const laneTransportDemoted = (snapshot, candidate) =>
   transportLaneFailures(snapshot.transportFailures, candidate.accountId, candidate.modelId, snapshot.decisionAt) >= 2;
@@ -19,7 +45,7 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
   return company(account) && !account.fallbackUnavailable && !laneTransportDemoted(snapshot, candidate)
     && !estimate.stalled && !estimate.capacityReset && Number.isFinite(estimate.startDelayMin)
     && estimate.startDelayMin <= (snapshot.personalFallback?.queueWaitMinutes ?? 5)
-    && (account.kind !== 'trae' || estimate.balance?.freeNow || estimate.basis === 'queue');
+    && (account.kind !== 'trae' || estimate.balance?.admission?.allowed === true);
 }
 
 export function estimateCandidate(task, snapshot, candidate, { capacityReset = false } = {}) {
@@ -36,10 +62,14 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const ready = known(l.readyAt), position = known(l.position), drainPerMin = known(l.drainPerMin);
   const progressing = known(l.progressAt) !== null, directReady=position===0&&known(l.queueState)==='ready',directClear=progressing||directReady;
   // Direct progress wins over coarse congested-sibling/account load evidence.
-  const load = l.loadSource === 'model' ? known(l.loadPercent) : null, congested = (load !== null && load >= 60)
-    || (position !== null && position > 300);
+  const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
   const dq=known(a.quota.find(q=>q.bucketId===candidate.modelId)?.usage), fq=known(l.familyQueue);
-  const familyCongested=!directClear&&(fq?.position>300||(fq?.high?.position>300&&fq.high.t<=now&&now-fq.high.t<=1800000));
+  const highPriority = availablePriorityQuota(l.mode, dq, now);
+  const congested = !highPriority && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
+  const familyPosition = finite(fq?.position) ? fq.position : finite(fq?.high?.position) && fq.high.t <= now && now - fq.high.t <= 1800000 ? fq.high.position : null;
+  const familyDrain = finite(fq?.drainPerMin) ? fq.drainPerMin : null;
+  const familyQueueWait = familyPosition > 0 && familyDrain > 0 ? familyPosition / familyDrain : null;
+  const familyStalled = !directClear && familyPosition > 0 && familyDrain === 0;
   const queued=position>0||['queued','waiting'].includes(known(l.queueState))
     ||!directClear&&(fq?.position>0||['queued','waiting'].includes(fq?.state));
   const recentAstraQueue=a.kind==='trae'&&isAstra(candidate.modelId)&&known(l.recentQueue)?.blocked===true;
@@ -50,7 +80,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     &&(l.hubHealthy?known(l.hubHealthy)===true:known(a.health)===true)
     &&dq&&dq.resetsAt>now&&dq.used<dq.limit&&dq.depleted!==true
     &&(dq.remaining==null||typeof dq.remaining==='number'&&dq.remaining>0)
-    &&!queued&&!familyCongested&&!recentAstraQueue);
+    &&!queued&&!familyStalled&&!recentAstraQueue);
   const resetAt = known(a.denialResetAt);
   let raw = capacityReset ? ttadkEta({ account: { usable: false, quotaOut: { resetsAt: resetAt } }, now, workMin })
     : laneEta({ workMin, requests, position, drainPerMin, state: known(l.queueState), bucketDepleted: l.mode === 'low-priority'&&!astraNoLoad, congested, progressing,
@@ -66,6 +96,11 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     raw = {...raw,unknown:true,basis:'unknown'};
   }
   const stalled = raw?.stalled === true;
+  const directQueueWait = finite(raw?.startDelayMin) ? raw.startDelayMin : queued ? null : 0;
+  const queueWaits = [directQueueWait, familyQueueWait].filter(finite);
+  const queueEstimateMin = queueWaits.length ? Math.max(...queueWaits) : null;
+  const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:l.mode, usage:dq, now, loadPercent:load,
+    queueEstimateMin, observedStall:stalled || familyStalled || recentAstraQueue, capacityReset }) : null;
   const unknown = !stalled && (!raw || raw.unknown);
   const uncertainty = [];
   if (stalled) uncertainty.push(reason('estimate', 'ETA_STALLED', 'Fresh queue telemetry reports zero drain or waiting without progress; no finite start/completion estimate.', [candidate.id]));
@@ -88,25 +123,35 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const ttShare=tq&&tq.resetsAt>now?(tq.limit-tq.used)/tq.limit:null;
   const lowTask=task.tier==='light'||task.stakes==='low'||task.impact==='throwaway';
   const reserveOK=l.mode==='bucket-free'||l.mode==='priority'&&remainingShare>=.15;
-  const congestionOK=!stalled&&!congested&&!familyCongested&&!recentAstraQueue&&(load!==null||lowTask||astraNoLoad);
+  const congestionOK=admission?.allowed ?? (!stalled&&!congested);
   const projectedOut=!!(tq&&tb&&tb.resetsAt===tq.resetsAt&&tb.projectedAtReset>=tq.limit);
   const expiresSoon=remainingShare!==null&&ttShare!==null&&dq.resetsAt-now<6*3600000&&remainingShare>ttShare;
   const triggers=[lowTask&&'low-priority task',projectedOut&&'TTADK projected to run out',expiresSoon&&'TRAE daily quota expires soon'].filter(Boolean);
   const traeExpiry=a.kind==='trae'&&l.mode==='priority'&&dq&&dq.limit>0&&dq.used<dq.limit&&dq.resetsAt>now&&dq.resetsAt-now<6*3600000;
   const expiryOpportunity=a.kind==='ttadk'?ttExpiryOpportunity:a.kind==='trae'?!!traeExpiry:null;
   const expiryEvidence=expiryOpportunity?{modelId:candidate.modelId,bucketId:a.kind==='ttadk'?'ttadk-daily':candidate.modelId,unit:a.kind==='ttadk'?'tokens':'model-bucket',resetsAt:(a.kind==='ttadk'?q:dq).resetsAt,used:(a.kind==='ttadk'?q:dq).used,limit:(a.kind==='ttadk'?q:dq).limit}:null;
-  const freeNow=!capacityReset&&!stalled&&!familyCongested&&!recentAstraQueue&&!raw?.unknown&&raw?.startDelayMin===0
-    &&(load!==null&&load<60||astraNoLoad)&&!queued;
+  // Compatibility name retained for serialized route evidence. It now means the
+  // lane passes the user-owned TRAE admission threshold, not "load below 60%".
+  const freeNow=admission?.allowed === true;
   const balance=a.kind==='trae'?{model:candidate.modelId,family:candidate.family,bucketFree:l.mode==='bucket-free',reserveOK,remainingShare,ttadkRemainingShare:ttShare,
-    load:load===null?null:{percent:load,source:l.loadSource},queue:fq,queued,freeNow,
+    load:load===null?null:{percent:load,source:l.loadSource},queue:fq,queued,freeNow,admission,
     astraUnitsEvidence:astraNoLoad?{used:dq.used,limit:dq.limit}:null,
-    congestion:congested||familyCongested?'high':load!==null||astraNoLoad?'low':'unknown',congestionOK,
+    congestion:admission && !admission.allowed?'high':load!==null||astraNoLoad||queueEstimateMin!==null?'low':'unknown',congestionOK,
     burn:tb?{...tb,beforeReset:projectedOut}:null,
     projectedOut,expiresSoon,triggers,eligible:reserveOK&&congestionOK&&triggers.length>0,reasons:[!reserveOK&&(l.mode==='low-priority'?'daily bucket depleted':'daily quota unknown (missing, stale or expired) or below 15% reserve'),
-      stalled&&'lane stalled in fresh telemetry',queued&&'queue observed',recentAstraQueue&&'recent Astra queue or stall observed',familyCongested&&'family queue above 300',load>=60&&`${candidate.modelId} load ${load}% is at least 60`,!congestionOK&&load===null&&`${candidate.modelId} has no fresh model load reading`,!triggers.length&&'no balancing trigger'].filter(Boolean)}:null;
+      !highPriority&&'high-priority quota unavailable or unknown; low-priority thresholds apply',
+      (stalled||familyStalled)&&'lane stalled in fresh telemetry',queued&&'queue observed',recentAstraQueue&&'recent Astra queue or stall observed',
+      admission?.queueExceeded&&`queue estimate ${Math.round(queueEstimateMin * 10) / 10} min exceeds ${TRAE_QUEUE_SKIP_MIN} min`,
+      admission?.loadExceeded&&`${candidate.modelId} load ${load}% exceeds low-priority threshold ${TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT}%`,
+      !triggers.length&&'no balancing trigger'].filter(Boolean)}:null;
   return freeze({ candidateId: candidate.id, startDelayMin: unknown ? null : raw.startDelayMin,
     completionMin: stalled ? null : raw?.completionMin ?? workMin, stalled, basis: raw?.basis ?? 'unknown', confidence: stalled ? 'STALLED' : unknown ? 'UNKNOWN'
       : rows === exact ? 'measured' : 'fallback',
+    // Admission under the ten-minute rule keeps the lane in its normal route
+    // rung; ETA output still reports the real measured/estimated queue wait.
+    routingStartDelayMin: admission?.allowed ? 0 : unknown ? null : raw?.startDelayMin,
+    routingCompletionMin: admission?.allowed && finite(raw?.completionMin)
+      ? raw.completionMin - (finite(raw.startDelayMin) ? raw.startDelayMin : 0) : stalled ? null : raw?.completionMin ?? workMin,
     workMin, workBasis, requests, sampleIds: rows.length >= ETA.historyMin ? rows.map((r) => r.attemptId) : [], costs, noPrioritySpend, expiryOpportunity,expiryEvidence,
     uncertainty, patienceMin: a.company&&(unknown||raw?.basis==='queue'||raw?.startDelayMin>0||l.mode==='low-priority') ? patienceMinutes({ now, nextAvailableAt:nextReset }) : null,
     inputAges: { readyAt: l.readyAt.ageMs, position: l.position.ageMs, drainPerMin: l.drainPerMin.ageMs, progressAt: l.progressAt.ageMs, loadPercent: l.loadPercent.ageMs },

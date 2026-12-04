@@ -155,7 +155,7 @@ workers, long unattended runs) at `medium` effort, set in each session's respawn
 
 ## Load balancing between company accounts
 
-> **changed 2026-11-15:** The transfer triggers, reserve and family queue rules below are historical. The current pipeline walks quality order across both company accounts, prefers an observed free TRAE model at load <60% with no queue/stall, and retains the TTADK expiry exception. Cached unknowns have bounded estimates; stalled lanes defer. Company max is ungated. Bucket amounts, reset observations and measurements below remain dated evidence.
+> **changed 2026-12-03:** The transfer triggers, reserve and family queue rules below are historical. The current pipeline walks quality order across both company accounts and applies priority-aware TRAE admission per model: known high-priority quota ignores load and skips only above a 10-minute queue or on stall; low or unknown priority skips only above 120% load, above a 10-minute queue or on stall. Unknown priority uses the low-priority rule. A confirmed 10-minute no-work handoff excludes the lane and reruns the normal ladder. The TTADK expiry exception remains. Bucket amounts, reset observations and measurements below remain dated evidence.
 
 TTADK is the default; eligible work can also use TRAE before TTADK runs out (user-approved 2026-11-13).
 TTADK has about **500M tokens/day**, shared by its models, resetting at **16:00 UTC**. TRAE has independent daily

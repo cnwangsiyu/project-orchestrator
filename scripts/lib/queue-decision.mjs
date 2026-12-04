@@ -148,8 +148,9 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
   for (const {strict,c,route,r,belowTier} of groups.values()) {
     const {account,lane}=candidateParts(context.snapshot,c), budget=known(account.budget);
     const daily=account.quota?.find(q=>q.bucketId===c.modelId), usage=known(daily?.usage);
+    const admission=r.estimate.balance?.admission;
     const quotaNote=account.kind==='trae'
-      ? `${lane.mode}; load ${known(lane.loadPercent)??'?'}%; high-priority quota ${usage?`${usage.used}/${usage.limit}`:lane.mode==='priority'?'available':'unknown/depleted'}`
+      ? `${lane.mode}; high-priority ${admission?.highPriority?'yes':'no'}; load ${admission?.loadPercent??'unknown'}${admission?.loadPercent==null?'':'%'}; queue estimate ${admission?.observedStall?'observed stall':admission?.queueEstimateMin==null?'unknown':`${Math.round(admission.queueEstimateMin*10)/10} min`}; threshold ${admission?.threshold??'unknown'}; quota ${usage?`${usage.used}/${usage.limit}`:'unknown/depleted'}`
       : company(account)?`company quota ${account.fallbackUnavailable?'exhausted/restricted':'available'}`
       : `${route.pick?.approvalRef??'scoped personal approval required'}; personal quota cost; reset deadline ${budget?.deadline??'?'}h`;
     const faster = Number.isFinite(sourceWork) && (queueDelay !== null
@@ -158,7 +159,7 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
     const automaticEligible = strict && company(account) && route.pick?.workerArgs && !route.signing
       && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
       && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
-      && (account.kind !== 'trae' || r.estimate.balance?.freeNow || ['queue','observed-start'].includes(r.estimate.basis))
+      && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)
       && faster;
     if (strict) {
       const eligible = {...r,ok:true};
