@@ -88,7 +88,7 @@ try {
   assert.equal(r.kind,'defer');assert.equal(r.deferUntil,now+40*min,'without a qualified ready lane, wait for the company reset');
   r=route({daily:{},lanes:{[ASTRA]:stuck},args:['debug','--failures','1','--actual',`codex:${ASTRA}:high@trae`]});
   assert.equal(r.kind,'defer');assert.equal(r.plan.reason.code,'ETA_STALLED');assert.equal(r.pick,null,'no downgrade or optimistic launch when the only floor-safe lane is stalled');
-  r=route({lanes:{[ASTRA]:{...stuck,t:now-31*min}}});
+  r=route({lanes:{[ASTRA]:{...stuck,t:now-31*min,lowQueue:{...stuck.lowQueue,t:now-31*min}}}});
   const expired=r.eta.find(x=>x.model===ASTRA&&x.account==='trae');
   assert.equal(expired.confidence,'UNKNOWN');assert.equal(expired.stalled,false,'stale stuck telemetry is unknown');
   r=route({daily:{[SOL]:bucket(),[ASTRA]:{...bucket(),resetsAt:now-1}},

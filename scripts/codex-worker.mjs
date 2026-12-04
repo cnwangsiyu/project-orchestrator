@@ -77,7 +77,7 @@ import { isPolicyBlock, policyBlockRecord, appendPolicyBlock, policyBlockAction 
 import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
-import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
+import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
   queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueChoiceSafety } from './lib/queue-decision.mjs';
 import { queuePolicy } from './lib/queue-stall-watch.mjs';
@@ -770,7 +770,7 @@ if (!Number.isInteger(REROUTE_DEPTH) || REROUTE_DEPTH < 0) die('--auto-reroute-d
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
-  && traeStrongSource(PROF?.kind, String(opts.model).toLowerCase())
+  && (traeStrongSource(PROF?.kind, String(opts.model).toLowerCase()) || REROUTE_DEPTH > 0 && ['trae','ttadk'].includes(PROF?.kind))
   && PATIENCE_MIN === TRAE_QUEUE_SKIP_MIN && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
@@ -1645,7 +1645,7 @@ ws.onmessage = (ev) => {
   if (done) return; // During cancellation only the interrupt RPC reply is still relevant.
   appendWorkerLog(line + '\n');
   if (m.id !== undefined && m.method) {
-    if (activeTurn && m.method.startsWith('item/') && (m.params?.threadId === activeTurn.threadId || m.params?.turnId === activeTurn.turnId)) {
+    if (activeTurn && notificationHasWork(m) && (m.params?.threadId === activeTurn.threadId || m.params?.turnId === activeTurn.turnId)) {
       markWorkStarted();
       for (const h of handlers) h(m);
     }
@@ -1654,8 +1654,7 @@ ws.onmessage = (ev) => {
       : { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `${m.method} is not supported by codex-worker` } });
     return;
   }
-  if (!activeTurn && attemptThreadId && m.params?.threadId === attemptThreadId && m.method?.startsWith('item/')
-    && m.params.item?.type !== 'userMessage') markWorkStarted();
+  if (!activeTurn && attemptThreadId && m.params?.threadId === attemptThreadId && notificationHasWork(m)) markWorkStarted();
   if (!activeTurn && ['start', 'turn', 'wait'].includes(cmd)
     && m.params?.threadId === (attemptThreadId ?? opts.thread) && earlyNotifications.length < 1000) earlyNotifications.push(m);
   for (const h of handlers) h(m);
@@ -2152,9 +2151,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     } catch { }
     return noteAt;
   };
-  const clearQueueEpisode = (t = Date.now(), toolActivity = false) => {
+  const clearQueueEpisode = (t = Date.now(), toolActivity = false, actualWork = true) => {
     const wasQueued = queueSince != null;
-    markWorkStarted();
+    if (actualWork) markWorkStarted();
     workSegmentSince = wasQueued && currentQueue()?.state!=='tool-active' ? t : workSegmentSince ?? workStartedAt ?? t;
     if(wasQueued){runningSince=t;completedItems=0;}
     // Tool work pauses this episode. Require a new waiting notification after
@@ -2162,9 +2161,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const paused=toolActivity&&wasQueued&&noticePolicyAtFollow;
     if (!paused) {
       queueSince = observedQueueSince = queuePosition = lastPrintedQueue = lastAdvanceAt = null;
+      if (STRONG_QUEUE && !workStarted) queueSince = submittedAt ?? t;
       patienceSamples = [];
     }
-    if (PROF?.home) saveQueue(PROF.home,threadId,{state:paused?'tool-active':'ready',turnId,since:observedQueueSince,workStarted:true,
+    if (PROF?.home) saveQueue(PROF.home,threadId,{state:paused?'tool-active':'ready',turnId,since:observedQueueSince,workStarted,
       workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,workSegmentSince,runningTools:runningTools.size,lastActivityAt,lastAdvanceAt,at:t});
     if (!paused) settleQueueChoice(ownerRow,'ended');
   };
@@ -2276,36 +2276,43 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const drain = spanMin >= 2 && last.pos < first.pos ? (first.pos - last.pos) / spanMin : null;
     const predicted = drain > 0 && pos != null && pos > 0 ? pos / drain : null;
     const waitedMin = Math.max(0, (t - queueSince) / 60000);
-    const policy = STRONG_QUEUE ? null : queuePolicy(t);
+    const policy = queuePolicy(t);
     if(policy?.enabled) {
       const queue=currentQueue();
-      if (!ownerRow.owner || noticeCheck || runningTools.size || !queueWaiting(queue) || !sameQueueEpisode(queue,ownerRow,queueSince)) return false;
-      const candidate={...queue,workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,
-        drainPerMin:spanMin>=2?Math.max(0,(first.pos-last.pos)/spanMin):null};
-      if (queueBusy(candidate,t,recentNoteAt())) return false;
-      const decision=readQueueDecision(ownerRow);
-      if (decision?.since===queueSince && decision.choice) {
-        const choice=claimQueueChoice(ownerRow,{policy,since:queueSince,now:t});if(choice)void chooseQueued(choice);
-        return false;
+      if (!ownerRow.owner || noticeCheck || runningTools.size || !queueWaiting(queue) || !sameQueueEpisode(queue,ownerRow,observedQueueSince ?? queueSince)) {
+        if (!STRONG_QUEUE) return false;
+      } else {
+        const candidate={...queue,workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,
+          drainPerMin:spanMin>=2?Math.max(0,(first.pos-last.pos)/spanMin):null};
+        if (queueBusy(candidate,t,recentNoteAt())) return false;
+        const decision=readQueueDecision(ownerRow);
+        if (decision?.since===queue.since && decision.status === 'waiting' && decision.explicitWait?.until > t) return false;
+        if (decision?.since===queue.since && decision.choice) {
+          const choice=claimQueueChoice(ownerRow,{policy,since:queue.since,now:t});if(choice)void chooseQueued(choice);
+          return false;
+        }
+        if(queueNoticeDue(ownerRow,candidate,t,policy)) {
+          noticeCheck=true;
+          const revision=itemRevision, since=queueSince, episodeSince=queue.since;
+          void call('thread/read',{threadId,includeTurns:true},{audit:false,timeoutMs:3000}).then(response=>{
+            const turn=response.thread?.turns?.find(turn=>turn.id===turnId);
+            const now=Date.now();
+            const validate=()=>{
+              const latest=currentQueue();
+              return !done&&!handingOff&&!reporting&&itemRevision===revision&&queueSince===since
+                && sameQueueEpisode(latest,ownerRow,episodeSince)&&queueWaiting(latest)&&!queueBusy(latest,Date.now(),recentNoteAt())
+                && !queueChoiceSafety(turn,latest,{runningTools:runningTools.size,reporting,workStarted});
+            };
+            if (!validate()) return;
+            const event=notifyQueueOwner(ownerRow,{...currentQueue(),drainPerMin:candidate.drainPerMin},ownerLaunch,{now,policy,validate});
+            if(event&&event.wake)console.log(event.summary);
+            if (!STRONG_QUEUE) {
+              const automatic=claimQueueChoice(ownerRow,{policy,since:episodeSince,now});if(automatic)void chooseQueued(automatic);
+            }
+          }).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});
+        }
       }
-      if(!queueNoticeDue(ownerRow,candidate,t,policy)) return false;
-      noticeCheck=true;
-      const revision=itemRevision, since=queueSince;
-      void call('thread/read',{threadId,includeTurns:true},{audit:false,timeoutMs:3000}).then(response=>{
-        const turn=response.thread?.turns?.find(turn=>turn.id===turnId);
-        const now=Date.now();
-        const validate=()=>{
-          const latest=currentQueue();
-          return !done&&!handingOff&&!reporting&&itemRevision===revision&&queueSince===since
-            && sameQueueEpisode(latest,ownerRow,since)&&queueWaiting(latest)&&!queueBusy(latest,Date.now(),recentNoteAt())
-            && !queueChoiceSafety(turn,latest,{runningTools:runningTools.size,reporting,workStarted});
-        };
-        if (!validate()) return;
-        const event=notifyQueueOwner(ownerRow,{...currentQueue(),drainPerMin:candidate.drainPerMin},ownerLaunch,{now,policy,validate});
-        if(event&&event.wake)console.log(event.summary);
-        const automatic=claimQueueChoice(ownerRow,{policy,since,now});if(automatic)void chooseQueued(automatic);
-      }).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});
-      return false;
+      if (!STRONG_QUEUE) return false;
     }
     if(workStarted||BACKGROUND||PATIENCE_MIN==null)return false;
     const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
@@ -2389,7 +2396,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (observedQueueSince!=null) lastAdvanceAt??=observedQueueSince;
     if (state==='ready') {
       if (queueSince) console.log(`queue cleared after ${Math.max(1, Math.round((t - queueSince) / 60000))}m`);
-      clearQueueEpisode(t,!!runningTools.size || currentQueue()?.state==='tool-active');
+      clearQueueEpisode(t,!!runningTools.size || currentQueue()?.state==='tool-active',false);
       recordQueue?.(p,t);
       return;
     }
@@ -2453,14 +2460,14 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (m.method === 'thread/tokenUsage/updated') streamCompletion.usage = p.tokenUsage;
     observeModel(modelObservation(m, threadId, turnId), threadId, turnId);
     if ((p.threadId === threadId || p.turnId === turnId) &&
-      ((m.method.startsWith('item/') && p.item?.type !== 'userMessage')
+      (notificationHasWork(m)
         || (m.method === 'thread/tokenUsage/updated' && p.tokenUsage?.total?.outputTokens > 0))) markWorkStarted();
-    if (!startObserved && p.turnId === turnId && m.method.startsWith('item/') && p.item?.type && p.item.type !== 'userMessage') {
+    if (!startObserved && p.turnId === turnId && notificationHasWork(m)) {
       recordQueue?.({ state:'ready', firstWork:true });
       startObserved = true;
     }
     if (!reporting && (p.threadId === threadId || p.turnId === turnId)
-      && m.method.startsWith('item/') && p.item?.type !== 'userMessage') {
+      && notificationHasWork(m)) {
       lastActivityAt=Date.now();itemRevision++;
       clearQueueEpisode(lastActivityAt,isToolItem(p.item) || !!runningTools.size || !!m.id);
     }

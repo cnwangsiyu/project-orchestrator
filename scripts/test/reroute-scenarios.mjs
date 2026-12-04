@@ -229,6 +229,36 @@ try {
   const companyNextHop = companyNext.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([companyNextHop.from.account, companyNextHop.to.account, companyNextHop.to.model],
     ['trae', companyNextOptions.ttName, SOL], 'a confirmed no-work lane advances to the next company candidate');
+  const secondQueue = run('strong-second-company-deadline', {
+    queueAgeMin:10,samples:[[0,780],[10*min,780]],queueAccounts:[companyNextOptions.ttName],
+    readyOnHop:true,metadataOnHop:true,
+  },[],companyNextOptions);
+  assert.equal(secondQueue.status,0,secondQueue.stderr+secondQueue.stdout);
+  const secondHops=secondQueue.rows.filter(row=>row.kind==='reroute');
+  assert.deepEqual(secondHops.map(row=>row.depth),[1,2]);
+  assert.equal(secondHops[1].from.account,companyNextOptions.ttName);
+  assert.equal(secondHops[1].from.workStarted,false,'ready and metadata do not disarm the second deadline');
+  assert.equal(secondHops[1].from.waitedMin,10);
+  assert.equal(secondQueue.calls.filter(call=>call.method==='turn/interrupt').length,2);
+  const strongNotice=run('strong-notice-before-deadline',{
+    queueAgeMin:5,samples:[[0,780]],quiet:true,quietKeepAliveMs:1200,complete:true,
+  },[],strongOptions);
+  assert.equal(strongNotice.status,0,strongNotice.stderr+strongNotice.stdout);
+  assert.ok(fs.readFileSync(path.join(strongNotice.dir,'worker-events.jsonl'),'utf8').includes('queue-stalled'),
+    'strong deadline followers also deliver owner queue notices');
+  const strongFreshNotice=run('strong-notice-distinct-submission-clock',{
+    queueAgeMin:0,samples:[[0,780]],complete:true,completeDelayMs:100,
+  },[],strongOptions);
+  assert.equal(strongFreshNotice.status,0,strongFreshNotice.stderr+strongFreshNotice.stdout);
+  assert.ok(fs.readFileSync(path.join(strongFreshNotice.dir,'worker-events.jsonl'),'utf8').includes('queue-stalled'),
+    'the observed queue episode is distinct from the submission deadline clock');
+  const strongMidNotice=run('strong-notice-after-real-work',{
+    midTurn:true,midWithoutReady:true,queueAgeMin:6,complete:true,
+  },[],strongOptions);
+  assert.equal(strongMidNotice.status,0,strongMidNotice.stderr+strongMidNotice.stdout);
+  const midNoticeEvents=fs.readFileSync(path.join(strongMidNotice.dir,'worker-events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
+  assert.ok(midNoticeEvents.some(row=>row.kind==='queue-stalled'&&row.phase==='mid-turn'));
+  assert.equal(strongMidNotice.calls.some(call=>call.method==='turn/interrupt'),false,'real work stays protected during requeue');
   const beforeDeadline = run('strong-before-deadline', {
     queueAgeMin: 9, samples: [[0, 1000], [9 * min, 999]], complete: true,
   }, [], strongOptions);
@@ -469,10 +499,14 @@ try {
   assert.equal(two.status, 10, two.stderr + two.stdout); assert.equal(two.rows.filter((r) => r.kind === 'reroute').length, 2);
   for (const [label, config, flags] of [['executing', { progress: true, complete: true }, []],
     ['background', { complete: true }, ['--background']], ['read-work', { readWork: true, complete: true }, []],
-    ['ready-then-requeued', { ready: true, complete: true }, []]]) {
+    ['ready-with-work-then-requeued', { ready: true, progress: true, complete: true }, []]]) {
     const r = run(label, config, flags); assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.ok(!r.calls.some((c) => c.method === 'turn/interrupt'), label); assert.ok(!r.rows.some((r) => r.kind === 'reroute'), label);
   }
+  const readyWithoutWork=run('ready-without-work-then-requeued',{ready:true,complete:true});
+  assert.equal(readyWithoutWork.status,0,readyWithoutWork.stderr+readyWithoutWork.stdout);
+  assert.equal(readyWithoutWork.calls.filter(c=>c.method==='turn/interrupt').length,1);
+  assert.equal(readyWithoutWork.rows.filter(r=>r.kind==='reroute').length,1);
   const backgroundLaunch = run('background-launch', { complete: true }, [], { workerBackground: true });
   assert.equal(backgroundLaunch.status, 0, backgroundLaunch.stderr + backgroundLaunch.stdout);
   assert.equal(backgroundLaunch.calls.find((c) => c.method === 'turn/start').params.input[0].text,

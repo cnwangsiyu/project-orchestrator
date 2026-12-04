@@ -51,7 +51,14 @@ export const nextRouteArgs = (args, from, depth, policy = false, alternative = n
   if (policy) { next = setRouteFlag(next, 'defensive', null); next = setRouteFlag(next, 'adversarial', true); }
   return next;
 };
-export const turnHasWork = (turn) => (turn?.items ?? []).some((item) => item.type !== 'userMessage');
+export const turnHasWork = (turn) => (turn?.items ?? []).some((item) => item.type && item.type !== 'userMessage');
+// Queue/status and item metadata do not prove model execution. Deltas can
+// carry work without an item payload; server tool requests also start work.
+export const notificationHasWork = m => m.method?.startsWith('item/') && (
+  m.params?.item?.type && m.params.item.type !== 'userMessage'
+  || m.id != null && m.method === 'item/tool/call'
+  || /^item\/(?:agentMessage|reasoning|commandExecution|fileChange|mcpToolCall)\/.*delta$/.test(m.method)
+    && typeof m.params?.delta === 'string' && m.params.delta.length > 0);
 const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'webSearch', 'imageGeneration', 'toolCall']);
 export const isToolItem = item => toolTypes.has(item?.type);
 export const turnHasRunningTools = turn => (turn?.items ?? []).some(item => isToolItem(item)

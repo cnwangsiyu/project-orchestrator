@@ -197,6 +197,30 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   }
   const terminalOutcomes = [...terminalByTurn.values()];
   const turnOutcome = r => terminalByTurn.get(terminalId(r));
+  // Terminal receipts outlive the automatic follower. Ordinary retries must
+  // reconcile the same accepted turn, even when task-owned metadata is older.
+  const scopedReceipt = r => object(r) && r.project === parsed.project
+    && (r.taskId ?? r.name) === id && (r.role ?? 'primary') === role
+    && (!r.category || r.category === parsed.category) && r.t <= now;
+  const terminalReceipts = [];
+  for (const r of rows.filter(scopedReceipt)) {
+    if (r.kind === 'queue-cancellation' && r.cancellationResult === 'confirmed-interrupted-no-work')
+      terminalReceipts.push({...r,state:'cancelled-no-work'});
+    if (r.kind === 'reroute' && r.from?.threadId && r.from?.turnId
+      && (r.cancellationResult ?? r.from.cancellationResult) === 'confirmed-interrupted-no-work')
+      terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
+  }
+  if (ownedDir) {
+    const r = metadata(path.join(ownedDir,'reroute.json'));
+    if (scopedReceipt(r) && r.from?.threadId && r.from?.turnId
+      && r.from.workStarted === false && r.cancellationEvidenceId?.startsWith('cancelled-no-work:'))
+      terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
+  }
+  for (const r of lines(path.join(shared,'worker-events.jsonl')).filter(scopedReceipt)) {
+    if (r.event === 'retired' || r.event === 'owner-interrupted' && r.status === 'interrupted'
+      || r.event === 'running' && r.status === 'interrupted')
+      terminalReceipts.push({...r,state:'interrupted'});
+  }
   const addActual = (actual, extra = {}) => {
     if (!actual) return;
     const accountId=Object.hasOwn(actual,'account') ? actual.account : actual.accountId
@@ -207,6 +231,14 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   let missingTerminalActual=false;
   const ingestAttempt = r => {
     if (!sameTask(r) || r.dry === true || r.launched === false || r.state==='planned') return;
+    const newest = rows.findLast(row => sameTask(row) && row.kind === 'launch-model' && row.accepted === true
+      && row.thread === r.thread && row.turn === r.turn && row.account === (r.account ?? r.actual?.accountId)
+      && row.t <= now && row.t >= (r.t ?? 0));
+    if (newest) r = {...r,...newest};
+    const receipt = terminalReceipts.findLast(row => row.thread && row.turn && row.thread === r.thread && row.turn === r.turn
+      && row.account === (r.account ?? r.actual?.accountId) && row.t >= (r.t ?? 0));
+    if (receipt && ['starting','queued','running','cancel-pending','UNKNOWN'].includes(r.state))
+      r = {...r,state:receipt.state,usefulWork:receipt.state === 'cancelled-no-work' ? false : r.usefulWork};
     if (transportOutcome(turnOutcome(r)) || transportOutcome(r)) {
       attempts.push({ ...r, id: r.id ?? `transport-${r.thread}-${r.turn}`, taskId: id, role,
         state: 'transport-failed', failureKind: 'transport-failed' });
@@ -491,7 +523,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       const freshQuota = nonnegative(sample) && sample <= now && now-sample <= 1800000 && (!q?.resetsAt || q.resetsAt>now);
       const explicitFree = (a.quotaKeys && Object.hasOwn(a.quotaKeys,m) && a.quotaKeys[m] === null)
         || (freshQuota && Object.values(daily).some(b=>object(b)&&nonnegative(b.used)&&typeof b.limit==='number'&&b.limit>0&&b.resetsAt>now) && !Object.hasOwn(daily,m) && !['astra','sol','gpt-5.6-sol'].includes(policyModel(m)));
-      const mode = kind !== 'trae' ? 'standard' : freshQuota && object(q) && nonnegative(q.used) && typeof q.limit==='number' && q.limit>0 && q.resetsAt>now ? (q.depleted ? 'low-priority' : 'priority') : explicitFree ? 'bucket-free' : 'UNKNOWN';
+      const mode = kind !== 'trae' ? 'standard' : freshQuota && object(q) && nonnegative(q.used) && typeof q.limit==='number' && q.limit>0 && q.resetsAt>now ? (q.depleted || q.used >= q.limit || q.remaining === 0 ? 'low-priority' : 'priority') : explicitFree ? 'bucket-free' : 'UNKNOWN';
       const direct = telemetry?.[m], directLoad = modelLoad(load,m,now);
       lanes.push({ id:`${name}:${m}:hub`, accountId:name, modelId:m, harness: isClaude?'claude-bg':'hub', efforts:declared(['low','medium','high','xhigh','max']),
         modeEvidence:stamp(mode,kind==='trae'?sample:at,1800000), selectable:true, capabilities:Object.fromEntries(Object.entries(caps).map(([k,v])=>[k,declared(v)])),

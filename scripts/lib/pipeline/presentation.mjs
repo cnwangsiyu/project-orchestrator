@@ -50,7 +50,10 @@ export function presentRoute(plan, view, context) {
     why.push('C-20261204-astra-normal: Sol pools cannot serve; high-priority TRAE Astra precedes downgrades and personal quota.');
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
-  const strongDeadline = plan.kind === 'launch' && plan.trace?.comparator?.traeStrongDeadline;
+  const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)
+    && !t.background && !f.signing && !t.queueOwnerChoice
+    && t.previousAttempts.some(a => a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow');
+  const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || queueSuccessor);
   const ownerQueue = !strongDeadline && snapshot.personalFallback?.enabled;
   if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));

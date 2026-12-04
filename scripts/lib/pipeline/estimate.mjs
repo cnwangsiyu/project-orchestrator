@@ -64,13 +64,16 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   // Direct progress wins over coarse congested-sibling/account load evidence.
   const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
   const dq=known(a.quota.find(q=>q.bucketId===candidate.modelId)?.usage), fq=known(l.familyQueue);
-  const highPriority = availablePriorityQuota(l.mode, dq, now);
+  const observedLowQueue = a.kind === 'trae' && (known(l.lowQueue)?.position > 0
+    || fq?.lowPriority === true && fq.position > 0);
+  const effectiveMode = observedLowQueue ? 'low-priority' : l.mode;
+  const highPriority = availablePriorityQuota(effectiveMode, dq, now);
   const congested = !highPriority && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const familyPosition = finite(fq?.position) ? fq.position : finite(fq?.high?.position) && fq.high.t <= now && now - fq.high.t <= 1800000 ? fq.high.position : null;
   const familyDrain = finite(fq?.drainPerMin) ? fq.drainPerMin : null;
   const familyQueueWait = familyPosition > 0 && familyDrain > 0 ? familyPosition / familyDrain : null;
   const familyStalled = !directClear && familyPosition > 0 && familyDrain === 0;
-  const queued=position>0||['queued','waiting'].includes(known(l.queueState))
+  const queued=observedLowQueue||position>0||['queued','waiting'].includes(known(l.queueState))
     ||!directClear&&(fq?.position>0||['queued','waiting'].includes(fq?.state));
   const recentAstraQueue=a.kind==='trae'&&isAstra(candidate.modelId)&&known(l.recentQueue)?.blocked===true;
   // Astra's catalog commonly omits load. Fresh unused units and a healthy hub,
@@ -87,8 +90,10 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
       unknown: ready === null && !directClear && !(position !== null && drainPerMin > 0) && !astraNoLoad, startDelayMin: ready === null ? 0 : Math.max(0, (ready - now) / 60000) });
   // Startup for a new depleted turn is distinct from throughput of running turns.
   const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
-  const low = depleted && lowPriorityStart(l);
-  if (!capacityReset && low && low.minutes !== null) {
+  const low = (depleted || observedLowQueue) && lowPriorityStart(l);
+  if (!capacityReset && low?.stalled) {
+    raw = {startDelayMin:null,completionMin:null,stalled:true,basis:'stalled'};
+  } else if (!capacityReset && low && low.minutes !== null) {
     raw = low.basis === 'queue' && low.minutes > 0
       ? laneEta({workMin,requests,position:low.position,drainPerMin:low.drainPerMin,bucketDepleted:true})
       : {startDelayMin:low.minutes,completionMin:low.minutes+workMin,basis:low.basis};
@@ -99,7 +104,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const directQueueWait = finite(raw?.startDelayMin) ? raw.startDelayMin : queued ? null : 0;
   const queueWaits = [directQueueWait, familyQueueWait].filter(finite);
   const queueEstimateMin = queueWaits.length ? Math.max(...queueWaits) : null;
-  const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:l.mode, usage:dq, now, loadPercent:load,
+  const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:effectiveMode, usage:dq, now, loadPercent:load,
     queueEstimateMin, observedStall:stalled || familyStalled || recentAstraQueue, capacityReset }) : null;
   const unknown = !stalled && (!raw || raw.unknown);
   const uncertainty = [];

@@ -33,7 +33,7 @@ const terminalHandoff = ['size', 'quota', 'model-denial', 'model-not-found'].inc
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
 const threadId = terminalHandoff && !source ? 'fresh-successor' : 'fixture';
-const fail = source || config.everyHop;
+const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 globalThis.WebSocket = class {
   constructor() { setImmediate(() => this.onopen()); }
   close() {}
@@ -167,7 +167,8 @@ globalThis.WebSocket = class {
           if (config.readyDuringRead) this.readyDuringRead=()=>notify('queue/status',{state:'ready',position:0});
         } else {
         if (config.progress) notify('item/started', { item: { type: 'commandExecution' } });
-        if (config.ready) notify('queue/status', { state: 'ready', position: 0 });
+        if (config.ready || config.readyOnHop && !source) notify('queue/status', { state: 'ready', position: 0 });
+        if (config.metadataOnHop && !source) notify('item/status/updated', { status: 'queued' });
         const realNow = Date.now, base = realNow() - (config.queueAgeMin!=null?config.queueAgeMin*60000:config.quiet?0:120000);
         for (const [offset, position] of config.samples ?? (config.quiet ? [[0, 100]] : [[0, 100], [120000, 90]])) {
           Date.now = () => base + offset;
