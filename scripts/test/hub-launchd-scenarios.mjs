@@ -54,7 +54,15 @@ try {
 
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
   const marker = path.join(tmp, 'hub-ready'), starts = path.join(tmp, 'starts.jsonl'), proxyPid = path.join(tmp, 'proxy-pid');
-  const worker = path.join(tmp, 'codex-worker.mjs');
+  const kit = path.join(tmp, 'kit'), scripts = path.join(kit, 'scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  const kitGit = (...args) => execFileSync('git', ['-C', kit, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  kitGit('init', '-q');
+  const commit = () => kitGit('-c', 'user.email=fixture@example.invalid', '-c', 'user.name=Fixture', '-c', 'commit.gpgsign=false',
+    'commit', '--allow-empty', '-qm', 'fixture');
+  commit();
+  const revision = kitGit('rev-parse', 'HEAD');
+  const worker = path.join(scripts, 'codex-worker.mjs');
   fs.writeFileSync(worker, `import fs from 'node:fs';
 if(process.env.PROBE_HANG){setInterval(()=>{},1000);}else process.exit(fs.existsSync(process.env.HUB_MARKER)?0:1);`);
   const fakeHub = `#!/usr/bin/env node
@@ -65,7 +73,7 @@ fs.writeFileSync(process.env.HUB_MARKER,String(process.pid));
 process.on('SIGTERM',()=>{if(process.env.HUB_TERM_IGNORE)return;fs.rmSync(process.env.HUB_MARKER,{force:true});process.exit(0);});
 if(process.env.HUB_DIE_MS)setTimeout(()=>{fs.rmSync(process.env.HUB_MARKER,{force:true});process.exit(1);},Number(process.env.HUB_DIE_MS));setInterval(()=>{},1000);`;
   for (const name of ['codex', 'traex']) fs.writeFileSync(path.join(bin, name), fakeHub, { mode: 0o755 });
-  fs.writeFileSync(path.join(tmp, 'ttadk-search-proxy.mjs'), `import http from 'node:http';import fs from 'node:fs';
+  fs.writeFileSync(path.join(scripts, 'ttadk-search-proxy.mjs'), `import http from 'node:http';import fs from 'node:fs';
 const port=Number(process.argv[process.argv.indexOf('--port')+1]);
 fs.writeFileSync(process.env.PROXY_PID+'.args',JSON.stringify(process.argv.slice(2)));
 const server=http.createServer((q,r)=>{r.end('ok');}).listen(port,'127.0.0.1',()=>fs.writeFileSync(process.env.PROXY_PID,String(process.pid)));
@@ -97,12 +105,17 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
     assert.ok(observed(), `supervisor did not report ${text}: ${run.error()}`);
   };
   reset();
-  let run = start('main'); await waitFile(marker, run);
+  let run = start('main');
+  await waitLog('main', false, 0, 'launchd hub supervisor: main', run);
   assert.equal(JSON.parse(fs.readFileSync(starts, 'utf8').trim()).noAutoUpgrade, '1');
   const hubPid = Number(fs.readFileSync(marker, 'utf8'));
   const runtime = readHubRuntime(tmp, 'main');
   assert.equal(runtime.pid, run.child.pid); assert.equal(runtime.childPid, hubPid);
   assert.equal(runtime.entry, worker); assert.equal(runtime.hub, 'ws://127.0.0.1:1');
+  assert.equal(runtime.revision, revision);
+  commit();
+  assert.notEqual(kitGit('rev-parse', 'HEAD'), revision);
+  assert.equal(readHubRuntime(tmp, 'main').revision, revision);
   run.child.kill('SIGTERM'); assert.equal((await run.exited)[0], 0);
   assert.ok(!fs.existsSync(marker)); assert.throws(() => process.kill(hubPid, 0));
   console.log('ok   unreachable hub starts as an owned foreground child and stops with its supervisor');
