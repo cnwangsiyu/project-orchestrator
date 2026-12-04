@@ -91,24 +91,24 @@ try {
   assert.equal(hard.pick.model, ASTRA);
   assert.equal(hard.balance.astraUnitsEvidence.used, 40, 'Astra uses its own units rather than sibling load');
   for (const daily of [day, { [SOL]: bucket(0) }, null]) {
-    for (const percent of [120, 121]) {
+    for (const percent of [100, 101]) {
       const high = daily === day;
       const r = run(['implement'], { ...options, daily, loads: { [SOL]: load(percent) },
         queue: { lanes: { [SOL]: { t: now, position: 0, state: 'ready' } } } });
       const { admission } = r.balance.candidates[0];
       assert.equal(admission.highPriority, high);
-      assert.equal(admission.loadExceeded, !high && percent > 120);
+      assert.equal(admission.loadExceeded, !high && percent > 100);
       assert.equal(r.pick.account, admission.loadExceeded ? 'ttadk' : 'trae');
     }
   }
-  const stale = run(['implement'], { ...options, loads: { [SOL]: load(121) }, sampledAt: now - 30 * min - 1 });
+  const stale = run(['implement'], { ...options, loads: { [SOL]: load(101) }, sampledAt: now - 30 * min - 1 });
   assert.equal(stale.pick.account, 'ttadk');
   assert.equal(stale.balance.candidates[0].admission.highPriority, false);
-  const fresh = run(['implement'], { ...options, loads: { [SOL]: load(121) }, sampledAt: now - 30 * min });
+  const fresh = run(['implement'], { ...options, loads: { [SOL]: load(101) }, sampledAt: now - 30 * min });
   assert.equal(fresh.pick.account, 'trae');
   assert.equal(fresh.balance.admission.highPriority, true);
   for (const expired of [false, true]) {
-    const r = run(['implement'], { ...options, queue: queue(421, 0, now - 30 * min - Number(expired)) });
+    const r = run(['implement'], { ...options, queue: queue(421, 0, now - 10 * min - Number(expired)) });
     assert.equal(r.pick.account, expired ? 'trae' : 'ttadk');
     assert.equal(traeEta(r).stalled, !expired);
   }

@@ -62,11 +62,12 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
   const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
   const dq=known(a.quota.find(q=>q.bucketId===l.modelId)?.usage);
-  const highPriority = availablePriorityQuota(l.mode, dq, now);
+  const liveLowQueue = a.kind === 'trae' && queueValue(l.lowQueue)?.position > 0;
+  // An exact-model low-priority queue can be newer than the cached quota mode.
+  const highPriority = !liveLowQueue && availablePriorityQuota(l.mode, dq, now);
   const probe = a.kind === 'trae' && !highPriority && lowPriorityProbe(l, now);
-  const observedLowQueue = a.kind === 'trae' && (probe ? probe.state === 'queued'
-    : queueValue(l.lowQueue)?.position > 0);
-  const effectiveMode = observedLowQueue && !highPriority ? 'low-priority' : l.mode;
+  const observedLowQueue = probe ? probe.state === 'queued' : liveLowQueue;
+  const effectiveMode = liveLowQueue || observedLowQueue ? 'low-priority' : l.mode;
   const congested = !highPriority && !probe && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const queued=probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state);
   const recent = a.kind === 'trae' && isAstra(l.modelId) && !probe ? queueValue(l.recentQueue) : null;
