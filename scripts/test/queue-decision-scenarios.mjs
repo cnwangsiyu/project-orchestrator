@@ -373,7 +373,7 @@ try {
   assert.equal(hardPlan.plan.task.previousAttempts[0].state,'interrupted');
   assert.equal(hardPlan.blocked,false);
   console.log('PASS mid-turn hard queue lists personal Astra with honest interrupted-work evidence');
-  for(const [label,selection,ttReady] of [['first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+  for(const [label,selection,ttReady] of [['first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -391,23 +391,25 @@ try {
       fs.writeFileSync(path.join(bin,'claude'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$QUEUE_CLAUDE_ARGS"\nexit 0\n',{mode:0o755});
       process.env.PATH=`${bin}:${callerPath}`;process.env.QUEUE_CLAUDE_ARGS=path.join(tmp,'claude-args.log');
     }
-    const firstAuto=label.endsWith('first-auto'), strongAuto=label==='strong-first-auto';
-    const mid=label.startsWith('mid-'),age=firstAuto||label==='mid-note'||selection?0:['mid-threshold','mid-reporting'].includes(label)?4:['no-switch','continued'].includes(label)?40:6;
+    const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
+    const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
+    const age=mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
+      : firstAuto||selection ? 0 : ['no-switch','continued'].includes(label) ? 40 : 6;
     saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:now-age*min});
-    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:!firstAuto&&label!=='mid-auto'?{...policy,queueAutoChoiceAfterNotices:0}:policy));
+    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:!firstAuto&&!midAuto?{...policy,queueAutoChoiceAfterNotices:0}:policy));
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',SOL,
       '--effort','high','--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
       ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
-        : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':strongAuto?'15':'30',
-      ...(strongAuto?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
+        : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30',
+      ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const cancelCase=label.startsWith('cancel-');
     const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:10000,queueAgeMin:age,complete:!cancelCase,completeDelayMs:3500,
       queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
       ...(mid?{midTurn:true,midWorkMinutes:24,midToolRunning:label==='mid-tool-running',midToolType:'mcpToolCall',
         midReadRunning:label==='mid-tool-race',queueWhileReporting:label==='mid-reporting',
         midWithoutReady:['mid-items-only','mid-server-request'].includes(label),midServerRequest:label==='mid-server-request',
-        ...(['mid-auto','mid-repeat'].includes(label)?{midSamples:[5,5.01,15.01]}:{})}:{}),
+        midSamples:strongQueue ? [5,15,16] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
       ...(cancelCase?{cancel:label==='cancel-silent'?'silent':'unconfirmed'}:{})};
     if (label==='mid-note') config.midNote=true;
     if (label==='mid-stale') config.readyDuringRead=true;
@@ -426,10 +428,14 @@ try {
     assert.equal(fs.existsSync(decisionFile),!suppressed,`${label}: queue notice state`);
     const decision=suppressed?null:JSON.parse(fs.readFileSync(decisionFile));
     if(decision) assert.ok(decision.noticeCount>=1,label);
-    if(mid&&!suppressed) {
+    if(mid&&decision) {
       assert.equal(decision.queue.workStarted,true,label);
       assert.equal(decision.queue.workedMinutesBefore,24,label);
-      assert.ok(decision.noticeCount>=1,label);
+      if(midAuto) {
+        assert.equal(decision.autoOption,null,label);
+        assert.equal(calls.filter(c=>['thread/start','thread/resume'].includes(c.method)).length,1,label);
+        assert.ok(readEvents().some(e=>e.noticeId===decision.noticeId && e.phase==='mid-turn' && e.wake && e.owner===owner),label);
+      }
       if(config.chooseDuringTool) {
         const result=calls.find(c=>c.method==='fixture/choice-result');
         assert.equal(result?.status,3,result?.stderr??label);assert.deepEqual(
@@ -446,9 +452,10 @@ try {
       assert.equal(result?.status,0,result?.stderr??label);assert.equal(JSON.parse(result.stdout).applied,true,label);
     }
     if(firstAuto) {
-      const state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));
+      const state=decision;
+      assert.equal(state.noticeCount,1,label);
       assert.equal(state.decision.decidedBy,'auto'); assert.equal(state.decision.option.account,'ttadk');
-      if (strongAuto) {
+      if (strongQueue) {
         const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
         assert.equal(recovery.route.queuePatienceMin,15,'the successor keeps the confirmed no-work deadline');
       }
@@ -460,8 +467,8 @@ try {
       assert.match(decisionEvents[0].text,/^Automatic queue decision/);
       assert.ok(!('secretaryRelay' in decisionEvents[0]));
     }
-    if(label==='mid-tool-race')assert.ok(readEvents().some(e=>e.noticeId===JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).noticeId
-      && /Confirm live turn status before interrupting/.test(e.summary)), 'unconfirmed snapshots permit a reminder, not interruption');
+    if(label==='mid-tool-race')assert.ok(readEvents().some(e=>e.noticeId===decision.noticeId && e.owner===owner && e.wake
+      && /Confirm live turn status before interrupting/.test(e.summary)), 'unconfirmed snapshots permit an owner reminder, not interruption');
     if(label==='mid-resume')assert.ok(calls.some(c=>c.method==='thread/resume'&&c.params.model===TERRA));
     if(label==='mid-fresh')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='mid-complete-race') {
@@ -484,7 +491,7 @@ try {
   assert.ok(readEvents().some(e=>e.kind==='queue-stalled'&&e.wake));
   process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
   f=fixture();
-  fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));
+  fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify({...policy,queueAutoChoiceAfterNotices:2}));
   saveQueue(f.profiles.trae.home,f.row.thread,{state:'ready',turnId:f.row.turn});
   const requeueRpc=path.join(tmp,'same-turn.rpc.jsonl');
   const requeued=spawnSync(process.execPath,['--import',path.join(root,'scripts/test/fixtures/reroute-transport.mjs'),

@@ -186,8 +186,9 @@ globalThis.WebSocket = class {
           }
           this.midWorked=true;
           this.toolLive=!!config.midToolRunning;
-          Date.now=()=>queuedAt;
+          Date.now=()=>at;
           if (config.midNote) appendNote({ account,thread:'fixture',turn:'turn',owner:flag('owner'),runId:'fixture-stage-note' },'progress','Tool stage completed');
+          Date.now=()=>queuedAt;
           notify('queue/status',{state:'queued',position:501});
           for(const age of config.midSamples??[]) {
             Date.now=()=>queuedAt+age*60000;

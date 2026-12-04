@@ -42,6 +42,7 @@ try {
   assert.match(hook.command, /queue-rewake-hook/);
   const idleOwner = 'idle-owner';
   process.env.RULES_SHARED = path.join(tmp, 'rewake-fixture');
+  fs.writeFileSync(process.env.CODEX_ACCOUNTS,JSON.stringify(profiles));
   appendEvent({ ...row, owner: idleOwner, event: 'running' });
   const listener = spawn(process.execPath, [path.join(scripts, 'queue-rewake-hook.mjs')]);
   let reminder = '';
@@ -53,10 +54,13 @@ try {
     for (let i = 0; i < 200 && !fs.existsSync(lock); i++) await new Promise(resolve => setTimeout(resolve, 20));
     assert.ok(fs.existsSync(lock), 'idle listener armed');
     appendEvent({ ...row, owner: 'other-owner', event: 'message', wake: true, kind: 'queue-stalled', text: 'other-owner' });
-    const issued = notifyQueueOwner({ ...row, owner: idleOwner }, queue, launch, { now, policy });
+    const midQueue = { ...queue, workStarted: true, workedMinutesBefore: 24 };
+    saveQueue(tmp,row.thread,midQueue);
+    const issued = notifyQueueOwner({ ...row, owner: idleOwner }, midQueue, launch, { now, policy, validate: () => true });
     assert.equal(await closed, 2);
     assert.ok(reminder.includes(issued.choiceCommand));
     assert.match(reminder, /queue-stalled notice 1 for queue-probe/);
+    assert.match(reminder, /Mid-turn after 24.0 min of work/);
     assert.doesNotMatch(reminder, /other-owner/);
   } finally { listener.kill(); process.env.RULES_SHARED = tmp; }
   const recoveringOwner = 'abc12345-99c4-5443-b024-020342e6b320';
