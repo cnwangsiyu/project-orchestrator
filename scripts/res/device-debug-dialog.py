@@ -159,11 +159,32 @@ def post_install_marker(root, package):
     return next(iter(markers)) if len(markers) == 1 else ''
 
 
+def permission_message(root, package):
+    # UIAutomator's default dump is the active window. Accept exactly one
+    # controller root and return only its permission prompt (not labels or XML).
+    if len(root) != 1 or root[0].get('package') != package:
+        return None
+    nodes = list(root[0].iter('node'))
+    if any(n.get('package') not in ('', None, package) for n in nodes):
+        return None
+    namespaces = {package, 'com.android.permissioncontroller', 'com.google.android.permissioncontroller'}
+    ids = {f'{p}:id/permission_message' for p in namespaces}
+    messages = [' '.join(n.get('text', '').split()) for n in nodes if n.get('package') == package
+                and n.get('resource-id') in ids and n.get('class') == 'android.widget.TextView'
+                and n.get('password') != 'true']
+    if len(messages) == 1 and 0 < len(messages[0]) <= 300 and messages[0].isprintable():
+        return messages[0]
+    return None
+
+
 try:
     root = read_dump()
     package = sys.argv[1]
     if sys.argv[2:] == ['post-install']:
         print(post_install_marker(root, package))
+    elif sys.argv[2:] == ['runtime-permission']:
+        if message := permission_message(root, package):
+            print(json.dumps(message))
     else:
         print(json.dumps(inspect(root, package)))
 except (ET.ParseError, ValueError, RecursionError):

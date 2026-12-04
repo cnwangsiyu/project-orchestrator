@@ -9,10 +9,12 @@ export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const androidPackageName = owner => owner?.match(/^(android|systemui|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
 const androidRecord = /^(?:ActivityRecord|Window)\{([a-f0-9]+)\s+u(\d+)\s+([^}\r\n]+)\}/i;
-const androidSystemOwners = new Set(['android', 'systemui', 'com.android.systemui', 'com.android.vending',
-  'com.android.packageinstaller', 'com.google.android.packageinstaller']);
+const androidPermissionControllers = new Set(['com.google.android.permissioncontroller', 'com.android.permissioncontroller']);
+const androidInstallers = new Set(['com.android.packageinstaller', 'com.google.android.packageinstaller']);
+const androidSystemOwners = new Set(['android', 'systemui', 'com.android.systemui', 'com.android.vending', ...androidInstallers]);
 const androidSystemTitles = new Map([['google play protect', 'PLAY_PROTECT'], ['play protect', 'PLAY_PROTECT'],
   ['blocked by play protect', 'PLAY_PROTECT'], ['app updated', 'APP_UPDATED']]);
+const androidOverlayTitles = new Map([['NotificationShade', 'NOTIFICATION_SHADE'], ['Keyguard', 'KEYGUARD']]);
 
 function androidOwners(output, fields, { activity = false, topFocusedDisplayId } = {}) {
   const selected = new Map(), unscoped = new Map(), seenDisplays = new Set();
@@ -55,10 +57,15 @@ function androidOwner(rows, field, windowPackages) {
     const componentPackage = androidPackageName(owner);
     const packageName = windowPackages?.has(id) ? windowPackages.get(id) : componentPackage ?? null;
     const activity = componentPackage === packageName && !extra && /^[A-Za-z_.][A-Za-z0-9_.$]*$/.test(className ?? '') ? className : null;
-    const dialog = androidSystemOwners.has(packageName) && (androidSystemTitles.get(title.toLowerCase())
+    const grantPermissions = /(?:^|\.)GrantPermissionsActivity$/.test(activity ?? '');
+    const permissionDialog = androidPermissionControllers.has(packageName) && (!activity || grantPermissions)
+      || androidInstallers.has(packageName) && grantPermissions;
+    const systemTitle = androidSystemOwners.has(packageName) && (androidSystemTitles.get(title.toLowerCase())
       ?? (componentPackage === packageName && androidSystemTitles.get(title.slice(component.length).trim().toLowerCase())));
+    const overlay = ['android', 'systemui', 'com.android.systemui'].includes(packageName) && androidOverlayTitles.get(title);
+    const dialog = permissionDialog ? 'RUNTIME_PERMISSION' : systemTitle || overlay;
     // Window titles can contain user content. Retain only component identifiers and known OS titles.
-    const safeTitle = dialog ? (dialog === 'APP_UPDATED' ? 'App updated' : 'Play Protect')
+    const safeTitle = systemTitle ? (systemTitle === 'APP_UPDATED' ? 'App updated' : 'Play Protect')
       : /^(?:NotificationShade|StatusBar|Keyguard|NavigationBar\d*)$/.test(title) ? title
         : activity ? `${owner}/${activity}` : componentPackage === packageName ? owner : null;
     const window = field === 'mCurrentFocus' ? { id, title: safeTitle } : undefined;
@@ -122,6 +129,15 @@ function androidFocusObservation(windowOutput, activityOutput, detailed = false)
   return { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, topFocusedDisplayId, otherDisplay, hasWindowReadback };
 }
 
+function androidDialogOwner(focus) {
+  if (focus.topFocusedDisplayId !== undefined && focus.topFocusedDisplayId !== 0) return null;
+  // An actual focused window wins. If there is none, a system activity can
+  // cover the app still named in mFocusedApp.
+  const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity } = focus;
+  const candidates = current ? [current] : [app, activity];
+  return candidates.find(owner => owner?.user === 0 && owner.dialog) ?? null;
+}
+
 export function androidForeground(windowOutput, activityOutput, bundle) {
   const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay } =
     androidFocusObservation(windowOutput, activityOutput);
@@ -141,11 +157,13 @@ export function androidLaunchFocus(windowOutput, activityOutput, bundle) {
   const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay, hasWindowReadback, ...display } =
     androidFocusObservation(windowOutput ?? '', activityOutput ?? '', true);
   const focus = { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, ...display };
+  const dialog = androidDialogOwner(focus);
   const observed = current ?? app ?? activity;
   let foreground = UNKNOWN;
   // A real foreign/unknown window can cover a resumed target. Never promote a
   // lower field over it. A lower user-0 activity may lag the window during launch.
-  if (hasWindowReadback && !otherDisplay && observed) {
+  if (dialog) foreground = false;
+  else if (hasWindowReadback && !otherDisplay && observed) {
     if ([current, app, activity].some(owner => owner?.user != null && owner.user !== 0)) foreground = false;
     else if (observed.packageName) foreground = observed.packageName === bundle;
   }
@@ -597,7 +615,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
         }
         observed = { ...sample, attempts: ++attempts,
           ...(Object.keys(foregroundReadback).length && { foregroundReadback }) };
-        if (!wait || observed.foreground === true || performance.now() + 500 >= deadline) break;
+        if (!wait || observed.foreground === true || androidDialogOwner(observed.focus) || performance.now() + 500 >= deadline) break;
         await delay(500);
       } while (performance.now() < deadline);
       return observed;
@@ -619,24 +637,35 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
       const output = await shell(['dumpsys', 'window'], 'Android focused window');
       return androidWindowFocus(output);
     },
-    postInstallDialog: async focus => {
-      const current = focus.mCurrentFocus;
-      if (focus.topFocusedDisplayId > 0 || current?.user !== 0 || !androidSystemOwners.has(current.packageName)) return null;
-      let marker = current.dialog;
-      if (!marker) {
-        const sameWindow = async () => {
-          const window = await shell(['dumpsys', 'window'], 'Android focused system window', { timeout: 2500 });
-          const fresh = androidWindowFocus(window, true);
-          return !fresh.otherDisplay && fresh.current?.user === 0 && fresh.current.packageName === current.packageName
-            && fresh.current.window?.id === current.window?.id;
+    systemDialog: async focus => {
+      const known = androidDialogOwner(focus);
+      const current = known ?? focus.mCurrentFocus;
+      if ((focus.topFocusedDisplayId !== undefined && focus.topFocusedDisplayId !== 0) || current?.user !== 0
+        || (!known && !androidSystemOwners.has(current.packageName))) return null;
+      const { packageName, activity, window } = current;
+      const dialog = { marker: known?.dialog, packageName, activity, window };
+      if (known && (known.dialog !== 'RUNTIME_PERMISSION' || !window?.id)) return dialog;
+      const sameWindow = async () => {
+        const read = async (...args) => {
+          const result = await shellResult(['dumpsys', 'window', ...args], { timeout: 2500 });
+          if (!androidDumpRejected(result)) return result.stdout.toString();
         };
-        if (!await sameWindow()) return null;
-        const result = await androidUiDump(current.packageName, 3500, 'post-install');
-        if (result.code !== 0 || result.timedOut) return null;
-        marker = result.stdout.toString().trim();
-        if (!['PLAY_PROTECT', 'APP_UPDATED'].includes(marker) || !await sameWindow()) return null;
+        const fresh = androidWindowFocus(await androidDisplayFocus(await read(), () => read('displays')), true);
+        return !fresh.otherDisplay && fresh.current?.user === 0 && fresh.current.packageName === packageName
+          && fresh.current.window?.id === window?.id && fresh.current.activity === activity;
+      };
+      try {
+        if (!window?.id || !await sameWindow()) return known ? dialog : null;
+        const result = await androidUiDump(packageName, 3500, known ? 'runtime-permission' : 'post-install');
+        if (result.code !== 0 || result.timedOut) return known ? dialog : null;
+        const text = result.stdout.toString().trim();
+        if (!text || !await sameWindow()) return known ? dialog : null;
+        if (known) return { ...dialog, text: JSON.parse(text) };
+        return ['PLAY_PROTECT', 'APP_UPDATED'].includes(text) ? { ...dialog, marker: text } : null;
+      } catch (error) {
+        if (!known || /^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+        return dialog;
       }
-      return { marker, packageName: current.packageName, activity: current.activity, window: current.window };
     },
     debugDialog: async bundle => {
       for (let attempt = 1; attempt <= 3; attempt++) {

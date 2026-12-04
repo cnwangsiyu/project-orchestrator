@@ -9,6 +9,7 @@ import { androidForeground, androidLaunchFocus, androidProcessIds, androidScreen
 import { cableCommand } from '../res/device-host.mjs';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
+const androidDumps = JSON.parse(fs.readFileSync(new URL('./fixtures/android-launch-dumps.json', import.meta.url)));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-kit-fixtures-'));
 const bin = path.join(dir, 'bin'), state = path.join(dir, 'state.json');
 const trace = path.join(dir, 'calls.jsonl');
@@ -245,6 +246,11 @@ else if (tool === 'xcrun') {
     if (mode === 'invalid') { out('<hierarchy><node></hierarchy>'); process.exit(0); }
     if (mode === 'empty-tree') { out('<hierarchy></hierarchy>'); process.exit(0); }
     if (mode === 'device-error') error('ERROR: could not get idle state');
+    if (s.permissionXml) {
+      if (s.postInstallNextWindow) { s.launchWindow = s.postInstallNextWindow; save(); }
+      out(s.permissionXml);
+      process.exit(0);
+    }
     if (s.postInstallTitle) {
       const owner = s.postInstallUiOwner ?? 'com.android.systemui';
       if (s.postInstallNextWindow) { s.launchWindow = s.postInstallNextWindow; save(); }
@@ -347,10 +353,15 @@ else if (tool === 'xcrun') {
         : 'Window{f00 u' + (s.dialogFocusUser ?? 0) + ' ' + owner +
           (s.dialogFocusBare ? '' : '/.FixtureActivity') + '}') +
       '\n  mFocusedApp=' + (focus === 'splash-gap' || !s.focusedApp ? 'null' : 'ActivityRecord{f01 u0 ' + s.focusedApp + '/.FixtureActivity t1}'));
-  } else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
+  } else if (words[1] === 'window' && words[2] === 'displays') out(s.launchWindowDisplays ?? '');
+  else if (words[1] === 'window') out('  mShowingLockscreen=' + s.locked);
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
   else if (words[1] === 'activity') {
     if (s.androidForegroundError) error('fixture foreground readback failed');
+    if (s.androidForegroundReadsLeft !== undefined) {
+      if (s.androidForegroundReadsLeft === 0) error('fixture partial foreground poll');
+      s.androidForegroundReadsLeft--; save();
+    }
     if (s.launchActivities) { out(s.launchActivities); process.exit(0); }
     out(s.androidForegroundUnknown || s.focusSequence?.[0] === 'main' ? 'topResumedActivity=null' : 'topResumedActivity=ActivityRecord{f00 u' +
       (s.androidForegroundUser ?? 0) + ' ' + (s.background ? 'com.example.home' : bundle) + '/.FixtureActivity t1}');
@@ -464,6 +475,23 @@ else if (tool === 'xcrun') {
   assert.equal(launchFocus(display(2, 'mCurrentFocus=null'), resumed(bundle)).foreground, 'UNVERIFIED');
   assert.equal(launchFocus(display(0, actualMain) + 'mTopFocusedDisplayId=2', resumed(bundle)).foreground, 'UNVERIFIED');
   assert.equal(launchFocus(undefined, resumed(bundle)).foreground, 'UNVERIFIED');
+  const windowList = androidDumps.windowHistory + androidDumps.permissionWindowList;
+  const controller = 'com.google.android.permissioncontroller';
+  const permissionActivity = 'com.android.permissioncontroller.permission.ui.GrantPermissionsActivity';
+  const realShape = launchFocus(windowList + '\n' + androidDumps.permissionDisplays, androidDumps.activities);
+  assert.equal(realShape.foreground, false);
+  assert.equal(realShape.focus.topFocusedDisplayId, 0);
+  assert.equal(realShape.focus.mCurrentFocus.packageName, controller);
+  assert.equal(realShape.focus.mCurrentFocus.activity, permissionActivity);
+  assert.equal(realShape.focus.mFocusedApp.packageName, bundle);
+  assert.equal(realShape.focus.topResumedActivity.packageName, bundle);
+  const noTopDisplay = launchFocus(androidDumps.normalDisplays, androidDumps.activities.replace(
+    /  ResumedActivity: .*$/, '  ResumedActivity: ActivityRecord{b02 u10 com.example.other/.OtherActivity t8}'));
+  assert.equal(noTopDisplay.foreground, true);
+  assert.equal(noTopDisplay.focus.topResumedActivity.field, 'Resumed');
+  assert.equal(launchFocus(windowList, androidDumps.activities).foreground, 'UNVERIFIED');
+  const namedLookalike = launchFocus('mCurrentFocus=Window{a01 u0 com.example.foreign/.GrantPermissionsActivity}', '');
+  assert.equal(namedLookalike.focus.mCurrentFocus.dialog, undefined);
   const dispatchBefore = calls().length;
   assert.equal(pass('launch', 's21', ...app).foreground, true);
   const dispatch = calls().slice(dispatchBefore);
@@ -500,13 +528,78 @@ else if (tool === 'xcrun') {
     assert.ok(got.stderr.includes(details.screenshot.out));
     return details;
   }
-  update({ androidForegroundUser: 10 });
-  assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app).stdout).details.foreground, false);
-  update({ androidForegroundUser: 0, androidForegroundUnknown: true, nullFocus: true });
+  update({ androidForegroundUser: 10, androidForegroundReadsLeft: 1 });
+  const crossUserLaunch = command('launch', 's21', ...app);
+  assert.notEqual(crossUserLaunch.status, 0, crossUserLaunch.stdout);
+  const differentUser = JSON.parse(crossUserLaunch.stdout).details;
+  assert.equal(differentUser.foreground, false);
+  assert.equal(differentUser.focus.topResumedActivity.user, 10);
+  assert.ok(differentUser.attempts > 1);
+  update({ androidForegroundUser: 0, androidForegroundReadsLeft: undefined, androidForegroundUnknown: true, nullFocus: true });
   const unknownFocus = assertLaunchShot(blocked('FOREGROUND_MISMATCH', 'launch', 's21', ...app));
   assert.equal(unknownFocus.foreground, 'UNVERIFIED');
   assert.ok(unknownFocus.attempts > 1);
   assert.deepEqual(unknownFocus.focus, { mCurrentFocus: null, mFocusedApp: null, topResumedActivity: null });
+
+  const permissionStart = calls().length;
+  update({ launchWindow: windowList, launchWindowDisplays: androidDumps.permissionDisplays,
+    launchActivities: androidDumps.activities, permissionXml: androidDumps.permissionXml });
+  const permission = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(permission.foreground, false);
+  assert.equal(permission.foregroundReadback, undefined);
+  assert.equal(permission.attempts, 1);
+  assert.deepEqual(permission.systemDialog, { marker: 'RUNTIME_PERMISSION', packageName: controller,
+    activity: permissionActivity, window: { id: 'a01', title: `${controller}/${permissionActivity}` },
+    text: 'Allow Device Fixture to access your contacts?' });
+  assert.doesNotMatch(JSON.stringify(permission), /fixture private UI text|<hierarchy/);
+  const permissionCommands = calls().slice(permissionStart);
+  assert.ok(permissionCommands.some(row => row.args[3] === "'dumpsys' 'window' 'displays'"));
+  assert.equal(permissionCommands.filter(isUiDump).length, 1);
+
+  update({ permissionXml: androidDumps.permissionXml
+    .replace('<node package="' + controller + '" class="android.widget.Button"', '<node package="' + bundle + '" class="android.widget.Button"') });
+  const mixedHierarchy = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(mixedHierarchy.systemDialog.text, undefined);
+  assert.equal(mixedHierarchy.systemDialog.packageName, controller);
+
+  update({ permissionXml: androidDumps.permissionXml, postInstallNextWindow: actualMain });
+  const permissionMoved = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(permissionMoved.systemDialog.text, undefined);
+
+  const activityFallbackStart = calls().length;
+  update({ launchWindow: 'mTopFocusedDisplayId=0\nmCurrentFocus=null\n' + focusApp, launchWindowDisplays: null,
+    launchActivities: 'Display #0 (activities from top to bottom):\n    topResumedActivity=ActivityRecord{a01 u0 ' +
+      'com.android.permissioncontroller/.permission.ui.GrantPermissionsActivity t7}', postInstallNextWindow: null });
+  const activityDialog = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(activityDialog.foreground, false);
+  assert.equal(activityDialog.systemDialog.packageName, 'com.android.permissioncontroller');
+  assert.equal(activityDialog.systemDialog.activity, '.permission.ui.GrantPermissionsActivity');
+  assert.ok(!calls().slice(activityFallbackStart).some(isUiDump));
+
+  update({ launchWindow: 'mCurrentFocus=Window{a01 u0 NotificationShade}\n' + focusApp +
+    '\n  Window #0 Window{a01 u0 NotificationShade}:\n    mOwnerUid=1000 showForAllUsers=false package=com.android.systemui appop=NONE',
+  launchActivities: androidDumps.activities });
+  const shade = assertLaunchShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  assert.equal(shade.systemDialog.marker, 'NOTIFICATION_SHADE');
+  assert.equal(shade.systemDialog.packageName, 'com.android.systemui');
+  assert.ok(!calls().slice(permissionStart).some(isInput));
+
+  update({ launchWindow: androidDumps.windowHistory + androidDumps.normalDisplays +
+    '\nWINDOW MANAGER WINDOWS (dumpsys window windows)\n  mTopFocusedDisplayId=0',
+  launchActivities: androidDumps.activities, launchWindowDisplays: null, permissionXml: null });
+  const sourceShapeSuccess = pass('launch', 's21', ...app);
+  assert.equal(sourceShapeSuccess.foreground, true);
+  assert.deepEqual(sourceShapeSuccess.pids, [330]);
+
+  update({ launchWindow: 'Permission Denial: cannot dump WindowManager',
+    launchActivities: 'Permission Denial: cannot dump ActivityTaskManager',
+    androidLaunch: { stdout: 'Error: activity start denied', code: 1 } });
+  const deniedDump = JSON.parse(blocked('COMMAND_FAILED', 'launch', 's21', ...app).stdout).details;
+  assert.deepEqual(deniedDump.focus, { mCurrentFocus: null, mFocusedApp: null, topResumedActivity: null });
+  assert.deepEqual(deniedDump.foregroundReadback, {
+    window: { status: 'COMMAND_FAILED', exitCode: 0 }, activity: { status: 'COMMAND_FAILED', exitCode: 0 },
+  });
+  update({ androidLaunch: { stdout: 'Status: ok' } });
 
   const systemStart = calls().length;
   const receiptDir = fs.mkdtempSync(path.join(dir, 'launch-receipts-'));

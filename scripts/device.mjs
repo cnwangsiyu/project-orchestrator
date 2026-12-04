@@ -696,11 +696,11 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
       if (checkDialog) {
         try {
-          const dialog = await device.postInstallDialog(focus);
+          const dialog = await device.systemDialog(focus);
           if (dialog) {
-            evidence.systemDialog = dialog;
+            evidence.systemDialog = dialog.text ? { ...dialog, text: masked(dialog.text) } : dialog;
             if (failure) evidence.launchStatus = issue.kind ?? 'FAILED';
-            issue = new DeviceError('SYSTEM_DIALOG', `Android ${dialog.marker} system dialog is in the foreground; no tap was attempted`);
+            issue = new DeviceError('SYSTEM_DIALOG', `Android ${dialog.marker} system dialog was observed during launch; no tap was attempted`);
           }
         } catch (error) {
           if (interrupted(error)) throw error;
@@ -722,7 +722,7 @@ function controller(id, profile, context, lease, checkLease, native) {
 
     if (failure) return failLaunch(failure, !!result && foreground !== true);
     if (foreground !== true) {
-      const error = foregroundReadback?.window ?? foregroundReadback?.activity;
+      const error = foregroundReadback?.window ?? foregroundReadback?.windowDisplays ?? foregroundReadback?.activity;
       return failLaunch(new DeviceError(error?.status ?? 'FOREGROUND_MISMATCH',
         'the Android package was not verified in the foreground'), true);
     }
