@@ -21,6 +21,12 @@ const formats = [
   ['JSON scalar', (field, value) => JSON.stringify(value), 'json'],
   ['JSON keyed', (field, value) => JSON.stringify({ [field]: value, ExtraDetail: 'fixture detail omitted' }), 'json'],
   ['JSON envelope', (field, value) => JSON.stringify({ code: 0, data: { [field]: value } }), 'json'],
+  ['JSON result', (field, value) => JSON.stringify({ result: { [field]: value } }), 'json'],
+  ['JSON nested wrappers', (field, value) => JSON.stringify({ data: { result: { [field]: value } } }), 'json'],
+  ['JSON key/value array', (field, value) => JSON.stringify([{ key: field, value }]), 'json'],
+  ['JSON nested key/value array', (field, value) => JSON.stringify({ result: [{ key: field, value }, { key: 'ExtraDetail', value: 'fixture detail omitted' }] }), 'json'],
+  ['JSON serialized result', (field, value) => JSON.stringify({ result: JSON.stringify({ [field]: value }) }), 'json'],
+  ['JSON arbitrary object wrapper', (field, value) => JSON.stringify({ Details: { [field]: value }, ExtraDetail: 'iPhone17,2' }), 'json'],
   ['JSON envelope scalar', (field, value) => JSON.stringify({ code: 0, data: value }), 'json'],
   ['JSON serialized data', (field, value) => JSON.stringify({ code: 0, data: JSON.stringify({ [field]: value }) }), 'json'],
   ['JSON text data', (field, value) => JSON.stringify({ code: 0, data: `completed\n${field}: ${value}` }), 'key-value'],
@@ -36,7 +42,7 @@ for (const [label, format, shape] of formats) {
     assert.equal(parsed.value, value, label); assert.equal(parsed.evidence.category, 'matched', label);
     assert(parsed.evidence.shapes.includes(shape), label);
     const saved = JSON.stringify(parsed.evidence);
-    assert(!saved.includes('ExtraDetail') && !saved.includes('fixture detail omitted'));
+    assert(!saved.includes('fixture detail omitted'));
     if (field === 'ProductType') assert.deepEqual(parsed.evidence.productTypes, [value]);
     else assert(!saved.includes(value)); // Only ProductType values may enter shape evidence.
   }
@@ -71,6 +77,21 @@ assert.equal(parseBdcMetadata('\n\nProductType: iPhone18,3\n', 'ProductType').ev
 assert.equal(parseBdcMetadata(JSON.stringify({ data: 'connected\nProductType: iPhone18,3' }), 'ProductType').evidence.matches[0].line, 1);
 const boundedEvidence = parseBdcMetadata(Array(40).fill('ProductType: iPhone18,3').join('\n'), 'ProductType').evidence;
 assert.equal(boundedEvidence.matchCount, 40); assert.equal(boundedEvidence.matches.length, 16);
+const unknownShape = parseBdcMetadata('connected\n' + JSON.stringify({ ResultInfo: { Details: [{ Item: 'fixture detail omitted' }] } }), 'ProductType');
+assert.equal(unknownShape.evidence.category, 'missing');
+assert.equal(unknownShape.evidence.lineCount, 2);
+assert.deepEqual(unknownShape.evidence.jsonStructure[0], { line: 2, path: [], type: 'object', keys: ['ResultInfo'], keyCount: 1 });
+assert(unknownShape.evidence.jsonStructure.some(entry => entry.type === 'array'));
+assert(unknownShape.evidence.jsonStructure.some(entry => entry.keys?.includes('Item')));
+assert(!JSON.stringify(unknownShape.evidence).includes('fixture detail omitted'));
+const omittedKeys = parseBdcMetadata(JSON.stringify({ 'fixture.example.test:9999': { Item: 'fixture detail omitted' },
+  SessionId: 'fixture detail omitted', access_token: 'fixture detail omitted' }), 'ProductType').evidence;
+assert(!JSON.stringify(omittedKeys).includes('fixture.example.test') && !JSON.stringify(omittedKeys).includes('SessionId'));
+assert(!JSON.stringify(omittedKeys).includes('access_token') && !JSON.stringify(omittedKeys).includes('fixture detail omitted'));
+const manyObjects = parseBdcMetadata(JSON.stringify(Array(600).fill({ Details: {} })), 'ProductType').evidence;
+assert.equal(manyObjects.category, 'bounded'); assert(manyObjects.jsonStructure.length <= 32);
+const wideObject = parseBdcMetadata(JSON.stringify(Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`Item${i}`, {}]))), 'ProductType').evidence;
+assert.equal(wideObject.jsonStructure[0].keys.length, 16); assert.equal(wideObject.jsonStructure[0].keyCount, 50);
 assert.throws(() => parseBdcMetadata('fixture', 'unsupported'), /unsupported/);
 
 async function scenario(options = {}) {
@@ -125,11 +146,10 @@ async function scenario(options = {}) {
     },
     async devices(timeout) {
       assert(timeout > 0 && timeout <= 8000); calls.push('devices');
-      if (options.mismatch) throw Error('private serial mismatch');
+      if (options.mismatch || options.mismatchAfterRead && infoReads) throw Error('private serial mismatch');
     },
     async info(name, timeout, recordEvidence) {
       assert(timeout > 0 && timeout <= 8000); calls.push(name); infoReads++;
-      if (options.metadataFails) throw Error('private metadata detail');
       if (infoReads === 1) {
         if (options.stolen) owner = 'other-fixture-owner';
         if (options.replaced) generation = 'next-fixture-generation';
@@ -137,6 +157,8 @@ async function scenario(options = {}) {
         if (options.interrupted) options.cancelled = true;
         if (options.cleanupMissingGeneration) options.missingGeneration = true;
       }
+      if (options.metadataFails || options.failProductType && name === 'ProductType'
+        || options.failProductVersion && name === 'ProductVersion') throw Error('private metadata detail');
       const value = name === 'ProductType' ? (options.notIphone ? 'iPad13,1' : 'iPhone18,3') : (options.osMismatch ? '18.5' : osVersion);
       const reply = options.metadataReply?.(name, value) ?? JSON.stringify({ [name]: value });
       const parsed = parseBdcMetadata(reply, name); recordEvidence(parsed.evidence);
@@ -175,10 +197,37 @@ for (const [label, format] of formats) {
   assert.deepEqual(result.metadataEvidence.ProductType.productTypes, ['iPhone18,3']);
 }
 const invalidMetadata = await scenario({ metadataReply: () => 'ProductType: fixture detail omitted' });
-assert.equal(invalidMetadata.result.status, 'FAILED'); assert(!invalidMetadata.image);
+assert.equal(invalidMetadata.result.status, 'PASS'); assert(invalidMetadata.image);
 assert.equal(invalidMetadata.result.metadataEvidence.ProductType.category, 'invalid');
-assert(!invalidMetadata.calls.includes('ProductVersion'));
+assert(invalidMetadata.calls.includes('ProductVersion'));
+assert.equal(invalidMetadata.result.metadataEvidence.ProductType.status, 'UNVERIFIED');
+assert.equal(invalidMetadata.result.metadataEvidence.ProductVersion.status, 'UNVERIFIED');
+assert.equal(invalidMetadata.result.outcomes.metadata, 'UNVERIFIED');
 assert.equal(invalidMetadata.result.cleanup.release, 'generation absent');
+for (const option of ['metadataFails', 'failProductType', 'failProductVersion', 'notIphone', 'osMismatch']) {
+  const { result, calls, image } = await scenario({ [option]: true });
+  assert.equal(result.status, 'PASS', option); assert(image, option);
+  assert(calls.includes('ProductType') && calls.includes('ProductVersion') && calls.includes('screenshot'), option);
+  assert.equal(result.outcomes.metadata, 'UNVERIFIED', option);
+  assert.equal(result.outcomes.screenshot, 'VERIFIED', option);
+  if (option === 'metadataFails' || option === 'failProductType' || option === 'notIphone') {
+    assert.equal(result.metadataEvidence.ProductType.status, 'UNVERIFIED', option);
+    assert(!Object.hasOwn(result.observed, 'hardwareModel'), option);
+  }
+  if (option === 'metadataFails' || option === 'failProductVersion' || option === 'osMismatch') {
+    assert.equal(result.metadataEvidence.ProductVersion.status, 'UNVERIFIED', option);
+    assert(!Object.hasOwn(result.observed, 'os'), option);
+  }
+}
+const missingMetadata = await scenario({ metadataReply: () => 'connected\n{"ResultInfo":{"Details":[]}}' });
+assert.equal(missingMetadata.result.status, 'PASS'); assert(missingMetadata.image);
+assert.equal(missingMetadata.result.metadataEvidence.ProductType.category, 'missing');
+assert.equal(missingMetadata.result.metadataEvidence.ProductVersion.category, 'missing');
+for (const option of ['stolen', 'replaced', 'expired', 'interrupted', 'cleanupMissingGeneration', 'mismatchAfterRead']) {
+  const { result, calls, image } = await scenario({ [option]: true, metadataFails: true });
+  assert.notEqual(result.status, 'PASS', option); assert(!image, option);
+  assert(!calls.includes('ProductVersion') && !calls.includes('screenshot'), option);
+}
 for (const [option, status, skipped] of [
   ['busy', 'FAILED', ['occupy', 'release']], ['wrongPlatform', 'FAILED', ['occupy', 'release']],
   ['incompleteList', 'FAILED', ['occupy', 'connect', 'release']],
@@ -186,8 +235,7 @@ for (const [option, status, skipped] of [
   ['readbackFails', 'UNVERIFIED', ['bdc', 'connect', 'release']], ['nearExpiry', 'UNVERIFIED', ['bdc', 'connect', 'release']],
   ['invalidAddress', 'FAILED', ['connect']], ['connectFails', 'FAILED', ['ProductType', 'screenshot']],
   ['endpointExpiry', 'UNVERIFIED', ['connect', 'ProductType', 'screenshot', 'release']],
-  ['mismatch', 'FAILED', ['ProductType', 'screenshot']], ['metadataFails', 'FAILED', ['ProductVersion', 'screenshot']],
-  ['notIphone', 'FAILED', ['ProductVersion', 'screenshot']], ['osMismatch', 'FAILED', ['screenshot']],
+  ['mismatch', 'FAILED', ['ProductType', 'screenshot']], ['mismatchAfterRead', 'FAILED', ['ProductVersion', 'screenshot']],
   ['stolen', 'UNVERIFIED', ['ProductVersion', 'screenshot', 'release']], ['replaced', 'FAILED', ['ProductVersion', 'screenshot', 'release']],
   ['cleanupMissingGeneration', 'UNVERIFIED', ['ProductVersion', 'screenshot', 'release']],
   ['expired', 'UNVERIFIED', ['ProductVersion', 'screenshot', 'release']], ['interrupted', 'FAILED', ['ProductVersion', 'screenshot']],

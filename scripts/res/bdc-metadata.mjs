@@ -1,25 +1,29 @@
 const fields = new Set(['ProductType', 'ProductVersion']);
 const productType = /^(iPhone|iPad)\d{1,2},\d{1,2}$/;
 const productVersion = /^\d{1,3}(?:\.\d{1,3}){1,3}$/;
+const valueKind = value => Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
+const safeKey = key => /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key)
+  && !/(password|passwd|secret|token|api_?key|access_?key|credential|auth|session|cookie|address|endpoint|serial|udid)/i.test(key)
+  && !/\d{8}/.test(key) ? key : '<omitted>';
 
 export const isAppleProductType = (value, family) => {
   const match = typeof value === 'string' && productType.exec(value);
   return !!match && (!family || match[1] === family);
 };
 
-// Record only fixed shape labels, recognized keys/paths, line numbers and
-// canonical Apple model identifiers. Never retain arbitrary reply text/keys.
+// Record bounded JSON types/key names, recognized match paths, line numbers
+// and canonical Apple model identifiers. Never retain arbitrary reply values.
 export function parseBdcMetadata(output, field) {
   if (!fields.has(field)) throw Error('unsupported BDC metadata field');
   const text = output.toString(), lines = text.split(/\r?\n/);
   const evidence = { field, category: 'missing', lineCount: text ? lines.length : 0,
-    shapes: [], keys: [], matches: [], matchCount: 0, invalidCount: 0 };
+    shapes: [], keys: [], jsonStructure: [], matches: [], matchCount: 0, invalidCount: 0 };
   const values = new Set(), shapes = new Set(), keys = new Set();
-  let commandError = false, bounded = false;
+  let commandError = false, bounded = false, visits = 0;
   const add = (value, shape, line, path) => {
     shapes.add(shape); evidence.matchCount++;
     if (evidence.matches.length < 16) evidence.matches.push({ shape, line, path,
-      valueKind: Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value });
+      valueKind: valueKind(value) });
     if (typeof value === 'string') {
       value = value.trim();
       if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1).trim();
@@ -27,21 +31,44 @@ export function parseBdcMetadata(output, field) {
     if (typeof value === 'string' && (field === 'ProductType' ? productType : productVersion).test(value)) values.add(value);
     else evidence.invalidCount++;
   };
-  const visit = (value, line, path, depth) => {
+  const visit = (value, line, path, depth, scalar = true, structurePath = path) => {
     shapes.add('json');
-    if (depth > 4) { bounded = true; return; }
+    if (depth > 4 || ++visits > 512) { bounded = true; return; }
+    if (evidence.jsonStructure.length < 32) {
+      const entry = { line, path: structurePath, type: valueKind(value) };
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        entry.keys = [...new Set(Object.keys(value).slice(0, 16).map(safeKey))];
+        entry.keyCount = Object.keys(value).length;
+      }
+      evidence.jsonStructure.push(entry);
+    }
     if (typeof value === 'string') {
-      if ((field === 'ProductType' ? productType : productVersion).test(value.trim())) add(value, 'json', line, path);
-      else scan(value, line, path, depth + 1, true);
+      if (scalar) {
+        if ((field === 'ProductType' ? productType : productVersion).test(value.trim())) add(value, 'json', line, path);
+        else scan(value, line, path, depth + 1, true);
+      }
       return;
     }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      add(value, 'json', line, path); return;
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length && visits <= 512; i++) {
+        visit(value[i], line, [...path, i], depth + 1, false, [...structurePath, i]);
+      }
+      return;
     }
-    for (const key of ['code', 'data', 'ProductType', 'ProductVersion']) if (Object.hasOwn(value, key)) keys.add(key);
+    if (!value || typeof value !== 'object') {
+      if (scalar) add(value, 'json', line, path);
+      return;
+    }
+    for (const key of ['code', 'data', 'result', 'key', 'value', 'ProductType', 'ProductVersion']) if (Object.hasOwn(value, key)) keys.add(key);
     if (Object.hasOwn(value, 'code') && value.code !== 0) commandError = true;
     if (Object.hasOwn(value, field)) add(value[field], 'json', line, [...path, field]);
-    if (Object.hasOwn(value, 'data') && value.data !== null) visit(value.data, line, [...path, 'data'], depth + 1);
+    if (value.key === field && Object.hasOwn(value, 'value')) add(value.value, 'json', line, [...path, 'value']);
+    for (const [key, nested] of Object.entries(value)) {
+      const wrapper = ['data', 'result'].includes(key);
+      if (wrapper || nested && typeof nested === 'object' && key !== field && key !== 'value') {
+        visit(nested, line, [...path, wrapper ? key : '<object>'], depth + 1, wrapper, [...structurePath, safeKey(key)]);
+      }
+    }
   };
   const scan = (source, firstLine, path, depth, embedded = false) => {
     if (depth > 4) { bounded = true; return; }

@@ -24,8 +24,8 @@ function address(data) {
   return value;
 }
 
-// Only documented scalar/UDID replies are accepted. Unknown client formats stop
-// the run; raw replies, connection addresses and occupancy IDs never enter receipts.
+// Inventory replies must identify exactly the leased UDID. Metadata replies
+// are best-effort evidence; raw replies and private routes never enter receipts.
 function payload(output) {
   const text = output.toString().trim();
   try {
@@ -167,14 +167,29 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       outcomes.metadata = unknown;
       receipt.metadataEvidence = {};
       const info = name => {
-        receipt.metadataEvidence[name] = { field: name, category: 'unavailable' };
-        return phone(timeout => bdc.info(name, timeout, evidence => { receipt.metadataEvidence[name] = evidence; }));
+        receipt.metadataEvidence[name] = { field: name, category: 'unavailable', status: unknown };
+        // Catch only the optional read. The surrounding lease/UDID gates must
+        // still succeed, including the readback after a failed metadata command.
+        return phone(async timeout => {
+          try { return await bdc.info(name, timeout, evidence => { receipt.metadataEvidence[name] = { ...evidence, status: unknown }; }); }
+          catch {
+            if (receipt.metadataEvidence[name].category === 'unavailable') {
+              receipt.metadataEvidence[name].category = 'command-failed';
+            }
+            return undefined;
+          }
+        });
       };
       const hardwareModel = await info('ProductType');
-      need(isAppleProductType(hardwareModel, 'iPhone'), 'BDC did not identify an iPhone hardware model');
+      const hardwareVerified = isAppleProductType(hardwareModel, 'iPhone');
+      receipt.metadataEvidence.ProductType.status = hardwareVerified ? 'VERIFIED' : unknown;
       const version = await info('ProductVersion');
-      need(version === osVersion, 'BDC OS differs from the selected Dora iPhone');
-      receipt.observed = { hardwareModel, os: version }; outcomes.metadata = 'VERIFIED';
+      const versionVerified = version === osVersion;
+      receipt.metadataEvidence.ProductVersion.status = versionVerified ? 'VERIFIED' : unknown;
+      receipt.observed = {};
+      if (hardwareVerified) receipt.observed.hardwareModel = hardwareModel;
+      if (versionVerified) receipt.observed.os = version;
+      if (hardwareVerified && versionVerified) outcomes.metadata = 'VERIFIED';
     });
     await timed('screenshot', async () => {
       outcomes.screenshot = unknown;
