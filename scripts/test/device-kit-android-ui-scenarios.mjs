@@ -163,6 +163,101 @@ withDeviceFixture(({
   const beforeCapture = calls().length;
   blocked('FOREGROUND_MISMATCH', 'tap', 's21', ...uiApproved, '--element-text', 'Add sound');
   assert.ok(!calls().slice(beforeCapture).some(call => call.tool === 'adb' && call.args.includes('screencap')));
+  const windowEvidence = (attempt, reason) => {
+    const { details } = JSON.parse(attempt.stdout);
+    assert.equal(details.reason, reason);
+    assert.equal(path.dirname(details.windowDump), fs.realpathSync(uiDir));
+    assert.equal(fs.statSync(details.windowDump).mode & 0o777, 0o600);
+    const evidence = dump(details.windowDump);
+    assert.doesNotMatch(evidence, /fixture-user|@example|010-0101|RecorderActivity|PhoneWindow|private-value|a11dead|b22dead/);
+    assert.equal(JSON.parse(evidence).reason, reason);
+    return JSON.parse(evidence);
+  };
+  const wmDisplays = 'WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)';
+  const wmWindows = 'WINDOW MANAGER WINDOWS (dumpsys window windows)';
+  const focus = '  mCurrentFocus=Window{f00 u0 ' + env.FIXTURE_BUNDLE + '/.RecorderActivity}';
+  const aospDisplay = [
+    wmDisplays, '  Display: mDisplayId=0', focus, '  InsetsState',
+    '    mDisplayFrame=Rect(0, 0 - 400, 700)',
+    '      InsetsSource id=a11dead type=statusBars frame=[0,0][400,12] visible=true flags=[]',
+    '      InsetsSource id=2 type=navigationBars frame=[0,690][400,700] visible=true flags=[]',
+  ].join('\n');
+  const aospApp = [
+    '  Window #0 Window{f00 u0 ' + env.FIXTURE_BUNDLE + '/.RecorderActivity}:',
+    '    mDisplayId=0 rootTaskId=6', '    mOwnerUid=12345 showForAllUsers=false package=' + env.FIXTURE_BUNDLE,
+    '    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fmt=TRANSLUCENT}',
+    '    mHasSurface=true isReadyForDisplay()=true',
+    '    Frames: parent=[0,0][400,700] display=[0,0][400,700] frame=[0,0][400,700] last=[0,0][400,700]',
+    '    isOnScreen=true', '    isVisible=true',
+  ].join('\n');
+  const aospWindows = wmWindows + '\n' + aospApp + '\n  mTopFocusedDisplayId=0';
+  update({ background: false, backgroundOnUiTap: false, uiDetailed: aospDisplay + '\n' + aospWindows });
+  const beforeAosp14 = calls().length;
+  assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
+  assert.ok(!calls().slice(beforeAosp14).some(call => call.args.at(-1).endsWith("'window' 'windows'")));
+
+  // Android 15 adds sideHint and boundingRects. The explicit windows dump
+  // supplies Frames when this vendor's combined dump does not.
+  const aosp15 = aospDisplay.replaceAll('flags=[]', 'flags= sideHint=TOP boundingRects=null')
+    + '\n      InsetsSource id=0 type=mandatorySystemGestures frame=[0,0][0,0] visible=true flags= sideHint=NONE';
+  const noFrame = aospWindows.replace(/^    Frames:.*$/m, '');
+  update({ uiDetailed: aosp15 + '\n' + noFrame, uiDisplays: aosp15, uiWindows: aospWindows });
+  const beforeAosp15 = calls().length;
+  assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
+  assert.ok(calls().slice(beforeAosp15).some(call => call.args.at(-1).endsWith("'window' 'windows'")));
+
+  // Representative One UI formatting, with fake account data in window titles
+  // and intent/session fields that must never appear in the artifact.
+  const samsungDisplays = [
+    wmDisplays, '  Display #0 (built-in)', focus, '    InsetsState {',
+    '      displayFrame: Rect(0, 0 - 400, 700)',
+    '      InsetsSource{mType=ITYPE_STATUS_BAR mFrame=[0,0][400,12] mVisible=true}',
+    '      InsetsSource{mType=ITYPE_NAVIGATION_BAR mFrame=[0,690][400,700] mVisible=true}',
+    '    }', '  Display: mDisplayId=2 (external)', '  InsetsState',
+    '    mDisplayFrame=Rect(0, 0 - 500, 900)',
+    '      InsetsSource id=1 type=statusBars frame=[0,0][500,900] visible=true',
+  ].join('\n');
+  const samsungOverlay = [
+    '  Window #0 (layer=89): Window{b22dead u0 fixture-user@example.test +1-555-010-0101} extra fields:',
+    '    displayId: 0', '    mOwnerUid=1000 package=com.android.systemui',
+    '    mAttrs={ty=NOTIFICATION_SHADE title=fixture-user@example.test}',
+    '    mFrame: Rect(0, 20 - 400, 60)', '    isOnScreen=true',
+    '    mClient=PhoneWindow{private-value}',
+  ].join('\n');
+  const samsungWindows = overlay => wmWindows + '\n' + overlay + '\n'
+    + aospApp.replace('Window #0 Window', 'Window #1 (layer=10) Window').replace(/^    Frames:.*$/m, '    mFrame=[0,0][400,700]')
+    + '\n  mTopFocusedDisplayId=0';
+  update({ uiDetailed: 'Permission Denial: fixture-user@example.test', uiDisplays: samsungDisplays,
+    uiWindows: samsungWindows(samsungOverlay.replace('0, 20 - 400, 60', '0, 80 - 400, 120')) });
+  assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
+
+  const beforeWindowFailures = uiCalls().length;
+  update({ uiWindows: samsungWindows(samsungOverlay) });
+  const covered = windowEvidence(blocked('UI_TARGET_OCCLUDED', 'tap', 's21', ...uiApproved, ...addSound), 'covering-window');
+  assert.deepEqual(covered.split.windows[0].frame, [0, 20, 400, 60]);
+  assert.equal(covered.split.windows[0].type, 'NOTIFICATION_SHADE');
+  assert.equal(covered.split.windows[0].package, 'com.android.systemui');
+  assert.deepEqual(covered.split.displays[0].frame, [0, 0, 400, 700]);
+  assert.equal(covered.split.windows[1].target, true);
+
+  update({ uiWindows: samsungWindows(samsungOverlay.replace('Window{b22dead', 'UnparsedWindow{b22dead')) });
+  windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'window-order');
+  update({ uiWindows: samsungWindows(samsungOverlay.replace(/^    mFrame:.*$/m, '')) });
+  windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'occluder-frame');
+
+  update({ uiWindows: aospWindows, uiDisplays: aosp15, uiDisplaysSequence: [aosp15, aosp15.replace('400, 700)', '400, 701)')] });
+  windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'display-changed');
+  update({ uiDisplays: aosp15.replace('visible=true flags= sideHint=TOP boundingRects=null',
+    'visible=true flags= sideHint=TOP boundingRects=null\n      InsetsSource id=3 type=ime frame=[0,255][400,410] visible=true') });
+  const standaloneText = commandWithEnv(standaloneUiEnv, 'text', 's21',
+    ...uiApproved, '--task-dir', uiDir, '--value', searchText);
+  expectBlocked('UI_TARGET_OCCLUDED', standaloneText);
+  windowEvidence(standaloneText, 'visible-inset');
+  update({ uiDetailed: aosp15 + '\n' + aospWindows, uiDisplays: '', uiWindows: '' });
+  expectBlocked('USAGE', commandWithEnv(standaloneUiEnv, 'text', 's21', ...uiApproved, '--value', searchText));
+  update({ uiDetailed: '', uiDisplays: '', uiWindows: '' });
+  windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'window-dump-unavailable');
+  assert.equal(uiCalls().length, beforeWindowFailures);
   update({ uiXml: null, backgroundOnUiTap: false, background: false });
   if (priorUiHome === undefined) delete env.HOME; else env.HOME = priorUiHome;
   if (priorUiTaskDir === undefined) delete env.CODEX_WORKER_TASK_DIR; else env.CODEX_WORKER_TASK_DIR = priorUiTaskDir;

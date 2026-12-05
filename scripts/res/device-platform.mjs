@@ -9,6 +9,9 @@ export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const androidPackageName = owner => owner?.match(/^(android|systemui|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
+const androidDisplayHeader = /^Display(?:\s*:\s*mDisplayId\s*[:=]\s*|\s+#?)(\d+)\b/;
+const androidWindowRow = /^[ \t]*Window[ \t]+#[ \t]*(\d+)\b/;
+const androidWindowRowId = row => row.match(/^[^{]*\bWindow\{([a-f0-9]+)\s+u\d+\b[^}\r\n]*\}/i)?.[1];
 const androidRecord = /^(?:ActivityRecord|Window)\{([a-f0-9]+)\s+u(\d+)\s+([^}\r\n]+)\}/i;
 const androidPermissionControllers = new Set(['com.google.android.permissioncontroller', 'com.android.permissioncontroller']);
 const androidInstallers = new Set(['com.android.packageinstaller', 'com.google.android.packageinstaller']);
@@ -23,7 +26,7 @@ function androidOwners(output, fields, { activity = false, topFocusedDisplayId }
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
     if (line.startsWith('WINDOW MANAGER ')) display = undefined;
-    const header = line.match(/^Display(?:\s*:\s*mDisplayId\s*[:=]\s*|\s+#?)(\d+)\b/);
+    const header = line.match(androidDisplayHeader);
     if (header) {
       display = Number(header[1]);
       seenDisplays.add(display);
@@ -79,14 +82,17 @@ function androidOwner(rows, field, windowPackages) {
     : owners.size ? { field, user: null, packageName: null, ambiguous: true, candidates: [...owners.values()] } : null);
 }
 
+const androidWindowPackage = line =>
+  line.match(/^[ \t]*mOwnerUid=\d+\b[^\r\n]*?\bpackage=([A-Za-z0-9_.]+)(?=\s|$)/)?.[1];
+
 function androidWindowPackages(output) {
   const packages = new Map();
   let id;
   for (const line of output.split(/\r?\n/)) {
-    if (/^\s*Window #\d+\b/.test(line)) id = line.match(/Window\{([a-f0-9]+)\s/i)?.[1];
+    if (/^[ \t]*Window[ \t]+#/.test(line)) id = androidWindowRowId(line);
     else if (/^\s*WINDOW MANAGER\b/.test(line)) id = undefined;
     if (!id) continue;
-    const pkg = line.match(/^\s*mOwnerUid=\d+\b[^\r\n]*?\bpackage=([A-Za-z0-9_.]+)(?:\s|$)/)?.[1];
+    const pkg = androidWindowPackage(line);
     if (androidPackageName(pkg)) {
       packages.set(id, packages.has(id) && packages.get(id) !== pkg ? null : pkg);
       id = undefined;
@@ -122,50 +128,157 @@ function androidWindowFocus(output, detailed = false) {
     ...(topDisplay !== undefined && { topFocusedDisplayId: Number(topDisplay), otherDisplay: Number(topDisplay) !== 0 }) };
 }
 
-const windowRect = value => {
-  const match = /^\s*(?:Rect\()?\[?\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:\]\s*\[|-)\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:\]|\))?/.exec(value ?? '');
+const windowRect = (value, allowEmpty = false) => {
+  const text = value?.trimStart() ?? '';
+  const match = /^\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\](?=$|[\s,}])/.exec(text)
+    ?? /^Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*-\s*(-?\d+)\s*,\s*(-?\d+)\s*\)(?=$|[\s,}])/.exec(text);
   if (!match) return null;
   const rect = match.slice(1).map(Number);
-  return rect[0] < rect[2] && rect[1] < rect[3] ? rect : null;
+  const [left, top, right, bottom] = rect;
+  const valid = rect.every(Number.isSafeInteger) && (allowEmpty
+    ? left <= right && top <= bottom : left < right && top < bottom);
+  return valid ? rect : null;
 };
 const rectContains = ([left, top, right, bottom], [x, y]) => left <= x && x < right && top <= y && y < bottom;
 
-// AOSP dumps the default display InsetsState, then window Z order (top first).
-// Missing geometry is not evidence that a coordinate is safe.
-export function androidUiPoint(output, bundle, windowId, point) {
-  const live = androidLiveWindowDump(output);
-  const { current, otherDisplay } = androidWindowFocus(live, true);
-  if (otherDisplay || current?.window?.id !== windowId || current.user !== 0 || current.packageName !== bundle) return 'FOREGROUND_MISMATCH';
-  const displaySection = live.split(/^WINDOW MANAGER WINDOWS\b.*$/m);
-  if (displaySection.length !== 2) return 'UI_WINDOW_UNVERIFIED';
-  const [displays, windowList] = displaySection;
-  const defaultDisplay = displays.split(/^(?=\s*Display(?:\s*:\s*mDisplayId\s*[=:]\s*|\s+#?)\d+\b)/m)
-    .find(part => /^\s*Display(?:\s*:\s*mDisplayId\s*[=:]\s*|\s+#?)0\b/.test(part));
-  if (!defaultDisplay?.includes('InsetsState')) return 'UI_WINDOW_UNVERIFIED';
-  const displayFrame = windowRect(defaultDisplay.match(/\b(?:mDisplayFrame|displayFrame)\s*=\s*([^\r\n}]+)/)?.[1]);
-  if (!displayFrame) return 'UI_WINDOW_UNVERIFIED';
-  const rows = [...windowList.matchAll(/^\s*Window #(\d+)\s+Window\{([a-f\d]+)\s+u\d+\s+[^\r\n}]+\}[^\r\n]*$/gmi)];
-  const appIndex = rows.findIndex(row => row[2] === windowId);
-  if (appIndex < 0 || rows.slice(0, appIndex + 1).some((row, i) => Number(row[1]) !== i)) return 'UI_WINDOW_UNVERIFIED';
-  const details = i => windowList.slice(rows[i].index + rows[i][0].length, rows[i + 1]?.index);
-  const frame = block => windowRect(block.match(/(?:^|[ \t])(?:frame|mFrame)\s*=\s*([^\r\n}]+)/m)?.[1]);
-  const display = block => block.match(/\bmDisplayId\s*=\s*(-?\d+)\b/)?.[1];
-  const app = frame(details(appIndex));
-  if (!app || display(details(appIndex)) !== '0') return 'UI_WINDOW_UNVERIFIED';
+const windowFrame = (line, allowEmpty = false) =>
+  windowRect(line.match(/(?:^|[ \t{])(?:frame|mFrame)[ \t]*[:=][ \t]*(.*)/)?.[1], allowEmpty);
+const windowSections = output => androidLiveWindowDump(output).split(/^(?=[ \t]*WINDOW MANAGER )/m);
+const displaySections = sections => sections.filter(section => /^[ \t]*WINDOW MANAGER DISPLAY (?:CONTENTS|INSETS)\b/.test(section));
+const windowsSections = sections => sections.filter(section => /^[ \t]*WINDOW MANAGER WINDOWS\b/.test(section));
+const indent = line => line.length - line.trimStart().length;
+const insetTypes = new Map([
+  ['statusBar', 'statusBars'], ['ITYPE_STATUS_BAR', 'statusBars'], ['statusBars', 'statusBars'],
+  ['navigationBar', 'navigationBars'], ['ITYPE_NAVIGATION_BAR', 'navigationBars'], ['navigationBars', 'navigationBars'],
+  ['ime', 'ime'], ['ITYPE_IME', 'ime'], ['displayCutout', 'displayCutout'], ['ITYPE_DISPLAY_CUTOUT', 'displayCutout'],
+  ['captionBar', 'captionBar'], ['mandatorySystemGestures', 'mandatorySystemGestures'],
+]);
+const windowTypes = new Set(['BASE_APPLICATION', 'APPLICATION', 'APPLICATION_STARTING', 'APPLICATION_PANEL',
+  'APPLICATION_OVERLAY', 'STATUS_BAR', 'NAVIGATION_BAR', 'NOTIFICATION_SHADE', 'INPUT_METHOD', 'INPUT_METHOD_DIALOG',
+  'SYSTEM_ALERT', 'SYSTEM_DIALOG', 'WALLPAPER', 'TOAST']);
+
+function androidDisplayGeometry(sections) {
+  const displays = [];
+  for (const section of displaySections(sections)) {
+    let display;
+    for (const line of section.split(/\r?\n/)) {
+      const header = line.trim().match(androidDisplayHeader);
+      if (header) {
+        display = { id: Number(header[1]), indent: indent(line), states: [] };
+        displays.push(display);
+      }
+      if (!display) continue;
+      if (indent(line) <= display.indent + 2 && /^[ \t]*(?:mInsetsState[ \t]*[:=][ \t]*)?InsetsState\b/.test(line)) {
+        display.states.push({ indent: indent(line), lines: [line] });
+      } else {
+        const state = display.states.at(-1);
+        if (state && !state.closed && line.trim() && indent(line) > state.indent) state.lines.push(line);
+        else if (state && line.trim()) state.closed = true;
+      }
+    }
+  }
+  return displays.map(({ id, states }) => {
+    // The state owned by DisplayContent is shallower than provider and window dumps.
+    const depth = Math.min(...states.map(state => state.indent));
+    const candidates = states.filter(state => state.indent === depth);
+    const lines = candidates.length === 1 ? candidates[0].lines : [];
+    const frameLine = /^[ \t]*(?:mDisplayFrame|displayFrame)[ \t]*[:=][ \t]*(.*)/;
+    const frame = windowRect(lines.find(line => frameLine.test(line))?.match(frameLine)?.[1]
+      ?? lines[0]?.match(/\b(?:mDisplayFrame|displayFrame)[ \t]*[:=][ \t]*(.*)/)?.[1]);
+    const sources = lines.filter(line => /^[ \t]*InsetsSource(?=[ \t{])/.test(line)).map(line => {
+      const type = line.match(/\b(?:type|mType)[ \t]*[:=][ \t]*(\w+)/)?.[1];
+      return { type: insetTypes.get(type) ?? (type ? 'other' : null), frame: windowFrame(line, true),
+        visible: line.match(/\b(?:visible|mVisible)[ \t]*[:=][ \t]*(true|false)\b/)?.[1] ?? null };
+    });
+    return { id, stateCount: candidates.length, frame, sources };
+  });
+}
+
+function androidWindowGeometry(section) {
+  const rows = [];
+  let row;
+  for (const line of section.split(/\r?\n/)) {
+    // Keep unrecognized headers in the sequence so a covering window cannot disappear.
+    if (/^[ \t]*Window[ \t]+#/.test(line)) {
+      const order = line.match(androidWindowRow)?.[1];
+      row = { order: order === undefined ? null : Number(order), id: androidWindowRowId(line),
+        package: null, type: null, display: null, frame: null, visible: null, onScreen: null, hasSurface: null };
+      rows.push(row);
+      continue;
+    }
+    if (!row || !line.trim()) continue;
+    if (/^[ \t]*(?:Hiding System Alert Windows:|Windows |Clients waiting |mGlobalConfiguration=|mTopFocusedDisplayId[ \t]*[:=])/.test(line)) break;
+    const display = line.match(/^[ \t]*(?:mDisplayId|displayId)[ \t]*[:=][ \t]*(-?\d+)\b/)?.[1];
+    if (display !== undefined) row.display = Number(display);
+    const pkg = androidWindowPackage(line);
+    if (androidPackageName(pkg)) row.package = pkg;
+    if (/^[ \t]*mAttrs[ \t]*[:=]/.test(line)) {
+      const type = line.match(/\b(?:ty|type)[ \t]*[:=][ \t]*(\w+)\b/)?.[1];
+      row.type = /^\d{1,5}$/.test(type ?? '') || windowTypes.has(type) ? type : null;
+    }
+    if (/^[ \t]*(?:(?:Frames|mWindowFrames)[ \t]*:|(?:frame|mFrame)[ \t]*[:=])/.test(line)) {
+      row.frame = windowFrame(line);
+    }
+    if (/^[ \t]*(?:mDisplayId|displayId|isVisible|isOnScreen|mHasSurface)[ \t]*[:=]/.test(line)) {
+      for (const [field, name] of [['isVisible', 'visible'], ['isOnScreen', 'onScreen'], ['mHasSurface', 'hasSurface']]) {
+        const value = line.match(new RegExp('\\b' + field + '[ \\t]*[:=][ \\t]*(true|false)\\b'))?.[1];
+        if (value !== undefined) row[name] = value === 'true';
+      }
+    }
+  }
+  return rows;
+}
+
+// All persisted values come from parsed fields. Omit raw lines, titles,
+// component names, window IDs, inset IDs, and native stderr.
+const safeWindowRows = (rows, windowId) =>
+  rows.map(({ id, ...row }) => ({ ...row, recognized: !!id, target: id === windowId }));
+
+// AOSP lists windows top first. An input requires both display insets and an
+// unbroken window order through the focused app on that display.
+function androidUiPoint(output, bundle, windowId, point, displaysOutput = output) {
+  const sections = windowSections(output);
+  const displayed = windowSections(displaysOutput);
+  const windows = windowsSections(sections);
+  const displays = androidDisplayGeometry(displayed);
+  const rows = windows.length === 1 ? androidWindowGeometry(windows[0]) : [];
+  const { current, otherDisplay, topFocusedDisplayId } = androidWindowFocus(displaysOutput === output ? output : displaysOutput + '\n' + output, true);
+  const evidence = { displaySections: displaySections(displayed).length, windowSections: windows.length,
+    displays, windows: safeWindowRows(rows, windowId) };
+  const unknown = reason => ({ code: 'UI_WINDOW_UNVERIFIED', reason, evidence });
+  const occluded = reason => ({ code: 'UI_TARGET_OCCLUDED', reason, evidence });
+  const wrongFocus = owner => owner && (owner.window?.id !== windowId || owner.user !== 0 || owner.packageName !== bundle);
+  const windowsFocus = displaysOutput === output ? null : androidWindowFocus(output, true);
+  if (otherDisplay || wrongFocus(current) || windowsFocus?.otherDisplay || wrongFocus(windowsFocus?.current)) {
+    return { code: 'FOREGROUND_MISMATCH' };
+  }
+  if (!evidence.displaySections || windows.length !== 1) return unknown('no-window-manager-section');
+  const defaultDisplays = displays.filter(display => display.id === 0);
+  if (!defaultDisplays.length) return unknown('no-default-display');
+  const insetDisplays = defaultDisplays.filter(display => display.stateCount > 0);
+  if (insetDisplays.length !== 1 || insetDisplays[0].stateCount !== 1) return unknown('no-insets');
+  const { frame: displayFrame, sources } = insetDisplays[0];
+  if (!displayFrame) return unknown('no-display-frame');
+  if (!current) return unknown('focus-unverified');
+  if (topFocusedDisplayId === undefined && displays.some(item => item.id !== 0)) return unknown('focused-display-unverified');
+  const appIndex = rows.findIndex(row => row.id === windowId);
+  if (appIndex < 0) return unknown('app-window-missing');
+  const preceding = rows.slice(0, appIndex);
+  if (rows.filter(row => row.id === windowId).length !== 1
+    || rows.slice(0, appIndex + 1).some((row, index) => !row.id || row.order !== index)) return unknown('window-order');
+  const { frame: app, display } = rows[appIndex];
+  if (display !== 0) return unknown('app-window-display');
+  if (!app) return unknown('app-window-frame');
   const safe = [Math.max(app[0], displayFrame[0]), Math.max(app[1], displayFrame[1]),
     Math.min(app[2], displayFrame[2]), Math.min(app[3], displayFrame[3])];
-  let hasBarInsets = false;
-  for (const line of defaultDisplay.split(/\r?\n/)) {
-    const type = line.match(/\b(?:type|mType)=(statusBars?|navigationBars?|ime|displayCutout|captionBar|mandatorySystemGestures|ITYPE_(?:STATUS_BAR|NAVIGATION_BAR|IME|DISPLAY_CUTOUT))\b/i)?.[1];
-    if (!type || !/\bInsetsSource\b/.test(line)) continue;
-    if (/status|navigation/i.test(type)) hasBarInsets = true;
-    const visible = line.match(/\b(?:visible|mVisible)=(true|false)\b/i)?.[1];
-    if (visible === 'false') continue;
-    const inset = frame(line);
-    if (!inset || visible !== 'true') return 'UI_WINDOW_UNVERIFIED';
-    if (rectContains(inset, point)) return 'UI_TARGET_OCCLUDED';
-    if (/^(?:ime|ITYPE_IME)$/i.test(type)) continue;
-    // Clamp edge-to-edge sources to the app's safe frame. Partial sources
+  if (!sources.some(source => ['statusBars', 'navigationBars'].includes(source.type))) return unknown('no-bar-insets');
+  for (const { type, frame: inset, visible } of sources) {
+    if (!type) return unknown('inset-source-unverified');
+    if (type === 'other' || visible === 'false') continue;
+    if (!inset || visible !== 'true') return unknown('inset-geometry');
+    if (rectContains(inset, point)) return occluded('visible-inset');
+    if (type === 'ime' || inset[0] === inset[2] || inset[1] === inset[3]) continue;
+    // Clamp full-width or full-height edge sources. Partial sources
     // (cutouts, bubbles and floating IMEs) are handled by point containment.
     if (inset[0] <= safe[0] && inset[2] >= safe[2]) {
       if (inset[1] <= safe[1]) safe[1] = Math.max(safe[1], inset[3]);
@@ -175,18 +288,14 @@ export function androidUiPoint(output, bundle, windowId, point) {
       if (inset[2] >= safe[2]) safe[2] = Math.min(safe[2], inset[0]);
     }
   }
-  if (!hasBarInsets) return 'UI_WINDOW_UNVERIFIED';
-  if (!rectContains(safe, point)) return 'UI_TARGET_OCCLUDED';
-  for (let i = 0; i < appIndex; i++) {
-    const block = details(i);
-    const id = display(block);
-    if (id === undefined) return 'UI_WINDOW_UNVERIFIED';
-    if (id !== '0') continue;
-    const on = /\b(?:isVisible|isOnScreen|mHasSurface)=true\b/.test(block);
-    if (!on && /\b(?:mHasSurface|isOnScreen)=false\b/.test(block)) continue;
-    const covering = frame(block);
-    if (!covering) return 'UI_WINDOW_UNVERIFIED';
-    if (rectContains(covering, point)) return 'UI_TARGET_OCCLUDED';
+  if (!rectContains(safe, point)) return occluded('outside-safe-frame');
+  for (const row of preceding) {
+    if (row.display === null || row.display < 0) return unknown('occluder-display');
+    if (row.display !== 0) continue;
+    const on = row.visible || row.onScreen || row.hasSurface;
+    if (!on && (row.hasSurface === false || row.onScreen === false)) continue;
+    if (!row.frame) return unknown('occluder-frame');
+    if (rectContains(row.frame, point)) return occluded('covering-window');
   }
   return null;
 }
@@ -792,8 +901,40 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
       }
     },
     uiPoint: async (bundle, window, point) => {
-      const result = await shellResult(['dumpsys', 'window'], { timeout: 2500 });
-      return androidDumpRejected(result) ? 'UI_WINDOW_UNVERIFIED' : androidUiPoint(result.stdout.toString(), bundle, window, point);
+      const read = async (...args) => {
+        const result = await shellResult(['dumpsys', 'window', ...args], { timeout: 2500 });
+        if (!androidDumpRejected(result)) return result.stdout.toString().trimEnd();
+      };
+      const detailed = await read('-a');
+      const initial = detailed ? androidUiPoint(detailed, bundle, window, point)
+        : { code: 'UI_WINDOW_UNVERIFIED', reason: 'window-dump-unavailable', evidence: { available: false } };
+      if (initial?.code !== 'UI_WINDOW_UNVERIFIED') return initial;
+      const displays = await read('displays');
+      const windows = await read('windows');
+      const detailedEvidence = { reason: initial.reason, ...initial.evidence };
+      if (!displays || !windows) {
+        const split = { displaysAvailable: !!displays, windowsAvailable: !!windows,
+          displays: androidDisplayGeometry(windowSections(displays ?? '')),
+          windows: safeWindowRows(androidWindowGeometry(windowsSections(windowSections(windows ?? ''))[0] ?? ''), window) };
+        return { ...initial, evidence: { detailed: detailedEvidence, split } };
+      }
+      const issue = androidUiPoint(windows, bundle, window, point, displays);
+      if (issue) return issue.evidence ? { ...issue, evidence: { detailed: detailedEvidence, split: issue.evidence } } : issue;
+
+      // Each split read holds its own WM lock. Check the same display geometry
+      // and focus again after the window list before allowing input.
+      const confirmed = await read('displays');
+      const confirmedIssue = confirmed && androidUiPoint(windows, bundle, window, point, confirmed);
+      if (confirmedIssue && !confirmedIssue.evidence) return confirmedIssue;
+      const before = androidDisplayGeometry(windowSections(displays));
+      const after = androidDisplayGeometry(windowSections(confirmed ?? ''));
+      if (confirmed && !confirmedIssue && JSON.stringify(before) === JSON.stringify(after)) return null;
+      const reason = confirmed ? 'display-changed' : 'display-readback-unavailable';
+      return { code: confirmedIssue?.code ?? 'UI_WINDOW_UNVERIFIED', reason: confirmedIssue?.reason ?? reason,
+        evidence: { detailed: detailedEvidence, split: {
+          displaysBefore: before, displaysAfter: after,
+          windows: safeWindowRows(androidWindowGeometry(windowsSections(windowSections(windows))[0] ?? ''), window),
+        } } };
     },
     approvedUi: async (bundle, mode, selection) => {
       const result = await androidUiDump(bundle, 8000, mode, selection);

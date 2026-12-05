@@ -38,7 +38,7 @@ const options = {
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
-  text: ['bundle', 'name', 'approved-card', 'value', 'submit'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir'],
   terminate: ['bundle', 'name', 'approved-card'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
@@ -767,7 +767,7 @@ function controller(id, profile, context, lease, checkLease, native) {
   const boundsReceipt = (first, after) => ({ bounds: first.bounds, afterBounds: after?.bounds ?? null,
     sameNode: sameUiNode(first, after), boundsUnchanged: after ? sameBounds(first, after) : null });
 
-  async function stableUiTarget(bundle, mode, selection, first, unresolved) {
+  async function stableUiTarget(bundle, mode, selection, first, dir, unresolved) {
     await delay(300);
     const second = await approvedUiRead(bundle, mode, selection, first.window);
     if (!sameUiNode(first.target, second.target) || !sameBounds(first.target, second.target)) {
@@ -777,7 +777,15 @@ function controller(id, profile, context, lease, checkLease, native) {
     const [left, top, right, bottom] = second.target.bounds;
     const point = [Math.floor((left + right) / 2), Math.floor((top + bottom) / 2)];
     const issue = await device.uiPoint(bundle, second.window, point);
-    if (issue) fail(issue, 'the Android target or its unobscured window could not be verified', { bounds: second.target.bounds });
+    if (issue) {
+      const details = { bounds: second.target.bounds };
+      if (issue.evidence) {
+        details.reason = issue.reason;
+        details.windowDump = uiOutput(path.join(dir, 'android-ui-window-' + randomUUID() + '.json'), dir);
+        writeNew(details.windowDump, json({ reason: issue.reason, ...issue.evidence }));
+      }
+      fail(issue.code, 'the Android target or its unobscured window could not be verified', details);
+    }
     return point;
   }
 
@@ -1407,7 +1415,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         writeNew(uiDump, first.dump + '\n');
         fail('UI_TARGET_UNRESOLVED', 'no unique tappable node matched the approved selector', { uiDump, matches: first.matches });
       }
-      const point = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dump => {
+      const point = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dir, dump => {
         writeNew(uiDump, dump + '\n');
         return { uiDump };
       });
@@ -1431,10 +1439,11 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (!/^[ -~]+$/.test(opts.value) || opts.value.includes('%s')) {
         fail('TEXT_UNSUPPORTED', 'Android text requires printable ASCII without a literal %s sequence');
       }
+      const dir = uiTaskDirectory(opts, context.task);
       const selection = { target: parseUiSelector(field), labels };
       const first = await approvedUiRead(opts.bundle, 'ui-field', selection);
       if (!first.target) fail('UI_FIELD_UNVERIFIED', 'the focused editable field does not match the approved field');
-      await stableUiTarget(opts.bundle, 'ui-field', selection, first);
+      await stableUiTarget(opts.bundle, 'ui-field', selection, first, dir);
       logAccountAction('text', opts.bundle, opts['approved-card']);
       await approvedUiInput(['text', opts.value], 'text input');
       const after = await approvedUiRead(opts.bundle, 'ui-field', selection, first.window);
@@ -1443,7 +1452,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
       let afterSubmit;
       if (opts.submit) {
-        await stableUiTarget(opts.bundle, 'ui-field', selection, after);
+        await stableUiTarget(opts.bundle, 'ui-field', selection, after, dir);
         await approvedUiInput(['keyevent', 'KEYCODE_ENTER'], 'text submit');
         const window = await approvedUiFocus(opts.bundle);
         afterSubmit = boundsReceipt(after.target, await postUiTarget(opts.bundle, 'ui-field', selection, window));

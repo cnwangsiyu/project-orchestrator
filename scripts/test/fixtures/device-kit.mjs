@@ -374,7 +374,8 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'wm') { if (!s.dismissNoEffect && !s.androidSecure) { s.locked = false; save(); } }
   else if (words[1] === 'power') out('  mWakefulness=' + (s.awake ? 'Awake' : 'Dozing') +
     (s.androidDisplay ? '\nDisplay Power: state=' + s.androidDisplay : ''));
-  else if (words[1] === 'window' && !words[2]) {
+  else if (words[1] === 'window' && (!words[2] || words[2] === '-a')) {
+    if (words[2] === '-a' && s.uiDetailed !== undefined) { out(s.uiDetailed); process.exit(0); }
     if (s.launchWindow) { out(s.launchWindow); process.exit(0); }
     const wrongFocus = s.dialogWrongFocus || s.background || s.dialog === 'confirm-pending' && s.confirmWrongFocus;
     const focus = s.focusSequence?.shift();
@@ -396,7 +397,11 @@ else if (tool === 'xcrun') {
         : 'Window{f00 u' + (s.dialogFocusUser ?? 0) + ' ' + (focus === 'starting-window' ? 'Splash Screen ' : '') + owner +
           (s.dialogFocusBare ? '' : '/' + activity) + '}') +
       '\n  mFocusedApp=' + (focus === 'splash-gap' || !s.focusedApp ? 'null' : 'ActivityRecord{f01 u0 ' + s.focusedApp + '/.FixtureActivity t1}') + windowReport);
-  } else if (words[1] === 'window' && words[2] === 'displays') out(s.launchWindowDisplays ?? '');
+  } else if (words[1] === 'window' && words[2] === 'displays') {
+    const next = s.uiDisplaysSequence?.shift();
+    if (next !== undefined) save();
+    out(next ?? s.uiDisplays ?? s.launchWindowDisplays ?? '');
+  } else if (words[1] === 'window' && words[2] === 'windows' && s.uiWindows !== undefined) out(s.uiWindows);
   else if (words[1] === 'window') out('  KeyguardServiceDelegate\n    showing=' + s.locked +
     (s.lockSecurityUnknown ? '' : '\n    secure=' + Boolean(s.androidSecure)) + '\n    currentUser=' + (s.androidKeyguardUser ?? 0));
   else if (words[1] === 'activity' && words[2] === '-p') out('fixture scoped activities for ' + words[3]);
