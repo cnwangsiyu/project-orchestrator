@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
+import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -40,11 +41,6 @@ function payload(output) {
   }
 }
 
-function scalar(output, name) {
-  const value = payload(output);
-  return value && typeof value === 'object' && !Array.isArray(value) ? value[name] : value;
-}
-
 export function privateBdc(profile) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
@@ -52,10 +48,10 @@ export function privateBdc(profile) {
   // this subprocess a fresh home, with no inherited BDC overrides or sessions.
   const env = { PATH: process.env.PATH, HOME: scratch, TMPDIR: scratch, LANG: 'C' };
   let attempted = false, selected, endpoint;
-  const run = async (args, timeout) => {
+  const run = async (args, timeout, checkPayload = true) => {
     const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout });
     need(result.code === 0, 'private BDC command failed');
-    payload(result.output); // BDC can report a JSON error even with exit status zero.
+    if (checkPayload) payload(result.output); // Metadata also checks envelopes among extra lines.
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
@@ -69,9 +65,15 @@ export function privateBdc(profile) {
       const rows = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/).filter(Boolean) : [];
       need(rows.length === 1 && rows[0] === selected, 'BDC inventory does not identify exactly the leased serial');
     },
-    async info(name, timeout) {
+    async info(name, timeout, recordEvidence = () => {}) {
       need(['ProductType', 'ProductVersion'].includes(name), 'unsupported BDC metadata read');
-      return scalar(await run(['get-deviceinfo', '--argument', name, '--option', 'json', ...flags(timeout)], timeout), name);
+      let output;
+      try { output = await run(['get-deviceinfo', '--argument', name, '--option', 'json', ...flags(timeout)], timeout, false); }
+      catch (error) { recordEvidence({ field: name, category: 'command-failed' }); throw error; }
+      const { value, evidence } = parseBdcMetadata(output, name);
+      recordEvidence(evidence);
+      need(evidence.category === 'matched', `BDC ${name} reply was ${evidence.category}`);
+      return value;
     },
     async screenshot(timeout) {
       const file = path.join(scratch, 'screen.png');
@@ -163,9 +165,14 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     });
     await timed('metadata', async () => {
       outcomes.metadata = unknown;
-      const hardwareModel = await phone(timeout => bdc.info('ProductType', timeout));
-      need(typeof hardwareModel === 'string' && /^iPhone\d+,\d+$/.test(hardwareModel), 'BDC did not identify an iPhone hardware model');
-      const version = await phone(timeout => bdc.info('ProductVersion', timeout));
+      receipt.metadataEvidence = {};
+      const info = name => {
+        receipt.metadataEvidence[name] = { field: name, category: 'unavailable' };
+        return phone(timeout => bdc.info(name, timeout, evidence => { receipt.metadataEvidence[name] = evidence; }));
+      };
+      const hardwareModel = await info('ProductType');
+      need(isAppleProductType(hardwareModel, 'iPhone'), 'BDC did not identify an iPhone hardware model');
+      const version = await info('ProductVersion');
       need(version === osVersion, 'BDC OS differs from the selected Dora iPhone');
       receipt.observed = { hardwareModel, os: version }; outcomes.metadata = 'VERIFIED';
     });

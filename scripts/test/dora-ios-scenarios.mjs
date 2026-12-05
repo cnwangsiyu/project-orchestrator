@@ -7,10 +7,71 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { runDoraIosLease, doraIosCli, privateBdc, checkBdc } from '../res/dora-ios.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
+import { isAppleProductType, parseBdcMetadata } from '../res/bdc-metadata.mjs';
 
 const profile = leaseProfiles['dora-ios'];
 const serial = 'FAKE-IPHONE-0001', model = 'iPhone 17', osVersion = '26.6.1';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=', 'base64');
+
+// Docs specify JSON/XML and a queried key; the live receipt establishes a
+// validation failure but omits the raw reply. Cover representative formats,
+// rather than claiming any synthetic example is the captured live response.
+const formats = [
+  ['scalar', (field, value) => `\n${value}\r\n`, 'scalar'],
+  ['JSON scalar', (field, value) => JSON.stringify(value), 'json'],
+  ['JSON keyed', (field, value) => JSON.stringify({ [field]: value, ExtraDetail: 'fixture detail omitted' }), 'json'],
+  ['JSON envelope', (field, value) => JSON.stringify({ code: 0, data: { [field]: value } }), 'json'],
+  ['JSON envelope scalar', (field, value) => JSON.stringify({ code: 0, data: value }), 'json'],
+  ['JSON serialized data', (field, value) => JSON.stringify({ code: 0, data: JSON.stringify({ [field]: value }) }), 'json'],
+  ['JSON text data', (field, value) => JSON.stringify({ code: 0, data: `completed\n${field}: ${value}` }), 'key-value'],
+  ['key: value', (field, value) => `${field}: ${value}`, 'key-value'],
+  ['quoted key/value', (field, value) => `"${field}" = '${value}'`, 'key-value'],
+  ['extra text lines', (field, value) => `fixture detail omitted\n${field}: ${value}\ncompleted`, 'key-value'],
+  ['pretty JSON with extra lines', (field, value) => `connected\n${JSON.stringify({ code: 0, data: { [field]: value, ExtraDetail: 'fixture detail omitted' } }, null, 2)}\ndone`, 'json'],
+  ['XML plist', (field, value) => `<?xml version="1.0"?><plist><dict><key>${field}</key><string>${value}</string></dict></plist>`, 'xml'],
+];
+for (const [label, format, shape] of formats) {
+  for (const [field, value] of [['ProductType', 'iPhone18,3'], ['ProductVersion', '26.2']]) {
+    const parsed = parseBdcMetadata(Buffer.from(format(field, value)), field);
+    assert.equal(parsed.value, value, label); assert.equal(parsed.evidence.category, 'matched', label);
+    assert(parsed.evidence.shapes.includes(shape), label);
+    const saved = JSON.stringify(parsed.evidence);
+    assert(!saved.includes('ExtraDetail') && !saved.includes('fixture detail omitted'));
+    if (field === 'ProductType') assert.deepEqual(parsed.evidence.productTypes, [value]);
+    else assert(!saved.includes(value)); // Only ProductType values may enter shape evidence.
+  }
+}
+for (const value of ['iPhone18,3', 'iPhone1,1', 'iPhone99,99', 'iPad13,1', 'iPad99,99']) {
+  assert(isAppleProductType(value));
+  assert.equal(parseBdcMetadata(`ProductType: ${value}`, 'ProductType').value, value);
+}
+for (const value of ['iPhone100,3', 'iPhone18,100', 'iPad100,1', 'iphone18,3', 'iPod9,1', 'iPhone18,3 trailing']) {
+  assert(!isAppleProductType(value));
+  assert.equal(parseBdcMetadata(`ProductType: ${value}`, 'ProductType').evidence.category, 'invalid');
+}
+assert(!isAppleProductType('iPad13,1', 'iPhone'));
+assert(!isAppleProductType('iPhone18,3', 'i'));
+for (const [reply, category] of [
+  ['', 'missing'], ['fixture detail omitted', 'missing'],
+  ['{"ExtraDetail":"fixture detail omitted"}', 'missing'],
+  ['{"ProductType":18}', 'invalid'], ['{"ProductType":{"value":"iPhone18,3"}}', 'invalid'],
+  ['ProductType: iPhone18,3\nProductType: iPhone17,2', 'ambiguous'],
+  ['ProductType: iPhone18,3\nProductType: fixture detail omitted', 'invalid'],
+  ['connected\n{"code":201,"data":{"ProductType":"iPhone18,3"}}\ndone', 'command-error'],
+  ['{"code":"0","data":"iPhone18,3"}', 'command-error'],
+  ['x'.repeat(65537), 'bounded'],
+]) {
+  const parsed = parseBdcMetadata(reply, 'ProductType');
+  assert.equal(parsed.evidence.category, category); assert.equal(parsed.value, undefined);
+  assert(!JSON.stringify(parsed.evidence).includes('fixture detail omitted'));
+}
+assert.equal(parseBdcMetadata('ProductType: iPhone18,3\niPhone18,3', 'ProductType').value, 'iPhone18,3');
+assert.equal(parseBdcMetadata('connected\nProductType: iPhone18,3\ndone', 'ProductType').evidence.matches[0].line, 2);
+assert.equal(parseBdcMetadata('\n\nProductType: iPhone18,3\n', 'ProductType').evidence.matches[0].line, 3);
+assert.equal(parseBdcMetadata(JSON.stringify({ data: 'connected\nProductType: iPhone18,3' }), 'ProductType').evidence.matches[0].line, 1);
+const boundedEvidence = parseBdcMetadata(Array(40).fill('ProductType: iPhone18,3').join('\n'), 'ProductType').evidence;
+assert.equal(boundedEvidence.matchCount, 40); assert.equal(boundedEvidence.matches.length, 16);
+assert.throws(() => parseBdcMetadata('fixture', 'unsupported'), /unsupported/);
 
 async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-ios-'));
@@ -66,7 +127,7 @@ async function scenario(options = {}) {
       assert(timeout > 0 && timeout <= 8000); calls.push('devices');
       if (options.mismatch) throw Error('private serial mismatch');
     },
-    async info(name, timeout) {
+    async info(name, timeout, recordEvidence) {
       assert(timeout > 0 && timeout <= 8000); calls.push(name); infoReads++;
       if (options.metadataFails) throw Error('private metadata detail');
       if (infoReads === 1) {
@@ -76,7 +137,11 @@ async function scenario(options = {}) {
         if (options.interrupted) options.cancelled = true;
         if (options.cleanupMissingGeneration) options.missingGeneration = true;
       }
-      return name === 'ProductType' ? (options.notIphone ? 'iPad13,1' : 'iPhone18,3') : (options.osMismatch ? '18.5' : osVersion);
+      const value = name === 'ProductType' ? (options.notIphone ? 'iPad13,1' : 'iPhone18,3') : (options.osMismatch ? '18.5' : osVersion);
+      const reply = options.metadataReply?.(name, value) ?? JSON.stringify({ [name]: value });
+      const parsed = parseBdcMetadata(reply, name); recordEvidence(parsed.evidence);
+      if (parsed.evidence.category !== 'matched') throw Error('private metadata validation detail');
+      return parsed.value;
     },
     async screenshot() {
       calls.push('screenshot');
@@ -103,6 +168,17 @@ assert.equal(ok.result.status, 'PASS'); assert(ok.image);
 assert.deepEqual(ok.result.observed, { hardwareModel: 'iPhone18,3', os: osVersion });
 assert.deepEqual(ok.result.cleanup, { disconnect: 'disconnected', client: 'removed', release: 'generation absent', registration: 'deregistered' });
 assert.equal(ok.result.outcomes.screenshot, 'VERIFIED');
+for (const [label, format] of formats) {
+  const { result, image } = await scenario({ metadataReply: format });
+  assert.equal(result.status, 'PASS', label); assert(image, label);
+  assert.equal(result.metadataEvidence.ProductType.category, 'matched', label);
+  assert.deepEqual(result.metadataEvidence.ProductType.productTypes, ['iPhone18,3']);
+}
+const invalidMetadata = await scenario({ metadataReply: () => 'ProductType: fixture detail omitted' });
+assert.equal(invalidMetadata.result.status, 'FAILED'); assert(!invalidMetadata.image);
+assert.equal(invalidMetadata.result.metadataEvidence.ProductType.category, 'invalid');
+assert(!invalidMetadata.calls.includes('ProductVersion'));
+assert.equal(invalidMetadata.result.cleanup.release, 'generation absent');
 for (const [option, status, skipped] of [
   ['busy', 'FAILED', ['occupy', 'release']], ['wrongPlatform', 'FAILED', ['occupy', 'release']],
   ['incompleteList', 'FAILED', ['occupy', 'connect', 'release']],
@@ -130,12 +206,15 @@ for (const [option, status, skipped] of [
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-private-bdc-')));
 try {
   const executable = path.join(tmp, 'bdc'), trace = path.join(tmp, 'trace.json'), fail = path.join(tmp, 'fail');
+  const metadataReply = path.join(tmp, 'metadata-reply'), metadataExit = path.join(tmp, 'metadata-exit');
   const script = `#!${process.execPath}
 import fs from 'node:fs'; import path from 'node:path';
 const args=process.argv.slice(2), verb=args[0], home=process.env.HOME;
 if(verb==='list-devices'&&fs.existsSync(${JSON.stringify(fail)})){process.stdout.write(JSON.stringify({code:201,message:'private failure detail'}));process.exit(0);}
 const t=fs.existsSync(${JSON.stringify(trace)})?JSON.parse(fs.readFileSync(${JSON.stringify(trace)},'utf8')):[];
 t.push({verb,args,home,overrides:Object.keys(process.env).filter(k=>k.startsWith('BDC_'))});fs.writeFileSync(${JSON.stringify(trace)},JSON.stringify(t));
+if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataExit)}))process.exit(2);
+if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataReply)})){process.stdout.write(fs.readFileSync(${JSON.stringify(metadataReply)}));process.exit(0);}
 const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remote')});
 if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.writeFileSync(route,'fixture route');}
 if(verb==='disconnect')fs.rmSync(route,{force:true});
@@ -149,6 +228,27 @@ process.stdout.write(JSON.stringify({code:0,data:value}));
   const client = privateBdc(pinned);
   await client.connect('fixture.example.test:9999', serial, 4000);
   await client.devices(4000); assert.equal(await client.info('ProductType', 4000), 'iPhone18,3');
+  for (const [label, format, shape] of formats) {
+    for (const [field, value] of [['ProductType','iPhone18,3'],['ProductVersion','26.2']]) {
+      fs.writeFileSync(metadataReply,format(field,value));
+      let evidence;
+      assert.equal(await client.info(field,4000,result=>{evidence=result;}),value,label);
+      assert.equal(evidence.category,'matched');assert(evidence.shapes.includes(shape));
+    }
+  }
+  for (const [reply,category] of [
+    ['connected\n{"code":201,"data":"iPhone18,3"}\ndone','command-error'],
+    ['ProductType: iPhone18,3\nProductType: iPad13,1','ambiguous'],
+    ['ProductType: fixture detail omitted','invalid'],
+  ]) {
+    fs.writeFileSync(metadataReply,reply);let evidence;
+    await assert.rejects(client.info('ProductType',4000,result=>{evidence=result;}),new RegExp(category));
+    assert.equal(evidence.category,category);assert(!JSON.stringify(evidence).includes('fixture detail omitted'));
+  }
+  fs.writeFileSync(metadataExit,'fixture');let failedCommandEvidence;
+  await assert.rejects(client.info('ProductType',4000,result=>{failedCommandEvidence=result;}),/command failed/);
+  assert.equal(failedCommandEvidence.category,'command-failed');
+  fs.unlinkSync(metadataExit);fs.unlinkSync(metadataReply);
   fs.writeFileSync(fail,'fixture'); await assert.rejects(client.devices(4000),/confirm success/); fs.unlinkSync(fail);
   assert((await client.screenshot(4000)).equals(png));
   await assert.rejects(client.info('LoginFixture', 4000), /unsupported/);
