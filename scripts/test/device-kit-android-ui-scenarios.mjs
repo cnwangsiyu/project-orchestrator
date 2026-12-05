@@ -169,6 +169,15 @@ withDeviceFixture(({
   blocked('UI_FIELD_UNVERIFIED', 'text', 's21', ...uiApproved, '--value', searchText, '--submit');
   blocked('UI_FIELD_UNVERIFIED', 'text', 's21', ...uiApproved, '--value', searchText);
   assert.equal(uiCalls().length, beforeUiSubmitFailure + 1);
+  // A trailing clear button may narrow the field after input; any other bounds change still fails.
+  update({ uiXmlAfterText: uiXml.replace('fixture existing query', searchText).replace('[0,260][380,310]', '[0,260][290,310]') });
+  const shrunk = pass('text', 's21', ...uiApproved, '--value', searchText, '--submit');
+  assert.equal(shrunk.submitted, true);
+  assert.equal(shrunk.boundsUnchanged, false);
+  for (const moved of ['[5,260][290,310]', '[0,262][290,310]', '[0,260][390,310]']) {
+    update({ uiXmlAfterText: uiXml.replace('fixture existing query', searchText).replace('[0,260][380,310]', moved) });
+    blocked('UI_FIELD_UNVERIFIED', 'text', 's21', ...uiApproved, '--value', searchText, '--submit');
+  }
   update({ uiXml, uiXmlAfterText: null, backgroundOnUiTap: true });
   const beforeCapture = calls().length;
   blocked('FOREGROUND_MISMATCH', 'tap', 's21', ...uiApproved, '--element-text', 'Add sound');

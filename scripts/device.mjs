@@ -764,6 +764,12 @@ function controller(id, profile, context, lease, checkLease, native) {
   };
   const sameUiNode = (first, after) => !!after && JSON.stringify(first.node) === JSON.stringify(after.node);
   const sameBounds = (first, after) => !!after && JSON.stringify(first.bounds) === JSON.stringify(after.bounds);
+  // After text input a field may show a trailing clear button: only its right edge may move inward.
+  const sameFieldAfterText = (first, after) => {
+    if (!sameUiNode(first, after) || !Array.isArray(first.bounds) || !Array.isArray(after.bounds)) return false;
+    const [left, top, right, bottom] = first.bounds, [l2, t2, r2, b2] = after.bounds;
+    return l2 === left && t2 === top && b2 === bottom && r2 <= right && r2 > l2;
+  };
   const boundsReceipt = (first, after) => ({ bounds: first.bounds, afterBounds: after?.bounds ?? null,
     sameNode: sameUiNode(first, after), boundsUnchanged: after ? sameBounds(first, after) : null });
 
@@ -1447,7 +1453,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       logAccountAction('text', opts.bundle, opts['approved-card']);
       await approvedUiInput(['text', opts.value], 'text input');
       const after = await approvedUiRead(opts.bundle, 'ui-field', selection, first.window);
-      if (!sameUiNode(first.target, after.target) || !sameBounds(first.target, after.target)) {
+      if (!after.target || !sameFieldAfterText(first.target, after.target)) {
         fail('UI_FIELD_UNVERIFIED', 'the original editable field could not be reverified after text input', boundsReceipt(first.target, after.target));
       }
       let afterSubmit;
