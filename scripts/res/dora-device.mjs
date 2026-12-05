@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidLaunchFocus, shellQuote, UNKNOWN } from './device-platform.mjs';
+import { androidLaunchFocus, androidScreen, shellQuote, UNKNOWN } from './device-platform.mjs';
 import { doraUsage } from './dora-usage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -261,7 +261,7 @@ function packageOutcome({ code, output, stderr }, install) {
 export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, {
   call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard,
 } = {}) {
-  const receipt = { status: 'FAILED', kind: profile.kind, timingsMs: {}, cleanup: {},
+  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, leaseVerified: false, timingsMs: {}, cleanup: {},
     outcomes: { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' } };
   const { timingsMs, cleanup, outcomes } = receipt;
   const timed = async (name, fn) => {
@@ -270,6 +270,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   };
   let issued = false, sessionId, registered, adb, target, transport, installIssued = false, removed = false;
   let deadline, suspectConfirmation = false, removeAttempted = false, cleaningUp = false;
+  let screenBeforeWake, screenChanged = false;
   const { bundle, activity, sha256 } = fixture;
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const owned = async (device) => {
@@ -355,11 +356,61 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     const gotHash = (await shell('sha256sum', apk)).match(/^([a-f0-9]{64})\s+\//)?.[1];
     need(gotHash === sha256, 'installed fixture SHA-256 differs from the signed APK');
   };
+  const dump = async (name, ...args) => {
+    const start = performance.now();
+    let output = '', outcome = 'COMMAND_UNVERIFIED';
+    try {
+      // Bound both the Android service dump and the ADB/network wait. The
+      // display summary includes focus fields omitted by `window windows`.
+      output = text(await device(['shell', ['dumpsys', '-t', '5', ...args].map(shellQuote).join(' ')], 12_000));
+      outcome = /DUMP TIMEOUT|dump timed out/i.test(output) ? 'TIMEOUT'
+        : /Permission Denial|Can't find service/i.test(output) ? 'COMMAND_UNVERIFIED' : 'PASS';
+    } catch (error) {
+      outcome = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'COMMAND_UNVERIFIED';
+    }
+    (receipt.probes ??= {})[name] = { outcome, durationMs: Math.round(performance.now() - start) };
+    return { output: outcome === 'PASS' ? output : '', outcome };
+  };
+  const screenState = async () => {
+    const power = await dump('power', 'power');
+    const policy = await dump('keyguard', 'window', 'policy');
+    return androidScreen(power.output, policy.output, { keyguardDetails: true });
+  };
+  const unlocked = state => state.screen === 'on' && state.locked === false && state.secure === false
+    && (state.keyguardUser === undefined || state.keyguardUser === 0);
+  const prepareScreen = async () => {
+    screenBeforeWake = await screenState();
+    receipt.screenBeforeWake = screenBeforeWake;
+    need(screenBeforeWake.secure === false, 'Dora secure or unverified keyguard; no unlock allowed');
+    need(screenBeforeWake.keyguardUser === undefined || screenBeforeWake.keyguardUser === 0, 'Dora keyguard user is not Android user 0');
+    need(['on', 'off-or-dozing'].includes(screenBeforeWake.screen), 'Dora screen state is unverified');
+    // Wake is not an unlock. Never swipe, dismiss keyguard, or enter a PIN.
+    await gate();
+    await verifyTransport();
+    await checkedUsers();
+    screenChanged = screenBeforeWake.screen !== 'on';
+    await shell('input', 'keyevent', 'KEYCODE_WAKEUP');
+    receipt.screenBeforeLaunch = await screenState();
+    need(unlocked(receipt.screenBeforeLaunch), 'Dora screen is off, locked or unverified; no unlock allowed');
+  };
   const foreground = async () => {
-    const window = await shell('dumpsys', 'window', 'windows');
-    const activity = await shell('dumpsys', 'activity', 'activities');
-    const { foreground: inFront, focus } = androidLaunchFocus(window, activity, bundle);
-    need(inFront === true && focus.mCurrentFocus?.packageName === bundle, 'Dora fixture foreground unverified');
+    const window = await dump('windowFocus', 'window', 'displays');
+    const activity = await dump('resumedActivity', 'activity', 'activities');
+    const { foreground: inFront, focus } = androidLaunchFocus(window.output, activity.output, bundle);
+    // Keep only component names, never raw dumps, window titles or activity extras.
+    const component = owner => owner ? { packageName: owner.packageName, activity: owner.activity } : null;
+    receipt.foregroundEvidence = {
+      screen: await screenState(),
+      mCurrentFocus: component(focus.mCurrentFocus),
+      mFocusedApp: component(focus.mFocusedApp),
+      topResumedActivity: component(focus.topResumedActivity),
+    };
+    const failed = window.outcome !== 'PASS' ? ['windowFocus', window.outcome]
+      : activity.outcome !== 'PASS' ? ['resumedActivity', activity.outcome] : null;
+    if (failed) throw new DoraError(`Dora foreground ${failed[0]}: ${failed[1]}`);
+    // A null window focus may be valid when the fixture is the resumed activity.
+    // The shared parser still gives a real foreign or system window priority.
+    need(unlocked(receipt.foregroundEvidence.screen) && inFront === true, 'Dora fixture foreground unverified');
   };
   const uninstall = async (cleaning = false) => {
     outcomes.cleanup = 'PRECHECK_UNVERIFIED';
@@ -413,6 +464,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       deadline = Math.min(requestDeadline, epoch(current.session.to_release_at));
       need(now() + 35_000 < deadline, 'Dora expiry is unverified or too close');
       await owned(current);
+      receipt.leaseVerified = true;
     });
     // Only this wrapper dispatches to the transient device, and only while
     // both the registered deadline and the provider's generation are current.
@@ -447,6 +499,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       await verifyTransport();
       await checkedUsers();
       await verifyApk();
+      await prepareScreen();
+      await gate();
+      await verifyTransport();
       const result = await shell('am', 'start', '-W', '--user', '0', '-n', `${bundle}/${activity}`);
       need(/^Status:\s*ok\s*$/m.test(result), 'fixture launch did not return Status: ok');
       receipt.activityMs = {
@@ -499,6 +554,19 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       try { await timed('cleanupUninstall', () => uninstall(true)); } catch {
         if (lastUserInventory) receipt.userInventory ??= lastUserInventory;
       }
+    }
+    if (screenChanged) {
+      cleanup.screen = UNKNOWN;
+      try {
+        await timed('restoreScreen', async () => {
+          await gate(true);
+          await verifyTransport();
+          await checkedUsers();
+          await shell('input', 'keyevent', 'KEYCODE_SLEEP');
+          receipt.screenAfterRestore = await screenState();
+          if (receipt.screenAfterRestore.screen === 'off-or-dozing') cleanup.screen = 'restored-off-or-dozing';
+        });
+      } catch { /* Release still runs when screen restoration cannot be verified. */ }
     }
     cleanup.fixture = removed ? 'absent' : installIssued ? UNKNOWN : 'unchanged';
     if (adb) {
@@ -611,7 +679,8 @@ export async function doraCli(args, { profile, root, lock }) {
   const allowedVendor = values.get('allow-confirmation-vendor')?.toLowerCase();
   need([by, project, task].every(value => idPattern.test(value)) && serialPattern.test(serial)
     && (allowedVendor === undefined || confirmationVendors.includes(allowedVendor))
-    && /^[A-Za-z0-9._-]{2,40}$/.test(model) && Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99
+    && model.length >= 2 && model.length <= 40 && /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/.test(model)
+    && Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99
     && Number.isInteger(seconds) && seconds >= 90 && seconds <= profile.maxLeaseSec
     && shaPattern.test(sha256) && [artifact, screenshot, log].every(file => path.isAbsolute(file) && path.normalize(file) === file)
     && artifact.endsWith('.apk') && screenshot.endsWith('.png') && /\.(log|txt)$/.test(log)

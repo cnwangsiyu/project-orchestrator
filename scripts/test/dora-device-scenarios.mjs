@@ -20,7 +20,8 @@ async function scenario(options = {}) {
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
   const calls = [], fixtureReads = [], profileReads = [];
   const manufacturer = Object.hasOwn(options, 'manufacturer') ? options.manufacturer : 'samsung';
-  const deviceSdk = options.legacyInventory ? 32 : sdk;
+  const deviceSdk = options.legacyInventory ? 32 : options.sdk ?? sdk;
+  const deviceModel = options.model ?? model;
   const owner = { id: 0, name: 'Private Owner', type: 'full.SYSTEM', flags: 'PRIMARY|ADMIN|INITIALIZED|FULL|SYSTEM' };
   const additional = {
     clone: { id: 999, name: 'Private Clone', type: 'profile.CLONE', flags: 'INITIALIZED|400000' },
@@ -36,6 +37,7 @@ async function scenario(options = {}) {
     + (options.badInventory ? '\nUnparsed Private Account' : '');
   let generation = options.busy ? 'other-generation' : '', occupied = false, connected = false;
   let installed = !!options.present, profileInstalled = !!options.profileBefore, launchAttempted = false, clock = now;
+  let screenOn = !options.screenOff;
   const expires = () => now / 1000 + (options.nearExpiry ? 20 : 180);
   const add = value => { calls.push(value); };
   const listing = devices => ({ devices, total: devices.length, page: 1, page_size: 24 });
@@ -44,13 +46,13 @@ async function scenario(options = {}) {
       case 'list':
         if (args[1] === 'public') {
           assert.deepEqual(args.slice(0, -2), ['--scope', 'public', '--os', 'android', '--device-type', 'physical', '--usage', 'idle', '--connect-state', 'online', '--country', 'CN']);
-          return listing(options.busy ? [] : [{ serial, model, manufacturer, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
+          return listing(options.busy ? [] : [{ serial, model: deviceModel, manufacturer, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
         }
         if (options.brokenReadback && generation && !calls.includes('connect')) return { devices: [], total: 1 };
         return listing(occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'test account' }] : []);
       case 'get':
         assert.equal(args[1], serial);
-        return { device_info: { device: { serial, os: 1, device_type: 1, model, sdk: deviceSdk, country: 'CN' },
+        return { device_info: { device: { serial, os: 1, device_type: 1, model: deviceModel, sdk: deviceSdk, country: 'CN' },
           device_state: { state: 2 }, device_usage_session: { usage: generation ? 2 : 1, session_id: generation,
             ...(generation && { occupier: 'test account' }), to_release_at: expires() } } };
       case 'occupy':
@@ -105,9 +107,11 @@ async function scenario(options = {}) {
         add('logs');
         return answer(`I/Unrelated( 4321): don't publish\nI/${tag}( ${options.otherPid ? 4321 : 1234}): ${marker}\n`);
       }
-      const shell = command[1]?.replaceAll("'", '');
+      const boundedDump = command[1]?.startsWith("'dumpsys' '-t' '5' ");
+      if (boundedDump) assert.equal(_timeout, 12_000);
+      const shell = command[1]?.replaceAll("'", '').replace(/^dumpsys -t 5 /, 'dumpsys ');
       if (shell === 'getprop ro.serialno') return answer(options.serialMismatch ? 'OTHER' : serial);
-      if (shell === 'getprop ro.product.model') return answer(model);
+      if (shell === 'getprop ro.product.model') return answer(deviceModel);
       if (shell === 'getprop ro.build.version.sdk') return answer(String(deviceSdk));
       if (shell === 'am get-current-user') return answer(options.inactiveOwner ? '10' : '0');
       if (shell === 'cmd user list -v --all') return answer(userList());
@@ -144,24 +148,60 @@ async function scenario(options = {}) {
         if (options.leaseStolen) generation = 'other-generation';
         return answer(options.launchFails || options.swappedApk ? 'Status: error' : 'Status: ok\nTotalTime: 67\nWaitTime: 73');
       }
-      if (shell === 'dumpsys window windows') {
-        if (options.foreignForeground) return answer('mCurrentFocus=Window{123 u0 com.example.foreign/.Home}');
-        return answer(`mCurrentFocus=Window{123 u0 ${bundle}/.MainActivity}`);
+      if (shell === 'input keyevent KEYCODE_WAKEUP') {
+        add('wake');
+        if (!options.wakeFails) screenOn = true;
+        return answer('');
       }
-      if (shell === 'dumpsys activity activities') return answer(`topResumedActivity=ActivityRecord{123 u0 ${bundle}/.MainActivity t1}`);
+      if (shell === 'input keyevent KEYCODE_SLEEP') {
+        add('sleep');
+        if (!options.sleepFails) screenOn = false;
+        return answer('');
+      }
+      if (shell === 'dumpsys power') {
+        assert(boundedDump);
+        if (options.powerTimeout) throw Object.assign(Error('PRIVATE_DEVICE_DETAIL'), { code: 'TIMEOUT' });
+        return answer(`mWakefulness=${screenOn ? 'Awake' : 'Asleep'}\nDisplay Power: state=${screenOn ? 'ON' : 'OFF'}`);
+      }
+      if (shell === 'dumpsys window policy') {
+        assert(boundedDump);
+        if (options.leaseStolenBeforeWake) generation = 'other-generation';
+        return answer('Private Account\nKeyguardServiceDelegate:\n  showing=' + !!options.locked
+          + (options.unknownSecure ? '' : '\n  secure=' + !!options.secure)
+          + '\n  currentUser=' + (options.keyguardOtherUser ? 10 : 0));
+      }
+      if (shell === 'dumpsys window displays') {
+        assert(boundedDump);
+        if (options.windowTimeout) throw Object.assign(Error('PRIVATE_DEVICE_DETAIL'), { code: 'TIMEOUT' });
+        if (options.dumpTimeout) return answer('DUMP TIMEOUT\nPRIVATE_DEVICE_DETAIL');
+        if (options.foreignForeground) return answer('mCurrentFocus=Window{123 u0 com.example.foreign/.Home}');
+        if (options.nullFocus) return answer('mCurrentFocus=null\nmFocusedApp=null');
+        if (options.focusedApp) return answer(`mCurrentFocus=null\nmFocusedApp=ActivityRecord{123 u0 ${bundle}/.MainActivity t1}`);
+        if (options.secondaryDisplay) return answer(`mTopFocusedDisplayId=2\nmCurrentFocus=Window{123 u0 ${bundle}/.MainActivity}`);
+        return answer(`mCurrentFocus=Window{123 u${options.focusOtherUser ? 10 : 0} ${bundle}/.MainActivity}\nPrivate Window Title`);
+      }
+      if (shell === 'dumpsys activity activities') {
+        assert(boundedDump);
+        if (options.activityTimeout) throw Object.assign(Error('PRIVATE_DEVICE_DETAIL'), { code: 'TIMEOUT' });
+        if (options.noResumed) return answer('topResumedActivity=null');
+        return answer(`${options.legacyResumed ? 'mResumedActivity' : 'topResumedActivity'}=ActivityRecord{123 u0 ${bundle}/.MainActivity t1}\nPrivate Activity Extras`);
+      }
       if (shell === `pidof -s ${bundle}`) return answer('1234');
       throw Error('unexpected ADB command');
     },
     async close() { add('close'); return !options.adbStuck; },
   });
   try {
-    const result = await runDoraLease({ profile, serial, model, sdk: deviceSdk, seconds: 180,
+    const result = await runDoraLease({ profile, serial, model: deviceModel, sdk: deviceSdk, seconds: 180,
       fixture: { ...profile.fixture, sha256: fingerprint, artifact: '/task/fixture.apk' }, screenshot, log, allowedVendor: options.allowedVendor }, {
       call, startAdb, now: () => clock,
       assertRunning: () => { if (options.interrupted && launchAttempted) throw Error('signal'); },
       guard: async () => { if (options.otherOwner) throw Error('owned by someone else'); },
     });
-    for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account', 'PRIVATE_DEVICE_DETAIL']) {
+    assert.equal(result.serial, serial);
+    assert.equal(result.model, deviceModel);
+    assert.equal(result.sdk, deviceSdk);
+    for (const unavailable of [target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account', 'Private Window Title', 'Private Activity Extras', 'PRIVATE_DEVICE_DETAIL']) {
       assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers or raw replies');
     }
     return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
@@ -170,13 +210,68 @@ async function scenario(options = {}) {
 
 const ok = await scenario();
 assert.equal(ok.result.status, 'PASS');
-assert.deepEqual(ok.calls, ['occupy', 'endpoint', 'connect', 'install', 'launch', 'screenshot', 'logs', 'uninstall', 'disconnect', 'close', 'release']);
+assert.deepEqual(ok.calls, ['occupy', 'endpoint', 'connect', 'install', 'wake', 'launch', 'screenshot', 'logs', 'uninstall', 'disconnect', 'close', 'release']);
 assert.deepEqual(ok.result.cleanup, { fixture: 'absent', disconnect: 'disconnected', adb: 'stopped', release: 'generation absent', registration: 'deregistered' });
 assert.deepEqual(ok.result.activityMs, { total: 67, wait: 73 });
 assert(ok.hasScreenshot);
 assert.equal(ok.log, `${marker}\n`);
 assert(!Object.hasOwn(profiles, 'dora-android'));
 assert.deepEqual(ok.result.outcomes, { install: 'SUCCESS_LINE', cleanup: 'ABSENCE_VERIFIED' });
+assert.equal(ok.result.leaseVerified, true);
+assert.equal((await scenario({ busy: true })).result.leaseVerified, false);
+
+for (const sdk of [34, 35, 36]) {
+  for (const options of [{ nullFocus: true }, { nullFocus: true, legacyResumed: true }, { focusedApp: true }]) {
+    const run = await scenario({ sdk, model: sdk === 34 ? 'Pixel 9' : 'SM-S9160', ...options });
+    assert.equal(run.result.status, 'PASS');
+    assert.deepEqual(run.result.foregroundEvidence.topResumedActivity, { packageName: bundle, activity: '.MainActivity' });
+  }
+}
+const woke = await scenario({ screenOff: true });
+assert.equal(woke.result.status, 'PASS');
+assert.equal(woke.result.screenBeforeWake.screen, 'off-or-dozing');
+assert.equal(woke.result.screenBeforeLaunch.screen, 'on');
+assert.equal(woke.result.cleanup.screen, 'restored-off-or-dozing');
+assert(woke.calls.indexOf('wake') < woke.calls.indexOf('launch'));
+assert(woke.calls.indexOf('sleep') > woke.calls.indexOf('uninstall'));
+assert(woke.calls.indexOf('sleep') < woke.calls.indexOf('disconnect'));
+for (const option of ['secure', 'unknownSecure', 'keyguardOtherUser', 'powerTimeout']) {
+  const run = await scenario({ [option]: true });
+  assert.equal(run.result.status, 'FAILED', option);
+  assert(!run.calls.some(step => ['wake', 'launch', 'screenshot', 'logs'].includes(step)), option);
+  assert.equal(run.result.cleanup.fixture, 'absent', option);
+  assert.equal(run.result.cleanup.release, 'generation absent', option);
+}
+for (const options of [{ locked: true }, { screenOff: true, wakeFails: true }]) {
+  const run = await scenario(options);
+  assert.equal(run.result.status, 'FAILED');
+  assert(!run.calls.some(step => ['launch', 'screenshot', 'logs'].includes(step)));
+  assert.equal(run.result.cleanup.fixture, 'absent');
+}
+const noRestore = await scenario({ screenOff: true, sleepFails: true });
+assert.equal(noRestore.result.status, 'UNVERIFIED');
+assert.equal(noRestore.result.cleanup.screen, 'UNVERIFIED');
+assert.equal(noRestore.result.cleanup.release, 'generation absent');
+const lostBeforeWake = await scenario({ leaseStolenBeforeWake: true });
+assert.equal(lostBeforeWake.result.status, 'UNVERIFIED');
+assert(!lostBeforeWake.calls.some(step => ['wake', 'launch', 'screenshot', 'logs', 'uninstall', 'release'].includes(step)));
+assert.equal(lostBeforeWake.result.cleanup.fixture, 'UNVERIFIED');
+for (const [option, probe] of [['windowTimeout', 'windowFocus'], ['activityTimeout', 'resumedActivity'], ['dumpTimeout', 'windowFocus']]) {
+  const run = await scenario({ [option]: true });
+  assert.equal(run.result.status, 'FAILED');
+  assert.equal(run.result.probes[probe].outcome, 'TIMEOUT');
+  assert.equal(run.result.failure, `Dora foreground ${probe}: TIMEOUT`);
+  assert.equal(run.result.foregroundEvidence.screen.screen, 'on');
+  assert.equal(run.result.foregroundEvidence.screen.secure, false);
+  assert(!run.calls.some(step => ['screenshot', 'logs'].includes(step)));
+  assert.equal(run.result.cleanup.fixture, 'absent');
+  assert.equal(run.result.cleanup.release, 'generation absent');
+}
+for (const option of ['secondaryDisplay', 'focusOtherUser', 'noResumed']) {
+  const run = await scenario({ [option]: true, nullFocus: option === 'noResumed' });
+  assert.equal(run.result.status, 'FAILED', option);
+  assert(!run.calls.some(step => ['screenshot', 'logs'].includes(step)), option);
+}
 
 for (const manufacturer of ['Google', 'motorola', 'Sony', 'Samsung Electronics']) {
   assert.equal((await scenario({ manufacturer })).result.status, 'PASS', manufacturer);
@@ -353,19 +448,27 @@ esac
     const args = ['--by', 'fixture', '--project', 'fixture', '--task', 'fixture', '--serial', serial, '--model', model,
       '--sdk', String(sdk), '--artifact', artifact, '--sha256', sha256, '--screenshot', path.join(root, 'dora.png'), '--log', path.join(root, 'dora.log')];
     let lockCalls = 0;
-    const run = (expireWhileWaiting = false, extra = []) => doraCli([...args, ...extra], { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
-      assert.equal(kind, profile.kind);
-      lockCalls++;
-      const realNow = Date.now;
-      try {
-        if (expireWhileWaiting) Date.now = () => Date.parse(entry.expires_at);
-        check();
-      } finally { Date.now = realNow; }
-      return 'preflight passed'; // Do not invoke the live lease callback.
-    } });
+    const run = (expireWhileWaiting = false, extra = [], deviceModel = model) => {
+      const input = [...args];
+      input[input.indexOf('--model') + 1] = deviceModel;
+      return doraCli([...input, ...extra], { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
+        assert.equal(kind, profile.kind);
+        lockCalls++;
+        const realNow = Date.now;
+        try {
+          if (expireWhileWaiting) Date.now = () => Date.parse(entry.expires_at);
+          check();
+        } finally { Date.now = realNow; }
+        return 'preflight passed'; // Do not invoke the live lease callback.
+      } });
+    };
     write('registry.json', { entries: [entry] });
     write('identities.json', { identities: [identity] });
     assert.equal(await run(), 'preflight passed');
+    assert.equal(await run(false, [], 'Pixel 9'), 'preflight passed');
+    for (const invalid of [' Pixel 9', 'Pixel 9 ', 'Pixel  9', 'Pixel\t9', 'Pixel/9', 'x'.repeat(41)]) {
+      await assert.rejects(run(false, [], invalid), /dora-run/);
+    }
     assert.equal(await run(false, ['--allow-confirmation-vendor', 'OnePlus']), 'preflight passed');
     await assert.rejects(run(false, ['--allow-confirmation-vendor', 'all']), /dora-run/);
     await assert.rejects(run(true), /registration expired/);
@@ -386,7 +489,7 @@ esac
       write('identities.json', { identities });
       await assert.rejects(run(), /signing identity is missing or ambiguous/);
     }
-    assert.equal(lockCalls, 3);
+    assert.equal(lockCalls, 4);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
