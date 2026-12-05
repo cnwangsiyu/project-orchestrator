@@ -241,7 +241,7 @@ withDeviceFixture(({
     uiWindows: samsungWindows(samsungOverlay.replace('0, 20 - 400, 60', '0, 80 - 400, 120')) });
   assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
 
-  const beforeWindowFailures = uiCalls().length;
+  const beforeWindowFailures = uiCalls().length + 1;
   update({ uiWindows: samsungWindows(samsungOverlay) });
   const covered = windowEvidence(blocked('UI_TARGET_OCCLUDED', 'tap', 's21', ...uiApproved, ...addSound), 'covering-window');
   assert.deepEqual(covered.split.windows[0].frame, [0, 20, 400, 60]);
@@ -249,6 +249,17 @@ withDeviceFixture(({
   assert.equal(covered.split.windows[0].package, 'com.android.systemui');
   assert.deepEqual(covered.split.displays[0].frame, [0, 0, 400, 700]);
   assert.equal(covered.split.windows[1].target, true);
+
+  // A full-screen INPUT_METHOD frame is judged by the visible ime inset, not its frame.
+  const imeOverlay = samsungOverlay.replace('package=com.android.systemui', 'package=com.sohu.inputmethod.sogou.samsung')
+    .replace('ty=NOTIFICATION_SHADE', 'ty=INPUT_METHOD').replace('0, 20 - 400, 60', '0, 0 - 400, 700');
+  const imeDisplays = samsungDisplays.replace('      InsetsSource{mType=ITYPE_NAVIGATION_BAR',
+    '      InsetsSource{mType=ITYPE_IME mFrame=[0,400][400,700] mVisible=true}\n      InsetsSource{mType=ITYPE_NAVIGATION_BAR');
+  update({ uiDisplays: imeDisplays, uiWindows: samsungWindows(imeOverlay) });
+  assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
+  update({ uiDisplays: samsungDisplays });
+  windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'ime-inset-unverified');
+  update({ uiDisplays: samsungDisplays, uiWindows: samsungWindows(samsungOverlay) });
 
   update({ uiWindows: samsungWindows(samsungOverlay.replace('Window{b22dead', 'UnparsedWindow{b22dead')) });
   windowEvidence(blocked('UI_WINDOW_UNVERIFIED', 'tap', 's21', ...uiApproved, ...addSound), 'window-order');

@@ -295,6 +295,12 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
     const on = row.visible || row.onScreen || row.hasSurface;
     if (!on && (row.hasSurface === false || row.onScreen === false)) continue;
     if (!row.frame) return unknown('occluder-frame');
+    // An IME window's frame is usually the whole display; its visible, touchable area is the
+    // ime inset, which the inset check above already rejects when it contains the point.
+    if (row.type === 'INPUT_METHOD' || row.type === '2011') {
+      if (!sources.some(source => source.type === 'ime' && source.visible === 'true' && source.frame)) return unknown('ime-inset-unverified');
+      continue;
+    }
     if (rectContains(row.frame, point)) return occluded('covering-window');
   }
   return null;
