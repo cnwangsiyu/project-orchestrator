@@ -79,7 +79,7 @@ export function classifyInstallReply({ code, output, stderr }) {
 }
 
 export function privateBdc(profile) {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-bdc-'));
+  const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
   // BDC's documented connect/disconnect commands use ~/bdc_config. Give only
   // this subprocess a fresh home, with no inherited BDC overrides or sessions.
@@ -121,6 +121,7 @@ export function privateBdc(profile) {
     async install(bytes, timeout) {
       const ipa = path.join(scratch, 'DoraIOSTrial.ipa');
       writeNew(ipa, bytes);
+      readTrialIpa(ipa, profile.installTrial.inputSha256);
       return classifyInstallReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
         'BDC fixture install', { env, timeout, captureStderr: true }));
     },
@@ -274,7 +275,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
           try {
             await phone(async () => {
               await guard();
-              withinLease(); assertRunning();
+              await gate();
               sent = true;
               await bdc.uninstall(trial.bundle, budget());
             });
@@ -318,7 +319,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       need(!rejectedInstall(), 'BDC reported a failed install; cancelling launch');
       await timed('launch', () => phone(async () => {
         await guard();
-        withinLease(); assertRunning();
+        await gate();
         outcomes.launch = unknown;
         await bdc.launch(trial.bundle, budget(35_000));
       }, false, 20_000));
@@ -357,10 +358,11 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
         await timed('fixtureCleanup', async () => {
           const present = await phone(timeout => bdc.contains(trial.bundle, timeout), true);
           if (!present) {
-            // An unacknowledged timeout can outlive the subprocess. Only an
-            // explicit outcome plus an absence readback can close the attempt.
-            if (installReply && !receipt.installEvidence?.categories?.includes('timeout')
-              && Number.isInteger(receipt.installEvidence?.exitCode ?? 0)) cleanup.fixture = 'absence verified';
+            // An install can outlive BDC or its acknowledgement. Absence alone
+            // only closes an attempt when BDC finished with a definite rejection.
+            if (['RESIGN_FAILED', 'INSTALL_FAILED'].includes(installReply)
+              && Number.isInteger(receipt.installEvidence?.exitCode)
+              && !receipt.installEvidence?.categories?.includes('timeout')) cleanup.fixture = 'absence verified';
             return;
           }
           if (outcomes.absence !== 'VERIFIED') return;
@@ -370,7 +372,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
           try {
             await phone(async () => {
               await guard();
-              withinLease();
+              await gate(true);
               uninstallIssued = true;
               await bdc.uninstall(trial.bundle, budget());
             }, true);
@@ -431,7 +433,7 @@ export function checkBdc(profile) {
   fs.accessSync(profile.bdc.path, fs.constants.X_OK);
 }
 
-export async function doraIosCli(args, { profile, root, lock, checkClient = checkBdc, runLease = runDoraIosLease }) {
+export async function doraIosCli(args, { profile, root, lock, checkClient = checkBdc, readIpa = readTrialIpa, runLease = runDoraIosLease }) {
   const values = new Map(), required = ['by', 'project', 'task', 'serial', 'model', 'os', 'screenshot', 'receipt'];
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -458,6 +460,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   let trial;
   if (ipa || sha256 || reconcile) {
     need(permit?.card === 'C-20261205-dora-ios-install' && permit.bundle === 'org.example.doraiostrial.r20261205'
+      && permit.inputSha256 === '01b113f59d4bf765c5b8417b6f00fe357ba3ef93718ee889475878789e5a8e38'
       && project === permit.project && task === permit.task && seconds >= 360 && seconds <= Math.min(permit.maxLeaseSec, 900)
       && profile.screenshot === 'bdc-screenshot', 'Dora iOS install trial requires the exact card, task, IPA hash and a 360..900s lease');
     if (reconcile) {
@@ -467,9 +470,10 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
       trial = permit;
     } else {
       need(ipa && /^[a-f0-9]{64}$/.test(sha256 ?? '') && sha256 === permit.inputSha256, 'Dora iOS trial IPA pin is required');
-      trial = { ...permit, bytes: readTrialIpa(ipa, sha256) };
+      trial = { ...permit, bytes: readIpa(ipa, sha256) };
     }
   }
+  let reconcileMarker;
   const checkQuarantine = () => {
     const markerFile = fs.lstatSync(quarantine, { throwIfNoEntry: false });
     if (!reconcile) {
@@ -481,22 +485,30 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
       return;
     }
     need(markerFile?.isFile() && markerFile.size <= 4096, 'Dora iOS reconciliation requires an existing quarantine');
-    const marker = JSON.parse(fs.readFileSync(quarantine, 'utf8'));
-    const original = fs.lstatSync(reconcile);
-    need(marker.status === unknown && marker.receipt === reconcile && original.isFile() && original.size <= 16384
+    const text = fs.readFileSync(quarantine, 'utf8'), marker = JSON.parse(text);
+    const original = fs.lstatSync(reconcile, { throwIfNoEntry: false });
+    need(marker?.status === unknown && marker.receipt === reconcile && !Object.hasOwn(marker, 'previous')
+      && (marker.scope === undefined && marker.serial === undefined || marker.scope === 'serial' && marker.serial === serial)
+      && original?.isFile() && original.size <= 16384
       && fs.realpathSync(reconcile) === reconcile, 'Dora iOS reconciliation requires the exact quarantined receipt');
+    const { dev, ino } = markerFile;
+    need(!reconcileMarker || reconcileMarker.dev === dev && reconcileMarker.ino === ino && reconcileMarker.text === text,
+      'Dora iOS quarantine changed during reconciliation');
     const prior = JSON.parse(fs.readFileSync(reconcile, 'utf8'));
-    need(prior.serial === serial && prior.model === model && prior.os === osVersion && prior.project === project && prior.task === task
-      && prior.status === unknown && prior.leaseVerified && prior.trial?.card === permit.card && prior.trial.bundle === permit.bundle
-      && prior.trial.inputSha256 === permit.inputSha256 && prior.outcomes?.absence === 'VERIFIED' && prior.outcomes.install !== 'NOT_DISPATCHED'
+    need(prior?.kind === profile.kind && prior.serial === serial && prior.model === model && prior.os === osVersion
+      && prior.project === project && prior.task === task && prior.status === unknown && prior.leaseVerified === true
+      && prior.trial?.card === permit.card && prior.trial.bundle === permit.bundle && prior.trial.inputSha256 === permit.inputSha256
+      && prior.outcomes?.absence === 'VERIFIED'
+      && [unknown, 'RESIGN_FAILED', 'INSTALL_FAILED', 'COMMAND_FAILED', 'ACKNOWLEDGED', 'NOT_CONFIRMED'].includes(prior.outcomes.install)
       && prior.cleanup?.fixture === unknown && prior.cleanup.release === 'generation absent', 'Dora iOS reconciliation receipt does not prove trial ownership');
+    return { dev, ino, text };
   };
   const parent = process.ppid;
   let interrupted = false;
   const stop = () => { interrupted = true; };
   const check = () => {
     need(!interrupted && process.ppid === parent && parent > 1, 'Dora iOS wrapper interrupted or owner exited');
-    checkQuarantine();
+    return checkQuarantine();
   };
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   for (const signal of signals) process.on(signal, stop);
@@ -504,7 +516,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
     check();
     checkClient(profile);
     return await lock('dora-ios', check, async () => {
-      check();
+      reconcileMarker = check();
       checkClient(profile);
       const guard = trial ? () => guardDoraIosApp(root, serial, trial) : undefined;
       if (guard) await guard();
@@ -520,6 +532,13 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
         } else writeNew(quarantine, JSON.stringify({ status: unknown, receipt: receiptFile }) + '\n');
       }
       writeNew(receiptFile, JSON.stringify(saved, null, 2) + '\n');
+      if (reconcile && result.status === 'PASS' && result.cleanup.release === 'generation absent'
+        && ['absence verified', 'uninstalled; absence verified'].includes(result.cleanup.fixture)) {
+        // Keep the readback receipt before removing only the marker we opened under the lock.
+        check();
+        fs.unlinkSync(quarantine);
+        need(!fs.lstatSync(quarantine, { throwIfNoEntry: false }), 'Dora iOS quarantine removal could not be verified');
+      }
       return saved;
     });
   } finally {
