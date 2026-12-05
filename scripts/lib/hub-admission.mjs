@@ -12,18 +12,23 @@ function admissionDir(home, hub) {
   return path.join(hubDirectory(home), `admission-${url.port || '80'}`);
 }
 
-function drainActive(dir) {
+function readActiveDrain(dir, now = Date.now()) {
   try {
     const row = JSON.parse(readRegularFile(path.join(dir, 'drain.json')));
-    if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || !Number.isSafeInteger(row.expiresAt)) throw Error('invalid hub drain metadata');
+    if (!Number.isSafeInteger(row.pid) || row.pid <= 0 || !Number.isSafeInteger(row.expiresAt)
+      || row.expiresAt < 0 || row.expiresAt > 8.64e15) throw Error('invalid hub drain metadata');
     // If the owner dies during launchctl, keep the fence for the rest of its restart budget.
-    return processAlive(row.pid) || Date.now() < row.expiresAt;
-  } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    return now < row.expiresAt || processAlive(row.pid) ? { expiresAt: row.expiresAt } : null;
+  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+export function readHubDrain(home, hub, now) {
+  const dir = admissionDir(home, hub);
+  return dir ? readActiveDrain(dir, now) : null;
 }
 
 export function hubDrainActive(home, hub) {
-  const dir = admissionDir(home, hub);
-  return Boolean(dir && drainActive(dir));
+  return Boolean(readHubDrain(home, hub));
 }
 
 export function tryHubDrain(home, hub, budgetMs) {
@@ -35,7 +40,7 @@ export function tryHubDrain(home, hub, budgetMs) {
     replaceRegularFile(file, JSON.stringify({ pid: process.pid, expiresAt: Date.now() + budgetMs }), { exclusive: true });
   } catch (error) {
     if (error.code !== 'EEXIST' && !fs.existsSync(file)) throw error;
-    if (drainActive(dir)) return null;
+    if (readActiveDrain(dir)) return null;
     // Never race a second reloader to reclaim a stale flag. Starts can resume
     // when its dead owner's budget expires; the owner can then clear the flag.
     throw Error('abandoned drain flag; owner must verify launchd and clear it before another reload');
@@ -75,7 +80,7 @@ export async function admitHubTurn(home, hub, threadId, submit, remember) {
   replaceRegularFile(receipt, JSON.stringify(row), { exclusive: true });
   const clear = () => remove(receipt);
   try {
-    if (drainActive(dir)) throw Object.assign(Error('hub is draining for a code reload; retry the turn once the hub is healthy'), { code: 'HUB_DRAINING' });
+    if (readActiveDrain(dir)) throw Object.assign(Error('hub is draining for a code reload; retry the turn once the hub is healthy'), { code: 'HUB_DRAINING' });
     const result = await submit();
     const turnId = result?.turn?.id ?? result?.turnId;
     if (typeof turnId === 'string' && turnId) {

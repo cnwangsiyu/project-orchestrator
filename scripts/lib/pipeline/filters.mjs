@@ -61,6 +61,13 @@ export function pAvailable(t, s, c) {
     || c.family !== m.family || c.qualityProfileId !== m.qualityProfiles[c.effort])
     return deny('pAvailable', 'CATALOG_UNSUPPORTED', 'The exact model, effort and harness must be declared.', c);
   if (!l.selectable && !l.evidenced) return deny('pAvailable', 'LANE_NOT_EVIDENCED', 'Provider-assigned lanes need current evidence; they cannot be forced.', c);
+  if (a.hubDrain) {
+    const { expiresAt } = a.hubDrain;
+    const retry = expiresAt === null ? 'drain state unreadable' : expiresAt <= s.decisionAt
+      ? `the fence is still active after its ${new Date(expiresAt).toISOString()} deadline`
+      : `drain deadline ${new Date(expiresAt).toISOString()}`;
+    return deny('pAvailable', 'hub-draining', `${a.id} hub is fenced for a code reload (${retry}).`, c, { reconsiderAt: expiresAt });
+  }
   if (known(a.auth) !== true) return deny('pAvailable', 'AUTH_UNKNOWN_OR_DENIED', 'Fresh positive authentication status is required.', c);
   if (known(a.transport) !== true) return deny('pAvailable', 'TRANSPORT_UNKNOWN_OR_DENIED', 'Fresh positive transport/supervisor status is required.', c);
   if (known(a.health) !== true) return deny('pAvailable', 'HEALTH_UNKNOWN', 'Health status is unknown.', c);

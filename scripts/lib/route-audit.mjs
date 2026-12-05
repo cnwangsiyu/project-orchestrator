@@ -14,6 +14,7 @@ export function candidateAudit(plan, snapshot) {
       : account.company && row.estimate.startDelayMin > TRAE_QUEUE_SKIP_MIN ? ['QUEUE_START_TOO_LATE'] : [];
     return { account: c.accountId, model: c.modelId, effort: c.effort, lane: c.laneId,
       result: failures.length || schedulingCodes.length ? 'exclude' : 'pass', reasonCodes: [...failures.map(p => p.reason.code),...schedulingCodes],
+      ...(account.hubDrain ? { hubDrainExpiresAt: account.hubDrain.expiresAt } : {}),
       predicates: row.predicates.map(p => ({ rule: p.ruleId, result: p.ok ? 'pass' : 'exclude', code: p.reason?.code ?? 'PASS' })),
       bucket: account.kind === 'trae' ? traeQuotaBucket(c.modelId) : quota?.bucketId ?? null,
       used: usage?.used ?? null, limit: usage?.limit ?? null,

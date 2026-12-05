@@ -90,6 +90,18 @@ try {
   assert.equal(immediate.noticeCount,1);
   assert.ok(claimQueueChoice(f.row,{policy,since:now,now})?.choice.option.company);
   fs.rmSync(queueDecisionFile(f.row));
+  f=fixture(true);
+  const traeOption=queueOptions(f.row,f.queue,f.launch,now,f.context).find(o=>o.account==='trae');
+  assert.ok(traeOption);
+  f.raw.accounts.find(a=>a.id==='trae').hubDrain={expiresAt:now+min};
+  f.context.snapshot=createSnapshot(f.raw);
+  const drainOptions=queueOptions(f.row,f.queue,f.launch,now,f.context);
+  assert.ok(drainOptions.every(o=>o.account!=='trae'));
+  assert.equal(drainOptions[0].account,'ttadk');
+  assert.equal(automaticQueueOption(f.row,f.queue,f.launch,f.context,'drain')?.account,'ttadk');
+  const drained=queueOptionPlan(f.context,f.row,f.queue,traeOption.candidateId,'drain',null,true);
+  assert.equal(drained.blocked,true);
+  assert.ok(drained.plan.reasons.some(r=>r.code==='hub-draining'));
   const chooseBest = notice => {
     const result = spawnSync(process.execPath, [path.join(root,'scripts/codex-worker.mjs'),
       'queue-choice','--notice',notice.noticeId,'--best','--owner',owner], {env:process.env,encoding:'utf8'});

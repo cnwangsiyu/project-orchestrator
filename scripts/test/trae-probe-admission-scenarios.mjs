@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { acquireDispatchRoute } from '../lib/route-data.mjs';
 import { parseTaskSpec, routePure } from '../lib/pipeline/index.mjs';
 import { probeLowPriorityModel, readLowPriorityProbe } from '../lib/trae-low-priority-probe.mjs';
+import { readHubDrain, tryHubDrain } from '../lib/hub-admission.mjs';
+import { hubDirectory } from '../lib/hub-revision.mjs';
+import { nextRouteArgs } from '../lib/worker-reroute.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'trae-probe-admission-'));
 const root = fileURLToPath(new URL('../../',import.meta.url));
@@ -14,7 +18,7 @@ const SOL = 'gpt-6.2-sol', FLASH = 'deepseek-v4.1-flash', TERRA = 'gpt-5.6-terra
 const write = (file,data) => fs.writeFileSync(file,JSON.stringify(data));
 
 async function route({ readyAt, staleProbe = false, queued = false, freshWaiter = false, model = SOL,
-  flags = [], overrides = {}, only = [SOL,FLASH,TERRA] } = {}) {
+  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false } = {}) {
   const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
   const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
     PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
@@ -24,8 +28,8 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   write(env.PERSONAL_FALLBACK_FILE,{enabled:false});
   write(env.QUOTA_CACHE,{checkedAt:now,claude:[],codexAccounts:[
     {name:'trae',kind:'trae',home,hub,models:only,healthy:true,live:true,windows:[],quota:{daily,sampledAt:now}},
-    {name:'ttadk',kind:'ttadk',models:[SOL,TERRA],healthy:false,live:true,allowed:false,windows:[],
-      quotaOut:{kind:'daily',resetsAt},usage:{used:100,limit:100,resetsAt}},
+    {name:'ttadk',kind:'ttadk',hub:'ws://127.0.0.1:2',models:[SOL,TERRA],healthy:ttReady,live:true,allowed:ttReady,windows:[],
+      ...(!ttReady ? {quotaOut:{kind:'daily',resetsAt}} : {}),usage:{used:ttReady ? 0 : 100,limit:100,resetsAt}},
   ]});
   if (readyAt) write(path.join(home,'lane-state.json'),{[model]:{t:readyAt,state:'ready',position:null,lastProgressAt:readyAt,itemsPerMin:5.4}});
   if (freshWaiter) write(path.join(home,'queue-status.json'),{thread:{model:SOL,t:now,state:'waiting',position:120}});
@@ -36,7 +40,11 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   }
   const requests = [], durations = [];
   let probed = 0, status = 'inProgress';
-  const task = parseTaskSpec(['implement','--impact','service','--dry',...flags],{taskId:'fixture',requestId:'fixture'});
+  const args = ['implement','--impact','service','--dry','--task-dir',home,...flags];
+  const from = {account:'ttadk',model:TERRA,effort:'medium',workStarted:false,waitedMin:15};
+  const task = parseTaskSpec(reroute ? nextRouteArgs(args,from,0) : args,{taskId:'fixture',requestId:'fixture'});
+  if (reroute) write(path.join(home,'reroute.json'),{project:task.project,category:task.category,name:task.taskId,
+    depth:1,cancellationEvidenceId:'cancelled-no-work:fixture',reason:'queue-too-slow',from});
   const context = await acquireDispatchRoute(task,{
     env,root,readClaude:() => { throw Error('unexpected live Claude refresh'); },
     readAccount:() => { throw Error('unexpected live account refresh'); },
@@ -74,7 +82,7 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
     },
   });
   const plan = routePure(context.task,context.snapshot);
-  return {pick:plan.primary?.candidate,estimate:plan.trace?.candidates.find(r => r.candidate.accountId === 'trae'
+  return {plan,pick:plan.primary?.candidate,estimate:plan.trace?.candidates.find(r => r.candidate.accountId === 'trae'
     && r.candidate.modelId === SOL)?.estimate,probed,requests,durations,sample:readLowPriorityProbe(home,SOL,resetsAt,Date.now())};
 }
 const expectSol = r => {
@@ -115,6 +123,53 @@ try {
     assert.equal(r.probed,0);
   }
   console.log('PASS depleted TRAE Sol uses exact-model ready evidence or a bounded tiny probe before a company downgrade');
+
+  const previousHome = process.env.HOME;
+  process.env.HOME = tmp;
+  try {
+    const hub = 'ws://localhost:1', clear = tryHubDrain(tmp,hub,2*minute);
+    const { expiresAt } = readHubDrain(tmp,hub);
+    try {
+      for (const reroute of [false,true]) {
+        const result = await route({readyAt:now,ttReady:true,reroute});
+        assert.equal(result.pick?.accountId,'ttadk',JSON.stringify(result.plan.reasons));
+        const rejected = result.plan.rejected.filter(p=>p.reason.code==='hub-draining');
+        assert.deepEqual(new Set(rejected.map(p=>p.reconsiderAt)),new Set([expiresAt]));
+        assert.ok(result.plan.trace.candidates.filter(r=>r.candidate.accountId==='trae')
+          .every(r=>r.predicates.some(p=>p.reason?.code==='hub-draining')));
+        assert.equal(result.probed,0);
+      }
+      const deferred = await route({readyAt:now,flags:['--exclude-account','ttadk']});
+      assert.equal(deferred.plan.kind,'defer');
+      assert.equal(deferred.plan.deferUntil,expiresAt);
+
+      const offline = await route({readyAt:now,ttReady:true,overrides:{ROUTE_NOW:String(now)}});
+      expectSol(offline);
+    } finally { clear(); }
+    expectSol(await route({readyAt:now,ttReady:true}));
+    expectSol(await route({readyAt:now,ttReady:true,reroute:true}));
+
+    const file = path.join(hubDirectory(tmp),'admission-1','drain.json');
+    write(file,{pid:process.pid,expiresAt:now-1});
+    const overrun = await route({readyAt:now,ttReady:true});
+    assert.equal(overrun.pick?.accountId,'ttadk','a live drain owner keeps the fence after the deadline');
+
+    // Use a reaped fixture process for both sides of the abandoned-fence deadline.
+    const dead = spawnSync(process.execPath,['-e','']);
+    assert.equal(dead.status,0);
+    write(file,{pid:dead.pid,expiresAt:now+2*minute});
+    assert.equal((await route({readyAt:now,ttReady:true})).pick?.accountId,'ttadk');
+    write(file,{pid:dead.pid,expiresAt:now-1});
+    expectSol(await route({readyAt:now,ttReady:true}));
+    fs.writeFileSync(file,'invalid fixture');
+    const unreadable = await route({readyAt:now,ttReady:true});
+    assert.equal(unreadable.pick?.accountId,'ttadk');
+    assert.ok(unreadable.plan.rejected.some(p=>p.reason.code==='hub-draining' && p.reconsiderAt===null));
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
+  console.log('PASS route and reroute skip an active hub drain, report its expiry, and recover after it clears');
 } finally {
   fs.rmSync(tmp,{recursive:true,force:true});
 }

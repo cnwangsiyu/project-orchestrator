@@ -141,6 +141,15 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   if (ordered.winner?.estimate.capacityReset) return makePlan('defer', task, snapshot, { ...fields, deferUntil: ordered.winner.estimate.deferUntil,
     trigger: 'capacity-reset', reason: reason('choose', 'CAPACITY_RESET_REQUIRED', `No company lane can start now; company quota resets at ${new Date(ordered.winner.estimate.deferUntil).toISOString()}.`, [ordered.winner.candidate.id]),
     runnerUp: rankedNow.winner?.candidate ?? null, gates: [{id:`capacity:${task.taskId}`,kind:'capacity-decision',phase:'prelaunch',state:'needsOK',scope:null,reason:reason('choose','CAPACITY_DECISION','No authorized lane can start: choose whether to wait for capacity or change task scope.',[task.taskId]),evidenceIds:[]}], timerOwner: task.owner });
+  if (!startable) {
+    const drains = assessment.rows.flatMap(r => {
+      const failures = r.predicates.filter(p => !p.ok);
+      return failures.length === 1 && failures[0].reason.code === 'hub-draining' ? failures : [];
+    }).filter(p => p.reconsiderAt > snapshot.decisionAt);
+    const next = drains.reduce((earliest, current) => !earliest || current.reconsiderAt < earliest.reconsiderAt ? current : earliest, null);
+    if (next) return makePlan('defer', task, snapshot, { ...fields, deferUntil: next.reconsiderAt,
+      trigger: 'hub-draining', reason: next.reason, timerOwner: task.owner });
+  }
   const winner = rankedNow.winner;
   // Preserve the personal-device reset-card proposal when the default Codex
   // accounts are spent. A fresh decision and quota refresh precede any launch.

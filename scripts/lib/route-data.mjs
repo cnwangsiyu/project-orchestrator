@@ -23,7 +23,8 @@ import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } fr
 import { freshTraeQueueTime, traeQueueValue, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
-import { readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
+import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
+import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { modelPreference, policyEffort, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
@@ -95,7 +96,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const invalidProfiles = new Set(Object.entries(object(registry)?registry:{}).filter(([,p])=>!object(p)).map(([name])=>name));
   const profiles = object(registry) ? {...registry} : {}, accounts = array(data?.codexAccounts).filter(object).map((a) => ({ ...a }));
   for (const [name, p] of Object.entries(profiles)) if (object(p) && !accounts.some((a) => a.name === name)) accounts.push({ name, kind: p.kind, stateUnknown: true });
-  for(const a of accounts) if(!profiles[a.name]) profiles[a.name]={home:a.home,kind:a.kind,modelIds:a.modelIds,bin:a.bin};
+  for(const a of accounts) if(!profiles[a.name]) profiles[a.name]={home:a.home,hub:a.hub,kind:a.kind,modelIds:a.modelIds,bin:a.bin};
   else if (prior && a.modelIds) profiles[a.name] = {...profiles[a.name], modelIds:a.modelIds};
   // A frozen clock or supplied snapshot is an offline replay; never query the
   // host for it. Live decisions refresh each account independently. In particular
@@ -447,6 +448,12 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       source:(isClaude?data.claudeObservationStale:a.observationStale)?'last-good-stale':'public-status-cache'});
     const kind = isClaude ? 'claude' : a.kind ?? 'chatgpt', name = isClaude ? 'claude' : a.name, company = ['ttadk', 'trae'].includes(kind);
     const profile = profiles[name] ?? a, home = profile.home ?? a.home;
+    const hub = profile.hub ?? (!registryInvalid && !registry?.main && name === 'main' ? MAIN_PROFILE.hub : null);
+    let hubDrain;
+    if (live && !isClaude && hub) {
+      try { hubDrain = readHubDrain(os.homedir(), hub, now); }
+      catch { hubDrain = { expiresAt: null }; } // The launcher also refuses an unreadable fence.
+    }
     const profileCatalog=company&&a.models===undefined&&(Array.isArray(profile.models)||object(profile.modelIds));
     let catalog = (isClaude ? ['haiku', 'sonnet', 'opus', 'fable']
       : company ? array(a.models ?? profile.models ?? Object.keys(profile.modelIds ?? {}))
@@ -495,7 +502,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
       providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
-      resets: a.resets, workerClass: a.workerClass,
+      resets: a.resets, workerClass: a.workerClass, ...(hubDrain ? { hubDrain } : {}),
       budget:stamp(budget) });
     const appendPause = (r, extra = {}) => {
       if (!object(r) || (!(r.pausedUntil > now) && r.kind !== 'hard')) return;
@@ -625,6 +632,7 @@ export async function acquireDispatchRoute(parsed, options = {}) {
       const profile = profiles[lane.accountId];
       if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
       const account = snapshot.accounts.find(a => a.id === lane.accountId);
+      if (account.hubDrain) continue;
       const resetsAt = dayExhaustion(account,lane,now)?.until;
       if (!(resetsAt > now)) continue;
       const evidence = key => traeQueueValue(lane[key],now);
