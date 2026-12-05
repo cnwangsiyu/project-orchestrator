@@ -3,6 +3,7 @@
 // check live in res; keeping JSON I/O here makes updates atomic and testable.
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeUrlScheme } from './device-url.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
@@ -31,6 +32,10 @@ function record(state, device, id) {
   const value = byDevice?.[id];
   if (value === undefined) return null;
   if (!value || typeof value !== 'object' || Array.isArray(value) || !project(value.project) || !text(value.name, 'stored app name') || !text(value.version, 'stored app version') || !text(value.task, 'stored task') || !Number.isFinite(value.at)) fail('device-app registry is invalid; refusing to use it');
+  if (Object.hasOwn(value, 'urlSchemes') && (!Array.isArray(value.urlSchemes)
+    || value.urlSchemes.some(scheme => normalizeUrlScheme(scheme) !== scheme || scheme === null))) {
+    fail('device-app registry has invalid URL schemes; refusing to use it');
+  }
   return value;
 }
 function withLock(fn) {
@@ -115,13 +120,17 @@ if (action === 'check') {
     writeState(state);
   });
 } else if (action === 'claim') {
-  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = ''] = args;
-  if (args.length < 6 || args.length > 10) fail('device-app claim internal arguments invalid');
+  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = '', ...schemes] = args;
+  if (args.length < 6 || schemes.length > 16) fail('device-app claim internal arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue), caller = project(projectValue);
   const name = text(nameValue, 'app name'), version = text(versionValue, 'app version'), task = text(taskValue, 'task');
   const transfer = transferValue && text(transferValue, 'transfer approver');
   const reason = reasonValue && text(reasonValue, 'transfer reason');
   if ((transfer && !reason) || (!transfer && reason)) fail('transfer needs approver and reason');
+  const urlSchemes = [...new Set(schemes.map(normalizeUrlScheme))];
+  if (urlSchemes.includes(null) || (urlSchemes.length && (transfer || prepareHash || finishValue))) {
+    fail('URL schemes must be valid and registered on an ordinary claim');
+  }
   let conflict = null;
   withLock(() => {
     const state = readState(), old = record(state, device, id);
@@ -155,6 +164,7 @@ if (action === 'check') {
     state.devices[device] ??= {};
     state.devices[device][id] = prepareHash ? { ...old, replacement }
       : { project: caller, name, version, task, at: Math.floor(Date.now() / 1000),
+        ...(urlSchemes.length && { urlSchemes }),
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };
     writeState(state);

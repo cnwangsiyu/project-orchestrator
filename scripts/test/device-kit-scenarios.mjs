@@ -14,7 +14,7 @@ const androidDumps = JSON.parse(fs.readFileSync(new URL('./fixtures/android-laun
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-kit-fixtures-'));
 const bin = path.join(dir, 'bin'), state = path.join(dir, 'state.json');
 const trace = path.join(dir, 'calls.jsonl');
-const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'iphone15pm': 'PERSONAL' };
+const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'ipad-air': 'FAKEIPAD', 'iphone15pm': 'PERSONAL' };
 const bundle = 'com.example.device.fixture', label = 'Device Fixture', by = 'device-kit-fixture', project = 'fixture', task = 'test-kit';
 const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, RES_DIR: dir, FIXTURE_STATE: state,
   FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label, FIXTURE_LOCKS: path.join(dir, 'locks') };
@@ -50,10 +50,10 @@ function expectBlocked(kind, got) {
 }
 const blocked = (kind, ...args) => expectBlocked(kind, command(...args));
 const blockedAfterForegroundWait = (kind, ...args) => expectBlocked(kind, fastForegroundCommand(...args));
-const register = (id, appProject = project, version = '1.0/1', appTask = task) => {
+const register = (id, appProject = project, version = '1.0/1', appTask = task, fields = {}) => {
   const file = path.join(dir, 'device-apps.json');
   const registry = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : { schema: 1, devices: {} };
-  registry.devices[id] = { [env.FIXTURE_BUNDLE]: { project: appProject, task: appTask, name: env.FIXTURE_NAME, version, at: short() } };
+  registry.devices[id] = { [env.FIXTURE_BUNDLE]: { project: appProject, task: appTask, name: env.FIXTURE_NAME, version, at: short(), ...fields } };
   fs.writeFileSync(file, JSON.stringify(registry));
 };
 
@@ -197,7 +197,7 @@ else if (tool === 'xcrun') {
       if (s.iOSMode === 'generic') error('CoreDeviceError 10002 (Invalid argument)');
       if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
-      else s.iosPID = 200;
+      else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : 200;
       save();
       if (args.includes('--console')) console.error('fixture stderr receipt');
     } else error('unexpected xcrun call');
@@ -209,7 +209,7 @@ else if (tool === 'xcrun') {
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } });
   }
   else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
-    CFBundleVersion: s.coreVersion.split('/')[1], Entitlements: {
+    CFBundleVersion: (s.coreVersion ?? '1.0/1').split('/')[1], CFBundleURLTypes: s.iosURLTypes, Entitlements: {
       'com.apple.developer.team-identifier': 'ABCDEFGHIJ', 'application-identifier': 'ABCDEFGHIJ.' + bundle,
     } } });
   else if (args[1] === 'install') {
@@ -304,8 +304,16 @@ else if (tool === 'xcrun') {
     out('Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{10:Work profile:30} running');
   }
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'resolve-activity') {
-    if (words[words.indexOf('--user') + 1] !== '0' || words.at(-1) !== bundle) error('unexpected launcher query');
-    out(s.androidResolve ?? 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n' + bundle + '/.FixtureActivity');
+    if (words[words.indexOf('--user') + 1] !== '0') error('unexpected resolve user');
+    const view = words.includes('android.intent.action.VIEW');
+    if (view) {
+      if (words[words.indexOf('-p') + 1] !== bundle || words[words.indexOf('--query-flags') + 1] !== '65536') error('unexpected URL query');
+      const url = words[words.indexOf('-d') + 1];
+      out(s.androidUrlResolve ?? (url.startsWith('fixture://control/') ? bundle + '/.UrlRouterActivity' : 'No activity found'));
+    } else {
+      if (words.at(-1) !== bundle) error('unexpected launcher query');
+      out(s.androidResolve ?? 'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n' + bundle + '/.FixtureActivity');
+    }
   }
   else if (words[0] === 'pm' && words[1] === 'path') {
     const appDir = 'package:/data/app/' + (s.apkPath ?? 'fixture');
@@ -409,6 +417,9 @@ else if (tool === 'xcrun') {
   fs.symlinkSync(process.execPath, path.join(env.RES_ANDROID_JAVA_HOME, 'bin', 'java'));
 
   blocked('DEVICE_FORBIDDEN', 'info', 'iphone15pm');
+  blocked('DEVICE_FORBIDDEN', 'open-url', 'iphone15pm', ...app, '--url', 'fixture://control/ping');
+  lease('ipad-air');
+  blocked('DEVICE_UNQUALIFIED', 'open-url', 'ipad-air', ...app, '--url', 'fixture://control/ping');
   blocked('LEASE_REQUIRED', 'info', 's21');
   lease('s21', { pid: 2147483647 });
   blocked('LEASE_REQUIRED', 'info', 's21');
@@ -775,8 +786,44 @@ else if (tool === 'xcrun') {
   assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /FAKE_VALUE/);
   assert.deepEqual(pass('terminate', 's21', ...app).pids, []);
 
+  // App ownership is project-wide, but both Android resolution and dispatch are pinned to user 0 and this bundle.
+  const controlUrl = 'fixture://control/props?count=3&label=first%20frame';
+  const ownedUrlArgs = [...app, '--url', controlUrl];
+  register('s21', project, '2.0/2', 'earlier-task', { urlSchemes: ['unhandled'] });
+  const beforeRouteRefusals = calls().length;
+  blocked('URL_SCHEME_UNVERIFIED', 'open-url', 's21', ...app, '--url', 'unhandled://control/ping');
+  blocked('PROTECTED_APP', 'open-url', 's21', ...ownedUrlArgs, '--approved-card', 'C-fixture-unrelated');
+  update({ androidUrlResolve: 'com.example.unrelated/.UrlRouterActivity' });
+  blocked('URL_SCHEME_UNVERIFIED', 'open-url', 's21', ...ownedUrlArgs);
+  update({ androidUrlResolve: bundle + '/.UrlRouterActivity\n' + bundle + '/.AnotherActivity' });
+  blocked('URL_SCHEME_UNVERIFIED', 'open-url', 's21', ...ownedUrlArgs);
+  assert.ok(!calls().slice(beforeRouteRefusals).some(isAndroidStart));
+  update({ androidUrlResolve: undefined, focusSequence: ['starting-window', 'splash', 'route'] });
+  const beforeOwnedOpen = calls().length;
+  const ownedOpen = pass('open-url', 's21', ...ownedUrlArgs);
+  assert.equal(ownedOpen.foreground, true);
+  assert.deepEqual(ownedOpen.pids, [330]);
+  const routed = calls().slice(beforeOwnedOpen);
+  assert.deepEqual(routed.filter(isAndroidStart).map(row => row.args.at(-1)), [
+    `'am' 'start' '-W' '--user' '0' '-a' 'android.intent.action.VIEW' '-d' '${controlUrl}' '-p' '${bundle}' '-n' '${bundle}/.UrlRouterActivity'`,
+  ]);
+  assert.equal(routed.filter(isAndroidForeground).length, 5);
+
+  update({ androidLaunch: { stdout: 'Status: ok', stderr: `Error type 3: ${controlUrl}` } });
+  const refusedDispatch = blocked('LAUNCH_UNVERIFIED', 'open-url', 's21', ...ownedUrlArgs);
+  assert.ok(!refusedDispatch.stdout.includes(controlUrl) && !refusedDispatch.stderr.includes(controlUrl));
+  update({ androidLaunch: null });
+
+  const beforeForeignOpen = calls().length;
+  update({ launchWindow: 'mCurrentFocus=Window{f00 u0 com.example.unrelated/.OtherActivity}' });
+  const foreignOwned = blockedAfterForegroundWait('FOREGROUND_MISMATCH', 'open-url', 's21', ...ownedUrlArgs);
+  assert.equal(JSON.parse(foreignOwned.stdout).details.focus.mCurrentFocus.packageName, 'com.example.unrelated');
+  assert.ok(!calls().slice(beforeForeignOpen).some(isScreencap));
+  update({ launchWindow: null });
+
   const plan = path.join(dir, 'plan.json');
   register('s21', 'another-project', '2.0/2');
+  blocked('WRONG_OWNER', 'open-url', 's21', ...ownedUrlArgs);
   fs.writeFileSync(plan, JSON.stringify([['install', ...packageArgs()], ['launch', ...app],
     ['screenshot', '--out', path.join(dir, 'cancelled.png')]]));
   const before = calls().length;
@@ -828,6 +875,35 @@ else if (tool === 'xcrun') {
   assert.equal(pass('terminate', 'iphone8', ...app).stopped, true);
 
   lease('iphone11');
+  const beforeOwnedIos = calls().length;
+  const isCoreLaunch = row => row.tool === 'xcrun' && row.args[3] === 'launch';
+  blocked('OWNER_UNVERIFIED', 'open-url', 'iphone11', ...ownedUrlArgs);
+  register('iphone11');
+  blocked('URL_SCHEME_UNVERIFIED', 'open-url', 'iphone11', ...ownedUrlArgs);
+  for (const url of ['intent://control/#Intent;package=com.example.unrelated;end', 'fixture://control/with space',
+    'fixture:', 'fixture://operator@example.test/control', 'file:///etc/fixture']) {
+    blocked('USAGE', 'open-url', 'iphone11', ...app, '--url', url);
+  }
+  assert.ok(!calls().slice(beforeOwnedIos).some(isCoreLaunch));
+  update({ iosURLTypes: [{ CFBundleURLSchemes: ['Fixture'] }] });
+  const declaredIos = pass('open-url', 'iphone11', ...ownedUrlArgs);
+  assert.deepEqual(declaredIos.pids, [200]);
+  assert.equal(declaredIos.foreground, 'UNVERIFIED');
+  const declaredLaunch = calls().slice(beforeOwnedIos).filter(isCoreLaunch);
+  assert.equal(declaredLaunch.length, 1);
+  assert.deepEqual(declaredLaunch[0].args.slice(-4), ['--activate', '--payload-url', controlUrl, bundle]);
+  const schemeClaim = spawnSync(res, ['device-app', 'claim', '--device', 'iphone11', ...context, ...app,
+    '--version', '1.0/1', '--url-scheme', 'Fixture-Alt'], { env, encoding: 'utf8' });
+  assert.equal(schemeClaim.status, 0, schemeClaim.stderr);
+  const beforeRegisteredIos = calls().length;
+  const registeredUrl = 'fixture-alt:background';
+  assert.equal(pass('open-url', 'iphone11', ...app, '--url', registeredUrl).bundle, bundle);
+  const registeredDispatch = calls().slice(beforeRegisteredIos);
+  assert.ok(!registeredDispatch.some(row => row.tool === 'pymobiledevice3' && row.args[1] === 'query'));
+  assert.deepEqual(registeredDispatch.find(isCoreLaunch).args.slice(-3), ['--payload-url', registeredUrl, bundle]);
+  update({ dropUrlPid: true });
+  blocked('LAUNCH_UNVERIFIED', 'open-url', 'iphone11', ...app, '--url', registeredUrl);
+  update({ iosURLTypes: undefined, dropUrlPid: undefined });
   register('iphone11');
   assert.equal(pass('preflight', 'iphone11', ...app, '--thermal').thermal.state, 0);
   update({ thermal: 'Serious' });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
+import { normalizeUrlScheme } from './device-url.mjs';
 
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
@@ -175,7 +176,7 @@ export function androidLaunchFocus(windowOutput, activityOutput, bundle) {
 
 function androidRouteActivity({ mCurrentFocus: current, mFocusedApp: app, topResumedActivity: resumed }) {
   const activities = [(current ?? app)?.activity, resumed?.activity];
-  // The card scopes the URL and package, not an activity class. Allow the app
+  // The URL targets the package, not the final activity class. Allow the app
   // to route internally, but don't count Android's starting window or a splash.
   if (current?.window?.starting || activities.some(name => /splash/i.test(name?.split('.').at(-1) ?? ''))) return null;
   return activities.some(Boolean) ? activities.join('/') : null;
@@ -229,7 +230,7 @@ function androidDumpRejected(result) {
   return [result.stdout, result.stderr].some(output => failure.test(output.toString().trimStart()));
 }
 
-export function androidLauncherComponent(output, bundle) {
+export function androidResolvedComponent(output, bundle) {
   const components = output.split(/\r?\n/).map(line => line.trim())
     .filter(line => /^[A-Za-z0-9_.]+\/[A-Za-z_.][A-Za-z0-9_.$]*$/.test(line));
   return components.length === 1 && components[0].startsWith(bundle + '/') ? components[0] : null;
@@ -562,6 +563,14 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       });
   }
 
+  async function iosUrlSchemes(bundle) {
+    const output = requireResult(await pmd(['apps', 'query', bundle], { retry: true }), 'iOS URL scheme inventory');
+    const app = JSON.parse(output)?.[bundle];
+    if (app?.CFBundleIdentifier !== bundle || !Array.isArray(app.CFBundleURLTypes)) return [];
+    return app.CFBundleURLTypes.flatMap(type => Array.isArray(type?.CFBundleURLSchemes)
+      ? type.CFBundleURLSchemes.map(normalizeUrlScheme).filter(Boolean) : []);
+  }
+
   async function screen(options) {
     if (!ios) return androidScreen(await shell(['dumpsys', 'power'], 'Android power state', { timeout: 2500 }),
       await shell(['dumpsys', 'window', 'policy'], 'Android keyguard state', { timeout: 2500 }), options);
@@ -616,7 +625,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
   }
 
   return {
-    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
       let attempts = 0, observed, previousActivity, lastCompleteFocus;

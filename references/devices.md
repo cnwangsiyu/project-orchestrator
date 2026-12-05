@@ -29,6 +29,13 @@ Every step shares the current lease, host and app guard. A failure cancels the r
 
 Compare the ISO `executedAt` values in action results and JSON receipts for timed samples. This is the controller's dispatch time for the action or sample, after its prechecks, not the time you started the CLI. For a multi-command observation without a primary command, it marks the first dispatch. `observedAt` (when present) is the completed readback time.
 
+## Open a URL in an owned test app
+
+Use `res device open-url ID --by HOLDER --project PROJECT --task TASK --bundle BUNDLE --name NAME --url 'demo://control/props?count=3'`. Use a qualified shared device and a live lease; the installed name and version must match the current project's `res device-app` registration. The original registration may be from another task in the same project. Do not supply a card for an owned app. Protected account apps still follow the separate card path below. The kit does not open URLs on iPhone 15 Pro Max or iPad Air.
+
+- **iOS:** The scheme must appear in the installed bundle's URL type metadata or its ownership record. If iOS does not expose the declaration, the lease holder can repeat `--url-scheme demo` style options on an ordinary `res device-app claim` for the same bundle, name and installed version. List the schemes again when reclaiming the app; a new claim does not inherit them. CoreDevice gets the payload with explicit activation of the exact bundle; there is no unscoped URL or DVT fallback. The result verifies the app PID and reports `foreground: "UNVERIFIED"`, as on the iOS account path: CoreDevice's PID readback does not identify the visible app. If the device lacks the CoreDevice payload backend, stop.
+- **Android:** An exact VIEW intent for the URL must resolve inside the installed package in user 0, even if the scheme is in the ownership record. The kit pins the resolved activity and waits for stable, matching foreground evidence (up to 20 seconds). A foreground mismatch fails the step without capturing another app's screen. `--receipt FILE` is available on Android; successful readback identifies the package, not the page or the in-app command result.
+
 ## Approved iOS account-app tests
 
 On iPhone 8 and iPhone 11, `preflight` without wake can identify the registered TikTok account app. Installation also requires an answered `--approved-card` for the lease project, an existing app registered to the current task, matching name and build, an absolute artifact path, and a matching SHA-256. The kit installs in place, reads back the installed name and build, and updates the ownership registry under the held lease.

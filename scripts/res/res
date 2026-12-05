@@ -952,7 +952,7 @@ res note <id> --by <session> --note "<pitfall and workaround>"
                                       append a dated pitfall to notes/<id>.md (shown on every take)
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
-res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>] | --prepare-replacement <sha256> --approved-card <card>]
+res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>] | --prepare-replacement <sha256> --approved-card <card>]
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
 Devices show their live link (usbmux / devicectl / adb). take refuses a device that is not connected
@@ -4841,6 +4841,7 @@ cmd_note() {
 cmd_device_app() {
   local action="${1:-}"; shift || true
   local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card=
+  local -a schemes=()
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || die "device-app $action needs a value for $1"
@@ -4858,6 +4859,7 @@ cmd_device_app() {
       --prepare-replacement) prepare="$2" ;;
       --finish-replacement) finish="$2" ;;
       --approved-card) [ -n "$2" ] || die 'device-app claim needs a card ID'; card="$2" ;;
+      --url-scheme) [ "$action" = claim ] || die '--url-scheme requires device-app claim'; schemes+=("$2") ;;
       *) die "unknown device-app option '$1'" ;;
     esac
     shift 2
@@ -4882,6 +4884,12 @@ cmd_device_app() {
       [ -z "$expect_name" ] || die 'device-app claim does not accept --expect-name'
       [ -d "$LOCKS/$device_id.d" ] || die "device-app claim requires holding '$device_id'"
       [ "$(field "$device_id" by)" = "$holder" ] || die "device-app claim requires '$holder' to hold '$device_id'"
+      if [ ${#schemes[@]} -gt 0 ]; then
+        [ -z "$card$transfer$reason$prepare$finish" ] || die '--url-scheme requires an ordinary claim'
+        observe_resource device-lease "$device_id" "$holder" >/dev/null || die '--url-scheme requires an active local device lease'
+        [ "$app_project" = "$(field "$device_id" project)" ] && [ "$app_task" = "$(field "$device_id" task)" ] ||
+          die '--url-scheme requires the project and task holding the lease'
+      fi
       if [ -n "$card" ]; then
         [ -n "$prepare" ] && [ -z "$transfer$reason$finish" ] || die '--approved-card requires same-project replacement preparation'
         exec node "$(dirname "$helper")/../device.mjs" prepare-replacement "$device_id" \
@@ -4902,7 +4910,7 @@ cmd_device_app() {
             die 'replacement completion does not match the project/task lease'
         fi
       fi
-      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish"
+      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish" ${schemes[@]+"${schemes[@]}"}
       ;;
   esac
 }

@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidCommandRejected, androidLauncherComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { androidCommandRejected, androidResolvedComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { ownedUrlScheme } from './res/device-url.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
@@ -41,8 +42,8 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
-const androidAccountOnly = new Set(['open-url', 'dumpsys', 'keyevent', 'dismiss-debug-dialog']);
-const androidCardActions = new Set([...androidAccountOnly, 'logs', 'launch', 'screenshot', 'terminate']);
+const androidAccountOnly = new Set(['dumpsys', 'keyevent', 'dismiss-debug-dialog']);
+const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', 'launch', 'screenshot', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
@@ -531,15 +532,16 @@ function controller(id, profile, context, lease, checkLease, native) {
       approval = await accountApproval(opts, action, false);
     } else if (protectedApp && !inPlace) {
       fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
-    } else if (opts['approved-card'] || action === 'open-url') {
+    } else if (opts['approved-card']) {
       fail('USAGE', 'operation requires a supported account app');
     }
     const cardId = approval?.cardId;
+    const ownedOpenUrl = action === 'open-url' && !cardId;
     const guardProject = replacement?.row.project ?? context.project;
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = cardId || aliases || allowMissingVersion ? registryRow(bundle) : null;
+    const row = cardId || aliases || allowMissingVersion || ownedOpenUrl ? registryRow(bundle) : null;
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
@@ -555,6 +557,10 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (registry.status === 4 && line?.startsWith('OWNED-BY-OTHER')) fail('WRONG_OWNER', line + '; report to both orchestrators');
     if (!(registry.status === 0 && line === 'OWNED-BY-YOU') && !(registry.status === 5 && line === 'UNREGISTERED')) {
       fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
+    }
+    if (ownedOpenUrl && (line !== 'OWNED-BY-YOU' || row?.project !== context.project || row.name !== guardName
+      || row.replacement?.phase === 'pending' || row.replacement?.approvedCard)) {
+      fail('OWNER_UNVERIFIED', 'open-url requires an owned test app registered to the lease project');
     }
     if (cardId && !replacement) {
       if (line !== 'OWNED-BY-YOU' || row?.name !== guardName
@@ -611,7 +617,14 @@ function controller(id, profile, context, lease, checkLease, native) {
       approval.check({ installedSha256, allowInstalledRestore });
     }
     if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
-    return app;
+    return ownedOpenUrl ? { ...app, urlClaim: row } : app;
+  }
+
+  function checkUrlClaim(app) {
+    checkLease();
+    if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.urlClaim)) {
+      fail('OWNER_UNVERIFIED', 'open-url app registration changed before dispatch');
+    }
   }
 
   async function stop(opts, app) {
@@ -720,7 +733,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         const resolve = ['cmd', 'package', 'resolve-activity', '--brief', '--user', user, ...intent, opts.bundle];
         const query = await device.shellResult(resolve, { diagnosticCommand: ['adb', 'shell', ...resolve].join(' ') });
         if (androidCommandRejected(query)) fail(diagnose(query), 'Android launcher resolution failed', query.failureDetails());
-        component = androidLauncherComponent(query.stdout.toString(), opts.bundle);
+        component = androidResolvedComponent(query.stdout.toString(), opts.bundle);
         if (!component) fail('LAUNCHER_UNRESOLVED', 'no unique launcher activity for the package in Android user 0',
           query.failureDetails());
       }
@@ -829,7 +842,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         ...(opts.out && !wake ? ['--console'] : []),
         // devicectl cannot decode an empty dictionary; omit the option when no variables are set.
         ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
-        ...(opts.url ? ['--payload-url', opts.url] : []),
+        ...(app.urlClaim ? ['--activate'] : []), ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
        { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true, operation: true, privateValues });
     } else {
@@ -1070,23 +1083,54 @@ function controller(id, profile, context, lease, checkLease, native) {
     terminate: async opts => stop(opts, await owned(opts, 'terminate')),
     launch: async opts => launch(opts, await owned(opts, 'launch')),
     'open-url': async opts => {
+      if (id === 'ipad-air') fail('DEVICE_FORBIDDEN', `${id} is forbidden for open-url`);
       if (device.ios && opts.receipt) fail('USAGE', '--receipt is supported for Android open-url');
       if (opts.receipt) taskOutputAvailable(opts.receipt);
       const app = await owned(opts, 'open-url');
+      if (app.urlClaim) {
+        const scheme = ownedUrlScheme(opts.url);
+        if (!scheme) fail('USAGE', 'open-url requires a valid URL with an allowed scheme');
+        if (device.ios) {
+          if (!app.urlClaim.urlSchemes?.includes(scheme) && !(await device.iosUrlSchemes(opts.bundle)).includes(scheme)) {
+            fail('URL_SCHEME_UNVERIFIED', 'URL scheme is not declared or registered for this iOS bundle');
+          }
+          checkUrlClaim(app);
+        }
+      }
       if (device.ios) return launch(opts, app, true);
+      const intent = ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle];
+      let component;
+      if (app.urlClaim) {
+        // Resolve the exact URI as a default VIEW intent, then pin the same-package activity.
+        const query = await device.shellResult(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags',
+          '65536', '--user', '0', ...intent], { privateValues: [opts.url] });
+        component = !androidCommandRejected(query) && androidResolvedComponent(query.stdout.toString(), opts.bundle);
+        if (!component) fail('URL_SCHEME_UNVERIFIED', 'no unique URL handler in this Android package and user 0');
+      }
       const since = opts.receipt ? await androidClock() : undefined;
-      const cold = !(await device.pids(opts.bundle, app)).length;
-      const output = await device.shell(['am', 'start', '-W', '--user', '0', '-a',
-        'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url',
+      const waitForRoute = !!app.urlClaim || !(await device.pids(opts.bundle, app)).length;
+      if (app.urlClaim) checkUrlClaim(app);
+      const result = await device.shellResult(['am', 'start', '-W', '--user', '0', ...intent,
+        ...(component ? ['-n', component] : [])],
         { operation: true, privateValues: [opts.url] });
+      const output = requireResult(result, 'Android open-url');
+      if (app.urlClaim && androidCommandRejected(result)) {
+        fail('LAUNCH_UNVERIFIED', 'Android rejected the owned app URL', result.failureDetails());
+      }
       if (!/^Status:\s+ok\s*$/mi.test(output) || /^(?:Error:|Exception occurred)/m.test(output)) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
-      const observation = cold ? await device.launchForeground(opts.bundle, { openUrl: true }) : undefined;
-      const pids = !cold || observation.foreground === true ? await device.pids(opts.bundle, app) : [];
-      const foreground = cold ? observation.foreground : pids.length && await device.foreground(opts.bundle);
+      const observation = waitForRoute ? await device.launchForeground(opts.bundle, { openUrl: true }) : undefined;
+      const pids = !observation || observation.foreground === true ? await device.pids(opts.bundle, app) : [];
+      const foreground = observation ? observation.foreground : pids.length && await device.foreground(opts.bundle);
+      if (app.urlClaim && foreground === true && !pids.length) {
+        fail('LAUNCH_UNVERIFIED', 'owned app PID absent after opening URL', observation);
+      }
       if (!pids.length || foreground !== true) {
         const evidence = observation ?? await device.launchForeground(opts.bundle, { wait: false, openUrl: true });
+        const readback = androidFocusSummary(evidence.focus);
+        const lastComplete = evidence.lastCompleteFocus ? `; last complete: ${androidFocusSummary(evidence.lastCompleteFocus)}` : '';
+        if (app.urlClaim) fail('FOREGROUND_MISMATCH', `the owned package is not verified in the foreground (${readback}${lastComplete})`, evidence);
         const dir = opts.receipt ? path.dirname(path.resolve(opts.receipt)) : process.cwd();
         const out = path.join(dir, 'android-open-url-' + randomUUID() + '.png');
         try {
@@ -1099,8 +1143,6 @@ function controller(id, profile, context, lease, checkLease, native) {
           if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
           evidence.screenshot = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
         }
-        const readback = androidFocusSummary(evidence.focus);
-        const lastComplete = evidence.lastCompleteFocus ? `; last complete: ${androidFocusSummary(evidence.lastCompleteFocus)}` : '';
         const screenshot = evidence.screenshot.out ?? UNKNOWN;
         fail('FOREGROUND_MISMATCH', `the approved package is not verified in the foreground (${readback}${lastComplete}); screenshot: ${screenshot}`, evidence);
       }
