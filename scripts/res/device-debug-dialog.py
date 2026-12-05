@@ -318,8 +318,10 @@ def approved_ui(root, package, mode, selection):
         x1, y1, x2, y2 = bounds(node)
         x, y = (x1 + x2) // 2, (y1 + y2) // 2
         enclosing = set(lineage(node))
+        # The target's own descendants are part of the approved control, not occluders.
+        inside = set(node.iter('node'))
         if (all(contains(parent, x, y) for parent in enclosing if bounds(parent)) and contains(root[0], x, y)
-                and not any(other not in enclosing and contains(other, x, y) and visible(other)
+                and not any(other not in enclosing and other not in inside and contains(other, x, y) and visible(other)
                             and (other.get('package') != package or other.get('clickable') == 'true') for other in nodes)):
             return {'ownedRoot': True, 'target': identity(node)}
     return {'ownedRoot': True, 'dump': masked_dump(), 'matches': len(candidates)}

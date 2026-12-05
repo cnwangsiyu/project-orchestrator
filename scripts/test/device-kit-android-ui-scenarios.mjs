@@ -138,14 +138,21 @@ withDeviceFixture(({
   assert.equal(path.dirname(tapped.screenshot), fs.realpathSync(uiDir));
   assert.ok(fs.existsSync(tapped.screenshot));
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-desc', 'Search').tapped, true);
+  // A clickable child inside the approved control is part of it, not an occluder (S21 sound entry).
+  update({ uiXml: uiXml.replace('uiNode-placeholder', '').replace(
+    '<node package="' + env.FIXTURE_BUNDLE + '" enabled="true" password="false" content-desc="Search" clickable="true" bounds="[120,10][200,50]"></node>',
+    uiNode('content-desc="Search" clickable="true" bounds="[120,10][200,50]"',
+      uiNode('class="android.widget.Button" clickable="true" bounds="[120,10][190,50]"'))) });
+  assert.equal(pass('tap', 's21', ...uiApproved, '--element-desc', 'Search').tapped, true);
+  update({ uiXml });
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-text', 'Feliz Navidad', '--row-text', 'José Feliciano').tapped, true);
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-id', searchId, '--row-text', 'José Feliciano').tapped, true);
   assert.deepEqual(uiCalls().slice(beforeUi).map(call => call.args.at(-1)), [
-    "'input' 'tap' '60' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '100' '190'", "'input' 'tap' '220' '190'" ]);
+    "'input' 'tap' '60' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '100' '190'", "'input' 'tap' '220' '190'" ]);
   update({ uiXmlAfterText: uiXml.replace('fixture existing query', searchText) });
   assert.equal(pass('text', 's21', ...uiApproved, '--value', searchText).submitted, false);
   assert.equal(pass('text', 's21', ...uiApproved, '--value', searchText, '--submit').submitted, true);
-  assert.deepEqual(uiCalls().slice(beforeUi + 4).map(call => call.args.at(-1)), [
+  assert.deepEqual(uiCalls().slice(beforeUi + 5).map(call => call.args.at(-1)), [
     "'input' 'text' 'Feliz Navidad'", "'input' 'text' 'Feliz Navidad'", "'input' 'keyevent' 'KEYCODE_ENTER'" ]);
   const beforeUiSubmitFailure = uiCalls().length;
   update({ uiXmlAfterText: uiXml.replace('focused="true"', 'focused="false"') });
