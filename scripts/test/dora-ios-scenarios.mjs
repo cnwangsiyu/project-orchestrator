@@ -8,10 +8,29 @@ import { fileURLToPath } from 'node:url';
 import { runDoraIosLease, doraIosCli, privateBdc, checkBdc } from '../res/dora-ios.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { isAppleProductType, parseBdcMetadata } from '../res/bdc-metadata.mjs';
+import { foregroundIs, guardDoraIosApp, inventoryContains, readTrialIpa, verifyApp } from '../res/dora-ios-app.mjs';
 
 const profile = leaseProfiles['dora-ios'];
 const serial = 'FAKE-IPHONE-0001', model = 'iPhone 17', osVersion = '26.6.1';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=', 'base64');
+const trial = { ...profile.installTrial, bytes: Buffer.from('fixture test bytes') };
+const app = { CFBundleIdentifier: trial.bundle, CFBundleDisplayName: trial.name,
+  CFBundleShortVersionString: trial.version, CFBundleVersion: trial.build };
+
+assert.equal(inventoryContains([], trial.bundle), false);
+assert.equal(inventoryContains({ apps: [app] }, trial.bundle), true);
+assert.equal(inventoryContains({ [trial.bundle]: app }, trial.bundle), true);
+for (const malformed of [{}, null, { code: 1 }, ['not a bundle'], [app, app],
+  [{ ...app, bundleId: 'another.app' }], { [trial.bundle]: { bundleId: 'another.app' } }]) {
+  assert.throws(() => inventoryContains(malformed, trial.bundle), /unverified|conflicting/);
+}
+assert.equal(foregroundIs({ bundleId: trial.bundle }, trial.bundle), true);
+assert.equal(foregroundIs('another.app', trial.bundle), false);
+assert.throws(() => foregroundIs({ message: trial.bundle }, trial.bundle), /unverified/);
+assert.deepEqual(verifyApp({ ...app, TeamIdentifier: 'F1F2F3F4F5', SigningType: 'Development' }, trial),
+  { bundle: trial.bundle, name: trial.name, version: trial.version, build: trial.build, signer: { team: 'F1F2F3F4F5', type: 'Development' } });
+assert.throws(() => verifyApp({ ...app, CFBundleVersion: ['1'] }, trial), /build/);
+assert.throws(() => verifyApp({ ...app, CFBundleShortVersionString: '2.0' }, trial), /version/);
 
 // Docs specify JSON/XML and a queried key; the live receipt establishes a
 // validation failure but omits the raw reply. Cover representative formats,
@@ -98,6 +117,7 @@ async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-ios-'));
   const screenshot = path.join(root, 'screen.png');
   let time = 1_800_000_000_000, occupied = false, generation = 'fake-generation', owner = 'fixture-owner', infoReads = 0;
+  let present = !!options.existingApp, launched = false, guardCalls = 0;
   const expires = time + 600_000, calls = [];
   const device = () => ({ device_info: { device: { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' },
     device_state: { state: 2 }, device_usage_session: { usage: occupied ? 2 : 1,
@@ -170,12 +190,43 @@ async function scenario(options = {}) {
       if (options.screenFails) throw Error('private screenshot detail');
       return options.badPng ? Buffer.from('invalid PNG') : png;
     },
+    async contains(bundle) { assert.equal(bundle, trial.bundle); calls.push('contains'); return present; },
+    async app(fixture) {
+      calls.push('app');
+      needPresent();
+      return verifyApp(options.wrongApp ? { ...app, CFBundleVersion: '3' } : app, fixture);
+    },
+    async install(bytes, timeout) {
+      calls.push('install');
+      assert.deepEqual(bytes, trial.bytes); assert.equal(timeout, 122_000);
+      if (options.resignFails) return 'RESIGN_FAILED';
+      present = true;
+      if (options.installLostReply) throw Error('private install response');
+      if (options.leaseChangesAfterInstall) generation = 'new-fixture-generation';
+      return 'ACKNOWLEDGED';
+    },
+    async launch(bundle) {
+      assert.equal(bundle, trial.bundle); calls.push('launch'); needPresent();
+      if (options.launchFails) throw Error('private launch response');
+      launched = true;
+    },
+    async foreground(bundle) {
+      assert.equal(bundle, trial.bundle); calls.push('foreground');
+      return launched && !options.notForeground;
+    },
+    async uninstall(bundle) {
+      assert.equal(bundle, trial.bundle); calls.push('uninstall'); needPresent();
+      if (!options.uninstallFails) present = false;
+      if (options.uninstallFails || options.uninstallLostReply) throw Error('private uninstall response');
+    },
     async disconnect() { calls.push('disconnect'); return !options.disconnectFails; },
     async close() { calls.push('close'); return !options.closeFails; },
   };
+  function needPresent() { assert(present); }
   try {
     const result = await runDoraIosLease({ profile: options.noScreenPath ? { ...profile, screenshot: null } : profile,
-      serial, model, osVersion, seconds: 600, screenshot }, { call, startBdc: () => bdc,
+      serial, model, osVersion, seconds: 600, screenshot, trial: options.trial ? trial : undefined }, { call, startBdc: () => bdc,
+      guard: () => { calls.push('guard'); if (++guardCalls === options.guardFailsAt) throw Error('private guard detail'); },
       now: () => time, pause: async () => {}, assertRunning: () => { if (options.cancelled) throw Error('private interruption detail'); } });
     const saved = JSON.stringify(result);
     assert(!saved.includes('fixture.example.test') && !saved.includes('fake-generation') && !saved.includes('fixture-owner') && !saved.includes('private '));
@@ -184,6 +235,50 @@ async function scenario(options = {}) {
     return { result, calls, image: fs.existsSync(screenshot) };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
+
+const trialPass = await scenario({ trial: true });
+assert.equal(trialPass.result.status, 'PASS'); assert(trialPass.image);
+assert.deepEqual(trialPass.result.installedApp, verifyApp(app, trial));
+assert.equal(trialPass.result.cleanup.fixture, 'uninstalled; absence verified');
+assert.deepEqual(trialPass.calls.filter(call => ['guard', 'contains', 'install', 'app', 'launch', 'foreground', 'screenshot', 'uninstall'].includes(call)),
+  ['contains', 'guard', 'guard', 'install', 'app', 'guard', 'launch', 'foreground', 'foreground', 'screenshot', 'foreground',
+    'contains', 'app', 'guard', 'uninstall', 'contains']);
+for (const [options, disallowed, expected, cleanup] of [
+  [{ failProductType: true }, ['ProductVersion', 'install', 'launch', 'screenshot'], 'FAILED', undefined],
+  [{ osMismatch: true }, ['install', 'launch', 'screenshot'], 'FAILED', undefined],
+  [{ existingApp: true }, ['install', 'launch', 'uninstall'], 'FAILED', undefined],
+  [{ guardFailsAt: 2 }, ['install', 'launch', 'uninstall'], 'FAILED', undefined],
+  [{ resignFails: true }, ['launch', 'screenshot', 'uninstall'], 'FAILED', 'absence verified'],
+  [{ installLostReply: true }, ['launch', 'screenshot', 'uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
+  [{ leaseChangesAfterInstall: true }, ['launch', 'screenshot', 'uninstall', 'release'], 'UNVERIFIED', 'UNVERIFIED'],
+  [{ wrongApp: true }, ['launch', 'screenshot', 'uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
+  [{ launchFails: true }, ['foreground', 'screenshot'], 'FAILED', 'uninstalled; absence verified'],
+  [{ notForeground: true }, ['screenshot'], 'FAILED', 'uninstalled; absence verified'],
+  [{ uninstallFails: true }, [], 'UNVERIFIED', 'UNVERIFIED'],
+  [{ uninstallLostReply: true }, [], 'PASS', 'uninstalled; absence verified'],
+  [{ guardFailsAt: 4 }, ['uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
+]) {
+  const { result, calls } = await scenario({ trial: true, ...options });
+  assert.equal(result.status, expected, JSON.stringify(options));
+  assert.equal(result.cleanup.fixture, cleanup, JSON.stringify(options));
+  assert(disallowed.every(stage => !calls.includes(stage)), JSON.stringify(options));
+  for (const write of ['install', 'launch', 'uninstall', 'release']) assert(calls.filter(call => call === write).length <= 1);
+}
+
+const appGuardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-ios-guard-'));
+try {
+  const file = path.join(fs.realpathSync(appGuardRoot), 'test.ipa');
+  fs.writeFileSync(file, trial.bytes);
+  assert.deepEqual(readTrialIpa(file, createHash('sha256').update(trial.bytes).digest('hex')), trial.bytes);
+  assert.throws(() => readTrialIpa(file, 'f'.repeat(64)), /pinned input/);
+  fs.symlinkSync(file, path.join(appGuardRoot, 'link.ipa'));
+  assert.throws(() => readTrialIpa(path.join(appGuardRoot, 'link.ipa'), 'f'.repeat(64)), /canonical/);
+  await guardDoraIosApp(appGuardRoot, serial, trial);
+  fs.writeFileSync(path.join(appGuardRoot, 'device-apps.json'), JSON.stringify({ schema: 1, devices: { [serial]: {
+    [trial.bundle]: { project: 'other-project', name: trial.name, version: '1.0/1', task: 'other-task', at: 1 },
+  } } }));
+  await assert.rejects(guardDoraIosApp(appGuardRoot, serial, trial), /guard refused/);
+} finally { fs.rmSync(appGuardRoot, { recursive: true, force: true }); }
 
 const ok = await scenario();
 assert.equal(ok.result.status, 'PASS'); assert(ok.image);
@@ -268,7 +363,12 @@ if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.write
 if(verb==='disconnect')fs.rmSync(route,{force:true});
 if(verb==='screenshot')fs.writeFileSync(args[1],Buffer.from(${JSON.stringify(png.toString('base64'))},'base64'));
 const value=verb==='list-devices'?${JSON.stringify(serial)}:verb==='get-deviceinfo'?{[args[args.indexOf('--argument')+1]]:'iPhone18,3'}:null;
-process.stdout.write(JSON.stringify({code:0,data:value}));
+const trialApp=${JSON.stringify(app)};
+if(verb==='install'){
+  if(!args.includes('--resign')||path.dirname(args[1])!==home||fs.readFileSync(args[1],'utf8')!=='fixture test bytes')process.exit(3);
+}
+const data=verb==='list-apps'?[trialApp]:verb==='get-appinfo'?trialApp:verb==='get-current-app'?trialApp.CFBundleIdentifier:value;
+process.stdout.write(JSON.stringify({code:0,data}));
 `;
   fs.writeFileSync(executable, script, { mode: 0o700 });
   const pinned = { ...profile, bdc: { ...profile.bdc, path: executable, sha256: createHash('sha256').update(script).digest('hex') } };
@@ -298,13 +398,21 @@ process.stdout.write(JSON.stringify({code:0,data:value}));
   assert.equal(failedCommandEvidence.category,'command-failed');
   fs.unlinkSync(metadataExit);fs.unlinkSync(metadataReply);
   fs.writeFileSync(fail,'fixture'); await assert.rejects(client.devices(4000),/confirm success/); fs.unlinkSync(fail);
+  assert.equal(await client.info('ProductType', 4000, undefined, true), 'iPhone18,3');
+  assert(await client.contains(trial.bundle, 4000));
+  assert.deepEqual(await client.app(trial, 4000), verifyApp(app, trial));
+  assert.equal(await client.install(trial.bytes, 4000), 'ACKNOWLEDGED');
+  await client.launch(trial.bundle, 4000);
+  assert(await client.foreground(trial.bundle, 4000));
+  await client.uninstall(trial.bundle, 4000);
   assert((await client.screenshot(4000)).equals(png));
   await assert.rejects(client.info('LoginFixture', 4000), /unsupported/);
   assert(await client.disconnect()); assert(await client.close());
   const calls = JSON.parse(fs.readFileSync(trace));
   assert(calls.every(row => !row.overrides.length && row.home !== os.homedir() && !fs.existsSync(row.home)));
-  assert(calls.filter(row => ['list-devices', 'get-deviceinfo', 'screenshot'].includes(row.verb))
-    .every(row => row.args.includes('--udid') && row.args.includes('--companion')));
+  assert(calls.filter(row => !['connect', 'disconnect'].includes(row.verb))
+    .every(row => row.args[row.args.indexOf('--udid') + 1] === serial
+      && row.args[row.args.indexOf('--companion') + 1] === 'fixture.example.test:9999'));
   fs.appendFileSync(executable, '// changed'); assert.throws(() => checkBdc(pinned), /pinned hash/);
 
   const root = path.join(tmp, 'res'), output = path.join(tmp, 'output');
@@ -313,7 +421,7 @@ process.stdout.write(JSON.stringify({code:0,data:value}));
   const args = ['--by','fixture','--project','fixture','--task','fixture','--serial',serial,'--model',model,'--os',osVersion,
     '--seconds','600','--screenshot',path.join(output,'screen.png'),'--receipt',path.join(output,'receipt.json')];
   let leases = 0;
-  const invoke = (input = args, opts = {}) => doraIosCli(input, { profile: { ...profile, host: os.hostname() }, root,
+  const invoke = (input = args, opts = {}) => doraIosCli(input, { profile: { ...profile, ...opts.profile, host: os.hostname() }, root,
     checkClient: () => {}, lock: async (kind, check, action) => { assert.equal(kind, 'dora-ios'); check(); return action(); },
     runLease: async () => { leases++; return opts.result ?? { status: 'PASS', cleanup: { release: 'generation absent' } }; } });
   const replace = (name, value) => args.map((v,i) => i === args.indexOf(name) + 1 ? value : v);
@@ -321,6 +429,20 @@ process.stdout.write(JSON.stringify({code:0,data:value}));
     replace('--os','16.7.10'),replace('--seconds','1801'),replace('--seconds','89'),replace('--serial','bad;serial'),
     [...args,'--artifact','/fixture.ipa'],[...args,'--seconds','600']]) await assert.rejects(invoke(input));
   assert.equal(leases,0);
+  const pinnedSha = createHash('sha256').update(trial.bytes).digest('hex');
+  const trialFile = path.join(fs.realpathSync(output), 'fixture.ipa');
+  fs.writeFileSync(trialFile, trial.bytes);
+  const trialArgs = args.map((arg, i) => ({ [args.indexOf('--project') + 1]: trial.project,
+    [args.indexOf('--task') + 1]: trial.task, [args.indexOf('--receipt') + 1]: path.join(output, 'trial.json') })[i] ?? arg);
+  const trialProfile = { installTrial: { ...profile.installTrial, inputSha256: pinnedSha } };
+  for (const input of [[...trialArgs, '--ipa', trialFile], [...trialArgs, '--sha256', pinnedSha],
+    [...trialArgs, '--ipa', trialFile, '--sha256', 'f'.repeat(64)],
+    [...trialArgs.map(x => x === '600' ? '901' : x), '--ipa', trialFile, '--sha256', pinnedSha],
+    [...trialArgs.map(x => x === trial.project ? 'another-project' : x), '--ipa', trialFile, '--sha256', pinnedSha]]) {
+    await assert.rejects(invoke(input, { profile: trialProfile }));
+  }
+  assert.equal(leases, 0);
+  assert.equal((await invoke([...trialArgs, '--ipa', trialFile, '--sha256', pinnedSha], { profile: trialProfile })).status, 'PASS');
   assert.equal((await invoke()).status,'PASS');
   assert.equal(JSON.parse(fs.readFileSync(path.join(output,'receipt.json'))).client.version,profile.bdc.version);
   await assert.rejects(invoke()); // Existing receipts are not overwritten.
@@ -329,7 +451,7 @@ process.stdout.write(JSON.stringify({code:0,data:value}));
   const quarantine = fs.readFileSync(path.join(root,'locks','.device-kit-dora-ios-quarantine.json'),'utf8');
   assert(!quarantine.includes(serial));
   await assert.rejects(invoke(replace('--receipt',path.join(output,'blocked.json'))),/owner verification/);
-  assert.equal(leases,2);
+  assert.equal(leases,3);
 } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
 
 assert(!Object.hasOwn(profiles,'dora-ios'));
@@ -340,4 +462,4 @@ for (const action of ['info','install','uninstall','launch']) {
   const result = spawnSync(process.execPath,[deviceCli,action,'dora-ios','--by','fixture','--project','fixture','--task','fixture'],{encoding:'utf8'});
   assert.notEqual(result.status,0);
 }
-console.log('Dora iOS read-only lifecycle, exact selection, expiry, isolation and cleanup scenarios passed');
+console.log('Dora iOS read-only and card-scoped install lifecycle, exact selection, expiry, isolation and cleanup scenarios passed');

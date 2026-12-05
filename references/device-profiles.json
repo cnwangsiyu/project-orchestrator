@@ -10,6 +10,17 @@
       "minOsMajor": 17,
       "screenshot": "bdc-screenshot",
       "scope": "read-only",
+      "installTrial": {
+        "card": "C-20261205-dora-ios-install",
+        "project": "dora-ios",
+        "task": "R-dora-ios-install2",
+        "maxLeaseSec": 900,
+        "bundle": "org.example.doraiostrial.r20261205",
+        "name": "Dora iOS Trial",
+        "version": "1.0",
+        "build": "1",
+        "inputSha256": "01b113f59d4bf765c5b8417b6f00fe357ba3ef93718ee889475878789e5a8e38"
+      },
       "bdc": {
         "path": "/Users/bytedance/.claude/orchestrator/_shared/tools/bdc/R-dora-ios-res/bdc",
         "version": "1.0.0.44",

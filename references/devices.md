@@ -89,7 +89,7 @@ The claim changes only after installed bundle, version and display name readback
 - For an existing owned WDA session, `safe-state --wda-bundle ID --wda-name NAME --wda-session ID` opens a serial-bound USB forward. It checks the calibrated 414×896 pt geometry, reads unique Settings controls and performs radio changes only for an explicit restore or preset. The Volume Adjustable element is read-only. The Webview T380 preset `webview-silent` means airplane on, Wi-Fi off, Bluetooth on and volume 0. The VAK `vak-offline` preset leaves volume outside the preset. Use an alternative runner with `--observe FILE` when the bound calibration does not apply. An alert or ambiguous control makes affected fields `UNVERIFIED`.
 - Record Mac mute independently in the owning harness and restore it separately. Keep only explicitly approved network, proxy and app-specific changes in the owning harness.
 
-## Dora remote iOS (`dora-ios`, read-only)
+## Dora remote iOS (`dora-ios`)
 
 The `dora-ios` lease profile selects one exact idle, online, public physical iPhone in the CN pool running iOS 17 or newer. It is registered only in the executor's memory after `device get` and the current user's occupied list confirm the generation returned by `occupy`. The maximum lease is 1,800 seconds, with no renewal. Local registered devices, iPads, and iPhone 15 Pro Max are excluded. The approved executor is the main mini, where the private BDC client is installed.
 
@@ -118,6 +118,8 @@ Screenshots use only documented `bdc screenshot`. The PNG must be complete befor
 Cleanup removes only the private BDC route, reads back its absence, deletes the private client directory and reads back its absence, then releases the lease only when the current generation and occupancy still match and enough time remains. Lost release replies are read back rather than retried. An ambiguous occupy reply never causes a release by serial. The transient registration is removed on exit. Unverified cleanup writes a marker containing the receipt path, without the device identity, at `locks/.device-kit-dora-ios-quarantine.json`; future iOS leases stop until the resource owner verifies that receipt and clears the marker.
 
 Phase A uses fake devices and client commands only, apart from public inventory/schema queries and client help. Stop after the local commit and wait for the owner's landing note. Phase B permits one read-only run of at most 600 seconds on one idle iPhone, with a maximum of two phones overall; it must be separately resumed after that note. Documented capabilities and fake results do not prove a live BDC connection or screenshot.
+
+The separate `C-20261205-dora-ios-install` fixture trial adds paired `--ipa /task/DoraIOSTrial.ipa --sha256 SHA256` to this command. It requires the exact task/project and IPA hash in the profile, with a 360 to 900 second lease and no renewal. The normal command remains read-only. The install trial requires physical iPhone/OS readback and initial app absence, requests BDC server-side re-sign, and verifies bundle/name/version/build before launching once. A PNG is published only with matching foreground readbacks. Cleanup uninstalls only when absence before install, a positive install acknowledgement, current fixture identity, and the original lease/UDID prove ownership. Unverified app cleanup also activates quarantine. No local signing, device settings changes, URL staging, or second install/launch/uninstall in the same lease.
 
 ## Dora remote Android (`dora-android`)
 

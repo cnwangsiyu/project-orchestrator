@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
+import { foregroundIs, guardDoraIosApp, inventoryContains, readTrialIpa, verifyApp } from './dora-ios-app.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -14,6 +15,7 @@ const versionPattern = /^(?:1[7-9]|[2-9]\d)(?:\.\d+){1,3}$/;
 const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const unknown = 'UNVERIFIED';
+const installTimeout = 122_000;
 
 function address(data) {
   const value = data.address;
@@ -41,6 +43,16 @@ function payload(output) {
   }
 }
 
+function installReply({ code, output, stderr }) {
+  let reply;
+  try { reply = JSON.parse(output); } catch { /* Only keep bounded failure categories. */ }
+  if (code === 0 && reply?.code === 0) return 'ACKNOWLEDGED';
+  const diagnostic = Buffer.concat([output, stderr]).toString();
+  if (/\b(?:re-?sign(?:ing)?|signing)\s+(?:failed|denied|not supported)\b/i.test(diagnostic)
+    || /\b(?:cannot|unable to|failed to)\s+re-?sign\b/i.test(diagnostic)) return 'RESIGN_FAILED';
+  return 'NOT_CONFIRMED';
+}
+
 export function privateBdc(profile) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
@@ -65,15 +77,36 @@ export function privateBdc(profile) {
       const rows = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/).filter(Boolean) : [];
       need(rows.length === 1 && rows[0] === selected, 'BDC inventory does not identify exactly the leased serial');
     },
-    async info(name, timeout, recordEvidence = () => {}) {
+    async info(name, timeout, recordEvidence = () => {}, trial = false) {
       need(['ProductType', 'ProductVersion'].includes(name), 'unsupported BDC metadata read');
       let output;
-      try { output = await run(['get-deviceinfo', '--argument', name, '--option', 'json', ...flags(timeout)], timeout, false); }
+      try { output = await run(['get-deviceinfo', '--argument', name, ...(trial ? [] : ['--option', 'json']), ...flags(timeout)], timeout, false); }
       catch (error) { recordEvidence({ field: name, category: 'command-failed' }); throw error; }
       const { value, evidence } = parseBdcMetadata(output, name);
       recordEvidence(evidence);
       need(evidence.category === 'matched', `BDC ${name} reply was ${evidence.category}`);
       return value;
+    },
+    async contains(bundle, timeout) {
+      return inventoryContains(payload(await run(['list-apps', '--type', 'User', '--option', 'json', ...flags(timeout)], timeout)), bundle);
+    },
+    async app(fixture, timeout) {
+      return verifyApp(payload(await run(['get-appinfo', '--bundleId', fixture.bundle, '--option', 'json', ...flags(timeout)], timeout)), fixture);
+    },
+    async install(bytes, timeout) {
+      const ipa = path.join(scratch, 'DoraIOSTrial.ipa');
+      writeNew(ipa, bytes);
+      return installReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
+        'BDC fixture install', { env, timeout, captureStderr: true }));
+    },
+    async launch(bundle, timeout) {
+      await run(['launch', '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async foreground(bundle, timeout) {
+      return foregroundIs(payload(await run(['get-current-app', '--option', 'json', ...flags(timeout)], timeout)), bundle);
+    },
+    async uninstall(bundle, timeout) {
+      await run(['uninstall', '--bundleId', bundle, ...flags(timeout)], timeout);
     },
     async screenshot(timeout) {
       const file = path.join(scratch, 'screen.png');
@@ -96,13 +129,18 @@ export function privateBdc(profile) {
   };
 }
 
-export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot }, {
-  call = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay,
+export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot, trial }, {
+  call = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, leaseVerified: false,
     timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
   const { timingsMs, outcomes, cleanup } = receipt;
   let issued = false, sessionId, leaseOwner, deadline, requestedDeadline, registered = false, bdc, completed = false;
+  let installIssued = false, installReply, installed;
+  if (trial) {
+    receipt.trial = { card: trial.card, bundle: trial.bundle, inputSha256: trial.inputSha256, transport: 'BDC --resign' };
+    for (const stage of ['absence', 'install', 'installedApp', 'launch', 'foreground']) outcomes[stage] = 'NOT_DISPATCHED';
+  }
   const timed = async (name, action) => {
     const start = performance.now();
     try { return await action(); } finally { timingsMs[name] = Math.round(performance.now() - start); }
@@ -112,20 +150,23 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     && observed.device.country === profile.country && observed.device.model === model && observed.device.version === osVersion;
   const owned = (observed, row) => matchGeneration(observed, row, sessionId) && observed.session.occupier === leaseOwner;
   const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora iOS registration is absent or expiring');
-  const gate = async () => {
-    assertRunning(); withinLease();
+  const gate = async (cleaningUp = false) => {
+    if (!cleaningUp) assertRunning();
+    withinLease();
     const observed = await get(), row = await findOccupied(call, serial);
     need(owned(observed, row) && matching(observed)
       && epoch(observed.session.to_release_at) >= deadline, 'Dora iOS lease identity, occupancy or device changed');
-    withinLease(); assertRunning();
+    withinLease();
+    if (!cleaningUp) assertRunning();
   };
   const budget = () => { withinLease(); return Math.min(8000, deadline - now() - 5000); };
-  const phone = async action => {
-    await gate();
+  const phone = async (action, cleaningUp = false) => {
+    await gate(cleaningUp);
     await bdc.devices(budget());
-    withinLease(); assertRunning();
+    withinLease();
+    if (!cleaningUp) assertRunning();
     const result = await action(budget());
-    await gate();
+    await gate(cleaningUp);
     return result;
   };
   try {
@@ -171,7 +212,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
         // Catch only the optional read. The surrounding lease/UDID gates must
         // still succeed, including the readback after a failed metadata command.
         return phone(async timeout => {
-          try { return await bdc.info(name, timeout, evidence => { receipt.metadataEvidence[name] = { ...evidence, status: unknown }; }); }
+          try { return await bdc.info(name, timeout, evidence => { receipt.metadataEvidence[name] = { ...evidence, status: unknown }; }, !!trial); }
           catch {
             if (receipt.metadataEvidence[name].category === 'unavailable') {
               receipt.metadataEvidence[name].category = 'command-failed';
@@ -183,6 +224,10 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       const hardwareModel = await info('ProductType');
       const hardwareVerified = isAppleProductType(hardwareModel, 'iPhone');
       receipt.metadataEvidence.ProductType.status = hardwareVerified ? 'VERIFIED' : unknown;
+      if (trial) {
+        need(hardwareVerified, 'BDC did not verify physical iPhone ProductType');
+        need(hardwareModel !== 'iPhone16,2', 'iPhone 15 Pro Max is out of scope');
+      }
       const version = await info('ProductVersion');
       const versionVerified = version === osVersion;
       receipt.metadataEvidence.ProductVersion.status = versionVerified ? 'VERIFIED' : unknown;
@@ -190,11 +235,56 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       if (hardwareVerified) receipt.observed.hardwareModel = hardwareModel;
       if (versionVerified) receipt.observed.os = version;
       if (hardwareVerified && versionVerified) outcomes.metadata = 'VERIFIED';
+      if (trial) need(versionVerified, 'BDC did not verify the leased iOS version');
     });
+    if (trial) {
+      await timed('absence', () => phone(async timeout => {
+        outcomes.absence = unknown;
+        need(!await bdc.contains(trial.bundle, timeout), 'fixture was already installed before this lease');
+        await guard();
+      }));
+      outcomes.absence = 'VERIFIED';
+      await timed('install', () => phone(async () => {
+        await guard();
+        await gate();
+        need(now() + installTimeout + 180_000 < deadline, 'not enough lease time for install and cleanup');
+        installIssued = true; outcomes.install = unknown;
+        installReply = await bdc.install(trial.bytes, installTimeout);
+        outcomes.install = installReply;
+      }));
+      need(installReply === 'ACKNOWLEDGED', installReply === 'RESIGN_FAILED'
+        ? 'BDC reported a re-sign failure' : 'BDC did not confirm the install command result');
+      await timed('installedApp', async () => {
+        outcomes.installedApp = unknown;
+        installed = await phone(timeout => bdc.app(trial, timeout));
+        receipt.installedApp = installed;
+        outcomes.installedApp = 'VERIFIED';
+      });
+      await timed('launch', () => phone(async timeout => {
+        await guard();
+        withinLease(); assertRunning();
+        outcomes.launch = unknown;
+        await bdc.launch(trial.bundle, timeout);
+      }));
+      outcomes.launch = 'ACKNOWLEDGED';
+    }
     await timed('screenshot', async () => {
       outcomes.screenshot = unknown;
       if (profile.screenshot !== 'bdc-screenshot') return;
-      const png = await phone(timeout => bdc.screenshot(timeout));
+      const foreground = () => phone(async timeout => {
+        need(await bdc.foreground(trial.bundle, timeout), 'fixture is not the verified foreground app');
+      });
+      if (trial) {
+        outcomes.foreground = unknown;
+        await timed('foreground', foreground);
+        outcomes.foreground = 'VERIFIED';
+      }
+      const png = await phone(async timeout => {
+        if (trial) need(await bdc.foreground(trial.bundle, timeout), 'fixture left the foreground before screenshot');
+        withinLease(); assertRunning();
+        return bdc.screenshot(budget());
+      });
+      if (trial) await foreground();
       need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
         && png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex')), 'BDC screenshot was not a complete PNG');
       assertRunning(); writeNew(screenshot, png);
@@ -204,6 +294,35 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
   } catch (error) {
     receipt.failure = safeMessage(error);
   } finally {
+    if (installIssued) {
+      cleanup.fixture = unknown;
+      try {
+        await timed('fixtureCleanup', async () => {
+          const present = await phone(timeout => bdc.contains(trial.bundle, timeout), true);
+          if (!present) {
+            // An unacknowledged timeout can outlive the subprocess. Only an
+            // explicit outcome plus an absence readback can close the attempt.
+            if (['ACKNOWLEDGED', 'RESIGN_FAILED'].includes(installReply)) cleanup.fixture = 'absence verified';
+            return;
+          }
+          if (installReply !== 'ACKNOWLEDGED' || outcomes.absence !== 'VERIFIED') return;
+          const observed = await phone(timeout => bdc.app(trial, timeout), true);
+          need(observed.bundle === trial.bundle, 'fixture cleanup ownership is unverified');
+          let uninstallIssued = false;
+          try {
+            await phone(async () => {
+              await guard();
+              withinLease();
+              uninstallIssued = true;
+              await bdc.uninstall(trial.bundle, budget());
+            }, true);
+          } catch { /* Mutation may have completed despite a lost reply. Read it back, never resend. */ }
+          if (uninstallIssued && !await phone(timeout => bdc.contains(trial.bundle, timeout), true)) {
+            cleanup.fixture = 'uninstalled; absence verified';
+          }
+        });
+      } catch { /* Never retry a write or delete an app with unverified ownership. */ }
+    }
     if (bdc) {
       cleanup.disconnect = unknown; cleanup.client = unknown;
       try { if (await timed('disconnect', () => bdc.disconnect())) cleanup.disconnect = 'disconnected'; } catch { /* Always close our private client. */ }
@@ -258,13 +377,14 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   const values = new Map(), required = ['by', 'project', 'task', 'serial', 'model', 'os', 'screenshot', 'receipt'];
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
-    need(args[i]?.startsWith('--') && [...required, 'seconds'].includes(name) && !values.has(name)
+    need(args[i]?.startsWith('--') && [...required, 'seconds', 'ipa', 'sha256'].includes(name) && !values.has(name)
       && value && !/[\r\n\0]/.test(value), doraIosUsage);
     values.set(name, value);
   }
   need(required.every(name => values.has(name)), doraIosUsage);
-  const { by, project, task, serial, model, os: osVersion, screenshot, receipt: receiptFile } = Object.fromEntries(values);
-  const seconds = Number(values.get('seconds') ?? profile.maxLeaseSec);
+  const { by, project, task, serial, model, os: osVersion, screenshot, receipt: receiptFile, ipa, sha256 } = Object.fromEntries(values);
+  const permit = profile.installTrial;
+  const seconds = Number(values.get('seconds') ?? (ipa ? permit?.maxLeaseSec : profile.maxLeaseSec));
   need(profile.kind === 'dora-ios' && profile.platform === 'ios' && profile.country === 'CN'
     && profile.scope === 'read-only' && profile.minOsMajor === 17 && Number.isInteger(profile.maxLeaseSec)
     && profile.maxLeaseSec >= 90 && profile.maxLeaseSec <= 1800
@@ -276,6 +396,14 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   const resources = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8').split(/\r?\n/).map(line => line.split('\t'));
   need(!resources.some(row => row[1] === 'device' && row[3] === serial), 'registered local devices cannot use Dora iOS');
   safeOutput(screenshot, '.png'); safeOutput(receiptFile, '.json');
+  let trial;
+  if (ipa || sha256) {
+    need(ipa && /^[a-f0-9]{64}$/.test(sha256 ?? '') && sha256 === permit?.inputSha256
+      && permit.card === 'C-20261205-dora-ios-install' && permit.bundle === 'org.example.doraiostrial.r20261205'
+      && project === permit.project && task === permit.task && seconds >= 360 && seconds <= Math.min(permit.maxLeaseSec, 900)
+      && profile.screenshot === 'bdc-screenshot', 'Dora iOS install trial requires the exact card, task, IPA hash and a 360..900s lease');
+    trial = { ...permit, bytes: readTrialIpa(ipa, sha256) };
+  }
   const quarantine = path.join(root, 'locks', '.device-kit-dora-ios-quarantine.json');
   const parent = process.ppid;
   let interrupted = false;
@@ -292,7 +420,9 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
     return await lock('dora-ios', check, async () => {
       check();
       checkClient(profile);
-      const result = await runLease({ profile, serial, model, osVersion, seconds, screenshot }, { assertRunning: check });
+      const guard = trial ? () => guardDoraIosApp(root, serial, trial) : undefined;
+      if (guard) await guard();
+      const result = await runLease({ profile, serial, model, osVersion, seconds, screenshot, trial }, { assertRunning: check, guard });
       const saved = { ...result, by, project, task, client: { version: profile.bdc.version, revision: profile.bdc.revision, sha256: profile.bdc.sha256 } };
       if (Object.values(result.cleanup).includes(unknown)) {
         writeNew(quarantine, JSON.stringify({ status: unknown, receipt: receiptFile }) + '\n');
