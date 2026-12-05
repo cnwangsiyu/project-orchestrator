@@ -113,7 +113,12 @@ async function scenario(options = {}) {
       if (shell === 'getprop ro.serialno') return answer(options.serialMismatch ? 'OTHER' : serial);
       if (shell === 'getprop ro.product.model') return answer(deviceModel);
       if (shell === 'getprop ro.build.version.sdk') return answer(String(deviceSdk));
-      if (shell === 'am get-current-user') return answer(options.inactiveOwner ? '10' : '0');
+      if (shell === 'am get-current-user') return answer(options.inactiveOwner || (options.userChangedAfterWake && calls.includes('wake')) ? '10' : '0');
+      if (shell === 'cmd lock_settings get-disabled --user 0') {
+        add('lockscreenRead');
+        if (options.lockscreenReadFails) throw Error('PRIVATE_DEVICE_DETAIL');
+        return answer(options.lockscreenDisabled ?? 'true');
+      }
       if (shell === 'cmd user list -v --all') return answer(userList());
       if (shell === `pm list packages -u --user 0 ${bundle}`) {
         fixtureReads.push(installed ? 'present' : 'absent');
@@ -166,9 +171,21 @@ async function scenario(options = {}) {
       if (shell === 'dumpsys window policy') {
         assert(boundedDump);
         if (options.leaseStolenBeforeWake) generation = 'other-generation';
+        if (options.pixelPolicy) return answer(`WINDOW MANAGER POLICY STATE (dumpsys window policy)
+    KeyguardServiceDelegate
+      showing=${!!options.locked}
+      secure=${!!options.secure}
+      systemIsReady=true
+      currentUser=-10000
+      KeyguardStateMonitor
+        mIsShowing=${options.monitorShowing ?? 'false'}
+        mSimSecure=${options.monitorSimSecure ?? 'false'}
+        mCurrentUserId=${options.monitorUser ?? '0'}
+${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automation section
+      mCurrentUserId=0`);
         return answer('Private Account\nKeyguardServiceDelegate:\n  showing=' + !!options.locked
           + (options.unknownSecure ? '' : '\n  secure=' + !!options.secure)
-          + '\n  currentUser=' + (options.keyguardOtherUser ? 10 : 0));
+          + (options.noPolicyUser ? '' : '\n  currentUser=' + (options.keyguardOtherUser ? 10 : 0)));
       }
       if (shell === 'dumpsys window displays') {
         assert(boundedDump);
@@ -220,6 +237,31 @@ assert.deepEqual(ok.result.outcomes, { install: 'SUCCESS_LINE', cleanup: 'ABSENC
 assert.equal(ok.result.leaseVerified, true);
 assert.equal((await scenario({ busy: true })).result.leaseVerified, false);
 
+const pixel = { model: 'Pixel 8', manufacturer: 'Google', sdk: 34, pixelPolicy: true };
+const pixelOk = await scenario(pixel);
+assert.equal(pixelOk.result.status, 'PASS');
+for (const state of [pixelOk.result.screenBeforeWake, pixelOk.result.screenBeforeLaunch, pixelOk.result.foregroundEvidence.screen]) {
+  assert.equal(state.keyguardUser, -10000);
+  assert.equal(state.keyguardUser0Verified, true);
+}
+assert.equal(pixelOk.calls.filter(step => step === 'lockscreenRead').length, 5);
+for (const options of [
+  { secure: true }, { monitorSimSecure: 'true' }, { monitorUser: '10' },
+  { monitorUser: '' }, { duplicateMonitorUser: true }, { monitorShowing: 'true' }, { monitorShowing: '' },
+  { lockscreenDisabled: 'false' }, { lockscreenDisabled: 'unknown' }, { lockscreenReadFails: true },
+]) {
+  const run = await scenario({ ...pixel, ...options });
+  const label = JSON.stringify(options);
+  assert.equal(run.result.status, 'FAILED', label);
+  assert(!run.calls.some(step => ['wake', 'launch', 'screenshot', 'logs'].includes(step)), label);
+  assert.equal(run.result.cleanup.fixture, 'absent', label);
+  assert.equal(run.result.cleanup.release, 'generation absent', label);
+}
+const pixelUserChanged = await scenario({ ...pixel, userChangedAfterWake: true });
+assert.equal(pixelUserChanged.result.status, 'UNVERIFIED');
+assert(pixelUserChanged.calls.includes('wake'));
+assert(!pixelUserChanged.calls.some(step => ['launch', 'screenshot', 'logs'].includes(step)));
+
 for (const sdk of [34, 35, 36]) {
   for (const options of [{ nullFocus: true }, { nullFocus: true, legacyResumed: true }, { focusedApp: true }]) {
     const run = await scenario({ sdk, model: sdk === 34 ? 'Pixel 9' : 'SM-S9160', ...options });
@@ -235,7 +277,7 @@ assert.equal(woke.result.cleanup.screen, 'restored-off-or-dozing');
 assert(woke.calls.indexOf('wake') < woke.calls.indexOf('launch'));
 assert(woke.calls.indexOf('sleep') > woke.calls.indexOf('uninstall'));
 assert(woke.calls.indexOf('sleep') < woke.calls.indexOf('disconnect'));
-for (const option of ['secure', 'unknownSecure', 'keyguardOtherUser', 'powerTimeout']) {
+for (const option of ['secure', 'unknownSecure', 'keyguardOtherUser', 'noPolicyUser', 'powerTimeout']) {
   const run = await scenario({ [option]: true });
   assert.equal(run.result.status, 'FAILED', option);
   assert(!run.calls.some(step => ['wake', 'launch', 'screenshot', 'logs'].includes(step)), option);

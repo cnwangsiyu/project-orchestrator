@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidLaunchFocus, androidScreen, shellQuote, UNKNOWN } from './device-platform.mjs';
+import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
@@ -303,16 +303,35 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const screenState = async () => {
     const power = await dump('power', 'power');
     const policy = await dump('keyguard', 'window', 'policy');
-    return androidScreen(power.output, policy.output, { keyguardDetails: true });
+    const state = androidScreen(power.output, policy.output, { keyguardDetails: true, keyguardMonitor: true });
+    if (state.keyguardUser === ANDROID_USER_NULL && state.keyguardMonitor && state.secure === false
+      && state.locked === false && state.screen !== UNKNOWN) {
+      // An unset delegate user is not proof of who owns the keyguard.
+      // An explicitly disabled user-0 lockscreen also rules out a stale secure=false.
+      const start = performance.now();
+      let verified = false;
+      try {
+        verified = await shell('am', 'get-current-user') === '0'
+          && await shell('cmd', 'lock_settings', 'get-disabled', '--user', '0') === 'true';
+      } catch { /* A failed read cannot qualify the sentinel. */ }
+      (receipt.probes ??= {}).keyguardUser0 = {
+        outcome: verified ? 'PASS' : 'UNVERIFIED', durationMs: Math.round(performance.now() - start),
+      };
+      state.keyguardUser0Verified = verified;
+    }
+    return state;
   };
+  const forUser0 = state => state.keyguardUser === 0
+    || (state.keyguardUser === ANDROID_USER_NULL && state.keyguardUser0Verified === true);
   const unlocked = state => state.screen === 'on' && state.locked === false && state.secure === false
-    && (state.keyguardUser === undefined || state.keyguardUser === 0);
+    && forUser0(state);
   const prepareScreen = async () => {
     screenBeforeWake = await screenState();
     receipt.screenBeforeWake = screenBeforeWake;
     need(screenBeforeWake.secure === false, 'Dora secure or unverified keyguard; no unlock allowed');
-    need(screenBeforeWake.keyguardUser === undefined || screenBeforeWake.keyguardUser === 0, 'Dora keyguard user is not Android user 0');
+    need(forUser0(screenBeforeWake), 'Dora keyguard user is not verified as Android user 0');
     need(['on', 'off-or-dozing'].includes(screenBeforeWake.screen), 'Dora screen state is unverified');
+    need(screenBeforeWake.locked !== UNKNOWN, 'Dora keyguard showing state is unverified');
     // Wake is not an unlock. Never swipe, dismiss keyguard, or enter a PIN.
     await gate();
     await verifyTransport();
@@ -339,7 +358,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (failed) throw new DoraError(`Dora foreground ${failed[0]}: ${failed[1]}`);
     // A null window focus may be valid when the fixture is the resumed activity.
     // The shared parser still gives a real foreign or system window priority.
-    need(unlocked(receipt.foregroundEvidence.screen) && inFront === true, 'Dora fixture foreground unverified');
+    need(unlocked(receipt.foregroundEvidence.screen), 'Dora foreground keyguard or screen is unverified');
+    need(inFront === true, 'Dora fixture foreground unverified');
   };
   const uninstall = async (cleaning = false) => {
     outcomes.cleanup = 'PRECHECK_UNVERIFIED';

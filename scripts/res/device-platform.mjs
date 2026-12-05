@@ -422,30 +422,56 @@ export function androidResolvedComponent(output, bundle) {
 
 const numeric = value => /^[0-9]+$/.test(String(value)) ? Number(value) : UNKNOWN;
 const binary = value => value === '0' ? false : value === '1' ? true : UNKNOWN;
+export const ANDROID_USER_NULL = -10000;
 
-export function androidScreen(power, window, { keyguardDetails = false } = {}) {
+function dumpChildren(lines, name) {
+  const matches = lines.filter(line => line.trim() === name || line.trim() === name + ':');
+  if (matches.length !== 1) return [];
+  const start = lines.indexOf(matches[0]);
+  const indent = matches[0].match(/^[ \t]*/)[0].length;
+  const children = [];
+  for (const line of lines.slice(start + 1)) {
+    if (!line.trim()) continue;
+    if (line.match(/^[ \t]*/)[0].length <= indent) break;
+    children.push(line);
+  }
+  return children;
+}
+
+export function androidScreen(power, window, { keyguardDetails = false, keyguardMonitor = false } = {}) {
   const wake = power.match(/^\s*mWakefulness\s*=\s*(Awake|Asleep|Dozing|Dreaming)\b/m)?.[1];
   const display = power.match(/^\s*Display Power:\s*state=(ON|OFF|DOZE|DOZE_SUSPEND|ON_SUSPEND)\s*$/m)?.[1];
   const off = display && display !== 'ON' || wake && !['Awake', 'Dreaming'].includes(wake);
   const screen = off ? 'off-or-dozing' : display === 'ON' || wake === 'Awake' ? 'on' : wake ? 'off-or-dozing' : UNKNOWN;
-  const lines = window.split(/\r?\n/);
-  const start = lines.findIndex(line => /^\s*KeyguardServiceDelegate:?\s*$/.test(line));
-  const delegate = [];
-  if (start >= 0) {
-    const indent = lines[start].match(/^\s*/)[0].length;
-    for (const line of lines.slice(start + 1)) {
-      if (line.trim() && line.match(/^\s*/)[0].length <= indent) break;
-      delegate.push(line);
-    }
-  }
+  const delegate = dumpChildren(window.split(/\r?\n/), 'KeyguardServiceDelegate');
   const flag = (text, names) => [...text.matchAll(new RegExp(`^\\s*(?:${names})\\s*=\\s*(true|false)\\s*$`, 'gm'))]
     .map(match => match[1] === 'true');
   const resolve = flags => flags.includes(true) ? true : flags.includes(false) ? false : UNKNOWN;
   const policy = delegate.join('\n');
   const locked = resolve([...flag(window, 'mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard'), ...flag(policy, 'showing')]);
   const secure = resolve([...flag(window, 'mKeyguardSecure'), ...flag(policy, 'secure')]);
-  const currentUser = policy.match(/^\s*currentUser=(-?\d+)\s*$/m)?.[1];
-  return { screen, locked, ...(keyguardDetails && { secure, ...(currentUser !== undefined && { keyguardUser: Number(currentUser) }) }) };
+  const fields = (lines, name) => {
+    const indent = Math.min(...lines.map(line => line.match(/^[ \t]*/)[0].length));
+    return lines.filter(line => line.match(/^[ \t]*/)[0].length === indent)
+      .map(line => line.trim().match(new RegExp(`^${name}[ \\t]*=(.*)$`)))
+      .filter(Boolean).map(match => match[1].trim());
+  };
+  const [currentUser, ...extraUsers] = fields(delegate, 'currentUser');
+  const user = !extraUsers.length && /^-?\d+$/.test(currentUser) ? Number(currentUser) : undefined;
+  const state = { screen, locked, ...(keyguardDetails && { secure, ...(user !== undefined && { keyguardUser: user }) }) };
+  if (keyguardMonitor && user === ANDROID_USER_NULL) {
+    const monitor = dumpChildren(delegate, 'KeyguardStateMonitor');
+    const exactly = (lines, name, value) => {
+      const actual = fields(lines, name);
+      return actual.length === 1 && actual[0] === value;
+    };
+    state.keyguardMonitor = exactly(monitor, 'mCurrentUserId', '0')
+      && exactly(monitor, 'mSimSecure', 'false')
+      && exactly(delegate, 'secure', 'false');
+    if (exactly(monitor, 'mIsShowing', 'true')) state.locked = true;
+    else if (!exactly(monitor, 'mIsShowing', 'false')) state.locked = locked === true ? true : UNKNOWN;
+  }
+  return state;
 }
 
 export function androidPackage(output) {
