@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { readCardApproval } from '../board/card-approval.mjs';
+
+const data = await fs.mkdtemp(path.join(os.tmpdir(), 'card-approval-'));
+const file = path.join(data, 'cards.ndjson');
+const cardId = 'C-fixture', project = 'fixture', title = 'Test approved artifact';
+const device = 's21', bundle = 'com.example.fixture';
+const target = { devices: [device], deviceTestPackage: bundle };
+const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
+const scopeChange = 'scope change needs a new user card or the rules owner';
+const alpha = 'a'.repeat(64), beta = 'b'.repeat(64), original = '1'.repeat(64);
+const firstUrl = 'fixture://view/first', secondUrl = 'fixture://view/second';
+const asked = { id: cardId, event: 'asked', project, title, at: '2025-01-01T10:00:00Z',
+  ...target, testApkSha256: [alpha, beta], restoreApkSha256: original, deviceTestReadOnlyUrl: firstUrl };
+const answered = { id: cardId, event: 'answered', at: '2025-01-01T10:01:00Z', testArtifactSha256: alpha };
+const scope = { id: cardId, event: 'scope', project, at: '2025-01-01T10:02:00Z', scopeSource: title, testApkSha256: beta };
+const save = (...rows) => fs.writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+const read = (overrides = {}) => readCardApproval(data, { cardId, project, device, bundle, ...overrides });
+
+try {
+  await save(asked);
+  assert.match((await read()).error, /must be answered/);
+  await save(asked, { ...answered, approved: false }, { ...scope, by: rulesOwner });
+  assert.match((await read()).error, /must be answered/);
+  await save(answered, asked);
+  assert.match((await read()).error, /must be answered/);
+  await save(asked, answered, { ...answered, event: 'withdrawn' });
+  assert.match((await read()).error, /must be answered/);
+  await save(asked, answered);
+  let card = await read();
+  assert.equal(card.requiresInstalledSha, true);
+  assert.equal(card.refusal({ testSha256: alpha, restoreSha256: original }), null);
+  assert.match(card.refusal({ testSha256: beta }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ testSha256: original }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ restoreSha256: alpha }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ installedSha256: original }), /SHA-256 is not approved/);
+  assert.equal(card.refusal({ installedSha256: original, allowInstalledRestore: true }), null);
+  assert.match((await read({ project: 'other' })).error, /lease project/);
+
+  const peer = { ...scope, by: 'peer-session' };
+  await save(asked, answered, peer, { ...scope, by: rulesOwner, event: 'scope-confirmed' });
+  card = await read();
+  assert.equal(card.refusal({ testSha256: alpha }), null);
+  assert.equal(card.refusal({ testSha256: beta }), scopeChange);
+  assert.equal(card.refusal({ url: firstUrl, installedSha256: beta }), scopeChange);
+
+  const owner = { ...scope, by: rulesOwner, deviceTestReadOnlyUrl: secondUrl };
+  await save(asked, answered, peer, owner);
+  card = await read();
+  assert.equal(card.refusal({ testSha256: beta }), null);
+  assert.equal(card.refusal({ url: secondUrl, installedSha256: beta }), null);
+  assert.match(card.refusal({ url: secondUrl, installedSha256: alpha }), /SHA-256 is not approved/);
+  assert.equal(card.refusal({ url: firstUrl, installedSha256: alpha }), null);
+
+  const moves = { ...scope, devices: ['iphone11'], deviceTestPackage: 'com.example.other' };
+  const newTarget = { device: 'iphone11', bundle: 'com.example.other' };
+  await save(asked, answered, { ...moves, by: 'peer-session' });
+  assert.equal((await read(newTarget)).refusal({ testSha256: beta }), scopeChange);
+  await save(asked, answered, { ...moves, by: rulesOwner });
+  card = await read(newTarget);
+  assert.equal(card.refusal({ testSha256: beta }), null);
+  assert.match(card.refusal({ restoreSha256: original }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ url: firstUrl, installedSha256: beta }), /URL must match/);
+  await save(asked, { ...answered, devices: moves.devices, deviceTestPackage: moves.deviceTestPackage });
+  assert.equal((await read(newTarget)).refusal({ testSha256: alpha }), null);
+  assert.match((await read()).refusal({ testSha256: alpha }), /exact device and package/);
+
+  await save(asked, owner, answered, { ...owner, project: 'other' }, { ...owner, scopeSource: 'other' },
+    { ...owner, at: '2025-01-01T10:00:30Z' }, { ...owner, at: '2099-01-01T10:00:00Z' },
+    { ...owner, by: `${rulesOwner}-other` });
+  assert.equal((await read()).refusal({ testSha256: beta }), scopeChange);
+  await save(asked, { ...answered, testArtifactSha256: 'not-a-sha' });
+  assert.match((await read()).error, /invalid device test scope/);
+  console.log('card approval scenarios passed');
+} finally {
+  await fs.rm(data, { recursive: true, force: true });
+}

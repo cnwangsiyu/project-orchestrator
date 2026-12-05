@@ -10,7 +10,7 @@ import { androidCommandRejected, androidLauncherComponent, diagnose, fields, pla
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { doraCli, doraUsage } from './res/dora-device.mjs';
-import { readCardLog } from './board/card-log.mjs';
+import { readCardApproval } from './board/card-approval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -227,8 +227,10 @@ function writeNew(file, value) {
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const emit = value => process.stdout.write(json(value));
 
-// This is an optimization only. A missing or unreadable cache always forces fresh inspection.
-function installedCache(id, lease, checkLease) {
+// Android can re-read the APK. On iOS a pinned test needs provenance from an
+// install we verified during this lease, tied to the live install location.
+const iosInstallIdentity = app => app?.url && JSON.stringify([app.url, app.name, app.version]);
+function installedCache(id, lease, checkLease, ios) {
   const file = path.join(root, 'locks', `.device-kit-${id}-installed.json`);
   let entries = new Map();
   try {
@@ -241,29 +243,31 @@ function installedCache(id, lease, checkLease) {
       }
     } finally { fs.closeSync(fd); }
   } catch { /* No usable cache. */ }
-  const save = () => {
+  const save = (required = false) => {
     checkLease();
     const temp = file + '.' + randomUUID();
     try {
       writeNew(temp, json({ lease: lease.generation, entries: [...entries] }));
       fs.renameSync(temp, file);
-    } catch { /* The next call can inspect the package again. */ }
-    finally { try { fs.rmSync(temp, { force: true }); } catch { /* Best effort. */ } }
+    } catch {
+      if (required) fail('INSTALL_UNVERIFIED', 'could not invalidate prior install provenance');
+    } finally { try { fs.rmSync(temp, { force: true }); } catch { /* Best effort. */ } }
   };
   return {
     get(bundle, fingerprint) {
       const entry = entries.get(bundle);
       const app = entry?.app;
       if (entry?.fingerprint === fingerprint && app?.bundle === bundle && textLine(app.name)
-        && textLine(app.version) && /^\d+$/.test(app.code) && provenancePattern.test(app.sha256)
-        && Array.isArray(app.signers) && app.signers.length && app.signers.every(value => provenancePattern.test(value))) return app;
+        && textLine(app.version) && provenancePattern.test(app.sha256)
+        && (ios ? iosInstallIdentity(app) === fingerprint : /^\d+$/.test(app.code)
+          && Array.isArray(app.signers) && app.signers.length && app.signers.every(value => provenancePattern.test(value)))) return app;
     },
     put(bundle, fingerprint, app) {
       entries.set(bundle, { fingerprint, app });
       if (entries.size > 64) entries.delete(entries.keys().next().value);
       save();
     },
-    drop(bundle) { if (entries.delete(bundle)) save(); },
+    drop(bundle) { if (entries.delete(bundle)) save(ios); },
   };
 }
 const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
@@ -401,59 +405,45 @@ function controller(id, profile, context, lease, checkLease, native) {
       config?.privateValues).details;
     return result;
   };
-  const device = platform(profile, lease.target, invoke,
-    profile.platform === 'android' ? installedCache(id, lease, checkLease) : undefined);
+  const ios = profile.platform === 'ios';
+  const cache = installedCache(id, lease, checkLease, ios);
+  const device = platform(profile, lease.target, invoke, ios ? undefined : cache);
   const timestamp = () => ({ executedAt: executedAt ?? firstDispatch ?? new Date().toISOString() });
 
-  function androidCardScope(card) {
-    const asked = card.asked?.row;
-    const fields = ['devices', 'deviceTestPackage', 'deviceTestReadOnlyUrl', 'deviceTestKeys'];
-    if (!textLine(asked?.title) || fields.some(field => Object.hasOwn(asked, field))) return asked;
-    return card.scopes?.findLast(row => row.project === asked.project && row.scopeSource === asked.title
-      && typeof row.by === 'string' && namePattern.test(row.by)
-      && Array.isArray(row.devices) && row.devices.length
-      && row.devices.every(value => typeof value === 'string' && namePattern.test(value))
-      && typeof row.deviceTestPackage === 'string' && bundlePattern.test(row.deviceTestPackage)
-      && (row.deviceTestReadOnlyUrl === undefined || textLine(row.deviceTestReadOnlyUrl)
-        || Array.isArray(row.deviceTestReadOnlyUrl) && row.deviceTestReadOnlyUrl.every(textLine))
-      && (row.deviceTestKeys === undefined || Array.isArray(row.deviceTestKeys)
-        && row.deviceTestKeys.every(value => androidKeys.has(value))));
-  }
-
-  async function accountApproval(opts, action, packageOperation = false) {
+  async function accountApproval(opts, action, packageOperation, replacement) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
     if ((!packageOperation && !allowed.has(action) && (device.ios || action !== 'preflight'))
       || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
-    const { cards } = await readCardLog(path.join(root, 'board'));
-    const card = cards.get(cardId);
-    const asked = card?.asked?.row;
-    const answer = card?.latest?.row;
-    if (answer?.event !== 'answered' || (asked?.project ?? answer.project) !== context.project
-      || (answer.project !== undefined && answer.project !== context.project)) {
-      fail('PROTECTED_APP', 'approval card must be answered and belong to the lease project');
-    }
     if (opts.env || opts.arg || opts.activity) {
       fail('PROTECTED_APP', 'account app launch accepts no custom environment, arguments or activity');
     }
-    const scope = device.ios ? asked : androidCardScope(card);
-    if (!device.ios && (scope?.deviceTestPackage !== opts.bundle
-      || !Array.isArray(scope.devices) || !scope.devices.includes(id))) {
-      fail('PROTECTED_APP', 'Android card must identify the exact device and package');
-    }
-    const urls = Array.isArray(scope?.deviceTestReadOnlyUrl) ? scope.deviceTestReadOnlyUrl : [scope?.deviceTestReadOnlyUrl];
-    if (action === 'open-url' && (!urls.includes(opts.url)
-      || !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
+    if (action === 'open-url' && (!/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
-    if (action === 'keyevent' && (!androidKeys.has(opts.key)
-      || !Array.isArray(scope?.deviceTestKeys) || !scope.deviceTestKeys.includes(opts.key))) {
+    if (action === 'keyevent' && !androidKeys.has(opts.key)) {
       fail('PROTECTED_APP', 'keyevent requires HOME or POWER explicitly listed on the approval card');
     }
-    return cardId;
+    const approval = await readCardApproval(path.join(root, 'board'), {
+      cardId, project: context.project, device: id, bundle: opts.bundle,
+    });
+    if (approval.error) fail('PROTECTED_APP', approval.error);
+    const scope = {
+      ...(action === 'open-url' && { url: opts.url }),
+      ...(action === 'keyevent' && { key: opts.key }),
+      ...(action === 'prepare-replacement' || action === 'install' && !replacement?.restoreFor
+        ? { testSha256: opts.sha256 } : {}),
+      ...(action === 'install' && replacement?.restoreFor && { restoreSha256: opts.sha256 }),
+    };
+    const check = extra => {
+      const refusal = approval.refusal({ ...scope, ...extra });
+      if (refusal) fail('PROTECTED_APP', refusal);
+    };
+    check();
+    return { cardId, check, requiresInstalledSha: approval.requiresInstalledSha };
   }
 
   const registryRow = bundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
@@ -528,22 +518,23 @@ function controller(id, profile, context, lease, checkLease, native) {
     const packageOperation = ['install', 'prepare-replacement', 'cancel-replacement'].includes(action);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
-    let cardId;
+    let approval;
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
     if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
-      cardId = await accountApproval(opts, action);
+      approval = await accountApproval(opts, action, false);
     } else if (!device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
     } else if (packageOperation && protectedApp) {
       if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
-      cardId = await accountApproval(opts, action, true);
+      approval = await accountApproval(opts, action, true, replacement);
     } else if (accountHost && !separatelyProtected && !inPlace) {
-      cardId = await accountApproval(opts, action);
+      approval = await accountApproval(opts, action, false);
     } else if (protectedApp && !inPlace) {
       fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
     } else if (opts['approved-card'] || action === 'open-url') {
       fail('USAGE', 'operation requires a supported account app');
     }
+    const cardId = approval?.cardId;
     const guardProject = replacement?.row.project ?? context.project;
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
@@ -612,6 +603,12 @@ function controller(id, profile, context, lease, checkLease, native) {
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
+    if (action === 'prepare-replacement' && app.sha256 && !app.split) approval.check({ restoreSha256: app.sha256 });
+    if (approval?.requiresInstalledSha && !packageOperation) {
+      const identity = device.ios && iosInstallIdentity(app);
+      const installedSha256 = device.ios ? identity && cache.get(bundle, identity)?.sha256 : !app.split && app.sha256;
+      approval.check({ installedSha256, allowInstalledRestore: action === 'terminate' });
+    }
     if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return app;
   }
@@ -1358,6 +1355,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         const { bundle, ...current } = registryRow(opts.bundle) ?? {};
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
+      if (device.ios) cache.drop(opts.bundle);
       if (opts['approved-card']) {
         const mode = replacement ? ` replacement=${replacement.restoreFor ? 'restore' : 'replace'}` : '';
         logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
@@ -1406,6 +1404,8 @@ function controller(id, profile, context, lease, checkLease, native) {
         checkLease();
         runLocal(res, claim);
       }
+      const identity = device.ios && iosInstallIdentity(actual);
+      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256 });
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     },

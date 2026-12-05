@@ -9,6 +9,7 @@ import { androidForeground, androidLaunchFocus, androidProcessIds, androidScreen
 import { cableCommand } from '../res/device-host.mjs';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
+const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
 const androidDumps = JSON.parse(fs.readFileSync(new URL('./fixtures/android-launch-dumps.json', import.meta.url)));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-kit-fixtures-'));
 const bin = path.join(dir, 'bin'), state = path.join(dir, 'state.json');
@@ -171,7 +172,7 @@ else if (tool === 'xcrun') {
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
-      json({ result: { apps: [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: appURL }] } });
+      json({ result: { apps: [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] } });
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
     } else if (args[3] === 'terminate') {
@@ -870,16 +871,19 @@ else if (tool === 'xcrun') {
   const cards = path.join(dir, 'board', 'cards.ndjson');
   const card = (id, event, cardProject = project, extra = {}) =>
     ({ id, event, project: cardProject, at: new Date().toISOString(), ...extra });
-  fs.writeFileSync(cards, [
+  const appendCards = (...rows) => fs.appendFileSync(cards, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const addCard = (id, scope, answerScope) => appendCards(card(id, 'asked', project, scope),
+    card(id, 'answered', project, answerScope));
+  const iosScope = { devices: ['iphone8', 'iphone11'], deviceTestPackage: accountBundle, deviceTestReadOnlyUrl: readOnlyUrl };
+  appendCards(
     card('C-fixture-open', 'asked'),
     card('C-fixture-other', 'asked', 'another-project'),
     card('C-fixture-other', 'answered', 'another-project'),
     card('C-fixture-withdrawn', 'asked'),
     card('C-fixture-withdrawn', 'answered'),
     card('C-fixture-withdrawn', 'withdrawn'),
-    card('C-fixture-approved', 'asked', project, { deviceTestReadOnlyUrl: readOnlyUrl }),
-    card('C-fixture-approved', 'answered'),
-  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    card('C-fixture-approved', 'asked', project, iosScope),
+    card('C-fixture-approved', 'answered'));
   update({ legacyVersion: '-/-' });
   register('iphone8', project, 'unknown');
   blocked('FAILED', 'terminate', 'iphone8', ...approved);
@@ -929,25 +933,36 @@ else if (tool === 'xcrun') {
 
   const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
   fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
-  const iosPin = sha256(JSON.stringify([['Info.plist', 'file', sha256(accountPlist)]]));
+  const plistPin = plist => sha256(JSON.stringify([['Info.plist', 'file', sha256(plist)]]));
+  const iosPin = plistPin(accountPlist);
+  const originalPlist = accountPlist.replace(accountName, 'VideoAgent');
+  const iosInstallCard = 'C-fixture-ios-install';
+  addCard(iosInstallCard, { ...iosScope, restoreArtifactSha256: plistPin(originalPlist) }, { testArtifactSha256: iosPin });
+  const iosInstallApproved = [...account, ...approval(iosInstallCard)];
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...iosInstallApproved);
   const countInstallActions = () => calls().filter(row => row.tool === 'pymobiledevice3'
     && (row.args[1] === 'install' || row.args[2] === 'kill')).length;
   const beforeMismatch = countInstallActions();
   blocked('PROTECTED_APP', 'install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', iosPin);
-  blocked('ARTIFACT_MISMATCH', 'install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', '0'.repeat(64));
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', iosPin);
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...iosInstallApproved, '--artifact', packageDir, '--sha256', '0'.repeat(64));
   assert.equal(countInstallActions(), beforeMismatch);
   fs.writeFileSync(plan, JSON.stringify([
-    ['install', ...approved, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
-    ['launch', ...approved],
+    ['install', ...iosInstallApproved, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
+    ['launch', ...iosInstallApproved],
   ]));
   const beforeBadPlan = calls().length;
-  const badPlan = blocked('ARTIFACT_MISMATCH', 'run', 'iphone8', '--plan', plan);
+  const badPlan = blocked('PROTECTED_APP', 'run', 'iphone8', '--plan', plan);
   assert.equal(JSON.parse(badPlan.stdout).details.cancelled, 1);
   assert.ok(!calls().slice(beforeBadPlan).some(row => row.args.includes('launch')));
-  assert.equal(pass('install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('install', 'iphone8', ...iosInstallApproved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
   assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '2.0/2');
-  assert.equal(pass('install', 'iphone11', ...approved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('install', 'iphone11', ...iosInstallApproved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
   assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '2.0/2');
+  assert.equal(pass('launch', 'iphone11', ...iosInstallApproved).bundle, accountBundle);
+  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/different/Fixture.app/' });
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...iosInstallApproved);
+  update({ coreAppURL: null });
 
   const claim = (...args) => spawnSync(res, ['device-app', 'claim', '--device', 'iphone11',
     '--bundle', accountBundle, ...context, ...args], { cwd: dir, env, encoding: 'utf8' });
@@ -968,7 +983,7 @@ else if (tool === 'xcrun') {
   assert.equal(ownership().project, 'video-agent');
   assert.equal(ownership().replacement.phase, 'pending');
   blocked('PROTECTED_APP', 'install', 'iphone11', ...swap);
-  const allowedSwap = [...swap, ...approval('C-fixture-approved')];
+  const allowedSwap = [...swap, ...approval(iosInstallCard)];
   update({ candidateTeam: 'ZZZZZZZZZZ' });
   blocked('SIGNATURE_OR_VERSION', 'install', 'iphone11', ...allowedSwap);
   update({ candidateTeam: null, candidatePrefix: 'ZZZZZZZZZZ' });
@@ -987,12 +1002,11 @@ else if (tool === 'xcrun') {
   assert.equal(ownership().replacement.phase, 'active');
   assert.equal(ownership().project, project);
   assert.deepEqual(JSON.parse(fs.readFileSync(swapReceipt)), swapped);
-  const originalPlist = accountPlist.replace(accountName, 'VideoAgent');
   fs.writeFileSync(path.join(packageDir, 'Info.plist'), originalPlist);
   const restore = ['--bundle', accountBundle, '--name', 'VideoAgent', '--artifact', packageDir,
-    '--sha256', sha256(JSON.stringify([['Info.plist', 'file', sha256(originalPlist)]])), '--restore-for'];
-  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...restore, 'wrong-owner', ...approval('C-fixture-approved'));
-  const restoredApp = pass('install', 'iphone11', ...restore, 'video-agent', ...approval('C-fixture-approved'));
+    '--sha256', plistPin(originalPlist), '--restore-for'];
+  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...restore, 'wrong-owner', ...approval(iosInstallCard));
+  const restoredApp = pass('install', 'iphone11', ...restore, 'video-agent', ...approval(iosInstallCard));
   assert.equal(restoredApp.replacement.previousName, accountName);
   assert.equal(restoredApp.replacement.project, 'video-agent');
   assert.equal(ownership().task, 'previous-task');
@@ -1010,9 +1024,10 @@ else if (tool === 'xcrun') {
   const androidScopes = { deviceTestPackage: env.FIXTURE_BUNDLE, devices: ['s21'],
     deviceTestReadOnlyUrl: [readOnlyUrl, 'fixture://view/second-page?a=1&b=2'],
     deviceTestKeys: ['HOME', 'POWER'] };
-  const addCard = (id, scope) => fs.appendFileSync(cards,
-    [card(id, 'asked', project, scope), card(id, 'answered')].map(row => JSON.stringify(row)).join('\n') + '\n');
   addCard(accountCard, androidScopes);
+  const androidInstallCard = 'C-fixture-android-install';
+  addCard(androidInstallCard, androidScopes, { testApkSha256: digest() });
+  const androidInstall = [...androidAccount, ...approval(androidInstallCard), '--artifact', apk, '--sha256', digest()];
   addCard('C-fixture-android-single', { ...androidScopes, deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['HOME'] });
   addCard('C-fixture-android-other-package', { ...androidScopes, deviceTestPackage: 'com.example.other' });
   addCard('C-fixture-android-other-device', { ...androidScopes, devices: ['iphone11'] });
@@ -1021,7 +1036,21 @@ else if (tool === 'xcrun') {
   env.FIXTURE_NAME = accountName;
   const androidApproved = [...androidAccount, ...approval(accountCard)];
   blocked('PROTECTED_APP', 'install', 's21', ...androidAccount, ...approval('C-fixture-other'), '--artifact', apk, '--sha256', digest());
-  assert.equal(pass('install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest()).version, '2.0/2');
+  assert.equal(pass('install', 's21', ...androidInstall).version, '2.0/2');
+  const scopeCard = 'C-fixture-android-scope', titleForPin = 'S21 fixture APK';
+  addCard(scopeCard, { ...androidScopes, title: titleForPin, testApkSha256: 'a'.repeat(64) });
+  const shaScope = { scopeSource: titleForPin, testApkSha256: [digest()] };
+  appendCards(card(scopeCard, 'scope', project, { ...shaScope, by: 'peer-session' }));
+  const scopedInstall = [...androidAccount, ...approval(scopeCard), '--artifact', apk, '--sha256', digest()];
+  const beforePeerPin = calls().length;
+  assert.match(blocked('PROTECTED_APP', 'install', 's21', ...scopedInstall).stderr,
+    /scope change needs a new user card or the rules owner/);
+  assert.match(blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...approval(scopeCard)).stderr,
+    /scope change needs a new user card or the rules owner/);
+  assert.ok(!calls().slice(beforePeerPin).some(row => row.tool === 'adb'
+    && (row.args[2] === 'install' || row.args.at(-1).includes("'am' 'start'"))));
+  appendCards(card(scopeCard, 'scope', project, { ...shaScope, by: rulesOwner }));
+  assert.equal(pass('install', 's21', ...scopedInstall).sha256, digest());
   const secondUrl = androidScopes.deviceTestReadOnlyUrl[1];
   const androidRun = path.join(dir, 'open-android.json');
   const androidEvidence = name => path.join(dir, name + '.log');
@@ -1052,7 +1081,7 @@ else if (tool === 'xcrun') {
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
   update({ cmdDumpFailure: true });
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
-  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest());
+  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...androidInstall);
   update({ pullFailure: false, cmdDumpFailure: false });
   assert.equal(pass('open-url', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--url', readOnlyUrl).foreground, true);
   assert.equal(pass('open-url', 's21', ...androidApproved, '--url', secondUrl, '--receipt', androidRun).foreground, true);
@@ -1133,12 +1162,14 @@ else if (tool === 'xcrun') {
     ...context, '--name', androidSwapName, '--version', '2.0/2', '--transfer-approved-by', 'previous-owner',
     '--reason', 'Android fixture loan', '--prepare-replacement', androidLoanSHA], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(androidPrepared.status, 0, androidPrepared.stderr);
-  const androidSwap = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName, ...approval(accountCard),
+  const androidLoanCard = 'C-fixture-android-loan';
+  addCard(androidLoanCard, { ...androidScopes, testApkSha256: [androidLoanSHA], restoreApkSha256: digest() });
+  const androidSwap = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName, ...approval(androidLoanCard),
     '--artifact', androidLoan, '--sha256', androidLoanSHA, '--replace-approved-by', 'previous-owner'];
   blocked('APP_RUNNING', 'install', 's21', ...androidSwap);
   update({ androidService: 0 });
   assert.equal(pass('install', 's21', ...androidSwap).name, androidSwapName);
-  const androidRestored = pass('install', 's21', ...androidApproved, '--artifact', apk, '--sha256', digest(),
+  const androidRestored = pass('install', 's21', ...androidAccount, ...approval(androidLoanCard), '--artifact', apk, '--sha256', digest(),
     '--restore-for', 'previous-owner');
   assert.equal(androidRestored.name, accountName);
   assert.equal(androidRestored.replacement.task, 'previous-android-task');
@@ -1149,9 +1180,8 @@ else if (tool === 'xcrun') {
   const musically = ['--bundle', env.FIXTURE_BUNDLE, '--name', env.FIXTURE_NAME];
   const legacyCard = 'C-legacy-android';
   const title = 'Lynx T267: S21 Musically lifecycle and evidence';
-  const legacyScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, by: 'lynx-view',
+  const legacyScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, by: rulesOwner,
     deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['POWER'], scopeSource: title };
-  const appendCards = (...rows) => fs.appendFileSync(cards, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
   const oldAnswer = card(legacyCard, 'answered');
   appendCards(card(legacyCard, 'asked', project, { title }),
     card(legacyCard, 'scope', project, legacyScope), oldAnswer,
@@ -1161,10 +1191,15 @@ else if (tool === 'xcrun') {
     card(legacyCard, 'scope', project, { ...legacyScope, at: '2020-01-01T00:00:00Z' }));
   const legacyApproved = [...musically, ...approval(legacyCard)];
   blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
+  appendCards(card(legacyCard, 'scope', project, { ...legacyScope, by: 'lynx-view' }));
+  assert.match(blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved).stderr,
+    /scope change needs a new user card or the rules owner/);
   appendCards(card(legacyCard, 'scope', project, legacyScope));
 
-  const selfCard = 'C-self-replacement';
-  addCard(selfCard, { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE });
+  const selfCard = 'C-self-replacement', wrongShaCard = 'C-other-replacement';
+  const replacementScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, restoreApkSha256: digest() };
+  addCard(wrongShaCard, { ...replacementScope, testApkSha256: digest() });
+  appendCards(card(selfCard, 'asked', project, { ...replacementScope, testApkSha256: androidLoanSHA }));
   const selfName = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName];
   const prepareSelf = (version, ...flags) => spawnSync(res, ['device-app', 'claim', '--device', 's21', ...context,
     ...selfName, '--version', version, '--prepare-replacement', androidLoanSHA, ...flags],
@@ -1181,11 +1216,12 @@ else if (tool === 'xcrun') {
   blocked('TRANSFER_REQUIRED', 'cancel-replacement', 's21', ...selfCancel, ...approval(selfCard));
   assert.notEqual(prepareSelf('2.0/2').status, 0);
   assert.notEqual(prepareSelf('2.0/2', '--transfer-approved-by', project, '--reason', 'not a cross-project loan').status, 0);
-  for (const id of ['C-fixture-other', 'C-fixture-missing', accountCard]) {
+  for (const id of ['C-fixture-other', 'C-fixture-missing', accountCard, wrongShaCard, selfCard]) {
     const result = prepareSelf('2.0/2', ...approval(id));
     assert.notEqual(result.status, 0);
     assert.equal(JSON.parse(result.stdout).status, 'PROTECTED_APP', result.stderr);
   }
+  appendCards(card(selfCard, 'answered'));
   update({ splitApk: true });
   assert.equal(JSON.parse(prepareSelf('2.0/2', ...approval(selfCard)).stdout).status, 'ORIGINAL_UNVERIFIED');
   update({ splitApk: false });
@@ -1213,7 +1249,7 @@ else if (tool === 'xcrun') {
   assert.deepEqual(selfClaim().replacement.original, original);
   blocked('PROTECTED_APP', 'install', 's21', ...selfRestore);
   blocked('PROTECTED_APP', 'install', 's21', ...selfRestore, ...approval('C-fixture-other'));
-  blocked('ARTIFACT_MISMATCH', 'install', 's21', ...musically, '--artifact', androidLoan, '--sha256', androidLoanSHA,
+  blocked('PROTECTED_APP', 'install', 's21', ...musically, '--artifact', androidLoan, '--sha256', androidLoanSHA,
     '--restore-for', project, ...approval(selfCard));
   assert.equal(androidWrites().length, preSelfWrites + 1);
   assert.equal(pass('install', 's21', ...selfRestore, ...approval(selfCard)).sha256, original.sha256);
