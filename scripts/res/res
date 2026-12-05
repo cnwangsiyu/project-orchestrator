@@ -4761,6 +4761,12 @@ print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) els
     else
       if [ "$platform" = android ]; then
         probe android; link=$(conn "$dev" "$ADB_LINK")
+        # Old registries can use opaque iOS identifiers without a device
+        # profile. Preserve their usbmux admission after a valid ADB list.
+        if [ "$profile_host" = - ] && [ "$link" = 'not seen' ]; then
+          probe quick
+          [ "$(conn "$dev" "$IOS_LINK")" != connected ] || link=connected
+        fi
       else
         probe quick; link=$(conn "$dev" "$IOS_LINK")
         [ "$link" = connected ] || { probe ios; link=$(conn "$dev" "$IOS_LINK"); }
