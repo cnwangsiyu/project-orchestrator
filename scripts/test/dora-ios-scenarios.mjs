@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { runDoraIosLease, doraIosCli, privateBdc, checkBdc } from '../res/dora-ios.mjs';
+import { runDoraIosLease, doraIosCli, privateBdc, checkBdc, classifyInstallReply } from '../res/dora-ios.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { isAppleProductType, parseBdcMetadata } from '../res/bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, readTrialIpa, verifyApp } from '../res/dora-ios-app.mjs';
@@ -16,6 +16,13 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const trial = { ...profile.installTrial, bytes: Buffer.from('fixture test bytes') };
 const app = { CFBundleIdentifier: trial.bundle, CFBundleDisplayName: trial.name,
   CFBundleShortVersionString: trial.version, CFBundleVersion: trial.build };
+const installResult = (output, stderr = '', code = 0) => classifyInstallReply({ code, output: Buffer.from(output), stderr: Buffer.from(stderr) });
+assert.equal(installResult('{"code":0}').outcome, 'ACKNOWLEDGED');
+assert.equal(installResult('Install successfully').outcome, 'ACKNOWLEDGED');
+assert.equal(installResult('', 're-sign failed', 1).outcome, 'RESIGN_FAILED');
+assert.equal(installResult('{"code":201,"message":"Install failed"}').outcome, 'INSTALL_FAILED');
+assert.equal(installResult('unexpected reply').outcome, 'NOT_CONFIRMED');
+assert(!JSON.stringify(installResult('', 'private response: package upload', 1)).includes('private response'));
 
 assert.equal(inventoryContains([], trial.bundle), false);
 assert.equal(inventoryContains({ apps: [app] }, trial.bundle), true);
@@ -199,11 +206,11 @@ async function scenario(options = {}) {
     async install(bytes, timeout) {
       calls.push('install');
       assert.deepEqual(bytes, trial.bytes); assert.equal(timeout, 122_000);
-      if (options.resignFails) return 'RESIGN_FAILED';
+      if (options.resignFails) return { outcome: 'RESIGN_FAILED' };
       present = true;
       if (options.installLostReply) throw Error('private install response');
       if (options.leaseChangesAfterInstall) generation = 'new-fixture-generation';
-      return 'ACKNOWLEDGED';
+      return { outcome: options.unrecognizedInstall ? 'NOT_CONFIRMED' : 'ACKNOWLEDGED' };
     },
     async launch(bundle) {
       assert.equal(bundle, trial.bundle); calls.push('launch'); needPresent();
@@ -225,7 +232,8 @@ async function scenario(options = {}) {
   function needPresent() { assert(present); }
   try {
     const result = await runDoraIosLease({ profile: options.noScreenPath ? { ...profile, screenshot: null } : profile,
-      serial, model, osVersion, seconds: 600, screenshot, trial: options.trial ? trial : undefined }, { call, startBdc: () => bdc,
+      serial, model, osVersion, seconds: 600, screenshot, trial: options.trial ? trial : undefined, reconcile: options.reconcile },
+    { call, startBdc: () => bdc,
       guard: () => { calls.push('guard'); if (++guardCalls === options.guardFailsAt) throw Error('private guard detail'); },
       now: () => time, pause: async () => {}, assertRunning: () => { if (options.cancelled) throw Error('private interruption detail'); } });
     const saved = JSON.stringify(result);
@@ -241,7 +249,7 @@ assert.equal(trialPass.result.status, 'PASS'); assert(trialPass.image);
 assert.deepEqual(trialPass.result.installedApp, verifyApp(app, trial));
 assert.equal(trialPass.result.cleanup.fixture, 'uninstalled; absence verified');
 assert.deepEqual(trialPass.calls.filter(call => ['guard', 'contains', 'install', 'app', 'launch', 'foreground', 'screenshot', 'uninstall'].includes(call)),
-  ['contains', 'guard', 'guard', 'install', 'app', 'guard', 'launch', 'foreground', 'foreground', 'screenshot', 'foreground',
+  ['contains', 'guard', 'guard', 'install', 'contains', 'app', 'guard', 'launch', 'foreground', 'foreground', 'screenshot', 'foreground',
     'contains', 'app', 'guard', 'uninstall', 'contains']);
 for (const [options, disallowed, expected, cleanup] of [
   [{ failProductType: true }, ['ProductVersion', 'install', 'launch', 'screenshot'], 'FAILED', undefined],
@@ -249,7 +257,8 @@ for (const [options, disallowed, expected, cleanup] of [
   [{ existingApp: true }, ['install', 'launch', 'uninstall'], 'FAILED', undefined],
   [{ guardFailsAt: 2 }, ['install', 'launch', 'uninstall'], 'FAILED', undefined],
   [{ resignFails: true }, ['launch', 'screenshot', 'uninstall'], 'FAILED', 'absence verified'],
-  [{ installLostReply: true }, ['launch', 'screenshot', 'uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
+  [{ installLostReply: true }, ['launch', 'screenshot'], 'FAILED', 'uninstalled; absence verified'],
+  [{ unrecognizedInstall: true }, [], 'PASS', 'uninstalled; absence verified'],
   [{ leaseChangesAfterInstall: true }, ['launch', 'screenshot', 'uninstall', 'release'], 'UNVERIFIED', 'UNVERIFIED'],
   [{ wrongApp: true }, ['launch', 'screenshot', 'uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
   [{ launchFails: true }, ['foreground', 'screenshot'], 'FAILED', 'uninstalled; absence verified'],
@@ -263,6 +272,18 @@ for (const [options, disallowed, expected, cleanup] of [
   assert.equal(result.cleanup.fixture, cleanup, JSON.stringify(options));
   assert(disallowed.every(stage => !calls.includes(stage)), JSON.stringify(options));
   for (const write of ['install', 'launch', 'uninstall', 'release']) assert(calls.filter(call => call === write).length <= 1);
+}
+for (const [options, expected, result] of [
+  [{}, 'PASS', 'absence verified'],
+  [{ existingApp: true }, 'PASS', 'uninstalled; absence verified'],
+  [{ existingApp: true, wrongApp: true }, 'UNVERIFIED', 'UNVERIFIED'],
+]) {
+  const reconciled = await scenario({ trial: true, reconcile: '/fixture/prior.json', ...options });
+  assert.equal(reconciled.result.status, expected);
+  assert.equal(reconciled.result.cleanup.fixture, result);
+  assert(!reconciled.image);
+  assert(['install', 'launch', 'screenshot'].every(stage => !reconciled.calls.includes(stage)));
+  assert.equal(reconciled.calls.filter(stage => stage === 'uninstall').length, result.startsWith('uninstalled') ? 1 : 0);
 }
 
 const appGuardRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-ios-guard-'));
@@ -401,7 +422,7 @@ process.stdout.write(JSON.stringify({code:0,data}));
   assert.equal(await client.info('ProductType', 4000, undefined, true), 'iPhone18,3');
   assert(await client.contains(trial.bundle, 4000));
   assert.deepEqual(await client.app(trial, 4000), verifyApp(app, trial));
-  assert.equal(await client.install(trial.bytes, 4000), 'ACKNOWLEDGED');
+  assert.equal((await client.install(trial.bytes, 4000)).outcome, 'ACKNOWLEDGED');
   await client.launch(trial.bundle, 4000);
   assert(await client.foreground(trial.bundle, 4000));
   await client.uninstall(trial.bundle, 4000);
