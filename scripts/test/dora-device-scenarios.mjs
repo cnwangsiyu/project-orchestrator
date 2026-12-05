@@ -18,9 +18,23 @@ const res = fileURLToPath(new URL('../res/res', import.meta.url));
 async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-'));
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
-  const calls = [], fixtureReads = [];
+  const calls = [], fixtureReads = [], profileReads = [];
+  const deviceSdk = options.legacyInventory ? 32 : sdk;
+  const owner = { id: 0, name: 'Private Owner', type: 'full.SYSTEM', flags: 'PRIMARY|ADMIN|INITIALIZED|FULL|SYSTEM' };
+  const additional = {
+    clone: { id: 999, name: 'Private Clone', type: 'profile.CLONE', flags: 'INITIALIZED|400000' },
+    managed: { id: 10, name: 'Private Work', type: 'profile.MANAGED', flags: 'MANAGED_PROFILE|PROFILE' },
+    flaggedClone: { id: 999, name: 'Private Clone', type: 'unrecognized', flags: 'DUAL_APP|1010' },
+    full: { id: 10, name: 'Private Human', type: 'full.SECONDARY', flags: 'FULL|INITIALIZED' },
+    misleading: { id: 999, name: 'Private Clone, type=profile.CLONE', type: 'full.SECONDARY', flags: 'FULL|CLONE' },
+    unknown: { id: 999, name: 'Private Clone', type: 'unrecognized', flags: 'INITIALIZED' },
+  }[options.user];
+  const users = additional ? [owner, additional] : [owner];
+  const userList = () => `${users.length + (options.badInventory ? 1 : 0)} users:\n\n` + users.map(({ id, name, type, flags }, index) =>
+    `${index}: id=${id}, name=${name}${options.legacyInventory ? '' : `, type=${type}`}, flags=${flags}${id === 0 ? ' (running) (current)' : ' (parentId=0)'}`).join('\n')
+    + (options.badInventory ? '\nUnparsed Private Account' : '');
   let generation = options.busy ? 'other-generation' : '', occupied = false, connected = false;
-  let installed = !!options.present, launchAttempted = false, clock = now;
+  let installed = !!options.present, profileInstalled = !!options.profileBefore, launchAttempted = false, clock = now;
   const expires = () => now / 1000 + (options.nearExpiry ? 20 : 180);
   const add = value => { calls.push(value); };
   const listing = devices => ({ devices, total: devices.length, page: 1, page_size: 24 });
@@ -29,13 +43,13 @@ async function scenario(options = {}) {
       case 'list':
         if (args[1] === 'public') {
           assert.deepEqual(args.slice(0, -2), ['--scope', 'public', '--os', 'android', '--device-type', 'physical', '--usage', 'idle', '--connect-state', 'online', '--country', 'CN']);
-          return listing(options.busy ? [] : [{ serial, model, sdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
+          return listing(options.busy ? [] : [{ serial, model, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
         }
         if (options.brokenReadback && generation && !calls.includes('connect')) return { devices: [], total: 1 };
         return listing(occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'test account' }] : []);
       case 'get':
         assert.equal(args[1], serial);
-        return { device_info: { device: { serial, os: 1, device_type: 1, model, sdk, country: 'CN' },
+        return { device_info: { device: { serial, os: 1, device_type: 1, model, sdk: deviceSdk, country: 'CN' },
           device_state: { state: 2 }, device_usage_session: { usage: generation ? 2 : 1, session_id: generation,
             ...(generation && { occupier: 'test account' }), to_release_at: expires() } } };
       case 'occupy':
@@ -80,14 +94,8 @@ async function scenario(options = {}) {
           return answer('Failure');
         }
         installed = true;
+        if (options.profileAfterInstall) profileInstalled = true;
         if (options.expired) clock = now + 181000;
-        return answer('Success');
-      }
-      if (command[0] === 'uninstall') {
-        assert.deepEqual(command, ['uninstall', bundle]);
-        add('uninstall');
-        if (options.uninstallFails) return answer('Failure');
-        if (!options.uninstallRetained) installed = false;
         return answer('Success');
       }
       if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return png; }
@@ -99,12 +107,29 @@ async function scenario(options = {}) {
       const shell = command[1]?.replaceAll("'", '');
       if (shell === 'getprop ro.serialno') return answer(options.serialMismatch ? 'OTHER' : serial);
       if (shell === 'getprop ro.product.model') return answer(model);
-      if (shell === 'getprop ro.build.version.sdk') return answer(String(sdk));
-      if (shell === 'am get-current-user') return answer('0');
-      if (shell === 'pm list users') return answer(`Users:\n  UserInfo{0:Owner:13} running\n${options.otherUser ? '  UserInfo{10:Other:10}\n' : ''}`);
+      if (shell === 'getprop ro.build.version.sdk') return answer(String(deviceSdk));
+      if (shell === 'am get-current-user') return answer(options.inactiveOwner ? '10' : '0');
+      if (shell === 'cmd user list -v --all') return answer(userList());
       if (shell === `pm list packages -u --user 0 ${bundle}`) {
         fixtureReads.push(installed ? 'present' : 'absent');
         return answer(installed ? `package:${bundle}` : '');
+      }
+      if (additional && shell === `pm list packages -u --user ${additional.id} ${bundle}`) {
+        profileReads.push(`known:${profileInstalled}`);
+        return answer(profileInstalled ? `package:${bundle}` : '');
+      }
+      if (shell === `dumpsys package ${bundle}`) {
+        profileReads.push(`installed:${profileInstalled}`);
+        const rows = (options.missingProfileState ? [owner] : users).map(({ id }) =>
+          `    User ${id}: ceDataInode=1 installed=${id === 0 ? installed : profileInstalled} hidden=${id !== 0 && profileInstalled}`);
+        return answer(`Packages:\n  Package [${bundle}] (deadbeef):\n${rows.join('\n')}`);
+      }
+      if (shell === `pm uninstall --user 0 ${bundle}`) {
+        add('uninstall');
+        if (options.uninstallFails) return answer('Failure');
+        if (!options.uninstallRetained) installed = false;
+        if (options.profileAfterUninstall) profileInstalled = true;
+        return answer('Success');
       }
       if (shell === `pm path --user 0 ${bundle}`) return answer('package:/data/app/~~hash/test-hash/base.apk');
       if (shell === 'sha256sum /data/app/~~hash/test-hash/base.apk') {
@@ -129,16 +154,16 @@ async function scenario(options = {}) {
     async close() { add('close'); return !options.adbStuck; },
   });
   try {
-    const result = await runDoraLease({ profile, serial, model, sdk, seconds: 180,
+    const result = await runDoraLease({ profile, serial, model, sdk: deviceSdk, seconds: 180,
       fixture: { ...profile.fixture, sha256: fingerprint, artifact: '/task/fixture.apk' }, screenshot, log }, {
       call, startAdb, now: () => clock,
       assertRunning: () => { if (options.interrupted && launchAttempted) throw Error('signal'); },
       guard: async () => { if (options.otherOwner) throw Error('owned by someone else'); },
     });
-    for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account']) {
+    for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account']) {
       assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers');
     }
-    return { result, calls, fixtureReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
+    return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -160,7 +185,6 @@ for (const [option, unwanted, expectedStatus, fixtureState] of [
   ['nonexclusive', ['connect', 'install'], 'UNVERIFIED', 'unchanged'],
   ['serialMismatch', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
   ['present', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
-  ['otherUser', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
   ['otherOwner', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
   ['launchFails', ['screenshot', 'logs'], 'FAILED', 'absent'],
   ['foreignForeground', ['screenshot', 'logs'], 'FAILED', 'absent'],
@@ -186,6 +210,47 @@ for (const [option, unwanted, expectedStatus, fixtureState] of [
   if (option === 'otherPid') assert.equal(log, false);
   if (option === 'failedRelease') assert.equal(result.cleanup.release, 'UNVERIFIED');
   if (calls.includes('endpoint')) assert.equal(result.cleanup.registration, 'deregistered', option);
+}
+
+for (const options of [{ user: 'clone' }, { user: 'managed' }, { user: 'managed', legacyInventory: true }, { user: 'flaggedClone', legacyInventory: true }]) {
+  const { result, calls, profileReads } = await scenario(options);
+  assert.equal(result.status, 'PASS');
+  assert.deepEqual(calls, ok.calls);
+  assert.deepEqual(profileReads, ['known:false', 'installed:false', 'known:false']);
+  assert.deepEqual(result.cleanup, ok.result.cleanup);
+  assert.equal(result.userInventory, undefined);
+}
+
+const ownerInventory = { id: 0, type: 'FULL.SYSTEM', flags: ['PRIMARY', 'ADMIN', 'INITIALIZED', 'FULL', 'SYSTEM'] };
+const userFailure = 'Dora Android has a full or unverified secondary user';
+for (const [options, failure, extra] of [
+  [{ user: 'full' }, userFailure, { id: 10, type: 'FULL.SECONDARY', flags: ['FULL', 'INITIALIZED'] }],
+  [{ user: 'misleading' }, userFailure, { id: 999, type: 'FULL.SECONDARY', flags: ['FULL', 'CLONE'] }],
+  [{ user: 'unknown' }, userFailure, { id: 999, type: 'UNKNOWN', flags: ['INITIALIZED'] }],
+  [{ badInventory: true }, 'Dora Android user inventory is unverified'],
+  [{ user: 'managed', inactiveOwner: true }, 'Dora Android user 0 is not active', { id: 10, type: 'PROFILE.MANAGED', flags: ['MANAGED_PROFILE', 'PROFILE'] }],
+]) {
+  const { result, calls } = await scenario(options);
+  assert.equal(result.status, 'FAILED');
+  assert.equal(result.failure, failure);
+  assert.deepEqual(result.userInventory, extra ? [ownerInventory, extra] : [ownerInventory]);
+  assert(!calls.some(step => ['install', 'uninstall', 'launch', 'screenshot', 'logs'].includes(step)));
+  assert.equal(result.cleanup.fixture, 'unchanged');
+  assert.equal(result.cleanup.release, 'generation absent');
+}
+
+for (const [options, status, fixtureState, steps, profileReads] of [
+  [{ profileBefore: true }, 'FAILED', 'unchanged', [], ['known:true']],
+  [{ profileAfterInstall: true }, 'UNVERIFIED', 'UNVERIFIED', ['install', 'uninstall'], ['known:false', 'installed:true', 'known:true']],
+  [{ missingProfileState: true }, 'FAILED', 'absent', ['install', 'uninstall'], ['known:false', 'installed:false', 'known:false']],
+  [{ profileAfterUninstall: true }, 'UNVERIFIED', 'UNVERIFIED', ['install', 'launch', 'uninstall'], ['known:false', 'installed:false', 'known:true']],
+]) {
+  const run = await scenario({ user: 'managed', ...options });
+  assert.equal(run.result.status, status);
+  assert.equal(run.result.cleanup.fixture, fixtureState);
+  assert.equal(run.result.cleanup.release, 'generation absent');
+  assert.deepEqual(run.profileReads, profileReads);
+  assert.deepEqual(run.calls.filter(step => ['install', 'launch', 'uninstall'].includes(step)), steps);
 }
 
 for (const installReply of ['timeout', 'non-success']) {
@@ -280,4 +345,24 @@ for (const device of ['s21', 'iphone8', 'iphone11', 'dora-android']) {
   assert.notEqual(spawnSync(res, ['device', 'uninstall', device], { encoding: 'utf8' }).status, 0);
 }
 assert.notEqual(spawnSync(res, ['device', 'dora-run', 's21'], { encoding: 'utf8' }).status, 0);
+// A missing Dora executor must not block help or any ordinary device dispatch.
+const notLoaded = 'Dora executor load fixture';
+const hook = `export async function load(url, context, nextLoad) {
+  if (new URL(url).pathname.endsWith('/res/dora-device.mjs')) throw Error(${JSON.stringify(notLoaded)});
+  return nextLoad(url, context);
+}`;
+const setup = `import { register } from 'node:module'; register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(hook)}`)});`;
+const deviceCli = fileURLToPath(new URL('../device.mjs', import.meta.url));
+const dispatch = (...args) => spawnSync(process.execPath,
+  ['--import', `data:text/javascript,${encodeURIComponent(setup)}`, deviceCli, ...args], { encoding: 'utf8', timeout: 10_000 });
+const help = dispatch('--help');
+assert.equal(help.status, 0, help.stderr);
+assert.match(help.stdout, /res device dora-run dora-android/);
+const ordinary = dispatch('info', 'not-a-registered-device', '--by', 'fixture', '--project', 'fixture', '--task', 'fixture');
+assert.equal(JSON.parse(ordinary.stdout).status, 'UNKNOWN_DEVICE');
+assert.doesNotMatch(ordinary.stderr, new RegExp(notLoaded));
+const dora = dispatch('dora-run', 'dora-android');
+assert.notEqual(dora.status, 0);
+assert.match(dora.stderr, new RegExp(notLoaded));
+
 console.log('Dora lifecycle, provenance, cancellation and cleanup scenarios passed');

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidLauncherComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
-import { doraCli, doraUsage } from './res/dora-device.mjs';
+import { doraUsage } from './res/dora-usage.mjs';
 import { readCardApproval } from './board/card-approval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1526,6 +1526,8 @@ async function main() {
   }
   if (verb === 'dora-run') {
     if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'dora-run requires the transient dora-android profile');
+    // Ordinary device operations do not need the Dora transport or profile checks.
+    const { doraCli } = await import('./res/dora-device.mjs');
     const result = await doraCli(args, { profile: leaseProfiles[id], root, lock });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;
