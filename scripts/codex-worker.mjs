@@ -83,7 +83,7 @@ import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
   queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueChoiceSafety } from './lib/queue-decision.mjs';
-import { queuePolicy } from './lib/queue-stall-watch.mjs';
+import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
 import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
@@ -785,6 +785,11 @@ if (!ROUTE_ARGS && launchDecision?.routeArgs && (opts.role ?? 'primary') === 'pr
 }
 const REROUTE_DEPTH = Number(opts['auto-reroute-depth'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'auto-reroute-depth')) ?? 0);
 if (!Number.isInteger(REROUTE_DEPTH) || REROUTE_DEPTH < 0) die('--auto-reroute-depth takes a whole number >= 0');
+if (PROF?.kind === 'trae' && ['start','turn'].includes(cmd)) {
+  const warning = depletedLaunchWarning(account, modelId(opts.model),
+    readQuotaCache(process.env.QUOTA_CACHE || path.join(rulesShared(), 'quota.json')));
+  if (warning) console.error(warning);
+}
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
@@ -2240,7 +2245,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if(automatic) {
           const policy=queuePolicy();
           const threshold=policy?.queueAutoChoiceAfterNotices;
-          if(midTurn || !policy?.enabled || !(threshold>0) || state.noticeCount<threshold || REROUTE_DEPTH>=2)
+          if(midTurn || !policy?.enabled || !(threshold>0) || REROUTE_DEPTH>=2)
             throw Error('automatic queue choice is disabled or outside its limits');
           if (!cancelSent) {
             const current=readQueue(PROF.home,threadId);

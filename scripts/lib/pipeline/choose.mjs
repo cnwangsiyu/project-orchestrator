@@ -84,6 +84,13 @@ export function orderCandidates(task, snapshot, rows) {
     &&(parts(r).account.kind==='trae'?r.estimate.balance?.admission?.allowed===true:r.estimate.startDelayMin===0);
   const browser = ['browser', 'ui-browser'].includes(task.category);
   const interactive = browser || task.category === 'computer-use';
+  // Queue handoffs spend company capacity before an approved personal window.
+  // Admission and the actual quality floor have already filtered these rows.
+  if (task.queueOwnerChoice?.requireFloor && !interactive && !adversarial(task) && !mandatoryClaude.length) {
+    const serving = cohort.filter(r => r.ok && ready(r) && companyRowCanServe(snapshot, r)
+      && ['sol', 'astra'].includes(policyModel(r.candidate.modelId)) && company(parts(r).account));
+    if (serving.length) cohort = serving;
+  }
   // A free high-priority pool precedes a depleted pool's low-priority queue,
   // even when that depleted pool belongs to the newer release.
   for (const rung of ['sol', 'astra']) {

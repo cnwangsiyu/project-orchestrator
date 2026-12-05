@@ -224,7 +224,7 @@ try {
   assert.equal(ttBeforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
   const ttStrong = run('strong-ttadk-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], ttOptions);
   assert.equal(ttStrong.status, 0, ttStrong.stderr + ttStrong.stdout);
-  assert.match(ttStrong.stdout, /C-20261201-25: TTADK did not start in 15 min/);
+  assert.match(ttStrong.stdout, /C-20261201-25: TTADK confirmed no-work cancellation after 15.0 min/);
   const ttStrongHop = ttStrong.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([ttStrongHop.from.account, ttStrongHop.from.model, ttStrongHop.from.waitedMin, ttStrongHop.from.workStarted],
     [ttOptions.ttName, SOL, 15, false]);

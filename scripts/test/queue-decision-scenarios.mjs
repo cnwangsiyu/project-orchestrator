@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createSnapshot,parseTaskSpec,createTaskSpec} from '../lib/pipeline/index.mjs';
-import {notifyQueueOwner,queueSourceArgs,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption} from '../lib/queue-decision.mjs';
+import {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue} from '../lib/queue-decision.mjs';
 import {queueStallLabel} from '../lib/queue-stall-watch.mjs';
 import {saveQueue} from '../lib/worker-queue.mjs';
 import {companyCannotServeApprovalRef} from '../lib/pipeline/personal-fallback.mjs';
@@ -114,12 +114,65 @@ try {
     if (!raw.models.some(m => m.id === model)) raw.models.push({...raw.models[0],id:model});
     raw.lanes.push({...template,id:`${account}:${model}`,modelId:model,readyAt:now,position:0,queueState:'ready',...capacity});
   };
+  for (const category of ['analysis','implement-hard']) {
+    fs.rmSync(queueDecisionFile(f.row),{force:true});
+    f=fixture(true,[SOL,'gpt-6.2-astra'],['medium','high','xhigh','max'],true);
+    const source = category === 'analysis' ? 'gpt-6.2-sol' : 'gpt-6.2-astra';
+    addLane(f,'trae',source,{mode:'low-priority',readyAt:null,position:500,drainPerMin:0,queueState:'queued'});
+    Object.assign(f.raw.lanes.find(l=>l.accountId==='trae'&&l.modelId===SOL),
+      {mode:'priority',readyAt:now,position:0,queueState:'ready',loadPercent:4});
+    f.raw.personalPriority={account:'b',mode:'prefer-first',userDecisionRef:'standing:personal-priority-fixture',
+      quote:'fixture personal seat is already approved',from:new Date(now-min).toISOString(),until:new Date(now+60*min).toISOString(),revoked:false};
+    f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:source,priority:'depleted',usage:{used:100,limit:100,depleted:true,resetsAt:now+60*min}},
+      {bucketId:SOL,priority:'available',usage:{used:4,limit:100,remaining:96,resetsAt:now+60*min}}];
+    Object.assign(f.row,{model:source,effort:'xhigh'});
+    const args=JSON.parse(f.launch.defaults['route-args']);args[0]=category;
+    f.launch.defaults['route-args']=JSON.stringify(args);
+    fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+    const context=queueRouteContext(f.row,f.launch,now);
+    const immediateQueue={...f.queue,since:now};
+    assert.equal(initialQueueSwitchDue(f.row,immediateQueue,context),true);
+    const option=automaticQueueOption(f.row,immediateQueue,f.launch,context,'depleted');
+    assert.equal(option?.account,'trae',category);assert.equal(option?.model,SOL,category);
+    saveQueue(f.profiles.trae.home,f.row.thread,immediateQueue);
+    const notice=notifyQueueOwner(f.row,immediateQueue,f.launch,{now,policy,context,emit});
+    const best=chooseBest(notice);assert.equal(best.status,3,best.reason);assert.equal(best.option.model,SOL);
+  }
+  fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(true);
+  for (const rawDepth of ['2',2]) {
+    f.launch.defaults['auto-reroute-depth']=rawDepth;
+    f.launch.defaults['route-args']=JSON.stringify([...JSON.parse(f.launch.defaults['route-args']).slice(0,13),'--auto-reroute-depth','2']);
+    const midQueue={...f.queue,workStarted:true};saveQueue(f.profiles.trae.home,f.row.thread,midQueue);
+    const context=queueRouteContext(f.row,f.launch,now);
+    assert.equal(context.depth,2);
+    const notice=notifyQueueOwner(f.row,midQueue,f.launch,{now,policy,emit});
+    assert.doesNotMatch(notice.text,/Invalid auto-reroute-depth/);
+    const best=chooseBest(notice);assert.equal(best.status,10,best.reason);assert.equal(best.applied,false);
+    assert.match(best.reason,/two reroute hops/);assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).status,'waiting');
+    const parked=requestQueueChoice(f.row,notice.noticeId,'park',null,now);assert.equal(parked.pending,true);
+    fs.rmSync(queueDecisionFile(f.row));
+  }
+  f=fixture(true);
+  f.queue={...f.queue,since:now-15*min,position:null,drainPerMin:null};
+  f.raw.lanes.find(l=>l.accountId==='ttadk').readyAt=now+min;
+  f.context.snapshot=createSnapshot(f.raw);
+  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,since:now-14.9*min},f.context),false);
+  assert.equal(initialQueueSwitchDue(f.row,f.queue,f.context),true);
+  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,workStarted:true},f.context),false);
+  assert.equal(automaticQueueOption(f.row,f.queue,f.launch,f.context,'deadline')?.account,'ttadk');
+  const deadlinePolicy={...policy,queueAutoChoiceAfterNotices:99};
+  const deadlineNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy:deadlinePolicy,context:f.context,emit});
+  assert.equal(deadlineNotice.noticeCount,1);
+  assert.equal(claimQueueChoice(f.row,{policy:deadlinePolicy,since:f.queue.since,now})?.choice.option.account,'ttadk');
+  fs.rmSync(queueDecisionFile(f.row));
   const hardQueue = withAstra => {
     const f = fixture(true, []);
     const doubao = 'doubao-seed-2.1-pro';
     addLane(f, 'trae', ASTRA, {readyAt:null,queueState:'queued',position:100,drainPerMin:0,mode:'low-priority'});
     addLane(f, 'trae', doubao, {mode:'priority',loadPercent:10});
     if (withAstra) addLane(f, 'ttadk', 'gpt-6.2-astra');
+    f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:ASTRA,priority:'depleted',
+      usage:{used:100,limit:100,depleted:true,resetsAt:now+60*min}}];
     Object.assign(f.row,{model:ASTRA,effort:'xhigh'});
     const args = JSON.parse(f.launch.defaults['route-args']);
     args[0]='implement-hard';
@@ -135,17 +188,13 @@ try {
     assert.match(notice.text,new RegExp(`${downgrade.id}: .*start=0 min; .*below tier; explicit choice only`));
     const first=notice.options[0];
     assert.ok(notice.text.split('\n')[2].startsWith(`${first.id}: `));
-    assert.equal(first.id === 'wait',!withAstra);
-    if (withAstra) {
-      assert.equal(first.model,'gpt-6.2-astra');
-      assert.equal(first.effort,'xhigh');
-    }
-    assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).autoOption?.id,withAstra?first.id:undefined);
+    assert.equal(first.model,SOL,'a queued Astra with no work falls through to the qualified company Sol lane');
+    assert.equal(first.effort,'xhigh');
+    assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).autoOption?.id,first.id);
     const best=chooseBest(notice);
-    assert.equal(best.status,withAstra?3:0,best.reason);
+    assert.equal(best.status,3,best.reason);
     assert.equal(best.option.id,first.id);
-    if (withAstra) settleQueueChoice(f.row,'waiting',now);
-    else assert.match(best.reason,/quality floor.*keeping the existing queue/);
+    settleQueueChoice(f.row,'waiting',now);
     const explicit=requestQueueChoice(f.row,notice.noticeId,downgrade.id,null,now);
     assert.equal(explicit.exitCode,3);
     assert.equal(explicit.option.id,downgrade.id);
@@ -220,7 +269,8 @@ try {
   assert.ok(notice.choiceCommand.includes('--notice '+notice.noticeId+' --best'));
   assert.equal(notice.wake,true);assert.match(notice.text,/queued 6.0 min position=100 drain=0/);
   assert.ok(notice.options.some(o=>o.account==='trae'&&o.model===TERRA&&o.context==='same thread / resume'));
-  assert.ok(notice.options.some(o=>o.account==='main'&&o.approvalRef===companyCannotServeApprovalRef&&!o.needsUserApproval));
+  assert.ok(notice.options.some(o=>o.account==='main'&&o.approvalRef&&!o.needsUserApproval),
+    'an eligible standing personal approval remains available behind proper-tier company lanes');
   const bOption = notice.options.find(o => o.account === 'b' && o.bestEligible);
   assert.ok(bOption);
   assert.equal(queueOptionPlan(f.context,f.row,f.queue,bOption.candidateId,notice.noticeId).pick.account,'b');
@@ -230,13 +280,13 @@ try {
   assert.ok(queueOptions(f.row,f.queue,f.launch,now,hardContext).some(o=>o.model==='fable'&&o.needsUserApproval));
   assert.deepEqual(notice.options.slice(-2).map(o=>o.id),['wait','park']);
   for(const o of notice.options)assert.ok(o.command.includes('queue-choice')&&o.command.includes('--owner')&&o.command.includes('--option'));
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+9*min,policy,context:f.context,emit}),null);
-  const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+10*min,policy,context:f.context,emit});
-  assert.equal(second.wake,false,'identical stalled reminder does not wake an armed watcher');
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+8*min,policy,context:f.context,emit}),null);
+  const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+9*min,policy,context:f.context,emit});
+  assert.equal(second.wake,true,'the initial no-work deadline wakes the owner');
   assert.equal(second.noticeCount,2);assert.match(second.text,/SECOND NOTICE/);
   assert.match(eventLine(second),/Your queue decision is still pending/);
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+19*min,policy,context:f.context,emit}),null);
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+20*min,policy,context:f.context,emit}).noticeCount,3);
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+18*min,policy,context:f.context,emit}),null);
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+19*min,policy,context:f.context,emit}).noticeCount,3);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,notice.options.find(o=>o.model==='opus').id,null,now).exitCode,8);
   const astraOption=notice.options.find(o=>o.account==='main'&&o.model===ASTRA);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,astraOption.id,null,now).exitCode,8);
@@ -389,7 +439,7 @@ try {
   assert.equal(hardPlan.plan.task.previousAttempts[0].state,'interrupted');
   assert.equal(hardPlan.blocked,false);
   console.log('PASS mid-turn hard queue lists personal Astra with honest interrupted-work evidence');
-  for(const [label,selection,ttReady] of [['first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+  for(const [label,selection,ttReady] of [['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -409,10 +459,17 @@ try {
     }
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
-    const age=mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
+    const age=label==='deadline-first-auto' ? 15 : mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
       : firstAuto||selection ? 0 : ['no-switch','continued'].includes(label) ? 40 : 6;
     saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:now-age*min});
-    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:!firstAuto&&!midAuto?{...policy,queueAutoChoiceAfterNotices:0}:policy));
+    fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:label==='deadline-first-auto'||label==='depleted-first-auto'?{...policy,queueAutoChoiceAfterNotices:99}:!firstAuto&&!midAuto?{...policy,queueAutoChoiceAfterNotices:0}:policy));
+    const depletedBucket={used:100,limit:100,remaining:0,depleted:true,resetsAt:now+60*min};
+    if(label==='depleted-first-auto') {
+      f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:SOL,priority:'depleted',usage:depletedBucket}];
+      fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+    }
+    fs.writeFileSync(process.env.QUOTA_CACHE,JSON.stringify(label==='depleted-first-auto'||label==='continued'
+      ? {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[SOL]:depletedBucket}}}]} : {}));
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',SOL,
       '--effort','high','--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
@@ -434,6 +491,7 @@ try {
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:15000});
+    if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
     assert.equal(r.error,undefined,label);assert.equal(r.status,cancelCase?7:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
@@ -498,7 +556,7 @@ try {
     if(label==='personal'){
       assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='main'));
       const reroute=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
-      assert.equal(reroute.route.pick.approvalRef,companyCannotServeApprovalRef);assert.equal(reroute.route.needsUserOK.length,0);
+      assert.ok(reroute.route.pick.approvalRef?.startsWith('standing:'));assert.equal(reroute.route.needsUserOK.length,0);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='claude-approved')assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');

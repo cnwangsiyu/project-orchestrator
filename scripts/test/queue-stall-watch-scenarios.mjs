@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { createPoolStallMonitor, createQueueStallMonitor, fallbackRouteArgs, queueStallText } from '../lib/queue-stall-watch.mjs';
+import { createPoolStallMonitor, createQueueStallMonitor, fallbackRouteArgs, queueStallText, depletedLaunchWarning } from '../lib/queue-stall-watch.mjs';
 import { appendEvent, readEvents, readInboxAsync, deliver, watch } from '../lib/worker-events.mjs';
 import { saveQueue } from '../lib/worker-queue.mjs';
 import { queueDecisionFile, notifyQueueOwner, requestQueueChoice, settleQueueChoice } from '../lib/queue-decision.mjs';
@@ -144,6 +144,16 @@ try {
   const addCommand = fromShell(presented.commands.approval);
   const rerouteCommand = fromShell(presented.commands.reroute);
   const approvalArgs = addCommand.slice(addCommand.indexOf('--') + 1);
+  assert.equal(parse(approvalArgs).flags['exclude-account'], 'other,ttadk');
+  assert.equal(parse(approvalArgs).flags['exclude-lane'], `trae:${row.model}`);
+  const priorLane = {...launch,defaults:{...defaults,'route-args':JSON.stringify([...argv,'--exclude-lane','trae:gpt-6.2-astra'])}};
+  assert.equal(parse(queueStallText(row,wait(now-min),{now,quota,launch:priorLane,policy,holds:false}).routeArgs)
+    .flags['exclude-lane'], `trae:gpt-6.2-astra,trae:${row.model}`);
+  const freshQuota = {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[row.model]:{depleted:true,resetsAt:now+min}}}}]};
+  assert.match(depletedLaunchWarning('trae',row.model,freshQuota,now),/next eligible company lane.*--exclude-lane trae:/);
+  assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now+2*min),null,'expired bucket does not warn');
+  freshQuota.codexAccounts[0].quota.sampledAt=now-31*min;
+  assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now),null,'stale quota does not warn');
   assert.deepEqual(rerouteCommand.slice(2, -2), approvalArgs);
   assert.equal(parse(rerouteCommand.slice(2)).constraintHash, parse(approvalArgs).constraintHash);
   assert.equal(parse(approvalArgs).flags['task-dir'], path.join(tmp, "work's brief"));

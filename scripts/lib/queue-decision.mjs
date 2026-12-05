@@ -9,11 +9,12 @@ import { queuePolicy } from './queue-stall-watch.mjs';
 import { acquireRoute } from './route-data.mjs';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, enumerateCandidates, validatePlan } from './pipeline/index.mjs';
 import { estimateCandidate } from './pipeline/estimate.mjs';
+import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { orderCandidates } from './pipeline/choose.mjs';
 import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
-import { companyDowngrade, normalTierOverflow } from './pipeline/policy.mjs';
+import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource } from './pipeline/policy.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
@@ -77,14 +78,25 @@ export function queueRouteContext(row, launch, now = Date.now()) {
   const defaults = launch?.defaults??{};
   const source = queueSourceArgs(row, launch);
   const effort = launchEffort(row, launch);
-  let args = nextRouteArgs(source.args,{account:row.account,model:row.model,effort},Number(defaults['auto-reroute-depth']??0));
+  const depth = Number(defaults['auto-reroute-depth'] ?? routeFlag(source.args, 'auto-reroute-depth') ?? 0);
+  if (!Number.isInteger(depth) || depth < 0 || depth > 2) throw Error('Invalid saved auto-reroute-depth.');
+  // A preview at the hop limit must remain readable so wait/park still work.
+  // Switching checks the source depth before any cancellation.
+  let args = nextRouteArgs(source.args,{account:row.account,model:row.model,effort},Math.min(depth, 1));
   for (const name of ['owner','name','cwd','task-dir']) if (defaults[name]??row[name]) args=setRouteFlag(args,name,defaults[name]??row[name]);
   // Preserve genuine retry history when acquiring the forecast. The queue
   // plan adds the current turn separately with its interruption evidence.
   const historyArgs = setRouteFlag(args, 'actual', routeFlag(source.args, 'actual'));
   const parsed = parseTaskSpec(historyArgs,{taskId:row.name??row.task,requestId:`queue-${key(row)}`,sandboxCeiling:'danger-full-access'});
   const context = acquireRoute(parsed,{root,now});
-  return {...context,args,source,effort};
+  return {...context,args,source,effort,depth};
+}
+
+export function initialQueueSwitchDue(row, queue, context) {
+  if (queue.workStarted || !Number.isFinite(queue.since)) return false;
+  const account = context.snapshot.accounts.find(a => a.id === row.account);
+  const lane = context.snapshot.lanes.find(l => l.accountId === row.account && l.modelId === row.model);
+  return context.now - queue.since >= 15 * 60000 || !!(account && lane && dayExhaustion(account, lane, context.now));
 }
 
 // This is an explicit capacity choice. Ordinary routing never sets this scope.
@@ -104,7 +116,9 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
     approvalRefs:userOK?[...context.task.approvalRefs,userOK]:context.task.approvalRefs,
     previousAttempts:[...(requireFloor ? prior : []),{id:attemptId,taskId:context.task.taskId,role:context.task.role,actualStatus:'KNOWN',
       actual:{accountId:row.account,modelId:row.model,effort},state:queue.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!queue.workStarted,
-      failureKind:'infra',cancellationEvidenceId:decisionId,rerouteReason:'queue-too-slow',queueWaitMinutes:(context.now-queue.since)/60000}],
+      failureKind:'infra',cancellationEvidenceId:decisionId,rerouteReason:'queue-too-slow',queueWaitMinutes:(context.now-queue.since)/60000,
+      ...(!queue.workStarted && traeStrongSource(snapshot.accounts.find(a=>a.id===row.account)?.kind,row.model)
+        ? {rerouteDecision:traeStrongDecision} : {})}],
     floor:requireFloor ? context.task.floor : {...context.task.floor,previousAttemptIds:[]},
     queueOwnerChoice:{candidateId,decisionId,owner:row.owner,previousAttemptId:attemptId,midTurn:!!queue.workStarted,requireFloor,allowLowerFloor:!requireFloor && account.kind==='trae',allowFamilyChange:!requireFloor && c.family==='claude'},
     ...(!requireFloor && isAstra(c.modelId)?{selectionCause:'quality-escalation',qualityEscalation:{modelId:c.modelId,policyVersion:snapshot.policyVersion,evidenceId:decisionId}}:{})});
@@ -129,7 +143,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview') {
   const eligibleRows=[], automaticRows=[], options=[], groups=new Map(), healthyCurrent=new Set();
-  const candidates = enumerateCandidates(context.task,context.snapshot).candidates;
+  const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
   const source = candidates.find(c => c.accountId === row.account && c.modelId === row.model && c.effort === (row.effort ?? context.effort));
   const sourceWork = source && estimateCandidate(context.task,context.snapshot,source).workMin;
   const queueDelay = queue.position > 0 && queue.drainPerMin > 0 ? queue.position / queue.drainPerMin : null;
@@ -165,7 +179,7 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
       && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
       && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)
-      && faster;
+      && (faster || initialQueueSwitchDue(row, queue, context));
     if (strict) {
       const eligible = {...r,ok:true};
       eligibleRows.push(eligible);
@@ -227,9 +241,11 @@ function noticeTiming(state, queue, now, policy) {
   const wait = state.status === 'waiting' ? state.explicitWait : null;
   const snoozed = wait && now < wait.until;
   const resetPassed = snoozed && wait.resetAt != null && now >= wait.resetAt && !wait.resetReported;
-  const reminder = (!wait && stalled || state.status === 'ended')
+  const deadline = state.status === 'waiting' && !queue.workStarted && !wait && !state.ownerAnswered
+    && now - queue.since >= 15 * 60000 && state.lastNoticeAt < queue.since + 15 * 60000;
+  const reminder = deadline || (!wait && stalled || state.status === 'ended')
     && now-state.lastNoticeAt >= (policy.queueReminderMinutes??10)*60000;
-  return { wait, snoozed, resetPassed, stalled, reminder, due: state.pendingNotice || resetPassed
+  return { wait, snoozed, resetPassed, stalled, reminder, deadline, due: state.pendingNotice || resetPassed
     || !!wait && !snoozed || reminder || state.status === 'waiting' && now >= (state.nextOptionCheckAt ?? 0) };
 }
 
@@ -242,7 +258,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
   if (!queueNoticeDue(row,queue,now,policy)) return null;
   if (row.effort == null) row = { ...row, effort: launchEffort(row, launch) };
   const file=queueDecisionFile(row),old=read(file),same=old?.since===queue.since;
-  const {due,wait,snoozed,resetPassed,stalled,reminder}=noticeTiming(old,queue,now,policy);
+  const {due,wait,snoozed,resetPassed,stalled,reminder,deadline}=noticeTiming(old,queue,now,policy);
   if (!due) return null;
   const answered = wait ? !!snoozed : same && old.ownerAnswered;
   const renewing = same && old.status === 'ended';
@@ -252,7 +268,8 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     context??=queueRouteContext(row,launch,now);
     options=queueOptions(row,queue,launch,now,context,noticeId);
     const count=same ? old.noticeCount+(old.pendingNotice&&!renewing?0:1) : 1;
-    if (!queue.workStarted && !answered && policy.queueAutoChoiceAfterNotices>0 && count>=policy.queueAutoChoiceAfterNotices)
+    if (!queue.workStarted && !answered && policy.queueAutoChoiceAfterNotices>0
+        && (count>=policy.queueAutoChoiceAfterNotices || initialQueueSwitchDue(row,queue,context)))
       autoOption=options.find(o=>o.automaticDefault) ?? null;
   }
   catch(e) { optionError=e.message; options=[{id:'wait',type:'wait',lane:`${row.account}:${row.model}`,model:row.model,effort:row.effort,
@@ -284,7 +301,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
       || !!old.optionIds && JSON.stringify(optionIds) !== JSON.stringify(old.optionIds));
     const laneChanged = same && old.laneUnavailable !== undefined && laneUnavailable !== old.laneUnavailable;
     const material = !same || renewing || !!old.pendingNotice || resetPassed || !!wait && !snoozed
-      || optionsChanged || laneChanged || reminder && stalled && !old.stallAnnounced;
+      || optionsChanged || laneChanged || deadline || reminder && stalled && !old.stallAnnounced;
     const nextOptionCheckAt = now + Math.min(1, policy.queueReminderMinutes ?? 10) * 60000;
     if (!material && (snoozed || !reminder)) {
       writeJson(file,{...current,nextOptionCheckAt,...(!stalled ? {stallAnnounced:false} : {})});
@@ -352,6 +369,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
   const best = optionId === 'best';
   if (best || option?.type === 'switch' || !option) {
     context=queueRouteContext(state.row,state.launch,now);
+    if (context.depth >= 2) return {exitCode:10,applied:false,pending:false,reason:'at most two reroute hops; original queue retained'};
     const options=queueOptions(state.row,current,state.launch,now,context,noticeId);
     const companyKind=option?.company ?? (kind === 'company');
     option=best ? options[0] : options.find(o=>o.id===optionId)
@@ -390,7 +408,7 @@ export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
     if (state.queue?.workStarted && (!state.choice || state.choice.decidedBy === 'auto')) return null;
     if(!state.choice) {
       const threshold=policy?.queueAutoChoiceAfterNotices;
-      if(!policy?.enabled || !(threshold>0) || state.noticeCount<threshold || state.pendingNotice || state.ownerAnswered
+      if(!policy?.enabled || !(threshold>0) || state.pendingNotice || state.ownerAnswered
         || state.since!==since || state.lastAutoNotice===state.noticeCount) return null;
       const option=state.autoOption;
       if(!option) return null;

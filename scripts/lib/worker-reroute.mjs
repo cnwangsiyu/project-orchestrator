@@ -113,9 +113,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const held = heldTaskResources(args, opts.name);
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
-  const strongHandoff = !selection && !policy && alternative?.decision === traeStrongDecision
+  const strongHandoff = !policy && (selection && !selection.midTurn || !selection && alternative?.decision === traeStrongDecision
+    && from.waitedMin >= TRAE_QUEUE_SKIP_MIN)
     && (traeStrongSource(sourceKind, from.model) || depth > 0 && ['trae','ttadk'].includes(sourceKind))
-    && from.waitedMin >= TRAE_QUEUE_SKIP_MIN
     && from.workStarted === false && !routeFlag(args, 'signing');
   let next = nextRouteArgs(args, from, depth, policy, alternative);
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
@@ -214,7 +214,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && route.plan.task.previousAttempts.some(a => a.rerouteDecision === traeStrongDecision)
     && route.plan.primary?.candidate.accountId === pick.account
     && (pick.company || personalAccounts.includes(pick.account) && !pick.company);
-  if (strongHandoff && !strongNext
+  const scopedOwnerSelection = selection?.decidedBy === 'owner' && !!pick.approvalRef;
+  if (strongHandoff && !strongNext && !scopedOwnerSelection
     || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongNext || eligiblePersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
@@ -223,7 +224,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
-  if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} did not start in ${TRAE_QUEUE_SKIP_MIN} min → next lane ${pick.account}/${pick.model}`);
+  if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} confirmed no-work cancellation after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
   else if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);

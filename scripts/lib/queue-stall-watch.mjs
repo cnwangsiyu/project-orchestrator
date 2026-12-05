@@ -26,6 +26,14 @@ export const queueStatus = (row, profiles) => {
   const queue = readQueue(home, row.thread);
   return queue?.turnId === row.turn ? queue : null;
 };
+export function depletedLaunchWarning(account, model, quota, now = Date.now()) {
+  const sample = quota?.codexAccounts?.find(a => a.name === account)?.quota;
+  const bucket = sample?.daily?.[model];
+  if (!(sample?.sampledAt <= now && now - sample.sampledAt <= 30 * 60000)
+      || bucket?.resetsAt <= now || !bucket
+      || !(bucket.depleted || bucket.remaining === 0 || bucket.limit > 0 && bucket.used >= bucket.limit)) return null;
+  return `lane-depleted: ${account}:${model} daily bucket is depleted; choose the next eligible company lane with --exclude-lane ${account}:${model}. With automatic queue switching enabled, an initial queued turn switches immediately after confirmed no-work cancellation; mid-turn requeues require the owner choice.`;
+}
 export function queueStallLabel(queue, now = Date.now(), row = null) {
   if (!waiting(queue) || queueBusy(queue,now) || !Number.isFinite(queue.since)) return '';
   const elapsed = (now - queue.since) / 60000;
@@ -96,10 +104,13 @@ export function queueStallText(row, queue, { launch, quota = {}, notes = [], hol
     return { text: `${head} The saved route excludes main. Reconcile the live turn and check the original exclusion before deciding on a handoff.` };
   const tt = quota.codexAccounts?.find(a => a.kind === 'ttadk')?.usage;
   const ttNearLimit = tt?.limit > 0 && tt.used / tt.limit >= .95 && (tt.resetsAt == null || tt.resetsAt > now);
-  const excluded = [...new Set([...route.excludedAccounts, row.account, ...(ttNearLimit ? ['ttadk'] : [])])];
+  const excluded = [...new Set([...route.excludedAccounts, ...(ttNearLimit ? ['ttadk'] : [])])];
   const ix = route.args.indexOf('--exclude-account');
   if (ix >= 0) route.args.splice(ix, 2);
-  route.args.push('--exclude-account', excluded.join(','));
+  if (excluded.length) route.args.push('--exclude-account', excluded.join(','));
+  const laneIx = route.args.indexOf('--exclude-lane');
+  const lanes = laneIx < 0 ? [] : route.args.splice(laneIx, 2)[1].split(',');
+  route.args.push('--exclude-lane', [...new Set([...lanes, `${row.account}:${row.model}`])].join(','));
   const cmd = args => args.map(shellQuote).join(' ');
   const interrupt = cmd(['node', `${root}/scripts/codex-worker.mjs`, '--account', row.account, 'interrupt', '--thread', row.thread]);
   const approval = cmd(['node', `${root}/scripts/approval.mjs`, 'add', '--account', 'main', ...(route.tier === 'hard' ? ['--astra'] : []),
