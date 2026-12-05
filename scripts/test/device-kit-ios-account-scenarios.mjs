@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+withDeviceFixture(({
+  res, dir, env, context, app, bundle, label, by, project, task, update, calls, lease, pass, blocked,
+  register, packageDir, plist, sha256, approval, readOnlyUrl, card, appendCards, addCard, plan,
+  registryPath
+}) => {
+  lease('iphone8');
+  update({ awake: true, locked: false, legacyVersion: '2.0/-', legacyPID: 0 });
+  const accountBundle = 'com.ss.iphone.ugc.TrillInhouse1', accountName = 'TikTok';
+  env.FIXTURE_BUNDLE = accountBundle;
+  env.FIXTURE_NAME = accountName;
+  const account = ['--bundle', accountBundle, '--name', accountName];
+  const approved = [...account, ...approval('C-fixture-approved')];
+  const iosScope = { devices: ['iphone8', 'iphone11'], deviceTestPackage: accountBundle, deviceTestReadOnlyUrl: readOnlyUrl };
+  appendCards(
+    card('C-fixture-open', 'asked'),
+    card('C-fixture-other', 'asked', 'another-project'),
+    card('C-fixture-other', 'answered', 'another-project'),
+    card('C-fixture-withdrawn', 'asked'),
+    card('C-fixture-withdrawn', 'answered'),
+    card('C-fixture-withdrawn', 'withdrawn'),
+    card('C-fixture-approved', 'asked', project, iosScope),
+    card('C-fixture-approved', 'answered'));
+  update({ legacyVersion: '-/-' });
+  register('iphone8', project, 'unknown');
+  blocked('FAILED', 'terminate', 'iphone8', ...approved);
+  blocked('LEASE_REQUIRED', 'launch', 'iphone11', ...approved);
+  lease('iphone11');
+  register('iphone11');
+  register('iphone8', project, '2.0/2');
+  const beforeRefusals = calls().length;
+  blocked('PROTECTED_APP', 'preflight', 'iphone8', ...account, '--wake');
+  blocked('PROTECTED_APP', 'wake', 'iphone8', ...account);
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...account);
+  const accountLog = path.join(dir, 'account.log');
+  const accountShot = path.join(dir, 'account.png');
+  blocked('PROTECTED_APP', 'logs', 'iphone8', ...account, '--out', accountLog);
+  blocked('PROTECTED_APP', 'screenshot', 'iphone8', ...account, '--out', accountShot);
+  blocked('PROTECTED_APP', 'open-url', 'iphone11', ...account, '--url', readOnlyUrl);
+  for (const id of ['open', 'other', 'missing', 'withdrawn']) {
+    blocked('PROTECTED_APP', 'launch', 'iphone11', ...account, ...approval('C-fixture-' + id));
+  }
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...approved, '--arg', 'unexpected');
+  blocked('PROTECTED_APP', 'open-url', 'iphone11', ...approved, '--url', 'fixture://view/other-page');
+  blocked('PROTECTED_APP', 'terminate', 'iphone11', ...account);
+  register('iphone11', 'another-project');
+  blocked('WRONG_OWNER', 'launch', 'iphone11', ...approved);
+  register('iphone11', project, '1.0/1', 'another-task');
+  blocked('OWNER_UNVERIFIED', 'launch', 'iphone11', ...approved);
+  register('iphone11');
+  assert.equal(calls().length, beforeRefusals);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'), /approved-card=/);
+
+  assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '1.0/1');
+  update({ legacyUnlocked: true, legacyBlack: false, legacyVersion: '1.0/1' });
+  register('iphone8');
+  assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '1.0/1');
+  assert.equal(pass('preflight', 'iphone8', ...approved, '--wake').screen.capture.image, 'visible');
+  assert.equal(pass('launch', 'iphone11', ...approved).bundle, accountBundle);
+  assert.equal(pass('open-url', 'iphone11', ...approved, '--url', readOnlyUrl).bundle, accountBundle);
+  assert.ok(calls().some(row => row.tool === 'xcrun' && row.args.includes('--payload-url')
+    && row.args.includes(readOnlyUrl) && row.args.includes(accountBundle)));
+  assert.equal(pass('screenshot', 'iphone8', ...approved, '--out', accountShot).image, 'visible');
+  assert.equal(pass('logs', 'iphone8', ...approved, '--out', accountLog).pid, 120);
+  pass('terminate', 'iphone11', ...approved);
+  const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .filter(line => line.includes('\tdevice-action\t'));
+  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['wake', 'launch', 'open-url', 'screenshot', 'logs', 'terminate']);
+  assert.ok(journal.every(line => line.includes('approved-card=C-fixture-approved')));
+
+  const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
+  const plistPin = plist => sha256(JSON.stringify([['Info.plist', 'file', sha256(plist)]]));
+  const iosPin = plistPin(accountPlist);
+  const originalPlist = accountPlist.replace(accountName, 'VideoAgent');
+  const iosInstallCard = 'C-fixture-ios-install';
+  addCard(iosInstallCard, { ...iosScope, restoreArtifactSha256: plistPin(originalPlist) }, { testArtifactSha256: iosPin });
+  const iosInstallApproved = [...account, ...approval(iosInstallCard)];
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...iosInstallApproved);
+  const countInstallActions = () => calls().filter(row => row.tool === 'pymobiledevice3'
+    && (row.args[1] === 'install' || row.args[2] === 'kill')).length;
+  const beforeMismatch = countInstallActions();
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...account, '--artifact', packageDir, '--sha256', iosPin);
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...approved, '--artifact', packageDir, '--sha256', iosPin);
+  blocked('PROTECTED_APP', 'install', 'iphone8', ...iosInstallApproved, '--artifact', packageDir, '--sha256', '0'.repeat(64));
+  assert.equal(countInstallActions(), beforeMismatch);
+  fs.writeFileSync(plan, JSON.stringify([
+    ['install', ...iosInstallApproved, '--artifact', packageDir, '--sha256', '0'.repeat(64)],
+    ['launch', ...iosInstallApproved],
+  ]));
+  const beforeBadPlan = calls().length;
+  const badPlan = blocked('PROTECTED_APP', 'run', 'iphone8', '--plan', plan);
+  assert.equal(JSON.parse(badPlan.stdout).details.cancelled, 1);
+  assert.ok(!calls().slice(beforeBadPlan).some(row => row.args.includes('launch')));
+  assert.equal(pass('install', 'iphone8', ...iosInstallApproved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '2.0/2');
+  assert.equal(pass('install', 'iphone11', ...iosInstallApproved, '--artifact', packageDir, '--sha256', iosPin).version, '2.0/2');
+  assert.equal(pass('preflight', 'iphone11', ...account).ownership.version, '2.0/2');
+  assert.equal(pass('launch', 'iphone11', ...iosInstallApproved).bundle, accountBundle);
+  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/different/Fixture.app/' });
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...iosInstallApproved);
+  update({ coreAppURL: null });
+
+  const claim = (...args) => spawnSync(res, ['device-app', 'claim', '--device', 'iphone11',
+    '--bundle', accountBundle, ...context, ...args], { cwd: dir, env, encoding: 'utf8' });
+  const ownership = () => JSON.parse(fs.readFileSync(registryPath)).devices.iphone11[accountBundle];
+  env.FIXTURE_NAME = 'VideoAgent';
+  register('iphone11', 'video-agent', '1.0 (1)', 'previous-task');
+  update({ coreName: 'VideoAgent', coreVersion: '1.0/1', iosPID: 0 });
+  const swap = [...account, '--artifact', packageDir, '--sha256', iosPin, '--replace-approved-by', 'video-agent'];
+  const mutations = () => calls().filter(row => row.tool === 'xcrun'
+    && (row.args[2] === 'install' || row.args[3] === 'terminate')).length;
+  const beforeSwap = mutations();
+  blocked('WRONG_OWNER', 'install', 'iphone11', ...swap.slice(0, -1), 'wrong-owner');
+  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...swap);
+  const prepared = claim('--name', accountName, '--version', '2.0/2', '--transfer-approved-by', 'video-agent',
+    '--reason', 'fixture loan', '--prepare-replacement', iosPin);
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(ownership().project, 'video-agent');
+  assert.equal(ownership().replacement.phase, 'pending');
+  blocked('PROTECTED_APP', 'install', 'iphone11', ...swap);
+  const allowedSwap = [...swap, ...approval(iosInstallCard)];
+  update({ candidateTeam: 'ZZZZZZZZZZ' });
+  blocked('SIGNATURE_OR_VERSION', 'install', 'iphone11', ...allowedSwap);
+  update({ candidateTeam: null, candidatePrefix: 'ZZZZZZZZZZ' });
+  blocked('SIGNATURE_OR_VERSION', 'install', 'iphone11', ...allowedSwap);
+  update({ candidatePrefix: null, iosPID: 200 });
+  blocked('APP_RUNNING', 'install', 'iphone11', ...allowedSwap);
+  update({ iosPID: 0 });
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist + '\n');
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone11', ...allowedSwap);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
+  assert.equal(mutations(), beforeSwap);
+  const swapReceipt = path.join(dir, 'swap.json');
+  const swapped = pass('install', 'iphone11', ...allowedSwap, '--receipt', swapReceipt);
+  assert.deepEqual(swapped.replacement, { previousProject: 'video-agent', previousName: 'VideoAgent',
+    previousVersion: '1.0/1', project, task, approvedBy: 'video-agent' });
+  assert.equal(ownership().replacement.phase, 'active');
+  assert.equal(ownership().project, project);
+  assert.deepEqual(JSON.parse(fs.readFileSync(swapReceipt)), swapped);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), originalPlist);
+  const restore = ['--bundle', accountBundle, '--name', 'VideoAgent', '--artifact', packageDir,
+    '--sha256', plistPin(originalPlist), '--restore-for'];
+  blocked('TRANSFER_REQUIRED', 'install', 'iphone11', ...restore, 'wrong-owner', ...approval(iosInstallCard));
+  const restoredApp = pass('install', 'iphone11', ...restore, 'video-agent', ...approval(iosInstallCard));
+  assert.equal(restoredApp.replacement.previousName, accountName);
+  assert.equal(restoredApp.replacement.project, 'video-agent');
+  assert.equal(ownership().task, 'previous-task');
+  assert.equal(ownership().replacement, undefined);
+  assert.equal(mutations(), beforeSwap + 2);
+
+  console.log('device-kit ios-account scenarios passed');
+});

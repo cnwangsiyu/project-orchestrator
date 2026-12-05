@@ -282,7 +282,6 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
 }
 const runSuite = async (suite, cwd = root) => {
   const timeout = suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
-    : suite.name === 'device-kit-scenarios.mjs' ? 600_000
     : suite.name === 'devbox-run-scenarios.mjs' ? 3600000 : 300000;
   const started = performance.now();
   const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
