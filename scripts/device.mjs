@@ -630,6 +630,16 @@ function controller(id, profile, context, lease, checkLease, native) {
     return { pids: [], stopped: before.length > 0 };
   }
 
+  function androidFocusSummary(focus) {
+    return ['mCurrentFocus', 'mFocusedApp', 'topResumedActivity'].map(name => {
+      const owner = focus[name];
+      const label = owner?.window?.title ?? [owner?.packageName, owner?.activity].filter(Boolean).join('/');
+      const description = owner?.packageName && owner.packageName !== label && !label.startsWith(owner.packageName + '/')
+        ? `${owner.packageName}: ${label}` : label;
+      return `${name}=${masked(description || UNKNOWN)}`;
+    }).join(', ');
+  }
+
   async function shot(out, operation = true, captureOptions) {
     if (out) outputAvailable(out);
     const result = await device.screenshot(operation, captureOptions);
@@ -771,14 +781,7 @@ function controller(id, profile, context, lease, checkLease, native) {
           evidence.systemDialogReadback = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
         }
       }
-      const field = name => {
-        const owner = focus[name];
-        const label = owner?.window?.title ?? [owner?.packageName, owner?.activity].filter(Boolean).join('/');
-        const description = owner?.packageName && owner.packageName !== label && !label.startsWith(owner.packageName + '/')
-          ? `${owner.packageName}: ${label}` : label;
-        return `${name}=${masked(description || UNKNOWN)}`;
-      };
-      const readback = ['mCurrentFocus', 'mFocusedApp', 'topResumedActivity'].map(field).join(', ');
+      const readback = androidFocusSummary(focus);
       const screenshot = evidence.screenshot?.out ? `; screenshot: ${evidence.screenshot.out}`
         : evidence.screenshot ? '; screenshot: UNVERIFIED' : '';
       fail(issue.kind ?? 'FAILED', `${issue.message} (${readback})${screenshot}`, evidence);
@@ -1071,15 +1074,34 @@ function controller(id, profile, context, lease, checkLease, native) {
       const app = await owned(opts, 'open-url');
       if (device.ios) return launch(opts, app, true);
       const since = opts.receipt ? await androidClock() : undefined;
+      const cold = !(await device.pids(opts.bundle, app)).length;
       const output = await device.shell(['am', 'start', '-W', '--user', '0', '-a',
         'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle], 'Android open-url',
         { operation: true, privateValues: [opts.url] });
       if (!/^Status:\s+ok\s*$/mi.test(output) || /^(?:Error:|Exception occurred)/m.test(output)) {
         fail('LAUNCH_UNVERIFIED', 'Android did not confirm opening the approved URL');
       }
-      const pids = await device.pids(opts.bundle, app);
-      if (!pids.length || await device.foreground(opts.bundle) !== true) {
-        fail('FOREGROUND_MISMATCH', 'the approved package is not verified in the foreground');
+      const observation = cold ? await device.launchForeground(opts.bundle, { openUrl: true }) : undefined;
+      const pids = !cold || observation.foreground === true ? await device.pids(opts.bundle, app) : [];
+      const foreground = cold ? observation.foreground : pids.length && await device.foreground(opts.bundle);
+      if (!pids.length || foreground !== true) {
+        const evidence = observation ?? await device.launchForeground(opts.bundle, { wait: false, openUrl: true });
+        const dir = opts.receipt ? path.dirname(path.resolve(opts.receipt)) : process.cwd();
+        const out = path.join(dir, 'android-open-url-' + randomUUID() + '.png');
+        try {
+          taskOutputAvailable(out);
+          evidence.screenBeforeScreenshot = await readAndroidScreen();
+          const screenIssue = androidScreenIssue(evidence.screenBeforeScreenshot);
+          if (screenIssue) throw screenIssue;
+          evidence.screenshot = await shot(out, false, { timeout: 5000, retry: false });
+        } catch (error) {
+          if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+          evidence.screenshot = { status: UNKNOWN, reason: error.kind ?? 'FAILED' };
+        }
+        const readback = androidFocusSummary(evidence.focus);
+        const lastComplete = evidence.lastCompleteFocus ? `; last complete: ${androidFocusSummary(evidence.lastCompleteFocus)}` : '';
+        const screenshot = evidence.screenshot.out ?? UNKNOWN;
+        fail('FOREGROUND_MISMATCH', `the approved package is not verified in the foreground (${readback}${lastComplete}); screenshot: ${screenshot}`, evidence);
       }
       const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true, ...timestamp(),
         ...(since && { since, device: id, project: context.project, task: context.task, leaseStart: lease.start,

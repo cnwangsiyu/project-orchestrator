@@ -68,7 +68,8 @@ function androidOwner(rows, field, windowPackages) {
     const safeTitle = systemTitle ? (systemTitle === 'APP_UPDATED' ? 'App updated' : 'Play Protect')
       : /^(?:NotificationShade|StatusBar|Keyguard|NavigationBar\d*)$/.test(title) ? title
         : activity ? `${owner}/${activity}` : componentPackage === packageName ? owner : null;
-    const window = field === 'mCurrentFocus' ? { id, title: safeTitle } : undefined;
+    const window = field === 'mCurrentFocus' ? { id, title: safeTitle,
+      ...(/^Splash Screen\s/.test(title) && { starting: true }) } : undefined;
     owners.set(user + ':' + packageName, { field, user: Number(user), packageName, activity, window,
       ...(dialog && { dialog }) });
   }
@@ -139,8 +140,10 @@ function androidDialogOwner(focus) {
 }
 
 export function androidForeground(windowOutput, activityOutput, bundle) {
-  const { mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay } =
-    androidFocusObservation(windowOutput, activityOutput);
+  return androidPackageForeground(androidFocusObservation(windowOutput, activityOutput), bundle);
+}
+
+function androidPackageForeground({ mCurrentFocus: current, mFocusedApp: app, topResumedActivity: activity, otherDisplay }, bundle) {
   if (otherDisplay) return UNKNOWN;
   const observed = current ?? app ?? activity;
   if (!observed) return UNKNOWN;
@@ -168,6 +171,14 @@ export function androidLaunchFocus(windowOutput, activityOutput, bundle) {
     else if (observed.packageName) foreground = observed.packageName === bundle;
   }
   return { foreground, focus };
+}
+
+function androidRouteActivity({ mCurrentFocus: current, mFocusedApp: app, topResumedActivity: resumed }) {
+  const activities = [(current ?? app)?.activity, resumed?.activity];
+  // The card scopes the URL and package, not an activity class. Allow the app
+  // to route internally, but don't count Android's starting window or a splash.
+  if (current?.window?.starting || activities.some(name => /splash/i.test(name?.split('.').at(-1) ?? ''))) return null;
+  return activities.some(Boolean) ? activities.join('/') : null;
 }
 
 export function diagnose(result) {
@@ -606,9 +617,9 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
 
   return {
     ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, screen, volume, thermal,
-    launchForeground: async (bundle, { wait = true } = {}) => {
-      const deadline = performance.now() + (wait ? 8000 : 5000);
-      let attempts = 0, observed;
+    launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
+      const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
+      let attempts = 0, observed, previousActivity, lastCompleteFocus;
       do {
         const foregroundReadback = {};
         const read = async (key, ...args) => {
@@ -631,7 +642,24 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
         if (activities === undefined && sample.foreground === true && observed?.focus.topResumedActivity?.user > 0) {
           sample = { foreground: false, focus: observed.focus };
         }
+        const complete = !!window && activities !== undefined;
+        if (openUrl) {
+          if (complete) lastCompleteFocus = sample.focus;
+          if (sample.foreground === true) {
+            // Unlike a launcher start, a deep link must not use an owned window
+            // to override a foreign resumed activity or an incomplete readback.
+            sample.foreground = complete ? androidPackageForeground(sample.focus, bundle) : UNKNOWN;
+          }
+          if (wait) {
+            const activity = sample.foreground === true ? androidRouteActivity(sample.focus) : null;
+            if (sample.foreground === true && (!activity || activity !== previousActivity)) sample.foreground = UNKNOWN;
+            previousActivity = activity;
+          }
+        }
         observed = { ...sample, attempts: ++attempts,
+          // A deadline may cut the final poll short. Keep the earlier complete
+          // sample as evidence only, never as a substitute for live ownership.
+          ...(openUrl && !complete && lastCompleteFocus && { lastCompleteFocus }),
           ...(Object.keys(foregroundReadback).length && { foregroundReadback }) };
         if (!wait || observed.foreground === true || androidDialogOwner(observed.focus) || performance.now() + 500 >= deadline) break;
         await delay(500);
