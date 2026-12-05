@@ -607,7 +607,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
       const installedSha256 = device.ios ? identity && cache.get(bundle, identity)?.sha256 : !app.split && app.sha256;
-      const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys'].includes(action);
+      const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot'].includes(action);
       approval.check({ installedSha256, allowInstalledRestore });
     }
     if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);

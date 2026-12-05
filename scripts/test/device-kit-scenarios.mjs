@@ -1336,6 +1336,7 @@ else if (tool === 'xcrun') {
   update({ androidAPK: 'version-two', androidUpdate: '2026-12-03 10:07:09' });
   assert.equal(pass('launch', 's21', ...restoredApproved).foreground, true);
   assert.equal(pass('dumpsys', 's21', ...restoredApproved, '--service', 'package', '--out', androidEvidence('restored-package')).service, 'package');
+  assert.ok(pass('screenshot', 's21', ...restoredApproved, '--out', path.join(dir, 'restored-shot.png')));
   const beforeRestoreNavigation = calls().length;
   assert.match(blocked('PROTECTED_APP', 'open-url', 's21', ...restoredApproved, '--url', readOnlyUrl).stderr, /SHA-256 is not approved/);
   assert.match(blocked('PROTECTED_APP', 'keyevent', 's21', ...restoredApproved, '--key', 'BACK').stderr, /SHA-256 is not approved/);
