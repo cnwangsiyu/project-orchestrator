@@ -1,0 +1,1 @@
+export const doraIosUsage = 'res device dora-run dora-ios --by HOLDER --project PROJECT --task TASK --serial SERIAL --model MODEL --os VERSION --screenshot /task/screen.png --receipt /task/receipt.json [--seconds 90..1800]';

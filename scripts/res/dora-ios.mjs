@@ -1,0 +1,284 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
+import { doraIosUsage } from './dora-ios-usage.mjs';
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
+const versionPattern = /^(?:1[7-9]|[2-9]\d)(?:\.\d+){1,3}$/;
+const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
+const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
+const unknown = 'UNVERIFIED';
+
+function address(data) {
+  const value = data.address;
+  need(typeof value === 'string', 'Dora did not return a BDC address');
+  const match = /^(?:([A-Za-z0-9][A-Za-z0-9.-]{0,252})|\[([0-9A-Fa-f:]+)\]):([1-9]\d{0,4})$/.exec(value);
+  need(match && Number(match[3]) <= 65535 && (!match[2] || net.isIPv6(match[2]))
+    && !/^(?:localhost(?:[.]|$)|127[.]|0[.]|::(?:1|$)|::ffff:)/i.test(match[1] ?? match[2]), 'Dora BDC address is unverified');
+  return value;
+}
+
+// Only documented scalar/UDID replies are accepted. Unknown client formats stop
+// the run; raw replies, connection addresses and occupancy IDs never enter receipts.
+function payload(output) {
+  const text = output.toString().trim();
+  try {
+    const result = JSON.parse(text);
+    if (result && typeof result === 'object' && !Array.isArray(result) && Object.hasOwn(result, 'code')) {
+      need(result.code === 0, 'BDC command did not confirm success');
+      return result.data;
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof SyntaxError) return text;
+    throw error;
+  }
+}
+
+function scalar(output, name) {
+  const value = payload(output);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value[name] : value;
+}
+
+export function privateBdc(profile) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-bdc-'));
+  fs.chmodSync(scratch, 0o700);
+  // BDC's documented connect/disconnect commands use ~/bdc_config. Give only
+  // this subprocess a fresh home, with no inherited BDC overrides or sessions.
+  const env = { PATH: process.env.PATH, HOME: scratch, TMPDIR: scratch, LANG: 'C' };
+  let attempted = false, selected, endpoint;
+  const run = async (args, timeout) => {
+    const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout });
+    need(result.code === 0, 'private BDC command failed');
+    payload(result.output); // BDC can report a JSON error even with exit status zero.
+    return result.output;
+  };
+  const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
+  return {
+    async connect(target, serial, timeout) {
+      endpoint = target; selected = serial; attempted = true;
+      await run(['connect', target, '--udid', serial, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))], timeout);
+    },
+    async devices(timeout) {
+      const value = payload(await run(['list-devices', '--type', 'iOS', '--option', 'udid', ...flags(timeout)], timeout));
+      const rows = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/).filter(Boolean) : [];
+      need(rows.length === 1 && rows[0] === selected, 'BDC inventory does not identify exactly the leased serial');
+    },
+    async info(name, timeout) {
+      need(['ProductType', 'ProductVersion'].includes(name), 'unsupported BDC metadata read');
+      return scalar(await run(['get-deviceinfo', '--argument', name, '--option', 'json', ...flags(timeout)], timeout), name);
+    },
+    async screenshot(timeout) {
+      const file = path.join(scratch, 'screen.png');
+      await run(['screenshot', file, ...flags(timeout)], timeout);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      need(stat?.isFile() && stat.size <= 24 * 1024 * 1024, 'BDC screenshot is unverified');
+      return fs.readFileSync(file);
+    },
+    async disconnect() {
+      if (!attempted) return true;
+      // This documented UDID form removes our private route. It does not need
+      // a live phone operation and remains usable after lease loss or expiry.
+      await run(['disconnect', selected, '--udid', selected, '--timeout', '3'], 4000);
+      return !fs.existsSync(path.join(scratch, 'bdc_config', `${selected}-server-remote`));
+    },
+    async close() {
+      fs.rmSync(scratch, { recursive: true, force: true });
+      return !fs.existsSync(scratch);
+    },
+  };
+}
+
+export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot }, {
+  call = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay,
+} = {}) {
+  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, leaseVerified: false,
+    timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
+  const { timingsMs, outcomes, cleanup } = receipt;
+  let issued = false, sessionId, leaseOwner, deadline, requestedDeadline, registered = false, bdc, completed = false;
+  const timed = async (name, action) => {
+    const start = performance.now();
+    try { return await action(); } finally { timingsMs[name] = Math.round(performance.now() - start); }
+  };
+  const get = async () => detail(await call('get', '--serial', serial), serial);
+  const matching = observed => observed.online && observed.device.os === 2 && observed.device.device_type === 1
+    && observed.device.country === profile.country && observed.device.model === model && observed.device.version === osVersion;
+  const owned = (observed, row) => matchGeneration(observed, row, sessionId) && observed.session.occupier === leaseOwner;
+  const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora iOS registration is absent or expiring');
+  const gate = async () => {
+    assertRunning(); withinLease();
+    const observed = await get(), row = await findOccupied(call, serial);
+    need(owned(observed, row) && matching(observed)
+      && epoch(observed.session.to_release_at) >= deadline, 'Dora iOS lease identity, occupancy or device changed');
+    withinLease(); assertRunning();
+  };
+  const budget = () => { withinLease(); return Math.min(8000, deadline - now() - 5000); };
+  const phone = async action => {
+    await gate();
+    await bdc.devices(budget());
+    withinLease(); assertRunning();
+    const result = await action(budget());
+    await gate();
+    return result;
+  };
+  try {
+    await timed('idle', async () => {
+      assertRunning();
+      const listing = await call('list', '--scope', 'public', '--os', 'ios', '--device-type', 'physical', '--usage', 'idle',
+        '--connect-state', 'online', '--country', profile.country, '--version-min', '17', '--keyword', serial);
+      const rows = listing.devices?.filter(row => row.serial === serial) ?? [];
+      need(rows.length === 1 && rows[0].type === 1 && rows[0].os === 2 && rows[0].sessionUsage === 1
+        && rows[0].country === profile.country && rows[0].model === model && rows[0].version === osVersion,
+      'selected device is not a matching idle public Dora iPhone');
+      const observed = await get();
+      need(matching(observed) && observed.session.usage === 1 && !(await findOccupied(call, serial)), 'selected Dora iPhone is not idle');
+    });
+    assertRunning();
+    requestedDeadline = now() + seconds * 1000;
+    await timed('occupy', async () => {
+      issued = true; outcomes.occupy = unknown;
+      const result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
+      need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not identify a lease generation');
+      sessionId = result.session_id;
+    });
+    await timed('leaseReadback', async () => {
+      const observed = await get(), row = await findOccupied(call, serial);
+      deadline = Math.min(requestedDeadline, epoch(observed.session.to_release_at));
+      need(now() + 35_000 < deadline && matching(observed) && matchGeneration(observed, row, sessionId), 'Dora iOS lease readback failed');
+      leaseOwner = observed.session.occupier;
+      registered = true; receipt.leaseVerified = true; outcomes.occupy = 'VERIFIED';
+    });
+    let target;
+    await timed('endpoint', async () => { await gate(); target = address(await call('bdc', '--serial', serial)); });
+    await timed('connect', async () => {
+      await gate(); bdc = startBdc(profile); outcomes.connect = unknown;
+      await bdc.connect(target, serial, budget());
+      await gate(); await bdc.devices(budget()); await gate();
+      outcomes.connect = 'VERIFIED';
+    });
+    await timed('metadata', async () => {
+      outcomes.metadata = unknown;
+      const hardwareModel = await phone(timeout => bdc.info('ProductType', timeout));
+      need(typeof hardwareModel === 'string' && /^iPhone\d+,\d+$/.test(hardwareModel), 'BDC did not identify an iPhone hardware model');
+      const version = await phone(timeout => bdc.info('ProductVersion', timeout));
+      need(version === osVersion, 'BDC OS differs from the selected Dora iPhone');
+      receipt.observed = { hardwareModel, os: version }; outcomes.metadata = 'VERIFIED';
+    });
+    await timed('screenshot', async () => {
+      outcomes.screenshot = unknown;
+      if (profile.screenshot !== 'bdc-screenshot') return;
+      const png = await phone(timeout => bdc.screenshot(timeout));
+      need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+        && png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex')), 'BDC screenshot was not a complete PNG');
+      assertRunning(); writeNew(screenshot, png);
+      receipt.screenshot = { path: screenshot, sha256: hash(png), bytes: png.length }; outcomes.screenshot = 'VERIFIED';
+    });
+    completed = true;
+  } catch (error) {
+    receipt.failure = safeMessage(error);
+  } finally {
+    if (bdc) {
+      cleanup.disconnect = unknown; cleanup.client = unknown;
+      try { if (await timed('disconnect', () => bdc.disconnect())) cleanup.disconnect = 'disconnected'; } catch { /* Always close our private client. */ }
+      try { if (await timed('clientCleanup', () => bdc.close())) cleanup.client = 'removed'; } catch { /* Record uncertainty. */ }
+    }
+    if (issued) {
+      cleanup.release = unknown;
+      try {
+        await timed('release', async () => {
+          const observed = await get(), row = await findOccupied(call, serial);
+          if (!sessionId) return; // Never release an ambiguous occupy by serial.
+          const gone = (device, occupied) => (device.session.usage === 1 && !occupied)
+            || (device.session.usage === 2 && typeof device.session.session_id === 'string' && device.session.session_id.length > 0
+              && device.session.session_id !== sessionId && typeof device.session.occupier === 'string' && device.session.occupier.length > 0
+              && (!occupied || occupied.sessionUsage === 2 && occupied.sessionOccupier === device.session.occupier));
+          if (gone(observed, row)) { cleanup.release = 'generation absent'; return; }
+          if (!owned(observed, row)
+            || now() + 15_000 >= Math.min(requestedDeadline, epoch(observed.session.to_release_at))) return;
+          try { await call('release', '--serial', serial); } catch { /* Read back once per observation, never resend. */ }
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (attempt) await pause(500);
+            if (gone(await get(), await findOccupied(call, serial))) { cleanup.release = 'generation absent'; return; }
+          }
+        });
+      } catch { /* No cleanup command without ownership proof. */ }
+    }
+    if (registered) { registered = false; cleanup.registration = 'deregistered'; }
+    receipt.status = Object.values(cleanup).includes(unknown) || completed && outcomes.screenshot === unknown
+      ? unknown : completed ? 'PASS' : 'FAILED';
+  }
+  return receipt;
+}
+
+function safeOutput(file, extension) {
+  need(path.isAbsolute(file) && path.normalize(file) === file && file.endsWith(extension)
+    && !fs.lstatSync(file, { throwIfNoEntry: false }), doraIosUsage);
+  for (let parent = path.dirname(file); ; parent = path.dirname(parent)) {
+    need(fs.lstatSync(parent).isDirectory() && !fs.lstatSync(path.join(parent, '.git'), { throwIfNoEntry: false }), 'Dora outputs need a task directory outside worktrees');
+    if (parent === path.dirname(parent)) break;
+  }
+  fs.accessSync(path.dirname(file), fs.constants.W_OK);
+}
+
+export function checkBdc(profile) {
+  const stat = fs.lstatSync(profile.bdc.path, { throwIfNoEntry: false });
+  need(stat?.isFile() && stat.size > 0 && stat.size <= 200 * 1024 * 1024
+    && hash(fs.readFileSync(profile.bdc.path)) === profile.bdc.sha256, 'official private BDC binary is missing or differs from the pinned hash');
+  fs.accessSync(profile.bdc.path, fs.constants.X_OK);
+}
+
+export async function doraIosCli(args, { profile, root, lock, checkClient = checkBdc, runLease = runDoraIosLease }) {
+  const values = new Map(), required = ['by', 'project', 'task', 'serial', 'model', 'os', 'screenshot', 'receipt'];
+  for (let i = 0; i < args.length; i += 2) {
+    const name = args[i]?.slice(2), value = args[i + 1];
+    need(args[i]?.startsWith('--') && [...required, 'seconds'].includes(name) && !values.has(name)
+      && value && !/[\r\n\0]/.test(value), doraIosUsage);
+    values.set(name, value);
+  }
+  need(required.every(name => values.has(name)), doraIosUsage);
+  const { by, project, task, serial, model, os: osVersion, screenshot, receipt: receiptFile } = Object.fromEntries(values);
+  const seconds = Number(values.get('seconds') ?? profile.maxLeaseSec);
+  need(profile.kind === 'dora-ios' && profile.platform === 'ios' && profile.country === 'CN'
+    && profile.scope === 'read-only' && profile.minOsMajor === 17 && Number.isInteger(profile.maxLeaseSec)
+    && profile.maxLeaseSec >= 90 && profile.maxLeaseSec <= 1800
+    && [by, project, task].every(value => idPattern.test(value)) && serialPattern.test(serial)
+    && /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/.test(model) && model !== 'iPhone 15 Pro Max'
+    && versionPattern.test(osVersion) && /^\d+$/.test(values.get('seconds') ?? String(seconds))
+    && Number.isInteger(seconds) && seconds >= 90 && seconds <= profile.maxLeaseSec, doraIosUsage);
+  need(os.hostname() === profile.host, 'Dora iOS requires the approved main-mini executor');
+  const resources = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8').split(/\r?\n/).map(line => line.split('\t'));
+  need(!resources.some(row => row[1] === 'device' && row[3] === serial), 'registered local devices cannot use Dora iOS');
+  safeOutput(screenshot, '.png'); safeOutput(receiptFile, '.json');
+  const quarantine = path.join(root, 'locks', '.device-kit-dora-ios-quarantine.json');
+  const parent = process.ppid;
+  let interrupted = false;
+  const stop = () => { interrupted = true; };
+  const check = () => {
+    need(!interrupted && process.ppid === parent && parent > 1, 'Dora iOS wrapper interrupted or owner exited');
+    need(!fs.lstatSync(quarantine, { throwIfNoEntry: false }), 'Dora iOS cleanup needs owner verification before another lease');
+  };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    check();
+    checkClient(profile);
+    return await lock('dora-ios', check, async () => {
+      check();
+      checkClient(profile);
+      const result = await runLease({ profile, serial, model, osVersion, seconds, screenshot }, { assertRunning: check });
+      const saved = { ...result, by, project, task, client: { version: profile.bdc.version, revision: profile.bdc.revision, sha256: profile.bdc.sha256 } };
+      if (Object.values(result.cleanup).includes(unknown)) {
+        writeNew(quarantine, JSON.stringify({ status: unknown, receipt: receiptFile }) + '\n');
+      }
+      writeNew(receiptFile, JSON.stringify(saved, null, 2) + '\n');
+      return saved;
+    });
+  } finally {
+    for (const signal of signals) process.off(signal, stop);
+  }
+}

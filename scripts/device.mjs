@@ -13,6 +13,7 @@ import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
+import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1767,12 +1768,15 @@ async function main() {
     console.log('res device VERB ID --by HOLDER --project PROJECT --task TASK [options]');
     for (const [action, names] of Object.entries(options)) console.log(`  ${action} ${names.map(name => '--' + name).join(' ')}`);
     console.log(doraUsage);
+    console.log(doraIosUsage);
     return;
   }
   if (verb === 'dora-run') {
-    if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'dora-run requires the transient dora-android profile');
+    if (!['dora-android', 'dora-ios'].includes(id)) fail('DEVICE_FORBIDDEN', 'dora-run requires a transient Dora profile');
     // Ordinary device operations do not need the Dora transport or profile checks.
-    const { doraCli } = await import('./res/dora-device.mjs');
+    const { doraCli } = id === 'dora-ios'
+      ? { doraCli: (await import('./res/dora-ios.mjs')).doraIosCli }
+      : await import('./res/dora-device.mjs');
     const result = await doraCli(args, { profile: leaseProfiles[id], root, lock });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;

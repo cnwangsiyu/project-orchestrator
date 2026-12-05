@@ -1,6 +1,25 @@
 {
   "schema": 1,
   "leaseProfiles": {
+    "dora-ios": {
+      "kind": "dora-ios",
+      "platform": "ios",
+      "host": "Bytedances-Mac-mini-main.local",
+      "country": "CN",
+      "maxLeaseSec": 1800,
+      "minOsMajor": 17,
+      "screenshot": "bdc-screenshot",
+      "scope": "read-only",
+      "bdc": {
+        "path": "/Users/bytedance/.claude/orchestrator/_shared/tools/bdc/R-dora-ios-res/bdc",
+        "version": "1.0.0.44",
+        "revision": "16a5102b8925c49d074abaca8bcf50e888f8a984",
+        "sha256": "5f071ac04e76b16a328e98652dd6788bfbe9280d18a37e6d9499bbe5e9053411",
+        "archiveSha256": "fe081bc769cfdb83feedb5ddc500356ebf144a06582573f69757a847630fa52c",
+        "archiveUrl": "http://luban-source.byted.org/repository/scm/api/v1/download_latest/?name=test_infra/iOS/bdc",
+        "documentation": "https://bytest.bytedance.net/base/file/s/obj/auto-test-tos/scripts/COMMANDS.md"
+      }
+    },
     "dora-android": {
       "kind": "dora-android",
       "platform": "android",

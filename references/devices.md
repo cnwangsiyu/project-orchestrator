@@ -89,6 +89,34 @@ The claim changes only after installed bundle, version and display name readback
 - For an existing owned WDA session, `safe-state --wda-bundle ID --wda-name NAME --wda-session ID` opens a serial-bound USB forward. It checks the calibrated 414×896 pt geometry, reads unique Settings controls and performs radio changes only for an explicit restore or preset. The Volume Adjustable element is read-only. The Webview T380 preset `webview-silent` means airplane on, Wi-Fi off, Bluetooth on and volume 0. The VAK `vak-offline` preset leaves volume outside the preset. Use an alternative runner with `--observe FILE` when the bound calibration does not apply. An alert or ambiguous control makes affected fields `UNVERIFIED`.
 - Record Mac mute independently in the owning harness and restore it separately. Keep only explicitly approved network, proxy and app-specific changes in the owning harness.
 
+## Dora remote iOS (`dora-ios`, read-only)
+
+The `dora-ios` lease profile selects one exact idle, online, public physical iPhone in the CN pool running iOS 17 or newer. It is registered only in the executor's memory after `device get` and the current user's occupied list confirm the generation returned by `occupy`. The maximum lease is 1,800 seconds, with no renewal. Local registered devices, iPads, and iPhone 15 Pro Max are excluded. The approved executor is the main mini, where the private BDC client is installed.
+
+```sh
+res device dora-run dora-ios --by HOLDER --project PROJECT --task TASK \
+  --serial SERIAL --model 'iPhone 17' --os 26.6.1 --seconds 600 \
+  --screenshot /task/screen.png --receipt /task/receipt.json
+```
+
+Both output paths must be new files in a task directory outside worktrees. The receipt contains the selected serial/model/OS, observed iPhone hardware model and OS, stage timings, outcome categories, screenshot hash, and cleanup readback. No address, occupancy ID, occupier, or raw BDC/provider reply is serialized.
+
+The official standalone BDC client is pinned in `references/device-profiles.json`: version **1.0.0.44**, SCM revision **16a5102b8925c49d074abaca8bcf50e888f8a984**, executable SHA-256 **5f071ac04e76b16a328e98652dd6788bfbe9280d18a37e6d9499bbe5e9053411**. The ARM64 Mac member is `./bdc_mac` in the official archive. The executor verifies the executable hash before waiting for its transport lock and again after acquisition. The client lives under `~/.claude/orchestrator/_shared/tools/bdc/R-dora-ios-res/`; it is not installed on the global PATH. The official installer also modifies shell startup files and signs its copied binary, so the kit extracts only the selected archive member without running that installer.
+
+Official sources:
+
+- [BDC installation](https://cloud.bytedance.net/docs/bits/docs/6480709f2207580224c6b2d2/6576fac15328da02fc3dd077)
+- [Standalone command reference](https://bytest.bytedance.net/base/file/s/obj/auto-test-tos/scripts/COMMANDS.md)
+- [iOS command reference](https://cloud.bytedance.net/docs/bits/docs/6480709f2207580224c6b2d2/675157793e27b9036188bebc)
+
+The executor obtains `device bdc` only after the lease readback, then uses documented `connect`, `list-devices --type iOS --option udid`, and `get-deviceinfo --argument ProductType|ProductVersion` commands. Every remote command explicitly selects both the leased serial and its companion. BDC's documented `~/bdc_config` files live in a fresh private subprocess home, which is deleted after cleanup. It never scans the caller's client configuration or USB devices.
+
+Screenshots use only documented `bdc screenshot`. The PNG must be complete before it is copied to the requested output. There is no Android screen fallback, UI setup, WDA installation, app install/resign/launch, settings change, pairing, debugger attach, or whole-device log capture. A missing official screen path produces `UNVERIFIED`; a command or readback failure stops subsequent device steps.
+
+Cleanup removes only the private BDC route, reads back its absence, deletes the private client directory and reads back its absence, then releases the lease only when the current generation and occupancy still match and enough time remains. Lost release replies are read back rather than retried. An ambiguous occupy reply never causes a release by serial. The transient registration is removed on exit. Unverified cleanup writes a marker containing the receipt path, without the device identity, at `locks/.device-kit-dora-ios-quarantine.json`; future iOS leases stop until the resource owner verifies that receipt and clears the marker.
+
+Phase A uses fake devices and client commands only, apart from public inventory/schema queries and client help. Stop after the local commit and wait for the owner's landing note. Phase B permits one read-only run of at most 600 seconds on one idle iPhone, with a maximum of two phones overall; it must be separately resumed after that note. Documented capabilities and fake results do not prove a live BDC connection or screenshot.
+
 ## Dora remote Android (`dora-android`)
 
 Card **C-20261204-dora-android** covers one idle public physical Android in the CN pool, for at most 1,800 seconds without renewal. Use the main mini's scoped executor, not the default ADB server:
