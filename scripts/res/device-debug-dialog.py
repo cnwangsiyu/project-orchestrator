@@ -313,6 +313,7 @@ def approved_ui(root, package, mode, selection):
         field = (identity(focused[0]) if len(focused) == 1 and focused[0] in candidates and not any(
             other.get('password') == 'true' and visible(other) for other in nodes) else None)
         return {'ownedRoot': True, 'target': field}
+    reason = 'no-match' if not candidates else 'ambiguous' if len(candidates) > 1 else None
     if len(candidates) == 1:
         node, = candidates
         x1, y1, x2, y2 = bounds(node)
@@ -320,11 +321,19 @@ def approved_ui(root, package, mode, selection):
         enclosing = set(lineage(node))
         # The target's own descendants are part of the approved control, not occluders.
         inside = set(node.iter('node'))
-        if (all(contains(parent, x, y) for parent in enclosing if bounds(parent)) and contains(root[0], x, y)
-                and not any(other not in enclosing and other not in inside and contains(other, x, y) and visible(other)
-                            and (other.get('package') != package or other.get('clickable') == 'true') for other in nodes)):
-            return {'ownedRoot': True, 'target': identity(node)}
-    return {'ownedRoot': True, 'dump': masked_dump(), 'matches': len(candidates)}
+        # Within one window, nodes earlier in the hierarchy are drawn below the target
+        # (for example a bottom sheet's touch-outside scrim); only later nodes can cover it.
+        order = {item: index for index, item in enumerate(nodes)}
+        if not (all(contains(parent, x, y) for parent in enclosing if bounds(parent)) and contains(root[0], x, y)):
+            reason = 'outside-parent-bounds'
+        else:
+            covering = [other for other in nodes if other not in enclosing and other not in inside
+                        and order[other] > order[node] and contains(other, x, y) and visible(other)
+                        and (other.get('package') != package or other.get('clickable') == 'true')]
+            if not covering:
+                return {'ownedRoot': True, 'target': identity(node)}
+            reason = 'covered-by-later-node'
+    return {'ownedRoot': True, 'dump': masked_dump(), 'matches': len(candidates), 'reason': reason}
 
 
 try:

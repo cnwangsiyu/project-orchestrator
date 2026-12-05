@@ -1413,7 +1413,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       const first = await approvedUiRead(opts.bundle, 'ui-tap', selection);
       if (!first.target) {
         writeNew(uiDump, first.dump + '\n');
-        fail('UI_TARGET_UNRESOLVED', 'no unique tappable node matched the approved selector', { uiDump, matches: first.matches });
+        fail('UI_TARGET_UNRESOLVED', 'no unique tappable node matched the approved selector', { uiDump, matches: first.matches, reason: first.reason });
       }
       const point = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dir, dump => {
         writeNew(uiDump, dump + '\n');

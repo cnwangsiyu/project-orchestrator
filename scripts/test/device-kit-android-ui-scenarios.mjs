@@ -145,14 +145,24 @@ withDeviceFixture(({
       uiNode('class="android.widget.Button" clickable="true" bounds="[120,10][190,50]"'))) });
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-desc', 'Search').tapped, true);
   update({ uiXml });
+  // A bottom-sheet scrim earlier in the hierarchy is drawn below the target; a later one covers it.
+  const scrim = uiNode('resource-id="fixture:id/touch_outside" clickable="true" bounds="[0,0][400,700]"');
+  const rootOpen = uiXml.indexOf('>', uiXml.indexOf('<node')) + 1;
+  update({ uiXml: uiXml.slice(0, rootOpen) + scrim + uiXml.slice(rootOpen) });
+  assert.equal(pass('tap', 's21', ...uiApproved, '--element-desc', 'Search').tapped, true);
+  const rootClose = uiXml.lastIndexOf('</node></hierarchy>');
+  update({ uiXml: uiXml.slice(0, rootClose) + scrim + uiXml.slice(rootClose) });
+  const scrimCovered = blocked('UI_TARGET_UNRESOLVED', 'tap', 's21', ...uiApproved, '--element-desc', 'Search');
+  assert.match(JSON.stringify(scrimCovered), /covered-by-later-node/);
+  update({ uiXml });
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-text', 'Feliz Navidad', '--row-text', 'José Feliciano').tapped, true);
   assert.equal(pass('tap', 's21', ...uiApproved, '--element-id', searchId, '--row-text', 'José Feliciano').tapped, true);
   assert.deepEqual(uiCalls().slice(beforeUi).map(call => call.args.at(-1)), [
-    "'input' 'tap' '60' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '100' '190'", "'input' 'tap' '220' '190'" ]);
+    "'input' 'tap' '60' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '160' '30'", "'input' 'tap' '100' '190'", "'input' 'tap' '220' '190'" ]);
   update({ uiXmlAfterText: uiXml.replace('fixture existing query', searchText) });
   assert.equal(pass('text', 's21', ...uiApproved, '--value', searchText).submitted, false);
   assert.equal(pass('text', 's21', ...uiApproved, '--value', searchText, '--submit').submitted, true);
-  assert.deepEqual(uiCalls().slice(beforeUi + 5).map(call => call.args.at(-1)), [
+  assert.deepEqual(uiCalls().slice(beforeUi + 6).map(call => call.args.at(-1)), [
     "'input' 'text' 'Feliz Navidad'", "'input' 'text' 'Feliz Navidad'", "'input' 'keyevent' 'KEYCODE_ENTER'" ]);
   const beforeUiSubmitFailure = uiCalls().length;
   update({ uiXmlAfterText: uiXml.replace('focused="true"', 'focused="false"') });
