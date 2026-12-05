@@ -78,7 +78,7 @@ function portClosed(port) {
 export function privateAdb() {
   const env = { ...process.env };
   for (const name of ['ADB_SERVER_SOCKET', 'ANDROID_ADB_SERVER_ADDRESS', 'ANDROID_ADB_SERVER_PORT', 'ADB_TRACE']) delete env[name];
-  const child = spawn('python3', ['-B', path.join(here, 'dora-adb.py')], {
+  const child = spawn('python3', ['-I', '-B', path.join(here, 'dora-adb.py')], {
     env, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
   let port, dead = false, announced = '';
@@ -165,7 +165,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     const start = performance.now();
     try { return await fn(); } finally { timingsMs[name] = Math.round(performance.now() - start); }
   };
-  let issued = false, sessionId, registered, adb, target, transport, installIssued = false, installed = false, removed = false;
+  let issued = false, sessionId, registered, adb, target, transport, installIssued = false, removed = false;
   let deadline, removeAttempted = false, cleaningUp = false;
   const { bundle, activity, sha256 } = fixture;
   const get = async () => detail(await call('get', '--serial', serial), serial);
@@ -195,10 +195,11 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       && (!transport || selector === transport), 'private ADB transport is missing, changed or not exclusive');
     transport = selector;
   };
-  const device = async (args, timeout = 8000) => {
+  const device = async (args, timeout = 8000, onDispatch) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     need(transport, 'private ADB transport was not verified');
+    onDispatch?.();
     return adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000));
   };
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
@@ -224,11 +225,12 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need(inFront === true && focus.mCurrentFocus?.packageName === bundle, 'Dora fixture foreground unverified');
   };
   const uninstall = async (cleaning = false) => {
-    need(registered?.kind === 'dora-android' && installed && !removed && !removeAttempted, 'uninstall requires this Dora lease’s verified install');
+    need(registered?.kind === 'dora-android' && installIssued && !removed && !removeAttempted, 'uninstall requires an install issued by this Dora lease');
     await gate(cleaning);
     await verifyTransport();
     await guard();
     need(await present(), 'fixture is absent from user 0 before uninstall');
+    // An install failure can still have committed the APK; require proof on the phone.
     await verifyApk();
     await gate(cleaning);
     await verifyTransport();
@@ -286,10 +288,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       need(!(await present()), 'fixture was already present; no update or uninstall allowed');
       await gate();
       await verifyTransport();
-      assertRunning();
-      installIssued = true;
-      need(text(await device(['install', '--user', '0', fixture.artifact], 35_000)) === 'Success', 'ADB install did not return Success');
-      installed = true;
+      const result = await device(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; });
+      need(text(result) === 'Success', 'ADB install did not return Success');
       need(await present(), 'fixture presence after install is unverified');
       await verifyApk();
     });
@@ -344,7 +344,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     receipt.failure = safeMessage(error);
   } finally {
     cleaningUp = true;
-    if (installed && !removed && !removeAttempted) {
+    if (installIssued && !removed && !removeAttempted) {
       try { await timed('cleanupUninstall', () => uninstall(true)); } catch { /* No unverified uninstall retry. */ }
     }
     cleanup.fixture = removed ? 'absent' : installIssued ? UNKNOWN : 'unchanged';
@@ -388,16 +388,30 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
 async function prepare(profile, root, artifact, suppliedSha, scratch) {
   const signing = path.join(root, 'user-signing');
   const { fixture } = profile;
-  let entry, receipt;
+  let entry, receipt, identity;
   try {
     const matches = readJson(path.join(signing, 'registry.json')).entries.filter(row => row.id === fixture.registration);
     need(matches.length === 1, 'Dora fixture signing registration is missing or ambiguous');
     [entry] = matches;
+    const identities = readJson(path.join(signing, 'identities.json')).identities.filter(row => row.id === fixture.identity);
+    need(identities.length === 1, 'Dora fixture signing identity is missing or ambiguous');
+    [identity] = identities;
     receipt = readJson(path.join(signing, 'receipts', `${fixture.registration}.json`));
   } catch (error) {
     if (error instanceof DoraError) throw error;
-    throw new DoraError('Dora fixture signing registration or receipt unavailable');
+    throw new DoraError('Dora fixture signing registration, identity or receipt unavailable');
   }
+  const expiry = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+  const registrationExpiry = typeof entry.expires_at === 'string' && expiry.test(entry.expires_at) ? Date.parse(entry.expires_at) : NaN;
+  need(entry.enabled === true && registrationExpiry > Date.now(), 'Dora fixture signing registration is disabled or expired');
+  const scope = typeof identity.covers === 'string' &&
+    /^([A-Za-z0-9_-]+) only; package ([A-Za-z0-9_.]+) only(?: \([^;\r\n]*\))?(?:; [^\r\n]+)?$/.exec(identity.covers);
+  const { enabled = true, disabled = false, revoked = false } = identity;
+  need(identity.platform === 'android' && identity.certSha256 === fixture.certSha256
+    && enabled === true && disabled === false && revoked === false && !identity.revokedAt && !identity.revoked_at
+    && scope?.[1] === profile.kind && scope[2] === fixture.bundle
+    && Array.isArray(identity.applicationIds) && identity.applicationIds.length === 1 && identity.applicationIds[0] === fixture.bundle,
+  'Dora fixture signing identity does not match the approved device, package or certificate');
   need(entry.kind === 'android-apk' && entry.approved_card === profile.card && entry.identity_id === fixture.identity
     && entry.input?.sha256 === fixture.inputSha256 && entry.expected_certificate?.sha256 === fixture.certSha256
     && entry.output?.application_id === fixture.bundle && entry.output.target_device === profile.kind
@@ -426,7 +440,7 @@ async function prepare(profile, root, artifact, suppliedSha, scratch) {
     && badging.split(/\r?\n/).includes(`sdkVersion:'${fixture.minSdk}'`)
     && badging.split(/\r?\n/).includes(`targetSdkVersion:'${fixture.targetSdk}'`) && permissions === `package: ${fixture.bundle}`,
   'Dora fixture manifest, version or requested permissions differ from the blank APK');
-  return { ...fixture, artifact: staged, sha256: suppliedSha };
+  return { ...fixture, artifact: staged, sha256: suppliedSha, registrationExpiry };
 }
 
 export const doraUsage = 'res device dora-run dora-android --by HOLDER --project PROJECT --task TASK --serial SERIAL --model MODEL --sdk SDK --artifact APK --sha256 SHA256 --screenshot PNG --log LOG [--seconds 90..1800]';
@@ -464,9 +478,14 @@ export async function doraCli(args, { profile, root, lock }) {
       const result = await command(process.execPath, [path.join(here, 'device-apps.mjs'), 'check', root, serial, fixture.bundle, project], 'Dora device-app guard');
       need(result.code === 5 && text(result.output) === 'UNREGISTERED', 'Dora device-app guard refused; check app ownership before proceeding');
     };
-    return await lock('dora-android', assertRunning, async () => {
+    const assertActive = () => {
+      assertRunning();
+      need(fixture.registrationExpiry > Date.now(), 'Dora fixture signing registration expired');
+    };
+    return await lock('dora-android', assertActive, async () => {
       await guard();
-      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log }, { assertRunning, guard });
+      assertActive();
+      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log }, { assertRunning: assertActive, guard });
     });
   } catch (error) {
     throw new DoraError(safeMessage(error));

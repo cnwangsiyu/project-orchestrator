@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { runDoraLease } from '../res/dora-device.mjs';
+import { doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 
 const profile = leaseProfiles['dora-android'];
@@ -17,7 +18,7 @@ const res = fileURLToPath(new URL('../res/res', import.meta.url));
 async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-'));
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
-  const calls = [];
+  const calls = [], fixtureReads = [];
   let generation = options.busy ? 'other-generation' : '', occupied = false, connected = false;
   let installed = !!options.present, launchAttempted = false, clock = now;
   const expires = () => now / 1000 + (options.nearExpiry ? 20 : 180);
@@ -73,7 +74,11 @@ async function scenario(options = {}) {
       if (command[0] === 'install') {
         assert.deepEqual(command, ['install', '--user', '0', '/task/fixture.apk']);
         add('install');
-        if (options.installFailed) return answer('Failure');
+        if (options.installReply) {
+          installed = !options.absentAfterInstall;
+          if (options.installReply === 'timeout') throw Error('private ADB: timed out');
+          return answer('Failure');
+        }
         installed = true;
         if (options.expired) clock = now + 181000;
         return answer('Success');
@@ -82,7 +87,7 @@ async function scenario(options = {}) {
         assert.deepEqual(command, ['uninstall', bundle]);
         add('uninstall');
         if (options.uninstallFails) return answer('Failure');
-        installed = false;
+        if (!options.uninstallRetained) installed = false;
         return answer('Success');
       }
       if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return png; }
@@ -97,10 +102,14 @@ async function scenario(options = {}) {
       if (shell === 'getprop ro.build.version.sdk') return answer(String(sdk));
       if (shell === 'am get-current-user') return answer('0');
       if (shell === 'pm list users') return answer(`Users:\n  UserInfo{0:Owner:13} running\n${options.otherUser ? '  UserInfo{10:Other:10}\n' : ''}`);
-      if (shell === `pm list packages -u --user 0 ${bundle}`) return answer(installed ? `package:${bundle}` : '');
+      if (shell === `pm list packages -u --user 0 ${bundle}`) {
+        fixtureReads.push(installed ? 'present' : 'absent');
+        return answer(installed ? `package:${bundle}` : '');
+      }
       if (shell === `pm path --user 0 ${bundle}`) return answer('package:/data/app/~~hash/test-hash/base.apk');
       if (shell === 'sha256sum /data/app/~~hash/test-hash/base.apk') {
-        const wanted = options.swappedApk && launchAttempted ? 'b'.repeat(64) : fingerprint;
+        fixtureReads.push('hash');
+        const wanted = options.installReadbackMismatch || (options.swappedApk && launchAttempted) ? 'b'.repeat(64) : fingerprint;
         return answer(`${wanted}  /data/app/~~hash/test-hash/base.apk`);
       }
       if (shell === `am start -W --user 0 -n ${bundle}/${activity}`) {
@@ -129,7 +138,7 @@ async function scenario(options = {}) {
     for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account']) {
       assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers');
     }
-    return { result, calls, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
+    return { result, calls, fixtureReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -153,7 +162,6 @@ for (const [option, unwanted, expectedStatus, fixtureState] of [
   ['present', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
   ['otherUser', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
   ['otherOwner', ['install', 'uninstall', 'launch'], 'FAILED', 'unchanged'],
-  ['installFailed', ['launch', 'screenshot', 'logs', 'uninstall'], 'UNVERIFIED', 'UNVERIFIED'],
   ['launchFails', ['screenshot', 'logs'], 'FAILED', 'absent'],
   ['foreignForeground', ['screenshot', 'logs'], 'FAILED', 'absent'],
   ['otherPid', [], 'FAILED', 'absent'],
@@ -179,6 +187,94 @@ for (const [option, unwanted, expectedStatus, fixtureState] of [
   if (option === 'failedRelease') assert.equal(result.cleanup.release, 'UNVERIFIED');
   if (calls.includes('endpoint')) assert.equal(result.cleanup.registration, 'deregistered', option);
 }
+
+for (const installReply of ['timeout', 'non-success']) {
+  for (const [options, reads, uninstalls, status] of [
+    [{}, ['absent', 'present', 'hash', 'absent'], 1, 'FAILED'],
+    [{ absentAfterInstall: true }, ['absent', 'absent'], 0, 'UNVERIFIED'],
+    [{ installReadbackMismatch: true }, ['absent', 'present', 'hash'], 0, 'UNVERIFIED'],
+    [{ uninstallRetained: true }, ['absent', 'present', 'hash', 'present'], 1, 'UNVERIFIED'],
+  ]) {
+    const { result, calls, fixtureReads, hasScreenshot, log } = await scenario({ installReply, ...options });
+    assert.equal(result.status, status);
+    assert.equal(result.cleanup.fixture, status === 'FAILED' ? 'absent' : 'UNVERIFIED');
+    assert.deepEqual(fixtureReads, reads);
+    assert.deepEqual(calls.filter(step => step === 'uninstall'), Array(uninstalls).fill('uninstall'));
+    assert(!calls.some(step => ['launch', 'screenshot', 'logs'].includes(step)));
+    assert(!hasScreenshot && !log);
+    assert.equal(result.cleanup.release, 'generation absent');
+  }
+}
+
+async function signingPreflight() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-signing-'));
+  try {
+    const signing = path.join(root, 'user-signing'), receipts = path.join(signing, 'receipts');
+    fs.mkdirSync(receipts, { recursive: true });
+    const fixture = profile.fixture, artifact = path.join(root, 'fixture.apk');
+    const bytes = 'synthetic APK bytes';
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const apksigner = path.join(root, 'apksigner'), aapt = path.join(root, 'aapt2');
+    fs.writeFileSync(artifact, bytes);
+    fs.writeFileSync(apksigner, `#!/bin/sh
+printf '%s\\n' 'Signer #1 certificate SHA-256 digest: ${fixture.certSha256}'
+`, { mode: 0o700 });
+    const [versionName, versionCode] = fixture.version.split('/');
+    fs.writeFileSync(aapt, `#!/bin/sh
+case "$2" in
+badging) printf '%s\\n' "package: name='${bundle}' versionCode='${versionCode}' versionName='${versionName}'" "sdkVersion:'${fixture.minSdk}'" "targetSdkVersion:'${fixture.targetSdk}'" ;;
+permissions) printf '%s\\n' 'package: ${bundle}' ;;
+*) exit 1 ;;
+esac
+`, { mode: 0o700 });
+    const write = (file, data) => fs.writeFileSync(path.join(signing, file), JSON.stringify(data));
+    write(`receipts/${fixture.registration}.json`, { status: 'PASS', id: fixture.registration, identityId: fixture.identity,
+      applicationId: bundle, inputSha256: fixture.inputSha256, outputSha256: sha256, certSha256: fixture.certSha256, targetSdk: fixture.targetSdk });
+    const entry = { id: fixture.registration, kind: 'android-apk', enabled: true, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      approved_card: profile.card, identity_id: fixture.identity, input: { sha256: fixture.inputSha256 },
+      expected_certificate: { sha256: fixture.certSha256 }, method: { apksigner },
+      output: { path: artifact, application_id: bundle, target_device: profile.kind, target_sdk: fixture.targetSdk } };
+    const identity = { id: fixture.identity, platform: 'android', certSha256: fixture.certSha256,
+      applicationIds: [bundle], covers: `${profile.kind} only; package ${bundle} only (blank fixture); no other package` };
+    const args = ['--by', 'fixture', '--project', 'fixture', '--task', 'fixture', '--serial', serial, '--model', model,
+      '--sdk', String(sdk), '--artifact', artifact, '--sha256', sha256, '--screenshot', path.join(root, 'dora.png'), '--log', path.join(root, 'dora.log')];
+    let lockCalls = 0;
+    const run = (expireWhileWaiting = false) => doraCli(args, { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
+      assert.equal(kind, profile.kind);
+      lockCalls++;
+      const realNow = Date.now;
+      try {
+        if (expireWhileWaiting) Date.now = () => Date.parse(entry.expires_at);
+        check();
+      } finally { Date.now = realNow; }
+      return 'preflight passed'; // Do not invoke the live lease callback.
+    } });
+    write('registry.json', { entries: [entry] });
+    write('identities.json', { identities: [identity] });
+    assert.equal(await run(), 'preflight passed');
+    await assert.rejects(run(true), /registration expired/);
+    for (const fields of [{ enabled: false }, { expires_at: '2000-01-01T00:00:00Z' }, { expires_at: 'not a date' }, { expires_at: undefined }]) {
+      write('registry.json', { entries: [{ ...entry, ...fields }] });
+      await assert.rejects(run(), /registration is disabled or expired/);
+    }
+    write('registry.json', { entries: [entry] });
+    for (const fields of [
+      { covers: identity.covers.replace(profile.kind, 'S21') }, { covers: identity.covers.replace(bundle, 'org.example.foreign') },
+      { certSha256: fingerprint }, { applicationIds: ['org.example.foreign'] }, { applicationIds: [bundle, 'org.example.foreign'] },
+      { enabled: false }, { revoked: true },
+    ]) {
+      write('identities.json', { identities: [{ ...identity, ...fields }] });
+      await assert.rejects(run(), /identity does not match the approved device, package or certificate/);
+    }
+    for (const identities of [[], [identity, identity]]) {
+      write('identities.json', { identities });
+      await assert.rejects(run(), /signing identity is missing or ambiguous/);
+    }
+    assert.equal(lockCalls, 2);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+await signingPreflight();
 
 for (const device of ['s21', 'iphone8', 'iphone11', 'dora-android']) {
   assert.notEqual(spawnSync(res, ['device', 'uninstall', device], { encoding: 'utf8' }).status, 0);
