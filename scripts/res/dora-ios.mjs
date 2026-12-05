@@ -186,13 +186,13 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     withinLease();
     if (!cleaningUp) assertRunning();
   };
-  const budget = () => { withinLease(); return Math.min(8000, deadline - now() - 5000); };
-  const phone = async (action, cleaningUp = false) => {
+  const budget = (cap = 8000) => { withinLease(); return Math.min(cap, deadline - now() - 5000); };
+  const phone = async (action, cleaningUp = false, cap = 8000) => {
     await gate(cleaningUp);
-    await bdc.devices(budget());
+    await bdc.devices(budget(cap));
     withinLease();
     if (!cleaningUp) assertRunning();
-    const result = await action(budget());
+    const result = await action(budget(cap));
     await gate(cleaningUp);
     return result;
   };
@@ -315,12 +315,12 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
         outcomes.installedApp = 'VERIFIED';
       });
       need(!rejectedInstall(), 'BDC reported a failed install; cancelling launch');
-      await timed('launch', () => phone(async timeout => {
+      await timed('launch', () => phone(async () => {
         await guard();
         withinLease(); assertRunning();
         outcomes.launch = unknown;
-        await bdc.launch(trial.bundle, timeout);
-      }));
+        await bdc.launch(trial.bundle, budget(35_000));
+      }, false, 20_000));
       outcomes.launch = 'ACKNOWLEDGED';
     }
     await timed('screenshot', async () => {

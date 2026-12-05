@@ -172,7 +172,7 @@ async function scenario(options = {}) {
       calls.push('connect'); if (options.connectFails) throw Error('private transport detail');
     },
     async devices(timeout) {
-      assert(timeout > 0 && timeout <= 8000); calls.push('devices');
+      assert(timeout > 0 && timeout <= (options.trial ? 20_000 : 8000)); calls.push('devices');
       if (options.mismatch || options.mismatchAfterRead && infoReads) throw Error('private serial mismatch');
     },
     async info(name, timeout, recordEvidence) {
@@ -212,8 +212,9 @@ async function scenario(options = {}) {
       if (options.leaseChangesAfterInstall) generation = 'new-fixture-generation';
       return { outcome: options.unrecognizedInstall ? 'NOT_CONFIRMED' : 'ACKNOWLEDGED' };
     },
-    async launch(bundle) {
+    async launch(bundle, timeout) {
       assert.equal(bundle, trial.bundle); calls.push('launch'); needPresent();
+      assert.equal(timeout, 35_000);
       if (options.launchFails) throw Error('private launch response');
       launched = true;
     },
