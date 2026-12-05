@@ -248,6 +248,22 @@ test('real CLI uses the same immutable pipeline and never launches a blocked pro
     const bounded = cli(['lookup', '--needs-res', '--name', 'res-task', '--task-dir', taskDir], fixture());
     assert.equal(bounded.kind, 'launch');
     assert.ok(bounded.pick.workerArgs.includes(taskDir));
+    for (const args of [['build-run', '--needs-device'], ['lookup', '--needs-device', '--needs-res']]) {
+      const device = cli(args, fixture());
+      assert.equal(device.kind, 'launch');
+      assert.equal(device.plan.task.sandbox, 'danger-full-access');
+      assert.equal(device.pick.sandbox, 'danger-full-access');
+      assert.equal(device.pick.workerArgs[device.pick.workerArgs.indexOf('--sandbox') + 1], 'danger-full-access');
+      assert.ok(!device.pick.workerArgs.includes('--needs-res'));
+      const workerRoute = JSON.parse(device.pick.workerArgs[device.pick.workerArgs.indexOf('--route-args') + 1]);
+      assert.ok(workerRoute.includes('--needs-device'));
+    }
+    for (const flag of [['--sandbox', 'workspace-write'], ['--network', 'off']]) {
+      assert.throws(() => execFileSync(process.execPath, [route, 'build-run', '--needs-device', ...flag],
+        { env, stdio: 'pipe' }), { status: 2 });
+    }
+    assert.throws(() => parseTaskSpec(['build-run', '--needs-device'],
+      { taskId: 'task-1', requestId: 'request-1', sandboxCeiling: 'workspace-write' }), { code: 'SANDBOX_CEILING' });
     for (const file of ['codex-last.md', 'codex.jsonl'])
       assert.ok(bounded.pick.workerArgs.includes(path.join(tmp, 'tasks/.launcher/res-task', file)));
     assert.throws(() => execFileSync(process.execPath, [route, 'lookup', '--needs-res', '--name', 'other',

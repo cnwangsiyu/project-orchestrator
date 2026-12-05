@@ -27,7 +27,7 @@ with socket.socket() as listener:
         environment.pop(name, None)
     server = None
     try:
-        server = subprocess.Popen(["adb", "-L", f"acceptfd:{fd}", "server", "nodaemon"],
+        server = subprocess.Popen([sys.argv[1], "-L", f"acceptfd:{fd}", "server", "nodaemon"],
                                   pass_fds=(fd,), env=environment, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(listener.getsockname()[1], flush=True)

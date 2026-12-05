@@ -104,6 +104,7 @@ export function presentRoute(plan, view, context) {
   if (priorityGuard) why.push(`personal ${snapshot.personalPriority.account}-first window paused: ${priorityGuard}`);
   if (t.needsCli.length) notes.push('signed-in CLIs need the full-access sandbox (keychain); stay read-only by instruction: queries only, no writes');
   if (t.needsRes) notes.push('The hub worker sandbox adds a per-task res scratch directory as a writable root.');
+  else if (t.flags['needs-device']) notes.push('The full-access worker uses res directly for device transports.');
   else if (t.flags['needs-res']) notes.push('The full-access worker uses res directly.');
   else if (f['read-only'] && t.sandbox === 'read-only') notes.push('read-only sandbox: keychain-backed CLIs (lark-cli, bytedcli) will not work; add --needs-cli if the task must use them');
   if(['implement','implement-hard','build-run','debug','ui-browser'].includes(t.category))fixedNotes.push(sourceDigest.worker.split('\n').find(line=>line.startsWith('- Project dependencies'))??'');
@@ -262,7 +263,7 @@ export function presentRoute(plan, view, context) {
       out.command = command(['node', `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
       return out;
     }
-    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
+    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
     if(oneShot) {
       const bin=a.kind==='trae'?(profiles[an]?.bin??'traecli'):'codex';
       const readOnlyNetwork=task.flags.network&&task.sandbox==='read-only', profile=`route_read_only_${plan.planHash}`;
@@ -320,7 +321,7 @@ export function presentRoute(plan, view, context) {
     fixedNotes.push(`Global worker rules ${digest.version}: ${digest.worker}`);
     fixedNotes.push(sourceDigest.worker.split('\n').find(line=>line.startsWith('- Forbidden for every worker:'))??'');
     if(t.writes) fixedNotes.push(WORKER_NOTES.backup);
-    if(f['shared-lock']||f['device-lease']) fixedNotes.push(WORKER_NOTES.lease);
+    if(f['shared-lock']||f['device-lease']||f['needs-device']) fixedNotes.push(WORKER_NOTES.lease);
     if(hasDeepSeek&&['implement','implement-hard','debug'].includes(t.category)) notes.push('DeepSeek: read-only analysis and simple edits only; not full-package builds, auth/storage reviews or acceptance — re-route with --exclude-model deepseek if the brief needs those checks.');
     if(c.family==='deepseek') notes.push("DeepSeek can't emit one very large file in a single turn (output limit); split the work or exclude deepseek. Build and executable acceptance must use a capable finisher; this model can't see images.");
     if(c.family==='gemini'&&company(candidateParts(snapshot,c).account)&&!t.background) notes.push('Gemini-3.1-Pro ran past 40 minutes in 3 of 12 benchmark runs: if it shows no progress for 20 minutes, or runs past twice what the task should take, interrupt it and re-route with --exclude-model gemini (same --failures)');

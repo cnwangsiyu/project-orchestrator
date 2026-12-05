@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { sshArgs } from '../mini2-run.mjs';
 import { shellQuote } from './device-platform.mjs';
+import { deviceInvocation } from './device-tools.mjs';
 
 const config = JSON.parse(fs.readFileSync(new URL('../../references/device-profiles.json', import.meta.url)));
 export const { devices: profiles, leaseProfiles } = config;
@@ -18,6 +19,15 @@ export function cableCommand(link, executable, args) {
   return sshArgs(link.address, command, link.interface);
 }
 
+export function androidLink(result, target) {
+  if (result.status !== 0 || !result.stdout?.split(/\r?\n/).includes('List of devices attached')) {
+    throw Object.assign(Error('adb server unreachable'), { exitCode: 4 });
+  }
+  const row = result.stdout.split(/\r?\n/).map(line => line.trim().split(/\s+/))
+    .find(parts => parts[0] === target && parts.length === 2);
+  return row?.[1] === 'device' ? 'connected' : row?.[1] ?? 'not seen';
+}
+
 // Internal res link probe, called when taking or inspecting one remote device.
 // It performs no app or device mutation and shares the same verified cable path.
 function linkProbe(id, target) {
@@ -26,19 +36,24 @@ function linkProbe(id, target) {
     || !/^[A-Za-z0-9-]{4,80}$/.test(target ?? '')) throw Error('invalid mini2 device');
   const adb = profile.platform === 'android';
   const executable = adb ? 'adb' : 'ideviceinfo';
-  const args = adb ? ['-s', target, 'get-state'] : ['-u', target, '-k', 'ProductVersion'];
+  const args = adb ? ['devices'] : ['-u', target, '-k', 'ProductVersion'];
   const probeOptions = { encoding: 'utf8', timeout: 10_000 };
   let result;
-  if (os.hostname() === 'Bytedances-Mac-mini.local') {
-    result = spawnSync(executable, args, probeOptions);
+  const remote = os.hostname() !== 'Bytedances-Mac-mini.local';
+  const [command, argv] = deviceInvocation(executable, args, undefined, remote);
+  if (!remote) {
+    result = spawnSync(command, argv, probeOptions);
   } else {
     const cable = spawnSync('python3', ['-B', cableProbe, '--probe'], { ...probeOptions, timeout: 16_000 });
     if (cable.status !== 0) throw Error('mini2 cable probe failed');
-    const ssh = cableCommand(JSON.parse(cable.stdout), executable, args);
+    const ssh = cableCommand(JSON.parse(cable.stdout), command, argv);
     result = spawnSync('/usr/bin/ssh', ssh, probeOptions);
   }
   const output = result.stdout?.trim();
-  if (result.status !== 0 || !(adb ? output === 'device' : /^\d+[.]\d+(?:[.]\d+)?$/.test(output))) {
+  if (result.status === 127 && adb && result.stderr.trim() === 'adb unavailable') {
+    throw Object.assign(Error('adb unavailable'), { kind: 'TOOL_UNAVAILABLE' });
+  }
+  if (adb ? androidLink(result, target) !== 'connected' : result.status !== 0 || !/^\d+[.]\d+(?:[.]\d+)?$/.test(output)) {
     throw Error('mini2 device link unavailable');
   }
   console.log('connected');
@@ -46,5 +61,9 @@ function linkProbe(id, target) {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { linkProbe(process.argv[2], process.argv[3]); }
-  catch (error) { console.error(error.message); process.exitCode = 1; }
+  catch (error) {
+    if (error.exitCode === 4) console.log(error.message);
+    console.error(error.message);
+    process.exitCode = error.message === 'adb unavailable' ? 127 : error.exitCode ?? 1;
+  }
 }

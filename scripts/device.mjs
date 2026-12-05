@@ -10,6 +10,7 @@ import { androidCommandRejected, androidResolvedComponent, diagnose, fields, pla
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
+import { deviceInvocation } from './res/device-tools.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
 import { readCardApproval } from './board/card-approval.mjs';
 
@@ -183,16 +184,17 @@ function transport(profile, checkLease) {
   let mini2;
   return async (exe, args, config = {}) => {
     checkLease();
-    let command = exe, argv = args;
-    if (profile.host === 'mini2') {
+    const remote = profile.host === 'mini2';
+    let [command, argv] = deviceInvocation(exe, args, config.deviceTool, remote);
+    if (remote) {
       if (!mini2) {
         const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000 });
         if (probe.code !== 0) fail('HOST_UNAVAILABLE', 'mini2 cable probe failed');
         mini2 = JSON.parse(probe.stdout);
         if (mini2.link !== 'UP') fail('HOST_UNAVAILABLE', 'mini2 verified cable path unavailable');
       }
+      argv = cableCommand(mini2, command, argv);
       command = '/usr/bin/ssh';
-      argv = cableCommand(mini2, exe, args);
     }
     const call = async () => {
       checkLease();

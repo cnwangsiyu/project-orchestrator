@@ -21,7 +21,9 @@ for (const name of ['adb', 'idevice_id', 'xcrun', 'pymobiledevice3']) {
 printf '%s\\n' '${name}' >>"$PROBE_CALLS"
 if [ "\${PROBE_DELAY:-0}" != 0 ]; then /bin/sleep "$PROBE_DELAY"; fi
 case '${name}' in
-  adb) printf 'List of devices attached\\nfixture-android\\t%s\\n' "\${ADB_STATE:-device}" ;;
+  adb)
+    [ "\${ADB_EMPTY:-0}" != 1 ] || exit 0
+    printf 'List of devices attached\\n%s\\t%s\\n' "\${ADB_SERIAL:-fixture-android}" "\${ADB_STATE:-device}" ;;
   idevice_id) [ "\${IOS_NOT_SEEN:-0}" = 1 ] || printf 'fixture-ios\\n' ;;
   xcrun) printf 'Fixture fixture-ios (UDID) available  physical\\n' ;;
 esac
@@ -38,7 +40,7 @@ fi
 exec "$FIXTURE_PS" "$@"
 `, { mode: 0o755 });
 const calls = path.join(root, 'probe-calls');
-const env = { ...process.env, RES_DIR: state, PATH: `${mocks}:${process.env.PATH}`,
+const env = { ...process.env, RES_DIR: state, PATH: `${mocks}:${process.env.PATH}`, RES_ADB: undefined,
   PROBE_CALLS: calls, FIXTURE_PS: path.join(process.env.RES_TEST_ROOT, 'bin/ps') };
 let count = 0;
 const eq = (a, b, message) => { assert.deepEqual(a, b, message); count++; };
@@ -62,7 +64,7 @@ function connected(id, extra = {}) {
     clearCache(); clearProbes(); result = run(['status', id], extra);
     eq(result.code, 0, result.err);
     if (result.out.includes('connected')) return result;
-    ok(result.out.includes('unknown') || result.out.includes('connected'), result.out);
+    ok(result.out.includes('unreachable'), result.out);
   }
   assert.fail(`host never scheduled a fixture probe within its budget: ${result.out}`);
 }
@@ -108,16 +110,71 @@ ok(probes().every(name => name === 'adb'), 'cache expiry may reprobe ADB, never 
 clearCache(); clearProbes();
 const hung = run(['status', 's21'], { PROBE_DELAY: '30' });
 eq(hung.code, 0, hung.err); target('bounded device', [hung], 1000);
-ok(hung.out.includes('unknown'), hung.out); ok(probes().every(name => name === 'adb'));
+ok(hung.out.includes('adb server unreachable'), hung.out); ok(probes().every(name => name === 'adb'));
 clearCache(); clearProbes();
 const unavailable = run(['status', 's21'], { PROBE_EXIT: '7' });
-eq(unavailable.code, 0, unavailable.err); ok(unavailable.out.includes('unknown'));
+eq(unavailable.code, 0, unavailable.err); ok(unavailable.out.includes('adb server unreachable (sandboxed caller? use --sandbox danger-full-access)'));
 clearCache(); clearProbes();
 const locked = run(['status', 's21'], { ADB_STATE: 'offline' });
 eq(locked.code, 0); ok(locked.out.includes('offline'));
 clearCache(); clearProbes();
 connected('iphone8'); eq(probes(), ['idevice_id']);
 connected('iphone8', { IOS_NOT_SEEN: '1' }); eq(probes(), ['idevice_id', 'xcrun']);
+
+// Exercise both status paths and take against scratch state, never a real device.
+const leanState = path.join(root, 'lean-state'), home = path.join(root, 'home with spaces');
+const homeBin = path.join(home, '.local/bin'), fallback = path.join(homeBin, 'adb');
+fs.mkdirSync(leanState); fs.mkdirSync(homeBin, { recursive: true });
+fs.writeFileSync(path.join(leanState, 'resources.tsv'),
+  's21\tdevice\topen\tfixture-android\tfixture phone\niphone8\tdevice\topen\tfixture-ios\tfixture phone\n');
+const minimal = '/usr/bin:/bin';
+const isolatedBin = path.join(root, 'isolated-bin');
+fs.mkdirSync(isolatedBin);
+for (const tool of ['awk', 'cat', 'date', 'dirname', 'grep', 'head', 'mkdir', 'mktemp', 'ps', 'python3',
+  'realpath', 'rm', 'sed', 'sort', 'touch', 'uname']) {
+  const got = spawnSync('/bin/bash', ['-c', 'command -v "$1"', 'tool-fixture', tool], { encoding: 'utf8' });
+  eq(got.status, 0, `missing system fixture prerequisite: ${tool}`);
+  fs.symlinkSync(got.stdout.trim(), path.join(isolatedBin, tool));
+}
+fs.symlinkSync(path.join(mocks, 'xcrun'), path.join(isolatedBin, 'xcrun'));
+fs.symlinkSync(path.join(mocks, 'idevice_id'), path.join(homeBin, 'idevice_id'));
+fs.symlinkSync(path.join(mocks, 'adb'), fallback);
+const lean = { PATH: ['/usr/bin/adb', '/bin/adb'].some(file => fs.existsSync(file)) ? isolatedBin : minimal,
+  HOME: home, RES_DIR: leanState, RES_QUERY_SCRATCH: undefined, ANDROID_HOME: undefined, ANDROID_SDK_ROOT: undefined };
+const takeLive = ['take', 's21', ...args('lean').slice(0, -1)];
+clearProbes();
+const leanStatus = run(['status', 's21'], lean);
+eq(leanStatus.code, 0, leanStatus.err); ok(leanStatus.out.includes('connected'), leanStatus.out);
+const leanTake = run(takeLive, lean);
+eq(leanTake.code, 0, leanTake.err); eq(probes(), ['adb', 'adb', 'adb']);
+ok(fs.readFileSync(path.join(leanState, 'locks/s21.d/info'), 'utf8').includes('adb_device_lines\t2'));
+eq(run(['return', 's21', '--by', 'lean'], lean).code, 0);
+const isolated = { ...lean, PATH: isolatedBin };
+const resetLeanCache = () => fs.rmSync(path.join(leanState, 'status-cache'), { recursive: true, force: true });
+function expectLink(extra, label) {
+  for (const argv of [['status', 's21'], ['status'], takeLive]) {
+    const result = run(argv, { ...isolated, ...extra });
+    const take = argv[0] === 'take';
+    eq(result.code, take ? 4 : 0, result.err);
+    ok((take ? result.err : result.out).includes(label), JSON.stringify(result));
+    ok(!fs.existsSync(path.join(leanState, 'locks/s21.d')), 'failure cannot create a lease');
+  }
+}
+// A missing override fails closed even when a working fallback was cached.
+expectLink({ RES_ADB: path.join(home, 'missing adb') }, 'adb unavailable');
+resetLeanCache();
+expectLink({ PROBE_EXIT: '7' }, 'adb server unreachable (sandboxed caller? use --sandbox danger-full-access)');
+resetLeanCache();
+expectLink({ ADB_EMPTY: '1' }, 'adb server unreachable');
+resetLeanCache();
+expectLink({ ADB_SERIAL: 'other-fixture-android' }, 'not seen');
+resetLeanCache();
+const iosFailure = run(['status', 'iphone8'], { ...isolated, PROBE_EXIT: '7' });
+eq(iosFailure.code, 0); ok(iosFailure.out.includes('iOS transport unreachable'), iosFailure.out);
+const iosTake = run(['take', 'iphone8', ...takeLive.slice(2)], { ...isolated, PROBE_EXIT: '7' });
+eq(iosTake.code, 4); ok(iosTake.err.includes('iOS transport unreachable'), iosTake.err);
+fs.unlinkSync(fallback);
+expectLink({}, 'adb unavailable');
 
 clearProbes();
 const holder = (id = 's21', by = 'guard') => {

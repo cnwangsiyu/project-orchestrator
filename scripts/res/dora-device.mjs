@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, UNKNOWN } from './device-platform.mjs';
+import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -79,9 +80,10 @@ function portClosed(port) {
 }
 
 export function privateAdb() {
+  const adb = deviceTool('adb');
   const env = { ...process.env };
   for (const name of ['ADB_SERVER_SOCKET', 'ANDROID_ADB_SERVER_ADDRESS', 'ANDROID_ADB_SERVER_PORT', 'ADB_TRACE']) delete env[name];
-  const child = spawn('python3', ['-I', '-B', path.join(here, 'dora-adb.py')], {
+  const child = spawn('python3', ['-I', '-B', path.join(here, 'dora-adb.py'), adb], {
     env, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
   let port, dead = false, announced = '';
@@ -107,8 +109,8 @@ export function privateAdb() {
       need(!dead, 'private ADB supervisor exited');
       const argv = ['-H', '127.0.0.1', '-P', String(port), ...args];
       return packageReply
-        ? command('adb', argv, 'private ADB', { env, timeout, captureStderr: true })
-        : checked('adb', argv, 'private ADB', { env, timeout });
+        ? command(adb, argv, 'private ADB', { env, timeout, captureStderr: true })
+        : checked(adb, argv, 'private ADB', { env, timeout });
     },
     async close() {
       child.stdin.end();

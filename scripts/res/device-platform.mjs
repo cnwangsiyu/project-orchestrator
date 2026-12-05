@@ -346,7 +346,7 @@ const screenshotDvt = `
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-pymobiledevice3 developer dvt screenshot --udid "$1" "$d/screen.png" >&2
+"$device_tool" developer dvt screenshot --udid "$1" "$d/screen.png" >&2
 cat "$d/screen.png"
 `;
 const thermalTrace = `
@@ -487,10 +487,10 @@ export function platform(profile, target, invoke, cache) {
 set -e
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-adb -s "$1" pull "$2" "$d/base.apk" >&2
+"$device_tool" -s "$1" pull "$2" "$d/base.apk" >&2
 set -- "$d/base.apk" installed
 shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
-` + inspectApk, 'inspect-installed', target, observed.base], 'installed APK metadata', { timeout: 90_000, retry: true });
+` + inspectApk, 'inspect-installed', target, observed.base], 'installed APK metadata', { timeout: 90_000, retry: true, deviceTool: 'adb' });
         try { metadata = androidPackage(output); } catch { /* Try the package manager's metadata. */ }
       } catch (error) {
         if (error.kind !== 'COMMAND_FAILED') throw error;
@@ -619,9 +619,9 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
     return invoke('sh', ['-c', `
 set -e
-xml=$(adb -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
+xml=$("$device_tool" -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
 printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
-`, mode, target, bundle, parser, mode], { timeout });
+`, mode, target, bundle, parser, mode], { timeout, deviceTool: 'adb' });
   }
 
   return {
@@ -756,7 +756,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
     hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
-    screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation })
+    screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     settings: async () => {

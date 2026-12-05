@@ -16,7 +16,7 @@ export const CURSOR_GIT_WRITE_UNAVAILABLE = 'The Cursor workspace sandbox cannot
 export function cursorScope(category, flags, sandbox) {
   return CURSOR_CATEGORIES.includes(category) && !needsGitWrite(category, flags)
     && ['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox)
-    && !['needs-steering', 'needs-res', 'needs-cli', 'security', 'adversarial', 'signing', 'device-lease',
+    && !['needs-steering', 'needs-res', 'needs-device', 'needs-cli', 'security', 'adversarial', 'signing', 'device-lease',
       'browser-origins', 'computer-use-apps', 'shared-lock'].some(flag => flags[flag])
     && flags.network === undefined && flags.impact !== 'release';
 }

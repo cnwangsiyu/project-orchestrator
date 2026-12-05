@@ -689,7 +689,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     process.exit(0);
   }
   if (!['start', 'turn'].includes(cmd)) die('Cursor supports start, turn (resume), and interrupt. Use mine for status.');
-  const flags = Object.fromEntries(['needs-steering', 'needs-res', 'needs-cli', 'security', 'adversarial', 'signing',
+  const flags = Object.fromEntries(['needs-steering', 'needs-res', 'needs-device', 'needs-cli', 'security', 'adversarial', 'signing',
     'device-lease', 'browser-origins', 'computer-use-apps', 'shared-lock', 'network', 'impact', 'needs-git-write']
     .map(flag => [flag, opts[flag] ?? (ROUTE_ARGS ? routeFlag(ROUTE_ARGS, flag) ?? undefined : undefined)]));
   const category = ROUTE_ARGS?.[0] ?? routedMetadata?.category;

@@ -586,6 +586,10 @@ def device_profile_host(id):
         return ''  # A legacy standalone copy does not ship device profiles.
 
 
+def is_ios_device(id, device):
+    return id.startswith(('iphone', 'ipad', 'ios')) or bool(re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{8}-[0-9a-fA-F]{16}', device))
+
+
 def device_link(root, id, row):
     device = row[2]
     if device == '-': return '-'
@@ -594,27 +598,38 @@ def device_link(root, id, row):
         helper = os.path.join(os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])), 'device-host.mjs')
         try:
             result = subprocess.run(['node', helper, id, device], capture_output=True, text=True, timeout=28)
+            if result.returncode == 127: return 'adb unavailable'
+            if result.returncode == 4 and result.stdout.strip() == 'adb server unreachable': return 'adb server unreachable'
             return 'connected' if result.returncode == 0 and result.stdout.strip() == 'connected' else 'not seen'
         except (OSError, subprocess.TimeoutExpired):
             return 'unknown'
 
     if row[1] == 'never': return 'not probed'
     deadline = time.monotonic() + 0.65
+    ios = is_ios_device(id, device)
+    adb = None if ios else os.environ.get('_RES_DEVICE_ADB')
+    if not ios and not adb: return 'adb unavailable'
     def probe_link():
-        ios = id.startswith(('iphone', 'ipad', 'ios')) or bool(re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{8}-[0-9a-fA-F]{16}', device))
         if not ios:
-            output = bounded_output(['adb', 'devices'], deadline)
-            if output is None: return 'unknown'
+            output = bounded_output([adb, 'devices'], deadline)
+            if output is None or 'List of devices attached' not in output.splitlines():
+                return 'adb server unreachable'
             for line in output.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[0] == device:
                     return 'connected' if parts[1] == 'device' else parts[1]
             return 'not seen'
-        command = ['idevice_id', '-l'] if any(os.access(os.path.join(directory, 'idevice_id'), os.X_OK) for directory in os.get_exec_path()) else ['pymobiledevice3', 'usbmux', 'list']
-        output = bounded_output(command, deadline)
-        if output is not None and device in output: return 'connected'
-        output = bounded_output(['xcrun', 'devicectl', 'list', 'devices'], deadline)
-        if output is None: return 'unknown'
+        usbmux = os.environ.get('_RES_DEVICE_IDEVICE_ID')
+        pmd = os.environ.get('_RES_DEVICE_PMD')
+        command = [usbmux, '-l'] if usbmux else [pmd, 'usbmux', 'list'] if pmd else None
+        usb_output = bounded_output(command, deadline) if command else None
+        if usb_output is not None and device in usb_output: return 'connected'
+        from shutil import which
+        xcrun = which('xcrun')
+        output = bounded_output([xcrun, 'devicectl', 'list', 'devices'], deadline) if xcrun else None
+        if output is None:
+            if usb_output is not None: return 'not seen'
+            return 'iOS transport unreachable' if command or xcrun else 'iOS tools unavailable'
         for line in output.splitlines():
             if device in line:
                 match = re.search(r'\(UDID\)\s+(\S+)', line)
@@ -625,7 +640,7 @@ def device_link(root, id, row):
     def cached():
         try:
             with open(file) as stream: value = json.load(stream)
-            if value['device'] == device and 0 <= time.time() - value['at'] <= 3 and isinstance(value['link'], str):
+            if value['device'] == device and value.get('adb') == adb and 0 <= time.time() - value['at'] <= 3 and isinstance(value['link'], str):
                 return value['link']
         except (OSError, ValueError, TypeError, KeyError): pass
         return None
@@ -653,7 +668,7 @@ def device_link(root, id, row):
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             temporary = candidate
             with os.fdopen(fd, 'w') as stream:
-                json.dump(dict(device=device, at=time.time(), link=link), stream)
+                json.dump(dict(device=device, adb=adb, at=time.time(), link=link), stream)
             os.replace(temporary, file)
         except OSError: pass
         finally:
@@ -778,12 +793,13 @@ def observation_main(root, action, id, by=''):
             if value.get('remote_cleanup_required'): detail += ' \u00b7 remote cleanup required'
         link = device_link(root, name, row) if id else '-'
         if not id and row[2] != '-':
-            link = 'not seen'
+            link = os.environ['RES_STATUS_IOS' if is_ios_device(name, row[2]) else 'RES_STATUS_ADB']
             for line in os.environ.get('RES_STATUS_DEVS', '').splitlines():
-                if row[2] + ' (' in line:
+                if ' ' + row[2] + ' (' in ' ' + line:
                     match = re.search(r'\((?:UDID|ADB|USBMUX)\)\s+(\S+)', line)
                     if match: link = 'connected' if match[1] == 'device' or match[1].startswith('available') else match[1]
                     break
+        if link.endswith(' unreachable'): link += ' (sandboxed caller? use --sandbox danger-full-access)'
         print('%-16s %-9s %-9s %-12s %-34s %s' % (name, row[0], row[1], link, holder, detail))
     if not id:
         known = {row[2] for row in rows.values()}
@@ -826,6 +842,18 @@ WAITER_STALE_SECONDS="${RES_WAITER_STALE_SECONDS:-300}"  # 45 s expired the FIFO
 # Polling guards need neither the admission parser nor its large controller.
 # Exec also removes a shell/process wait from the single-resource path.
 export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
+device_tools_loaded=
+load_device_tools() {
+  [ -z "$device_tools_loaded" ] || return 0
+  local source_dir
+  source_dir=$(dirname "$(realpath "$RES_SELF_COMMAND")")
+  . "$source_dir/device-tools.sh"
+  _RES_DEVICE_ADB=$(res_device_tool adb) || _RES_DEVICE_ADB=
+  _RES_DEVICE_IDEVICE_ID=$(res_device_tool idevice_id) || _RES_DEVICE_IDEVICE_ID=
+  _RES_DEVICE_PMD=$(res_device_tool pymobiledevice3) || _RES_DEVICE_PMD=
+  export _RES_DEVICE_ADB _RES_DEVICE_IDEVICE_ID _RES_DEVICE_PMD
+  device_tools_loaded=1
+}
 local_controller() {
   local resolved
   resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"local_control.py"))' "${BASH_SOURCE[0]}")
@@ -879,7 +907,10 @@ if [ "${1:-}" = holder ]; then
 elif [ "${1:-}" = status ] && [ "$#" -eq 2 ] && [ -r "$REG" ] && [[ "$2" != heavy-* ]]; then
   while IFS=$'\t' read -r observed_id observed_kind observed_policy observed_device observed_description; do
     if [ "$observed_id" = "$2" ]; then
-      [ "$observed_kind" = remote ] || fast_observer=1
+      if [ "$observed_kind" != remote ]; then
+        fast_observer=1
+        if [ "$observed_device" != - ] && [ "$observed_policy" != never ]; then load_device_tools; fi
+      fi
       break
     fi
   done <"$REG"
@@ -1408,31 +1439,54 @@ holder_details() {
   ' "$LOCKS/$1.d/info" 2>/dev/null) || { printf 'unknown holder (metadata unavailable)'; return 0; }
   printf '%s' "$details"
 }
-# Live link of a device: connected | <devicectl state> | not seen. One probe per run.
-# usbmux comes first: devicectl shows iOS < 17 devices only by ECID. The three sources run in
-# parallel; idevice_id (libimobiledevice) is preferred over pymobiledevice3, which is ~1 s slower.
-# `probe quick` skips devicectl (0.2 s to several s): enough when usbmux or adb sees the device.
-DEVS=
+# Bulk status probes transports in parallel. A take only probes its own
+# platform, using usbmux first on iOS (devicectl may report iOS < 17 by ECID).
+DEVS= ADB_LINK='not seen' IOS_LINK='not seen'
 probe() {
-  [ -n "$DEVS" ] && return 0
+  local mode="${1:-all}" t
+  load_device_tools
   # Darwin's bare mktemp ignores TMPDIR; queries must name their writable root.
-  local t; t=$(mktemp -d "${RES_QUERY_SCRATCH:-${TMPDIR:-/tmp}}/res-probe.XXXXXX")
-  { if command -v idevice_id >/dev/null; then idevice_id -l 2>/dev/null | sed 's/$/ (USBMUX) device/'
-    else pymobiledevice3 usbmux list 2>/dev/null | sed -nE 's/.*"Identifier": "([^"]+)".*/\1 (USBMUX) device/p'
-    fi >"$t/1" || true; } &
-  [ "${1:-}" = quick ] || { xcrun devicectl list devices >"$t/2" 2>/dev/null || true; } &
-  { adb devices 2>/dev/null | awk -F'\t' 'NR>1 && NF==2{print $1 " (ADB) " $2}' >"$t/3" || true; } &
+  t=$(mktemp -d "${RES_QUERY_SCRATCH:-${TMPDIR:-/tmp}}/res-probe.XXXXXX")
+  if [ "$mode" != android ]; then
+    (
+      if [ -n "$_RES_DEVICE_IDEVICE_ID" ]; then
+        "$_RES_DEVICE_IDEVICE_ID" -l 2>/dev/null | sed 's/$/ (USBMUX) device/' >"$t/1" && touch "$t/usb-ok"
+      elif [ -n "$_RES_DEVICE_PMD" ]; then
+        "$_RES_DEVICE_PMD" usbmux list 2>/dev/null | sed -nE 's/.*"Identifier": "([^"]+)".*/\1 (USBMUX) device/p' >"$t/1" && touch "$t/usb-ok"
+      fi
+    ) &
+    if [ "$mode" != quick ]; then
+      { xcrun devicectl list devices >"$t/2" 2>/dev/null && touch "$t/core-ok"; } &
+    fi
+  fi
+  if [ "$mode" = all ] || [ "$mode" = android ]; then
+    if [ -n "$_RES_DEVICE_ADB" ]; then
+      (
+        if "$_RES_DEVICE_ADB" devices >"$t/adb" 2>/dev/null && grep -Fxq 'List of devices attached' "$t/adb"; then
+          awk -F'\t' 'NR>1 && NF==2{print $1 " (ADB) " $2}' "$t/adb" >"$t/3"
+        fi
+      ) &
+    fi
+  fi
   wait
-  DEVS=$(cat "$t/1" "$t/2" "$t/3" 2>/dev/null || true)
+  if [ "$mode" != android ]; then
+    if [ -f "$t/usb-ok" ] || [ -f "$t/core-ok" ]; then IOS_LINK='not seen'
+    elif [ -n "$_RES_DEVICE_IDEVICE_ID$_RES_DEVICE_PMD" ] || command -v xcrun >/dev/null; then IOS_LINK='iOS transport unreachable'
+    else IOS_LINK='iOS tools unavailable'; fi
+  fi
+  if [ -z "$_RES_DEVICE_ADB" ]; then ADB_LINK='adb unavailable'
+  elif [ -f "$t/3" ]; then ADB_LINK='not seen'
+  else ADB_LINK='adb server unreachable'; fi
+  DEVS=
+  [ ! -f "$t/usb-ok" ] || DEVS=$(cat "$t/1")
+  [ ! -f "$t/core-ok" ] || DEVS+=$'\n'$(cat "$t/2")
+  [ ! -f "$t/3" ] || DEVS+=$'\n'$(cat "$t/3")
   rm -rf "$t"
-  DEVS="${DEVS:-none}"
 }
 conn() {
-  [ "$1" = - ] && { echo -; return; }
-  probe
   local line state
-  line=$(printf '%s\n' "$DEVS" | grep -F -- "$1 (" | head -1 || true)
-  [ -n "$line" ] || { echo "not seen"; return; }
+  line=$(printf '%s\n' "$DEVS" | awk -v serial="$1" 'index(" " $0, " " serial " (") { print; exit }')
+  [ -n "$line" ] || { printf '%s\n' "$2"; return; }
   state=$(printf '%s\n' "$line" | sed -E 's/.*\((UDID|ADB|USBMUX)\) +//; s/  .*//')
   case "$state" in available*|device) echo connected ;; *) echo "${state:-not seen}" ;; esac
 }
@@ -1986,7 +2040,8 @@ def probe(args):
             except ProcessLookupError:
                 pass
             child.communicate()
-adb, adb_status = probe(['adb', 'devices', '-l'])
+adb_executable = os.environ.get('_RES_DEVICE_ADB')
+adb, adb_status = probe([adb_executable, 'devices', '-l']) if adb_executable else (None, None)
 processes, ps_status = probe(['ps', '-axo', 'pid=,comm='])
 if adb_status != 0:
     adb = None
@@ -4548,7 +4603,7 @@ pool_report() {
 }
 
 observe_resource() {
-  RES_STATUS_DEVS="$DEVS" "$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
+  RES_STATUS_DEVS="$DEVS" RES_STATUS_ADB="$ADB_LINK" RES_STATUS_IOS="$IOS_LINK" "$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
 import sys
 try:
     observation_main(*sys.argv[1:])
@@ -4583,6 +4638,7 @@ cmd_status() {
       pool_report status "$1"
       return $?
     fi
+    if [ "$REG_DEVICE" != - ] && [ "$REG_POLICY" != never ]; then load_device_tools; fi
     observe_resource status "$1" || return $?
     show_notes "$1"
     return 0
@@ -4685,18 +4741,39 @@ except (OSError, ValueError) as error:
       return 5
     fi
   fi
-  local profile_host=
+  local profile_host= profile_link probe_rc=0
   if [ "$dev" != - ] && [ -z "$OFFLINE" ] && [ "$(field "$id" by)" != "$BY" ]; then
-    profile_host=$("$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
+    profile_link=$("$RES_PYTHON" -B -c "$RES_OBSERVATION_SOURCE
 import sys
-print(device_profile_host(sys.argv[1]))
-" "$id") || return $?
+name, device = sys.argv[1:]
+print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) else 'android')
+" "$id" "$dev") || return $?
+    local platform
+    read -r profile_host platform <<<"$profile_link"
     if [ "$profile_host" = mini2 ]; then
-      link=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-host.mjs" "$id" "$dev") || link='not seen on mini2'
+      link=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-host.mjs" "$id" "$dev") || probe_rc=$?
+      case "$probe_rc" in
+        0) ;;
+        127) link='adb unavailable' ;;
+        4) [ "$link" = 'adb server unreachable' ] || link='unknown on mini2' ;;
+        *) link='not seen on mini2' ;;
+      esac
     else
-      probe quick; link=$(conn "$dev")
-      [ "$link" = connected ] || { DEVS=; probe; link=$(conn "$dev"); }
+      if [ "$platform" = android ]; then
+        probe android; link=$(conn "$dev" "$ADB_LINK")
+      else
+        probe quick; link=$(conn "$dev" "$IOS_LINK")
+        [ "$link" = connected ] || { probe ios; link=$(conn "$dev" "$IOS_LINK"); }
+      fi
     fi
+    case "$link" in
+      'adb unavailable')
+        echo "res: '$id': adb unavailable — set RES_ADB to an executable or install Android platform-tools; --offline holds it anyway" >&2; exit 4 ;;
+      *' unreachable')
+        echo "res: '$id': $link (sandboxed caller? use --sandbox danger-full-access); --offline holds it anyway" >&2; exit 4 ;;
+      'iOS tools unavailable')
+        echo "res: '$id': iOS tools unavailable — install libimobiledevice or Xcode; --offline holds it anyway" >&2; exit 4 ;;
+    esac
     [ "$link" = connected ] || { echo "res: '$id' is not connected ($link) — ask the user to plug in / unlock / trust it; --offline holds it anyway" >&2; exit 4; }
   fi
   local device_evidence=$'adb_device_lines\tunknown\ndevice_clients\tunknown'
@@ -4704,6 +4781,7 @@ print(device_profile_host(sys.argv[1]))
   if [ "$dev" != - ] && [ "$profile_host" != mini2 ] && [ ! -d "$LOCKS/$id.d" ]; then
     # Finish both bounded probes before creating a lease. A hung probe can
     # produce unknown evidence, but cannot strand half-published ownership.
+    load_device_tools
     device_evidence=$(device_clients 2>/dev/null) || device_probe_rc=$?
     case "$device_probe_rc" in
       0) ;;

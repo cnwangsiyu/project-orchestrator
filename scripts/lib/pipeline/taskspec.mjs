@@ -8,7 +8,7 @@ import { VERSION, array, object, idOK, modelSelector, modelId, unique, clone, fr
 export const CATEGORIES = Object.freeze(['lookup', 'extract', 'analysis', 'research', 'implement', 'implement-hard', 'ui-browser',
   'debug', 'review', 'review-high', 'design', 'docs', 'draft', 'build-run', 'browser', 'computer-use', 'claude-tools', 'science', 'image-gen', 'image-read', 'second-opinion']);
 const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'read-only', 'runs-tests', 'signing', 'fresh', 'json', 'verbose', 'table', 'no-redeem', 'dry',
-  'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-steering', 'needs-git-write']);
+  'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
   'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
   'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'needs-cli', 'context']);
@@ -113,9 +113,11 @@ export function createTaskSpec(input) {
   const needsCli = unique(list(f['needs-cli']));
   if (needsCli.some(cli => !/^[a-z][a-z0-9-]*$/.test(cli))) fail('INVALID_CLI', 'needs-cli takes comma-separated CLI names, e.g. lark,bytedcli.');
   const resRequested = f['needs-res'] === true;
+  const needsDevice = f['needs-device'] === true;
+  if (needsDevice && f.sandbox) fail('DEVICE_SANDBOX_CONFLICT', '--needs-device requires danger-full-access and cannot use an explicit bounded sandbox.');
   const writes = f['read-only'] ? false : (f.writes ?? input.writes ?? ['implement', 'implement-hard', 'debug', 'science', 'docs', 'draft', 'ui-browser', 'build-run', 'computer-use', 'claude-tools', 'image-gen'].includes(cat));
   const fullAccess = f.signing || (input.sandbox === 'danger-full-access' && !f['read-only']);
-  const sandbox = needsCli.length ? 'danger-full-access' : f.sandbox ??
+  const sandbox = needsDevice || needsCli.length ? 'danger-full-access' : f.sandbox ??
     (fullAccess ? 'danger-full-access'
       : resRequested ? (f['read-only'] || (!writes && !(f['runs-tests'] ?? input.runsTests)) ? 'read-only' : 'workspace-write')
       : input.sandbox ?? 'workspace-write');

@@ -4,6 +4,18 @@ Use [device profiles](device-profiles.json) for the last recorded OS, physical h
 
 ## Take a lease and check readiness
 
+Route workers that will lease or operate a physical or remote device with
+`route.mjs build-run --needs-device` (or the task's normal category). This
+selects `danger-full-access` so the worker can reach ADB, usbmuxd or the remote
+transport; it does not grant device approval or a lease. Use `--needs-res`
+without `--needs-device` for bounded resource queries and non-device holds.
+
+If `res status` or `res take` reports `adb unavailable`, check Android
+platform-tools or pin an executable with `RES_ADB`. `adb server unreachable`
+means the binary was found but could not list devices; check the caller's
+sandbox and the server. `not seen` means the transport listed devices without
+the registered serial or UDID.
+
 Use the project's guarded executor to verify continuous idle and affected project releases. Take the lease from its long-lived wrapper, with the holder PID and a deadline that leaves time for cleanup. Check the exit status before issuing actions. A toolkit command matches the active lease's holder, project, task, local host, PID and age. A hand-back receipt is separate from take admission.
 
 ```sh
