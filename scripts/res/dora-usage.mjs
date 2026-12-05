@@ -1,1 +1,1 @@
-export const doraUsage = 'res device dora-run dora-android --by HOLDER --project PROJECT --task TASK --serial SERIAL --model MODEL --sdk SDK --artifact APK --sha256 SHA256 --screenshot PNG --log LOG [--seconds 90..1800]';
+export const doraUsage = 'res device dora-run dora-android --by HOLDER --project PROJECT --task TASK --serial SERIAL --model MODEL --sdk SDK --artifact APK --sha256 SHA256 --screenshot PNG --log LOG [--seconds 90..1800] [--allow-confirmation-vendor BRAND]';

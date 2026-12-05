@@ -19,6 +19,7 @@ async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-'));
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
   const calls = [], fixtureReads = [], profileReads = [];
+  const manufacturer = Object.hasOwn(options, 'manufacturer') ? options.manufacturer : 'samsung';
   const deviceSdk = options.legacyInventory ? 32 : sdk;
   const owner = { id: 0, name: 'Private Owner', type: 'full.SYSTEM', flags: 'PRIMARY|ADMIN|INITIALIZED|FULL|SYSTEM' };
   const additional = {
@@ -43,7 +44,7 @@ async function scenario(options = {}) {
       case 'list':
         if (args[1] === 'public') {
           assert.deepEqual(args.slice(0, -2), ['--scope', 'public', '--os', 'android', '--device-type', 'physical', '--usage', 'idle', '--connect-state', 'online', '--country', 'CN']);
-          return listing(options.busy ? [] : [{ serial, model, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
+          return listing(options.busy ? [] : [{ serial, model, manufacturer, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
         }
         if (options.brokenReadback && generation && !calls.includes('connect')) return { devices: [], total: 1 };
         return listing(occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'test account' }] : []);
@@ -71,8 +72,13 @@ async function scenario(options = {}) {
     }
   };
   const startAdb = () => ({
-    async run(args) {
+    async run(args, _timeout, { packageReply = false } = {}) {
       const answer = message => Buffer.from(message);
+      const reply = ({ stdout = 'Success', stderr = '', code = 0, timeout = false } = {}) => {
+        assert(packageReply, 'package commands must request status and both streams');
+        if (timeout) throw Object.assign(Error('private ADB: timed out'), { code: 'TIMEOUT' });
+        return { code, output: answer(stdout), stderr: answer(stderr) };
+      };
       if (args[0] === 'devices') {
         const row = connected ? `${target} device product:model transport_id:${options.transportChanged && launchAttempted ? 2 : 1}\n` : '';
         return answer(`List of devices attached\n${row}${options.nonexclusive && !connected ? 'LOCALUSB device transport_id:99\n' : ''}`);
@@ -88,15 +94,10 @@ async function scenario(options = {}) {
       if (command[0] === 'install') {
         assert.deepEqual(command, ['install', '--user', '0', '/task/fixture.apk']);
         add('install');
-        if (options.installReply) {
-          installed = !options.absentAfterInstall;
-          if (options.installReply === 'timeout') throw Error('private ADB: timed out');
-          return answer('Failure');
-        }
-        installed = true;
+        installed = !options.absentAfterInstall;
         if (options.profileAfterInstall) profileInstalled = true;
         if (options.expired) clock = now + 181000;
-        return answer('Success');
+        return reply(options.installReply);
       }
       if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return png; }
       if (command[0] === 'logcat') {
@@ -126,10 +127,10 @@ async function scenario(options = {}) {
       }
       if (shell === `pm uninstall --user 0 ${bundle}`) {
         add('uninstall');
-        if (options.uninstallFails) return answer('Failure');
+        if (options.uninstallFails) return reply({ stdout: '', stderr: 'Failure [DELETE_FAILED_INTERNAL_ERROR: PRIVATE_DEVICE_DETAIL]', code: 1 });
         if (!options.uninstallRetained) installed = false;
         if (options.profileAfterUninstall) profileInstalled = true;
-        return answer('Success');
+        return reply(options.uninstallReply);
       }
       if (shell === `pm path --user 0 ${bundle}`) return answer('package:/data/app/~~hash/test-hash/base.apk');
       if (shell === 'sha256sum /data/app/~~hash/test-hash/base.apk') {
@@ -155,13 +156,13 @@ async function scenario(options = {}) {
   });
   try {
     const result = await runDoraLease({ profile, serial, model, sdk: deviceSdk, seconds: 180,
-      fixture: { ...profile.fixture, sha256: fingerprint, artifact: '/task/fixture.apk' }, screenshot, log }, {
+      fixture: { ...profile.fixture, sha256: fingerprint, artifact: '/task/fixture.apk' }, screenshot, log, allowedVendor: options.allowedVendor }, {
       call, startAdb, now: () => clock,
       assertRunning: () => { if (options.interrupted && launchAttempted) throw Error('signal'); },
       guard: async () => { if (options.otherOwner) throw Error('owned by someone else'); },
     });
-    for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account']) {
-      assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers');
+    for (const unavailable of [serial, target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account', 'PRIVATE_DEVICE_DETAIL']) {
+      assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers or raw replies');
     }
     return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -175,6 +176,28 @@ assert.deepEqual(ok.result.activityMs, { total: 67, wait: 73 });
 assert(ok.hasScreenshot);
 assert.equal(ok.log, `${marker}\n`);
 assert(!Object.hasOwn(profiles, 'dora-android'));
+assert.deepEqual(ok.result.outcomes, { install: 'SUCCESS_LINE', cleanup: 'ABSENCE_VERIFIED' });
+
+for (const manufacturer of ['Google', 'motorola', 'Sony', 'Samsung Electronics']) {
+  assert.equal((await scenario({ manufacturer })).result.status, 'PASS', manufacturer);
+}
+for (const manufacturer of ['OPPO Electronics', 'OnePlus', 'realme', 'vivo', 'iQOO', 'Xiaomi', 'Redmi', 'Honor', 'Huawei', null, 'unknown']) {
+  const { result, calls } = await scenario({ manufacturer });
+  assert.equal(result.status, 'FAILED', manufacturer);
+  assert.deepEqual(result.outcomes, { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' });
+  assert.deepEqual(calls, [], manufacturer);
+}
+for (const manufacturer of ['OPPO', 'OnePlus / OPPO', 'Samsung']) {
+  const { result, calls } = await scenario({ manufacturer, allowedVendor: 'oneplus' });
+  assert.equal(result.status, 'FAILED', manufacturer);
+  assert.deepEqual(calls, [], manufacturer);
+}
+assert.equal((await scenario({ manufacturer: 'OnePlus', allowedVendor: 'oneplus' })).result.status, 'PASS');
+const prompted = await scenario({ manufacturer: 'OnePlus', allowedVendor: 'oneplus', installReply: { timeout: true }, absentAfterInstall: true });
+assert.equal(prompted.result.status, 'UNVERIFIED');
+assert.deepEqual(prompted.result.outcomes, { install: 'CONFIRM_PENDING_SUSPECTED', cleanup: 'NOT_PRESENT_BEFORE_UNINSTALL' });
+assert(!prompted.calls.some(step => ['launch', 'uninstall'].includes(step)));
+assert.equal(prompted.result.cleanup.release, 'generation absent');
 
 for (const [option, unwanted, expectedStatus, fixtureState] of [
   ['busy', ['occupy', 'release'], 'FAILED', 'unchanged'],
@@ -206,7 +229,10 @@ for (const [option, unwanted, expectedStatus, fixtureState] of [
   assert(unwanted.every(step => !calls.includes(step)), `${option}: unsafe step ${calls}`);
   if (calls.includes('connect')) assert(calls.indexOf('close') > calls.indexOf('disconnect'), option);
   if (calls.includes('close') && calls.includes('release')) assert(calls.indexOf('release') > calls.indexOf('close'), option);
-  if (option === 'uninstallFails') assert.equal(calls.filter(call => call === 'uninstall').length, 1);
+  if (option === 'uninstallFails') {
+    assert.equal(calls.filter(call => call === 'uninstall').length, 1);
+    assert.equal(result.outcomes.cleanup, 'FAILURE_CODE:DELETE_FAILED_INTERNAL_ERROR');
+  }
   if (option === 'otherPid') assert.equal(log, false);
   if (option === 'failedRelease') assert.equal(result.cleanup.release, 'UNVERIFIED');
   if (calls.includes('endpoint')) assert.equal(result.cleanup.registration, 'deregistered', option);
@@ -253,15 +279,38 @@ for (const [options, status, fixtureState, steps, profileReads] of [
   assert.deepEqual(run.calls.filter(step => ['install', 'launch', 'uninstall'].includes(step)), steps);
 }
 
-for (const installReply of ['timeout', 'non-success']) {
-  for (const [options, reads, uninstalls, status] of [
-    [{}, ['absent', 'present', 'hash', 'absent'], 1, 'FAILED'],
-    [{ absentAfterInstall: true }, ['absent', 'absent'], 0, 'UNVERIFIED'],
-    [{ installReadbackMismatch: true }, ['absent', 'present', 'hash'], 0, 'UNVERIFIED'],
-    [{ uninstallRetained: true }, ['absent', 'present', 'hash', 'present'], 1, 'UNVERIFIED'],
+const streamedInstall = { stdout: 'Performing Streamed Install\r\nSuccess\r\n\r\n' };
+const streamed = await scenario({ installReply: streamedInstall, user: 'managed' });
+assert.equal(streamed.result.status, 'PASS');
+assert.deepEqual(streamed.calls, ok.calls);
+assert.deepEqual(streamed.fixtureReads, ['absent', 'present', 'hash', 'hash', 'present', 'hash', 'absent']);
+assert.deepEqual(streamed.profileReads, ['known:false', 'installed:false', 'known:false']);
+const wrongHash = await scenario({ installReply: streamedInstall, installReadbackMismatch: true });
+assert.equal(wrongHash.result.status, 'UNVERIFIED');
+assert.deepEqual(wrongHash.result.outcomes, { install: 'SUCCESS_LINE', cleanup: 'APK_UNVERIFIED' });
+assert(!wrongHash.calls.some(step => ['launch', 'uninstall'].includes(step)));
+
+for (const [installReply, install] of [
+  [{ timeout: true }, 'TIMEOUT'],
+  [{ stdout: 'Failure\nSuccess' }, 'FAILURE_REPLY'],
+  [{ stdout: 'INSTALL_FAILED_PRIVATE_DEVICE_DETAIL\nSuccess' }, 'FAILURE_REPLY'],
+  [{ stdout: '', stderr: 'adb: failed to install: Failure [INSTALL_FAILED_USER_RESTRICTED: PRIVATE_DEVICE_DETAIL]', code: 1 }, 'FAILURE_CODE:INSTALL_FAILED_USER_RESTRICTED'],
+  [{ stderr: 'Failure [INSTALL_FAILED_INVALID_APK: PRIVATE_DEVICE_DETAIL]' }, 'FAILURE_CODE:INSTALL_FAILED_INVALID_APK'],
+  [{ stdout: 'Success\nPRIVATE_DEVICE_DETAIL' }, 'UNRECOGNIZED_REPLY'],
+  [{ stdout: 'Not Success' }, 'UNRECOGNIZED_REPLY'],
+  [{ stdout: ' Success ' }, 'UNRECOGNIZED_REPLY'],
+  [{ code: 1 }, 'COMMAND_FAILED'],
+]) {
+  for (const [options, reads, uninstalls, status, cleanup] of [
+    [{}, ['absent', 'present', 'hash', 'absent'], 1, 'FAILED', 'ABSENCE_VERIFIED'],
+    [{ absentAfterInstall: true }, ['absent', 'absent'], 0, 'UNVERIFIED', 'NOT_PRESENT_BEFORE_UNINSTALL'],
+    [{ installReadbackMismatch: true }, ['absent', 'present', 'hash'], 0, 'UNVERIFIED', 'APK_UNVERIFIED'],
+    [{ uninstallRetained: true }, ['absent', 'present', 'hash', 'present'], 1, 'UNVERIFIED', 'ABSENCE_UNVERIFIED'],
+    [{ uninstallReply: { timeout: true }, uninstallRetained: true }, ['absent', 'present', 'hash'], 1, 'UNVERIFIED', 'TIMEOUT'],
   ]) {
     const { result, calls, fixtureReads, hasScreenshot, log } = await scenario({ installReply, ...options });
     assert.equal(result.status, status);
+    assert.deepEqual(result.outcomes, { install, cleanup });
     assert.equal(result.cleanup.fixture, status === 'FAILED' ? 'absent' : 'UNVERIFIED');
     assert.deepEqual(fixtureReads, reads);
     assert.deepEqual(calls.filter(step => step === 'uninstall'), Array(uninstalls).fill('uninstall'));
@@ -304,7 +353,7 @@ esac
     const args = ['--by', 'fixture', '--project', 'fixture', '--task', 'fixture', '--serial', serial, '--model', model,
       '--sdk', String(sdk), '--artifact', artifact, '--sha256', sha256, '--screenshot', path.join(root, 'dora.png'), '--log', path.join(root, 'dora.log')];
     let lockCalls = 0;
-    const run = (expireWhileWaiting = false) => doraCli(args, { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
+    const run = (expireWhileWaiting = false, extra = []) => doraCli([...args, ...extra], { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
       assert.equal(kind, profile.kind);
       lockCalls++;
       const realNow = Date.now;
@@ -317,6 +366,8 @@ esac
     write('registry.json', { entries: [entry] });
     write('identities.json', { identities: [identity] });
     assert.equal(await run(), 'preflight passed');
+    assert.equal(await run(false, ['--allow-confirmation-vendor', 'OnePlus']), 'preflight passed');
+    await assert.rejects(run(false, ['--allow-confirmation-vendor', 'all']), /dora-run/);
     await assert.rejects(run(true), /registration expired/);
     for (const fields of [{ enabled: false }, { expires_at: '2000-01-01T00:00:00Z' }, { expires_at: 'not a date' }, { expires_at: undefined }]) {
       write('registry.json', { entries: [{ ...entry, ...fields }] });
@@ -335,7 +386,7 @@ esac
       write('identities.json', { identities });
       await assert.rejects(run(), /signing identity is missing or ambiguous/);
     }
-    assert.equal(lockCalls, 2);
+    assert.equal(lockCalls, 3);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 

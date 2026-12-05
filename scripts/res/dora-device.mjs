@@ -23,29 +23,31 @@ class DoraError extends Error {}
 const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-function command(exe, args, label, { env, timeout = 15_000 } = {}) {
+function command(exe, args, label, { env, timeout = 15_000, captureStderr = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    const chunks = [];
+    const stdout = [], stderr = [];
     let size = 0, failure;
-    const stop = message => {
-      failure ??= new DoraError(message);
+    const stop = (message, code) => {
+      failure ??= Object.assign(new DoraError(message), { code });
       if (child.pid && child.exitCode === null && !child.signalCode) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already gone. */ }
       }
     };
-    const timer = setTimeout(() => stop(`${label}: timed out`), timeout);
-    child.stderr.resume();
-    child.stdout.on('data', chunk => {
+    const timer = setTimeout(() => stop(`${label}: timed out`, 'TIMEOUT'), timeout);
+    const collect = chunks => chunk => {
       size += chunk.length;
       if (size > 24 * 1024 * 1024) stop(`${label}: output limit`);
       else chunks.push(chunk);
-    });
+    };
+    child.stdout.on('data', collect(stdout));
+    if (captureStderr) child.stderr.on('data', collect(stderr));
+    else child.stderr.resume();
     child.on('error', error => stop(`${label}: ${error.code === 'ENOENT' ? 'tool missing' : 'failed to start'}`));
     child.on('close', code => {
       clearTimeout(timer);
       if (failure) reject(failure);
-      else resolve({ code, output: Buffer.concat(chunks) });
+      else resolve({ code, output: Buffer.concat(stdout), ...(captureStderr && { stderr: Buffer.concat(stderr) }) });
     });
   });
 }
@@ -100,10 +102,13 @@ export function privateAdb() {
     });
   });
   return {
-    async run(args, timeout) {
+    async run(args, timeout, { packageReply = false } = {}) {
       await ready;
       need(!dead, 'private ADB supervisor exited');
-      return checked('adb', ['-H', '127.0.0.1', '-P', String(port), ...args], 'private ADB', { env, timeout });
+      const argv = ['-H', '127.0.0.1', '-P', String(port), ...args];
+      return packageReply
+        ? command('adb', argv, 'private ADB', { env, timeout, captureStderr: true })
+        : checked('adb', argv, 'private ADB', { env, timeout });
     },
     async close() {
       child.stdin.end();
@@ -215,17 +220,56 @@ function fixtureInstallStates(output, bundle) {
   return states;
 }
 
-export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log }, {
+const confirmationVendors = ['oppo', 'oneplus', 'realme', 'vivo', 'iqoo', 'xiaomi', 'redmi', 'honor', 'huawei'];
+
+function checkCandidateVendor(manufacturer, allowedVendor) {
+  const label = typeof manufacturer === 'string' ? manufacturer.trim().toLowerCase() : '';
+  need(/^[a-z0-9][a-z0-9 ._&()/-]{0,79}$/.test(label) && !['unknown', 'n/a', 'generic'].includes(label),
+    'Dora candidate manufacturer is unverified');
+  const names = label.match(/[a-z0-9]+/g);
+  const matches = confirmationVendors.filter(vendor => names.includes(vendor));
+  need(allowedVendor ? matches.length === 1 && matches[0] === allowedVendor : matches.length === 0,
+    'Dora candidate manufacturer requires matching explicit approval for install confirmation');
+  return matches.length > 0;
+}
+
+const knownPackageFailures = new Set([
+  'INSTALL_FAILED_ABORTED', 'INSTALL_FAILED_ALREADY_EXISTS', 'INSTALL_FAILED_DEPRECATED_SDK_VERSION',
+  'INSTALL_FAILED_INSUFFICIENT_STORAGE', 'INSTALL_FAILED_INTERNAL_ERROR', 'INSTALL_FAILED_INVALID_APK',
+  'INSTALL_FAILED_OLDER_SDK', 'INSTALL_FAILED_UPDATE_INCOMPATIBLE', 'INSTALL_FAILED_USER_RESTRICTED',
+  'INSTALL_FAILED_VERIFICATION_FAILURE', 'INSTALL_FAILED_VERIFICATION_TIMEOUT', 'INSTALL_FAILED_VERSION_DOWNGRADE',
+  'DELETE_FAILED_INTERNAL_ERROR', 'DELETE_FAILED_OWNER_BLOCKED', 'DELETE_FAILED_USER_RESTRICTED',
+]);
+
+function packageOutcome({ code, output, stderr }, install) {
+  // ADB can write the package manager's failure to stderr. Never serialize either stream.
+  const failure = /\b(?:Failure\b|(?:INSTALL|DELETE)_FAILED(?:\b|_))/i;
+  const stdout = output.toString().split(/\r?\n/).filter(line => line.trim());
+  const failures = [...stdout, ...stderr.toString().split(/\r?\n/)].filter(line => failure.test(line));
+  if (failures.length) {
+    for (const line of failures) {
+      for (const [name] of line.matchAll(/\b(?:INSTALL|DELETE)_FAILED_[A-Z0-9_]+\b/g)) {
+        if (knownPackageFailures.has(name)) return `FAILURE_CODE:${name}`;
+      }
+    }
+    return 'FAILURE_REPLY';
+  }
+  if (code !== 0) return 'COMMAND_FAILED';
+  return (install ? stdout.at(-1) === 'Success' : text(output) === 'Success') ? 'SUCCESS_LINE' : 'UNRECOGNIZED_REPLY';
+}
+
+export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, {
   call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard,
 } = {}) {
-  const receipt = { status: 'FAILED', kind: profile.kind, timingsMs: {}, cleanup: {} };
-  const { timingsMs, cleanup } = receipt;
+  const receipt = { status: 'FAILED', kind: profile.kind, timingsMs: {}, cleanup: {},
+    outcomes: { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' } };
+  const { timingsMs, cleanup, outcomes } = receipt;
   const timed = async (name, fn) => {
     const start = performance.now();
     try { return await fn(); } finally { timingsMs[name] = Math.round(performance.now() - start); }
   };
   let issued = false, sessionId, registered, adb, target, transport, installIssued = false, removed = false;
-  let deadline, removeAttempted = false, cleaningUp = false;
+  let deadline, suspectConfirmation = false, removeAttempted = false, cleaningUp = false;
   const { bundle, activity, sha256 } = fixture;
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const owned = async (device) => {
@@ -254,12 +298,20 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       && (!transport || selector === transport), 'private ADB transport is missing, changed or not exclusive');
     transport = selector;
   };
-  const device = async (args, timeout = 8000, onDispatch) => {
+  const device = async (args, timeout = 8000, { onDispatch, packageReply = false } = {}) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     need(transport, 'private ADB transport was not verified');
     onDispatch?.();
-    return adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000));
+    return adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
+  };
+  const packageCommand = async (args, timeout, onDispatch, installing) => {
+    try { return packageOutcome(await device(args, timeout, { onDispatch, packageReply: true }), installing); }
+    catch (error) {
+      if (error.code === 'TIMEOUT') return installing && suspectConfirmation ? 'CONFIRM_PENDING_SUSPECTED' : 'TIMEOUT';
+      if (error instanceof DoraError) return 'COMMAND_UNVERIFIED';
+      throw error;
+    }
   };
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
   let lastUserInventory;
@@ -310,22 +362,31 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need(inFront === true && focus.mCurrentFocus?.packageName === bundle, 'Dora fixture foreground unverified');
   };
   const uninstall = async (cleaning = false) => {
+    outcomes.cleanup = 'PRECHECK_UNVERIFIED';
     need(registered?.kind === 'dora-android' && installIssued && !removed && !removeAttempted, 'uninstall requires an install issued by this Dora lease');
     await gate(cleaning);
     await verifyTransport();
     await guard();
     await checkedUsers();
-    need(await present(0), 'fixture is absent from user 0 before uninstall');
+    if (!await present(0)) {
+      outcomes.cleanup = 'NOT_PRESENT_BEFORE_UNINSTALL';
+      throw new DoraError('fixture is absent from user 0 before uninstall');
+    }
     // An install failure can still have committed the APK; require proof on the phone.
+    outcomes.cleanup = 'APK_UNVERIFIED';
     await verifyApk();
+    outcomes.cleanup = 'PRECHECK_UNVERIFIED';
     await gate(cleaning);
     await verifyTransport();
-    removeAttempted = true;
-    need(await shell('pm', 'uninstall', '--user', '0', bundle) === 'Success', 'fixture uninstall did not return Success');
+    const cmd = ['pm', 'uninstall', '--user', '0', bundle].map(shellQuote).join(' ');
+    outcomes.cleanup = await packageCommand(['shell', cmd], 8000, () => { removeAttempted = true; }, false);
+    need(outcomes.cleanup === 'SUCCESS_LINE', 'fixture uninstall did not return Success');
     // -u includes uninstalled-for-user rows. A newly installed, user-0-only
     // test package must disappear completely, not leave a data-retained entry.
+    outcomes.cleanup = 'ABSENCE_UNVERIFIED';
     need(await absentForAll(), 'fixture absence after uninstall is unverified');
     removed = true;
+    outcomes.cleanup = 'ABSENCE_VERIFIED';
   };
 
   try {
@@ -335,6 +396,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       const rows = listing.devices?.filter(row => row.serial === serial) ?? [];
       need(rows.length === 1 && rows[0].type === 1 && rows[0].os === 1 && rows[0].sessionUsage === 1
         && rows[0].country === profile.country && rows[0].model === model && rows[0].sdk === sdk, 'selected device is not a matching idle public Dora Android');
+      suspectConfirmation = checkCandidateVendor(rows[0].manufacturer, allowedVendor);
       const current = await get();
       need(current.online && current.session.usage === 1 && !(await findOccupied(call, serial)), 'selected Dora phone is not idle');
     });
@@ -374,8 +436,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       need(await absentForAll(), 'fixture was already present; no update or uninstall allowed');
       await gate();
       await verifyTransport();
-      const result = await device(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; });
-      need(text(result) === 'Success', 'ADB install did not return Success');
+      const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; }, true);
+      if (installIssued) outcomes.install = outcome;
+      need(outcome === 'SUCCESS_LINE', 'ADB install did not return Success');
       await installedOnlyForUser0();
       await verifyApk();
     });
@@ -538,14 +601,16 @@ export async function doraCli(args, { profile, root, lock }) {
   const required = ['by', 'project', 'task', 'serial', 'model', 'sdk', 'artifact', 'sha256', 'screenshot', 'log'];
   for (let i = 0; i < args.length; i += 2) {
     const arg = args[i], name = arg.slice(2), value = args[i + 1];
-    need(arg.startsWith('--') && [...required, 'seconds'].includes(name) && !values.has(name)
+    need(arg.startsWith('--') && [...required, 'seconds', 'allow-confirmation-vendor'].includes(name) && !values.has(name)
       && value && !/[\r\n\0]/.test(value), doraUsage);
     values.set(name, value);
   }
   need(required.every(key => values.has(key)), doraUsage);
   const { by, project, task, serial, model, artifact, sha256, screenshot, log } = Object.fromEntries(values);
   const sdk = Number(values.get('sdk')), seconds = Number(values.get('seconds') ?? profile.maxLeaseSec);
+  const allowedVendor = values.get('allow-confirmation-vendor')?.toLowerCase();
   need([by, project, task].every(value => idPattern.test(value)) && serialPattern.test(serial)
+    && (allowedVendor === undefined || confirmationVendors.includes(allowedVendor))
     && /^[A-Za-z0-9._-]{2,40}$/.test(model) && Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99
     && Number.isInteger(seconds) && seconds >= 90 && seconds <= profile.maxLeaseSec
     && shaPattern.test(sha256) && [artifact, screenshot, log].every(file => path.isAbsolute(file) && path.normalize(file) === file)
@@ -573,7 +638,7 @@ export async function doraCli(args, { profile, root, lock }) {
     return await lock('dora-android', assertActive, async () => {
       await guard();
       assertActive();
-      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log }, { assertRunning: assertActive, guard });
+      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, { assertRunning: assertActive, guard });
     });
   } catch (error) {
     throw new DoraError(safeMessage(error));
