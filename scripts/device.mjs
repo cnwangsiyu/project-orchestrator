@@ -43,7 +43,7 @@ const options = {
 };
 const androidAccountOnly = new Set(['open-url', 'dumpsys', 'keyevent', 'dismiss-debug-dialog']);
 const androidCardActions = new Set([...androidAccountOnly, 'logs', 'launch', 'screenshot', 'terminate']);
-const androidKeys = new Set(['HOME', 'POWER']);
+const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
 
@@ -425,7 +425,7 @@ function controller(id, profile, context, lease, checkLease, native) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
     if (action === 'keyevent' && !androidKeys.has(opts.key)) {
-      fail('PROTECTED_APP', 'keyevent requires HOME or POWER explicitly listed on the approval card');
+      fail('PROTECTED_APP', 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card');
     }
     const approval = await readCardApproval(path.join(root, 'board'), {
       cardId, project: context.project, device: id, bundle: opts.bundle,
@@ -607,7 +607,8 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
       const installedSha256 = device.ios ? identity && cache.get(bundle, identity)?.sha256 : !app.split && app.sha256;
-      approval.check({ installedSha256, allowInstalledRestore: action === 'terminate' });
+      const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys'].includes(action);
+      approval.check({ installedSha256, allowInstalledRestore });
     }
     if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return app;
@@ -1240,8 +1241,12 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
       const app = await owned(opts, 'keyevent');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
-      if (opts.key === 'HOME' && await device.foreground(opts.bundle) !== true) {
-        fail('FOREGROUND_MISMATCH', 'HOME requires the approved app in the foreground');
+      if (opts.key === 'BACK') {
+        const issue = androidScreenIssue(await readAndroidScreen());
+        if (issue) throw issue;
+      }
+      if (opts.key !== 'POWER' && await device.foreground(opts.bundle, { wait: opts.key === 'HOME' }) !== true) {
+        fail('FOREGROUND_MISMATCH', `${opts.key} requires the approved app in the foreground`);
       }
       if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
         fail('KEYEVENT_UNVERIFIED', 'POWER requires the screen to be on before locking');
@@ -1250,6 +1255,11 @@ function controller(id, profile, context, lease, checkLease, native) {
       if (opts.key === 'HOME') {
         const foreground = await device.foreground(opts.bundle, { expected: false });
         if (foreground !== false) fail('KEYEVENT_UNVERIFIED', 'HOME outcome could not be verified', { key: opts.key, observed: foreground });
+        return { key: opts.key, foreground };
+      }
+      if (opts.key === 'BACK') {
+        const foreground = await device.foreground(opts.bundle, { wait: false });
+        if (foreground === UNKNOWN) fail('KEYEVENT_UNVERIFIED', 'BACK foreground could not be read back', { key: opts.key });
         return { key: opts.key, foreground };
       }
       let observed;

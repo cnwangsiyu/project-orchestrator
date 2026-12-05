@@ -38,7 +38,22 @@ try {
   assert.match(card.refusal({ restoreSha256: alpha }), /SHA-256 is not approved/);
   assert.match(card.refusal({ installedSha256: original }), /SHA-256 is not approved/);
   assert.equal(card.refusal({ installedSha256: original, allowInstalledRestore: true }), null);
+  assert.match(card.refusal({ installedSha256: beta, allowInstalledRestore: true }), /SHA-256 is not approved/);
   assert.match((await read({ project: 'other' })).error, /lease project/);
+
+  const back = { deviceTestKeys: ['BACK'] };
+  assert.match(card.refusal({ key: 'BACK' }), /explicitly listed/);
+  await save({ ...asked, ...back }, answered);
+  assert.equal((await read()).refusal({ key: 'BACK', installedSha256: alpha }), null);
+  await save(asked, { ...answered, ...back });
+  assert.equal((await read()).refusal({ key: 'BACK', installedSha256: alpha }), null);
+  await save(asked, answered, { ...scope, ...back, by: 'peer-session' });
+  assert.equal((await read()).refusal({ key: 'BACK', installedSha256: beta }), scopeChange);
+  await save(asked, answered, { ...scope, ...back, by: rulesOwner });
+  assert.equal((await read()).refusal({ key: 'BACK', installedSha256: beta }), null);
+  assert.match((await read()).refusal({ key: 'ENTER' }), /explicitly listed/);
+  await save({ ...asked, deviceTestKeys: ['ENTER'] }, answered);
+  assert.match((await read()).error, /invalid device test scope/);
 
   const peer = { ...scope, by: 'peer-session' };
   await save(asked, answered, peer, { ...scope, by: rulesOwner, event: 'scope-confirmed' });

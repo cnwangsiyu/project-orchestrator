@@ -15,7 +15,7 @@ function scopeFields(row) {
     ['devices', ['devices'], value => Array.isArray(value) && value.length && value.every(matches(idPattern))],
     ['bundle', ['deviceTestPackage'], matches(bundlePattern)],
     ['urls', ['deviceTestReadOnlyUrl'], value => list(value).every(textLine)],
-    ['keys', ['deviceTestKeys'], value => Array.isArray(value) && value.every(key => key === 'HOME' || key === 'POWER')],
+    ['keys', ['deviceTestKeys'], value => Array.isArray(value) && value.every(key => ['HOME', 'POWER', 'BACK'].includes(key))],
     ['testShas', ['testArtifactSha256', 'testApkSha256'], value => list(value).every(matches(shaPattern))],
     ['restoreShas', ['restoreArtifactSha256', 'restoreApkSha256'], value => list(value).every(matches(shaPattern))],
   ]) {
@@ -78,7 +78,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
         && matchesShas(scope, requiresInstalledSha || isPinned(scope)))) return scopeChange;
       if (!targets.length) return 'approval card must identify the exact device and package';
       if (!withUrl.length) return 'URL must match the read-only navigation URL recorded on the approval card';
-      if (!withKey.length) return 'keyevent requires HOME or POWER explicitly listed on the approval card';
+      if (!withKey.length) return 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card';
       return 'artifact SHA-256 is not approved or could not be verified for this device and package';
     },
   };

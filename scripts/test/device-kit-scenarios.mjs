@@ -336,9 +336,9 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
     if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');
     out(packageDump());
-  } else if (words[0] === 'input' && words[1] === 'keyevent' && /KEYCODE_(?:HOME|POWER)/.test(words[2])) {
-    if (words[2] === 'KEYCODE_HOME') s.background = true;
-    else { s.awake = false; s.locked = true; }
+  } else if (words[0] === 'input' && words[1] === 'keyevent' && /^KEYCODE_(?:HOME|POWER|BACK)$/.test(words[2])) {
+    if (words[2] === 'KEYCODE_HOME' || words[2] === 'KEYCODE_BACK' && s.backLeavesApp) s.background = true;
+    if (words[2] === 'KEYCODE_POWER') { s.awake = false; s.locked = true; }
     save();
   } else if (words[0] === 'input' && words[1] === 'tap') {
     if (words.length === 4 && words[2] === '100' && words[3] === '250' && s.dialog !== 'confirm-pending') {
@@ -1030,7 +1030,7 @@ else if (tool === 'xcrun') {
   const accountCard = 'C-fixture-android';
   const androidScopes = { deviceTestPackage: env.FIXTURE_BUNDLE, devices: ['s21'],
     deviceTestReadOnlyUrl: [readOnlyUrl, 'fixture://view/second-page?a=1&b=2'],
-    deviceTestKeys: ['HOME', 'POWER'] };
+    deviceTestKeys: ['HOME', 'POWER', 'BACK'] };
   addCard(accountCard, androidScopes);
   const androidInstallCard = 'C-fixture-android-install';
   addCard(androidInstallCard, androidScopes, { testApkSha256: digest() });
@@ -1076,7 +1076,8 @@ else if (tool === 'xcrun') {
   blocked('PROTECTED_APP', 'launch', 's21', ...androidApproved, '--arg', 'fixture');
   blocked('PROTECTED_APP', 'terminate', 's21', ...androidAccount);
   blocked('USAGE', 'dumpsys', 's21', ...androidApproved, '--service', 'settings', '--out', androidEvidence('bad-service'));
-  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidApproved, '--key', 'BACK');
+  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidApproved, '--key', 'ENTER');
+  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'BACK');
   blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'POWER');
   blocked('PROTECTED_APP', 'logs', 's21', ...androidAccount, '--out', androidEvidence('unapproved-log'));
   blocked('USAGE', 'logs', 's21', ...androidApproved, '--tag', '*:V', '--out', androidEvidence('bad-tag'));
@@ -1189,6 +1190,16 @@ else if (tool === 'xcrun') {
   assert.ok(Date.parse(runReceipt.executedAt) <= calls().findLast(row => row.tool === 'adb'
     && row.args.at(-1).includes("'android.intent.action.VIEW'")).at);
   console.log(`device-kit audio timing: cold=${Math.round(cold)}ms warm=${Math.round(warm)}ms (fixture pull delay=500ms)`);
+  update({ awake: true, locked: false });
+  const pinnedAndroid = [...androidAccount, ...approval(androidInstallCard)];
+  const beforeBack = calls().length;
+  assert.equal(pass('keyevent', 's21', ...pinnedAndroid, '--key', 'BACK').foreground, true);
+  update({ backLeavesApp: true });
+  assert.equal(pass('keyevent', 's21', ...pinnedAndroid, '--key', 'BACK').foreground, false);
+  blocked('FOREGROUND_MISMATCH', 'keyevent', 's21', ...pinnedAndroid, '--key', 'BACK');
+  assert.equal(calls().slice(beforeBack).filter(row => row.tool === 'adb'
+    && row.args.at(-1) === "'input' 'keyevent' 'KEYCODE_BACK'").length, 2);
+  update({ backLeavesApp: false, background: false });
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'HOME').foreground, false);
   update({ awake: true, locked: false });
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'POWER').screen, 'off-or-dozing');
@@ -1251,7 +1262,8 @@ else if (tool === 'xcrun') {
   const selfCard = 'C-self-replacement', wrongShaCard = 'C-other-replacement';
   const replacementScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, restoreApkSha256: digest() };
   addCard(wrongShaCard, { ...replacementScope, testApkSha256: digest() });
-  appendCards(card(selfCard, 'asked', project, { ...replacementScope, testApkSha256: androidLoanSHA }));
+  appendCards(card(selfCard, 'asked', project, { ...replacementScope, testApkSha256: androidLoanSHA,
+    deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['BACK'] }));
   const selfName = ['--bundle', env.FIXTURE_BUNDLE, '--name', androidSwapName];
   const prepareSelf = (version, ...flags) => spawnSync(res, ['device-app', 'claim', '--device', 's21', ...context,
     ...selfName, '--version', version, '--prepare-replacement', androidLoanSHA, ...flags],
@@ -1315,6 +1327,21 @@ else if (tool === 'xcrun') {
   assert.deepEqual(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
     .filter(line => line.includes(`approved-card=${selfCard} `))
     .map(line => line.match(/action=(\S+).*replacement=(\S+)/)?.slice(1)), [['install', 'replace'], ['install', 'restore']]);
+
+  const restoredApproved = [...musically, ...approval(selfCard)];
+  update({ awake: true, locked: false, androidAPK: 'version-two|TikTok', androidUpdate: '2026-12-03 10:07:08' });
+  const beforeWrongSha = calls().length;
+  assert.match(blocked('PROTECTED_APP', 'launch', 's21', ...restoredApproved).stderr, /SHA-256 is not approved/);
+  assert.ok(!calls().slice(beforeWrongSha).some(row => row.tool === 'adb' && row.args.at(-1).includes("'am' 'start'")));
+  update({ androidAPK: 'version-two', androidUpdate: '2026-12-03 10:07:09' });
+  assert.equal(pass('launch', 's21', ...restoredApproved).foreground, true);
+  assert.equal(pass('dumpsys', 's21', ...restoredApproved, '--service', 'package', '--out', androidEvidence('restored-package')).service, 'package');
+  const beforeRestoreNavigation = calls().length;
+  assert.match(blocked('PROTECTED_APP', 'open-url', 's21', ...restoredApproved, '--url', readOnlyUrl).stderr, /SHA-256 is not approved/);
+  assert.match(blocked('PROTECTED_APP', 'keyevent', 's21', ...restoredApproved, '--key', 'BACK').stderr, /SHA-256 is not approved/);
+  assert.ok(!calls().slice(beforeRestoreNavigation).some(row => row.tool === 'adb'
+    && /'am' 'start'|'input' 'keyevent'/.test(row.args.at(-1))));
+  assert.equal(pass('terminate', 's21', ...restoredApproved).stopped, true);
 
   const originalClaim = selfClaim();
   const preparePending = () => {
