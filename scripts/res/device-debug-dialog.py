@@ -177,12 +177,163 @@ def permission_message(root, package):
     return None
 
 
+def account_like(value):
+    return bool(re.search(r'[@＠][\w.-]+|(?<!\w)\+?\d(?:[\s().-]*\d){6,}', value))
+
+
+def editable(node):
+    return node.get('editable') == 'true' or node.get('class', '').endswith(('EditText', 'AutoCompleteTextView'))
+
+
+def private_field(node):
+    resource = node.get('resource-id', '').rsplit('/', 1)[-1]
+    return node.get('password') != 'false' or bool(re.search(
+        r'user[_-]?name|account|handle|email|phone|pass(?:word|code)|sign[_-]?in|login|otp', resource, re.I))
+
+
+def approved_ui(root, package, mode, selection):
+    parents = {child: node for node in root.iter() for child in node}
+
+    def lineage(node):
+        while node is not root:
+            yield node
+            node = parents[node]
+
+    def owned(node):
+        return all(parent.get('package') == package for parent in lineage(node))
+
+    def visible(node):
+        # AOSP's dumper omits invisible descendants rather than emitting a flag.
+        return bounds(node) and all(parent.get('visible-to-user') != 'false' and parent.get('visible') != 'false'
+                                    for parent in lineage(node))
+
+    def enabled(node):
+        return node.get('enabled') == 'true' and all(parent.get('enabled') != 'false' for parent in lineage(node))
+
+    def contains(node, x, y):
+        box = bounds(node)
+        return box and box[0] <= x < box[2] and box[1] <= y < box[3]
+
+    def safe_label(node, field):
+        if editable(node) or private_field(node):
+            return None
+        value = node.get(field)
+        return value if value and not account_like(value) else None
+
+    def collection(node):
+        return node.get('scrollable') == 'true' or node.get('class', '').endswith(
+            ('RecyclerView', 'ListView', 'GridView', 'ScrollView', 'ViewPager', 'ViewPager2'))
+
+    def row_with_other_labels(node):
+        row = node
+        for parent in list(lineage(node))[1:]:
+            if collection(parent) and any(other is not node and (other.get('text') or other.get('content-desc'))
+                                          for other in row.iter('node')):
+                return True
+            row = parent
+        return False
+
+    allowed = {'text': set(), 'content-desc': set()}
+    for kind, value, row in selection['labels']:
+        if kind == 'text':
+            allowed['text'].add(value)
+        elif kind == 'desc':
+            allowed['content-desc'].add(value)
+        if row is not None:
+            allowed['text'].add(row)
+
+    def masked_dump():
+        def append(parent, node):
+            if node.get('package') != package:
+                return
+            fields = {field: node.attrib[field] for field in ('package', 'bounds', 'enabled', 'clickable',
+                      'focused', 'focusable', 'scrollable') if field in node.attrib}
+            for field in ('class', 'resource-id'):
+                item = node.get(field, '')
+                if re.fullmatch(r'[\w.$:/-]+', item) and not account_like(item):
+                    fields[field] = item
+            for field in ('text', 'content-desc'):
+                if field in node.attrib:
+                    value = safe_label(node, field)
+                    public_label = (value and len(value) <= 32 and value.isprintable() and not re.search(r'[\d@＠]', value)
+                                    and node.get('clickable') == 'true' and not len(node) and not row_with_other_labels(node))
+                    fields[field] = value if value and (value in allowed[field] or public_label) else (
+                        '[REDACTED]' if node.attrib[field] else '')
+            child = ET.SubElement(parent, 'node', fields)
+            for subnode in node:
+                append(child, subnode)
+
+        result = ET.Element('hierarchy')
+        for node in root:
+            append(result, node)
+        return ET.tostring(result, encoding='unicode')
+
+    # Require the active hierarchy itself to belong to the verified window.
+    if len(root) != 1 or root[0].get('package') != package:
+        return {'ownedRoot': False}
+    nodes = list(root.iter('node'))
+    usable = [node for node in nodes if owned(node) and visible(node) and enabled(node)]
+    if mode == 'ui-dump':
+        return {'ownedRoot': True, 'dump': masked_dump()}
+    def identity(node):
+        indices = [list(parents[parent]).index(parent) for parent in lineage(node)]
+        return {'node': [indices, node.get('class'), node.get('resource-id', '')], 'bounds': bounds(node)}
+
+    def label_match(node, field):
+        if field == 'resource-id':
+            return node.get(field)
+        if mode == 'ui-field' and editable(node) and not private_field(node):
+            value = node.get(field)
+            return value if value and not account_like(value) else None
+        return safe_label(node, field)
+
+    kind, value, anchor = selection['target']
+    attr = {'text': 'text', 'desc': 'content-desc', 'id': 'resource-id'}[kind]
+    candidates = [node for node in usable if label_match(node, attr) == value and (
+        mode == 'ui-field' and editable(node) and not private_field(node)
+        or mode == 'ui-tap' and any(parent.get('clickable') == 'true' and enabled(parent) and visible(parent)
+                                    for parent in lineage(node)))]
+    if anchor is not None:
+        matches = set()
+        for label in usable:
+            if safe_label(label, 'text') != anchor:
+                continue
+            for row in lineage(label):
+                # Do not pair labels and buttons across a list or the app window.
+                if row is root[0] or collection(row):
+                    break
+                siblings = {node for node in row.iter('node') if node is not label}
+                nearby = siblings.intersection(candidates)
+                if nearby:
+                    matches.update(nearby)
+                    break
+        candidates = list(matches)
+    if mode == 'ui-field':
+        focused = [node for node in nodes if node.get('focused') == 'true']
+        field = (identity(focused[0]) if len(focused) == 1 and focused[0] in candidates and not any(
+            other.get('password') == 'true' and visible(other) for other in nodes) else None)
+        return {'ownedRoot': True, 'target': field}
+    if len(candidates) == 1:
+        node, = candidates
+        x1, y1, x2, y2 = bounds(node)
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        enclosing = set(lineage(node))
+        if (all(contains(parent, x, y) for parent in enclosing if bounds(parent)) and contains(root[0], x, y)
+                and not any(other not in enclosing and contains(other, x, y) and visible(other)
+                            and (other.get('package') != package or other.get('clickable') == 'true') for other in nodes)):
+            return {'ownedRoot': True, 'target': identity(node)}
+    return {'ownedRoot': True, 'dump': masked_dump(), 'matches': len(candidates)}
+
+
 try:
     root = read_dump()
     package = sys.argv[1]
-    if sys.argv[2:] == ['post-install']:
+    mode = sys.argv[2]
+    if mode in ('ui-dump', 'ui-tap', 'ui-field'):
+        print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
+    elif mode == 'post-install':
         print(post_install_marker(root, package))
-    elif sys.argv[2:] == ['runtime-permission']:
+    elif mode == 'runtime-permission':
         if message := permission_message(root, package):
             print(json.dumps(message))
     else:

@@ -89,6 +89,38 @@ try {
   assert.equal((await read()).refusal({ testSha256: beta }), scopeChange);
   await save(asked, { ...answered, testArtifactSha256: 'not-a-sha' });
   assert.match((await read()).error, /invalid device test scope/);
+  const selector = 'text:Feliz Navidad@row:José Feliciano', text = 'Feliz Navidad';
+  const field = 'id:com.example.fixture:id/search_field@row:Search';
+  const ui = { deviceTestUiTargets: [selector], deviceTestText: [text], deviceTestTextField: field };
+  await save({ ...asked, deviceTestText: [text] }, answered);
+  assert.match((await read()).refusal({ text }), /field selector explicitly listed/);
+  await save({ ...asked, ...ui }, answered);
+  card = await read();
+  assert.equal(card.refusal({ selector, installedSha256: alpha }), null);
+  assert.equal(card.refusal({ text, installedSha256: alpha }), null);
+  assert.equal(card.evaluate({ text, installedSha256: alpha }).scope.textField, field);
+  assert.match(card.refusal({ text, submit: true }), /submit must be explicitly enabled/);
+  await save({ ...asked, ...ui }, { ...answered, deviceTestSubmit: true });
+  assert.equal((await read()).refusal({ text, submit: true, installedSha256: alpha }), null);
+  assert.match(card.refusal({ selector: 'text:Feliz Navidad' }), /selector must be explicitly listed/);
+  assert.match(card.refusal({ text: text + ' ' }), /text value must be explicitly listed/);
+  assert.match(card.refusal({ selector, installedSha256: original }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ text, installedSha256: original }), /SHA-256 is not approved/);
+  await save(asked, { ...answered, ...ui });
+  assert.equal((await read()).refusal({ selector, text }), null);
+  await save(asked, answered, { ...peer, ...ui });
+  assert.equal((await read()).refusal({ selector, text }), scopeChange);
+  await save(asked, answered, { ...owner, ...ui });
+  assert.equal((await read()).refusal({ selector, text, installedSha256: beta }), null);
+  assert.match((await read()).refusal({ selector, installedSha256: alpha }), /SHA-256 is not approved/);
+  for (const invalid of [{ deviceTestUiTargets: ['index:1'] }, { deviceTestUiTargets: ['text:a@row:'] },
+    { deviceTestUiTargets: ['text:a@row:b@row:c'] }, { deviceTestTextField: ['text:a'] },
+    { deviceTestTextField: 'text:Feliz Navidad' }, { deviceTestTextField: 'desc:Search' },
+    { deviceTestTextField: 'id:' }, { deviceTestTextField: 'id:search@row:' },
+    { deviceTestSubmit: 'true' }, { deviceTestText: ['a\nb'] }, { deviceTestText: ['x'.repeat(65)] }]) {
+    await save({ ...asked, ...invalid }, answered);
+    assert.match((await read()).error, /invalid device test scope/);
+  }
   console.log('card approval scenarios passed');
 } finally {
   await fs.rm(data, { recursive: true, force: true });

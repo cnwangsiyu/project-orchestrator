@@ -118,6 +118,8 @@ On error or interrupt the wrapper cancels dependent steps, attempts only verifia
 
 ### Android account-app diagnostics
 
+Use `res device logs`, `res device dumpsys` and `res device wake` for logcat, diagnostics and display wake on registered user-account devices. Raw ADB is not allowed on these devices.
+
 Foreground-gated Android actions poll the default display's window focus and resumed activity while the app starts or switches activities. An exact user-0 package match can include an Android process suffix. A named foreign focused window is never overridden by a matching activity behind it. Lifecycle checks do not use UIAutomator.
 
 `dismiss-debug-dialog` retries an invalid UIAutomator hierarchy up to three total attempts, then returns `DEBUG_DIALOG_DUMP_UNAVAILABLE` without another tap. A confirmation first seen after retrying the immediate post-tap dump is reported as pending instead of tapped.
@@ -130,6 +132,10 @@ Put the following fields on the card's `asked` event. The answered card must bel
 | `deviceTestPackage` | Exact target package, for example `"com.ss.android.ugc.trill"`. |
 | `deviceTestReadOnlyUrl` | One exact URL string or an array of exact URL strings. Each deep link must be approved as written, including query parameters. |
 | `deviceTestKeys` | Array of allowed keys from `["HOME","POWER","BACK"]`. Omit it when there is no key step. |
+| `deviceTestUiTargets` | Array of exact `text:LABEL`, `desc:DESCRIPTION` or `id:RESOURCE_ID` selectors. Append `@row:LABEL` for an exact row anchor. |
+| `deviceTestText` | Array of exact test strings, at most 64 characters each, without newlines. Never use it for login or account data. |
+| `deviceTestTextField` | One exact `id:` selector for the focused editable test field, optionally with `@row:ANCHOR`. The resource ID must survive typing. |
+| `deviceTestSubmit` | Boolean `true` only if the card also authorizes submitting the approved text from the approved field. |
 
 Record exact scope on `asked` and any user-selected changes on `answered` (`approved: false` records a refusal). Only the rules owner may supplement an answered card via a `scope` event: use the same `id` and `project`, `by` set to the rules owner's session ID, and `scopeSource` equal to the original title. A peer's appended scope is not approval: scope change needs a new user card or the rules owner.
 
@@ -140,6 +146,10 @@ Record exact scope on `asked` and any user-selected changes on `answered` (`appr
 - `logs --seconds 1..60 --out FILE --approved-card CARD` captures logcat for the app's main PID starting at the device clock. Use `--tag TAG` for a single exact tag and `--since-receipt FILE` to include the approved navigation run, up to ten minutes later, while the original PID is still present.
 - `keyevent --key HOME|POWER|BACK --approved-card CARD` verifies the target app is running. HOME requires the app in the foreground and verifies it left the foreground. POWER requires the screen to be on and verifies it went off or started dozing. BACK requires the approved app in the foreground with the screen on and unlocked, then reports whether the app is still in front; verify the expected page separately. Check keyguard state separately when a test requires a locked screen. Stop at passcode or sign-in prompts.
 - For a lock-then-wake test, check `screen-state` is `on`, send one approved POWER event, then read `screen-state` to confirm off/dozing and check `locked` if that is required. Use `wake` to turn the display back on or `ensure-unlocked` when the next step needs an unlocked screen. Read back the requested state before proceeding. Never send POWER to wake a dark or dozing screen.
+- `ui-dump --out FILE --approved-card CARD` records only the focused approved Android app’s hierarchy, with text and descriptions masked by default except exact card labels and short, non-account-like clickable leaf labels outside rows containing other text. It fails cleanly if UIAutomator cannot dump the page, including some pages with playing video.
+- `tap --approved-card CARD (--element-text TEXT | --element-desc DESC | --element-id ID) [--row-text ANCHOR]` taps one visible, enabled match on the approved app, with no raw coordinates or row index. It saves a private post-tap PNG only if the app still owns focus. An unresolved selector returns the path of a masked hierarchy. The dump and tap evidence stay under the launcher’s task directory (`CODEX_WORKER_TASK_DIR`); standalone callers provide `--task-dir DIR`. The directory must resolve to an existing `tasks/TASK` beneath `~/.claude/orchestrator/` or `~/code/.claude-data/orchestrator/`, with `TASK` matching `--task` and the lease. `--out` must resolve inside that directory.
+- `text --value VALUE --approved-card CARD [--submit]` sends only the exact listed value to the focused editable field matching `deviceTestTextField`. It supports printable ASCII without literal `%s`. With `--submit`, it also needs `deviceTestSubmit: true` and reverifies the same field before sending ENTER. It never handles password fields or grants a separate ENTER key action.
+- Tap, text, and submit require two matching node and bounds samples separated by 300 ms and an unobscured point in the app’s safe frame. Visible overlays, keyboard overlap, system insets, and missing window geometry can stop the action. Receipts record pre-input and observed post-input bounds (which may be unavailable after navigation).
 - Write fresh receipts and diagnostics under the current task directory. A failed step stops dependent actions. Confirm the app is on the exact approved test page before taking a key step.
 
 APK inspection uses Android build-tools 34 or newer and JDK 17, including the Homebrew OpenJDK 17 and shared VESDK SDK on the main mini. The APK manifest supplies the actual display label. The S21 profile maps the legacy Trill registry name to the verified label `TikTok`. When base APK metadata is unavailable, try the package-manager dumps and accept a label only when it is explicitly present. Installation still requires the original APK signer.

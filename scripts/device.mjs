@@ -9,10 +9,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
+import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
-import { readCardApproval } from './board/card-approval.mjs';
+import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -34,6 +35,9 @@ const options = {
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
+  'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'submit'],
   terminate: ['bundle', 'name', 'approved-card'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
@@ -43,7 +47,8 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
-const androidAccountOnly = new Set(['dumpsys', 'keyevent', 'dismiss-debug-dialog']);
+const androidAccountOnly = new Set(['dumpsys', 'keyevent', 'dismiss-debug-dialog', 'ui-dump', 'tap', 'text']);
+const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
 const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', 'launch', 'screenshot', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
@@ -68,7 +73,7 @@ function parse(verb, args, global = false) {
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual'].includes(name)) {
+    if (['thermal', 'wake', 'manual', 'submit'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -327,6 +332,41 @@ function taskOutputAvailable(file) {
   }
 }
 
+// A worktree cwd is not a task evidence root. Worker launches carry the
+// root; standalone callers must declare it. Never write through an alias.
+function uiTaskDirectory(opts, task) {
+  const workerRoot = process.env.CODEX_WORKER_TASK_DIR;
+  const requested = opts['task-dir'];
+  if (!workerRoot && !requested) fail('USAGE', 'UI evidence requires --task-dir or the worker task directory');
+  try {
+    const dir = fs.realpathSync(workerRoot || requested);
+    const home = canonicalPath(os.homedir());
+    const roots = ['.claude/orchestrator', 'code/.claude-data/orchestrator']
+      .map(root => canonicalPath(path.join(home, root)));
+    const inTasks = roots.some(root => {
+      const relative = path.relative(root, dir);
+      return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    });
+    if (!fs.statSync(dir).isDirectory() || !inTasks || path.basename(path.dirname(dir)) !== 'tasks'
+      || path.basename(dir) !== task
+      || workerRoot && requested && fs.realpathSync(requested) !== dir) throw Error();
+    return dir;
+  } catch { fail('EVIDENCE_PATH', 'use an existing orchestrator tasks directory matching the lease task'); }
+}
+
+function uiOutput(file, dir) {
+  if (!file) fail('USAGE', 'an exact new --out path is required');
+  try {
+    const resolved = path.resolve(file);
+    const parent = fs.realpathSync(path.dirname(resolved));
+    const relative = path.relative(dir, parent);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw Error();
+    const destination = path.join(parent, path.basename(resolved));
+    outputAvailable(destination);
+    return destination;
+  } catch { fail('EVIDENCE_PATH', 'use a new output inside the caller task directory'); }
+}
+
 function explainLaunch(result, id, manual) {
   const code = diagnose(result);
   if (code === 'VERIFY_APP') {
@@ -437,16 +477,19 @@ function controller(id, profile, context, lease, checkLease, native) {
     const scope = {
       ...(action === 'open-url' && { url: opts.url }),
       ...(action === 'keyevent' && { key: opts.key }),
+      ...(action === 'tap' && { selector: opts.uiSelector }),
+      ...(action === 'text' && { text: opts.value, submit: opts.submit === true }),
       ...(action === 'prepare-replacement' || action === 'install' && !replacement?.restoreFor
         ? { testSha256: opts.sha256 } : {}),
       ...(action === 'install' && replacement?.restoreFor && { restoreSha256: opts.sha256 }),
     };
     const check = extra => {
-      const refusal = approval.refusal({ ...scope, ...extra });
-      if (refusal) fail('PROTECTED_APP', refusal);
+      const decision = approval.evaluate({ ...scope, ...extra });
+      if (decision.error) fail('PROTECTED_APP', decision.error);
+      return decision;
     };
-    check();
-    return { cardId, check, requiresInstalledSha: approval.requiresInstalledSha };
+    const decision = check();
+    return { cardId, check, decision, requiresInstalledSha: approval.requiresInstalledSha };
   }
 
   const registryRow = bundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
@@ -510,7 +553,7 @@ function controller(id, profile, context, lease, checkLease, native) {
     fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
   }
 
-  async function owned(opts, action, replacement) {
+  async function owned(opts, action, replacement, onApproval) {
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const accountHost = profile.accountBundleNames?.includes(bundle)
@@ -616,9 +659,10 @@ function controller(id, profile, context, lease, checkLease, native) {
       const identity = device.ios && iosInstallIdentity(app);
       const installedSha256 = device.ios ? identity && cache.get(bundle, identity)?.sha256 : !app.split && app.sha256;
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot'].includes(action);
-      approval.check({ installedSha256, allowInstalledRestore });
+      approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
-    if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
+    if (cardId && approvedUiActions.has(action)) onApproval(approval.decision);
+    else if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return ownedOpenUrl ? { ...app, urlClaim: row } : app;
   }
 
@@ -689,6 +733,61 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (state.locked === true && state.secure === false) return new DeviceError('SCREEN_LOCKED', 'Android keyguard is still showing');
     if (state.locked !== false) return new DeviceError('SCREEN_LOCK_UNVERIFIED', 'Android keyguard state or security could not be confirmed');
     return null;
+  }
+
+  async function approvedUiFocus(bundle, sameWindow) {
+    const issue = androidScreenIssue(await readAndroidScreen());
+    if (issue) throw issue;
+    const { foreground, focus } = await device.launchForeground(bundle, { wait: false });
+    const current = focus.mCurrentFocus, resumed = focus.topResumedActivity;
+    if (foreground !== true || current?.user !== 0 || current.packageName !== bundle || !current.window?.id
+      || resumed?.ambiguous || (resumed?.packageName && resumed.packageName !== bundle)
+      || (sameWindow && sameWindow !== current.window.id)) {
+      fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focused window');
+    }
+    return current.window.id;
+  }
+
+  async function approvedUiRead(bundle, mode, selection, sameWindow) {
+    const window = await approvedUiFocus(bundle, sameWindow);
+    const view = await device.approvedUi(bundle, mode, selection);
+    await approvedUiFocus(bundle, window);
+    if (!view.ownedRoot) fail('FOREGROUND_MISMATCH', 'the Android UI hierarchy does not belong to the approved app');
+    return { window, ...view };
+  }
+
+  const approvedUiGrant = async (opts, action) => {
+    let grant;
+    await owned(opts, action, undefined, decision => { grant = decision; });
+    return { field: grant.scope.textField, labels: grant.selectors.map(parseUiSelector) };
+  };
+  const sameUiNode = (first, after) => !!after && JSON.stringify(first.node) === JSON.stringify(after.node);
+  const sameBounds = (first, after) => !!after && JSON.stringify(first.bounds) === JSON.stringify(after.bounds);
+  const boundsReceipt = (first, after) => ({ bounds: first.bounds, afterBounds: after?.bounds ?? null,
+    sameNode: sameUiNode(first, after), boundsUnchanged: after ? sameBounds(first, after) : null });
+
+  async function stableUiTarget(bundle, mode, selection, first, unresolved) {
+    await delay(300);
+    const second = await approvedUiRead(bundle, mode, selection, first.window);
+    if (!sameUiNode(first.target, second.target) || !sameBounds(first.target, second.target)) {
+      const evidence = !second.target && second.dump && unresolved ? unresolved(second.dump) : {};
+      fail('UI_TARGET_CHANGED', 'the approved Android target changed before input', { ...boundsReceipt(first.target, second.target), ...evidence });
+    }
+    const [left, top, right, bottom] = second.target.bounds;
+    const point = [Math.floor((left + right) / 2), Math.floor((top + bottom) / 2)];
+    const issue = await device.uiPoint(bundle, second.window, point);
+    if (issue) fail(issue, 'the Android target or its unobscured window could not be verified', { bounds: second.target.bounds });
+    return point;
+  }
+
+  async function postUiTarget(bundle, mode, selection, window) {
+    try { return (await approvedUiRead(bundle, mode, selection, window)).target; }
+    catch (error) { if (error.kind !== 'UI_DUMP_UNAVAILABLE') throw error; return null; }
+  }
+
+  async function approvedUiInput(args, label) {
+    const result = await device.shellResult(['input', ...args], { operation: true });
+    if (androidCommandRejected(result)) fail(diagnose(result), `Android ${label} failed`);
   }
 
   async function androidScreenReady() {
@@ -1280,6 +1379,76 @@ function controller(id, profile, context, lease, checkLease, native) {
       }
       return { bundle: opts.bundle, dismissed: true, button: 'IGNORE FOREVER', ...(confirmed && { confirmed }),
         evidence: paths, capture: image };
+    },
+    'ui-dump': async opts => {
+      if (device.ios) fail('USAGE', 'ui-dump is available only for approved Android tests');
+      const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
+      const { labels } = await approvedUiGrant(opts, 'ui-dump');
+      const view = await approvedUiRead(opts.bundle, 'ui-dump', { labels });
+      logAccountAction('ui-dump', opts.bundle, opts['approved-card']);
+      writeNew(out, view.dump + '\n');
+      return { bundle: opts.bundle, out, foreground: true };
+    },
+    tap: async opts => {
+      if (device.ios) fail('USAGE', 'tap is available only for approved Android tests');
+      const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
+      if (kinds.length !== 1) fail('USAGE', 'tap requires exactly one --element-text, --element-desc or --element-id');
+      const [kind] = kinds, value = opts['element-' + kind], row = opts['row-text'];
+      if (value.includes('@row:') || row?.includes('@row:')) fail('USAGE', 'use --row-text for the row anchor');
+      const uiSelector = kind + ':' + value + (row === undefined ? '' : '@row:' + row);
+      const dir = uiTaskDirectory(opts, context.task);
+      const base = path.join(dir, 'device-tap-' + randomUUID());
+      const screenshot = uiOutput(base + '-after.png', dir), uiDump = uiOutput(base + '-unresolved.xml', dir);
+      const { labels } = await approvedUiGrant({ ...opts, uiSelector }, 'tap');
+      const selection = { target: [kind, value, row ?? null], labels };
+      const first = await approvedUiRead(opts.bundle, 'ui-tap', selection);
+      if (!first.target) {
+        writeNew(uiDump, first.dump + '\n');
+        fail('UI_TARGET_UNRESOLVED', 'no unique tappable node matched the approved selector', { uiDump, matches: first.matches });
+      }
+      const point = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dump => {
+        writeNew(uiDump, dump + '\n');
+        return { uiDump };
+      });
+      logAccountAction('tap', opts.bundle, opts['approved-card']);
+      await approvedUiInput(['tap', ...point], 'tap');
+      const window = await approvedUiFocus(opts.bundle);
+      const after = await postUiTarget(opts.bundle, 'ui-tap', selection, window);
+      const capture = await device.screenshot(false, { retry: false });
+      requireResult(capture, 'post-tap screenshot');
+      await approvedUiFocus(opts.bundle, window);
+      const image = screenCapture(capture.stdout);
+      writeNew(screenshot, capture.stdout);
+      return { bundle: opts.bundle, tapped: true, foreground: true, window, screenshot, capture: image,
+        ...boundsReceipt(first.target, after) };
+    },
+    text: async opts => {
+      if (device.ios) fail('USAGE', 'text is available only for approved Android tests');
+      if (!opts.value) fail('USAGE', 'text requires --value');
+      const { labels, field } = await approvedUiGrant(opts, 'text');
+      // Android input text uses the virtual keyboard and interprets literal %s as a space.
+      if (!/^[ -~]+$/.test(opts.value) || opts.value.includes('%s')) {
+        fail('TEXT_UNSUPPORTED', 'Android text requires printable ASCII without a literal %s sequence');
+      }
+      const selection = { target: parseUiSelector(field), labels };
+      const first = await approvedUiRead(opts.bundle, 'ui-field', selection);
+      if (!first.target) fail('UI_FIELD_UNVERIFIED', 'the focused editable field does not match the approved field');
+      await stableUiTarget(opts.bundle, 'ui-field', selection, first);
+      logAccountAction('text', opts.bundle, opts['approved-card']);
+      await approvedUiInput(['text', opts.value], 'text input');
+      const after = await approvedUiRead(opts.bundle, 'ui-field', selection, first.window);
+      if (!sameUiNode(first.target, after.target) || !sameBounds(first.target, after.target)) {
+        fail('UI_FIELD_UNVERIFIED', 'the original editable field could not be reverified after text input', boundsReceipt(first.target, after.target));
+      }
+      let afterSubmit;
+      if (opts.submit) {
+        await stableUiTarget(opts.bundle, 'ui-field', selection, after);
+        await approvedUiInput(['keyevent', 'KEYCODE_ENTER'], 'text submit');
+        const window = await approvedUiFocus(opts.bundle);
+        afterSubmit = boundsReceipt(after.target, await postUiTarget(opts.bundle, 'ui-field', selection, window));
+      }
+      return { bundle: opts.bundle, textSent: true, foreground: true, submitted: !!opts.submit,
+        ...boundsReceipt(first.target, after.target), ...(afterSubmit && { afterSubmit }) };
     },
     keyevent: async opts => {
       if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');

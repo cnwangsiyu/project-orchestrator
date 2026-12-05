@@ -8,6 +8,12 @@ const shaPattern = /^[a-f0-9]{64}$/;
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const matches = pattern => value => typeof value === 'string' && pattern.test(value);
 const list = value => Array.isArray(value) ? value : [value];
+export const parseUiSelector = value => {
+  if (!textLine(value)) return false;
+  const [selector, row, ...extra] = value.split('@row:');
+  const match = /^(text|desc|id):(.+)$/u.exec(selector);
+  return match && row !== '' && !extra.length ? [match[1], match[2], row ?? null] : null;
+};
 
 function scopeFields(row) {
   const scope = {};
@@ -16,6 +22,10 @@ function scopeFields(row) {
     ['bundle', ['deviceTestPackage'], matches(bundlePattern)],
     ['urls', ['deviceTestReadOnlyUrl'], value => list(value).every(textLine)],
     ['keys', ['deviceTestKeys'], value => Array.isArray(value) && value.every(key => ['HOME', 'POWER', 'BACK'].includes(key))],
+    ['uiTargets', ['deviceTestUiTargets'], value => Array.isArray(value) && value.every(parseUiSelector)],
+    ['textValues', ['deviceTestText'], value => Array.isArray(value) && value.every(item => textLine(item) && [...item].length <= 64)],
+    ['textField', ['deviceTestTextField'], value => parseUiSelector(value)?.[0] === 'id'],
+    ['submit', ['deviceTestSubmit'], value => typeof value === 'boolean'],
     ['testShas', ['testArtifactSha256', 'testApkSha256'], value => list(value).every(matches(shaPattern))],
     ['restoreShas', ['restoreArtifactSha256', 'restoreApkSha256'], value => list(value).every(matches(shaPattern))],
   ]) {
@@ -23,7 +33,7 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = field === 'bundle' ? value : list(value);
+    scope[field] = ['bundle', 'textField', 'submit'].includes(field) ? value : list(value);
   }
   return scope;
 }
@@ -62,10 +72,14 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
   const requiresInstalledSha = targets.some(isPinned);
   return {
     requiresInstalledSha,
-    refusal(request = {}) {
-      const { url, key, testSha256, restoreSha256, installedSha256, allowInstalledRestore } = request;
+    evaluate(request = {}) {
+      const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore } = request;
       const matchesUrl = scope => url === undefined || scope.urls?.includes(url);
       const matchesKey = scope => key === undefined || scope.keys?.includes(key);
+      const matchesSelector = scope => selector === undefined || scope.uiTargets?.includes(selector);
+      const matchesField = scope => text === undefined || scope.textField !== undefined;
+      const matchesSubmit = scope => !submit || scope.submit === true;
+      const matchesText = scope => text === undefined || scope.textValues?.includes(text);
       const hasSha = (shas, sha) => shaPattern.test(sha ?? '') && shas?.includes(sha);
       const matchesShas = (scope, pinned) =>
         (!Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, testSha256))
@@ -73,13 +87,27 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
         && (!Object.hasOwn(request, 'installedSha256') || !pinned || hasSha(scope.testShas, installedSha256)
           || allowInstalledRestore && hasSha(scope.restoreShas, installedSha256));
       const withUrl = targets.filter(matchesUrl), withKey = withUrl.filter(matchesKey);
-      if (withKey.some(scope => matchesShas(scope, requiresInstalledSha))) return null;
-      if (ignoredTargets.some(scope => matchesUrl(scope) && matchesKey(scope)
-        && matchesShas(scope, requiresInstalledSha || isPinned(scope)))) return scopeChange;
-      if (!targets.length) return 'approval card must identify the exact device and package';
-      if (!withUrl.length) return 'URL must match the read-only navigation URL recorded on the approval card';
-      if (!withKey.length) return 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card';
-      return 'artifact SHA-256 is not approved or could not be verified for this device and package';
+      const withSelector = withKey.filter(matchesSelector), withText = withSelector.filter(matchesText);
+      const withField = withText.filter(matchesField), permitted = withField.filter(matchesSubmit);
+      const grant = permitted.find(scope => matchesShas(scope, requiresInstalledSha));
+      if (grant) {
+        const evidence = targets.filter(scope => !Object.hasOwn(request, 'installedSha256') || !requiresInstalledSha
+          || hasSha(scope.testShas, installedSha256));
+        const selectors = evidence.flatMap(scope => [...(scope.uiTargets ?? []), ...(scope.textField ? [scope.textField] : [])]);
+        return { scope: grant, selectors: [...new Set(selectors)] };
+      }
+      if (ignoredTargets.some(scope => matchesUrl(scope) && matchesKey(scope) && matchesSelector(scope) && matchesText(scope)
+        && matchesField(scope) && matchesSubmit(scope)
+        && matchesShas(scope, requiresInstalledSha || isPinned(scope)))) return { error: scopeChange };
+      if (!targets.length) return { error: 'approval card must identify the exact device and package' };
+      if (!withUrl.length) return { error: 'URL must match the read-only navigation URL recorded on the approval card' };
+      if (!withKey.length) return { error: 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card' };
+      if (!withSelector.length) return { error: 'UI selector must be explicitly listed on the approval card' };
+      if (!withText.length) return { error: 'text value must be explicitly listed on the approval card' };
+      if (!withField.length) return { error: 'text requires a field selector explicitly listed on the approval card' };
+      if (!permitted.length) return { error: 'submit must be explicitly enabled on the approval card' };
+      return { error: 'artifact SHA-256 is not approved or could not be verified for this device and package' };
     },
+    refusal(request) { return this.evaluate(request).error ?? null; },
   };
 }

@@ -122,6 +122,75 @@ function androidWindowFocus(output, detailed = false) {
     ...(topDisplay !== undefined && { topFocusedDisplayId: Number(topDisplay), otherDisplay: Number(topDisplay) !== 0 }) };
 }
 
+const windowRect = value => {
+  const match = /^\s*(?:Rect\()?\[?\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:\]\s*\[|-)\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:\]|\))?/.exec(value ?? '');
+  if (!match) return null;
+  const rect = match.slice(1).map(Number);
+  return rect[0] < rect[2] && rect[1] < rect[3] ? rect : null;
+};
+const rectContains = ([left, top, right, bottom], [x, y]) => left <= x && x < right && top <= y && y < bottom;
+
+// AOSP dumps the default display InsetsState, then window Z order (top first).
+// Missing geometry is not evidence that a coordinate is safe.
+export function androidUiPoint(output, bundle, windowId, point) {
+  const live = androidLiveWindowDump(output);
+  const { current, otherDisplay } = androidWindowFocus(live, true);
+  if (otherDisplay || current?.window?.id !== windowId || current.user !== 0 || current.packageName !== bundle) return 'FOREGROUND_MISMATCH';
+  const displaySection = live.split(/^WINDOW MANAGER WINDOWS\b.*$/m);
+  if (displaySection.length !== 2) return 'UI_WINDOW_UNVERIFIED';
+  const [displays, windowList] = displaySection;
+  const defaultDisplay = displays.split(/^(?=\s*Display(?:\s*:\s*mDisplayId\s*[=:]\s*|\s+#?)\d+\b)/m)
+    .find(part => /^\s*Display(?:\s*:\s*mDisplayId\s*[=:]\s*|\s+#?)0\b/.test(part));
+  if (!defaultDisplay?.includes('InsetsState')) return 'UI_WINDOW_UNVERIFIED';
+  const displayFrame = windowRect(defaultDisplay.match(/\b(?:mDisplayFrame|displayFrame)\s*=\s*([^\r\n}]+)/)?.[1]);
+  if (!displayFrame) return 'UI_WINDOW_UNVERIFIED';
+  const rows = [...windowList.matchAll(/^\s*Window #(\d+)\s+Window\{([a-f\d]+)\s+u\d+\s+[^\r\n}]+\}[^\r\n]*$/gmi)];
+  const appIndex = rows.findIndex(row => row[2] === windowId);
+  if (appIndex < 0 || rows.slice(0, appIndex + 1).some((row, i) => Number(row[1]) !== i)) return 'UI_WINDOW_UNVERIFIED';
+  const details = i => windowList.slice(rows[i].index + rows[i][0].length, rows[i + 1]?.index);
+  const frame = block => windowRect(block.match(/(?:^|[ \t])(?:frame|mFrame)\s*=\s*([^\r\n}]+)/m)?.[1]);
+  const display = block => block.match(/\bmDisplayId\s*=\s*(-?\d+)\b/)?.[1];
+  const app = frame(details(appIndex));
+  if (!app || display(details(appIndex)) !== '0') return 'UI_WINDOW_UNVERIFIED';
+  const safe = [Math.max(app[0], displayFrame[0]), Math.max(app[1], displayFrame[1]),
+    Math.min(app[2], displayFrame[2]), Math.min(app[3], displayFrame[3])];
+  let hasBarInsets = false;
+  for (const line of defaultDisplay.split(/\r?\n/)) {
+    const type = line.match(/\b(?:type|mType)=(statusBars?|navigationBars?|ime|displayCutout|captionBar|mandatorySystemGestures|ITYPE_(?:STATUS_BAR|NAVIGATION_BAR|IME|DISPLAY_CUTOUT))\b/i)?.[1];
+    if (!type || !/\bInsetsSource\b/.test(line)) continue;
+    if (/status|navigation/i.test(type)) hasBarInsets = true;
+    const visible = line.match(/\b(?:visible|mVisible)=(true|false)\b/i)?.[1];
+    if (visible === 'false') continue;
+    const inset = frame(line);
+    if (!inset || visible !== 'true') return 'UI_WINDOW_UNVERIFIED';
+    if (rectContains(inset, point)) return 'UI_TARGET_OCCLUDED';
+    if (/^(?:ime|ITYPE_IME)$/i.test(type)) continue;
+    // Clamp edge-to-edge sources to the app's safe frame. Partial sources
+    // (cutouts, bubbles and floating IMEs) are handled by point containment.
+    if (inset[0] <= safe[0] && inset[2] >= safe[2]) {
+      if (inset[1] <= safe[1]) safe[1] = Math.max(safe[1], inset[3]);
+      if (inset[3] >= safe[3]) safe[3] = Math.min(safe[3], inset[1]);
+    } else if (inset[1] <= safe[1] && inset[3] >= safe[3]) {
+      if (inset[0] <= safe[0]) safe[0] = Math.max(safe[0], inset[2]);
+      if (inset[2] >= safe[2]) safe[2] = Math.min(safe[2], inset[0]);
+    }
+  }
+  if (!hasBarInsets) return 'UI_WINDOW_UNVERIFIED';
+  if (!rectContains(safe, point)) return 'UI_TARGET_OCCLUDED';
+  for (let i = 0; i < appIndex; i++) {
+    const block = details(i);
+    const id = display(block);
+    if (id === undefined) return 'UI_WINDOW_UNVERIFIED';
+    if (id !== '0') continue;
+    const on = /\b(?:isVisible|isOnScreen|mHasSurface)=true\b/.test(block);
+    if (!on && /\b(?:mHasSurface|isOnScreen)=false\b/.test(block)) continue;
+    const covering = frame(block);
+    if (!covering) return 'UI_WINDOW_UNVERIFIED';
+    if (rectContains(covering, point)) return 'UI_TARGET_OCCLUDED';
+  }
+  return null;
+}
+
 function androidFocusObservation(windowOutput, activityOutput, detailed = false) {
   const { current, app, otherDisplay, topFocusedDisplayId, hasWindowReadback } = androidWindowFocus(windowOutput, detailed);
   const rows = androidOwners(activityOutput, ['globalresumedactivity', 'resumedactivity', 'resumed', 'topresumedactivity', 'mresumedactivity'],
@@ -614,14 +683,14 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     return { state, ready: state === UNKNOWN ? UNKNOWN : state < profile.thermal.stateBelow, source: 'xctrace thermal intervals' };
   }
 
-  function androidUiDump(bundle, timeout, mode = 'debug-dialog') {
+  function androidUiDump(bundle, timeout, mode = 'debug-dialog', selection = null) {
     const parser = fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
     // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
     return invoke('sh', ['-c', `
 set -e
 xml=$("$device_tool" -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
-printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
-`, mode, target, bundle, parser, mode], { timeout, deviceTool: 'adb' });
+printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
+`, mode, target, bundle, parser, mode, JSON.stringify(selection)], { timeout, deviceTool: 'adb' });
   }
 
   return {
@@ -721,6 +790,18 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4"
         if (!known || /^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
         return dialog;
       }
+    },
+    uiPoint: async (bundle, window, point) => {
+      const result = await shellResult(['dumpsys', 'window'], { timeout: 2500 });
+      return androidDumpRejected(result) ? 'UI_WINDOW_UNVERIFIED' : androidUiPoint(result.stdout.toString(), bundle, window, point);
+    },
+    approvedUi: async (bundle, mode, selection) => {
+      const result = await androidUiDump(bundle, 8000, mode, selection);
+      if (result.code === 0 && !result.timedOut) return JSON.parse(result.stdout);
+      // Never include native output from an unsuccessful hierarchy dump.
+      const error = Error('Android UIAutomator dump unavailable');
+      error.kind = 'UI_DUMP_UNAVAILABLE';
+      throw error;
     },
     debugDialog: async bundle => {
       for (let attempt = 1; attempt <= 3; attempt++) {
