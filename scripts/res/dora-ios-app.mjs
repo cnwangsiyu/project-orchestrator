@@ -52,10 +52,29 @@ export function verifyApp(data, fixture) {
   return { bundle: fixture.bundle, name, version, build: String(build), ...(Object.keys(signer).length && { signer }) };
 }
 
-export function foregroundIs(data, bundle) {
-  const id = object(data) ? bundleId(data) : data;
-  need(isBundle(id), 'BDC foreground readback is unverified');
-  return id === bundle;
+export function foregroundIs(data, bundle, record = () => {}) {
+  const lines = typeof data === 'string' ? data.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [];
+  const ids = new Set();
+  let commandError = false;
+  const collect = row => {
+    if (object(row) && Object.hasOwn(row, 'code')) {
+      if (row.code !== 0) { commandError = true; return; }
+      row = row.data;
+    }
+    const id = object(row) ? bundleId(row) : row;
+    if (isBundle(id)) ids.add(id);
+  };
+  if (lines.length <= 32) {
+    if (typeof data !== 'string') collect(data);
+    for (const line of lines) {
+      try { collect(JSON.parse(line)); continue; } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      const match = /^(?:bundle(?:id|identifier)|current app(?: bundle id)?)\s*[:=]\s*(\S+)$/i.exec(line);
+      collect(match?.[1] ?? line);
+    }
+  }
+  record({ shape: Array.isArray(data) ? 'array' : typeof data, lines: lines.length, bundleMatches: ids.size, commandError });
+  need(!commandError && ids.size === 1, 'BDC foreground readback is unverified');
+  return ids.has(bundle);
 }
 
 export function readTrialIpa(ipa, pin) {

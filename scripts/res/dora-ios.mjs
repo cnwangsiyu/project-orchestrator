@@ -127,8 +127,9 @@ export function privateBdc(profile) {
     async launch(bundle, timeout) {
       await run(['launch', '--bundleId', bundle, ...flags(timeout)], timeout);
     },
-    async foreground(bundle, timeout) {
-      return foregroundIs(payload(await run(['get-current-app', '--option', 'json', ...flags(timeout)], timeout)), bundle);
+    async foreground(bundle, timeout, record) {
+      const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
+      return foregroundIs(output.toString().trim(), bundle, record);
     },
     async uninstall(bundle, timeout) {
       await run(['uninstall', '--bundleId', bundle, ...flags(timeout)], timeout);
@@ -327,7 +328,8 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       outcomes.screenshot = unknown;
       if (profile.screenshot !== 'bdc-screenshot') return;
       const foreground = () => phone(async timeout => {
-        need(await bdc.foreground(trial.bundle, timeout), 'fixture is not the verified foreground app');
+        need(await bdc.foreground(trial.bundle, timeout, evidence => { receipt.foregroundEvidence = evidence; }),
+          'fixture is not the verified foreground app');
       });
       if (trial) {
         outcomes.foreground = unknown;

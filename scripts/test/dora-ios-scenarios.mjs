@@ -33,6 +33,10 @@ for (const malformed of [{}, null, { code: 1 }, ['not a bundle'], [app, app],
 }
 assert.equal(foregroundIs({ bundleId: trial.bundle }, trial.bundle), true);
 assert.equal(foregroundIs('another.app', trial.bundle), false);
+assert.equal(foregroundIs(`connected\nBundleID: ${trial.bundle}\ncompleted`, trial.bundle), true);
+assert.equal(foregroundIs(`connected\n{"code":0,"data":"${trial.bundle}"}\ncompleted`, trial.bundle), true);
+assert.throws(() => foregroundIs(`${trial.bundle}\nanother.app`, trial.bundle), /unverified/);
+assert.throws(() => foregroundIs(`{"code":201}\n${trial.bundle}`, trial.bundle), /unverified/);
 assert.throws(() => foregroundIs({ message: trial.bundle }, trial.bundle), /unverified/);
 assert.deepEqual(verifyApp({ ...app, TeamIdentifier: 'F1F2F3F4F5', SigningType: 'Development' }, trial),
   { bundle: trial.bundle, name: trial.name, version: trial.version, build: trial.build, signer: { team: 'F1F2F3F4F5', type: 'Development' } });
