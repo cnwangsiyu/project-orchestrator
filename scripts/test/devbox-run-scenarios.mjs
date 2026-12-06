@@ -1283,8 +1283,9 @@ async function inputScenarios() {
   assert.ok(transfer.receiver.bytesReceived>=actual.bytes);assert.ok(transfer.averageMBps>0);
   assert.ok(transfer.receiver.verifySec>0);assert.ok(transfer.receiver.extractSec>0);
   const stalled=fixture({seedStall:true});
+  stalled.env.RES_COMMAND=f.env.RES_COMMAND;
   const failed=await run(stalled,['--input',input,'--queue-timeout','0.05']);returned(stalled);
-  assert.equal(failed.code,125);assert.equal(failed.summary.expiredBudget,'queue-transfer');
+  assert.equal(failed.code,125,failed.stdout+failed.stderr);assert.equal(failed.summary.expiredBudget,'queue-transfer');
   const failedAttempt=failed.summary.shards[0].attempts[0];
   assert.equal(failedAttempt.seedTransfers[0].receiver.phase,'receive-extract');
   assert.equal(failedAttempt.seedTransfers[0].receiver.bytesReceived,0);
