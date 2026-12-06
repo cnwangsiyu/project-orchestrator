@@ -30,8 +30,6 @@ const allowedOptions = {
   'dora-renew': ['minutes'],
   ...actionOptions,
 };
-export const doraProjectUsage = `res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK --minutes 3..30 --approved-card CARD --bundle PACKAGE --sha256 SHA256 [--model MODEL] [--sdk SDK]
-res device {dora-status|dora-renew|dora-release|VERB} dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK [action options; dora-renew requires --minutes N]`;
 
 function parse(verb, args) {
   need(Object.hasOwn(allowedOptions, verb), 'operation is not supported on Dora project leases');
@@ -323,6 +321,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         result = { ...result, ...owner, receipt: receiptPath };
         writeNew(receiptPath, result);
         if (result.status !== 'UNVERIFIED') {
+          need(!fs.lstatSync(socketFile, { throwIfNoEntry: false }), 'Dora lease control socket was not deregistered');
           fs.unlinkSync(marker);
           need(!fs.lstatSync(marker, { throwIfNoEntry: false }), 'Dora local lease state could not be deregistered');
         }

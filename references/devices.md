@@ -123,23 +123,36 @@ Release verifies the original generation, checks each install against its pre-in
 
 ## Dora remote Android (`dora-android`)
 
-Card **C-20261204-dora-android** covers one idle public physical Android in the CN pool, for at most 1,800 seconds without renewal. Use the main mini's scoped executor, not the default ADB server:
+A project can test its own **already-signed, single APK** on one idle, online, public physical Android in the CN pool. The main mini chooses and independently verifies the phone; optional model and SDK filters are exact. It excludes registered selectors, S21 models, iPhones, iPads, and vendors that require install-confirmation handling. A physical fit is not a promise that an app will run. Do not fall back to the S21, use raw ADB, sign on Dora, or work around a device guard.
+
+Open an approval card for the lease project with `devices: ["dora-android"]`, `deviceTestPackage`, and `testApkSha256`. The current answer must record `approved: true` before leasing. Access after install requires the same card, the same project/task and the live, exact installed SHA-256. The lease processes a second package only if its own package/hash and scope are approved for the same project. It never replaces an existing app or operates on protected/account apps or packages claimed by another project.
+
+Start the lease controller in a watched background job from the main mini and keep its owner process alive. Use the returned `generation` as `--lease` with the identical `--by`, `--project`, and `--task` on every subsequent command. The task must have an existing orchestrator task directory for new evidence files.
 
 ```sh
-res device dora-run dora-android --by HOLDER --project PROJECT --task TASK \
-  --serial SERIAL --model MODEL --sdk SDK --artifact /task/signed.apk --sha256 SIGNED_SHA256 \
-  --screenshot /task/dora.png --log /task/dora.log [--seconds 90..1800]
+res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK \
+  --minutes 20 --model 'Pixel 9' --sdk 34 \
+  --approved-card CARD --bundle org.example.test --sha256 SHA256
+
+res device install dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK \
+  --approved-card CARD --bundle org.example.test --name 'Example Test' \
+  --artifact /absolute/path/test.apk --sha256 SHA256 --receipt /absolute/task/install.json
+
+res device launch dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK \
+  --approved-card CARD --bundle org.example.test --name 'Example Test'
+
+res device dora-release dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK
 ```
 
-When choosing a candidate from the public idle list, prefer Samsung, Google, Motorola or Sony. The executor rechecks the selected candidate's reported manufacturer before occupancy and skips OPPO, OnePlus, realme, vivo, iQOO, Xiaomi, Redmi, Honor and Huawei by default. If explicitly asked to use one, pass `--allow-confirmation-vendor BRAND` for that exact brand; this does not authorize interacting with a confirmation dialog. The receipt gives only categorized install and cleanup outcomes, not raw ADB replies. `CONFIRM_PENDING_SUSPECTED` is a timeout on an explicitly selected confirmation-prone brand, not proof of a dialog.
+Use `dora-status` with that same lease identity for current custody, model/SDK and expiry readback. `dora-renew --minutes N` is only for a project card explicitly granting `deviceTestDoraRenew: true`. Renewal must increase the verified expiry on the original provider generation and stay inside 30 minutes from the original request; the CLI refuses a renewal that could exceed the limit. The blank fixture trial never renews. The controller reserves time for cleanup and can stop accepting work before provider expiry.
 
-Have the signed, registered artifact and shared signing receipt ready before taking the lease. The current answer must explicitly approve the card, which must match the lease project, device, fixture package, and signed APK SHA-256. Only the unique blank `org.example.doratrial.r20261204a93c` fixture is allowed: SDK default debug key, certificate SHA-256 `7da789c9…71af`, no permissions, no network or login. Check the PNG visually for `R-DORA-A93C` and no other content. The JSON result gives per-step wall times and cleanup readbacks; the log contains only the fixture's PID/tag-matched resume marker.
+`open-url` requires an exact `deviceTestReadOnlyUrl` resolving to that app in user 0. `keyevent --key HOME|POWER|BACK` requires `deviceTestKeys`. `ui-dump` uses a masked owned hierarchy; `tap` takes one exact `--element-id`, `--element-text`, or `--element-desc` listed in `deviceTestUiTargets`, with optional card-pinned `--row-text`. `text --value` requires an approved, focused non-account `deviceTestTextField` and a matching synthetic `deviceTestText` value. It never submits. Credential-like values, account selectors and login URLs are refused: login-requiring tests stay on registered devices. Tap/text use the shared Android window and occlusion checks, not arbitrary coordinates.
 
-The wrapper verifies Dora occupancy and generation before registering a lease-scoped profile in memory. No permanent `res add`, endpoint/serial log or shared ADB transport is used. The profile, serial, generation, private endpoint and installed-app claim are not reusable outside the wrapper. User 0 must be active and the only full or non-profile user; extra users must be explicitly identified as profiles or clones. Incomplete inventories and additional full users fail closed. Failure evidence may contain only user IDs and sanitized flag names/types, not user or account names.
+`screenshot --out` requires verified same-app focus before and after capture. `logs --out [--tag TAG]` reads only the unchanged app PID in this lease’s launch window. `dumpsys --service activity|package|meminfo --out` is app-scoped; no general device dumps. Output paths must be new, absolute and inside the lease's task directory. The controller writes a final JSON receipt there; the release request returns it after cleanup. The lease serial is in task-local evidence only. The provider generation, ADB address and port are never recorded in `res`; the in-memory lease is reachable only via its local Unix socket and exact holder/project/task/generation.
 
-The typed sequence is install without replace, verified launch, foreground, screenshot, PID-filtered logcat, and `uninstall`. Install, launch and uninstall target only user 0; the fixture must be absent before install, installed only for user 0 afterward, and absent for every user after uninstall. Uninstall is internal and requires prior absence, an install issued by this lease, current ownership and the exact installed APK hash. It cannot be used on an account/protected app, S21, iPhone or an arbitrary installed APK.
+On action failure, owner exit or approaching expiry, the controller cancels later actions. Cleanup removes only packages initially absent and verifiably installed by this lease, checks the current generation, transport, user inventory and exact installed APK hash before each removal, reads back absence, and restores any screen change it made when safe. It then stops private ADB and verifies Dora release in both device detail and occupied inventory before deregistering. `UNVERIFIED` is a stop: an owner must reconcile the receipt before clearing `locks/.device-kit-dora-android-quarantine.json`; workers must not skip the marker, retry by serial, or attempt removal on a new lease. A forced kill leaves that reconciliation marker and private ADB exits on pipe EOF.
 
-On error or interrupt the wrapper cancels dependent steps, attempts only verifiably owned cleanup, disconnects and stops its private ADB, releases the same Dora generation and checks both detail and occupied inventory before deregistering. An ambiguous acquisition is never blindly released or retried. `UNVERIFIED` means stop and reconcile with the owner, not try another phone. If the controller is forcibly killed before it can call the provider, the private ADB shuts down on pipe EOF and Dora's original deadline bounds the server-side lease.
+The separate legacy `dora-run dora-android` remains a fixed blank-fixture diagnostic. Card **C-20261204-dora-android** permits only the existing blank fixture, one lease at a time, and no renewal; the project command uses its structured package/SHA grant and never signs again. The diagnostic also requires an explicit `approved: true` answer matching the lease project, device, fixture package, and signed APK SHA-256. Its pinned activity and visible label are special-cased because the blank APK has no launcher intent or clickable control. The approved label probe touches that same unobscured, non-interactive fixture view; it does not interact with account or system UI.
 
 ## S21
 

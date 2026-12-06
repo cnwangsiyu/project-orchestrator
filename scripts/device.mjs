@@ -13,7 +13,7 @@ import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
 import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
-import { doraUsage } from './res/dora-usage.mjs';
+import { doraUsage, doraProjectUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
@@ -1826,7 +1826,7 @@ async function main() {
     console.log(doraUsage);
     console.log(doraIosUsage);
     console.log(leaseUsage);
-    console.log('  dora-lease dora-android | dora-status/dora-renew/dora-release dora-android --lease GENERATION');
+    console.log(doraProjectUsage);
     return;
   }
   if (routesDoraIos(verb, id)) {

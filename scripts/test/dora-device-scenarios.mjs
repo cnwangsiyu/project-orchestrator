@@ -38,7 +38,11 @@ async function scenario(options = {}) {
   let generation = options.busy ? 'other-generation' : '', occupied = false, connected = false;
   let installed = !!options.present, profileInstalled = !!options.profileBefore, launchAttempted = false, clock = now;
   let screenOn = !options.screenOff;
-  const expires = () => now / 1000 + (options.nearExpiry ? 20 : 180);
+  let expiry = now / 1000 + (options.nearExpiry ? 20 : options.projectLease ? 480 : 180);
+  const expires = () => expiry;
+  const second = 'org.example.second';
+  let secondInstalled = false;
+  const duration = options.projectLease ? 480 : 180;
   const add = value => { calls.push(value); };
   const listing = devices => ({ devices, total: devices.length, page: 1, page_size: 24 });
   const call = async (verb, ...args) => {
@@ -57,13 +61,20 @@ async function scenario(options = {}) {
             ...(generation && { occupier: 'test account' }), to_release_at: expires() } } };
       case 'occupy':
         add('occupy');
-        assert.deepEqual(args, ['--serial', serial, '--time-sec', '180']);
+        assert.deepEqual(args, ['--serial', serial, '--time-sec', String(duration)]);
         generation = 'our-generation'; occupied = true;
         if (options.ambiguous) throw Error('no response');
         return { session_id: generation };
       case 'adb':
         add('endpoint');
         return { address: options.invalidEndpoint ? `adb connect ${target}` : target };
+      case 'renew':
+        add('renew');
+        assert.deepEqual(args, ['--serial', serial, '--time-sec', '60']);
+        expiry += 60;
+        if (options.lostOnRenew) generation = 'other-generation';
+        if (options.renewLostReply) throw Error('unverified reply');
+        return {};
       case 'release':
         add('release');
         assert.equal(generation, 'our-generation');
@@ -93,6 +104,12 @@ async function scenario(options = {}) {
       }
       assert.deepEqual(args.slice(0, 2), ['-t', '1']);
       const command = args.slice(2);
+      if (options.projectLease && command[0] === 'install' && command[3] === '/task/second.apk') {
+        assert.deepEqual(command, ['install', '--user', '0', '/task/second.apk']);
+        add('installSecond');
+        secondInstalled = true;
+        return reply();
+      }
       if (command[0] === 'install') {
         assert.deepEqual(command, ['install', '--user', '0', '/task/fixture.apk']);
         add('install');
@@ -120,6 +137,18 @@ async function scenario(options = {}) {
         return answer(options.lockscreenDisabled ?? 'true');
       }
       if (shell === 'cmd user list -v --all') return answer(userList());
+      if (options.projectLease && shell === `pm list packages -u --user 0 ${second}`) {
+        return answer(secondInstalled ? `package:${second}` : '');
+      }
+      if (options.projectLease && shell === `pm uninstall --user 0 ${second}`) {
+        add('uninstallSecond');
+        secondInstalled = false;
+        return reply();
+      }
+      if (options.projectLease && shell === `pm path --user 0 ${second}`) return answer('package:/data/app/~~hash/second-hash/base.apk');
+      if (options.projectLease && shell === 'sha256sum /data/app/~~hash/second-hash/base.apk') {
+        return answer(`${'d'.repeat(64)}  /data/app/~~hash/second-hash/base.apk`);
+      }
       if (shell === `pm list packages -u --user 0 ${bundle}`) {
         fixtureReads.push(installed ? 'present' : 'absent');
         return answer(installed ? `package:${bundle}` : '');
@@ -151,7 +180,8 @@ async function scenario(options = {}) {
         add('launch');
         launchAttempted = true;
         if (options.leaseStolen) generation = 'other-generation';
-        return answer(options.launchFails || options.swappedApk ? 'Status: error' : 'Status: ok\nTotalTime: 67\nWaitTime: 73');
+        const status = options.launchFails || options.swappedApk ? 'Status: error' : 'Status: ok\nTotalTime: 67\nWaitTime: 73';
+        return packageReply ? reply({ stdout: status }) : answer(status);
       }
       if (shell === 'input keyevent KEYCODE_WAKEUP') {
         add('wake');
@@ -209,7 +239,23 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     async close() { add('close'); return !options.adbStuck; },
   });
   try {
-    const result = await runDoraLease({ profile, serial, model: deviceModel, sdk: deviceSdk, seconds: 180,
+    const session = options.projectLease ? {
+      checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
+      serve: async ops => {
+        await ops.install({ bundle, sha256: fingerprint, artifact: '/task/fixture.apk' });
+        await ops.verify(bundle);
+        await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
+        if (options.leaseStolen) {
+          await ops.device(['shell', `'am' 'start' '-W' '--user' '0' '-n' '${bundle}/${activity}'`], 6000, { operation: true });
+          assert.fail('operation returned after losing generation');
+        }
+        const prior = ops.deadline();
+        await ops.renew(60);
+        add('renewVerified');
+        assert.equal(ops.deadline() - prior, 60_000);
+      },
+    } : undefined;
+    const result = await runDoraLease({ profile, serial, model: deviceModel, sdk: deviceSdk, seconds: duration, session,
       fixture: { ...profile.fixture, sha256: fingerprint, artifact: '/task/fixture.apk' }, screenshot, log, allowedVendor: options.allowedVendor }, {
       call, startAdb, now: () => clock,
       assertRunning: () => { if (options.interrupted && launchAttempted) throw Error('signal'); },
@@ -223,6 +269,21 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     }
     return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+const project = await scenario({ projectLease: true, renewLostReply: true });
+assert.equal(project.result.status, 'PASS');
+assert.deepEqual(project.calls, ['occupy', 'endpoint', 'connect', 'install', 'installSecond', 'renew', 'renewVerified',
+  'uninstallSecond', 'uninstall', 'disconnect', 'close', 'release']);
+assert.deepEqual(project.result.packages.map(row => row.cleanup), ['ABSENCE_VERIFIED', 'ABSENCE_VERIFIED']);
+assert.equal(project.result.cleanup.release, 'generation absent');
+for (const failure of ['leaseStolen', 'lostOnRenew']) {
+  const lost = await scenario({ projectLease: true, [failure]: true });
+  assert.equal(lost.result.status, 'UNVERIFIED', failure);
+  assert.match(lost.result.failure, /generation|renewal/, failure);
+  assert(lost.result.packages.every(row => row.cleanup === 'UNVERIFIED'));
+  assert(!lost.calls.some(step => ['uninstall', 'uninstallSecond', 'release', 'renewVerified'].includes(step)), failure);
+  assert.equal(lost.result.cleanup.adb, 'stopped');
 }
 
 const ok = await scenario();

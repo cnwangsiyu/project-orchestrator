@@ -208,6 +208,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const owned = async (device) => {
     device ??= await get();
+    session?.checkCandidate({ serial, model });
     const row = await findOccupied(call, serial);
     need(matchGeneration(device, row, sessionId), 'Dora lease generation or current occupancy changed');
     need((session ? epoch(device.session.to_release_at) === providerDeadline : epoch(device.session.to_release_at) >= deadline) && device.online
@@ -238,7 +239,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (session && operation) await checkpoint();
     need(transport, 'private ADB transport was not verified');
     onDispatch?.();
-    return adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
+    const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
+    if (session && operation) await checkpoint();
+    return result;
   };
   const checkpoint = async (cleaning = false) => { await gate(cleaning); await verifyTransport(); };
   const packageCommand = async (args, timeout, onDispatch, installing) => {
@@ -345,6 +348,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     await checkedUsers();
     screenChanged ||= observedBeforeWake.screen !== 'on';
     await shell('input', 'keyevent', 'KEYCODE_WAKEUP');
+    if (session) await checkpoint();
     receipt.screenBeforeLaunch = await screenState();
     need(unlocked(receipt.screenBeforeLaunch), 'Dora screen is off, locked or unverified; no unlock allowed');
   };

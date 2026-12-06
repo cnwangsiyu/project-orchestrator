@@ -33,7 +33,7 @@ const writeNew = (file, value) => fs.writeFileSync(file, value, { flag: 'wx', mo
 const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? '')
   && !sensitive.test(value) && !/\d{4}|[a-z0-9_-]{20}/i.test(value)
-  && value.split(/\s+/).every(word => !(/[0-9]/.test(word) && /[a-z]/.test(word) && /[A-Z]/.test(word) && word.length >= 8));
+  && value.split(/\s+/).every(word => !(/[0-9]/.test(word) && /[a-z]/i.test(word)));
 const masked = value => maskLogText(value).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
 
 export function isFixture(profile, bundle, sha256, cardId) {
@@ -107,7 +107,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     const [l, t, r, b] = after.target.bounds;
     const point = [Math.floor((l + r) / 2), Math.floor((t + b) / 2)];
     const issue = await ui.uiPoint(bundle, first.window, point);
-    need(!issue, issue ? `Dora input window refused: ${issue.code}` : '');
+    need(!issue, issue ? `Dora input window refused: ${issue.code}${issue.reason ? ` (${issue.reason})` : ''}` : '');
     return point;
   };
   const input = async (...args) => {
@@ -184,8 +184,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       request = { key: opts.key };
     }
     if (['ui-dump', 'screenshot', 'logs', 'dumpsys'].includes(action)) need(out, 'Dora action requires --out');
-    const initial = await grant(board, context, bundle, cardId, request, readApproval);
-    need(initial.scope.testShas?.length, 'Dora action requires a card with an approved test APK SHA-256');
+    await grant(board, context, bundle, cardId, request, readApproval);
     // Budget before touching the transport. Every native mutation and every
     // evidence write also has a fresh provider-generation check.
     ops.assertBudget(['tap', 'text'].includes(action) ? 130_000 : 65_000);
