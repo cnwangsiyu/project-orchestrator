@@ -252,6 +252,13 @@ function androidWindowGeometry(section) {
 const safeWindowRows = (rows, windowId) =>
   rows.map(({ id, ...row }) => ({ ...row, recognized: !!id, target: id === windowId }));
 
+// AOSP's full-display hardware display decoration draws the cutout/rounding,
+// but input bypasses its trusted, explicitly non-touchable window. Require the
+// exact role and all flags; do not waive checks for other SystemUI layers.
+const passiveHardwareDecoration = row => row.systemTitle === 'ScreenDecorHwcOverlay'
+  && row.package === 'com.android.systemui' && row.type === 'NAVIGATION_BAR_PANEL'
+  && row.notTouchable === true && row.notFocusable === true && row.trustedOverlay === true;
+
 // AOSP lists windows top first. An input requires both display insets and an
 // unbroken window order through the focused app on that display.
 function androidUiPoint(output, bundle, windowId, point, displaysOutput = output) {
@@ -320,7 +327,7 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
       if (!sources.some(source => source.type === 'ime' && source.visible === 'true' && source.frame)) return unknown('ime-inset-unverified');
       continue;
     }
-    if (rectContains(row.frame, point)) return occluded('covering-window', row);
+    if (rectContains(row.frame, point) && !passiveHardwareDecoration(row)) return occluded('covering-window', row);
   }
   return null;
 }

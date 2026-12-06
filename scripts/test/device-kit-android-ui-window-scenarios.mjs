@@ -118,7 +118,27 @@ withDeviceFixture(({
     uiWindows: samsungWindows(samsungOverlay.replace('0, 20 - 400, 60', '0, 80 - 400, 120')) });
   assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
 
+  const displayDecoration = [
+    '  Window #0 Window{b22dead u0 ScreenDecorHwcOverlay}:',
+    '    mDisplayId=0', '    mOwnerUid=10065 package=com.android.systemui',
+    '    mAttrs={(0,0)(fillxfill) ty=NAVIGATION_BAR_PANEL fmt=TRANSLUCENT',
+    '      fl=NOT_FOCUSABLE NOT_TOUCHABLE NOT_TOUCH_MODAL LAYOUT_IN_SCREEN',
+    '      pfl=SHOW_FOR_ALL_USERS TRUSTED_OVERLAY}',
+    '    Frames: frame=[0,0][400,700]', '    mHasSurface=true', '    isOnScreen=true', '    isVisible=true',
+  ].join('\n');
+  update({ uiWindows: samsungWindows(displayDecoration) });
+  assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
   const beforeWindowFailures = uiCalls().length + 1;
+  for (const similar of [displayDecoration.replace('NOT_TOUCHABLE ', ''),
+    displayDecoration.replace(' TRUSTED_OVERLAY', ''), displayDecoration.replace('ScreenDecorHwcOverlay', 'NotificationShade'),
+    displayDecoration.replace('NAVIGATION_BAR_PANEL', 'SYSTEM_DIALOG')]) {
+    update({ uiWindows: samsungWindows(similar) });
+    windowEvidence(blocked('UI_TARGET_OCCLUDED', 'tap', 's21', ...uiApproved, ...addSound), 'covering-window');
+  }
+  const realCover = displayDecoration + '\n' + samsungOverlay.replace('Window #0', 'Window #1');
+  const withRealCover = samsungWindows(realCover).replace('Window #1 (layer=10) Window', 'Window #2 (layer=10) Window');
+  update({ uiWindows: withRealCover });
+  windowEvidence(blocked('UI_TARGET_OCCLUDED', 'tap', 's21', ...uiApproved, ...addSound), 'covering-window');
   update({ uiWindows: samsungWindows(samsungOverlay) });
   const covered = windowEvidence(blocked('UI_TARGET_OCCLUDED', 'tap', 's21', ...uiApproved, ...addSound), 'covering-window');
   assert.deepEqual(covered.split.windows[0].frame, [0, 20, 400, 60]);
