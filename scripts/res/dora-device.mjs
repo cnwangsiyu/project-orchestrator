@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
-import { readCardApproval } from '../board/card-approval.mjs';
+import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
@@ -19,7 +19,6 @@ const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
 const hash = data => createHash('sha256').update(data).digest('hex');
 const text = value => value.toString().trim();
-const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
 function portClosed(port) {
@@ -771,11 +770,8 @@ export async function doraCli(args, { profile, root, lock }) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-apk-'));
   for (const signal of signals) process.on(signal, stop);
   try {
-    const authorize = async () => {
-      const approval = await readCardApproval(path.join(root, 'board'), { cardId: profile.card, project, device: profile.kind, bundle: profile.fixture.bundle });
-      const refusal = approval.error ?? approval.refusal({ testSha256: sha256 });
-      need(!refusal, refusal);
-    };
+    const authorize = () => readDoraGrant(path.join(root, 'board'),
+      { cardId: profile.card, project, device: profile.kind, bundle: profile.fixture.bundle }, { testSha256: sha256 });
     await authorize();
     const fixture = await prepareDoraFixture(profile, root, artifact, sha256, scratch);
     const guard = async () => {

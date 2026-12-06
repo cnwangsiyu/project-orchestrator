@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseUiSelector, readCardApproval } from '../board/card-approval.mjs';
+import { parseUiSelector } from '../board/card-approval.mjs';
+import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
@@ -29,7 +30,6 @@ const parser = fileURLToPath(new URL('./device-debug-dialog.py', import.meta.url
 const activityPattern = /^[A-Za-z0-9_.$]+$/;
 const clockPattern = /^\d{10}\.\d{3,9}$/;
 const sensitive = /(?:pass(?:word|phrase|code)|(?:^|[^a-z])(?:pin|otp|2fa|mfa)(?:$|[^a-z])|secret|token|api[_ -]?key|credential|session[_ -]?id|sign[_ -]?in|log[_ -]?in|account|e[_ -]?mail|user[_ -]?name|phone|verification)/i;
-const writeNew = (file, value) => fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 });
 const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? '')
   && !sensitive.test(value) && !/\d{4}|[a-z0-9_-]{20}/i.test(value)
@@ -40,14 +40,10 @@ export function isFixture(profile, bundle, sha256, cardId) {
   return bundle === profile.fixture.bundle && sha256 === profile.fixture.signedSha256 && cardId === profile.card;
 }
 
-export async function grant(board, context, bundle, cardId, request, readApproval = readCardApproval) {
+export async function grant(board, context, bundle, cardId, request, readApproval) {
   need(idPattern.test(cardId ?? '') && bundlePattern.test(bundle ?? '') && bundle.length <= 255,
     'Dora requires a package and an answered approval card');
-  const approval = await readApproval(board, { cardId, project: context.project, device: 'dora-android', bundle });
-  need(!approval.error, approval.error);
-  const decision = approval.evaluate(request);
-  need(!decision.error, decision.error);
-  return decision;
+  return readDoraGrant(board, { cardId, project: context.project, device: 'dora-android', bundle }, request, readApproval);
 }
 
 export function evidencePath(dir, file) {

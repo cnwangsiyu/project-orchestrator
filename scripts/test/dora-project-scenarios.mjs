@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { candidateGuard, discover, requestProjectLease, serveProjectLease } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { leaseProfiles } from '../res/device-host.mjs';
 
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-project-')));
+// A nested suite TMPDIR can be longer than Darwin's Unix socket path limit.
+const root = fs.realpathSync(fs.mkdtempSync('/tmp/dora-project-test-'));
 const socketFile = path.join(root, 'lease.sock');
 const profile = leaseProfiles['dora-android'];
 const bundle = 'org.example.project', name = 'Project Fixture', sha256 = 'a'.repeat(64), cardId = 'C-project';
@@ -21,10 +21,11 @@ const fakePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l
 const resourceFile = path.join(root, 'resources.tsv');
 
 try {
-  fs.writeFileSync(path.join(root, 'cards.ndjson'), [
-    { ...card, event: 'asked', at: '2026-12-04T00:00:00Z' },
-    { id: cardId, event: 'answered', at: '2026-12-04T00:01:00Z', approved: true },
+  const save = (answer, scope = {}) => fs.writeFileSync(path.join(root, 'cards.ndjson'), [
+    { ...card, ...scope, event: 'asked', at: '2026-12-04T00:00:00Z' },
+    { id: cardId, event: 'answered', at: '2026-12-04T00:01:00Z', ...answer },
   ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  save({ approved: true });
   const check = request => grant(root, context, bundle, cardId, request);
   assert.equal((await check({ testSha256: sha256 })).scope.doraRenew, true);
   await assert.rejects(check({ testSha256: 'b'.repeat(64) }), /SHA-256/);
@@ -77,13 +78,27 @@ try {
       assert.fail('unrouted transport');
     },
   };
+  let staged = 0;
   const run = projectActions({ profile, context, board: root, dir: root, ops,
-    stage: async (_, sha) => ({ bundle, name, sha256: sha, signers: ['signer'], artifact: '/private/test.apk', dispose() {} }),
+    stage: async (_, sha) => {
+      staged++;
+      return { bundle, name, sha256: sha, signers: ['signer'], artifact: '/private/test.apk', dispose() {} };
+    },
     ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
       coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } } : null; } } });
   await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'b'.repeat(64) }), /SHA-256/);
+  const install = () => run('install', { ...scope, artifact: '/task/input.apk', sha256 });
+  for (const answer of [{}, { approved: false }, { approved: 'true' }]) {
+    save(answer);
+    await assert.rejects(check({ testSha256: sha256 }), /approved:true/);
+    await assert.rejects(install(), /approved:true/);
+  }
+  save({ approved: true }, { deviceTestTransport: 'dora-resign' });
+  await assert.rejects(install(), /exact device test transport/);
+  assert.equal(staged, 0);
   assert.deepEqual(calls, []);
-  await run('install', { ...scope, artifact: '/task/input.apk', sha256 });
+  save({ approved: true });
+  await install();
   await run('launch', scope);
   await run('open-url', { ...scope, url: 'project://preview' });
   await assert.rejects(run('open-url', { ...scope, url: 'project://different' }), /match/);
@@ -136,7 +151,9 @@ try {
   const request = (verb, options = {}, owner = context) => requestProjectLease(socketFile, { context: owner,
     options: { verb, generation: context.generation, ...options } });
   assert.equal((await request('dora-status')).serial, row.serial);
-  assert.equal((await request('dora-status', {}, { ...context, project: 'wrong-project' })).status, 'FAILED');
+  for (const field of ['by', 'project', 'task']) {
+    assert.equal((await request('dora-status', {}, { ...context, [field]: 'wrong-owner' })).status, 'FAILED');
+  }
   const renewed = await request('dora-renew', { minutes: '1' });
   assert.equal(Date.parse(renewed.expiresAt) - Date.parse(lease.expiresAt), 60_000);
   assert.equal(renewed.generation, lease.generation);

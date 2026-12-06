@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
-import { readCardApproval } from '../board/card-approval.mjs';
+import { readDoraGrant } from './dora-lease-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
@@ -475,9 +475,9 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
       reconcileMarker = check();
       checkClient(profile);
       const guard = recovery ? async () => {
-        const approval = await readCardApproval(path.join(root, 'board'), { cardId: recovery.card, project, device: profile.kind, bundle: recovery.bundle });
-        const refusal = approval.error ?? approval.refusal({ transport: 'dora-resign', testSha256: recovery.inputSha256 });
-        need(!refusal, refusal);
+        await readDoraGrant(path.join(root, 'board'),
+          { cardId: recovery.card, project, device: profile.kind, bundle: recovery.bundle },
+          { transport: 'dora-resign', testSha256: recovery.inputSha256 });
         await guardDoraIosApp(root, serial, recovery);
       } : undefined;
       if (guard) await guard();

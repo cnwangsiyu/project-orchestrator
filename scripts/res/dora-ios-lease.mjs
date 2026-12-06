@@ -3,9 +3,9 @@ import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { readCardApproval } from '../board/card-approval.mjs';
 import { profiles } from './device-host.mjs';
 import { dora, need, safeMessage } from './dora-common.mjs';
+import { leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, idPattern, installTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
 
@@ -19,9 +19,7 @@ const unknown = 'UNVERIFIED';
 const modelPattern = /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/;
 const validModel = model => modelPattern.test(model ?? '') && model !== 'iPhone 15 Pro Max';
 const validSha = sha => /^[a-f0-9]{64}$/.test(sha ?? '');
-const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const json = data => JSON.stringify(data, null, 2) + '\n';
-const identity = ['by', 'project', 'task'];
 const unsupported = {
   logs: 'BDC syslog is filtered by process name, not by verified iOS bundle',
   'open-url': 'BDC open-scheme cannot guarantee dispatch to the approved bundle',
@@ -48,7 +46,7 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
 function parse(verb, args, client = true) {
-  const required = [...identity, ...requiredOptions[verb], ...(client && verb !== 'dora-lease' ? ['session'] : [])];
+  const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && verb !== 'dora-lease' ? ['session'] : [])];
   const optional = verb === 'dora-lease' ? ['serial', 'model', 'os'] : [];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
@@ -57,7 +55,7 @@ function parse(verb, args, client = true) {
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value), leaseUsage);
     opts[name] = value;
   }
-  need(required.every(name => opts[name]) && identity.every(name => idPattern.test(opts[name])) && opts.task !== '.' && opts.task !== '..', leaseUsage);
+  need(required.every(name => opts[name]) && leaseIdentity.every(name => idPattern.test(opts[name])) && opts.task !== '.' && opts.task !== '..', leaseUsage);
   if (opts.session) need(validSession(opts.session), leaseUsage);
   if (opts.minutes) duration(opts.minutes);
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
@@ -81,9 +79,8 @@ export async function approveInstall(root, project, { bundle, sha256, 'approved-
   need(!/^com\.apple(?:\.|$)/i.test(bundle) && !localProfiles.some(profile =>
     [...profile.accountBundleNames ?? [], ...profile.inPlaceOnlyApps ?? [], ...profile.protectedApps ?? []]
       .some(id => id.toLowerCase() === bundle.toLowerCase())), 'protected iOS bundles are not eligible for transient installs');
-  const approval = await readCardApproval(path.join(root, 'board'), { cardId, project, device: 'dora-ios', bundle });
-  const refusal = approval.error ?? approval.refusal({ testSha256: sha256, transport: 'dora-resign' });
-  need(!refusal, refusal);
+  await readDoraGrant(path.join(root, 'board'), { cardId, project, device: 'dora-ios', bundle },
+    { testSha256: sha256, transport: 'dora-resign' });
 }
 
 // Persist a stop before the first write that could leave an app on the phone.
@@ -285,7 +282,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, readyFile
         action = body.action;
         need(Object.hasOwn(actionOptions, action) && Array.isArray(body.args), 'invalid Dora iOS action');
         opts = parse(action, body.args, false);
-        need(identity.every(name => opts[name] === context[name]), 'Dora iOS lease holder, project or task does not match');
+        need(matchesLeaseIdentity(opts, context), 'Dora iOS lease holder, project or task does not match');
       } catch (error) { reply(socket, failure(error)); return; }
       if (busy || stopping) { reply(socket, { status: 'BUSY' }); return; }
       busy = true;
@@ -366,18 +363,14 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   need(profile?.scope === 'card-scoped' && profile.kind === 'dora-ios' && profile.platform === 'ios'
     && profile.country === 'CN' && profile.minOsMajor === 17 && profile.screenshot === 'bdc-screenshot'
     && os.hostname() === profile.host, 'Dora iOS requires the approved main-mini executor');
-  const context = Object.fromEntries(identity.map(name => [name, opts[name]]));
+  const context = Object.fromEntries(leaseIdentity.map(name => [name, opts[name]]));
   const { ready: readyFile, receipt: receiptFile } = opts;
   need(readyFile !== receiptFile, 'use distinct ready and release receipt paths');
   taskOutput(root, context.task, readyFile, '.json'); taskOutput(root, context.task, receiptFile, '.json');
   const seconds = duration(opts.minutes);
   need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
-  const parent = process.ppid, signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-  let interrupted = false, releaseClient;
-  const stopSignal = () => { interrupted = true; };
-  for (const signal of signals) process.on(signal, stopSignal);
-  const running = () => need(!interrupted && parent > 1 && process.ppid === parent, 'Dora iOS lease owner exited or interrupted');
-  try {
+  let releaseClient;
+  return withLeaseOwner('Dora iOS lease owner exited or interrupted', async running => {
     checkClient(profile);
     return await lock('dora-ios', running, async () => {
       checkClient(profile);
@@ -399,7 +392,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         return receipt;
       } finally { releaseClient?.destroySoon(); }
     });
-  } finally { for (const signal of signals) process.off(signal, stopSignal); }
+  });
 }
 
 export const routesDoraIos = (verb, id) => id === 'dora-ios' && (verb === 'dora-lease'

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { dora, command, DoraError, need, safeMessage } from './dora-common.mjs';
+import { leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
 
@@ -18,10 +19,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const label = 'dora-android';
 const maxRequest = 16_384;
 const clean = value => String(value).trim();
-const writeNew = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+const writeJson = (file, data) => writeNew(file, JSON.stringify(data, null, 2) + '\n');
 const boundedModel = model => typeof model === 'string' && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model);
 
-const contextOptions = ['by', 'project', 'task'];
 const leaseOptions = ['model', 'sdk', 'minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
@@ -34,7 +34,7 @@ const allowedOptions = {
 function parse(verb, args) {
   need(Object.hasOwn(allowedOptions, verb), 'operation is not supported on Dora project leases');
   const options = Object.create(null);
-  const allowed = [...contextOptions, ...(verb === 'dora-lease' ? [] : ['lease']), ...allowedOptions[verb]];
+  const allowed = [...leaseIdentity, ...(verb === 'dora-lease' ? [] : ['lease']), ...allowedOptions[verb]];
   for (let i = 0; i < args.length; i += 2) {
     const [flag, value] = args.slice(i, i + 2), name = flag.slice(2);
     need(flag.startsWith('--') && allowed.includes(name) && !Object.hasOwn(options, name)
@@ -145,8 +145,6 @@ function socketPath(generation) {
 
 function transmit(socket, message) { socket.end(JSON.stringify(message) + '\n'); }
 
-function mixContext(left, right) { return contextOptions.every(key => left?.[key] === right[key]); }
-
 // A single owner process holds the host lock and private ADB for the entire
 // generation. The socket exposes only typed, card-checked verbs, never ADB.
 export async function serveProjectLease({ socketFile, context, ops, execute, authorizeRenew, assertRunning, publish, finalized }) {
@@ -162,7 +160,7 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
     let request;
     try { request = JSON.parse(line); } catch { return transmit(socket, { status: 'FAILED', failure: 'invalid Dora request' }); }
     const { verb, generation, ...opts } = request?.options ?? {};
-    if (closing || busy || generation !== context.generation || !mixContext(request?.context, context)
+    if (closing || busy || generation !== context.generation || !matchesLeaseIdentity(request?.context, context)
       || !Object.hasOwn(allowedOptions, verb) || verb === 'dora-lease') {
       return transmit(socket, { status: 'FAILED', failure: 'Dora lease is busy, unavailable or did not match its exact owner' });
     }
@@ -271,17 +269,12 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const socketFile = socketPath(generation);
   const marker = path.join(root, 'locks', '.device-kit-dora-android-quarantine.json');
   const receiptPath = path.join(dir, `dora-${generation}-receipt.json`);
-  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'], parent = process.ppid;
-  let interrupted = false;
-  const stop = () => { interrupted = true; };
-  const assertRunning = () => need(!interrupted && process.ppid === parent && parent > 1, 'Dora lease owner stopped or exited');
   const protectedProfiles = Object.values(profiles).filter(row => row.platform === 'android');
   const guardPackage = target => need(protectedProfiles.every(row => !row.protectedApps?.includes(target)
     && !row.accountBundleNames?.includes(target) && !row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(target))),
   'Dora refuses protected or account app packages');
   guardPackage(bundle);
-  for (const signal of signals) process.on(signal, stop);
-  try {
+  return withLeaseOwner('Dora lease owner stopped or exited', async assertRunning => {
     return await lock(label, assertRunning, async () => {
       need(!fs.lstatSync(marker, { throwIfNoEntry: false }), 'Dora Android requires owner reconciliation of an earlier lease');
       const checkCandidate = row => candidateGuard(root, row);
@@ -301,7 +294,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       await guard(bundle);
       // Leave the marker on forced exit or incomplete cleanup. It contains no
       // provider serial, generation, login material, or transport coordinates.
-      writeNew(marker, { generation, project: context.project, task: context.task, receipt: receiptPath });
+      writeJson(marker, { generation, project: context.project, task: context.task, receipt: receiptPath });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
       const session = { checkCandidate, guard, serve: async ops => {
@@ -319,7 +312,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       try {
         result = await runDoraLease({ profile, serial, model, sdk, seconds, session }, { assertRunning });
         result = { ...result, ...owner, receipt: receiptPath };
-        writeNew(receiptPath, result);
+        writeJson(receiptPath, result);
         if (result.status !== 'UNVERIFIED') {
           need(!fs.lstatSync(socketFile, { throwIfNoEntry: false }), 'Dora lease control socket was not deregistered');
           fs.unlinkSync(marker);
@@ -331,5 +324,5 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         return result;
       } finally { finish(result); }
     });
-  } finally { for (const signal of signals) process.off(signal, stop); }
+  });
 }

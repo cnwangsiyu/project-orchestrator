@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { DoraError } from '../res/dora-common.mjs';
 import { doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 
@@ -260,6 +261,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       call, startAdb, now: () => clock,
       assertRunning: () => { if (options.interrupted && launchAttempted) throw Error('signal'); },
       guard: async () => { if (options.otherOwner) throw Error('owned by someone else'); },
+      authorize: async () => { if (options.revokedApproval) throw new DoraError('card no longer approves this install'); },
     });
     assert.equal(result.serial, serial);
     assert.equal(result.model, deviceModel);
@@ -270,6 +272,13 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
+
+const revoked = await scenario({ revokedApproval: true });
+assert.equal(revoked.result.status, 'FAILED');
+assert.match(revoked.result.failure, /card no longer approves this install/);
+assert.equal(revoked.result.outcomes.install, 'NOT_DISPATCHED');
+assert.equal(revoked.result.cleanup.release, 'generation absent');
+assert(!revoked.calls.some(step => ['install', 'uninstall', 'launch'].includes(step)));
 
 const project = await scenario({ projectLease: true, renewLostReply: true });
 assert.equal(project.result.status, 'PASS');
