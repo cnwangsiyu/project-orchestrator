@@ -2306,12 +2306,18 @@ async function prepareSeeds(opts, temp, state) {
       else files.push(file);
     };
     inspect(local);
+    const seedFindings = [];
     for (const file of files) {
       const bytes = fs.readFileSync(file);
       if (bytes.subarray(0,6).toString() === 'bplist') throw Error('binary plist seed needs a source-only export');
-      if (!bytes.includes(0) && transferFindings(bytes.toString('utf8'), { dsl: /\.(?:gradle|kts|js|mjs|ts)$/.test(file) }).length)
-        throw Error(`pre-transfer credential gate refused seed contents for ${input.name}`);
+      if (bytes.includes(0)) continue;
+      // Name the file (relative to the seed) and the matched key so callers can tell a real secret from a false positive; never the value.
+      for (const hit of transferFindings(bytes.toString('utf8'), { dsl: /\.(?:gradle|kts|js|mjs|ts)$/.test(file) }))
+        seedFindings.push(`${JSON.stringify(isFile ? path.basename(file) : path.relative(local, file))} key=${hit.key} count=${hit.count}`);
     }
+    if (seedFindings.length) throw Error(`pre-transfer credential gate refused seed contents for ${input.name}: `
+      + seedFindings.slice(0, 20).join('; ') + (seedFindings.length > 20 ? `; +${seedFindings.length - 20} more` : '')
+      + '. Blank those fields in the seed, or add a repo-level allow entry in references/devbox-run.md for proven non-secrets.');
     const seedRepo = path.join(temp, `seed-${input.name}`); fs.mkdirSync(seedRepo);
     fs.cpSync(local,path.join(seedRepo,'content'),{recursive:true});
     const git = async args => checked(await execute('git', ['-C',seedRepo,...args],{state}), 'seed snapshot');

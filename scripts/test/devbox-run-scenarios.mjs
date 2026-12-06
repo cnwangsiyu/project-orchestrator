@@ -1320,7 +1320,7 @@ async function inputScenarios() {
   assert.notEqual(wrong.code,0);assert.match(wrong.stderr,/seed hash\/size mismatch/);assert.equal(mismatch.events().length,0);
   const denied=fixture();fs.writeFileSync(path.join(denied.repo,'private.txt'),'password='+['fixture','credential'].join('-'));
   const deniedSeed=await run(denied,['--input',`name=asset,hash=${actual.hash},rebuildable=yes,cost=1s,size=0.01,seed=private.txt`]);
-  assert.notEqual(deniedSeed.code,0);assert.match(deniedSeed.stderr,/credential gate refused seed/);assert.equal(denied.events().length,0);
+  assert.notEqual(deniedSeed.code,0);assert.match(deniedSeed.stderr,/credential gate refused seed contents for asset: "private\.txt" key=password count=1/);assert.doesNotMatch(deniedSeed.stderr,/fixture-credential/);assert.equal(denied.events().length,0);
   const directory=fixture();directory.env.RES_COMMAND=f.env.RES_COMMAND;
   const seedDir=path.join(directory.dir,'directory-seed');fs.mkdirSync(path.join(seedDir,'assets'),{recursive:true});
   fs.writeFileSync(path.join(seedDir,'assets/item.txt'),'sample');fs.writeFileSync(path.join(seedDir,'assets.json'),JSON.stringify({layout:'sample'}));
