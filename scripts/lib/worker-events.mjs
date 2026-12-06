@@ -506,13 +506,28 @@ export const deliver = (owner, print) => {
 };
 
 // One cursor per watcher; unchanged polls perform only stat, not open/read/JSON.parse.
-export const createEventTail = (owner) => {
+export const createEventTail = (owner, { checkpoint } = {}) => {
   if(shortOwner(owner)) owner=eventOwner(owner,readEvents());
   let identity = null, offset = 0, rest = '', decoder = new StringDecoder('utf8');
   const fullIds = new Set();
   const rows = new Map(), needle = `"owner":${JSON.stringify(owner)}`;
   const stats = { reads: 0, bytes: 0, parsed: 0 };
+  if (checkpoint?.version === 1 && checkpoint.owner === owner && typeof checkpoint.identity === 'string'
+    && Number.isSafeInteger(checkpoint.offset) && checkpoint.offset >= 0
+    && Array.isArray(checkpoint.fullIds) && Array.isArray(checkpoint.rows)) {
+    identity = checkpoint.identity; offset = checkpoint.offset;
+    rest = typeof checkpoint.rest === 'string' ? checkpoint.rest : '';
+    if (typeof checkpoint.utf8 === 'string') decoder.write(Buffer.from(checkpoint.utf8, 'base64'));
+    for (const id of checkpoint.fullIds.filter(fullOwner)) fullIds.add(id);
+    for (const row of parseRows(checkpoint.rows.map(row => JSON.stringify(row)).join('\n'))) rows.set(row.id, row);
+  }
+  let complete = false;
   return { stats, rows: () => normalizeOwners([...rows.values()], [...fullIds]).sort((a, b) => (a.seq ?? a.t) - (b.seq ?? b.t)),
+    complete: () => complete,
+    checkpoint: () => ({ version: 1, owner, identity, offset, rest,
+      // Preserve only the undecoded bytes, including a multibyte character split at the scan boundary.
+      utf8: decoder.lastNeed ? decoder.lastChar.subarray(0, decoder.lastTotal - decoder.lastNeed).toString('base64') : '',
+      fullIds: [...fullIds], rows: [...rows.values()] }),
     prune: (ack, retainProgress) => {
       const own = normalizeOwners([...rows.values()],[...fullIds]), snapshot = inbox(own, owner, ack), running = new Set(snapshot.running.map((row) => row.id));
       const keep = new Set([...snapshot.pending, ...snapshot.running, ...snapshot.questions].map((row) => row.id));
@@ -523,21 +538,23 @@ export const createEventTail = (owner) => {
         else if (row.mayRun && !running.has(id)) rows.set(id, { ...row, mayRun: false, settled: true });
       }
     },
-    read: async () => {
-      let stat; try { stat = await fsp.stat(eventFile()); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+    read: async ({ maxBytes = Infinity, deadlineAt = Infinity } = {}) => {
+      complete = false;
+      let stat; try { stat = await fsp.stat(eventFile()); } catch (e) { if (e.code === 'ENOENT') { identity = null; offset = 0; rest = ''; rows.clear(); fullIds.clear(); complete = true; return []; } throw e; }
       const key = `${stat.dev}:${stat.ino}`;
       if (identity !== key || stat.size < offset) {
         identity = key; offset = 0; rest = ''; decoder = new StringDecoder('utf8'); rows.clear(); fullIds.clear();
       }
-      if (stat.size === offset) return [];
+      if (stat.size === offset) { complete = true; return []; }
       let fd; const added = [];
       try {
         fd = await fsp.open(eventFile(), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         const actual = await fd.stat();
         if (`${actual.dev}:${actual.ino}` !== key) return [];
         const buffer = Buffer.alloc(65536);
-        while (offset < actual.size) {
-          const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, actual.size - offset), offset);
+        const readUntil = Math.min(actual.size, offset + maxBytes);
+        while (offset < readUntil && Date.now() < deadlineAt) {
+          const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, readUntil - offset), offset);
           if (!bytesRead) break;
           offset += bytesRead; stats.reads++; stats.bytes += bytesRead;
           rest += decoder.write(buffer.subarray(0, bytesRead));
@@ -552,6 +569,7 @@ export const createEventTail = (owner) => {
             for (const row of parseRows(line)) if ((row.owner === owner || shortOwner(row.owner)) && !rows.has(row.id)) { rows.set(row.id, row); added.push(row); }
           }
         }
+        complete = offset >= actual.size;
         return added;
       } finally { if (fd) await fd.close().catch(() => {}); }
     } };
@@ -560,10 +578,10 @@ const readAckAsync = async (owner) => {
   let raw = ''; try { raw = await fsp.readFile(ackFile(owner), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   return parseAck(raw, owner);
 };
-export const readInboxAsync = async (owner) => {
+export const readInboxAsync = async (owner, { rows } = {}) => {
   if(shortOwner(owner)) owner=eventOwner(owner,readEvents());
-  const tail = createEventTail(owner); await tail.read();
-  return inbox(tail.rows(), owner, await readAckAsync(owner));
+  if (!rows) { const tail = createEventTail(owner); await tail.read(); rows = tail.rows(); }
+  return inbox(rows, owner, await readAckAsync(owner));
 };
 const atomicAsync = async (file, value) => {
   const tmp = `${file}.${process.pid}.${randomUUID()}`; let fd;

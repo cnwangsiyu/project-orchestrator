@@ -262,8 +262,13 @@ try {
   hook.stdin.end(JSON.stringify({ session_id: owner, hook_event_name: 'Stop' }));
   assert.deepEqual(await once(hook, 'close'), [0, null]);
   const { reason } = JSON.parse(hookOutput);
-  assert.match(reason, /delivered .*thread=watch-start/);
-  assert.match(reason, /NOT DELIVERED .*thread=claude-live/);
+  assert.match(reason, /UNCONFIRMED worker rules \(deferred to watcher/,
+    'pending results take priority over network rules pushes inside the 220ms hook');
+  assert.match(reason, new RegExp(`rules-push --owner ${owner}`));
+  const deferredPush = await cli(['rules-push', '--owner', owner]);
+  assert.equal(deferredPush.code, 1, 'unsupported Claude steering remains a reported partial delivery');
+  assert.match(deferredPush.stdout, /delivered .*thread=watch-start/);
+  assert.match(deferredPush.stdout, /NOT DELIVERED .*thread=claude-live/);
   assert.equal(workerRulesVersion(later), v4);
   const mine = await cli(['mine', '--owner', owner]);
   assert.equal(mine.code, 0, mine.stderr);

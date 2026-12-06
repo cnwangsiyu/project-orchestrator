@@ -3,10 +3,11 @@ import fs from 'node:fs/promises';
 import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { orchestrator } from './lib/hook-context.mjs';
-import { writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
+import { orchestrator, readSmall } from './lib/hook-context.mjs';
+import { heartbeatFile, writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
+import { readHookInbox } from './lib/hook-inbox.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
-import { validOwner, readInboxAsync, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
+import { validOwner, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
 import { captureStopTasks, stopBackgroundState } from './lib/worker-background.mjs';
 import { deliverAnswers, answerLine } from './lib/user-queue.mjs';
 import { projectForOwner } from './lib/task-board.mjs';
@@ -18,46 +19,72 @@ process.on('uncaughtException', () => process.exit(0));
 process.on('unhandledRejection', () => process.exit(0));
 // Bound work inside the process; the settings timeout also covers cold process startup.
 const startedAt = Date.now();
-let deadlineAt = startedAt + 220;
+const deadlineAt = startedAt + 220;
 const timeout = async () => {
   await Promise.race([cleanupRulesDelivery(), new Promise(resolve => setTimeout(resolve, 40))]);
   process.exit(0);
 };
-let deadline = setTimeout(timeout, 220);
+const deadline = setTimeout(timeout, 220);
 try {
   let raw = '';
-  for await (const part of process.stdin) { raw += part; if (Buffer.byteLength(raw) > 65536) throw Error('large input'); }
+  for await (const part of process.stdin) { raw += part; if (Buffer.byteLength(raw) > 1024 * 1024) throw Error('large input'); }
   const input = JSON.parse(raw);
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
     || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);
-  const seen = await readSeen();
-  const isOrchestrator = await orchestrator(input, seen);
+  let isOrchestrator = await orchestrator(input, {}, { cheap: true });
+  if (isOrchestrator === false) process.exit(0);
+  if (isOrchestrator === null) {
+    // Claude's hook payload often has no title. A previous validated heartbeat is
+    // a tiny recognition cache; explicit/registered worker exclusions ran above.
+    try {
+      const prior = JSON.parse(await readSmall(heartbeatFile(input.session_id), 4096));
+      if (prior.sessionId === input.session_id && ['Stop', 'SessionStart'].includes(prior.event)) isOrchestrator = true;
+    } catch {}
+  }
   if (isOrchestrator) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+  // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
+  let rulesAvailable = false, rulesTimer;
+  const seen = await Promise.race([
+    readSeen().then(value => { rulesAvailable = true; return value; }).catch(() => ({})),
+    new Promise(resolve => { rulesTimer = setTimeout(() => resolve({}), 15); }),
+  ]);
+  clearTimeout(rulesTimer);
+  const useRules = rulesAvailable;
+  if (isOrchestrator === null) {
+    isOrchestrator = await orchestrator(input, seen);
+    if (isOrchestrator) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+  }
   await captureStopTasks(input).catch(() => {});
   if (!isOrchestrator) process.exit(0);
   const owner = input.session_id, start = input.hook_event_name === 'SessionStart';
+  const scanned = await readHookInbox(owner, { deadlineAt: Math.min(Date.now() + 60, deadlineAt - 110) });
+  if (!scanned.complete) process.exit(0);
+  const snapshot = scanned.snapshot;
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
-    await stopBackgroundState(owner, input.background_tasks, await readInboxAsync(owner), { ancestryDeadline: deadlineAt - 80 });
+    await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100) });
     process.exit(0);
   }
   if (start && process.env.CLAUDE_ENV_FILE) {
     // Append only the public owner ID; never read or copy the environment file.
     await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${owner}'\n`);
   }
-  await withRulesDelivery(input, seen, {}, async (rules) => {
+  const deliveryAction = async (rules) => {
     let rulesReason = rules?.reason;
     if (rules) {
-      const lines = await pushWorkerRules({ owner, digest: rules.digest, onWork: () => {
-        clearTimeout(deadline);
-        deadlineAt = startedAt + 1600;
-        deadline = setTimeout(timeout, Math.max(1, deadlineAt - Date.now()));
-      } }).catch(() => ['NOT DELIVERED worker rules (tracking state unavailable)']);
+      // The tracked watcher also polls worker rules. Inbox results take priority;
+      // network probes must never extend this hook's fixed user-facing deadline.
+      const deferred = [`UNCONFIRMED worker rules (deferred to watcher; retry codex-worker rules-push --owner ${owner})`];
+      let pushTimer;
+      const lines = snapshot.pending.length ? deferred : await Promise.race([
+        pushWorkerRules({ owner, digest: rules.digest }).catch(() => ['NOT DELIVERED worker rules (tracking state unavailable)']),
+        new Promise(resolve => { pushTimer = setTimeout(() => resolve(deferred), Math.max(1, Math.min(40, deadlineAt - Date.now() - 100))); }),
+      ]);
+      clearTimeout(pushTimer);
       rulesReason = [rulesReason, ...lines].join('\n');
     }
-    const snapshot = await readInboxAsync(owner);
     const background = start ? { covered: new Set(), suppressed: new Set() }
-      : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: deadlineAt - 80 });
+      : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100) });
     const output = async (notice) => {
       const reason = `${notice}\n\n${REPLY_LANGUAGE_REMINDER}`;
       await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
@@ -79,7 +106,7 @@ try {
       const reason = rows.map(hookEventLine).join('\n')
         + '\nAnswer open questions promptly with codex-worker reply; after its timeout the worker proceeds with its stated default (or ends BLOCKED without one). Handle finished workers first; use codex-worker watch as a run_in_background task for asks/risk notes; live tracked start/turn/exec followers cover completion wakes.';
       await outputWithAnswers(reason);
-    }, 10);
+    }, 10, { rows: scanned.rows });
     if (delivery.failed || visible) return;
     if (await outputWithAnswers('', true)) return;
     if (rules) { await output(rulesReason); return; }
@@ -113,7 +140,9 @@ try {
     const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'codex-worker.mjs');
     const reason = `arm the watcher: run ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} watch --owner ${owner} as a background task (run_in_background), never detach with &. Coverage required for ${workers}. ${running.length} worker(s) may still be running; reconcile with codex-worker mine --owner ${owner}. (${why})`;
     await output(reason);
-  });
+  };
+  if (useRules) await withRulesDelivery(input, seen, {}, deliveryAction);
+  else await deliveryAction(null);
 } catch {} finally {
   // Let a completed hook exit naturally, while keeping the deadline armed if
   // an abandoned heartbeat filesystem request is still holding the event loop.

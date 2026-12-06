@@ -235,7 +235,18 @@ Acknowledgement write failure or contention is silent and never falls through to
 It shares the digest hook's orchestrator detection and delivers pending global-rule changes in the same block reason; successful output records the seen-version acknowledgement in `_shared/rules-seen.json`.
 SessionStart delivers the same inbox as additionalContext and restores the public owner bridge.
 Async disk operations have a 220 ms internal fail-open deadline; cold Node startup is outside that budget and
-is covered by the two-second settings timeout, not a guaranteed sub-300 ms wall time.
+is covered by the settings timeout, not a guaranteed sub-300 ms wall time. Heartbeats precede rules-history reads
+for sessions recognized from their title, roster, skill directory or previous validated heartbeat;
+registered workers remain excluded. The prior-heartbeat lookup also covers title-less Claude hook payloads.
+Rules-history reads get 15 ms, ancestry probes share 20 ms, and worker-rule network probes cannot extend the deadline.
+Pending inbox results take priority over worker-rule pushes; the tracked watcher retries pushes, and the hook names
+the explicit `codex-worker rules-push --owner <id>` retry when a push is deferred.
+The hook accepts up to 1 MiB of input so larger background-task lists do not hit the former 64 KiB cutoff.
+Each Stop/SessionStart scans at most 256 KiB of events and saves a derived per-owner cursor in
+`_shared/worker-hook-cursors/`. An incomplete scan continues at the next hook without acknowledging results.
+Once caught up, delivery reuses that snapshot and commits at most ten notices after successful output.
+Cursor corruption, log rotation, truncation or a changed consumed boundary causes a safe rescan; cursor writes
+never count as delivery. Board/CLI inbox inspection remains read-only and does not use these hook cursors.
 The nightly `workerInbox` section reports per owner p50/p90/max finish-to-delivery milliseconds,
 window and total pending counts, unknown latency count, seven-day retention and window launches missing identity.
 

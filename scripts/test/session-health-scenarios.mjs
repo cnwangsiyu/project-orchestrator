@@ -298,6 +298,9 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(manuallyRecovered, untrusted).needsAttention, false);
   assert.equal(forAgent(manuallyRecovered, untrusted).manualRespawnReason, null);
   assert.equal(forAgent(manuallyRecovered, untrusted).recoveryPending, false);
+  assert.equal(forAgent(manuallyRecovered, untrusted).confirmedRecoveryAt, result.at,
+    'a fresh Stop heartbeat confirms the failed trust attempt without respawning again');
+  assert.deepEqual(respawns.filter(id => id === untrusted.id), [untrusted.id]);
   console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, restart-safe kinds, cooldown, busy escalation, trust failure and resume verification');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

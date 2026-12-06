@@ -66,7 +66,7 @@ export const orchestratorRoster = async (shared = rulesShared()) =>
 export const orchestratorTitle = (title, roster) =>
   typeof title === 'string' && !retiredOrchestratorTitle(title) && (/主对话$/.test(title.trim()) || roster?.has(title.trim()));
 
-export const orchestrator = async (input, seen) => {
+export const orchestrator = async (input, seen, { cheap = false } = {}) => {
   const title = input.session_title ?? input.session_name ?? input.title ?? input.name;
   if (retiredOrchestratorTitle(title ?? seen[input.session_id]?.title)) return false;
   // Explicit worker metadata wins over a shared skill cwd, transcript marker or cached recognition.
@@ -74,5 +74,7 @@ export const orchestrator = async (input, seen) => {
   if (seen[input.session_id]?.orchestrator) return true;
   if (orchestratorTitle(title)) return true;
   if (typeof input.cwd === 'string' && path.resolve(input.cwd) === SKILL_ROOT) return true;
-  return orchestratorTitle(title, await orchestratorRoster()) || await transcriptHint(input.transcript_path);
+  if (orchestratorTitle(title, await orchestratorRoster())) return true;
+  // Heartbeats must not wait for the shared rules history or transcript probes.
+  return cheap ? null : await transcriptHint(input.transcript_path);
 };
