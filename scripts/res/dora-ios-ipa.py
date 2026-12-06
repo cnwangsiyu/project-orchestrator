@@ -1,0 +1,76 @@
+"""Stage the exact card-pinned IPA without extracting an app or signing it."""
+import hashlib
+import json
+import os
+import pathlib
+import plistlib
+import re
+import stat
+import sys
+import zipfile
+
+
+def stage(source, destination, pin):
+    if not source.endswith('.ipa') or os.path.realpath(source) != source:
+        raise ValueError('expected a canonical IPA path')
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as original:
+        info = os.fstat(original.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 2 * 1024**3:
+            raise ValueError('expected a bounded IPA file')
+        digest, remaining = hashlib.sha256(), info.st_size
+        with open(destination, 'xb') as staged:
+            while remaining:
+                chunk = original.read(min(remaining, 1024**2))
+                if not chunk:
+                    raise ValueError('short input')
+                remaining -= len(chunk)
+                digest.update(chunk)
+                staged.write(chunk)
+            if original.read(1) or digest.hexdigest() != pin:
+                raise ValueError('input does not match card pin')
+
+    with zipfile.ZipFile(destination) as archive:
+        entries = {}
+        for item in archive.infolist():
+            name = item.orig_filename.rstrip('/')
+            if (name.casefold() in entries or '\\' in name or '\x00' in name
+                    or any(part in ('', '.', '..') for part in name.split('/'))):
+                raise ValueError('ambiguous IPA archive')
+            entries[name.casefold()] = item
+        apps = set()
+        for name in entries:
+            parts = name.split('/')
+            for i, part in enumerate(parts):
+                if part.endswith('.app'):
+                    if i != 1 or parts[0] != 'payload':
+                        raise ValueError('nested or non-payload apps are not supported')
+                    apps.add('/'.join(parts[:i + 1]))
+        if len(apps) != 1:
+            raise ValueError('expected one payload app')
+        info = entries[apps.pop() + '/info.plist']
+        if (not re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', info.orig_filename)
+                or info.file_size > 1024**2 or stat.S_ISLNK(info.external_attr >> 16)):
+            raise ValueError('unusable IPA Info.plist')
+        plist = plistlib.loads(archive.read(info))
+        executable = plist['CFBundleExecutable']
+        if not isinstance(executable, str) or pathlib.PurePosixPath(executable).name != executable or executable in ('', '.', '..'):
+            raise ValueError('invalid app executable name')
+        binary_path = info.filename[:-len('Info.plist')] + executable
+        binary = archive.getinfo(binary_path)
+        if not binary.file_size or binary.is_dir() or stat.S_ISLNK(binary.external_attr >> 16):
+            raise ValueError('invalid app executable')
+        result = dict(bundle=plist['CFBundleIdentifier'], name=plist.get('CFBundleDisplayName') or plist['CFBundleName'],
+                      version=plist['CFBundleShortVersionString'], build=plist['CFBundleVersion'])
+        if any(not isinstance(value, str) or not 0 < len(value) <= 255 or not value.isprintable() for value in result.values()):
+            raise ValueError('invalid app metadata')
+        return result
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        print(json.dumps(stage(*sys.argv[1:])))
+    except Exception:
+        # Do not print IPA contents or caller paths on rejection.
+        sys.exit(1)

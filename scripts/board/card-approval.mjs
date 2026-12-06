@@ -20,6 +20,7 @@ function scopeFields(row) {
   for (const [field, names, valid] of [
     ['devices', ['devices'], value => Array.isArray(value) && value.length && value.every(matches(idPattern))],
     ['bundle', ['deviceTestPackage'], matches(bundlePattern)],
+    ['transport', ['deviceTestTransport'], value => value === 'dora-resign'],
     ['urls', ['deviceTestReadOnlyUrl'], value => list(value).every(textLine)],
     ['keys', ['deviceTestKeys'], value => Array.isArray(value) && value.every(key => ['HOME', 'POWER', 'BACK'].includes(key))],
     ['uiTargets', ['deviceTestUiTargets'], value => Array.isArray(value) && value.every(parseUiSelector)],
@@ -33,14 +34,15 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = ['bundle', 'textField', 'submit'].includes(field) ? value : list(value);
+    scope[field] = ['bundle', 'transport', 'textField', 'submit'].includes(field) ? value : list(value);
   }
   return scope;
 }
 
 function mergeScope(base, change) {
-  const { bundle = base.bundle, devices = base.devices } = change;
+  const { bundle = base.bundle, devices = base.devices, transport = base.transport } = change;
   const expandsTarget = base.bundle && bundle !== base.bundle
+    || transport !== base.transport
     || base.devices && devices.some(device => !base.devices.includes(device));
   // A newly named target does not inherit pins, URLs or keys from another target.
   return { ...(expandsTarget ? {} : base), devices, bundle, ...change };
@@ -73,6 +75,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
   return {
     requiresInstalledSha,
     evaluate(request = {}) {
+      const matchesTransport = scope => scope.transport === request.transport;
       const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore } = request;
       const matchesUrl = scope => url === undefined || scope.urls?.includes(url);
       const matchesKey = scope => key === undefined || scope.keys?.includes(key);
@@ -86,7 +89,8 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
         && (!Object.hasOwn(request, 'restoreSha256') || hasSha(scope.restoreShas, restoreSha256))
         && (!Object.hasOwn(request, 'installedSha256') || !pinned || hasSha(scope.testShas, installedSha256)
           || allowInstalledRestore && hasSha(scope.restoreShas, installedSha256));
-      const withUrl = targets.filter(matchesUrl), withKey = withUrl.filter(matchesKey);
+      const withTransport = targets.filter(matchesTransport);
+      const withUrl = withTransport.filter(matchesUrl), withKey = withUrl.filter(matchesKey);
       const withSelector = withKey.filter(matchesSelector), withText = withSelector.filter(matchesText);
       const withField = withText.filter(matchesField), permitted = withField.filter(matchesSubmit);
       const grant = permitted.find(scope => matchesShas(scope, requiresInstalledSha));
@@ -96,10 +100,11 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
         const selectors = evidence.flatMap(scope => [...(scope.uiTargets ?? []), ...(scope.textField ? [scope.textField] : [])]);
         return { scope: grant, selectors: [...new Set(selectors)] };
       }
-      if (ignoredTargets.some(scope => matchesUrl(scope) && matchesKey(scope) && matchesSelector(scope) && matchesText(scope)
+      if (ignoredTargets.some(scope => matchesTransport(scope) && matchesUrl(scope) && matchesKey(scope) && matchesSelector(scope) && matchesText(scope)
         && matchesField(scope) && matchesSubmit(scope)
         && matchesShas(scope, requiresInstalledSha || isPinned(scope)))) return { error: scopeChange };
       if (!targets.length) return { error: 'approval card must identify the exact device and package' };
+      if (!withTransport.length) return { error: 'approval card must name the exact device test transport' };
       if (!withUrl.length) return { error: 'URL must match the read-only navigation URL recorded on the approval card' };
       if (!withKey.length) return { error: 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card' };
       if (!withSelector.length) return { error: 'UI selector must be explicitly listed on the approval card' };

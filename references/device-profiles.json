@@ -9,8 +9,8 @@
       "maxLeaseSec": 1800,
       "minOsMajor": 17,
       "screenshot": "bdc-screenshot",
-      "scope": "read-only",
-      "installTrial": {
+      "scope": "card-scoped",
+      "historicalReconciliation": {
         "card": "C-20261205-dora-ios-install",
         "project": "dora-ios",
         "task": "R-dora-ios-install2",

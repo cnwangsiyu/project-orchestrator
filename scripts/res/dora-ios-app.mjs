@@ -1,11 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 import { command, need } from './dora-common.mjs';
 
-const maxIpaBytes = 1024 * 1024;
-const bundlePattern = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+export const bundlePattern = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isBundle = value => typeof value === 'string' && bundlePattern.test(value);
 
@@ -28,7 +24,7 @@ export function inventoryContains(data, bundle) {
     });
   }
   need(ids?.every(isBundle) && new Set(ids).size === ids.length, 'BDC app inventory is unverified');
-  return ids.includes(bundle);
+  return ids.some(id => id.toLowerCase() === bundle.toLowerCase());
 }
 
 export function verifyApp(data, fixture) {
@@ -41,15 +37,24 @@ export function verifyApp(data, fixture) {
   const build = field(data, ['CFBundleVersion', 'bundleVersion', 'buildVersion', 'build']);
   need(name === fixture.name && version === fixture.version
     && (typeof build === 'string' || Number.isSafeInteger(build)) && String(build) === fixture.build,
-    'BDC did not verify the installed fixture name, version and build');
+    'BDC did not verify the installed app name, version and build');
   const signer = {};
-  const team = data.TeamIdentifier ?? data.teamIdentifier;
+  const reported = data.Entitlements ?? data.entitlements;
+  const team = data.TeamIdentifier ?? data.teamIdentifier ?? reported?.['com.apple.developer.team-identifier'];
   const fingerprint = data.SignerSHA256 ?? data.signerSha256;
   const type = data.SigningType ?? data.signingType;
   if (typeof team === 'string' && /^[A-Z0-9]{10}$/.test(team)) signer.team = team;
   if (typeof fingerprint === 'string' && /^[a-f0-9]{64}$/i.test(fingerprint)) signer.sha256 = fingerprint;
   if (['Development', 'Enterprise', 'Distribution', 'Ad Hoc', 'App Store'].includes(type)) signer.type = type;
-  return { bundle: fixture.bundle, name, version, build: String(build), ...(Object.keys(signer).length && { signer }) };
+  // Keep public entitlement names and boolean flags, never arbitrary provider values.
+  const entitlements = {};
+  if (object(reported)) for (const [key, value] of Object.entries(reported).slice(0, 128)) {
+    if (/^[A-Za-z][A-Za-z0-9.-]{0,119}$/.test(key)) {
+      Object.defineProperty(entitlements, key, { value: typeof value === 'boolean' ? value : 'reported', enumerable: true });
+    }
+  }
+  return { bundle: fixture.bundle, name, version, build: String(build), ...(Object.keys(signer).length && { signer }),
+    ...(Object.keys(entitlements).length && { entitlements }) };
 }
 
 export function foregroundIs(data, bundle, record = () => {}) {
@@ -75,27 +80,6 @@ export function foregroundIs(data, bundle, record = () => {}) {
   record({ shape: Array.isArray(data) ? 'array' : typeof data, lines: lines.length, bundleMatches: ids.size, commandError });
   need(!commandError && ids.size === 1, 'BDC foreground readback is unverified');
   return ids.has(bundle);
-}
-
-export function readTrialIpa(ipa, pin) {
-  need(path.isAbsolute(ipa) && path.extname(ipa) === '.ipa' && fs.realpathSync(ipa) === ipa,
-    'Dora iOS trial IPA must be a canonical file path');
-  const fd = fs.openSync(ipa, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const stat = fs.fstatSync(fd);
-    need(stat.isFile() && stat.size > 0 && stat.size <= maxIpaBytes, 'Dora iOS trial IPA is not a bounded file');
-    const bytes = Buffer.alloc(stat.size + 1);
-    let size = 0;
-    while (size < bytes.length) {
-      const count = fs.readSync(fd, bytes, size, bytes.length - size, null);
-      if (!count) break;
-      size += count;
-    }
-    const exact = bytes.subarray(0, size);
-    need(size === stat.size && createHash('sha256').update(exact).digest('hex') === pin,
-      'Dora iOS trial IPA differs from the card-pinned input');
-    return exact;
-  } finally { fs.closeSync(fd); }
 }
 
 export async function guardDoraIosApp(root, serial, fixture) {

@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
+import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
+import { verifyApp } from '../res/dora-ios-app.mjs';
+
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
+const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
+const { project, task, by } = context;
+const dir = path.join(root, 'tasks', task);
+const cardLog = path.join(root, 'board', 'cards.ndjson');
+const marker = path.join(root, 'locks', '.device-kit-dora-ios-quarantine.json');
+const id = 'C-dora-fixture', bundle = 'org.example.app', sha256 = 'a'.repeat(64);
+const serial = 'FAKE-IOS-001', model = 'iPhone 17', osVersion = '26.6.1';
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=', 'base64');
+const appOpts = { bundle, artifact: '/fixture.ipa', sha256, 'approved-card': id };
+const identity = { bundle, name: 'Fixture', version: '1.0', build: '7' };
+const asked = { id, project, event: 'asked', title: 'Fixture install', devices: ['dora-ios'],
+  deviceTestPackage: bundle, deviceTestTransport: 'dora-resign', testArtifactSha256: sha256 };
+const answered = { id, project, event: 'answered', approved: true, answer: 'Approve' };
+const writeCards = (...events) => fs.writeFileSync(cardLog, events.map((row, index) => JSON.stringify({ at: new Date(1_700_000_000_000 + index * 1000).toISOString(), ...row })).join('\n') + '\n');
+const installReply = (text, code = 0) => classifyInstallReply({ code, output: Buffer.from(text), stderr: Buffer.alloc(0) });
+
+function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
+  denied = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false } = {}) {
+  const trace = [], installed = new Set(exists ? [bundle] : []);
+  let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
+  const gate = async () => { if (!live) throw Error('lease lost'); };
+  const bdc = {
+    async stage() { trace.push('stage'); return { ...identity, bundle: stageBundle ?? bundle, ipa: '/staged.ipa' }; },
+    async installStaged() {
+      trace.push('install');
+      if (lostAfterInstall) live = false;
+      if (!absentAfter) installed.add(bundle);
+      return reply;
+    },
+    async contains(id) { trace.push('inventory'); return installed.has(id); },
+    async app(id) {
+      trace.push('identify');
+      if (invalidApp) throw Error('unexpected identity');
+      return { ...identity, ...id, signer: { team: 'AABBCCDDEE' } };
+    },
+    async launch() { trace.push('launch'); foreground = true; },
+    async terminate() { trace.push('terminate'); foreground = false; },
+    async processExists() { trace.push('process'); return foreground; },
+    async foreground(id, _, record = () => {}) {
+      trace.push('foreground'); record({ bundleMatches: 1 });
+      return foreground && !(++foregroundReads === 3 && leaveForeground);
+    },
+    async screenshot() { trace.push('screenshot'); return png; },
+    async uninstall(id) { trace.push('uninstall'); installed.delete(id); },
+  };
+  const receipt = { cleanup: {} };
+  const io = { receipt, bdc, gate, budget: () => 20_000, deadline: () => deadlineAt,
+    phone: async (fn) => { await gate(); const result = await fn(20_000); await gate(); return result; },
+    renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
+    setCleanup: fn => { clean = fn; },
+  };
+  const { actions } = leaseActions(io, { root, serial, context, now: () => 1_800_000_000_000,
+    assertRunning: () => {}, authorize: async () => { trace.push('card'); if (denied) throw Error('scope refused'); },
+    guard: async () => { trace.push('guard'); if (badIdentity) { live = false; await gate(); } },
+    stop: { check: () => {}, mark: () => trace.push('quarantine') } });
+  return { actions, trace, clean: () => clean(), receipt, bdc };
+}
+
+try {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.dirname(cardLog));
+  fs.mkdirSync(path.dirname(marker));
+  fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  const approve = (opts = appOpts, leaseProject = project) => approveInstall(root, leaseProject, opts);
+  for (const rows of [[asked], [asked, { ...answered, approved: false }],
+    [{ ...asked, devices: ['iphone11'] }, answered], [{ ...asked, deviceTestTransport: undefined }, answered],
+    [{ ...asked, deviceTestTransport: 'local' }, answered], [{ ...asked, testArtifactSha256: undefined }, answered],
+    [{ ...asked, testArtifactSha256: ['b'.repeat(64)] }, answered],
+    [{ ...asked, testArtifactSha256: undefined }, answered, { id, project, event: 'scope', by: 'peer',
+      scopeSource: asked.title, testArtifactSha256: sha256 }]]) {
+    writeCards(...rows); await assert.rejects(approve());
+  }
+  writeCards(asked, answered);
+  await approve();
+  await assert.rejects(approve(appOpts, 'other-project'), /lease project/);
+  await assert.rejects(approve({ ...appOpts, bundle: 'org.example.other' }), /exact device and package/);
+  await assert.rejects(approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }), /protected/);
+  await assert.rejects(approve({ ...appOpts, sha256: 'f'.repeat(64) }), /SHA-256/);
+
+  for (const [options, message] of [[{ denied: true }, /scope refused/], [{ exists: true }, /already installed/],
+    [{ stageBundle: 'org.example.other' }, /does not match/], [{ badIdentity: true }, /lease lost/]]) {
+    const f = fixture(options);
+    await assert.rejects(f.actions.install(appOpts), message);
+    await f.clean();
+    assert(!f.trace.includes('install') && !f.trace.includes('uninstall'));
+  }
+  for (const [reply, cleanup] of [[installReply('Install successfully'), 'UNVERIFIED'], [installReply('unknown'), 'UNVERIFIED'],
+    [installReply('Install failed\noperation timeout', 1), 'UNVERIFIED'], [installReply('Install failed', null), 'UNVERIFIED'],
+    [installReply('Install failed\nInstall successfully', 1), 'UNVERIFIED'],
+    [installReply('{"code":201,"message":"Connection lost"}', 1), 'UNVERIFIED'], [installReply('Install failed', 1), 'verified'],
+    [installReply('re-sign failed', 1), 'verified']]) {
+    const f = fixture({ reply, absentAfter: true });
+    await assert.rejects(f.actions.install(appOpts), /absent/);
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, cleanup);
+    assert(!f.trace.includes('uninstall'));
+    assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
+  }
+  for (const options of [{ invalidApp: true }, { lostAfterInstall: true }]) {
+    const f = fixture(options);
+    await assert.rejects(f.actions.install(appOpts));
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'UNVERIFIED');
+    assert(!f.trace.includes('uninstall'));
+  }
+
+  const f = fixture();
+  for (const verb of ['launch', 'terminate', 'get-current-app', 'screenshot']) {
+    await assert.rejects(f.actions[verb]({ bundle, out: path.join(dir, 'out.png') }), /no verified install/);
+  }
+  const installed = await f.actions.install(appOpts);
+  assert.equal(installed.install.reported.signer.team, 'AABBCCDDEE');
+  await assert.rejects(f.actions.install(appOpts), /only once/);
+  await f.actions.launch(appOpts);
+  assert.equal((await f.actions['get-current-app'](appOpts)).foreground, true);
+  const shot = await f.actions.screenshot({ bundle, out: path.join(dir, 'out.png') });
+  assert(fs.readFileSync(shot.screenshot.path).equals(png));
+  assert.equal((await f.actions.terminate(appOpts)).running, false);
+  assert((await f.actions.renew({ minutes: '15' })).deadline);
+  await f.clean();
+  assert.equal(f.receipt.cleanup.apps, 'verified');
+  assert.deepEqual(f.trace.filter(s => ['quarantine', 'install', 'launch', 'foreground', 'screenshot', 'terminate', 'process', 'renew', 'uninstall'].includes(s)),
+    ['quarantine', 'install', 'launch', 'foreground', 'foreground', 'screenshot', 'foreground', 'terminate', 'process', 'renew', 'uninstall']);
+
+  const multi = fixture();
+  const other = 'org.example.second', present = new Set();
+  multi.bdc.stage = async artifact => ({ ...identity, bundle: artifact.slice(1), ipa: artifact });
+  multi.bdc.contains = async id => present.has(id);
+  multi.bdc.installStaged = async ipa => { present.add(ipa.slice(1)); return installReply('Install successfully'); };
+  const removed = [];
+  multi.bdc.uninstall = async id => { removed.push(id); present.delete(id); };
+  await multi.actions.install({ ...appOpts, artifact: '/' + bundle });
+  await multi.actions.install({ ...appOpts, bundle: other, artifact: '/' + other });
+  await multi.clean();
+  assert.deepEqual(removed, [other, bundle]);
+  assert.equal(multi.receipt.cleanup.apps, 'verified');
+  assert(multi.receipt.installs.every(record => record.cleanup === 'uninstalled; absence verified'));
+
+  const focus = fixture({ leaveForeground: true });
+  await focus.actions.install(appOpts); await focus.actions.launch(appOpts); await focus.actions['get-current-app'](appOpts);
+  const unstable = path.join(dir, 'unstable.png');
+  await assert.rejects(focus.actions.screenshot({ bundle, out: unstable }), /left the foreground/);
+  assert(!fs.existsSync(unstable));
+
+  // Parse real ZIP/plist bytes, including a second payload app and wrong pin.
+  const ipa = path.join(dir, 'test.ipa');
+  const script = `import plistlib, sys, zipfile
+bundle, filename, variant = sys.argv[1:]
+app = 'Payload/Fixture.app/'
+with zipfile.ZipFile(filename, 'w') as z:
+ z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture'), fmt=plistlib.FMT_BINARY))
+ z.writestr(app + 'Fixture', b'fixture executable')
+ if variant: z.writestr(variant, b'other')`;
+  // The provider client is unused while staging. Use the same private ZIP reader as production.
+  const client = privateBdc({});
+  try {
+    for (const variant of ['', 'Payload/Foreign.app/Info.plist', 'Payload/Fixture.app/info.plist', 'Payload/Fixture.app/../Info.plist']) {
+      assert.equal(spawnSync('python3', ['-B', '-c', script, bundle, ipa, variant]).status, 0);
+      const pin = createHash('sha256').update(fs.readFileSync(ipa)).digest('hex');
+      if (variant) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
+      else {
+        const { ipa: staged, ...metadata } = await client.stage(ipa, pin);
+        assert.deepEqual(metadata, identity);
+        assert(fs.readFileSync(staged).equals(fs.readFileSync(ipa)));
+        await assert.rejects(client.stage(ipa, sha256), /card pin/);
+      }
+    }
+  } finally { await client.close(); }
+  assert.deepEqual(verifyApp({ CFBundleIdentifier: bundle, CFBundleDisplayName: identity.name,
+    CFBundleShortVersionString: identity.version, CFBundleVersion: identity.build,
+    Entitlements: { 'get-task-allow': false, 'com.example.groups': ['private fixture value'], 'com.apple.developer.team-identifier': 'AABBCCDDEE' } }, identity),
+  { ...identity, signer: { team: 'AABBCCDDEE' }, entitlements: { 'get-task-allow': false, 'com.example.groups': 'reported',
+    'com.apple.developer.team-identifier': 'reported' } });
+
+  // Route production CLI operations over its private socket. Both identity and
+  // lease lifecycle are owned by the executor, not the CLI client.
+  const profile = { scope: 'card-scoped', kind: 'dora-ios', platform: 'ios', minOsMajor: 17, screenshot: 'bdc-screenshot', host: os.hostname(), maxLeaseSec: 1800, country: 'CN', bdc: { version: 'fake' } };
+  let occupied = false, generation = 'fixture-generation', expiry;
+  const hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' };
+  const call = async (verb, ...argv) => {
+    hits.push(verb);
+    const session = { usage: occupied ? 2 : 1, occupier: occupied ? 'fixture-owner' : undefined,
+      session_id: occupied ? generation : undefined, to_release_at: expiry };
+    if (verb === 'get') return { device_info: { device: row, device_state: { state: 2 }, device_usage_session: session } };
+    if (verb === 'list') return argv.includes('occupied') ? { devices: occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }] : [],
+      total: +occupied, page: 1, page_size: 24 } : { devices: [{ ...row, type: 1, sessionUsage: 1 }] };
+    if (verb === 'occupy' || verb === 'renew') {
+      occupied = true; expiry = Math.floor(Date.now() / 1000) + Number(argv.at(-1));
+      return { session_id: generation };
+    }
+    if (verb === 'bdc') return { address: 'fixture.example.test:9999' };
+    if (verb === 'release') { occupied = false; return {}; }
+    throw Error('unexpected provider verb');
+  };
+  const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
+    assert.equal(kind, 'dora-ios'); check(); return callback();
+  }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, startBdc: () => ({ ...f.bdc,
+    async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
+    async close() { return true; }, async disconnect() { return true; },
+  }) }) };
+  for (const verb of ['install', 'launch', 'terminate', 'get-current-app', 'screenshot', 'renew', 'release', 'dora-lease']) {
+    assert(routesDoraIos(verb, 'dora-ios')); assert(!routesDoraIos(verb, 'iphone11'));
+  }
+  assert(!routesDoraIos('dora-run', 'dora-ios'));
+  for (const verb of ['logs', 'open-url', 'tap', 'text', 'ui-dump']) {
+    assert.equal((await doraLeaseCli(verb, [], config)).status, 'UNSUPPORTED');
+  }
+  assert.deepEqual(hits, []);
+  const cli = fileURLToPath(new URL('../device.mjs', import.meta.url));
+  const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
+  assert.match(help.stdout, /dora-lease dora-ios/);
+  const args = ['--by', by, '--project', project, '--task', task];
+  const receiptFile = path.join(dir, 'release.json'), readyFile = path.join(dir, 'ready.json');
+  const start = ['--minutes', '10', '--ready', readyFile, '--receipt', receiptFile, ...args];
+  const run = doraLeaseCli('dora-lease', start, config);
+  for (let i = 0; i < 100 && !fs.existsSync(readyFile); i++) await pause(25);
+  const { session, deadline } = JSON.parse(fs.readFileSync(readyFile));
+  const sessionArgs = ['--session', session];
+  const send = (verb, opts = [], who = args) => doraLeaseCli(verb, [...sessionArgs, ...who, ...opts], config);
+  assert.equal((await send('release', [], ['--by', 'other', ...args.slice(2)])).status, 'FAILED');
+  const renew = await send('renew', ['--minutes', '15']);
+  assert.equal(renew.status, 'PASS'); assert(Date.parse(renew.deadline) > Date.parse(deadline));
+  const installArgs = ['--bundle', bundle, '--sha256', sha256, '--approved-card', id, '--artifact', ipa];
+  assert.equal((await send('install', installArgs)).status, 'PASS');
+  assert(fs.existsSync(marker));
+  const release = await send('release');
+  assert.equal(release.cleanup.release, 'generation absent');
+  assert.equal((await run).status, 'PASS');
+  assert(!fs.existsSync(marker));
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile)).installs[0].cleanup, 'uninstalled; absence verified');
+  await assert.rejects(send('release'), /no live private/);
+
+  const otherReady = path.join(dir, 'other-ready.json'), otherReceipt = path.join(dir, 'other-release.json');
+  const next = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', otherReady, '--receipt', otherReceipt, ...args], config);
+  for (let i = 0; i < 100 && !fs.existsSync(otherReady); i++) await pause(25);
+  const otherSession = JSON.parse(fs.readFileSync(otherReady)).session;
+  const sendOther = (verb, opts) => doraLeaseCli(verb, ['--session', otherSession, ...args, ...opts], config);
+  assert.equal((await sendOther('install', installArgs)).status, 'PASS');
+  generation = 'replacement-generation';
+  assert.equal((await sendOther('launch', ['--bundle', bundle])).status, 'FAILED');
+  const lost = await next;
+  assert.equal(lost.status, 'UNVERIFIED');
+  assert.equal(lost.cleanup.apps, 'UNVERIFIED');
+  assert.equal(lost.cleanup.release, 'generation absent');
+  assert.equal(hits.filter(verb => verb === 'release').length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(marker)).receipt, otherReceipt);
+} finally { fs.rmSync(root, { recursive: true, force: true }); }
+
+console.log('Dora iOS scoped lease scenarios passed');

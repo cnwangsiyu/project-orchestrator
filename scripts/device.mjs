@@ -14,6 +14,7 @@ import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-
 import { deviceInvocation } from './res/device-tools.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
+import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1784,6 +1785,16 @@ async function main() {
     for (const [action, names] of Object.entries(options)) console.log(`  ${action} ${names.map(name => '--' + name).join(' ')}`);
     console.log(doraUsage);
     console.log(doraIosUsage);
+    console.log(leaseUsage);
+    return;
+  }
+  if (routesDoraIos(verb, id)) {
+    if (verb === 'dora-lease' && root !== path.join(os.userInfo().homedir, '.claude/orchestrator/_shared')) {
+      fail('DEVICE_FORBIDDEN', 'Dora iOS leases require the shared resource registry and board');
+    }
+    const result = await doraLeaseCli(verb, args, { profile: leaseProfiles[id], root, lock });
+    emit(result);
+    if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
   if (verb === 'dora-run') {
