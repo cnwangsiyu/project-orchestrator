@@ -478,7 +478,8 @@ export function androidPackage(output) {
   const bundle = output.match(/^package: name='([^']+)'/m)?.[1];
   const code = output.match(/^package: .*\bversionCode='(\d+)'/m)?.[1];
   const version = output.match(/^package: .*\bversionName='([^']+)'/m)?.[1];
-  const name = output.match(/^application-label:'(.+)'$/m)?.[1];
+  const name = output.match(/^application-label:'(.+)'$/m)?.[1]
+    ?? output.match(/^application: label='(.+?)' icon='/m)?.[1];
   if (!bundle || !code || !version || !name) throw Error('APK package ID, label or build could not be verified');
   return { bundle, name, version: version + '/' + code, code };
 }

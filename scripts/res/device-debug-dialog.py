@@ -291,6 +291,7 @@ def approved_ui(root, package, mode, selection):
     attr = {'text': 'text', 'desc': 'content-desc', 'id': 'resource-id'}[kind]
     candidates = [node for node in usable if label_match(node, attr) == value and (
         mode == 'ui-field' and editable(node) and not private_field(node)
+        or mode == 'ui-fixture-tap'
         or mode == 'ui-tap' and any(parent.get('clickable') == 'true' and enabled(parent) and visible(parent)
                                     for parent in lineage(node)))]
     if anchor is not None:
@@ -340,7 +341,7 @@ try:
     root = read_dump()
     package = sys.argv[1]
     mode = sys.argv[2]
-    if mode in ('ui-dump', 'ui-tap', 'ui-field'):
+    if mode in ('ui-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
         print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
     elif mode == 'post-install':
         print(post_install_marker(root, package))

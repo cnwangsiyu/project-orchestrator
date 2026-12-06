@@ -1,0 +1,286 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseUiSelector, readCardApproval } from '../board/card-approval.mjs';
+import { maskLogText } from '../lib/nightly-audit.mjs';
+import { androidCommandRejected, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { ownedUrlScheme } from './device-url.mjs';
+import { command, need } from './dora-common.mjs';
+
+export const shaPattern = /^[a-f0-9]{64}$/;
+export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
+export const bundlePattern = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
+export const actionOptions = {
+  install: ['bundle', 'name', 'approved-card', 'artifact', 'sha256', 'receipt'],
+  launch: ['bundle', 'name', 'approved-card'],
+  'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
+  keyevent: ['bundle', 'name', 'approved-card', 'key'],
+  'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'task-dir'],
+  screenshot: ['bundle', 'name', 'approved-card', 'out'],
+  logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
+  dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
+};
+const parser = fileURLToPath(new URL('./device-debug-dialog.py', import.meta.url));
+const activityPattern = /^[A-Za-z0-9_.$]+$/;
+const clockPattern = /^\d{10}\.\d{3,9}$/;
+const sensitive = /(?:pass(?:word|phrase|code)|(?:^|[^a-z])(?:pin|otp|2fa|mfa)(?:$|[^a-z])|secret|token|api[_ -]?key|credential|session[_ -]?id|sign[_ -]?in|log[_ -]?in|account|e[_ -]?mail|user[_ -]?name|phone|verification)/i;
+const writeNew = (file, value) => fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 });
+const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? '')
+  && !sensitive.test(value) && !/\d{4}|[a-z0-9_-]{20}/i.test(value)
+  && value.split(/\s+/).every(word => !(/[0-9]/.test(word) && /[a-z]/.test(word) && /[A-Z]/.test(word) && word.length >= 8));
+const masked = value => maskLogText(value).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
+
+export function isFixture(profile, bundle, sha256, cardId) {
+  return bundle === profile.fixture.bundle && sha256 === profile.fixture.signedSha256 && cardId === profile.card;
+}
+
+export async function grant(board, context, bundle, cardId, request, readApproval = readCardApproval) {
+  need(idPattern.test(cardId ?? '') && bundlePattern.test(bundle ?? '') && bundle.length <= 255,
+    'Dora requires a package and an answered approval card');
+  const approval = await readApproval(board, { cardId, project: context.project, device: 'dora-android', bundle });
+  need(!approval.error, approval.error);
+  const decision = approval.evaluate(request);
+  need(!decision.error, decision.error);
+  return decision;
+}
+
+export function evidencePath(dir, file) {
+  need(typeof file === 'string' && path.isAbsolute(file), 'Dora evidence requires an absolute, new task output path');
+  const parent = fs.realpathSync(path.dirname(file));
+  const relative = path.relative(dir, parent);
+  const destination = path.join(parent, path.basename(file));
+  need(relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+    && destination === file && !fs.lstatSync(destination, { throwIfNoEntry: false }),
+  'Dora evidence must be a new file in the lease task directory');
+  return destination;
+}
+
+function capturePng(png) {
+  need(png.length > 33 && png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    && png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex')), 'Dora screenshot is not a complete PNG');
+  return { width: png.readUInt32BE(16), height: png.readUInt32BE(20), bytes: png.length };
+}
+
+export async function inspectProjectApk(artifact) {
+  // The common Android inspector verifies existing signatures. This never signs.
+  const metadata = platform({ platform: 'android' }, '', async (exe, args, opts) => {
+    need(exe === 'sh' && args[2] === 'inspect-apk', 'unexpected APK inspection command');
+    const { code, output, stderr } = await command(exe, args, 'Dora APK metadata', { timeout: opts.timeout, captureStderr: true });
+    need(code === 0, 'Dora APK signature or manifest verification failed');
+    return { code, stdout: output, stderr };
+  });
+  return metadata.artifact(artifact);
+}
+
+export function projectActions({ profile, context, board, dir, stage, ops, readApproval, ui: injectedUi }) {
+  const raw = async (args, timeout, operation = false) => {
+    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation });
+    return { code, stdout: output, stderr };
+  };
+  const shell = (args, timeout, operation) => raw(['shell', args.map(shellQuote).join(' ')], timeout, operation);
+  const ui = injectedUi ?? platform({ platform: 'android' }, 'private', (exe, args, options) => {
+    need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell', 'unexpected Dora UI transport');
+    return raw(args.slice(2), Math.max(options?.timeout ?? 0, 10_000));
+  });
+  const readView = async (bundle, mode, selection, sameWindow) => {
+    const window = await ops.foreground(bundle, true, sameWindow);
+    const data = await ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+    const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
+      { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+    need(parsed.status === 0, 'Dora UIAutomator hierarchy could not be verified');
+    const view = JSON.parse(parsed.stdout);
+    need(view.ownedRoot === true, 'Dora hierarchy is not owned by the approved app');
+    await ops.foreground(bundle, true, window);
+    return { ...view, window };
+  };
+  const stable = async (bundle, mode, selection, first) => {
+    need(first.target, 'Dora UI selector did not resolve to a unique safe node');
+    await delay(300);
+    const after = await readView(bundle, mode, selection, first.window);
+    need(equal(after.target, first.target), 'Dora UI target changed before input');
+    const [l, t, r, b] = after.target.bounds;
+    const point = [Math.floor((l + r) / 2), Math.floor((t + b) / 2)];
+    const issue = await ui.uiPoint(bundle, first.window, point);
+    need(!issue, issue ? `Dora input window refused: ${issue.code}` : '');
+    return point;
+  };
+  const input = async (...args) => {
+    const result = await shell(['input', ...args], 8000, true);
+    need(!androidCommandRejected(result), 'Dora Android input was rejected');
+  };
+  const pid = async bundle => {
+    const p = await ops.shell('pidof', '-s', bundle);
+    need(/^[1-9]\d*$/.test(p), 'Dora app PID is unverified');
+    return p;
+  };
+  const shot = async (bundle, out, window) => {
+    window = await ops.foreground(bundle, true, window);
+    const png = await ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true });
+    await ops.foreground(bundle, true, window);
+    const capture = capturePng(png);
+    await ops.checkpoint();
+    writeNew(out, png);
+    return { out, ...capture };
+  };
+  const runs = new Map();
+  const base = (action, bundle, approvedCard) => ({ action, device: 'dora-android', project: context.project,
+    task: context.task, generation: context.generation, bundle, approvedCard, observedAt: new Date().toISOString() });
+
+  return async (action, opts) => {
+    const { bundle, name, 'approved-card': cardId } = opts;
+    need(Object.hasOwn(actionOptions, action) && Object.entries(opts).every(([k, value]) => actionOptions[action].includes(k)
+      && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    need(bundlePattern.test(bundle ?? '') && name && name.length <= 240, 'Dora requires the exact app package and display name');
+    if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
+    const out = opts.out ? evidencePath(dir, opts.out) : undefined;
+    const receiptPath = opts.receipt ? evidencePath(dir, opts.receipt) : undefined;
+    const writeReceipt = result => {
+      if (receiptPath) writeNew(receiptPath, JSON.stringify(result, null, 2) + '\n');
+      return result;
+    };
+    if (action === 'install') {
+      need(shaPattern.test(opts.sha256 ?? '') && path.isAbsolute(opts.artifact ?? '') && opts.artifact.endsWith('.apk'),
+        'Dora install requires a signed APK and pinned SHA-256');
+      await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
+      if (bundle === profile.fixture.bundle || cardId === profile.card) need(isFixture(profile, bundle, opts.sha256, cardId),
+        'Dora fixture card permits only the existing blank fixture');
+      const candidate = await stage(opts.artifact, opts.sha256);
+      try {
+        need(candidate.bundle === bundle && candidate.name === name && candidate.sha256 === opts.sha256,
+          'Dora signed APK metadata differs from the card package, name or SHA-256');
+        await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
+        const result = await ops.install({ ...candidate, cardId });
+        await ops.checkpoint();
+        return writeReceipt({ ...base(action, bundle, cardId), ...result, name, version: candidate.version, signers: candidate.signers });
+      } finally { candidate.dispose(); }
+    }
+
+    let request = {}, selector;
+    if (action === 'tap') {
+      const kinds = ['text', 'desc', 'id'].filter(kind => opts[`element-${kind}`]);
+      need(kinds.length === 1, 'Dora tap requires exactly one semantic selector');
+      const value = opts[`element-${kinds[0]}`], row = opts['row-text'];
+      need(!value.includes('@row:') && !row?.includes('@row:') && !sensitive.test(value) && (!row || !sensitive.test(row)),
+        'Dora refuses login and account UI selectors');
+      selector = `${kinds[0]}:${value}${row ? `@row:${row}` : ''}`;
+      request = { selector };
+    } else if (action === 'text') {
+      need(safeText(opts.value), 'Dora only accepts short, clearly non-credential test text; use a registered device for login tests');
+      request = { text: opts.value };
+    } else if (action === 'open-url') {
+      let url;
+      try { url = new URL(opts.url); } catch { /* Refuse below without printing the URL. */ }
+      need(url && ownedUrlScheme(opts.url) && !url.username && !url.password && !sensitive.test(decodeURIComponent(opts.url)),
+        'Dora requires a card-pinned, non-login app URL without account data');
+      request = { url: opts.url };
+    } else if (action === 'keyevent') {
+      need(['HOME', 'BACK', 'POWER'].includes(opts.key), 'Dora keyevent requires card-pinned HOME, BACK or POWER');
+      request = { key: opts.key };
+    }
+    if (['ui-dump', 'screenshot', 'logs', 'dumpsys'].includes(action)) need(out, 'Dora action requires --out');
+    const initial = await grant(board, context, bundle, cardId, request, readApproval);
+    need(initial.scope.testShas?.length, 'Dora action requires a card with an approved test APK SHA-256');
+    // Budget before touching the transport. Every native mutation and every
+    // evidence write also has a fresh provider-generation check.
+    ops.assertBudget(['tap', 'text'].includes(action) ? 130_000 : 65_000);
+    const app = await ops.verify(bundle);
+    need(app.cardId === cardId && app.name === name, 'Dora action card or name differs from the install claim');
+    const decision = await grant(board, context, bundle, cardId, { ...request, testSha256: app.sha256, installedSha256: app.sha256 }, readApproval);
+    const labels = decision.selectors.map(parseUiSelector);
+    let result;
+    if (action === 'launch' || action === 'open-url') {
+      const intent = action === 'launch' ? ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', bundle]
+        : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
+      const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
+      const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
+      const component = fixture ? `${bundle}/${profile.fixture.activity}`
+        : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+      need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
+      await ops.prepareScreen();
+      const since = await ops.shell('date', '+%s.%N');
+      need(clockPattern.test(since), 'Dora Android log window clock is unverified');
+      const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
+      need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
+      const window = await ops.foreground(bundle, true);
+      const process = await pid(bundle);
+      runs.set(bundle, { since, pid: process });
+      result = { foreground: true, window, pids: [process], since };
+    } else if (action === 'ui-dump') {
+      const view = await readView(bundle, 'ui-dump', { labels });
+      await ops.checkpoint();
+      writeNew(out, view.dump + '\n');
+      result = { out, foreground: true };
+    } else if (action === 'tap' || action === 'text') {
+      const fixtureProbe = action === 'tap' && isFixture(profile, bundle, app.sha256, cardId) && selector === 'text:Dora Trial Fixture';
+      const mode = action === 'text' ? 'ui-field' : fixtureProbe ? 'ui-fixture-tap' : 'ui-tap';
+      const field = action === 'text' && decision.scope.textField;
+      if (action === 'text') need(field && !sensitive.test(field), 'Dora refuses account data entry fields');
+      const target = fixtureProbe ? ['text', 'Dora Trial Fixture\nR-DORA-A93C', null] : parseUiSelector(field || selector);
+      const selection = { target, labels };
+      const first = await readView(bundle, mode, selection);
+      const point = await stable(bundle, mode, selection, first);
+      await ops.foreground(bundle, true, first.window);
+      if (action === 'tap') {
+        await input('tap', ...point);
+        const capture = await shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)));
+        result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
+      } else {
+        await input('text', opts.value.replaceAll(' ', '%s'));
+        const after = await readView(bundle, mode, selection, first.window);
+        const [l, t, r, b] = first.target.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
+        need(after.target && equal(after.target.node, first.target.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
+          'Dora editable field could not be reverified after input');
+        result = { textSent: true, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
+      }
+    } else if (action === 'screenshot') {
+      result = { ...await shot(bundle, out), foreground: true };
+    } else if (action === 'keyevent') {
+      const before = await ops.foreground(bundle, true);
+      if (opts.key === 'POWER') ops.markPower(await ops.screenState());
+      await input('keyevent', `KEYCODE_${opts.key}`);
+      if (opts.key === 'POWER') {
+        const state = await ops.screenState();
+        need(state.screen === 'off-or-dozing', 'Dora POWER screen-off readback is unverified');
+        result = { key: opts.key, screen: state.screen };
+      } else if (opts.key === 'BACK') {
+        result = { key: opts.key, foreground: true, window: await ops.foreground(bundle, true) };
+      } else {
+        const window = await ops.dump('keyeventWindow', 'window', 'displays');
+        need(window.outcome === 'PASS' && /^\s*mCurrentFocus=Window\{(?!null)[^{}\n]+\}/m.test(window.output)
+          && !window.output.split('\n').some(line => line.trim().startsWith(`mCurrentFocus=Window{${before} `)
+            || line.includes(` u0 ${bundle}/`)), 'Dora HOME navigation readback is unverified');
+        result = { key: opts.key, foreground: false };
+      }
+    } else if (action === 'logs') {
+      need(opts.tag === undefined || /^[A-Za-z0-9_.-]{1,80}$/.test(opts.tag), 'invalid exact Dora logcat tag');
+      const run = runs.get(bundle), process = await pid(bundle);
+      need(run?.pid === process, 'Dora logs require a launch in this lease and an unchanged app PID');
+      const output = await ops.device(['logcat', '-d', `--pid=${process}`, '-T', run.since, '-v', 'threadtime',
+        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 15_000, { operation: true });
+      need(await pid(bundle) === process, 'Dora app PID changed during log capture');
+      const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process);
+      await ops.checkpoint();
+      writeNew(out, masked(lines.join('\n')) + '\n');
+      result = { out, pid: process, lines: lines.length, source: 'PID-filtered Android run-window logcat' };
+    } else {
+      const services = { activity: ['activity', '-p', bundle, 'activities'], package: ['package', bundle], meminfo: ['meminfo', '--package', bundle] };
+      need(Object.hasOwn(services, opts.service), 'Dora dumpsys accepts only package-scoped activity, package or meminfo');
+      const args = ['dumpsys', '-t', '5', ...services[opts.service]];
+      const dump = await shell(args, 12_000, true);
+      const body = dump.stdout.toString();
+      need(!androidCommandRejected(dump) && !/DUMP TIMEOUT|dump timed out|permission denial|can.t find service/i.test(body)
+        && body.includes(bundle), 'Dora package-scoped dump did not return verified evidence');
+      await ops.checkpoint();
+      writeNew(out, masked(body));
+      result = { out, service: opts.service };
+    }
+    await ops.checkpoint();
+    return writeReceipt({ ...base(action, bundle, cardId), ...result });
+  };
+}

@@ -27,6 +27,7 @@ function scopeFields(row) {
     ['textValues', ['deviceTestText'], value => Array.isArray(value) && value.every(item => textLine(item) && [...item].length <= 64)],
     ['textField', ['deviceTestTextField'], value => parseUiSelector(value)?.[0] === 'id'],
     ['submit', ['deviceTestSubmit'], value => typeof value === 'boolean'],
+    ['doraRenew', ['deviceTestDoraRenew'], value => typeof value === 'boolean'],
     ['testShas', ['testArtifactSha256', 'testApkSha256'], value => list(value).every(matches(shaPattern))],
     ['restoreShas', ['restoreArtifactSha256', 'restoreApkSha256'], value => list(value).every(matches(shaPattern))],
   ]) {
@@ -34,7 +35,7 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = ['bundle', 'transport', 'textField', 'submit'].includes(field) ? value : list(value);
+    scope[field] = ['bundle', 'transport', 'textField', 'submit', 'doraRenew'].includes(field) ? value : list(value);
   }
   return scope;
 }

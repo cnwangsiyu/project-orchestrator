@@ -41,6 +41,7 @@
       "fixture": {
         "registration": "dora-android-blank-r20261204a93c",
         "identity": "android-sdk-default-debug-dora-fixture",
+        "signedSha256": "b6b1b721196554fcf8ae5047181af5eb1eab7e8f95c3111136598e7b3c17fea6",
         "inputSha256": "08f61e179a9985adda5eabbca3ccf69940d59c3cc24990d8288a6bd4f8a55c00",
         "certSha256": "7da789c91bd24de1aee162b4f9e900e60a482afb0e80b03c70faa09a33ac71af",
         "bundle": "org.example.doratrial.r20261204a93c",

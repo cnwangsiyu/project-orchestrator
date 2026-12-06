@@ -1826,6 +1826,7 @@ async function main() {
     console.log(doraUsage);
     console.log(doraIosUsage);
     console.log(leaseUsage);
+    console.log('  dora-lease dora-android | dora-status/dora-renew/dora-release dora-android --lease GENERATION');
     return;
   }
   if (routesDoraIos(verb, id)) {
@@ -1845,6 +1846,14 @@ async function main() {
       : await import('./res/dora-device.mjs');
     const result = await doraCli(args, { profile: leaseProfiles[id], root,
       lock: (name, check, action) => lock(name, check, action, { label: 'dora-run' }) });
+    emit(result);
+    if (result.status !== 'PASS') process.exitCode = 1;
+    return;
+  }
+  if (id === 'dora-android' || /^dora-(?:lease|status|renew|release)$/.test(verb)) {
+    if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'Dora project lease verbs require dora-android');
+    const { doraProjectCli } = await import('./res/dora-project.mjs');
+    const result = await doraProjectCli(verb, args, { root, lock, emit, profile: leaseProfiles[id], profiles });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
