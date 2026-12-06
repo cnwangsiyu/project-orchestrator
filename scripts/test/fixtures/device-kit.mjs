@@ -57,6 +57,9 @@ export function withDeviceFixture(run) {
     registry.devices[id] = { [env.FIXTURE_BUNDLE]: { project: appProject, task: appTask, name: env.FIXTURE_NAME, version, at: short(), ...fields } };
     fs.writeFileSync(file, JSON.stringify(registry));
   };
+  let deferredCleanup = false;
+  const verify = () => assert.ok(!calls().some(row => row.args.some(arg => /\b(?:uninstall|pm clear)\b/.test(arg))));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     fs.mkdirSync(bin);
     fs.mkdirSync(path.join(dir, 'locks'));
@@ -80,6 +83,18 @@ const error = text => { console.error(text); process.exit(1); };
 const json = value => out(JSON.stringify(value));
 const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex');
 const after = flag => args[args.indexOf(flag) + 1];
+const logOutput = fallback => {
+  if (s.logStartFile) fs.writeFileSync(s.logStartFile, String(Date.now()));
+  if (s.logBytesFile) {
+    const bytes = fs.readFileSync(s.logBytesFile);
+    const step = s.logChunkBytes ?? 16384;
+    for (let at = 0; at < bytes.length; at += step) fs.writeSync(1, bytes.subarray(at, at + step));
+  } else out(fallback);
+  if (s.logStderr) console.error(s.logStderr);
+  const finish = () => { if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now())); };
+  if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
+  else finish();
+};
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
 const packageDump = () => {
   const version = s.androidCode ?? (s.androidAPK?.startsWith('version-two') ? '2' : '1');
@@ -222,7 +237,7 @@ else if (tool === 'xcrun') {
     s.captureBlack = after('--udid') === 'FAKEIOS8' && s.legacyBlack;
     save();
     fs.writeFileSync(args.at(-1), png);
-  } else if (args[1] === 'live') out('fixture app syslog');
+  } else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {
   const action = args[2], script = args[3] ?? '';
@@ -300,7 +315,7 @@ else if (tool === 'xcrun') {
       + node('class="android.widget.FrameLayout" bounds="[0,0][400,700]">') + content + '</node></hierarchy>'
       + 'UI hierchary dumped to: /dev/tty');
   }
-  else if (action === 'logcat') { out('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
+  else if (action === 'logcat') { logOutput('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
   else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
       (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
     const user = words[words.indexOf('--user') + 1];
@@ -347,7 +362,7 @@ else if (tool === 'xcrun') {
     if (s.androidService) out(s.androidService + ' ' + bundle + ':service');
     out('999\t[kworker/u16:3 some queue]');
   } else if (words[0] === 'date') out(s.deviceClock ?? '1796310000.123456789');
-  else if (words[0] === 'logcat') out('fixture approved PID logcat');
+  else if (words[0] === 'logcat') logOutput('fixture approved PID logcat');
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
     if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');
     out(packageDump());
@@ -510,7 +525,7 @@ else if (tool === 'xcrun') {
       return { accountName, androidAccount, accountCard, androidScopes, androidInstallCard,
         androidApproved: [...androidAccount, ...approval(accountCard)] };
     };
-    run({
+    const result = run({
       res, rulesOwner, androidDumps, dir, bin, bundle, label, by, project, task, env, context, app, read,
       update, calls, short, lease, commandWithEnv, command, fastForegroundCommand, pass, expectBlocked,
       blocked, blockedAfterForegroundWait, register, packageDir, plist, sha256, appPin, approval,
@@ -518,9 +533,13 @@ else if (tool === 'xcrun') {
       dismissKeyguard, androidCapture, isScreencap, isUiDump, isInput, assertFailureShot, apk, digest,
       packageArgs, plan, registryPath, setupAndroid, setupAndroidAccount
     });
-    assert.ok(!calls().some(row => row.args.some(arg => /\b(?:uninstall|pm clear)\b/.test(arg))));
+    if (result && typeof result.then === 'function') {
+      deferredCleanup = true;
+      return result.then(verify).finally(cleanup);
+    }
+    verify();
 
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (!deferredCleanup) cleanup();
   }
 }

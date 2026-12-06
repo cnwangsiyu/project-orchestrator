@@ -1,0 +1,68 @@
+import { StringDecoder } from 'node:string_decoder';
+
+export const nativeOutputLimit = 24 * 1024 * 1024;
+export const maxLogGreps = 16;
+export const maxLogGrepBytes = 256;
+
+// Android is explicitly requested in threadtime format. Match only after the
+// priority and tag, never the timestamp, PID or tag itself.
+const androidHeader = /^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+[^:\r\n]+:\s?/;
+const iosHeader = /^.*?\s[^\s\[\]]+\[\d+\](?:\s+<[^>]+>)?:\s?/;
+
+// Keep at most one output-limit-sized pending line, even if an unmatched line
+// has no newline. Continue looking for a match after overflow: a matching
+// oversized line must fail rather than silently truncate its evidence.
+export function logLineFilter(needles, format, append, overflow) {
+  const overlap = Math.max(...needles.map(value => value.length)) - 1;
+  let decoder, chunks, bytes, prefix, tail, matched, message, ignored;
+  const reset = () => {
+    decoder = new StringDecoder('utf8'); chunks = []; bytes = 0;
+    prefix = ''; tail = ''; matched = false; message = false; ignored = false;
+  };
+  const search = text => {
+    const candidate = tail + text;
+    matched ||= needles.some(value => candidate.includes(value));
+    tail = overlap ? candidate.slice(-overlap) : '';
+  };
+  const scan = (text, final = false) => {
+    if (ignored) return;
+    if (message) { search(text); return; }
+    prefix += text;
+    const plain = format === 'ios' ? prefix.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '') : prefix;
+    const header = plain.match(format === 'android' ? androidHeader : iosHeader);
+    if (header) {
+      message = true; search(plain.slice(header[0].length)); prefix = '';
+    } else if (format === 'ios' && (prefix.length > 1024 || final) && !/^\d/.test(plain)) {
+      // Some syslog backends provide unadorned messages.
+      message = true; search(prefix); prefix = '';
+    } else if (prefix.length > 1024 || final) {
+      ignored = true; prefix = '';
+    }
+  };
+  const piece = chunk => {
+    bytes += chunk.length;
+    if (bytes <= nativeOutputLimit) chunks.push(chunk);
+    else chunks = [];
+    scan(decoder.write(chunk));
+    if (matched && bytes > nativeOutputLimit) overflow();
+  };
+  const endLine = () => {
+    scan(decoder.end(), true);
+    if (matched) {
+      if (bytes > nativeOutputLimit) overflow();
+      else append(Buffer.concat(chunks, bytes));
+    }
+    reset();
+  };
+  reset();
+  return {
+    write(chunk) {
+      let start = 0, end;
+      while ((end = chunk.indexOf(10, start)) !== -1) {
+        piece(chunk.subarray(start, end + 1)); endLine(); start = end + 1;
+      }
+      if (start < chunk.length) piece(chunk.subarray(start));
+    },
+    end() { if (bytes) endLine(); },
+  };
+}

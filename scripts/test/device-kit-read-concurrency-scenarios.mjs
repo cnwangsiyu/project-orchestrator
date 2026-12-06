@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, update, calls, lease, register, setupAndroid, setupAndroidAccount, short }) => {
+  const { androidApproved } = setupAndroidAccount();
+  const live = new Set();
+  const command = (verb, id, ...args) => {
+    const scopedContext = args.includes('--by') ? context.slice(2) : context;
+    const child = spawn(res, ['device', verb, id, ...scopedContext, ...args], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    live.add(child);
+    const result = new Promise((resolve, reject) => {
+      let stdout = '', stderr = '';
+      child.stdout.on('data', bytes => { stdout += bytes; });
+      child.stderr.on('data', bytes => { stderr += bytes; });
+      child.on('error', reject);
+      child.on('close', status => { live.delete(child); resolve({ status, stdout, stderr }); });
+    });
+    child.finished = result;
+    return result;
+  };
+  const waitFile = async file => {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(file)) {
+      assert.ok(Date.now() < deadline, 'fixture log capture did not start');
+      await delay(50);
+    }
+  };
+  const pass = got => {
+    assert.equal(got.status, 0, got.stderr);
+    return JSON.parse(got.stdout);
+  };
+  const configure = (name, hold = 6000) => {
+    const start = path.join(dir, name + '-start.txt'), end = path.join(dir, name + '-end.txt');
+    update({ logStartFile: start, logEndFile: end, logHoldMs: hold });
+    return { start, end };
+  };
+  const isLog = row => row.tool === 'adb' && row.args.some(arg => /logcat/.test(arg));
+  const isMutation = row => row.tool === 'adb' && row.args.some(arg => /'am' 'force-stop'|'input'|'wm'/.test(arg));
+  try {
+    const first = configure('shared');
+    const logs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'logs.log'));
+    await waitFile(first.start);
+    const before = calls().length;
+    // Another command cannot impersonate the lease holder.
+    const foreign = await command('screenshot', 's21', '--by', 'another-holder', '--out', path.join(dir, 'foreign.png'));
+    assert.notEqual(foreign.status, 0);
+    const [shot, dump] = await Promise.all([
+      command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'shot.png')),
+      command('dumpsys', 's21', ...androidApproved, '--service', 'package', '--out', path.join(dir, 'dump.txt')),
+    ]);
+    pass(shot); pass(dump);
+    assert.ok(!fs.existsSync(first.end), 'read commands waited for the capture instead of overlapping');
+    const stop = command('terminate', 's21', ...androidApproved);
+    await delay(350);
+    assert.ok(!calls().slice(before).some(isMutation), 'mutation ran during shared capture');
+    pass(await logs); pass(await stop);
+    const stopCall = calls().findLast(isMutation);
+    assert.ok(stopCall.at >= Number(fs.readFileSync(first.end)));
+
+    // A plan retains exclusivity even when its first step is a read.
+    setupAndroid();
+    const planned = configure('planned', 3000);
+    const planFile = path.join(dir, 'plan.json');
+    fs.writeFileSync(planFile, JSON.stringify([['logs', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'planned.log')]]));
+    const plan = command('run', 's21', '--plan', planFile);
+    await waitFile(planned.start);
+    const plannedShot = command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'planned.png'));
+    pass(await plan); pass(await plannedShot);
+    assert.ok(calls().findLast(row => row.tool === 'adb' && row.args[2] === 'exec-out').at >= Number(fs.readFileSync(planned.end)));
+
+    // Screenshot readiness upgrades to exclusive; waking cannot overlap logs.
+    setupAndroid();
+    const dark = configure('dark', 4000);
+    const darkLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'dark.log'));
+    await waitFile(dark.start);
+    update({ awake: false, locked: false });
+    const darkBefore = calls().length;
+    const darkShot = command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png'));
+    await delay(600);
+    assert.ok(!calls().slice(darkBefore).some(isMutation));
+    pass(await darkLogs); pass(await darkShot);
+    const darkMutations = calls().slice(darkBefore).filter(isMutation);
+    assert.ok(darkMutations.length > 0);
+    assert.ok(darkMutations.every(row => row.at >= Number(fs.readFileSync(dark.end))));
+
+    // Lease replacement cancels a running shared capture and denies old holders.
+    setupAndroid();
+    const changed = configure('changed', 30000);
+    const changedLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'changed.log'));
+    await waitFile(changed.start);
+    lease('s21', { by: 'new-holder', start: short() });
+    const changedBefore = calls().length;
+    const changedShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'changed.png'));
+    assert.notEqual(changedShot.status, 0);
+    assert.equal(calls().length, changedBefore);
+    const nextShot = command('screenshot', 's21', ...androidApproved, '--by', 'new-holder', '--out', path.join(dir, 'next.png'));
+    await delay(300);
+    assert.equal(calls().length, changedBefore, 'a new lease shared the old capture transport');
+    const cancelled = await changedLogs;
+    assert.notEqual(cancelled.status, 0);
+    assert.match(JSON.parse(cancelled.stdout).status, /^LEASE_/);
+    assert.ok(!fs.existsSync(path.join(dir, 'changed.log')));
+    pass(await nextShot);
+
+    // iOS keeps DVT/CoreDevice exclusion across its process-filtered logs.
+    env.FIXTURE_BUNDLE = bundle; env.FIXTURE_NAME = label;
+    lease('iphone8'); register('iphone8');
+    update({ legacyPID: 330, legacyBlack: false });
+    const ios = configure('ios', 3000);
+    const iosLogs = command('logs', 'iphone8', ...app, '--seconds', '30', '--out', path.join(dir, 'ios.log'));
+    await waitFile(ios.start);
+    const iosShot = command('screenshot', 'iphone8', '--out', path.join(dir, 'ios.png'));
+    pass(await iosLogs); pass(await iosShot);
+    const iosCapture = calls().findLast(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot'));
+    assert.ok(iosCapture.at >= Number(fs.readFileSync(ios.end)));
+    assert.ok(calls().some(isLog));
+  } finally {
+    for (const child of live) child.kill('SIGTERM');
+    await Promise.allSettled([...live].map(child => child.finished));
+  }
+});
+console.log('device-kit read-concurrency scenarios passed');

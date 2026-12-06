@@ -12,6 +12,7 @@ import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
+import { logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
@@ -41,7 +42,7 @@ const options = {
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
   text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir'],
   terminate: ['bundle', 'name', 'approved-card'],
-  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt'],
+  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
@@ -82,7 +83,12 @@ function parse(verb, args, global = false) {
     }
     const value = args[++i];
     if (value === undefined || !textLine(value)) fail('USAGE', `missing or invalid --${name}`);
-    if (name === 'arg' || name === 'env') (parsed[name] ??= []).push(value);
+    if (name === 'arg' || name === 'env' || name === 'grep') {
+      if (name === 'grep' && ((parsed.grep?.length ?? 0) >= maxLogGreps || Buffer.byteLength(value) > maxLogGrepBytes)) {
+        fail('USAGE', `--grep accepts at most ${maxLogGreps} strings of 1–${maxLogGrepBytes} UTF-8 bytes`);
+      }
+      (parsed[name] ??= []).push(value);
+    }
     else {
       if (parsed[name] !== undefined) fail('USAGE', `duplicate --${name}`);
       parsed[name] = value;
@@ -127,14 +133,33 @@ function leaseReader(id, context, profile) {
 
 // flock remains held by this process's open file description across child
 // calls. The file is intentionally persistent so waiters share the same inode.
-async function lock(name, checkLease, action) {
+async function lock(name, checkLease, action, shared = false) {
   const file = path.join(root, 'locks', `.device-kit-${name}.lock`);
   const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
   try {
     const expires = Date.now() + 15_000;
     for (;;) {
-      checkLease();
-      const result = spawnSync('python3', ['-B', '-c', 'import fcntl,sys\ntry: fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(2)'],
+      const observed = checkLease();
+      // Bind active readers to one lease generation. A new holder must wait
+      // for old captures to cancel, even though both operations request reads.
+      const sharedLock = `import fcntl,os,sys
+generation=sys.argv[1].encode()
+try:
+    fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:
+    try: fcntl.flock(3,fcntl.LOCK_SH|fcntl.LOCK_NB)
+    except BlockingIOError: sys.exit(2)
+    if os.pread(3,65,0) != generation:
+        fcntl.flock(3,fcntl.LOCK_UN)
+        sys.exit(2)
+else:
+    os.ftruncate(3,0)
+    os.pwrite(3,generation,0)
+    fcntl.flock(3,fcntl.LOCK_SH)
+`;
+      const exclusiveLock = 'import fcntl,sys\ntry: fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(2)';
+      const result = spawnSync('python3', ['-B', '-c', shared ? sharedLock : exclusiveLock,
+        ...(shared ? [observed.generation] : [])],
         { stdio: ['ignore', 'ignore', 'ignore', fd], timeout: 3000 });
       if (result.status === 0) break;
       if (result.status !== 2 || Date.now() >= expires) fail('DEVICE_BUSY', `${name} device transport lock unavailable`);
@@ -145,7 +170,7 @@ async function lock(name, checkLease, action) {
   } finally { fs.closeSync(fd); }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease }) {
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -161,10 +186,13 @@ function capture(exe, args, { timeout = 25_000, checkLease }) {
     };
     const finish = channel => chunk => {
       size += chunk.length;
-      if (size <= 24 * 1024 * 1024) channel.push(chunk);
+      if (size <= nativeOutputLimit) channel.push(chunk);
       else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
     };
-    child.stdout.on('data', finish(stdout));
+    const filtered = logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
+      error ??= new DeviceError('OUTPUT_LIMIT', 'matching log line exceeded limit'); kill();
+    });
+    child.stdout.on('data', filtered ? chunk => filtered.write(chunk) : finish(stdout));
     child.stderr.on('data', finish(stderr));
     child.on('error', caught => {
       error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start (${caught.code || caught.name})`);
@@ -177,6 +205,7 @@ function capture(exe, args, { timeout = 25_000, checkLease }) {
     process.once('SIGINT', interrupt);
     process.once('SIGTERM', terminate);
     child.on('close', code => {
+      filtered?.end();
       clearTimeout(timer);
       clearInterval(watcher);
       process.removeListener('SIGINT', interrupt);
@@ -440,7 +469,7 @@ function audioEvidence(output, bundle, pids) {
   return matches.join('\n');
 }
 
-function controller(id, profile, context, lease, checkLease, native) {
+function controller(id, profile, context, lease, checkLease, native, sharedRead = false) {
   let executedAt, firstDispatch;
   const invoke = async (exe, args, config) => {
     const result = await native(exe, args, config);
@@ -806,11 +835,12 @@ function controller(id, profile, context, lease, checkLease, native) {
     if (androidCommandRejected(result)) fail(diagnose(result), `Android ${label} failed`);
   }
 
-  async function androidScreenReady() {
+  async function androidScreenReady(readOnly = false) {
     const before = await readAndroidScreen(), actions = [];
     let state = before;
     const receipt = () => ({ before, after: state, actions });
     const send = async (args, label, condition) => {
+      if (readOnly) fail('EXCLUSIVE_REQUIRED', 'screenshot readiness requires an exclusive device lock');
       actions.push(label);
       try {
         await device.shell(args, label, { operation: true, timeout: 2500 });
@@ -1180,7 +1210,7 @@ function controller(id, profile, context, lease, checkLease, native) {
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
       }
       if (device.ios) return shot(opts.out);
-      const screenReadiness = await androidScreenReady();
+      const screenReadiness = await androidScreenReady(sharedRead);
       let screenBeforeScreenshot = screenReadiness.after;
       if (approvedAndroid) {
         const foreground = await device.foreground(opts.bundle);
@@ -1682,7 +1712,8 @@ function controller(id, profile, context, lease, checkLease, native) {
       const app = await owned(opts, 'logs');
       const [pid] = await device.pids(opts.bundle, app);
       if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
-      const capture = { timeout: seconds(opts.seconds), operation: true };
+      const capture = { timeout: seconds(opts.seconds), operation: true,
+        ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result;
       if (device.ios) {
         source = 'process-filtered syslog; use launch --out for stderr receipts';
@@ -1706,11 +1737,11 @@ function controller(id, profile, context, lease, checkLease, native) {
         result = await device.adb(['shell', args.map(shellQuote).join(' ')], capture);
       } else {
         source = 'PID-filtered logcat';
-        result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1'], capture);
+        result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1', ...(opts.grep ? ['-v', 'threadtime'] : [])], capture);
       }
       writeNew(opts.out, consoleEvidence(result));
       if (!result.timedOut) requireResult(result, 'log capture');
-      return { source, pid, out: path.resolve(opts.out) };
+      return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep }) };
     },
     'safe-state': safe,
     'hand-back': async opts => {
@@ -1834,8 +1865,8 @@ async function main() {
       return [step[0], parse(step[0], step.slice(1))];
     });
   }
-  await lock('endpoint-' + id, checkLease, async () => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease));
+  const execute = sharedRead => lock('endpoint-' + id, checkLease, async () => {
+    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease), sharedRead);
     if (!plan) { emit(await actions[verb](opts)); return; }
     const completed = [];
     for (const [action, arguments_] of plan) {
@@ -1848,7 +1879,15 @@ async function main() {
       }
     }
     emit({ completed });
-  });
+  }, sharedRead);
+  const sharedRead = profile.platform === 'android' && !plan && ['logs', 'screenshot', 'dumpsys'].includes(verb);
+  try { await execute(sharedRead); }
+  catch (error) {
+    if (!sharedRead || verb !== 'screenshot' || error.kind !== 'EXCLUSIVE_REQUIRED') throw error;
+    // Release the read lock before waiting for exclusivity. Recheck ownership
+    // and readiness under the new lock before issuing any screen mutation.
+    await execute(false);
+  }
 }
 
 main().catch(error => {

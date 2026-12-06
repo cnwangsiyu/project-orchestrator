@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { logLineFilter, nativeOutputLimit } from '../res/device-log-filter.mjs';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+const line = (message, tag = 'SDK') => `12-05 10:20:30.123  330  331 I ${tag}: ${message}\n`;
+const filtered = (chunks, needles, format = 'android') => {
+  const kept = [];
+  let oversized = false;
+  const filter = logLineFilter(needles, format, bytes => kept.push(bytes), () => { oversized = true; });
+  for (const chunk of chunks) filter.write(Buffer.from(chunk));
+  filter.end();
+  return { text: Buffer.concat(kept).toString(), oversized };
+};
+const utf8 = Buffer.from(line('LYRIC_DIAG 🎵 literal [a.*]'));
+assert.equal(filtered([...utf8].map(byte => Buffer.from([byte])), ['🎵', '[a.*]']).text, utf8.toString());
+assert.equal(filtered([line('nothing', 'LYRIC_DIAG'), line('LYRIC_DIAG found'), line('OTHER found')],
+  ['LYRIC_DIAG', 'OTHER']).text, line('LYRIC_DIAG found') + line('OTHER found'));
+assert.equal(filtered([line('aZZZb'), line('[a.*]')], ['[a.*]']).text, line('[a.*]'));
+assert.equal(filtered([line('LYRIC_DIAG').trimEnd()], ['LYRIC_DIAG']).text, line('LYRIC_DIAG').trimEnd());
+assert.equal(filtered(['12-05 10:20:30 phone App[330] <Notice>: plain\n',
+  '12-05 10:20:30 phone App[330] <Notice>: LYRIC_DIAG\n'], ['App', 'LYRIC_DIAG'], 'ios').text,
+  '12-05 10:20:30 phone App[330] <Notice>: LYRIC_DIAG\n');
+const coloredIos = Buffer.from('\x1b[32m12-05 10:20:30 phone LYRIC_DIAG[330] <Notice>:\x1b[0m plain\n');
+assert.equal(filtered([...coloredIos].map(byte => Buffer.from([byte])), ['LYRIC_DIAG'], 'ios').text, '');
+assert.equal(filtered(['unadorned LYRIC_DIAG\n'], ['LYRIC_DIAG'], 'ios').text, 'unadorned LYRIC_DIAG\n');
+const giant = [line('').trimEnd() + ' ', ...Array(385).fill('x'.repeat(65536))];
+assert.deepEqual(filtered([...giant, '\n', line('LYRIC_DIAG')], ['LYRIC_DIAG']),
+  { text: line('LYRIC_DIAG'), oversized: false });
+assert.equal(filtered([...giant, 'LYRIC_DIAG\n'], ['LYRIC_DIAG']).oversized, true);
+
+withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked, setupAndroid, setupAndroidAccount, lease, register }) => {
+  setupAndroid();
+  const input = path.join(dir, 'input.log');
+  const output = name => path.join(dir, name + '.log');
+  const log = (name, ...args) => pass('logs', 's21', ...app, '--seconds', '1', '--out', output(name), ...args);
+  const noCalls = calls().length;
+  for (const [name, values] of [
+    ['empty', ['']], ['large', ['x'.repeat(257)]], ['utf8', ['🎵'.repeat(65)]],
+    ['many', Array(17).fill('LYRIC_DIAG')], ['newline', ['a\nb']],
+  ]) blocked('USAGE', 'logs', 's21', ...app, '--out', output(name), ...values.flatMap(value => ['--grep', value]));
+  assert.equal(calls().length, noCalls);
+  const nulPlan = path.join(dir, 'nul-plan.json');
+  fs.writeFileSync(nulPlan, JSON.stringify([['logs', ...app, '--grep', 'a\0b', '--out', output('nul')]]));
+  blocked('USAGE', 'run', 's21', '--plan', nulPlan);
+  assert.equal(calls().length, noCalls);
+  fs.writeFileSync(input, line('irrelevant', 'LYRIC_DIAG') + line('LYRIC_DIAG first') + line('OTHER second') + line('[a.*] literal'));
+  update({ logBytesFile: input, logChunkBytes: 7 });
+  assert.deepEqual(log('or', '--grep', 'LYRIC_DIAG', '--grep', 'OTHER').grep, ['LYRIC_DIAG', 'OTHER']);
+  const evidence = fs.readFileSync(output('or'), 'utf8');
+  assert.match(evidence, /LYRIC_DIAG first/);
+  assert.match(evidence, /OTHER second/);
+  assert.doesNotMatch(evidence, /irrelevant|literal/);
+  log('literal', '--grep', '[a.*]');
+  assert.match(fs.readFileSync(output('literal'), 'utf8'), /\[a\.\*\] literal/);
+  const shellLooking = '$(touch /tmp/never-created)';
+  log('shell-string', '--grep', shellLooking);
+  assert.ok(calls().filter(row => row.tool === 'adb').every(row => !row.args.some(arg => arg.includes(shellLooking))));
+  // More than the native output limit of noise must not consume the retained
+  // output budget; accepted evidence still passes through the usual masker.
+  const fd = fs.openSync(input, 'w');
+  const noise = line('x'.repeat(1024));
+  for (let bytes = 0; bytes <= nativeOutputLimit; bytes += Buffer.byteLength(noise)) fs.writeSync(fd, noise);
+  fs.writeSync(fd, line('LYRIC_DIAG retained'));
+  fs.closeSync(fd);
+  update({ logChunkBytes: 16384 });
+  blocked('OUTPUT_LIMIT', 'logs', 's21', ...app, '--out', output('unfiltered'));
+  log('large-filtered', '--grep', 'LYRIC_DIAG');
+  assert.match(fs.readFileSync(output('large-filtered'), 'utf8'), /LYRIC_DIAG retained/);
+  fs.writeFileSync(input, line('LYRIC_DIAG fixture_password = FAKE_VALUE'));
+  log('masked', '--grep', 'LYRIC_DIAG');
+  assert.doesNotMatch(fs.readFileSync(output('masked'), 'utf8'), /FAKE_VALUE/);
+  fs.writeFileSync(input, line('LYRIC_DIAG ' + 'x'.repeat(nativeOutputLimit)));
+  blocked('OUTPUT_LIMIT', 'logs', 's21', ...app, '--grep', 'LYRIC_DIAG', '--out', output('matched-limit'));
+  const { androidApproved } = setupAndroidAccount();
+  fs.writeFileSync(input, line('LYRIC_DIAG approved', 'SDK'));
+  pass('logs', 's21', ...androidApproved, '--tag', 'SDK', '--grep', 'LYRIC_DIAG', '--seconds', '1', '--out', output('tag-and-grep'));
+  const native = calls().findLast(row => row.tool === 'adb' && row.args.at(-1).includes("'logcat'"));
+  assert.match(native.args.at(-1), /'--pid=330'.*'-v' 'threadtime'.*'\*:S' 'SDK:V'/);
+  assert.ok(!native.args.at(-1).includes('LYRIC_DIAG'));
+  // iOS filtering retains process scoping and its exclusive transport path.
+  env.FIXTURE_BUNDLE = bundle; env.FIXTURE_NAME = label;
+  setupAndroid();
+  lease('iphone8'); register('iphone8');
+  update({ legacyPID: 330 });
+  fs.writeFileSync(input, '12-05 10:20:30 phone Fixture[330] <Notice>: LYRIC_DIAG ios\n');
+  pass('logs', 'iphone8', ...app, '--grep', 'LYRIC_DIAG', '--out', output('ios'));
+  assert.match(fs.readFileSync(output('ios'), 'utf8'), /LYRIC_DIAG ios/);
+  assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args.includes('--process-name')));
+});
+console.log('device-kit logs scenarios passed');
