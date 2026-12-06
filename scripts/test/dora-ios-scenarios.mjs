@@ -472,6 +472,12 @@ process.stdout.write(JSON.stringify({code:0,data}));
   fs.mkdirSync(path.dirname(priorPath), { recursive: true });
   const writePrior = (contents = prior) => fs.writeFileSync(priorPath, JSON.stringify(contents));
   const writeMarker = (fields = {}) => fs.writeFileSync(quarantineFile, JSON.stringify({ status: 'UNVERIFIED', receipt: priorPath, ...fields }));
+  const cardLog = path.join(root, 'board', 'cards.ndjson');
+  fs.mkdirSync(path.dirname(cardLog));
+  const ask = { id: profile.historicalReconciliation.card, event: 'asked', at: '2025-01-01T00:00:00Z', project: trial.project,
+    devices: [profile.kind], deviceTestPackage: trial.bundle, deviceTestTransport: 'dora-resign', testArtifactSha256: pinnedSha };
+  const answer = { id: ask.id, event: 'answered', at: '2025-01-01T00:01:00Z', approved: true };
+  fs.writeFileSync(cardLog, `${JSON.stringify(ask)}\n${JSON.stringify(answer)}\n`);
   writePrior();
   const beforeReconcile = leases;
   await assert.rejects(invoke(reconcileArgs), /requires an existing quarantine/);

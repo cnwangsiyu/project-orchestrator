@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
+import { readCardApproval } from '../board/card-approval.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
@@ -133,10 +134,8 @@ export function privateBdc(profile) {
       }
     },
     async installStaged(ipa, timeout) {
-      try {
-        return classifyInstallReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
-          'BDC app install', { env, timeout, captureStderr: true }));
-      } finally { fs.rmSync(ipa, { force: true }); }
+      return classifyInstallReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
+        'BDC app install', { env, timeout, captureStderr: true }));
     },
     async processExists(bundle, timeout) {
       const observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
@@ -199,7 +198,8 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     const before = deadline;
     await gate();
     need(now() + 35_000 < before, 'not enough verified lease time to renew');
-    const requested = Math.min(now() + duration * 1000, leaseStarted + 7_200_000);
+    const renewalAt = now();
+    const requested = Math.min(renewalAt + duration * 1000, leaseStarted + profile.maxLeaseSec * 1000);
     need(requested > before, 'renewal would not extend the verified lease');
     // Do not extend the local deadline unless the same live generation reads back the extension.
     // Releasing later is still bounded by the last verified deadline on any failure.
@@ -474,7 +474,12 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
     return await lock('dora-ios', check, async () => {
       reconcileMarker = check();
       checkClient(profile);
-      const guard = recovery ? () => guardDoraIosApp(root, serial, recovery) : undefined;
+      const guard = recovery ? async () => {
+        const approval = await readCardApproval(path.join(root, 'board'), { cardId: recovery.card, project, device: profile.kind, bundle: recovery.bundle });
+        const refusal = approval.error ?? approval.refusal({ transport: 'dora-resign', testSha256: recovery.inputSha256 });
+        need(!refusal, refusal);
+        await guardDoraIosApp(root, serial, recovery);
+      } : undefined;
       if (guard) await guard();
       const result = await runLease({ profile, serial, model, osVersion, seconds, screenshot, recovery, reconcile }, { assertRunning: check, guard });
       const saved = { ...result, by, project, task, client: { version: profile.bdc.version, revision: profile.bdc.revision, sha256: profile.bdc.sha256 } };

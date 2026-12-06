@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { readCardApproval } from '../board/card-approval.mjs';
 
 const data = await fs.mkdtemp(path.join(os.tmpdir(), 'card-approval-'));
@@ -15,7 +17,7 @@ const alpha = 'a'.repeat(64), beta = 'b'.repeat(64), original = '1'.repeat(64);
 const firstUrl = 'fixture://view/first', secondUrl = 'fixture://view/second';
 const asked = { id: cardId, event: 'asked', project, title, at: '2025-01-01T10:00:00Z',
   ...target, testApkSha256: [alpha, beta], restoreApkSha256: original, deviceTestReadOnlyUrl: firstUrl };
-const answered = { id: cardId, event: 'answered', at: '2025-01-01T10:01:00Z', testArtifactSha256: alpha };
+const answered = { id: cardId, event: 'answered', at: '2025-01-01T10:01:00Z', testArtifactSha256: alpha, approved: true };
 const scope = { id: cardId, event: 'scope', project, at: '2025-01-01T10:02:00Z', scopeSource: title, testApkSha256: beta };
 const save = (...rows) => fs.writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
 const read = (overrides = {}) => readCardApproval(data, { cardId, project, device, bundle, ...overrides });
@@ -23,8 +25,15 @@ const read = (overrides = {}) => readCardApproval(data, { cardId, project, devic
 try {
   await save(asked);
   assert.match((await read()).error, /must be answered/);
-  await save(asked, { ...answered, approved: false }, { ...scope, by: rulesOwner });
-  assert.match((await read()).error, /must be answered/);
+  const { approved, ...implicit } = answered;
+  for (const row of [implicit, { ...implicit, answer: '不要装，先等等' }, { ...answered, approved: 'true' }, { ...answered, approved: false }]) {
+    await save(asked, row, { ...scope, by: rulesOwner });
+    assert.match((await read()).error, /approved:true/);
+  }
+  await save(asked, { ...implicit, answer: 'Use the fixture' }, { ...answered, answer: 'Use the fixture', approved });
+  assert.equal((await read()).refusal({ testSha256: alpha }), null);
+  await save(asked, answered, { ...implicit, answer: 'Wait' });
+  assert.match((await read()).error, /approved:true/);
   await save(answered, asked);
   assert.match((await read()).error, /must be answered/);
   await save(asked, answered, { ...answered, event: 'withdrawn' });
@@ -121,6 +130,36 @@ try {
     await save({ ...asked, ...invalid }, answered);
     assert.match((await read()).error, /invalid device test scope/);
   }
+  const board = path.join(data, 'board');
+  await fs.mkdir(board);
+  const cli = fileURLToPath(new URL('../user-queue.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, RULES_SHARED: data } });
+  const queue = run('add', '--project', project, '--question', 'Install?', '--option', 'Yes', '--option', 'No',
+    '--default', 'Wait', '--deadline', '2099-01-01T00:00:00Z');
+  assert.equal(queue.status, 0, queue.stderr);
+  const queueId = queue.stdout.trim();
+  const boardFile = path.join(board, 'cards.ndjson'), denied = 'C-denied';
+  const originalLog = [asked, { ...asked, id: denied, queueId }].map(row => JSON.stringify(row)).join('\n');
+  await fs.writeFile(boardFile, originalLog);
+  const answer = (id, choice, ...opts) => run('answer', id, '--choice', choice, ...opts);
+  for (const id of [cardId, queueId]) {
+    const missing = answer(id, 'Use the fixture');
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /requires --approved yes\|no/);
+  }
+  assert.equal(answer(cardId, 'Use the fixture', '--approved', 'true').status, 1);
+  assert.equal(await fs.readFile(boardFile, 'utf8'), originalLog);
+  for (const [id, choice, decision] of [[cardId, 'Use the fixture', 'yes'], [denied, '不要装，先等等', 'no'], [queueId, '不要装，先等等', 'no']]) {
+    const result = answer(id, choice, '--approved', decision);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const [, , allowRow, denyRow] = (await fs.readFile(boardFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual([allowRow.approved, allowRow.answer, denyRow.approved, denyRow.answer], [true, 'Use the fixture', false, '不要装，先等等']);
+  const queueRows = (await fs.readFile(path.join(data, 'user-queue.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(queueRows.at(-1).approved, false);
+  const readBoardCard = id => readCardApproval(board, { cardId: id, project, device, bundle });
+  assert.equal((await readBoardCard(cardId)).refusal({ testSha256: alpha }), null);
+  assert.match((await readBoardCard(denied)).error, /approved:true/);
   console.log('card approval scenarios passed');
 } finally {
   await fs.rm(data, { recursive: true, force: true });

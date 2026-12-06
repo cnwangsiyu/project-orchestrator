@@ -506,6 +506,19 @@ esac
     };
     write('registry.json', { entries: [entry] });
     write('identities.json', { identities: [identity] });
+    const cardLog = path.join(root, 'board', 'cards.ndjson');
+    fs.mkdirSync(path.dirname(cardLog));
+    const asked = { id: profile.card, event: 'asked', at: '2025-01-01T00:00:00Z', project: 'fixture',
+      devices: [profile.kind], deviceTestPackage: fixture.bundle, testApkSha256: sha256 };
+    const answered = { id: profile.card, event: 'answered', at: '2025-01-01T00:01:00Z', answer: 'Use the fixture' };
+    const save = (...rows) => fs.writeFileSync(cardLog, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    for (const decision of [answered, { ...answered, approved: 'true' }, { ...answered, approved: false }]) {
+      save(asked, decision);
+      await assert.rejects(run(), /approved:true/);
+    }
+    save({ ...asked, testApkSha256: 'a'.repeat(64) }, { ...answered, approved: true });
+    await assert.rejects(run(), /SHA-256 is not approved/);
+    save(asked, { ...answered, approved: true });
     assert.equal(await run(), 'preflight passed');
     assert.equal(await run(false, [], 'Pixel 9'), 'preflight passed');
     for (const invalid of [' Pixel 9', 'Pixel 9 ', 'Pixel  9', 'Pixel\t9', 'Pixel/9', 'x'.repeat(41)]) {

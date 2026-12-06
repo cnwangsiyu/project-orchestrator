@@ -54,9 +54,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
   const { cards } = await readCardLog(data);
   const card = cards.get(cardId);
   const asked = card?.asked?.row, answer = card?.latest?.row;
-  if (!asked || answer?.event !== 'answered' || answer.approved === false || asked.project !== project
+  if (!asked || answer?.event !== 'answered' || answer.approved !== true || asked.project !== project
     || (answer.project !== undefined && answer.project !== project) || card.asked.index >= card.latest.index) {
-    return { error: 'approval card must be answered and belong to the lease project' };
+    return { error: 'approval card must be answered with approved:true and belong to the lease project' };
   }
   const askScope = scopeFields(asked), answerScope = scopeFields(answer);
   if (!askScope || !answerScope) return { error: 'approval card contains invalid device test scope' };

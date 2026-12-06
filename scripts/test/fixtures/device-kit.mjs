@@ -458,7 +458,7 @@ else if (tool === 'xcrun') {
     fs.mkdirSync(path.join(dir, 'board'));
     const cards = path.join(dir, 'board', 'cards.ndjson');
     const card = (id, event, cardProject = project, extra = {}) =>
-      ({ id, event, project: cardProject, at: new Date().toISOString(), ...extra });
+      ({ id, event, project: cardProject, at: new Date().toISOString(), ...(event === 'answered' && { approved: true }), ...extra });
     const appendCards = (...rows) => fs.appendFileSync(cards, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
     const addCard = (id, scope, answerScope) => appendCards(card(id, 'asked', project, scope),
       card(id, 'answered', project, answerScope));

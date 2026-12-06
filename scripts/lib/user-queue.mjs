@@ -13,7 +13,8 @@ export const foldQueue = rows => {
     else if (items.has(row.id)) {
       const item = items.get(row.id);
       if (row.event === 'card') Object.assign(item, { cardedAt: row.t });
-      if (row.event === 'answer') Object.assign(item, { status: 'answered', choice: row.choice, answerNote: row.note ?? '', answeredAt: row.t });
+      if (row.event === 'answer') Object.assign(item, { status: 'answered', choice: row.choice, answerNote: row.note ?? '', answeredAt: row.t,
+        ...(typeof row.approved === 'boolean' && { approved: row.approved }) });
       if (row.event === 'ack') Object.assign(item, { acknowledgedAt: row.t, acknowledgedBy: row.owner });
       if (row.event === 'close') Object.assign(item, { status: 'closed', closedAt: row.t });
       item.updatedAt = row.t;

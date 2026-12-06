@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
@@ -28,13 +28,21 @@ const writeCards = (...events) => fs.writeFileSync(cardLog, events.map((row, ind
 const installReply = (text, code = 0) => classifyInstallReply({ code, output: Buffer.from(text), stderr: Buffer.alloc(0) });
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
-  denied = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false } = {}) {
-  const trace = [], installed = new Set(exists ? [bundle] : []);
+  denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false } = {}) {
+  const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
+  const stage = id => {
+    trace.push('stage');
+    const ipa = path.join(dir, randomUUID() + '.ipa');
+    fs.writeFileSync(ipa, id, { flag: 'wx' });
+    staged.push(ipa);
+    return { ...identity, bundle: id, ipa };
+  };
   let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
-    async stage() { trace.push('stage'); return { ...identity, bundle: stageBundle ?? bundle, ipa: '/staged.ipa' }; },
-    async installStaged() {
+    async stage() { return stage(stageBundle ?? bundle); },
+    async installStaged(ipa) {
+      assert(fs.existsSync(ipa));
       trace.push('install');
       if (lostAfterInstall) live = false;
       if (!absentAfter) installed.add(bundle);
@@ -63,10 +71,13 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     setCleanup: fn => { clean = fn; },
   };
   const { actions } = leaseActions(io, { root, serial, context, now: () => 1_800_000_000_000,
-    assertRunning: () => {}, authorize: async () => { trace.push('card'); if (denied) throw Error('scope refused'); },
+    assertRunning: () => {}, authorize: async () => {
+      trace.push('card');
+      if (denied || revokedAfterStage && staged.length) throw Error('scope refused');
+    },
     guard: async () => { trace.push('guard'); if (badIdentity) { live = false; await gate(); } },
     stop: { check: () => {}, mark: () => trace.push('quarantine') } });
-  return { actions, trace, clean: () => clean(), receipt, bdc };
+  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc };
 }
 
 try {
@@ -90,12 +101,15 @@ try {
   await assert.rejects(approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }), /protected/);
   await assert.rejects(approve({ ...appOpts, sha256: 'f'.repeat(64) }), /SHA-256/);
 
-  for (const [options, message] of [[{ denied: true }, /scope refused/], [{ exists: true }, /already installed/],
-    [{ stageBundle: 'org.example.other' }, /does not match/], [{ badIdentity: true }, /lease lost/]]) {
+  for (const [options, message, stageCount] of [[{ denied: true }, /scope refused/, 0], [{ exists: true }, /already installed/, 1],
+    [{ stageBundle: 'org.example.other' }, /does not match/, 1], [{ badIdentity: true }, /lease lost/, 0],
+    [{ revokedAfterStage: true }, /scope refused/, 1]]) {
     const f = fixture(options);
     await assert.rejects(f.actions.install(appOpts), message);
+    assert.equal(f.staged.length, stageCount);
+    assert(f.staged.every(ipa => !fs.existsSync(ipa)));
     await f.clean();
-    assert(!f.trace.includes('install') && !f.trace.includes('uninstall'));
+    assert(!f.trace.includes('install') && !f.trace.includes('uninstall') && !f.trace.includes('quarantine'));
   }
   for (const [reply, cleanup] of [[installReply('Install successfully'), 'UNVERIFIED'], [installReply('unknown'), 'UNVERIFIED'],
     [installReply('Install failed\noperation timeout', 1), 'UNVERIFIED'], [installReply('Install failed', null), 'UNVERIFIED'],
@@ -137,9 +151,9 @@ try {
 
   const multi = fixture();
   const other = 'org.example.second', present = new Set();
-  multi.bdc.stage = async artifact => ({ ...identity, bundle: artifact.slice(1), ipa: artifact });
+  multi.bdc.stage = async artifact => multi.stage(artifact.slice(1));
   multi.bdc.contains = async id => present.has(id);
-  multi.bdc.installStaged = async ipa => { present.add(ipa.slice(1)); return installReply('Install successfully'); };
+  multi.bdc.installStaged = async ipa => { present.add(fs.readFileSync(ipa, 'utf8')); return installReply('Install successfully'); };
   const removed = [];
   multi.bdc.uninstall = async id => { removed.push(id); present.delete(id); };
   await multi.actions.install({ ...appOpts, artifact: '/' + bundle });
@@ -187,9 +201,10 @@ with zipfile.ZipFile(filename, 'w') as z:
 
   // Route production CLI operations over its private socket. Both identity and
   // lease lifecycle are owned by the executor, not the CLI client.
-  const profile = { scope: 'card-scoped', kind: 'dora-ios', platform: 'ios', minOsMajor: 17, screenshot: 'bdc-screenshot', host: os.hostname(), maxLeaseSec: 1800, country: 'CN', bdc: { version: 'fake' } };
-  let occupied = false, generation = 'fixture-generation', expiry;
-  const hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' };
+  const profile = { scope: 'card-scoped', kind: 'dora-ios', platform: 'ios', minOsMajor: 17, screenshot: 'bdc-screenshot', host: os.hostname(), maxLeaseSec: 1200, country: 'CN', bdc: { version: 'fake' } };
+  const startedAt = Math.floor(Date.now() / 1000) * 1000;
+  let clock = startedAt, occupied = false, generation = 'fixture-generation', expiry;
+  const durations = [], hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' };
   const call = async (verb, ...argv) => {
     hits.push(verb);
     const session = { usage: occupied ? 2 : 1, occupier: occupied ? 'fixture-owner' : undefined,
@@ -198,7 +213,9 @@ with zipfile.ZipFile(filename, 'w') as z:
     if (verb === 'list') return argv.includes('occupied') ? { devices: occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }] : [],
       total: +occupied, page: 1, page_size: 24 } : { devices: [{ ...row, type: 1, sessionUsage: 1 }] };
     if (verb === 'occupy' || verb === 'renew') {
-      occupied = true; expiry = Math.floor(Date.now() / 1000) + Number(argv.at(-1));
+      const duration = Number(argv.at(-1));
+      durations.push(duration);
+      occupied = true; expiry = clock / 1000 + duration;
       return { session_id: generation };
     }
     if (verb === 'bdc') return { address: 'fixture.example.test:9999' };
@@ -207,7 +224,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   };
   const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
     assert.equal(kind, 'dora-ios'); check(); return callback();
-  }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, startBdc: () => ({ ...f.bdc,
+  }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, now: () => clock, startBdc: () => ({ ...f.bdc,
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
   }) }) };
@@ -235,8 +252,11 @@ with zipfile.ZipFile(filename, 'w') as z:
   const sessionArgs = ['--session', session];
   const send = (verb, opts = [], who = args) => doraLeaseCli(verb, [...sessionArgs, ...who, ...opts], config);
   assert.equal((await send('release', [], ['--by', 'other', ...args.slice(2)])).status, 'FAILED');
-  const renew = await send('renew', ['--minutes', '15']);
+  clock += 60_000;
+  const renew = await send('renew', ['--minutes', '30']);
   assert.equal(renew.status, 'PASS'); assert(Date.parse(renew.deadline) > Date.parse(deadline));
+  assert.equal(Date.parse(renew.deadline), startedAt + profile.maxLeaseSec * 1000);
+  assert.deepEqual(durations, [600, profile.maxLeaseSec - 60]);
   const installArgs = ['--bundle', bundle, '--sha256', sha256, '--approved-card', id, '--artifact', ipa];
   assert.equal((await send('install', installArgs)).status, 'PASS');
   assert(fs.existsSync(marker));

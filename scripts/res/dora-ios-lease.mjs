@@ -188,24 +188,26 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
       const { ipa, ...metadata } = await bdc.stage(artifact, sha256);
-      need(metadata.bundle === bundle, 'the IPA bundle does not match the card scope');
-      need(!await observe(timeout => bdc.contains(bundle, timeout)), 'app was already installed before this lease');
       const record = { ...metadata, card, inputSha256: sha256, transport: 'dora-resign', baselineAbsent: true, outcome: unknown };
-      await observe(async () => {
-        await authorize(root, context.project, opts);
-        await guardApp(record);
-        await gate();
-        timeFor(installTimeout, 180_000);
-        stop.mark();
-        installed.set(bundle, record); receipt.installs.push(record);
-        try {
-          const result = await bdc.installStaged(ipa, installTimeout);
-          record.outcome = result.outcome; record.evidence = result.evidence;
-        } catch (error) {
-          record.evidence = { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
-          throw error;
-        }
-      });
+      try {
+        need(metadata.bundle === bundle, 'the IPA bundle does not match the card scope');
+        need(!await observe(timeout => bdc.contains(bundle, timeout)), 'app was already installed before this lease');
+        await observe(async () => {
+          await authorize(root, context.project, opts);
+          await guardApp(record);
+          await gate();
+          timeFor(installTimeout, 180_000);
+          stop.mark();
+          installed.set(bundle, record); receipt.installs.push(record);
+          try {
+            const result = await bdc.installStaged(ipa, installTimeout);
+            record.outcome = result.outcome; record.evidence = result.evidence;
+          } catch (error) {
+            record.evidence = { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
+            throw error;
+          }
+        });
+      } finally { fs.rmSync(ipa, { force: true }); }
       need(await observe(timeout => bdc.contains(bundle, timeout)), 'app absent after BDC install');
       record.reported = await observe(timeout => bdc.app(record, timeout));
       need(!rejected(record), 'BDC reported a failed install; later actions cancelled');
@@ -369,7 +371,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   need(readyFile !== receiptFile, 'use distinct ready and release receipt paths');
   taskOutput(root, context.task, readyFile, '.json'); taskOutput(root, context.task, receiptFile, '.json');
   const seconds = duration(opts.minutes);
-  need(seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
+  need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
   const parent = process.ppid, signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   let interrupted = false, releaseClient;
   const stopSignal = () => { interrupted = true; };

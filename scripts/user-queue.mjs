@@ -2,13 +2,23 @@
 import { pathToFileURL } from 'node:url';
 import { parseOptions, redact, oneLine } from './lib/task-storage.mjs';
 import { addQuestion, updateQuestion, readQueue, queueOpen } from './lib/user-queue.mjs';
+import { answerBoardCard } from './board/card-answer.mjs';
+
+const usage = `usage: user-queue.mjs add --project p --question "..." --option A --option B [--recommended A] --default "<if unanswered>" --deadline ISO [--task t] [--raised-by <session id>]
+       user-queue.mjs list [--open|--all] [--project p] [--json]
+       user-queue.mjs card <id> | close <id>
+       user-queue.mjs answer <queue-id|board-card-id> --choice "<user's words>" [--note "..."] [--approved yes|no]
+Device-scoped answers require --approved yes|no. The owning orchestrator records the user's decision. See references/task-board.md.`;
 
 export function main(argv = process.argv.slice(2)) {
-  if (argv.includes('--help') || argv.includes('-h')) { console.log("usage: user-queue.mjs add --project p --question \"...\" --option A --option B [--recommended A] --default \"<if unanswered>\" --deadline ISO [--task t] [--raised-by <session id>]\n       user-queue.mjs list [--open|--all] [--project p] [--json]\n       user-queue.mjs card <id> | answer <id> --choice \"<user's words>\" [--note] | close <id>\nThe owning orchestrator raises its cards directly and records the answers; answers reach the raiser at its next stop. See references/task-board.md."); return 0; }
-  const { opts, pos } = parseOptions(argv, { values: ['project', 'question', 'option', 'recommended', 'default', 'deadline', 'task', 'raised-by', 'choice', 'note'],
+  if (argv.includes('--help') || argv.includes('-h')) { console.log(usage); return 0; }
+  const { opts, pos } = parseOptions(argv, { values: ['project', 'question', 'option', 'recommended', 'default', 'deadline', 'task', 'raised-by', 'choice', 'note', 'approved'],
     booleans: ['open', 'all', 'json'] });
   const [cmd, id, ...extra] = pos;
-  if (extra.length || !['add', 'list', 'card', 'answer', 'close'].includes(cmd)) throw Error('usage: user-queue.mjs add --project p --question "..." --option A --option B | list [--open|--all] | card <id> | answer <id> --choice "<user words>" [--note "..."] | close <id>');
+  if (extra.length || !['add', 'list', 'card', 'answer', 'close'].includes(cmd)) throw Error(usage);
+  if (opts.approved !== undefined && (cmd !== 'answer' || !['yes', 'no'].includes(opts.approved))) {
+    throw Error('--approved yes|no is only valid on answer');
+  }
   if (cmd === 'add') {
     if (id) throw Error('add takes no id');
     console.log(addQuestion({ project: opts.project, question: opts.question, options: opts.option, recommended: opts.recommended,
@@ -22,7 +32,10 @@ export function main(argv = process.argv.slice(2)) {
     return;
   }
   if (!id) throw Error(`${cmd} needs an id`);
-  updateQuestion(id, cmd === 'answer' ? 'answer' : cmd, cmd === 'answer' ? { choice: opts.choice, note: opts.note ?? '' } : {});
+  if (cmd === 'answer') {
+    const fields = { choice: opts.choice, note: opts.note ?? '', ...(opts.approved !== undefined && { approved: opts.approved === 'yes' }) };
+    if (!answerBoardCard(id, fields)) updateQuestion(id, cmd, fields);
+  } else updateQuestion(id, cmd);
   console.log(`${cmd}: ${id}`);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

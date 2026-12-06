@@ -100,4 +100,6 @@ done
 
 各项目主对话按发生顺序把卡片事件追加到 `_shared/board/cards.ndjson`。每行一个 JSON 对象，同一张卡的事件使用同一个 `id`。发卡时追加 `asked`，收到答复或撤回时追加 `answered` 或 `withdrawn`。每行都要包含带毫秒的 UTC ISO 8601 时间戳 `at`。
 
+设备范围卡片由主对话按用户原话明确记录是否批准。用 `node scripts/user-queue.mjs answer CARD_ID --choice '用户原话' --approved yes|no` 回答开放的板面卡片：只有用户明确同意该设备操作时写 `yes`，拒绝、暂缓或未明确批准的答复写 `no`。命令将其写为 JSON 布尔值 `approved: true` 或 `approved: false`。设备工具只接受当前有效 `answered` 事件中的 `approved: true`；仅有答复文字、缺少字段、字符串或默认动作都不构成批准。不要替用户推断许可。关联队列项的回答不代替板面卡片上的批准记录。
+
 写入关闭事件前，读取已记录的 `asked.at`。使用 `new Date(Math.max(Date.now(), Date.parse(asked.at) + 1)).toISOString()`，保证关闭时间严格晚于提出时间。旧卡缺少提出时间时，关闭事件使用当前 UTC 时间。

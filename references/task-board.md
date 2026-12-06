@@ -132,6 +132,9 @@ node scripts/user-queue.mjs close QUESTION_ID
 `_shared/user-queue.jsonl` folds add/card/answer/ack/close events by id. Open means neither closed
 nor acknowledged; an answered item remains visible until its owner receives it. `--all` includes
 history. Answers cannot replace an existing answer; choices may be free text, not just an option.
+
+For a device-scoped board card, use `node scripts/user-queue.mjs answer CARD_ID --choice "The user's exact answer" --approved yes|no`. The orchestrator records `yes` only for explicit permission in the user's words and `no` for refusal, deferral, or an answer that doesn't approve the operation. The board records a JSON boolean; only `approved: true` on the current `answered` event authorizes the exact card scope. A linked queue answer also requires the flag, but it does not replace the board answer. See the [card logging procedure](../scripts/board/README.md#card-event-logging).
+
 Add with `--task` moves that task to waiting-user and remembers its prior state. Multiple open
 items keep the task waiting until all are resolved. Close also releases a linked wait.
 Queue-owned waits remain waiting-user while tools update auto fields; later worker events cannot

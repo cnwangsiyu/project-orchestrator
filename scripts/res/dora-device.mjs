@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
+import { readCardApproval } from '../board/card-approval.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
@@ -188,7 +189,7 @@ function packageOutcome({ code, output, stderr }, install) {
 }
 
 export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, {
-  call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard,
+  call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard, authorize = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, leaseVerified: false, timingsMs: {}, cleanup: {},
     outcomes: { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' } };
@@ -435,6 +436,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       await verifyTransport();
       await guard();
       need(await absentForAll(), 'fixture was already present; no update or uninstall allowed');
+      await authorize();
       await gate();
       await verifyTransport();
       const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; }, true);
@@ -644,6 +646,12 @@ export async function doraCli(args, { profile, root, lock }) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-dora-apk-'));
   for (const signal of signals) process.on(signal, stop);
   try {
+    const authorize = async () => {
+      const approval = await readCardApproval(path.join(root, 'board'), { cardId: profile.card, project, device: profile.kind, bundle: profile.fixture.bundle });
+      const refusal = approval.error ?? approval.refusal({ testSha256: sha256 });
+      need(!refusal, refusal);
+    };
+    await authorize();
     const fixture = await prepare(profile, root, artifact, sha256, scratch);
     const guard = async () => {
       const result = await command(process.execPath, [path.join(here, 'device-apps.mjs'), 'check', root, serial, fixture.bundle, project], 'Dora device-app guard');
@@ -654,9 +662,10 @@ export async function doraCli(args, { profile, root, lock }) {
       need(fixture.registrationExpiry > Date.now(), 'Dora fixture signing registration expired');
     };
     return await lock('dora-android', assertActive, async () => {
+      await authorize();
       await guard();
       assertActive();
-      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, { assertRunning: assertActive, guard });
+      return runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor }, { assertRunning: assertActive, guard, authorize });
     });
   } catch (error) {
     throw new DoraError(safeMessage(error));
