@@ -225,6 +225,10 @@ with zipfile.ZipFile(filename, 'w') as z:
   const args = ['--by', by, '--project', project, '--task', task];
   const receiptFile = path.join(dir, 'release.json'), readyFile = path.join(dir, 'ready.json');
   const start = ['--minutes', '10', '--ready', readyFile, '--receipt', receiptFile, ...args];
+  // A long task scratch directory must not make the BSD socket path unusable.
+  const originalTemp = process.env.TMPDIR;
+  process.env.TMPDIR = path.join(dir, 'long-scratch-'.repeat(8));
+  fs.mkdirSync(process.env.TMPDIR);
   const run = doraLeaseCli('dora-lease', start, config);
   for (let i = 0; i < 100 && !fs.existsSync(readyFile); i++) await pause(25);
   const { session, deadline } = JSON.parse(fs.readFileSync(readyFile));
@@ -243,6 +247,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(JSON.parse(fs.readFileSync(receiptFile)).installs[0].cleanup, 'uninstalled; absence verified');
   await assert.rejects(send('release'), /no live private/);
 
+  if (originalTemp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = originalTemp;
   const otherReady = path.join(dir, 'other-ready.json'), otherReceipt = path.join(dir, 'other-release.json');
   const next = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', otherReady, '--receipt', otherReceipt, ...args], config);
   for (let i = 0; i < 100 && !fs.existsSync(otherReady); i++) await pause(25);

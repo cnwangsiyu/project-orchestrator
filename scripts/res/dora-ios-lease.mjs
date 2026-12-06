@@ -43,7 +43,9 @@ const duration = value => {
   return Number(value) * 60;
 };
 const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
-const socketDir = session => path.join(fs.realpathSync(os.tmpdir()), `dios-${session}`);
+// A task-scoped TMPDIR can exceed Darwin's sockaddr_un limit. Both ends
+// use the short system temp path; the random directory and socket are private.
+const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
 function parse(verb, args, client = true) {
   const required = [...identity, ...requiredOptions[verb], ...(client && verb !== 'dora-lease' ? ['session'] : [])];
