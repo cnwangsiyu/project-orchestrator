@@ -12,7 +12,7 @@ import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
-import { logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
+import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
 import { doraUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
@@ -133,16 +133,17 @@ function leaseReader(id, context, profile) {
 
 // flock remains held by this process's open file description across child
 // calls. The file is intentionally persistent so waiters share the same inode.
-async function lock(name, checkLease, action, shared = false, { label = 'transport', immediate = false } = {}) {
+async function lock(name, checkLease, action, { label = 'transport', mode = 'exclusive', immediate = false } = {}) {
   const file = path.join(root, 'locks', `.device-kit-${name}.lock`);
-  const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+  const open = target => fs.openSync(target, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+  const fds = [open(file)];
   let acquired = false;
   const identity = randomUUID();
-  const mode = shared ? 'shared' : 'exclusive';
   const metadata = (operation, generation = '', currentLabel = label) => spawnSync('python3', ['-B',
     path.join(here, 'res/device-lock.py'), operation, generation, identity, String(process.pid), currentLabel, mode, file + '.metadata'],
-  { stdio: ['ignore', 'pipe', 'ignore', fd], encoding: 'utf8', timeout: 3000, maxBuffer: 65536 });
+  { stdio: ['ignore', 'pipe', 'ignore', ...fds], encoding: 'utf8', timeout: 3000, maxBuffer: 65536 });
   try {
+    if (mode === 'shared' || mode === 'mutation') fds.push(open(file + '.active'));
     const expires = Date.now() + 15_000;
     for (;;) {
       const observed = checkLease();
@@ -152,7 +153,7 @@ async function lock(name, checkLease, action, shared = false, { label = 'transpo
       if (state?.acquired) { acquired = true; break; }
       if (!state || immediate || Date.now() >= expires) {
         const holders = state?.holders ?? [];
-        const holder = (immediate && holders.find(row => row.action === 'logs')) || holders[0];
+        const holder = holders[0];
         const details = { reason: immediate ? 'readiness-needs-exclusive' : 'transport-busy',
           holder: holder?.action ?? UNKNOWN, mode: holder?.mode ?? UNKNOWN, since: holder?.startedAt ?? UNKNOWN, holders };
         fail('DEVICE_BUSY', `${name} held by ${details.holder} (${details.mode}) since ${details.since}`, details);
@@ -164,18 +165,18 @@ async function lock(name, checkLease, action, shared = false, { label = 'transpo
       if (!namePattern.test(currentLabel) || metadata('label', '', currentLabel).status !== 0) {
         fail('LOCK_UNVERIFIED', 'could not update device holder action metadata');
       }
-    }, fd);
+    }, fds);
   } finally {
     if (acquired) metadata('release');
-    fs.closeSync(fd);
+    for (const fd of fds.reverse()) fs.closeSync(fd);
   }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFd }) {
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [] }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), exe, ...args],
-      { detached: true, stdio: ['ignore', 'pipe', 'pipe', transportFd ?? 'ignore'] });
+      { detached: true, stdio: ['ignore', 'pipe', 'pipe', ...transportFds] });
     const stdout = [], stderr = [];
     let size = 0, timedOut = false, error;
     const kill = () => {
@@ -219,7 +220,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
   });
 }
 
-function transport(profile, checkLease, transportFd) {
+function transport(profile, checkLease, transportFds) {
   let mini2;
   return async (exe, args, config = {}) => {
     checkLease();
@@ -227,7 +228,7 @@ function transport(profile, checkLease, transportFd) {
     let [command, argv] = deviceInvocation(exe, args, config.deviceTool, remote);
     if (remote) {
       if (!mini2) {
-        const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000, transportFd });
+        const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000, transportFds });
         if (probe.code !== 0) fail('HOST_UNAVAILABLE', 'mini2 cable probe failed');
         mini2 = JSON.parse(probe.stdout);
         if (mini2.link !== 'UP') fail('HOST_UNAVAILABLE', 'mini2 verified cable path unavailable');
@@ -237,7 +238,7 @@ function transport(profile, checkLease, transportFd) {
     }
     const call = async () => {
       checkLease();
-      const result = await capture(command, argv, { ...config, checkLease, transportFd });
+      const result = await capture(command, argv, { ...config, checkLease, transportFds });
       checkLease();
       return result;
     };
@@ -250,7 +251,7 @@ function transport(profile, checkLease, transportFd) {
         // only reserves the interval around a CoreDevice start.
         operation.catch(() => {});
         await delay(2500);
-      }, false, { label: args.includes('launch') ? 'launch' : args.includes('install') ? 'install' : 'coredevice-start' });
+      }, { label: args.includes('launch') ? 'launch' : args.includes('install') ? 'install' : 'coredevice-start' });
       return operation;
     };
     const first = await attempt();
@@ -1717,7 +1718,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
       const capture = { timeout: seconds(opts.seconds), operation: true,
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
-      let source, result;
+      let source, result, receiptSince;
       if (device.ios) {
         source = 'process-filtered syslog; use launch --out for stderr receipts';
         result = await device.iosLog(path.basename(app.url ?? app.name, '.app'), capture);
@@ -1733,10 +1734,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             || !androidClockPattern.test(run.since ?? '') || !(elapsed >= 0 && elapsed <= 600)) {
             fail('LOG_WINDOW_UNVERIFIED', 'use an open-url receipt from this card, lease and app PID within ten minutes');
           }
-          since = run.since;
+          receiptSince = since = run.since;
         }
         const filters = opts.tag ? ['*:S', opts.tag + ':V'] : ['*:V'];
-        const args = ['logcat', `--pid=${pid}`, '-T', since, '-v', 'threadtime', ...filters];
+        const args = ['logcat', `--pid=${pid}`, '-T', since, '-v', 'threadtime',
+          ...(receiptSince ? ['-v', 'epoch', '-v', 'usec'] : []), ...filters];
         result = await device.adb(['shell', args.map(shellQuote).join(' ')], capture);
       } else {
         source = 'PID-filtered logcat';
@@ -1744,7 +1746,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       writeNew(opts.out, consoleEvidence(result));
       if (!result.timedOut) requireResult(result, 'log capture');
-      return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep.map(value => masked(value)) }) };
+      const coverage = receiptSince && (androidLogCoversSince(result.stdout, receiptSince) ? 'VERIFIED' : UNKNOWN);
+      return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep.map(value => masked(value)) }),
+        ...(coverage && { coverage }), ...(coverage === UNKNOWN && {
+          message: 'Log coverage is UNVERIFIED: no returned line establishes coverage at the receipt start time; older entries may have rolled out.',
+        }) };
     },
     'safe-state': safe,
     'hand-back': async opts => {
@@ -1838,7 +1844,7 @@ async function main() {
       ? { doraCli: (await import('./res/dora-ios.mjs')).doraIosCli }
       : await import('./res/dora-device.mjs');
     const result = await doraCli(args, { profile: leaseProfiles[id], root,
-      lock: (name, check, action) => lock(name, check, action, false, { label: 'dora-run' }) });
+      lock: (name, check, action) => lock(name, check, action, { label: 'dora-run' }) });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
@@ -1869,8 +1875,8 @@ async function main() {
       return [step[0], parse(step[0], step.slice(1))];
     });
   }
-  const execute = (sharedRead, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fd) => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fd), sharedRead);
+  const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fds) => {
+    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared');
     if (!plan) { emit(await actions[verb](opts)); return; }
     const completed = [];
     for (const [action, arguments_] of plan) {
@@ -1884,14 +1890,24 @@ async function main() {
       }
     }
     emit({ completed });
-  }, sharedRead, { label: verb, immediate });
-  const sharedRead = profile.platform === 'android' && !plan && ['logs', 'screenshot', 'dumpsys'].includes(verb);
-  try { await execute(sharedRead); }
+  }, { mode, label: verb, immediate });
+  let mode = 'exclusive';
+  if (profile.platform === 'android' && !plan) {
+    if (verb === 'logs') mode = 'passive';
+    else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';
+    // App mutations still perform all existing ownership and approval checks.
+    // Lease/ownership handoffs and plans always take the full exclusive lock.
+    else if (!opts['replace-approved-by'] && !opts['restore-for']
+      && ['open-url', 'launch', 'terminate', 'install', 'dismiss-debug-dialog', 'tap', 'text', 'keyevent'].includes(verb)) {
+      mode = 'mutation';
+    }
+  }
+  try { await execute(mode); }
   catch (error) {
-    if (!sharedRead || verb !== 'screenshot' || error.kind !== 'EXCLUSIVE_REQUIRED') throw error;
+    if (mode !== 'shared' || verb !== 'screenshot' || error.kind !== 'EXCLUSIVE_REQUIRED') throw error;
     // Release the read lock before waiting for exclusivity. Recheck ownership
     // and readiness under the new lock before issuing any screen mutation.
-    await execute(false, true);
+    await execute('exclusive', true);
   }
 }
 

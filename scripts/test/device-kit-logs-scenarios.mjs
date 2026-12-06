@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { logLineFilter, nativeOutputLimit } from '../res/device-log-filter.mjs';
+import { androidLogCoversSince, logLineFilter, nativeOutputLimit } from '../res/device-log-filter.mjs';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const line = (message, tag = 'SDK') => `12-05 10:20:30.123  330  331 I ${tag}: ${message}\n`;
@@ -23,6 +23,12 @@ assert.equal(filtered([...colonTag].map(byte => Buffer.from([byte])), ['LYRIC_DI
   line('LYRIC_DIAG message: detail', 'SDK:OTHER'));
 assert.equal(filtered([line('LYRIC_DIAG', 'SDK tag:part')], ['LYRIC_DIAG']).text, line('LYRIC_DIAG', 'SDK tag:part'));
 assert.equal(filtered([line('LYRIC_DIAG').trimEnd()], ['LYRIC_DIAG']).text, line('LYRIC_DIAG').trimEnd());
+const at = time => `${time}  330  331 I SDK: LYRIC_DIAG\n`;
+const since = '1796310000.123456789';
+assert.ok(androidLogCoversSince(at(since), since));
+assert.ok(!androidLogCoversSince(at('1796310000.123456790'), since));
+assert.ok(androidLogCoversSince(at('1796310001.123456') + at('1796310000.123455'), since));
+assert.ok(!androidLogCoversSince(`not a threadtime entry: ${since}\n`, since));
 assert.equal(filtered(['12-05 10:20:30 phone App[330] <Notice>: plain\n',
   '12-05 10:20:30 phone App[330] <Notice>: LYRIC_DIAG\n'], ['App', 'LYRIC_DIAG'], 'ios').text,
   '12-05 10:20:30 phone App[330] <Notice>: LYRIC_DIAG\n');
@@ -51,7 +57,9 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   assert.equal(calls().length, noCalls);
   fs.writeFileSync(input, line('irrelevant', 'LYRIC_DIAG') + line('LYRIC_DIAG first') + line('OTHER second') + line('[a.*] literal'));
   update({ logBytesFile: input, logChunkBytes: 7 });
-  assert.deepEqual(log('or', '--grep', 'LYRIC_DIAG', '--grep', 'OTHER').grep, ['LYRIC_DIAG', 'OTHER']);
+  const ordinary = log('or', '--grep', 'LYRIC_DIAG', '--grep', 'OTHER');
+  assert.deepEqual(ordinary.grep, ['LYRIC_DIAG', 'OTHER']);
+  assert.ok(!Object.hasOwn(ordinary, 'coverage'));
   const evidence = fs.readFileSync(output('or'), 'utf8');
   assert.match(evidence, /LYRIC_DIAG first/);
   assert.match(evidence, /OTHER second/);

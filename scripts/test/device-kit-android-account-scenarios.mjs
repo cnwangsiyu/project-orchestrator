@@ -197,12 +197,25 @@ withDeviceFixture(({
   update({ awake: true, locked: false });
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'POWER').screen, 'off-or-dozing');
   blocked('KEYEVENT_UNVERIFIED', 'keyevent', 's21', ...androidApproved, '--key', 'POWER');
-  const t430Log = androidEvidence('t430');
-  assert.equal(pass('logs', 's21', ...androidApproved, '--since-receipt', androidRun, '--tag', 'PageAudio',
-    '--seconds', '1', '--out', t430Log).pid, 330);
-  assert.match(fs.readFileSync(t430Log, 'utf8'), /fixture approved PID logcat/);
+  const windowInput = androidEvidence('run-window-input');
+  fs.writeFileSync(windowInput, '--------- beginning of main\n'
+    + '1796310000.123455   330   331 I PageAudio: before boundary\n'
+    + '1796310000.123457   330   331 I PageAudio: retained after boundary\n');
+  update({ logBytesFile: windowInput, logChunkBytes: 1 });
+  const sinceLogs = (name, ...filters) => pass('logs', 's21', ...androidApproved, '--since-receipt', androidRun,
+    '--tag', 'PageAudio', '--seconds', '1', '--out', androidEvidence(name), ...filters);
+  const covered = sinceLogs('covered-window');
+  assert.equal(covered.pid, 330);
+  assert.equal(covered.coverage, 'VERIFIED');
+  assert.match(fs.readFileSync(androidEvidence('covered-window'), 'utf8'), /before boundary/);
+  const unverified = sinceLogs('late-window', '--grep', 'retained');
+  assert.equal(unverified.coverage, 'UNVERIFIED');
+  assert.match(unverified.message, /coverage is UNVERIFIED/);
+  assert.match(fs.readFileSync(androidEvidence('late-window'), 'utf8'), /retained after boundary/);
+  assert.doesNotMatch(fs.readFileSync(androidEvidence('late-window'), 'utf8'), /before boundary/);
+  assert.equal(sinceLogs('empty-window', '--grep', 'no-match').coverage, 'UNVERIFIED');
   assert.ok(calls().some(row => row.tool === 'adb'
-    && row.args.at(-1).includes("'logcat' '--pid=330' '-T' '1796310000.123456789' '-v' 'threadtime' '*:S' 'PageAudio:V'")));
+    && row.args.at(-1).includes("'logcat' '--pid=330' '-T' '1796310000.123456789' '-v' 'threadtime' '-v' 'epoch' '-v' 'usec' '*:S' 'PageAudio:V'")));
   update({ deviceClock: '1796310601.123456789' });
   blocked('LOG_WINDOW_UNVERIFIED', 'logs', 's21', ...androidApproved, '--since-receipt', androidRun, '--out', androidEvidence('old-run'));
 

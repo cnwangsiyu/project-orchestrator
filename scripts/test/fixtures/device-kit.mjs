@@ -93,7 +93,13 @@ const logOutput = fallback => {
   } else out(fallback);
   if (s.logStderr) console.error(s.logStderr);
   const finish = () => { if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now())); };
-  if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
+  if (s.logReleaseFile) {
+    const poll = setInterval(() => {
+      if (!fs.existsSync(s.logReleaseFile)) return;
+      clearInterval(poll);
+      finish();
+    }, 50);
+  } else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');

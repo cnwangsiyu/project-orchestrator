@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, update, calls, lease, register, setupAndroid, setupAndroidAccount, short }) => {
+await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, update, calls, lease, register, setupAndroid, setupAndroidAccount, short, readOnlyUrl }) => {
   const { androidApproved } = setupAndroidAccount();
   const live = new Set();
   const command = (verb, id, ...args) => {
@@ -33,18 +33,21 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     assert.equal(got.status, 0, got.stderr);
     return JSON.parse(got.stdout);
   };
-  const configure = (name, hold = 6000) => {
+  const configure = (name, hold) => {
     const start = path.join(dir, name + '-start.txt'), end = path.join(dir, name + '-end.txt');
-    update({ logStartFile: start, logEndFile: end, logHoldMs: hold });
-    return { start, end };
+    const release = hold === undefined ? path.join(dir, name + '-release') : undefined;
+    update({ logStartFile: start, logEndFile: end, logHoldMs: hold, logReleaseFile: release });
+    return { start, end, release };
   };
   const isLog = row => row.tool === 'adb' && row.args.some(arg => /logcat/.test(arg));
   const isMutation = row => row.tool === 'adb' && row.args.some(arg => /'am' 'force-stop'|'input'|'wm'/.test(arg));
   try {
-    const first = configure('shared');
-    const logs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'logs.log'));
+    const first = configure('passive-first');
+    const logs = command('logs', 's21', ...androidApproved, '--seconds', '60', '--out', path.join(dir, 'logs.log'));
     await waitFile(first.start);
-    const before = calls().length;
+    const second = configure('passive-second');
+    const otherLogs = command('logs', 's21', ...androidApproved, '--seconds', '60', '--out', path.join(dir, 'other.log'));
+    await waitFile(second.start);
     // Another command cannot impersonate the lease holder.
     const foreign = await command('screenshot', 's21', '--by', 'another-holder', '--out', path.join(dir, 'foreign.png'));
     assert.notEqual(foreign.status, 0);
@@ -53,13 +56,12 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
       command('dumpsys', 's21', ...androidApproved, '--service', 'package', '--out', path.join(dir, 'dump.txt')),
     ]);
     pass(shot); pass(dump);
-    assert.ok(!fs.existsSync(first.end), 'read commands waited for the capture instead of overlapping');
-    const stop = command('terminate', 's21', ...androidApproved);
-    await delay(350);
-    assert.ok(!calls().slice(before).some(isMutation), 'mutation ran during shared capture');
-    pass(await logs); pass(await stop);
-    const stopCall = calls().findLast(isMutation);
-    assert.ok(stopCall.at >= Number(fs.readFileSync(first.end)));
+    assert.equal(pass(await command('open-url', 's21', ...androidApproved, '--url', readOnlyUrl)).foreground, true);
+    assert.equal(pass(await command('launch', 's21', ...androidApproved)).foreground, true);
+    assert.equal(live.size, 2, 'diagnostic reads and approved mutations must finish during both live captures');
+    for (const capture of [first, second]) fs.writeFileSync(capture.release, '');
+    pass(await logs); pass(await otherLogs);
+    assert.ok(fs.existsSync(first.end) && fs.existsSync(second.end));
 
     // A plan retains exclusivity even when its first step is a read.
     setupAndroid();
@@ -86,9 +88,9 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     assert.equal(darkReceipt.status, 'DEVICE_BUSY');
     assert.equal(darkReceipt.details.reason, 'readiness-needs-exclusive');
     assert.equal(darkReceipt.details.holder, 'logs');
-    assert.equal(darkReceipt.details.mode, 'shared');
+    assert.equal(darkReceipt.details.mode, 'passive');
     assert.ok(Date.parse(darkReceipt.details.since));
-    assert.match(darkShot.stderr, /held by logs \(shared\) since/);
+    assert.match(darkShot.stderr, /held by logs \(passive\) since/);
     assert.ok(Date.now() - darkAt < 3000, 'readiness contention waited for the 15-second lock deadline');
     assert.ok(!calls().slice(darkBefore).some(isMutation));
     pass(await darkLogs);

@@ -8,8 +8,22 @@ export const maxLogGrepBytes = 256;
 // priority and tag, never the timestamp, PID or tag itself.
 // Threadtime separates the tag and message with colon-space. A colon within
 // the tag is part of the tag; defer until the separator's space is available.
-const androidHeader = /^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+[^\r\n]+?:(?: |\r?\n)/;
+const epochTime = /\d{10}\.\d{3,9}/;
+const localTime = /(?:\d{4}-)?\d{2}-\d{2}[ \t]+\d{2}:\d{2}:\d{2}\.\d+/;
+const threadtimeFields = /[ \t]+\d+[ \t]+\d+[ \t]+[VDIWEFA][ \t]+[^\r\n]+?:(?: |\r?\n)/;
+const androidHeader = new RegExp(`^[ \\t]*(?:${epochTime.source}|${localTime.source})${threadtimeFields.source}`);
 const iosHeader = /^.*?\s[^\s\[\]]+\[\d+\](?:\s+<[^>]+>)?:\s?/;
+
+// Compare the returned line timestamps to the device epoch clock without
+// floating-point rounding or interpreting the host's date or time zone.
+export function androidLogCoversSince(stdout, since) {
+  const boundary = since.padEnd(20, '0');
+  const entries = new RegExp(`^[ \\t]*(${epochTime.source})${threadtimeFields.source}`, 'gm');
+  for (const [, time] of stdout.toString().matchAll(entries)) {
+    if (time.padEnd(20, '0') <= boundary) return true;
+  }
+  return false;
+}
 
 // Keep at most one output-limit-sized pending line, even if an unmatched line
 // has no newline. Continue looking for a match after overflow: a matching

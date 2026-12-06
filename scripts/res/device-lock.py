@@ -32,7 +32,7 @@ def clean(rows):
             and isinstance(row.get('pid'), int) and row['pid'] > 0
             and isinstance(row.get('id'), str)
             and isinstance(row.get('action'), str) and len(row['action']) <= 80
-            and row.get('mode') in ('shared', 'exclusive')
+            and row.get('mode') in ('passive', 'shared', 'exclusive')
             and isinstance(row.get('startedAt'), str) and len(row['startedAt']) <= 40
             and alive(row['pid'])]
 
@@ -41,11 +41,12 @@ def write(data):
     os.ftruncate(3, 0)
     os.pwrite(3, payload, 0)
 
-def busy(data):
+def busy(data, active_only=False):
     # Emit only the metadata fields needed for a contention receipt.
     rows = clean(data.get('holders', []))
     print(json.dumps({'acquired': False, 'holders': [
-        {k: row[k] for k in ('action', 'startedAt', 'mode')} for row in rows]}))
+        {k: row[k] for k in ('action', 'startedAt', 'mode')} for row in rows
+        if not active_only or row['mode'] != 'passive']}))
 
 data = read()
 if operation in ('release', 'label'):
@@ -72,13 +73,15 @@ except BlockingIOError:
     except BlockingIOError:
         busy(data)
         sys.exit(0)
-    if data.get('generation') != generation or len(clean(data.get('holders', []))) >= 64:
+    if data.get('leaseGeneration') != generation or len(clean(data.get('holders', []))) >= 64:
         fcntl.flock(3, fcntl.LOCK_UN)
         busy(data)
         sys.exit(0)
 else:
-    data = {'generation': generation, 'holders': []}
-    if mode == 'shared':
+    # Keep the previous generation field absent: older helpers do not take
+    # the active flock and must not join a live group (or vice versa).
+    data = {'leaseGeneration': generation, 'holders': []}
+    if mode != 'exclusive':
         # Other kit admissions also hold the metadata guard, so they cannot
         # slip an exclusive lock into this conversion interval.
         try:
@@ -87,8 +90,20 @@ else:
             busy(data)
             sys.exit(0)
 
+# The endpoint flock enforces generation isolation. The active flock
+# excludes mutations from each other and from shared diagnostic reads.
+# Passive logcat holds only the endpoint flock; strict exclusivity still
+# conflicts with every holder, including passive logs.
+if mode in ('shared', 'mutation'):
+    try:
+        fcntl.flock(4, (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fcntl.flock(3, fcntl.LOCK_UN)
+        busy(data, active_only=True)
+        sys.exit(0)
+
 rows = clean(data.get('holders', []))
-rows.append({'id': identity, 'pid': pid, 'action': label, 'mode': mode,
+rows.append({'id': identity, 'pid': pid, 'action': label, 'mode': 'exclusive' if mode == 'mutation' else mode,
              'startedAt': datetime.datetime.now(datetime.timezone.utc).isoformat()})
 data['holders'] = rows
 write(data)

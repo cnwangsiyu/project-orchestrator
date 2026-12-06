@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAndroidAccount, apk, digest, readOnlyUrl }) => {
+await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAndroidAccount, lease, short, apk, digest, readOnlyUrl }) => {
   const { androidApproved, androidAccount, androidInstallCard } = setupAndroidAccount();
   const live = new Set();
   const command = (verb, ...args) => {
@@ -46,37 +46,45 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
     const logs = command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'readers.log'));
     await waitFile(logStart);
     const first = JSON.parse(fs.readFileSync(lockFile));
-    assert.match(first.generation, /^[a-f0-9]{64}$/);
+    assert.match(first.leaseGeneration, /^[a-f0-9]{64}$/);
     assert.equal(first.holders[0].action, 'logs');
-    assert.equal(first.holders[0].mode, 'shared');
+    assert.equal(first.holders[0].mode, 'passive');
     const before = calls().length;
     for (const [option, value] of [['--project', 'another-project'], ['--task', 'another-task']]) {
-      const foreign = await command('logs', ...androidApproved, option, value, '--out', path.join(dir, value + '.log'));
+      const foreign = await command('open-url', ...androidApproved, option, value, '--url', readOnlyUrl);
       assert.equal(JSON.parse(foreign.stdout).status, 'LEASE_REQUIRED');
     }
     assert.equal(calls().length, before);
-    const blocked = await Promise.all([
-      command('install', ...install),
-      command('tap', ...androidApproved, '--element-text', 'Play'),
-      command('keyevent', ...androidApproved, '--key', 'BACK'),
-      command('open-url', ...androidApproved, '--url', readOnlyUrl),
-    ]);
-    for (const result of blocked) busy(result, 'logs', 'shared');
-    assert.equal(calls().length, before, 'a mutating command dispatched under a shared reader');
-    logs.child.kill('SIGTERM'); await logs;
+    // Keep the previous controller from observing the lease change while the
+    // new generation attempts admission with the same holder/project/task.
+    const oldController = first.holders[0].pid;
+    process.kill(oldController, 'SIGSTOP');
+    try {
+      lease('s21', { start: short() - 60 });
+      busy(await command('open-url', ...androidApproved, '--url', readOnlyUrl), 'logs', 'passive');
+      assert.equal(calls().length, before, 'a new lease generation dispatched under a passive holder');
+    } finally { process.kill(oldController, 'SIGCONT'); }
+    assert.match(JSON.parse((await logs).stdout).status, /^LEASE_/);
+    pass(await command('open-url', ...androidApproved, '--url', readOnlyUrl));
 
-    // An actual exclusive install holder blocks both shared diagnostic verbs.
+    // A card-approved install admits passive logs, but blocks another mutation
+    // and both shared diagnostic verbs. Report the actual blocking holder.
     const installStart = path.join(dir, 'install-start.txt');
-    update({ installStartFile: installStart, installHoldMs: 22000, logHoldMs: 0 });
+    const duringStart = path.join(dir, 'during-install-start.txt');
+    update({ installStartFile: installStart, installHoldMs: 23000, logStartFile: duringStart, logHoldMs: 30000 });
     const installing = command('install', ...install);
     await waitFile(installStart);
+    const duringInstall = command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'during-install.log'));
+    await waitFile(duringStart);
     const exclusiveBefore = calls().length;
     const exclusiveBlocked = await Promise.all([
-      command('logs', ...androidApproved, '--seconds', '1', '--out', path.join(dir, 'exclusive.log')),
+      command('launch', ...androidApproved),
+      command('screenshot', ...androidApproved, '--out', path.join(dir, 'exclusive.png')),
       command('dumpsys', ...androidApproved, '--service', 'package', '--out', path.join(dir, 'exclusive.txt')),
     ]);
     for (const result of exclusiveBlocked) busy(result, 'install', 'exclusive');
-    assert.equal(calls().length, exclusiveBefore, 'a shared read dispatched during install');
+    assert.equal(calls().length, exclusiveBefore, 'an active operation dispatched during install');
+    duringInstall.child.kill('SIGTERM'); await duringInstall;
     pass(await installing);
 
     // Killing the controller releases its guard, stops its owned native group,
@@ -89,7 +97,7 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
     assert.ok(old);
     process.kill(old.pid, 'SIGKILL');
     await killed;
-    pass(await command('terminate', ...androidApproved));
+    pass(await command('screen-state'));
     const recovered = JSON.parse(fs.readFileSync(lockFile));
     assert.ok(!recovered.holders.some(row => row.id === old.id));
     assert.equal(recovered.holders.length, 0);

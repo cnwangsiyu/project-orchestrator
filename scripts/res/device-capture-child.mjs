@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 
-// The inherited descriptor 3 retains the caller's transport flock until native
+// The inherited descriptors retain the caller's transport flocks until native
 // work is gone, including when the caller dies without running signal handlers.
 const [owner, exe, ...args] = process.argv.slice(2);
 const child = spawn(exe, args, { stdio: ['ignore', 'inherit', 'inherit'] });
