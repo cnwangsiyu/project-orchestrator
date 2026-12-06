@@ -6,9 +6,14 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { remoteScripts } from '../devbox-run.mjs';
-import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput } from '../lib/devbox-inputs.mjs';
+import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
+  const progress={phase:'verify',bytesReceived:10240,readSec:0.1,extractSec:0.2,verifySec:0,publishSec:0};
+  assert.deepEqual(seedProgress('DEVBOX_INPUT_SEED='+JSON.stringify({...progress,unexpected:'fixture'})),progress);
+  for(const value of ['unrelated','DEVBOX_INPUT_SEED={bad}', 'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,phase:'unknown'}),
+    'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,readSec:-1}), 'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,bytesReceived:null})])
+    assert.equal(seedProgress(value),null,'invalid seed telemetry is ignored');
   const hash = 'a'.repeat(64);
   const [input] = manifest([`name=sdk,hash=${hash},rebuildable=yes,cost=27m,size=20`]);
   assert.throws(()=>manifest([`name=sdk,name=other,hash=${hash},rebuildable=yes,cost=1s,size=1`]));

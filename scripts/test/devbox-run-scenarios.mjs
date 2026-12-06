@@ -160,7 +160,7 @@ if(args.includes('-O'))return;
 const op=command.match(/^# devbox-run:([\w-]+)/)?.[1];
 if(!op)throw Error('unmarked SSH');
 if(!args.includes('BatchMode=yes')||!args.includes('ServerAliveInterval=15')||!args.includes('ServerAliveCountMax=4'))throw Error('missing SSH guard');
-if(['artifacts','fetch-artifact','artifact-range'].includes(op)&&(!args.includes('Ciphers=^aes128-gcm@openssh.com')||args.includes('-c')))throw Error('artifact cipher must be preferred, not required');
+if(['seed','artifacts','fetch-artifact','artifact-range'].includes(op)&&(!args.includes('Ciphers=^aes128-gcm@openssh.com')||!args.includes('Compression=no')||args.includes('-c')))throw Error('bulk cipher must be preferred, not required, and compression disabled');
 if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','upload','seed'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
  if(!args.includes('ControlMaster=no')||!args.includes('ControlPath=none'))throw Error('supervisor/recovery SSH must remain independent');
 } else if(!((c.muxMessage||c.postStartMessage)&&args.includes('ControlMaster=no')&&args.includes('ControlPath=none'))&&(!args.includes('ControlMaster=auto')||!args.includes('ControlPersist=60')))throw Error('control SSH must reuse task connection');
@@ -186,6 +186,10 @@ if(c.authFailures){
 }
 if(op==='dead-slot'){console.log(JSON.stringify({clean:!c.remoteRunning,count:c.remoteRunning?1:0,worktrees:1}));return;}
 if(op==='input-exists'&&c.inputExistenceFailure){console.error('fixture input existence check unavailable');process.exit(70);}
+if(op==='seed'&&c.seedStall){
+ console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived:0,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
+ await sleep(60000);return;
+}
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
  const running=c.remoteRunning&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
@@ -1272,6 +1276,20 @@ async function inputScenarios() {
   const first=await run(f,['--input',input],command);ok(first);returned(f);
   const receipt=first.summary.shards[0].attempts[0];
   assert.equal(receipt.seeds.length,1);assert.ok(receipt.placementDecisions.length);
+  const transfer=receipt.seedTransfers[0];
+  assert.equal(transfer.exit,0);assert.equal(transfer.receiver.phase,'complete');
+  assert.ok(transfer.archiveBytes>actual.bytes);assert.equal(transfer.streamedBytes,transfer.archiveBytes);
+  assert.ok(transfer.receiver.bytesReceived>=actual.bytes);assert.ok(transfer.averageMBps>0);
+  assert.ok(transfer.receiver.verifySec>0);assert.ok(transfer.receiver.extractSec>0);
+  const stalled=fixture({seedStall:true});
+  const failed=await run(stalled,['--input',input,'--queue-timeout','0.05']);returned(stalled);
+  assert.equal(failed.code,125);assert.equal(failed.summary.expiredBudget,'queue-transfer');
+  const failedAttempt=failed.summary.shards[0].attempts[0];
+  assert.equal(failedAttempt.seedTransfers[0].receiver.phase,'receive-extract');
+  assert.equal(failedAttempt.seedTransfers[0].receiver.bytesReceived,0);
+  assert.ok(failedAttempt.seedTransfers[0].timeoutSec<=3);
+  assert.equal(stalled.events().filter(event=>event.op==='run').length,0,'seed progress does not extend the queue budget or launch the command');
+  assert.match(failed.stdout,/input seed transfer.*streamedBytes/);
   const file=indexFile(f.shared,first.summary.shards[0].host);
   assert.ok(JSON.parse(fs.readFileSync(file)).inputs['asset+'+actual.hash]);
   const legacyIndex=JSON.parse(fs.readFileSync(file));

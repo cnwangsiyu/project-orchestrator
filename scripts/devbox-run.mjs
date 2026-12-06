@@ -12,7 +12,7 @@ import { attemptTiming, timingLine } from './lib/devbox-phase-timing.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
-import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython } from './lib/devbox-inputs.mjs';
+import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress } from './lib/devbox-inputs.mjs';
 import { transferFindings } from './lib/devbox-transfer-check.mjs';
 import { fileDigest, artifactName, readArtifactManifest, retainedArtifactPython, artifactRangePython, readArchive, artifactTimeoutMs } from './lib/devbox-artifacts.mjs';
 import { sharedHostSamples } from './lib/shared-host-samples.mjs';
@@ -1493,7 +1493,7 @@ async function sshCall(row, operation, data, opts = {}) {
     let started = false;
     const marker = `DEVBOX_STARTED_${randomUUID()}`;
     const command = base.replace('\n', `\nprintf '%s\\n' ${quote(marker)} >&2\n`);
-    const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
+    const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['seed', 'artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
       ...opts, interceptStderr: line => { if (line === marker) { started = true; return true; } return false; },
     });
     opts.state?.currentAttemptTiming?.addBytes(result.stdinBytes || 0, result.stdoutBytes || 0);
@@ -2418,7 +2418,21 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
     if (input.path) throw Error('seed destinations must use the runner input store');
     const started=performance.now();
     try {
-    if (input.seedFile) checked(await ssh(row,'seed',{root:data.root,path:target,hash:input.hash,sizeGiB:input.sizeGiB},{inputFile:input.seedFile,state,timeout:remaining()}),'input seed');
+    if (input.seedFile) {
+      const timeout = remaining(), archiveBytes = fs.statSync(input.seedFile).size;
+      let receiver;
+      const result = await ssh(row,'seed',{root:data.root,path:target,hash:input.hash,sizeGiB:input.sizeGiB},{
+        inputFile:input.seedFile,state,timeout,
+        onStderrLine: line => { const progress = seedProgress(line); if (progress) receiver = progress; },
+      });
+      const durationSec = (performance.now()-started)/1000;
+      const transfer = { name:input.name, archiveBytes, streamedBytes:result.stdinBytes || 0, durationSec,
+        averageMBps:(result.stdinBytes || 0)/1e6/Math.max(durationSec,0.001), timeoutSec:timeout/1000,
+        exit:result.code, ...(receiver ? { receiver } : {}) };
+      (attempt.seedTransfers ||= []).push(transfer);
+      emit(`[shard ${opts.shard}] input seed transfer ${JSON.stringify(transfer)}\n`);
+      checked(result,'input seed');
+    }
     else {
       const job=`mkdir -p ${quote(path.posix.dirname(target))} && DEVBOX_INPUT_PATH=${quote(target)} bash -c ${quote(input.seedCommand)}`;
       attempt.seedStarted=true;

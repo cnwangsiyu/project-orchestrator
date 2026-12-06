@@ -1172,6 +1172,16 @@ through recorded-result recovery without replay. Control operations reuse a task
 `ControlMaster` with 60-second persistence; bulk transfers use a separate
 socket/profile with compression disabled. Socket directories are private and
 short enough for macOS, and masters are closed on task exit and upload retry.
+File and directory seed uploads record `attempt.seedTransfers` even when they
+fail: archive bytes, local bytes streamed into SSH, elapsed time, average MB/s,
+remaining timeout and the last receiver progress. Local streamed bytes include
+pipe buffering; `receiver.bytesReceived` measures remote reads. Receiver
+progress separates time waiting for input from extraction work, verification
+and publication, and reports its current phase. A receiver blocked on a read
+retains its last progress record. Progress never extends `--queue-timeout`.
+Seed uploads use the artifact transport's disabled SSH compression and preferred
+AES-GCM cipher, with the normal cipher fallback retained.
+
 Checkout and stdin uploads (bundle, patch, overlay and seed) now use independent
 connections alongside command supervision, cleanup and read-only recovery;
 small metadata/preparation calls and artifact collection/manifest/retained-file

@@ -168,19 +168,43 @@ for item in d['inputs']:
 print(json.dumps(records))
 `;
 export const seedPython = inputPython.slice(0,inputPython.indexOf('records=[]')) + `import tarfile, tempfile, shutil
+seed_progress={'phase':'receive-extract','bytesReceived':0,'readSec':0,'extractSec':0,'verifySec':0,'publishSec':0}
+seed_last_report=0
+def report_seed(force=False):
+    global seed_last_report
+    now=time.monotonic()
+    if force or now-seed_last_report>=5:
+        print('DEVBOX_INPUT_SEED='+json.dumps(seed_progress),file=sys.stderr,flush=True)
+        seed_last_report=now
+class SeedReader:
+    def read(self,size=-1):
+        started=time.monotonic()
+        chunk=sys.stdin.buffer.read(size)
+        seed_progress['readSec']+=time.monotonic()-started
+        seed_progress['bytesReceived']+=len(chunk)
+        report_seed()
+        return chunk
+report_seed(True)
 root=pathlib.Path(d['root']); target=pathlib.Path(d['path'])
 if not target.is_relative_to(root/'inputs') or target.is_symlink(): raise RuntimeError('seed destination outside input store')
 target.parent.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(dir=target.parent) as staging:
     staging=pathlib.Path(staging)
-    with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as archive:
+    with tarfile.open(fileobj=SeedReader(),mode='r|') as archive:
         for member in archive:
             parts=pathlib.PurePosixPath(member.name).parts
             if not parts or parts[0]!='content' or member.name.startswith('/') or '..' in parts or not (member.isfile() or member.isdir()):
                 raise RuntimeError('seed archive member refused')
+            started=time.monotonic(); read_before=seed_progress['readSec']
             archive.extract(member,staging)
+            seed_progress['extractSec']+=max(0,time.monotonic()-started-(seed_progress['readSec']-read_before))
+    seed_progress['phase']='verify'; report_seed(True)
+    started=time.monotonic()
     actual,size=fingerprint(staging/'content')
+    seed_progress['verifySec']+=time.monotonic()-started
     if actual!=d['hash'] or size>d['sizeGiB']*1073741824: raise RuntimeError('seed hash/size mismatch')
+    seed_progress['phase']='publish'; report_seed(True)
+    started=time.monotonic()
     # BC-148: another shard may have seeded the same input meanwhile; an identical target is success.
     if target.exists():
         existing,_=fingerprint(target)
@@ -190,4 +214,22 @@ with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         except OSError:
             existing,_=fingerprint(target)
             if existing!=d['hash']: raise
+    seed_progress['publishSec']+=time.monotonic()-started
+    seed_progress['phase']='complete'; report_seed(True)
 `;
+
+// Only bounded numeric telemetry from the runner's seed receiver reaches receipts.
+export function seedProgress(line) {
+  const match = /^DEVBOX_INPUT_SEED=(\{[^\n]*\})\s*$/.exec(line);
+  if (!match) return null;
+  try {
+    const value = JSON.parse(match[1]);
+    if (!['receive-extract', 'verify', 'publish', 'complete'].includes(value.phase)) return null;
+    const record = { phase: value.phase };
+    for (const key of ['bytesReceived', 'readSec', 'extractSec', 'verifySec', 'publishSec']) {
+      if (!Number.isFinite(value[key]) || value[key] < 0) return null;
+      record[key] = value[key];
+    }
+    return record;
+  } catch { return null; }
+}
