@@ -235,18 +235,27 @@ Acknowledgement write failure or contention is silent and never falls through to
 It shares the digest hook's orchestrator detection and delivers pending global-rule changes in the same block reason; successful output records the seen-version acknowledgement in `_shared/rules-seen.json`.
 SessionStart delivers the same inbox as additionalContext and restores the public owner bridge.
 Async disk operations have a 220 ms internal fail-open deadline; cold Node startup is outside that budget and
-is covered by the settings timeout, not a guaranteed sub-300 ms wall time. Heartbeats precede rules-history reads
-for sessions recognized from their title, roster, skill directory or previous validated heartbeat;
-registered workers remain excluded. The prior-heartbeat lookup also covers title-less Claude hook payloads.
-Rules-history reads get 15 ms, ancestry probes share 20 ms, and worker-rule network probes cannot extend the deadline.
+is covered by the settings timeout, not a guaranteed sub-300 ms wall time. A root `session_id` recognized while
+stdin is still streaming records an `Input` activity heartbeat after checking its actual rules-history row and
+registered-worker exclusions. A complete, valid payload records `Stop` or `SessionStart`; only a complete `Stop`
+confirms recovery after a respawn attempt. Exceeding 1 MiB retains the activity heartbeat but cannot deliver or acknowledge results.
+Recognition uses a bounded 4 KiB per-session index of the actual history, tied to the history file's generation,
+and rechecks the source at least every 30 seconds. Archived retired titles are checked even when an input supplies
+a different title. Old heartbeat files never establish identity. Recognition waits at most 20 ms; rules delivery
+history reads get 15 ms, ancestry probes share 20 ms, and worker-rule network probes cannot extend the deadline.
 Pending inbox results take priority over worker-rule pushes; the tracked watcher retries pushes, and the hook names
 the explicit `codex-worker rules-push --owner <id>` retry when a push is deferred.
 The hook accepts up to 1 MiB of input so larger background-task lists do not hit the former 64 KiB cutoff.
-Each Stop/SessionStart scans at most 256 KiB of events and saves a derived per-owner cursor in
-`_shared/worker-hook-cursors/`. An incomplete scan continues at the next hook without acknowledging results.
+Logs up to 1 MiB can be read in one bounded hook, including after the routine atomic compaction rewrite.
+Larger logs scan at most 256 KiB per Stop/SessionStart and save a derived per-owner cursor in
+`_shared/worker-hook-cursors/`. An incomplete scan continues at the next hook without acknowledging results;
+rules delivery, the owner bridge, background registrations and watcher reminders still run.
 Once caught up, delivery reuses that snapshot and commits at most ten notices after successful output.
-Cursor corruption, log rotation, truncation or a changed consumed boundary causes a safe rescan; cursor writes
-never count as delivery. Board/CLI inbox inspection remains read-only and does not use these hook cursors.
+Cursor corruption, log rotation, truncation or a changed consumed boundary causes a safe rescan. Cursor progress
+appends bounded row deltas and checkpoints; unchanged Stops do not write. Files are capped at 1 MiB and each write
+at 512 KiB; only a size-triggered fold or invalid-cache replacement rewrites the file. Cursor I/O failure does
+not prevent other already scanned work and never counts as delivery. Board/CLI inbox inspection remains read-only
+and does not use these hook cursors.
 The nightly `workerInbox` section reports per owner p50/p90/max finish-to-delivery milliseconds,
 window and total pending counts, unknown latency count, seven-day retention and window launches missing identity.
 

@@ -68,7 +68,7 @@ export const orchestratorTitle = (title, roster) =>
 
 export const orchestrator = async (input, seen, { cheap = false } = {}) => {
   const title = input.session_title ?? input.session_name ?? input.title ?? input.name;
-  if (retiredOrchestratorTitle(title ?? seen[input.session_id]?.title)) return false;
+  if (retiredOrchestratorTitle(title) || retiredOrchestratorTitle(seen[input.session_id]?.title)) return false;
   // Explicit worker metadata wins over a shared skill cwd, transcript marker or cached recognition.
   if (input.agent_id || process.env.CODEX_WORKER_THREAD === input.session_id || await registeredWorker(input.session_id)) return false;
   if (seen[input.session_id]?.orchestrator) return true;

@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ackFile, createEventTail, eventFile, inbox, readAck, readEvents } from '../lib/worker-events.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
-import { HOOK_SCAN_BYTES, hookInboxFile, readHookInbox } from '../lib/hook-inbox.mjs';
+import { HOOK_SCAN_BYTES, hookInboxFile, readHookInbox, readHookCursor, HOOK_FULL_READ_BYTES } from '../lib/hook-inbox.mjs';
+import { readHookSession, sessionIndexFile } from '../lib/hook-session.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-heartbeat-'));
 const scripts = fileURLToPath(new URL('../', import.meta.url));
@@ -18,7 +19,7 @@ const row = (seq, fields = {}) => ({ id: `event-${seq}`, runId: `run-${seq}`, se
   event: 'finished', account: 'fixture', name: `worker-${seq}`, followerCommand: 'exec', ...fields });
 const writeEvents = rows => fs.writeFileSync(eventFile(), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
 const clock = path.join(root, 'functional-clock.mjs');
-fs.writeFileSync(clock, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 ? 2000 : ms, ...args);');
+fs.writeFileSync(clock, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 ? 2000 : ms === 20 ? 500 : ms, ...args);');
 const runHook = ({ imports = [clock], extra = {} } = {}) => {
   const result = spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), path.join(scripts, 'worker-inbox-hook.mjs')], {
     env, input: JSON.stringify({ session_id: owner, hook_event_name: 'Stop', session_title: 'Fixture 主对话', ...extra }),
@@ -38,15 +39,20 @@ try {
 const open = fs.open;
 fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Promise(() => {}) : open(file, ...args);`);
   writeEvents([row(1)]);
-  const delivered = runHook({ imports: [stalledRules] });
+  const delivered = runHook({ imports: [clock, stalledRules] });
   assert.match(delivered.reason, /worker-1/);
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).sessionId, owner);
   assert.equal(inbox(readEvents(), owner, readAck(owner)).pending.length, 0);
   reset();
   writeEvents([row(11)]);
-  assert.match(runHook({ imports: [stalledRules], extra: { session_title: undefined } }).reason, /worker-11/,
-    'the existing validated heartbeat recognizes a title-less payload without reading rules state');
-  console.log('PASS early heartbeat and delivery with stalled rules history under the real 220ms deadline');
+  fs.writeFileSync(path.join(root, 'rules-seen.json'), JSON.stringify({ [owner]: { version: '2030-01-01.1', orchestrator: true, title: 'Fixture 主对话' } }));
+  await readHookSession(owner);
+  const indexReady = () => { try { return JSON.parse(fs.readFileSync(sessionIndexFile(owner))).row?.orchestrator === true; } catch { return false; } };
+  for (let i = 0; !indexReady() && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(indexReady(), 'prime the current history generation before stalling history I/O');
+  assert.match(runHook({ imports: [clock, stalledRules], extra: { session_title: undefined } }).reason, /worker-11/,
+    'a generation-checked history index recognizes a title-less payload without loading the whole history');
+  console.log('PASS indexed identity, heartbeat and delivery with stalled rules history');
 
   reset();
   writeEvents([row(2)]);
@@ -56,19 +62,20 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
 
   reset();
   const other = '11111111-aaaa-4bbb-8ccc-000000000000';
-  writeEvents([...Array.from({ length: 80 }, (_, i) => row(i + 100, { owner: other, padding: 'x'.repeat(9000) })),
+  writeEvents([...Array.from({ length: 140 }, (_, i) => row(i + 100, { owner: other, padding: 'x'.repeat(9000) })),
     ...Array.from({ length: 13 }, (_, i) => row(i + 1000))]);
   let result = runHook();
-  assert.equal(result, null, 'an incomplete scan cannot deliver or acknowledge');
+  assert.match(result.reason, /Inbox scan continues/, 'an incomplete scan still produces a watcher reminder');
   assert.equal(fs.existsSync(ackFile(owner)), false);
-  let cached = JSON.parse(fs.readFileSync(hookInboxFile(owner)));
+  let cached = (await readHookCursor(owner)).checkpoint;
   assert.ok(cached.offset > 0 && cached.offset <= HOOK_SCAN_BYTES);
   const firstOffset = cached.offset;
   result = runHook();
-  assert.equal(result, null);
-  cached = JSON.parse(fs.readFileSync(hookInboxFile(owner)));
+  assert.match(result.reason, /Inbox scan continues/);
+  cached = (await readHookCursor(owner)).checkpoint;
   assert.ok(cached.offset > firstOffset && cached.offset <= firstOffset + HOOK_SCAN_BYTES);
-  const batch1 = runHook();
+  let batch1;
+  for (let i = 0; i < 6; i++) { const next = runHook(); if (/worker worker-/.test(next?.reason)) { batch1 = next; break; } }
   assert.equal((batch1.reason.match(/worker worker-/g) ?? []).length, 10);
   assert.equal(inbox(readEvents(), owner, readAck(owner)).pending.length, 3);
   const batch2 = runHook();
@@ -103,7 +110,6 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
   const resumed = createEventTail(owner, { checkpoint: tail.checkpoint() });
   await resumed.read();
   assert.equal(resumed.rows()[0].padding, utf8Row.padding);
-  assert.equal((await readHookInbox(owner)).complete, false);
   scanned = await readHookInbox(owner);
   assert.equal(scanned.complete, true);
   assert.equal(scanned.rows[0].padding, utf8Row.padding);
@@ -111,7 +117,6 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
   reset();
   writeEvents([row(4000, { owner: '9850afbb' }), row(4001, { owner: other, padding: 'x'.repeat(HOOK_SCAN_BYTES) }),
     row(4002, { owner: '9850afbb-bbbb-4ccc-8ddd-000000000002' })]);
-  assert.equal((await readHookInbox(owner)).snapshot, null);
   scanned = await readHookInbox(owner);
   assert.equal(scanned.complete, true);
   assert.equal(scanned.snapshot.pending.length, 0, 'a later UUID anchor keeps an ambiguous short owner undelivered');
@@ -129,7 +134,7 @@ cp.execFile = () => ({ kill() {} });`);
   env.RULES_DIGEST = path.join(root, 'digest.md');
   fs.writeFileSync(env.RULES_DIGEST, `# Global Rules\nversion: ${v2}\n\n## Orchestrator Rules\n- New owner rule.\n\n## Worker Rules\n- Worker rule.\n`);
   writeEvents([row(5000, { event: 'running', pid: process.pid, followerCommand: 'claude', thread: 'fixture-live' })]);
-  assert.match(runHook({ imports: [slowPush] }).reason, /UNCONFIRMED worker rules/);
+  assert.match(runHook({ imports: [clock, slowPush] }).reason, /UNCONFIRMED worker rules/);
   const budgets = JSON.parse(fs.readFileSync(timers));
   assert.ok(budgets.includes(220));
   assert.ok(!budgets.includes(1600), 'a stalled worker-rule probe cannot replace the 220ms deadline');

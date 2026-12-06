@@ -574,7 +574,7 @@ export const createEventTail = (owner, { checkpoint } = {}) => {
       } finally { if (fd) await fd.close().catch(() => {}); }
     } };
 };
-const readAckAsync = async (owner) => {
+export const readAckAsync = async (owner) => {
   let raw = ''; try { raw = await fsp.readFile(ackFile(owner), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   return parseAck(raw, owner);
 };

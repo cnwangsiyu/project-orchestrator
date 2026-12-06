@@ -293,6 +293,12 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(pastCooldown, untrusted).needsAttention, true);
   assert.equal(forAgent(pastCooldown, untrusted).manualRespawnReason, reason);
   assert.deepEqual(respawns.filter(id => id === untrusted.id), [untrusted.id]);
+  writeHeartbeat(untrusted, now + 248 * M, 'Input');
+  const streamingInput = await scan(248.5 * M);
+  assert.equal(forAgent(streamingInput, untrusted).hooksDead, false, 'streaming input proves hook activity');
+  assert.equal(forAgent(streamingInput, untrusted).manualRespawnReason, reason,
+    'an incomplete input heartbeat cannot confirm a successful Stop or clear recovery');
+  assert.equal(forAgent(streamingInput, untrusted).recoveryPending, true);
   writeHeartbeat(untrusted, now + 248 * M);
   const manuallyRecovered = await scan(249 * M);
   assert.equal(forAgent(manuallyRecovered, untrusted).needsAttention, false);

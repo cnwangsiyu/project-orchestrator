@@ -146,7 +146,7 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
         jobActivity(job, claudeDir, state, now), json(heartbeatFile(sessionId, shared)), readInboxAsync(sessionId),
       ]);
       const hb = time(heartbeat?.at);
-      const lastHeartbeat = heartbeat?.sessionId === sessionId && ['SessionStart', 'Stop'].includes(heartbeat.event)
+      const lastHeartbeat = heartbeat?.sessionId === sessionId && ['Input', 'SessionStart', 'Stop'].includes(heartbeat.event)
         && Number.isFinite(hb) && hb <= now ? hb : undefined;
       const started = time(agent.startedAt ?? state.createdAt);
       const heartbeatBaseline = lastHeartbeat ?? Math.max(started, monitoringSince);

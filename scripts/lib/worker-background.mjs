@@ -102,11 +102,11 @@ const sameTask = (a, b) => {
   return typeof a.command === 'string' && a.command === b.command;
 };
 // Persist only registrations that were verified while the follower was live. A missing registry proves nothing.
-export const stopBackgroundState = async (owner, tasks, snapshot, { ancestryDeadline = Date.now() + 150 } = {}) => {
+export const stopBackgroundState = async (owner, tasks, snapshot, { ancestryDeadline = Date.now() + 150, partial = false } = {}) => {
   const file = path.join(rulesShared(), 'worker-stop-state', path.basename(ackFile(owner)));
   let previous = {};
   try { previous = JSON.parse(await fs.readFile(file, 'utf8')); } catch {}
-  const registrations = {}, suppressed = new Set(), covered = new Set(), now = Date.now();
+  const registrations = partial ? { ...previous.registrations } : {}, suppressed = new Set(), covered = new Set(), now = Date.now();
   for (const row of snapshot.running) {
     // Share one ancestry budget across every worker and leave time to emit an uncovered-worker block.
     const task = await matchingBackgroundTask(row, tasks, owner, { ancestryTimeoutMs: Math.max(0, ancestryDeadline - Date.now()) });

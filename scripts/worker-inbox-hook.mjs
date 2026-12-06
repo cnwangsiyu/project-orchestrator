@@ -3,9 +3,11 @@ import fs from 'node:fs/promises';
 import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { orchestrator, readSmall } from './lib/hook-context.mjs';
-import { heartbeatFile, writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
+import { orchestrator } from './lib/hook-context.mjs';
+import { writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { readHookInbox } from './lib/hook-inbox.mjs';
+import { readHookSession } from './lib/hook-session.mjs';
+import { readHookInput } from './lib/hook-input.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
 import { validOwner, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
 import { captureStopTasks, stopBackgroundState } from './lib/worker-background.mjs';
@@ -26,22 +28,17 @@ const timeout = async () => {
 };
 const deadline = setTimeout(timeout, 220);
 try {
-  let raw = '';
-  for await (const part of process.stdin) { raw += part; if (Buffer.byteLength(raw) > 1024 * 1024) throw Error('large input'); }
-  const input = JSON.parse(raw);
+  const input = await readHookInput(process.stdin, async owner => {
+    if (!validOwner(owner) || !validRulesSession(owner)) return;
+    const archived = await readHookSession(owner);
+    if (archived && await orchestrator({ session_id: owner }, archived, { cheap: true }))
+      await writeHookHeartbeat(owner, 'Input', startedAt);
+  });
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
     || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);
-  let isOrchestrator = await orchestrator(input, {}, { cheap: true });
-  if (isOrchestrator === false) process.exit(0);
-  if (isOrchestrator === null) {
-    // Claude's hook payload often has no title. A previous validated heartbeat is
-    // a tiny recognition cache; explicit/registered worker exclusions ran above.
-    try {
-      const prior = JSON.parse(await readSmall(heartbeatFile(input.session_id), 4096));
-      if (prior.sessionId === input.session_id && ['Stop', 'SessionStart'].includes(prior.event)) isOrchestrator = true;
-    } catch {}
-  }
-  if (isOrchestrator) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+  const archived = await readHookSession(input.session_id);
+  if (!archived || !await orchestrator(input, archived)) process.exit(0);
+  await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
   // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
   let rulesAvailable = false, rulesTimer;
   const seen = await Promise.race([
@@ -50,19 +47,13 @@ try {
   ]);
   clearTimeout(rulesTimer);
   const useRules = rulesAvailable;
-  if (isOrchestrator === null) {
-    isOrchestrator = await orchestrator(input, seen);
-    if (isOrchestrator) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
-  }
   await captureStopTasks(input).catch(() => {});
-  if (!isOrchestrator) process.exit(0);
   const owner = input.session_id, start = input.hook_event_name === 'SessionStart';
   const scanned = await readHookInbox(owner, { deadlineAt: Math.min(Date.now() + 60, deadlineAt - 110) });
-  if (!scanned.complete) process.exit(0);
   const snapshot = scanned.snapshot;
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
-    await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100) });
+    await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
     process.exit(0);
   }
   if (start && process.env.CLAUDE_ENV_FILE) {
@@ -76,7 +67,7 @@ try {
       // network probes must never extend this hook's fixed user-facing deadline.
       const deferred = [`UNCONFIRMED worker rules (deferred to watcher; retry codex-worker rules-push --owner ${owner})`];
       let pushTimer;
-      const lines = snapshot.pending.length ? deferred : await Promise.race([
+      const lines = !scanned.complete || snapshot.pending.length ? deferred : await Promise.race([
         pushWorkerRules({ owner, digest: rules.digest }).catch(() => ['NOT DELIVERED worker rules (tracking state unavailable)']),
         new Promise(resolve => { pushTimer = setTimeout(() => resolve(deferred), Math.max(1, Math.min(40, deadlineAt - Date.now() - 100))); }),
       ]);
@@ -84,7 +75,7 @@ try {
       rulesReason = [rulesReason, ...lines].join('\n');
     }
     const background = start ? { covered: new Set(), suppressed: new Set() }
-      : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100) });
+      : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
     const output = async (notice) => {
       const reason = `${notice}\n\n${REPLY_LANGUAGE_REMINDER}`;
       await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
@@ -99,14 +90,14 @@ try {
       return printed;
     };
     let visible = false;
-    const delivery = await deliverAsync(owner, async (rows) => {
+    const delivery = scanned.complete ? await deliverAsync(owner, async (rows) => {
       rows = rows.filter((row) => !background.suppressed.has(row.id));
       if (!rows.length) return;
       visible = true;
       const reason = rows.map(hookEventLine).join('\n')
         + '\nAnswer open questions promptly with codex-worker reply; after its timeout the worker proceeds with its stated default (or ends BLOCKED without one). Handle finished workers first; use codex-worker watch as a run_in_background task for asks/risk notes; live tracked start/turn/exec followers cover completion wakes.';
       await outputWithAnswers(reason);
-    }, 10, { rows: scanned.rows });
+    }, 10, { rows: scanned.rows }) : { failed: false };
     if (delivery.failed || visible) return;
     if (await outputWithAnswers('', true)) return;
     if (rules) { await output(rulesReason); return; }
@@ -120,7 +111,11 @@ try {
       process.exitCode = 2;
     };
     const running = snapshot.running.filter((row) => !row.stale);
-    if (!running.length) return continueBoard();
+    if (!running.length) {
+      if (!scanned.complete && !start && !await hasWatcherAsync(owner))
+        await output(`Inbox scan continues next Stop. Arm codex-worker watch --owner ${owner} as a tracked background task.`);
+      return continueBoard();
+    }
     const questions = snapshot.questions;
     const ownerPattern = owner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     // Any registered task whose command runs this owner's watcher counts, whatever the task type label or node path; a watcher
