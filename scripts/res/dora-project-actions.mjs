@@ -8,7 +8,7 @@ import { parseUiSelector, readCardApproval } from '../board/card-approval.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
-import { command, need } from './dora-common.mjs';
+import { command, DoraError, need } from './dora-common.mjs';
 
 export const shaPattern = /^[a-f0-9]{64}$/;
 export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
@@ -78,6 +78,25 @@ export async function inspectProjectApk(artifact) {
   return metadata.artifact(artifact);
 }
 
+const failProbe = (message, details) => { throw Object.assign(new DoraError(message), { doraEvidence: details }); };
+
+async function probe(stage, run) {
+  try { return await run(); }
+  catch (error) {
+    if (error instanceof DoraError) error.doraEvidence ??= { stage, outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'UNVERIFIED' };
+    throw error;
+  }
+}
+
+function hierarchyFailure(data) {
+  const output = data.toString();
+  if (!output.trim()) return 'EMPTY_OUTPUT';
+  if (/could not get idle state/i.test(output)) return 'NO_IDLE_STATE';
+  if (/null root node/i.test(output)) return 'NULL_ROOT';
+  if (!output.includes('</hierarchy>')) return 'HIERARCHY_NOT_RETURNED_OR_TRUNCATED';
+  return 'MALFORMED_OR_UNEXPECTED_HIERARCHY_OUTPUT';
+}
+
 export function projectActions({ profile, context, board, dir, stage, ops, readApproval, ui: injectedUi }) {
   const raw = async (args, timeout, operation = false) => {
     const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation });
@@ -86,17 +105,20 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
   const shell = (args, timeout, operation) => raw(['shell', args.map(shellQuote).join(' ')], timeout, operation);
   const ui = injectedUi ?? platform({ platform: 'android' }, 'private', (exe, args, options) => {
     need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell', 'unexpected Dora UI transport');
-    return raw(args.slice(2), Math.max(options?.timeout ?? 0, 10_000));
+    return probe(`window-geometry:${args[3].split(' ').at(-1)}`, () => raw(args.slice(2), Math.max(options?.timeout ?? 0, 10_000)));
   });
   const readView = async (bundle, mode, selection, sameWindow) => {
-    const window = await ops.foreground(bundle, true, sameWindow);
-    const data = await ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+    const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
+    const data = await probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000));
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
       { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
-    need(parsed.status === 0, 'Dora UIAutomator hierarchy could not be verified');
+    if (parsed.status !== 0) failProbe('Dora UIAutomator hierarchy could not be verified', {
+      stage: 'uiautomator-parse', outcome: parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data),
+      ...(parsed.status !== null && { exit: parsed.status }),
+    });
     const view = JSON.parse(parsed.stdout);
     need(view.ownedRoot === true, 'Dora hierarchy is not owned by the approved app');
-    await ops.foreground(bundle, true, window);
+    await probe('uiautomator-foreground-after', () => ops.foreground(bundle, true, window));
     return { ...view, window };
   };
   const stable = async (bundle, mode, selection, first) => {
@@ -107,11 +129,14 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     const [l, t, r, b] = after.target.bounds;
     const point = [Math.floor((l + r) / 2), Math.floor((t + b) / 2)];
     const issue = await ui.uiPoint(bundle, first.window, point);
-    need(!issue, issue ? `Dora input window refused: ${issue.code}${issue.reason ? ` (${issue.reason})` : ''}` : '');
+    if (issue) failProbe(`Dora input window refused: ${issue.code}${issue.reason ? ` (${issue.reason})` : ''}`, {
+      stage: 'window-geometry', outcome: issue.code, ...(issue.reason && { reason: issue.reason }),
+      ...(issue.coveringWindow && { coveringWindow: issue.coveringWindow }),
+    });
     return point;
   };
   const input = async (...args) => {
-    const result = await shell(['input', ...args], 8000, true);
+    const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true));
     need(!androidCommandRejected(result), 'Dora Android input was rejected');
   };
   const pid = async bundle => {
@@ -121,7 +146,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
   };
   const shot = async (bundle, out, window) => {
     window = await ops.foreground(bundle, true, window);
-    const png = await ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true });
+    const png = await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
     await ops.foreground(bundle, true, window);
     const capture = capturePng(png);
     await ops.checkpoint();

@@ -575,6 +575,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
   } catch (error) {
     receipt.failure = safeMessage(error);
+    if (error instanceof DoraError && error.doraEvidence) receipt.failureDetails = error.doraEvidence;
     if (lastUserInventory) receipt.userInventory = lastUserInventory;
   } finally {
     cleaningUp = true;

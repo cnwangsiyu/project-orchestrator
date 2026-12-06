@@ -155,7 +155,10 @@ const insetTypes = new Map([
 ]);
 const windowTypes = new Set(['BASE_APPLICATION', 'APPLICATION', 'APPLICATION_STARTING', 'APPLICATION_PANEL',
   'APPLICATION_OVERLAY', 'STATUS_BAR', 'NAVIGATION_BAR', 'NOTIFICATION_SHADE', 'INPUT_METHOD', 'INPUT_METHOD_DIALOG',
-  'SYSTEM_ALERT', 'SYSTEM_DIALOG', 'WALLPAPER', 'TOAST']);
+  'SYSTEM_ALERT', 'SYSTEM_DIALOG', 'SYSTEM_OVERLAY', 'SECURE_SYSTEM_OVERLAY', 'WALLPAPER', 'TOAST',
+  'POINTER', 'MAGNIFICATION_OVERLAY', 'ACCESSIBILITY_OVERLAY', 'DISPLAY_OVERLAY', 'INPUT_CONSUMER']);
+const windowFlag = (attributes, name, flag) => new RegExp(`(?:^|[ \t])${name}=(.*?)(?=[ \t]+[a-zA-Z][a-zA-Z0-9]*=|[}]|$)`)
+  .exec(attributes)?.[1].split(/[^A-Z0-9_]+/).includes(flag) ?? false;
 
 function androidDisplayGeometry(sections) {
   const displays = [];
@@ -201,8 +204,10 @@ function androidWindowGeometry(section) {
     // Keep unrecognized headers in the sequence so a covering window cannot disappear.
     if (/^[ \t]*Window[ \t]+#/.test(line)) {
       const order = line.match(androidWindowRow)?.[1];
+      const title = line.match(/\bWindow\{[a-f0-9]+\s+u\d+\s+(PointerLocation|StatusBar|NavigationBar\d*|ScreenDecorOverlay(?:Top|Bottom)?|Toast)\}/i)?.[1];
       row = { order: order === undefined ? null : Number(order), id: androidWindowRowId(line),
-        package: null, type: null, display: null, frame: null, visible: null, onScreen: null, hasSurface: null };
+        package: null, type: null, display: null, frame: null, visible: null, onScreen: null, hasSurface: null,
+        ...(title && { systemTitle: title }) };
       rows.push(row);
       continue;
     }
@@ -215,6 +220,9 @@ function androidWindowGeometry(section) {
     if (/^[ \t]*mAttrs[ \t]*[:=]/.test(line)) {
       const type = line.match(/\b(?:ty|type)[ \t]*[:=][ \t]*(\w+)\b/)?.[1];
       row.type = /^\d{1,5}$/.test(type ?? '') || windowTypes.has(type) ? type : null;
+      row.notTouchable = windowFlag(line, 'fl', 'NOT_TOUCHABLE');
+      row.notFocusable = windowFlag(line, 'fl', 'NOT_FOCUSABLE');
+      row.trustedOverlay = windowFlag(line, 'pfl', 'TRUSTED_OVERLAY');
     }
     if (/^[ \t]*(?:(?:Frames|mWindowFrames)[ \t]*:|(?:frame|mFrame)[ \t]*[:=])/.test(line)) {
       row.frame = windowFrame(line);
@@ -246,7 +254,8 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
   const evidence = { displaySections: displaySections(displayed).length, windowSections: windows.length,
     displays, windows: safeWindowRows(rows, windowId) };
   const unknown = reason => ({ code: 'UI_WINDOW_UNVERIFIED', reason, evidence });
-  const occluded = reason => ({ code: 'UI_TARGET_OCCLUDED', reason, evidence });
+  const occluded = (reason, row) => ({ code: 'UI_TARGET_OCCLUDED', reason, evidence,
+    ...(row && { coveringWindow: safeWindowRows([row], windowId)[0] }) });
   const wrongFocus = owner => owner && (owner.window?.id !== windowId || owner.user !== 0 || owner.packageName !== bundle);
   const windowsFocus = displaysOutput === output ? null : androidWindowFocus(output, true);
   if (otherDisplay || wrongFocus(current) || windowsFocus?.otherDisplay || wrongFocus(windowsFocus?.current)) {
@@ -301,7 +310,7 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
       if (!sources.some(source => source.type === 'ime' && source.visible === 'true' && source.frame)) return unknown('ime-inset-unverified');
       continue;
     }
-    if (rectContains(row.frame, point)) return occluded('covering-window');
+    if (rectContains(row.frame, point)) return occluded('covering-window', row);
   }
   return null;
 }
