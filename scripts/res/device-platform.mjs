@@ -156,7 +156,9 @@ const insetTypes = new Map([
 const windowTypes = new Set(['BASE_APPLICATION', 'APPLICATION', 'APPLICATION_STARTING', 'APPLICATION_PANEL',
   'APPLICATION_OVERLAY', 'STATUS_BAR', 'NAVIGATION_BAR', 'NOTIFICATION_SHADE', 'INPUT_METHOD', 'INPUT_METHOD_DIALOG',
   'SYSTEM_ALERT', 'SYSTEM_DIALOG', 'SYSTEM_OVERLAY', 'SECURE_SYSTEM_OVERLAY', 'WALLPAPER', 'TOAST',
-  'POINTER', 'MAGNIFICATION_OVERLAY', 'ACCESSIBILITY_OVERLAY', 'DISPLAY_OVERLAY', 'INPUT_CONSUMER']);
+  'POINTER', 'MAGNIFICATION_OVERLAY', 'ACCESSIBILITY_OVERLAY', 'DISPLAY_OVERLAY', 'INPUT_CONSUMER',
+  'ACCESSIBILITY_MAGNIFICATION_OVERLAY', 'STATUS_BAR_ADDITIONAL', 'STATUS_BAR_SUB_PANEL', 'NAVIGATION_BAR_PANEL',
+  'SYSTEM_ERROR', 'KEYGUARD_DIALOG', 'VOLUME_OVERLAY', 'DOCK_DIVIDER', 'VOICE_INTERACTION', 'PRESENTATION']);
 const windowFlag = (attributes, name, flag) => new RegExp(`(?:^|[ \t])${name}=(.*?)(?=[ \t]+[a-zA-Z][a-zA-Z0-9]*=|[}]|$)`)
   .exec(attributes)?.[1].split(/[^A-Z0-9_]+/).includes(flag) ?? false;
 
@@ -204,7 +206,7 @@ function androidWindowGeometry(section) {
     // Keep unrecognized headers in the sequence so a covering window cannot disappear.
     if (/^[ \t]*Window[ \t]+#/.test(line)) {
       const order = line.match(androidWindowRow)?.[1];
-      const title = line.match(/\bWindow\{[a-f0-9]+\s+u\d+\s+(PointerLocation|StatusBar|NavigationBar\d*|ScreenDecorOverlay(?:Top|Bottom)?|Toast)\}/i)?.[1];
+      const title = line.match(/\bWindow\{[a-f0-9]+\s+u\d+\s+(PointerLocation|StatusBar|NotificationShade|NavigationBar\d*|ScreenDecorOverlay(?:Top|Bottom)?|ScreenDecorHwcOverlay|ShellDropTarget|VolumeDialog|TaskbarOverlay|GlobalActions|Toast)(?: - display \d+)?\}/i)?.[1];
       row = { order: order === undefined ? null : Number(order), id: androidWindowRowId(line),
         package: null, type: null, display: null, frame: null, visible: null, onScreen: null, hasSurface: null,
         ...(title && { systemTitle: title }) };
@@ -217,13 +219,21 @@ function androidWindowGeometry(section) {
     if (display !== undefined) row.display = Number(display);
     const pkg = androidWindowPackage(line);
     if (androidPackageName(pkg)) row.package = pkg;
-    if (/^[ \t]*mAttrs[ \t]*[:=]/.test(line)) {
+    if (/^\s*mOwnerUid=\d+\b/.test(line)) row.systemUid = /^\s*mOwnerUid=1000\b/.test(line);
+    if (/^[ \t]*(?:mAttrs[ \t]*[:=]|ty=|type=)/.test(line)) {
       const type = line.match(/\b(?:ty|type)[ \t]*[:=][ \t]*(\w+)\b/)?.[1];
       row.type = /^\d{1,5}$/.test(type ?? '') || windowTypes.has(type) ? type : null;
-      row.notTouchable = windowFlag(line, 'fl', 'NOT_TOUCHABLE');
-      row.notFocusable = windowFlag(line, 'fl', 'NOT_FOCUSABLE');
-      row.trustedOverlay = windowFlag(line, 'pfl', 'TRUSTED_OVERLAY');
     }
+    if (/^[ \t]*(?:mAttrs[ \t]*[:=]|(?:fl|pfl|if)=)/.test(line)) {
+      if (/(?:^|\s)fl=/.test(line.trimStart())) {
+        row.notTouchable = windowFlag(line, 'fl', 'NOT_TOUCHABLE');
+        row.notFocusable = windowFlag(line, 'fl', 'NOT_FOCUSABLE');
+      }
+      if (/(?:^|\s)pfl=/.test(line.trimStart())) row.trustedOverlay = windowFlag(line, 'pfl', 'TRUSTED_OVERLAY');
+      if (/(?:^|\s)if=/.test(line.trimStart())) row.noInputChannel = windowFlag(line, 'if', 'INPUT_FEATURE_NO_INPUT_CHANNEL');
+    }
+    const occlusion = line.match(/^\s*(?:mTouchOcclusionMode|touchOcclusionMode)[ \t]*[:=][ \t]*(ALLOW|BLOCK_UNTRUSTED|USE_OPACITY)\b/)?.[1];
+    if (occlusion) row.touchOcclusionMode = occlusion;
     if (/^[ \t]*(?:(?:Frames|mWindowFrames)[ \t]*:|(?:frame|mFrame)[ \t]*[:=])/.test(line)) {
       row.frame = windowFrame(line);
     }

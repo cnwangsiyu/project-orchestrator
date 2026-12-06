@@ -44,7 +44,7 @@ try {
   assert.equal(selected.serial, row.serial);
 
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
-  let installed, mode = 'button', occluded = false, removed = false;
+  let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   const ops = {
     assertBudget() {},
@@ -65,7 +65,10 @@ try {
         assert(operation && args.includes('--pid=1234') && args.includes('1796400000.000000000'));
         return answer('12-05 09:12:01.123 1234 1234 I Fixture: test marker\n12-05 09:12:01.124 9999 9999 I Other: must not be returned\n');
       }
-      if (args[1] === '-tt') return answer(xml());
+      if (args[1] === '-tt') {
+        if (timedOut) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+        return answer(badHierarchy ? 'ERROR: could not get idle state.' : xml());
+      }
       if (args[1].startsWith("'cmd' 'package' 'resolve-activity'")) return answer(`${bundle}/.MainActivity`);
       assert(operation, 'native app dispatch must request the provider lease gate');
       if (args[1].startsWith("'am' 'start'")) return answer('Status: ok');
@@ -76,7 +79,8 @@ try {
   };
   const run = projectActions({ profile, context, board: root, dir: root, ops,
     stage: async (_, sha) => ({ bundle, name, sha256: sha, signers: ['signer'], artifact: '/private/test.apk', dispose() {} }),
-    ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED' } : null; } } });
+    ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
+      coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } } : null; } } });
   await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'b'.repeat(64) }), /SHA-256/);
   assert.deepEqual(calls, []);
   await run('install', { ...scope, artifact: '/task/input.apk', sha256 });
@@ -85,9 +89,23 @@ try {
   await assert.rejects(run('open-url', { ...scope, url: 'project://different' }), /match/);
   await run('keyevent', { ...scope, key: 'BACK' });
   await run('ui-dump', { ...scope, out: path.join(root, 'ui.xml') });
+  timedOut = true;
+  await assert.rejects(run('ui-dump', { ...scope, out: path.join(root, 'timed.xml') }), error => {
+    assert.deepEqual(error.doraEvidence, { stage: 'uiautomator-dump', outcome: 'TIMEOUT' }); return true;
+  });
+  timedOut = false;
+  badHierarchy = true;
+  await assert.rejects(run('ui-dump', { ...scope, out: path.join(root, 'failed.xml') }), error => {
+    assert.deepEqual(error.doraEvidence, { stage: 'uiautomator-parse', outcome: 'NO_IDLE_STATE', exit: 42 }); return true;
+  });
+  badHierarchy = false;
   occluded = true;
   const before = calls.filter(call => call.includes("'input' 'tap'")).length;
-  await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/button` }), /OCCLUDED/);
+  await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/button` }), error => {
+    assert.match(error.message, /OCCLUDED/);
+    assert.deepEqual(error.doraEvidence, { stage: 'window-geometry', outcome: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
+      coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } }); return true;
+  });
   assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before);
   occluded = false;
   await run('tap', { ...scope, 'element-id': `${bundle}:id/button` });

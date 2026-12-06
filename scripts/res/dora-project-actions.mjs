@@ -252,8 +252,13 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       await ops.foreground(bundle, true, first.window);
       if (action === 'tap') {
         await input('tap', ...point);
-        const capture = await shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)));
-        result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
+        try {
+          const capture = await probe('post-tap-screenshot', () => shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`))));
+          result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
+        } catch (error) {
+          if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, tapDispatch: 'INPUT_CONFIRMED' };
+          throw error;
+        }
       } else {
         await input('text', opts.value.replaceAll(' ', '%s'));
         const after = await readView(bundle, mode, selection, first.window);

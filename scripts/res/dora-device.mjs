@@ -226,7 +226,12 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const verifyTransport = async () => {
     if (!cleaningUp) assertRunning();
     withinLease();
-    const rows = privateDevices(await adb.run(['devices', '-l'], 4000));
+    let rows;
+    try { rows = privateDevices(await adb.run(['devices', '-l'], 4000)); }
+    catch (error) {
+      if (session && error instanceof DoraError) error.doraEvidence = { stage: 'adb-devices', outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : UNKNOWN };
+      throw error;
+    }
     const [device, state, ...fields] = (rows[0] ?? '').split(/\s+/);
     const selector = fields.find(value => /^transport_id:[1-9]\d*$/.test(value))?.slice(13);
     need(rows.length === 1 && device === target && state === 'device' && selector
@@ -236,14 +241,22 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const device = async (args, timeout = 8000, { onDispatch, packageReply = false, operation = false } = {}) => {
     if (!cleaningUp) assertRunning();
     withinLease();
-    if (session && operation) await checkpoint();
+    if (session && operation) await dispatchCheckpoint('before-dispatch');
     need(transport, 'private ADB transport was not verified');
     onDispatch?.();
     const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
-    if (session && operation) await checkpoint();
+    if (session && operation) await dispatchCheckpoint('after-dispatch');
     return result;
   };
   const checkpoint = async (cleaning = false) => { await gate(cleaning); await verifyTransport(); };
+  const dispatchCheckpoint = async phase => {
+    try { await checkpoint(); }
+    catch (error) {
+      if (error instanceof DoraError) error.doraEvidence = { stage: 'lease-checkpoint', outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : UNKNOWN,
+        ...error.doraEvidence, phase };
+      throw error;
+    }
+  };
   const packageCommand = async (args, timeout, onDispatch, installing) => {
     try { return packageOutcome(await device(args, timeout, { onDispatch, packageReply: true }), installing); }
     catch (error) {
