@@ -18,6 +18,10 @@ assert.equal(filtered([...utf8].map(byte => Buffer.from([byte])), ['🎵', '[a.*
 assert.equal(filtered([line('nothing', 'LYRIC_DIAG'), line('LYRIC_DIAG found'), line('OTHER found')],
   ['LYRIC_DIAG', 'OTHER']).text, line('LYRIC_DIAG found') + line('OTHER found'));
 assert.equal(filtered([line('aZZZb'), line('[a.*]')], ['[a.*]']).text, line('[a.*]'));
+const colonTag = Buffer.from(line('plain', 'SDK:LYRIC_DIAG') + line('LYRIC_DIAG message: detail', 'SDK:OTHER'));
+assert.equal(filtered([...colonTag].map(byte => Buffer.from([byte])), ['LYRIC_DIAG']).text,
+  line('LYRIC_DIAG message: detail', 'SDK:OTHER'));
+assert.equal(filtered([line('LYRIC_DIAG', 'SDK tag:part')], ['LYRIC_DIAG']).text, line('LYRIC_DIAG', 'SDK tag:part'));
 assert.equal(filtered([line('LYRIC_DIAG').trimEnd()], ['LYRIC_DIAG']).text, line('LYRIC_DIAG').trimEnd());
 assert.equal(filtered(['12-05 10:20:30 phone App[330] <Notice>: plain\n',
   '12-05 10:20:30 phone App[330] <Notice>: LYRIC_DIAG\n'], ['App', 'LYRIC_DIAG'], 'ios').text,
@@ -71,6 +75,8 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   fs.writeFileSync(input, line('LYRIC_DIAG fixture_password = FAKE_VALUE'));
   log('masked', '--grep', 'LYRIC_DIAG');
   assert.doesNotMatch(fs.readFileSync(output('masked'), 'utf8'), /FAKE_VALUE/);
+  const maskedReceipt = log('masked-receipt', '--grep', 'fixture_password = FAKE_VALUE');
+  assert.doesNotMatch(JSON.stringify(maskedReceipt), /FAKE_VALUE/);
   fs.writeFileSync(input, line('LYRIC_DIAG ' + 'x'.repeat(nativeOutputLimit)));
   blocked('OUTPUT_LIMIT', 'logs', 's21', ...app, '--grep', 'LYRIC_DIAG', '--out', output('matched-limit'));
   const { androidApproved } = setupAndroidAccount();

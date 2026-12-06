@@ -9,7 +9,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
   const { androidApproved } = setupAndroidAccount();
   const live = new Set();
   const command = (verb, id, ...args) => {
-    const scopedContext = args.includes('--by') ? context.slice(2) : context;
+    const scopedContext = context.filter((value, i) => !args.includes(context[i - i % 2]));
     const child = spawn(res, ['device', verb, id, ...scopedContext, ...args], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
     live.add(child);
     const result = new Promise((resolve, reject) => {
@@ -72,20 +72,44 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     pass(await plan); pass(await plannedShot);
     assert.ok(calls().findLast(row => row.tool === 'adb' && row.args[2] === 'exec-out').at >= Number(fs.readFileSync(planned.end)));
 
-    // Screenshot readiness upgrades to exclusive; waking cannot overlap logs.
+    // Screenshot readiness fails fast when the needed exclusive lock is busy.
     setupAndroid();
     const dark = configure('dark', 4000);
     const darkLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'dark.log'));
     await waitFile(dark.start);
     update({ awake: false, locked: false });
     const darkBefore = calls().length;
-    const darkShot = command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png'));
-    await delay(600);
+    const darkAt = Date.now();
+    const darkShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png'));
+    assert.notEqual(darkShot.status, 0);
+    const darkReceipt = JSON.parse(darkShot.stdout);
+    assert.equal(darkReceipt.status, 'DEVICE_BUSY');
+    assert.equal(darkReceipt.details.reason, 'readiness-needs-exclusive');
+    assert.equal(darkReceipt.details.holder, 'logs');
+    assert.equal(darkReceipt.details.mode, 'shared');
+    assert.ok(Date.parse(darkReceipt.details.since));
+    assert.match(darkShot.stderr, /held by logs \(shared\) since/);
+    assert.ok(Date.now() - darkAt < 3000, 'readiness contention waited for the 15-second lock deadline');
     assert.ok(!calls().slice(darkBefore).some(isMutation));
-    pass(await darkLogs); pass(await darkShot);
+    pass(await darkLogs);
+    pass(await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png')));
     const darkMutations = calls().slice(darkBefore).filter(isMutation);
     assert.ok(darkMutations.length > 0);
     assert.ok(darkMutations.every(row => row.at >= Number(fs.readFileSync(dark.end))));
+
+    // An insecure keyguard dismissal follows the same upgrade path.
+    setupAndroid();
+    const keyguard = configure('keyguard', 3000);
+    const keyguardLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'keyguard.log'));
+    await waitFile(keyguard.start);
+    update({ awake: true, locked: true, androidSecure: false });
+    const keyguardBefore = calls().length;
+    const lockedShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'keyguard.png'));
+    assert.equal(JSON.parse(lockedShot.stdout).details.reason, 'readiness-needs-exclusive');
+    assert.ok(!calls().slice(keyguardBefore).some(isMutation));
+    pass(await keyguardLogs);
+    pass(await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'keyguard.png')));
+    assert.ok(calls().slice(keyguardBefore).some(row => row.tool === 'adb' && row.args.some(arg => /'wm' 'dismiss-keyguard'/.test(arg))));
 
     // Lease replacement cancels a running shared capture and denies old holders.
     setupAndroid();

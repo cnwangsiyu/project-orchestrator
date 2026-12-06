@@ -85,6 +85,7 @@ const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000
 const after = flag => args[args.indexOf(flag) + 1];
 const logOutput = fallback => {
   if (s.logStartFile) fs.writeFileSync(s.logStartFile, String(Date.now()));
+  if (s.logPidFile) fs.writeFileSync(s.logPidFile, String(process.pid));
   if (s.logBytesFile) {
     const bytes = fs.readFileSync(s.logBytesFile);
     const step = s.logChunkBytes ?? 16384;
@@ -249,6 +250,8 @@ else if (tool === 'xcrun') {
     s.captureBlack = false; save(); process.stdout.write(png);
   }
   else if (action === 'install') {
+    if (s.installStartFile) fs.writeFileSync(s.installStartFile, String(Date.now()));
+    if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
     if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
     if (args[3] !== '-r' || args.length !== 5) error('must use only in-place install');
     s.androidPresent = true; s.androidAPK = fs.readFileSync(args[4], 'utf8');

@@ -133,47 +133,49 @@ function leaseReader(id, context, profile) {
 
 // flock remains held by this process's open file description across child
 // calls. The file is intentionally persistent so waiters share the same inode.
-async function lock(name, checkLease, action, shared = false) {
+async function lock(name, checkLease, action, shared = false, { label = 'transport', immediate = false } = {}) {
   const file = path.join(root, 'locks', `.device-kit-${name}.lock`);
   const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+  let acquired = false;
+  const identity = randomUUID();
+  const mode = shared ? 'shared' : 'exclusive';
+  const metadata = (operation, generation = '', currentLabel = label) => spawnSync('python3', ['-B',
+    path.join(here, 'res/device-lock.py'), operation, generation, identity, String(process.pid), currentLabel, mode, file + '.metadata'],
+  { stdio: ['ignore', 'pipe', 'ignore', fd], encoding: 'utf8', timeout: 3000, maxBuffer: 65536 });
   try {
     const expires = Date.now() + 15_000;
     for (;;) {
       const observed = checkLease();
-      // Bind active readers to one lease generation. A new holder must wait
-      // for old captures to cancel, even though both operations request reads.
-      const sharedLock = `import fcntl,os,sys
-generation=sys.argv[1].encode()
-try:
-    fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)
-except BlockingIOError:
-    try: fcntl.flock(3,fcntl.LOCK_SH|fcntl.LOCK_NB)
-    except BlockingIOError: sys.exit(2)
-    if os.pread(3,65,0) != generation:
-        fcntl.flock(3,fcntl.LOCK_UN)
-        sys.exit(2)
-else:
-    os.ftruncate(3,0)
-    os.pwrite(3,generation,0)
-    fcntl.flock(3,fcntl.LOCK_SH)
-`;
-      const exclusiveLock = 'import fcntl,sys\ntry: fcntl.flock(3,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(2)';
-      const result = spawnSync('python3', ['-B', '-c', shared ? sharedLock : exclusiveLock,
-        ...(shared ? [observed.generation] : [])],
-        { stdio: ['ignore', 'ignore', 'ignore', fd], timeout: 3000 });
-      if (result.status === 0) break;
-      if (result.status !== 2 || Date.now() >= expires) fail('DEVICE_BUSY', `${name} device transport lock unavailable`);
+      const result = metadata('acquire', observed?.generation ?? '');
+      let state;
+      try { state = result.status === 0 && JSON.parse(result.stdout); } catch { /* Fail closed. */ }
+      if (state?.acquired) { acquired = true; break; }
+      if (!state || immediate || Date.now() >= expires) {
+        const holders = state?.holders ?? [];
+        const holder = (immediate && holders.find(row => row.action === 'logs')) || holders[0];
+        const details = { reason: immediate ? 'readiness-needs-exclusive' : 'transport-busy',
+          holder: holder?.action ?? UNKNOWN, mode: holder?.mode ?? UNKNOWN, since: holder?.startedAt ?? UNKNOWN, holders };
+        fail('DEVICE_BUSY', `${name} held by ${details.holder} (${details.mode}) since ${details.since}`, details);
+      }
       await delay(250);
     }
     checkLease();
-    return await action();
-  } finally { fs.closeSync(fd); }
+    return await action(currentLabel => {
+      if (!namePattern.test(currentLabel) || metadata('label', '', currentLabel).status !== 0) {
+        fail('LOCK_UNVERIFIED', 'could not update device holder action metadata');
+      }
+    }, fd);
+  } finally {
+    if (acquired) metadata('release');
+    fs.closeSync(fd);
+  }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat }) {
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFd }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
-    const child = spawn(exe, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), exe, ...args],
+      { detached: true, stdio: ['ignore', 'pipe', 'pipe', transportFd ?? 'ignore'] });
     const stdout = [], stderr = [];
     let size = 0, timedOut = false, error;
     const kill = () => {
@@ -210,13 +212,14 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat }
       clearInterval(watcher);
       process.removeListener('SIGINT', interrupt);
       process.removeListener('SIGTERM', terminate);
+      if (code === 127 && !error) error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start`);
       if (error) reject(error);
       else resolve({ code, timedOut, executedAt, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
     });
   });
 }
 
-function transport(profile, checkLease) {
+function transport(profile, checkLease, transportFd) {
   let mini2;
   return async (exe, args, config = {}) => {
     checkLease();
@@ -224,7 +227,7 @@ function transport(profile, checkLease) {
     let [command, argv] = deviceInvocation(exe, args, config.deviceTool, remote);
     if (remote) {
       if (!mini2) {
-        const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000 });
+        const probe = await capture('python3', ['-B', cableProbe, '--probe'], { checkLease, timeout: 25_000, transportFd });
         if (probe.code !== 0) fail('HOST_UNAVAILABLE', 'mini2 cable probe failed');
         mini2 = JSON.parse(probe.stdout);
         if (mini2.link !== 'UP') fail('HOST_UNAVAILABLE', 'mini2 verified cable path unavailable');
@@ -234,7 +237,7 @@ function transport(profile, checkLease) {
     }
     const call = async () => {
       checkLease();
-      const result = await capture(command, argv, { ...config, checkLease });
+      const result = await capture(command, argv, { ...config, checkLease, transportFd });
       checkLease();
       return result;
     };
@@ -247,7 +250,7 @@ function transport(profile, checkLease) {
         // only reserves the interval around a CoreDevice start.
         operation.catch(() => {});
         await delay(2500);
-      });
+      }, false, { label: args.includes('launch') ? 'launch' : args.includes('install') ? 'install' : 'coredevice-start' });
       return operation;
     };
     const first = await attempt();
@@ -1741,7 +1744,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       writeNew(opts.out, consoleEvidence(result));
       if (!result.timedOut) requireResult(result, 'log capture');
-      return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep }) };
+      return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep.map(value => masked(value)) }) };
     },
     'safe-state': safe,
     'hand-back': async opts => {
@@ -1834,7 +1837,8 @@ async function main() {
     const { doraCli } = id === 'dora-ios'
       ? { doraCli: (await import('./res/dora-ios.mjs')).doraIosCli }
       : await import('./res/dora-device.mjs');
-    const result = await doraCli(args, { profile: leaseProfiles[id], root, lock });
+    const result = await doraCli(args, { profile: leaseProfiles[id], root,
+      lock: (name, check, action) => lock(name, check, action, false, { label: 'dora-run' }) });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
@@ -1865,13 +1869,14 @@ async function main() {
       return [step[0], parse(step[0], step.slice(1))];
     });
   }
-  const execute = sharedRead => lock('endpoint-' + id, checkLease, async () => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease), sharedRead);
+  const execute = (sharedRead, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fd) => {
+    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fd), sharedRead);
     if (!plan) { emit(await actions[verb](opts)); return; }
     const completed = [];
     for (const [action, arguments_] of plan) {
       try {
         checkLease();
+        setAction(action);
         completed.push({ action, result: await actions[action](arguments_) });
       } catch (error) {
         fail(error.kind ?? 'STEP_FAILED', error.message,
@@ -1879,14 +1884,14 @@ async function main() {
       }
     }
     emit({ completed });
-  }, sharedRead);
+  }, sharedRead, { label: verb, immediate });
   const sharedRead = profile.platform === 'android' && !plan && ['logs', 'screenshot', 'dumpsys'].includes(verb);
   try { await execute(sharedRead); }
   catch (error) {
     if (!sharedRead || verb !== 'screenshot' || error.kind !== 'EXCLUSIVE_REQUIRED') throw error;
     // Release the read lock before waiting for exclusivity. Recheck ownership
     // and readiness under the new lock before issuing any screen mutation.
-    await execute(false);
+    await execute(false, true);
   }
 }
 

@@ -6,7 +6,9 @@ export const maxLogGrepBytes = 256;
 
 // Android is explicitly requested in threadtime format. Match only after the
 // priority and tag, never the timestamp, PID or tag itself.
-const androidHeader = /^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+[^:\r\n]+:\s?/;
+// Threadtime separates the tag and message with colon-space. A colon within
+// the tag is part of the tag; defer until the separator's space is available.
+const androidHeader = /^(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+[^\r\n]+?:(?: |\r?\n)/;
 const iosHeader = /^.*?\s[^\s\[\]]+\[\d+\](?:\s+<[^>]+>)?:\s?/;
 
 // Keep at most one output-limit-sized pending line, even if an unmatched line
