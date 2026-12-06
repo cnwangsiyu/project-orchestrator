@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { checkTransfer } from '../lib/devbox-transfer-check.mjs';
+import { checkTransfer, transferFindings } from '../lib/devbox-transfer-check.mjs';
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-transfer-check-'));
 const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
@@ -42,6 +42,29 @@ const head = repo => git(repo, 'rev-parse', 'HEAD');
 const scan = (f, options, mode = 'HEAD') => checkTransfer(f.repo, head(f.repo), mode, f.repoId, { cacheRoot: f.cacheRoot, ...options });
 
 try {
+  const nestedEnvironment = [
+    'auth:{token:process.env.AGENT_AUTH_TOKEN},',
+    'auth: {token: process.env.AGENT_AUTH_TOKEN},',
+    'x={auth:{token:process.env.A}}',
+    'auth: [{token: process.env.A}]',
+    'auth: {nested: [{token: os.getenv("A")}]}',
+    'auth: {\n  token: process.env.A\n}'
+  ];
+  for (const dsl of [true, false]) {
+    for (const input of [...nestedEnvironment, 'token:process.env.A', 'token: process.env.A', 'token: os.getenv("A")'])
+      assert.deepEqual(transferFindings(input, { dsl }), [], 'nested containers and environment reads are not scalar findings');
+    for (const input of [
+      'token: "FixtureOnly123!"',
+      'token: "process.env.A"',
+      'auth:{token:"FixtureOnly123!"}',
+      'auth: {token: "FixtureOnly123!"}',
+      'x={auth:{token:"FixtureOnly123!"}}',
+      'auth: [{token: "FixtureOnly123!"}]',
+      'auth: {token: process.env.A, nested: {token: "FixtureOnly123!"}}',
+      'auth: {nested: {token: "FixtureOnly123!"}, token: process.env.A}'
+    ]) assert.deepEqual(transferFindings(input, { dsl }), [{ key: 'token', count: 1 }], 'nested scalar literals remain findings beside environment reads');
+  }
+
   const parsed = fixture(), fake = 'fixtureValue123';
   fs.writeFileSync(path.join(parsed.repo, 'settings.json'), JSON.stringify({ ACCESS_KEY: fake, padding: 'line one\nline two' }));
   const binary = execFileSync('python3', ['-c', 'import plistlib,sys;sys.stdout.buffer.write(plistlib.dumps({"SCRECT_KEY":b"fixtureValue123"},fmt=plistlib.FMT_BINARY))']);

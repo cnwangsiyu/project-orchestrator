@@ -44,6 +44,8 @@ const embeddedUrlCredential = /\b[a-z][a-z\d+.-]*:\/\/[^\s/:@]+:[^\s/@]+@([^\s/]
 // so `user:pass@example.com` fixtures are samples, not credentials.
 const reservedHost = host => /^(?:[a-z\d-]+\.)*example\.(?:com|org|net)(?::\d+)?$/i.test(host.replace(/["'`)\]>,;]+$/, ''));
 const quoted = String.raw`"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'` + '|`(?:\\\\.|[^`\\\\])*`';
+const environmentRead = value => /^process\.env\.[A-Za-z_$][\w$]*$/.test(value.trim())
+  || /^os\.getenv\s*\(/.test(value.trim());
 const reference = value => /(?<!\\)\$(?:[A-Za-z_]\w*|\{[^}]*\})/.test(value)
   // CI/template placeholders such as "{{NPM_TOKEN}}" or {{ secrets.X }} are references, not values (BC-116).
   || /^["']?\{\{\s*[\w.-]+\s*\}\}["']?$/.test(value.trim())
@@ -83,7 +85,7 @@ export function transferFindings(text, { dsl = false, plist = false, lockfile = 
     const width = raw.startsWith('"""') || raw.startsWith("'''") ? 3 : 1;
     let value = (isQuoted ? raw.slice(width, -width) : raw).trim();
     if (raw.startsWith('"')) { try { value = JSON.parse(raw).trim(); } catch { /* DSL strings need not be valid JSON. */ } }
-    if (!isQuoted && /^[{\[]/.test(value)) return;
+    if (!isQuoted && (/^[{\[]/.test(value) || environmentRead(value))) { excluded.add(`${key.toLowerCase()}:${lineAt(offset)}`); return; }
     if (!value || reference(value) || publicValue(value)) { excluded.add(`${key.toLowerCase()}:${lineAt(offset)}`); return; }
     if (expression && !isQuoted && /^[A-Za-z_$][\w$]*(?:\.[\w$]+)*$/.test(value)) { excluded.add(`${key.toLowerCase()}:${lineAt(offset)}`); return; }
     if (!force && !strongCredentialKey(key) && !secretLikeValue(value)) { excluded.add(`${key.toLowerCase()}:${lineAt(offset)}`); return; }
@@ -97,7 +99,14 @@ export function transferFindings(text, { dsl = false, plist = false, lockfile = 
     // Reuse the audit detector's string/DSL handling; extend its key vocabulary
     // and strict literal handling for transfer admission rather than log prose.
     const assignments = new RegExp(String.raw`(["']?)([A-Za-z_$][\w$.-]*)\1[\t ]*\]?[\t ]*(?:\:[\t ]*[A-Za-z_][\w?.<>\[\]]*[\t ]*)?(?:=|:(?!:))[\t ]*(${quoted}|\$\{[^}]*\}|[^\s,;\}\]\r\n]+)`, 'g');
-    for (const match of text.matchAll(assignments)) {
+    for (let match; (match = assignments.exec(text));) {
+      if (/^[{\[]/.test(match[3])) {
+        // A container is not a scalar. Resume inside it so each nested field
+        // is checked independently instead of swallowing the first entry.
+        excluded.add(`${match[2].toLowerCase()}:${lineAt(match.index)}`);
+        assignments.lastIndex = match.index + match[0].length - match[3].length + 1;
+        continue;
+      }
       if (lineKeys && insideQuotedScalar(match.index)) continue;
       if (dsl && /^["']/.test(match[3]) && /^\s*[+.([]/.test(text.slice(match.index + match[0].length))) { excluded.add(`${match[2].toLowerCase()}:${lineAt(match.index)}`); continue; }
       literal(match[2], match[3], match.index, dsl);
