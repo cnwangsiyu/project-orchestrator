@@ -4,7 +4,7 @@ import path from 'node:path';
 // Supervisors/recovery, the observed checkout failure, and file-input transfers
 // use dedicated connections; small control calls amortize their SSH setup cost.
 const independent = new Set(['run', 'cleanup', 'reconnect', 'result', 'artifact-range', 'dead-slot', 'cleanup-pending',
-  'checkout', 'bundle', 'patch', 'upload', 'seed']);
+  'checkout', 'bundle', 'patch', 'upload', 'seed', 'upload-probe']);
 // These diagnostics describe the local ControlMaster handshake/session setup.
 export function muxFailure(result) {
   return result.code === 255 && /\bmm_send_fd\b|\bmux(?:_client_request_session|client)?[^\r\n]*(?:send fds failed|session request failed|master hello exchange failed)|\bControl socket connect\(/i.test(result.stderr);

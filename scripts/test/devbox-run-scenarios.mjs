@@ -160,8 +160,8 @@ if(args.includes('-O'))return;
 const op=command.match(/^# devbox-run:([\w-]+)/)?.[1];
 if(!op)throw Error('unmarked SSH');
 if(!args.includes('BatchMode=yes')||!args.includes('ServerAliveInterval=15')||!args.includes('ServerAliveCountMax=4'))throw Error('missing SSH guard');
-if(['seed','artifacts','fetch-artifact','artifact-range'].includes(op)&&(!args.includes('Ciphers=^aes128-gcm@openssh.com')||!args.includes('Compression=no')||args.includes('-c')))throw Error('bulk cipher must be preferred, not required, and compression disabled');
-if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','upload','seed'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
+if(['upload-probe','seed','artifacts','fetch-artifact','artifact-range'].includes(op)&&(!args.includes('Ciphers=^aes128-gcm@openssh.com')||!args.includes('Compression=no')||args.includes('-c')))throw Error('bulk cipher must be preferred, not required, and compression disabled');
+if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','upload','seed','upload-probe'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
  if(!args.includes('ControlMaster=no')||!args.includes('ControlPath=none'))throw Error('supervisor/recovery SSH must remain independent');
 } else if(!((c.muxMessage||c.postStartMessage)&&args.includes('ControlMaster=no')&&args.includes('ControlPath=none'))&&(!args.includes('ControlMaster=auto')||!args.includes('ControlPersist=60')))throw Error('control SSH must reuse task connection');
 let d={};if(op!=='upload')d=JSON.parse(Buffer.from(command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64').toString());
@@ -190,6 +190,7 @@ if(op==='seed'&&c.seedStall){
  console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived:0,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
  await sleep(60000);return;
 }
+if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
  const running=c.remoteRunning&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
@@ -1335,6 +1336,78 @@ async function inputScenarios() {
   await seedPolicyScenarios();
 }
 
+async function archiveCacheScenarios() {
+  const res=fileURLToPath(new URL('../res/res',import.meta.url));
+  const make=options=>{const f=fixture(options);f.env.RES_COMMAND=res;return f;};
+  const input=(name,logical,archive)=>`name=${name},hash=${logical},archiveHash=${archive},rebuildable=yes,cost=60s,size=0.01,seed=source.txt`;
+  const f=make(), actual=await fingerprint(path.join(f.repo,'source.txt'));
+  const first=await run(f,['--input',input('selfcheck','a'.repeat(64),actual.hash)],'true');ok(first);returned(f);
+  const firstAttempt=first.summary.shards[0].attempts[0], cache=firstAttempt.seeds[0].path;
+  assert.ok(cache.endsWith('/inputs/.archive-cache/'+actual.hash));
+  const seeds=f.events().filter(event=>event.op==='seed').length;
+  const second=await run(f,['--input',input('make','b'.repeat(64),actual.hash),'--prefer-host','192.0.2.2'],'true');ok(second);returned(f);
+  assert.equal(second.summary.shards[0].host,first.summary.shards[0].host,'cached archive beats a soft preference for a cold host');
+  assert.equal(second.summary.shards[0].attempts[0].seeds.length,0);
+  assert.equal(second.summary.shards[0].attempts[0].inputPaths.make,cache);
+  assert.equal(f.events().filter(event=>event.op==='seed').length,seeds,'new gate/name/probe hash does not upload the stable archive again');
+  const held=spawnSync(res,['take',first.summary.shards[0].slot,'--by','fixture-cache-holder','--project','fixture','--task','cache-wait','--for','fixture cache wait','--pid',String(process.pid)],{env:f.env,encoding:'utf8'});
+  assert.equal(held.status,0,held.stderr);
+  fs.appendFileSync(path.join(f.shared,'locks',first.summary.shards[0].slot+'.d','info'),'expected_sec\t1\n');
+  let sawCachedWait=false;
+  const release=setInterval(()=>{
+    const queue=path.join(f.shared,'pool-waiters','devbox-cn');
+    if(!fs.existsSync(queue))return;
+    for(const file of fs.readdirSync(queue)) {
+      let waiter;try{waiter=Object.fromEntries(fs.readFileSync(path.join(queue,file,'info'),'utf8').trim().split('\n').map(line=>line.split('\t')));}catch{continue;}
+      if(waiter.warm_wait_slot===first.summary.shards[0].slot) {
+        sawCachedWait=true;spawnSync(res,['return',first.summary.shards[0].slot,'--by','fixture-cache-holder'],{env:f.env,encoding:'utf8'});clearInterval(release);break;
+      }
+    }
+  },25);
+  const waited=await run(f,['--input',input('waited','d'.repeat(64),actual.hash),'--queue-timeout','0.2'],'true');clearInterval(release);ok(waited);returned(f);
+  assert.equal(sawCachedWait,true,'cached-host wait is selected before its lease returns');
+  assert.equal(waited.summary.shards[0].host,first.summary.shards[0].host,'wait for a cached host when it finishes sooner than a cold upload');
+  assert.equal(waited.summary.shards[0].attempts[0].seeds.length,0);
+  fs.writeFileSync(cache,'corrupt fixture');
+  const repaired=await run(f,['--input',input('retry','c'.repeat(64),actual.hash),'--prefer-host','192.0.2.1'],'true');ok(repaired);returned(f);
+  assert.equal(repaired.summary.shards[0].attempts[0].seeds.length,1,'presence without matching content hash is not a cache hit');
+  assert.equal(fs.readFileSync(cache,'utf8'),'first\n');
+
+  const concurrent=make({dynamic:true,seedDelay:400});
+  const pair=await Promise.all([
+    run(concurrent,['--input',input('selfcheck','a'.repeat(64),actual.hash)],'true'),
+    run(concurrent,['--input',input('make','b'.repeat(64),actual.hash)],'true'),
+  ]);
+  pair.forEach(ok);returned(concurrent);
+  assert.equal(concurrent.events().filter(event=>event.op==='seed').length,1,'host/archive single-flight lock coalesces concurrent gates');
+  assert.equal(pair.reduce((n,r)=>n+r.summary.shards[0].attempts[0].seeds.length,0),1);
+  const aliases=make();
+  const aliasRun=await run(aliases,['--input',input('first','a'.repeat(64),actual.hash),'--input',input('second','b'.repeat(64),actual.hash)],'true');ok(aliasRun);returned(aliases);
+  assert.equal(aliases.events().filter(event=>event.op==='seed').length,1,'same archive declared twice only consumes one upload');
+
+  const deadline=make();
+  fs.writeFileSync(path.join(deadline.shared,'devbox-upload-rates.json'),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:1e-9},'192.0.2.2':{at:Date.now()/1000,MBps:100}}));
+  const routed=await run(deadline,['--input',input('package','a'.repeat(64),actual.hash).replace('cost=60s','cost=1s'),'--queue-timeout','0.5'],'true');ok(routed);returned(deadline);
+  assert.equal(routed.summary.shards[0].host,'192.0.2.2');
+  assert.equal(deadline.events().filter(event=>event.op==='seed'&&event.host==='192.0.2.1').length,0,'known slow link is refused before full seed upload');
+
+  const large=make();fs.writeFileSync(path.join(large.repo,'large.bin'),Buffer.alloc(32*1024*1024));
+  const largeHash=await fingerprint(path.join(large.repo,'large.bin'));
+  const measured=await run(large,['--input',`name=package,hash=${largeHash.hash},rebuildable=yes,cost=1s,size=0.1,seed=large.bin`],'true');ok(measured);returned(large);
+  const rateProbe=measured.summary.shards[0].attempts[0].rateProbe;
+  assert.equal(rateProbe.bytes,16*1024*1024);assert.equal(rateProbe.cleanup.clean,true);assert.ok(rateProbe.upload.MBps>0);
+  assert.ok(large.events().findIndex(event=>event.op==='upload-probe')<large.events().findIndex(event=>event.op==='seed'),'unknown large-file rate is probed before full upload');
+
+  const probe=make(), out=path.join(probe.dir,'probe-output');
+  const result=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.1','--out',out,'--reason','fixture upload measurement'],{env:probe.env,encoding:'utf8',timeout:30000});
+  assert.equal(result.status,0,result.stderr);
+  const receipt=JSON.parse(fs.readFileSync(path.join(out,'probe.json')));
+  assert.equal(receipt.bytes,16*1024*1024);assert.equal(receipt.cleanup.clean,true);assert.equal(receipt.returned,true);returned(probe);
+  const refused=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.3','--out',path.join(probe.dir,'refused-probe'),'--reason','fixture refusal'],{env:probe.env,encoding:'utf8',timeout:10000});
+  assert.notEqual(refused.status,0);returned(probe);
+  console.log('PASS archive SHA reuse across gates/probe hashes, corrupt cache repair, concurrent single-flight, deadline routing, automatic bounded probe and guarded probe cleanup');
+}
+
 async function seedPolicyScenarios() {
   const res=fileURLToPath(new URL('../res/res',import.meta.url));
   const make=options=>{const f=fixture(options);f.env.RES_COMMAND=res;return f;};
@@ -2212,7 +2285,7 @@ async function scenarios() {
   if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
   if (!only) { await budgetScenarios(); await stopShardScenarios(); await cleanupPendingScenarios(); }
   if (!only) await overheadScenarios();
-  const perf = { 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
+  const perf = { 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
   const baseline = ['baseline-core', 'baseline-config', 'baseline-warm', 'baseline-placement', 'baseline-artifacts', 'baseline-cleanup', 'baseline-gc', 'baseline-ssh'];
   if (only && !['baseline', 'bundle', 'ownership', ...baseline, ...Object.keys(perf)].includes(only)) throw Error('unknown devbox fixture case');
   for (const [name, scenario] of Object.entries(perf)) if (!only || only === name) await scenario();

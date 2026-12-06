@@ -12,11 +12,12 @@ import { attemptTiming, timingLine } from './lib/devbox-phase-timing.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
-import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress } from './lib/devbox-inputs.mjs';
+import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress, uniqueInputs, uploadSeconds } from './lib/devbox-inputs.mjs';
 import { transferFindings } from './lib/devbox-transfer-check.mjs';
 import { fileDigest, artifactName, readArtifactManifest, retainedArtifactPython, artifactRangePython, readArchive, artifactTimeoutMs } from './lib/devbox-artifacts.mjs';
 import { sharedHostSamples } from './lib/shared-host-samples.mjs';
 import { controlOptions, muxFailure, muxRetrySafe } from './lib/devbox-ssh.mjs';
+import { uploadProbePython } from './lib/devbox-upload-probe.mjs';
 import { retentionPython } from './lib/devbox-retention.mjs';
 import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
@@ -859,6 +860,7 @@ const unitWorkerCode = pythonHeader + fs.readFileSync(new URL('./lib/devbox-unit
 const unitWorkersScript = unitWorkerCode + '\nrun(d)\n';
 
 export const remoteScripts = {
+  'upload-probe': pythonHeader + uploadProbePython,
   'cleanup-pending': pythonHeader + cleanupEvidencePython,
   'list-retained': pythonHeader + retentionPython + `print(json.dumps(retained_inventory(d['root'])))\n`,
   'retire-artifacts': pythonHeader + retentionPython + `ctl=artifact_control(d['root'],d['receipt'])\nprint(json.dumps({'receipt':d['receipt'],'retiredBytes':retire_payload(ctl),'remainingBytes':payload_bytes(ctl)}))\n`,
@@ -1493,7 +1495,7 @@ async function sshCall(row, operation, data, opts = {}) {
     let started = false;
     const marker = `DEVBOX_STARTED_${randomUUID()}`;
     const command = base.replace('\n', `\nprintf '%s\\n' ${quote(marker)} >&2\n`);
-    const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['seed', 'artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
+    const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['upload-probe', 'seed', 'artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
       ...opts, interceptStderr: line => { if (line === marker) { started = true; return true; } return false; },
     });
     opts.state?.currentAttemptTiming?.addBytes(result.stdinBytes || 0, result.stdoutBytes || 0);
@@ -2292,6 +2294,8 @@ async function prepareSeeds(opts, temp, state) {
       continue;
     }
     if (!fs.existsSync(local)) throw Error(`seed source missing for ${input.name}`);
+    const isFile=fs.lstatSync(local).isFile();
+    if(input.archiveHash && !isFile) throw Error('archiveHash applies only to file seeds');
     const files = [];
     const inspect = file => {
       const scopedPath=file===opts.repo || file.startsWith(opts.repo+path.sep) ? path.relative(opts.repo,file) : file;
@@ -2316,13 +2320,15 @@ async function prepareSeeds(opts, temp, state) {
     const commit = (await git(['rev-parse','HEAD'])).trim();
     await scanTransfer({sourceRepo:seedRepo,commit,mode:'HEAD',scanId:'id-'+createHash('sha256').update('seed:'+input.hash).digest('hex')},'all',[],state);
     const actual = await fingerprint(path.join(seedRepo,'content'));
-    if (actual.hash !== input.hash || input.sizeGiB > 0 && actual.bytes > input.sizeGiB * GiB) throw Error(`seed hash/size mismatch for ${input.name}`);
+    if (actual.hash !== (input.archiveHash || input.hash) || input.sizeGiB > 0 && actual.bytes > input.sizeGiB * GiB) throw Error(`seed hash/size mismatch for ${input.name}`);
+    if(isFile) {input.archiveHash ||= actual.hash; input.archiveBytes=actual.bytes;}
     input.seedFile = path.join(temp, `seed-${input.name}.tar`);
     checked(await execute('tar',['-cf',input.seedFile,'-C',seedRepo,'content'],{state,env:{...process.env,COPYFILE_DISABLE:'1'}}), 'seed archive');
   }
 }
 
-function inputPath(root,input) { return input.path || `${root}/inputs/${input.name}/${input.hash}`; }
+function inputPath(root,input) { return input.path || (input.archiveHash ? `${root}/inputs/.archive-cache/${input.archiveHash}` : `${root}/inputs/${input.name}/${input.hash}`); }
+function uploadRates() { try {return JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-upload-rates.json'),'utf8'));} catch(error) {if(error.code!=='ENOENT')throw error;return {};} }
 async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare }={}) {
   const settings = opts.inputSettings || inputSettings(sharedDir());
   const file = indexFile(cacheDir(),row.host); fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -2387,8 +2393,8 @@ async function inputPlan(opts,rows,state) {
   }
   const history=timings.commands?.[opts.commandKey]?.placement || {};
   for(const input of opts.placementInputs)if(input.warm) input.costSec=warmCost(history,opts.warmCost) ?? input.costSec;
-  const table=placement(rows,opts.placementInputs,indices,history,{...settings,holds,durations});
-  const slots=Object.fromEntries(table.map(value=>[value.slot,{...value,extraDiskGiB:opts.placementInputs.filter(input=>!input.warm && value.missing.includes(input.name)).reduce((sum,input)=>sum+input.sizeGiB,0)}]));
+  const table=placement(rows,opts.placementInputs,indices,history,{...settings,holds,durations,uploadRates:uploadRates(),deadlineSec:Math.max(0,(opts.deadline-Date.now())/1000)});
+  const slots=Object.fromEntries(table.map(value=>[value.slot,{...value,extraDiskGiB:uniqueInputs(opts.placementInputs.filter(input=>!input.warm && value.missing.includes(input.name))).reduce((sum,input)=>sum+input.sizeGiB,0)}]));
   return {version:1,at:Date.now()/1000,waitCapSec:settings.maxWaitSec,
     workspaceWarmth:opts.placementInputs.some(input=>input.warm),slots};
 }
@@ -2397,9 +2403,10 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
   const prepare={data,inputs:opts.inputs};
   const index=await verifyInputs(row,[...opts.inputs,...(opts.placementInputs || []).filter(input=>input.warm)],opts,state,{force:true,timeout:remaining(),prepare});
   attempt.seeds=[];
+  attempt.cachedSeeds=opts.inputs.filter(input=>input.archiveHash && index.inputs[inputKey(input)]).map(input=>({name:input.name,archiveHash:input.archiveHash,path:index.inputs[inputKey(input)].path}));
   attempt.unseededInputs=[];
   attempt.missingInputs=[...(attempt.missingInputs || []).filter(name=>name.startsWith('warm.')),...opts.inputs.filter(input=>!index.inputs[inputKey(input)]).map(input=>input.name)];
-  const missingGiB=opts.inputs.filter(input=>!index.inputs[inputKey(input)]).reduce((sum,input)=>sum+input.sizeGiB,0);
+  const missingGiB=uniqueInputs(opts.inputs.filter(input=>!index.inputs[inputKey(input)])).reduce((sum,input)=>sum+input.sizeGiB,0);
   const disk=prepare.result;
   if(disk.free/GiB-missingGiB<53) throw Object.assign(Error('input workspace disk guard'),{code:72});
   for (const input of opts.inputs) {
@@ -2416,12 +2423,32 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
       state.currentAttemptTiming?.missingRebuild(input.name); continue;
     }
     if (input.path) throw Error('seed destinations must use the runner input store');
+    const seedOperation=async()=>{
+    if(input.archiveHash) {
+      const current=await verifyInputs(row,[input],opts,state,{force:true,timeout:remaining()});
+      if(current.inputs[inputKey(input)]) {
+        index.inputs[inputKey(input)]=current.inputs[inputKey(input)];
+        attempt.seedMapChanged=true;
+        attempt.cachedSeeds.push({name:input.name,archiveHash:input.archiveHash,path:target});
+        emit(`[shard ${opts.shard}] reused archive cache ${input.archiveHash}\n`); return;
+      }
+      if(input.archiveBytes>=32*1024*1024 && uploadSeconds(input,uploadRates()[row.host])===null) {
+        try {attempt.rateProbe=await measureUpload(row,data.root,state,{timeout:Math.min(45000,remaining())});}
+        catch(error) {
+          attempt.rateProbe=error.probeReceipt;
+          if(/permission denied|gssapi|authentication failed/i.test(error.message) || error.probeReceipt?.cleanup?.clean!==true) throw error;
+          throw Object.assign(Error('bounded upload probe failed; reselecting before large input transfer'),{inputTransferDeadline:true,code:75});
+        }
+      }
+      const estimate=uploadSeconds(input,uploadRates()[row.host]);
+      if(estimate!==null && estimate*1000>=remaining()) throw Object.assign(Error('seed upload estimate exceeds remaining input budget'),{inputTransferDeadline:true,code:75});
+    }
     const started=performance.now();
     try {
     if (input.seedFile) {
       const timeout = remaining(), archiveBytes = fs.statSync(input.seedFile).size;
       let receiver;
-      const result = await ssh(row,'seed',{root:data.root,path:target,hash:input.hash,sizeGiB:input.sizeGiB},{
+      const result = await ssh(row,'seed',{root:data.root,path:target,hash:input.hash,archiveHash:input.archiveHash,sizeGiB:input.sizeGiB},{
         inputFile:input.seedFile,state,timeout,
         onStderrLine: line => { const progress = seedProgress(line); if (progress) receiver = progress; },
       });
@@ -2430,6 +2457,7 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
         averageMBps:(result.stdinBytes || 0)/1e6/Math.max(durationSec,0.001), timeoutSec:timeout/1000,
         exit:result.code, ...(receiver ? { receiver } : {}) };
       (attempt.seedTransfers ||= []).push(transfer);
+      if(transfer.streamedBytes>=1024*1024 && durationSec>=1) await mergeState(path.join(cacheDir(),'devbox-upload-rates.json'),row.host,{at:Date.now()/1000,MBps:transfer.averageMBps,bytes:transfer.streamedBytes,seconds:durationSec});
       emit(`[shard ${opts.shard}] input seed transfer ${JSON.stringify(transfer)}\n`);
       checked(result,'input seed');
     }
@@ -2452,10 +2480,17 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
     const seed={name:input.name,key:inputKey(input),durationSec:(performance.now()-started)/1000,path:target};
     attempt.seeds.push(seed); emit(`[shard ${opts.shard}] seeded ${input.name}; hash verified\n`);
     } finally { state.currentAttemptTiming?.addInput(input.name, 'seedSec', (performance.now()-started)/1000); }
+    };
+    if(input.archiveHash) {
+      const lockFile=path.join(cacheDir(),'devbox-seed-locks',row.host+'-'+input.archiveHash);
+      fs.mkdirSync(path.dirname(lockFile),{recursive:true});
+      const waiting=performance.now();
+      await withStateLock(lockFile,async()=>{attempt.seedCacheWaitSec=(attempt.seedCacheWaitSec || 0)+(performance.now()-waiting)/1000; await seedOperation();},Math.max(1,Math.floor(remaining()/50)));
+    } else await seedOperation();
   }
   const paths=Object.fromEntries(opts.inputs.map(input=>[input.name,index.inputs[inputKey(input)]?.path || inputPath(data.root,input)]));
   const inputMap=path.join(data.control,'inputs.json');
-  if (attempt.seeds.length) checked(await ssh(row,'input-map',{...data,paths},{state,timeout:remaining()}),'post-seed input path map and disk check');
+  if (attempt.seeds.length || attempt.seedMapChanged) checked(await ssh(row,'input-map',{...data,paths},{state,timeout:remaining()}),'post-seed input path map and disk check');
   attempt.inputPaths=paths; return inputMap;
 }
 
@@ -2837,7 +2872,8 @@ async function shard(opts) {
             if (opts.placementInputs.length) {
               const plan=await phases.measure('inputPlacement', () => inputPlan(opts,inputRows(),state));
               attempt.inputPlan=plan;
-              if (!Object.values(plan.slots).some(value=>value.eligible)) {
+              const scores=Object.values(plan.slots);
+              if (!scores.some(value=>value.eligible) && (!scores.length || scores.some(value=>value.hardReasons.some(reason=>!reason.startsWith('seed upload estimate '))))) {
                 emit(`[shard ${opts.shard}] input placement=${JSON.stringify(plan)}\n`);
                 throw Error('no eligible host: '+Object.values(plan.slots).flatMap(value=>value.hardReasons).join('; '));
               }
@@ -3132,6 +3168,7 @@ async function shard(opts) {
         attempt.exit = state.cancel || error.code || 1; attempt.error = error.message;
         if (error.bundleDiagnostics) attempt.bundleDiagnostics = error.bundleDiagnostics;
         if (error.infraFailure) attempt.infraFailure = true;
+        if (error.inputTransferDeadline) attempt.inputTransferDeadline=true;
         else if (/permission denied|gssapi|authentication failed/i.test(error.message)) attempt.authenticationBlocked = true;
         emit(`[shard ${opts.shard}] ${error.message}\n`);
       } finally {
@@ -3347,6 +3384,7 @@ async function shard(opts) {
       }
       if (state.cancel || opts.prewarm || attempt.cleanupUnconfirmed || attempt.returnError || attempt.authenticationBlocked || attempt.infraFailure) break;
       if (attempt.diskGuard && diskRetries++ === 0) { diskHosts.add(row.host); avoid = row; continue; }
+      if(attempt.inputTransferDeadline && row) {avoid=row; continue;}
       if (attempt.exit && !attempt.diskGuard && opts.rerunOnFail && reruns++ === 0 && row) {
         firstFailure = attempt.exit; failedSlots.add(row.slot); avoid = row; continue;
       }
@@ -3824,7 +3862,85 @@ async function acquireWorkerBatch(opts, state, by) {
   }
 }
 
+async function measureUpload(row,root,state,{bytes=16*1024*1024,disk=false,timeout=45000}={}) {
+  const id=randomUUID(), temp=fs.mkdtempSync(path.join(os.tmpdir(),'devbox-upload-probe-')), file=path.join(temp,'probe.bin');
+  const payload=Buffer.alloc(bytes,0x5a), digest=createHash('sha256').update(payload).digest('hex');
+  const sample={host:row.host,id,bytes,at:new Date().toISOString()};
+  let failure;
+  try {
+    fs.writeFileSync(file,payload,{flag:'wx',mode:0o600});
+    if(disk) sample.disk=JSON.parse(checked(await ssh(row,'upload-probe',{root,id,mode:'disk',bytes},{state,timeout:30000,noRetry:true}),'probe disk write'));
+    const started=performance.now();
+    const result=await ssh(row,'upload-probe',{root,id,mode:'upload',bytes},{state,inputFile:file,timeout,noRetry:true});
+    const wallSec=(performance.now()-started)/1000;
+    sample.upload=result.code ? {bytes:result.stdinBytes || 0,exit:result.code} : JSON.parse(checked(result,'probe upload'));
+    Object.assign(sample.upload,{wallSec,MBps:(result.code ? result.stdinBytes || 0 : bytes)/1e6/Math.max(wallSec,0.001)});
+    checked(result,'probe upload');
+    if(sample.upload.bytes!==bytes || sample.upload.sha256!==digest) throw Error('probe byte/hash mismatch');
+    if(disk) sample.disk.MBps=bytes/1e6/sample.disk.seconds;
+    sample.exit=0;
+  } catch(error) {failure=error;sample.exit=error.code || state.cancel || 1;sample.error=error.message;}
+  finally {
+    try {sample.cleanup=JSON.parse(checked(await ssh(row,'upload-probe',{root,id,mode:'cleanup'},{state,cancellable:false,timeout:15000,noRetry:true}),'probe cleanup'));}
+    catch(error) {sample.cleanup={clean:false,error:error.message};failure ||= error;sample.exit ||= 1;}
+    fs.rmSync(temp,{recursive:true});
+    sample.finishedAt=new Date().toISOString();
+    if(sample.upload || failure && !/permission denied|gssapi|authentication failed/i.test(failure.message))
+      await mergeState(path.join(cacheDir(),'devbox-upload-rates.json'),row.host,{at:Date.now()/1000,MBps:Math.max(0.001,sample.upload?.MBps || 0),bytes:sample.upload?.bytes || 0,seconds:sample.upload?.wallSec || 0});
+  }
+  if(failure) {failure.probeReceipt=sample;throw failure;}
+  return sample;
+}
+
+async function probeUpload(args) {
+  const opts = {};
+  for(let i=0;i<args.length;i+=2) {
+    if(!['--host','--out','--reason','--mib'].includes(args[i]) || !args[i+1] || Object.hasOwn(opts,args[i].slice(2))) throw Error('usage: probe-upload --host IP --out DIR --reason TEXT [--mib 16..64]');
+    opts[args[i].slice(2)]=args[i+1];
+  }
+  if(!opts.host || !opts.out || !opts.reason) throw Error('probe-upload requires host, out and reason');
+  const scope=prepareRunOutput(opts.out,{prefix:'upload-probe-'}), state=cancellationState();
+  const mib=Number(opts.mib || 16);
+  if(!Number.isInteger(mib) || mib<16 || mib>64) throw Error('probe size must be 16..64 MiB');
+  const by=`upload-probe-${process.pid}`, bytes=mib*1024*1024;
+  const receipt={host:opts.host,bytes,at:new Date().toISOString(),reason:opts.reason};
+  let row, root;
+  const stop=()=>state.stop(143), parent=process.ppid;
+  process.on('SIGTERM',stop); process.on('SIGINT',stop);
+  const watch=setInterval(()=>{try{process.kill(parent,0);}catch{stop();}},1000);
+  try {
+    const rows=readRegistry(sharedDir(),'devbox-cn-light');
+    if(!rows.some(r=>r.host===opts.host)) throw Error('probe host has no registered light capacity');
+    const excluded=[...new Set(rows.map(r=>r.host))].filter(host=>host!==opts.host);
+    const acquired=await executeRes(['wait-pool','devbox-cn-light','--by',by,'--project','project-orchestrator','--task','R-devbox-seed-timeout','--for',opts.reason,'--pid',String(process.pid),
+      '--cores','1','--mem-gib','1','--disk-gib','0.125','--timeout','2',...(excluded.length?['--hard-exclude-host',excluded.join(','),'--exclude-reason',opts.reason]:[])],{state,timeout:125000});
+    checked(acquired,'probe admission');
+    const slot=/^slot=(\S+)$/m.exec(acquired.stdout)?.[1];
+    row=readRegistry(sharedDir(),'devbox-cn-light').find(r=>r.slot===slot);
+    if(!row || row.host!==opts.host || readHold(row)?.fields.by!==by) throw Error('probe lease ownership mismatch');
+    receipt.slot=slot; root=await hostRoot(row,state);
+    receipt.metrics=JSON.parse(checked(await ssh(row,'metrics',{root},{state,timeout:15000}),'probe metrics'));
+    Object.assign(receipt,await measureUpload(row,root,state,{bytes,disk:true,timeout:180000}));
+    receipt.exit=0;
+  } catch(error) {Object.assign(receipt,error.probeReceipt || {});receipt.exit=state.cancel || error.code || 1; receipt.error=error.message; }
+  finally {
+    clearInterval(watch); process.removeListener('SIGTERM',stop);process.removeListener('SIGINT',stop);
+    await closeControlConnections(state);
+    for(const candidate of readRegistry(sharedDir(),'devbox-cn-light')) {
+      const hold=readHold(candidate);
+      if(hold?.fields.by===by && hold.fields.pid===String(process.pid)) {
+        const returned=await executeRes(['return',candidate.slot,'--by',by],{state,cancellable:false,timeout:30000});
+        if(returned.code) {receipt.returnError=returned.stderr;receipt.exit ||= 1;}
+        else receipt.returned=true;
+      }
+    }
+    writeJSON(path.join(scope.directory,'probe.json'),receipt);
+  }
+  console.log(JSON.stringify(receipt));return receipt.exit;
+}
+
 async function main(args) {
+  if(args[0]==='probe-upload') return probeUpload(args.slice(1));
   if (args[0] === 'check-cleanup-pending') {
     if (args.length!==3 || args[1]!=='--slot') throw Error('check-cleanup-pending --slot ID');
     return checkCleanupPending(args[2]);

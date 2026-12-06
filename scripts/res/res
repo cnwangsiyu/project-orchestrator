@@ -3266,6 +3266,7 @@ try:
             if (type(value.get('warm', False)) is not bool
                     or value.get('warm') and (not number(value.get('coldRebuildSec')) or value['coldRebuildSec'] < value['rebuildSec'])):
                 raise ValueError('invalid warm workspace placement score')
+            if type(value.get('cachedSeed',False)) is not bool: raise ValueError('invalid cached seed placement score')
             if 'holderDurationSec' in value and (not number(value['holderDurationSec']) or value['holderDurationSec'] <= 0):
                 raise ValueError('invalid input placement holder estimate')
     if input_placement:
@@ -4044,9 +4045,9 @@ try:
             allowed = value['eligible'] and eligible(id) and not quarantined(id, state) and not hard
             table.append(dict(slot=id, host=box, waitSec=round(wait_seconds,3), rebuildSec=value['rebuildSec'],
                               totalSec=round(wait_seconds+value['rebuildSec'],3), eligible=allowed,
-                              hardReasons=hard, gate=reason, ready=ready, warm=warm_input, queuedAhead=len(queued)))
+                              hardReasons=hard, gate=reason, ready=ready, warm=warm_input, cachedSeed=value.get('cachedSeed',False), queuedAhead=len(queued)))
         options = [row for row in table if row['eligible'] and not (row['warm'] and row['queuedAhead'])]
-        if workspace_warmth:
+        if workspace_warmth and not any(row['cachedSeed'] for row in options):
             ready_hosts = {row['host'] for row in options if row['ready']}
             warm_hosts = {row['host'] for row in table if row['eligible'] and row['warm']}
             if ready_hosts:
@@ -4055,7 +4056,7 @@ try:
         choice = min(options, key=lambda row: (row['totalSec'], rank(row['slot'])), default=None)
         chosen = choice['slot'] if choice else ''
         own['input_allowed_slots'] = chosen
-        own['warm_wait_slot'] = chosen if choice and choice['warm'] and not choice['ready'] else ''
+        own['warm_wait_slot'] = chosen if choice and (choice['warm'] or choice['cachedSeed']) and not choice['ready'] else ''
         refresh_waiter()
         return chosen, table
     def claim_batch():

@@ -15,31 +15,46 @@ export function duration(value) {
 }
 export function parseInput(value) {
   if (typeof value === 'string') {
-    const fields=value.split(/,(?=[a-z]+=)/).map(field=>field.slice(0,field.indexOf('=')));
+    const fields=value.split(/,(?=[a-zA-Z]+=)/).map(field=>field.slice(0,field.indexOf('=')));
     if(new Set(fields).size!==fields.length) throw Error('duplicate input field');
   }
-  const raw = typeof value === 'string' ? Object.fromEntries(value.split(/,(?=[a-z]+=)/).map(field => {
+  const raw = typeof value === 'string' ? Object.fromEntries(value.split(/,(?=[a-zA-Z]+=)/).map(field => {
     const at = field.indexOf('='); if (at < 1) throw Error('input needs key=value fields');
     return [field.slice(0, at), field.slice(at + 1)];
   })) : value;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['name','hash','rebuildable','cost','size','seed','path'].includes(key))) throw Error('invalid input manifest');
-  const { name, hash, seed, path: inputPath } = raw;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['name','hash','archiveHash','rebuildable','cost','size','seed','path'].includes(key))) throw Error('invalid input manifest');
+  const { name, hash, archiveHash, seed, path: inputPath } = raw;
   if (!identifier.test(name || '') || name.startsWith('warm.')) throw Error('invalid input name');
   if (!digest.test(hash || '')) throw Error('input hash needs sha256 or none');
+  if (archiveHash !== undefined && (!/^[a-f0-9]{64}$/.test(archiveHash) || hash==='none' || inputPath !== undefined)) throw Error('archiveHash requires SHA-256 and the runner cache path');
   if (!['yes','no',true,false].includes(raw.rebuildable)) throw Error('input rebuildable needs yes or no');
   const rebuildable = raw.rebuildable === 'yes' || raw.rebuildable === true;
   const costSec = duration(raw.cost), sizeGiB = Number(raw.size);
   if (!Number.isFinite(sizeGiB) || sizeGiB < 0 || sizeGiB > 65536) throw Error('input size needs non-negative GiB');
   if (seed !== undefined && (typeof seed !== 'string' || !seed.trim() || !rebuildable || hash === 'none' || sizeGiB <= 0)) throw Error('seeding requires rebuildable input and sha256');
   if (inputPath !== undefined && (typeof inputPath !== 'string' || !inputPath.startsWith('/') || inputPath.includes('\0') || inputPath.split('/').includes('..'))) throw Error('input path needs an absolute remote path');
-  return { name, hash, rebuildable, costSec, sizeGiB, ...(seed ? { seed } : {}), ...(inputPath ? { path: inputPath } : {}) };
+  return { name, hash, rebuildable, costSec, sizeGiB, ...(archiveHash ? { archiveHash } : {}), ...(seed ? { seed } : {}), ...(inputPath ? { path: inputPath } : {}) };
 }
 export function manifest(values) {
   const inputs = values.map(parseInput);
   if (new Set(inputs.map(input => input.name)).size !== inputs.length) throw Error('duplicate input name');
   return inputs;
 }
-export const inputKey = input => `${input.name}+${input.hash}`;
+export const inputKey = input => `${input.name}+${input.hash}${input.archiveHash && input.archiveHash!==input.hash ? '+'+input.archiveHash : ''}`;
+export function uniqueInputs(inputs) {
+  const values=new Map();
+  for(const input of inputs) {
+    const key=input.archiveHash || inputKey(input), previous=values.get(key);
+    values.set(key,previous ? {...previous,archiveBytes:Math.max(previous.archiveBytes || 0,input.archiveBytes || 0),
+      costSec:Math.max(previous.costSec,input.costSec),sizeGiB:Math.max(previous.sizeGiB,input.sizeGiB)} : input);
+  }
+  return [...values.values()];
+}
+export function uploadSeconds(input, rate, now=Date.now()/1000) {
+  if (!input.archiveBytes || !Number.isFinite(rate?.MBps) || rate.MBps<=0 || !Number.isFinite(rate.at) || now<rate.at || now-rate.at>900) return null;
+  // Include connection, hashing and ordinary rate variation in the estimate.
+  return input.archiveBytes/(rate.MBps*1e6)*1.25+15;
+}
 export const indexFile = (root, host) => path.join(root, 'devbox-inputs', `${host}.json`);
 export function readIndex(root, host) {
   try {
@@ -85,7 +100,7 @@ export function warmCost(history, declared) {
 export function warmInput(project, repoId, affinity, costSec) {
   return { name: 'warm.' + createHash('sha256').update(JSON.stringify([project, repoId, affinity])).digest('hex'), hash: 'none', rebuildable: true, costSec, sizeGiB: 0, warm: true };
 }
-export function placement(rows, inputs, indices, history = {}, { now = Date.now()/1000, ttlSec = 300, maxWaitSec = 2700, holds = {}, durations = {} } = {}) {
+export function placement(rows, inputs, indices, history = {}, { now = Date.now()/1000, ttlSec = 300, maxWaitSec = 2700, holds = {}, durations = {}, uploadRates = {}, deadlineSec = Infinity } = {}) {
   return rows.map(row => {
     const missing = inputs.filter(input => {
       const entry = indices[row.host]?.inputs?.[inputKey(input) + (input.warm ? '+' + row.slot : '')];
@@ -97,9 +112,12 @@ export function placement(rows, inputs, indices, history = {}, { now = Date.now(
       .find(value => Number.isFinite(value) && value > 0);
     const elapsed = Math.max(0, now - Number(hold?.start || now));
     const waitSec = hold ? Math.min(maxWaitSec, measured > elapsed ? measured - elapsed : measured || 300) : 0;
-    const rebuildSec = missing.reduce((sum,input) => sum+observedCost(input,history),0);
+    const rebuildSec = uniqueInputs(missing).reduce((sum,input) => sum+Math.max(observedCost(input,history),uploadSeconds(input,uploadRates[row.host],now) || 0),0);
+    const transferSec = uniqueInputs(missing).reduce((sum,input)=>sum+(uploadSeconds(input,uploadRates[row.host],now) || 0),0);
+    if(transferSec>0 && waitSec+rebuildSec>=deadlineSec) hardReasons.push(`seed upload estimate ${Math.ceil(waitSec+rebuildSec)}s exceeds remaining input budget ${Math.floor(deadlineSec)}s`);
     const warm = inputs.find(input => input.warm && !missing.includes(input));
     return { slot: row.slot, host: row.host, waitSec, rebuildSec, totalSec: waitSec+rebuildSec, eligible: !hardReasons.length, hardReasons, missing: missing.map(input => input.name),
+      cachedSeed: inputs.some(input=>input.archiveHash && !missing.includes(input)), transferSec,
       ...(hold && measured > 0 ? {holderStart: String(hold.start), holderDurationSec: measured} : {}),
       ...(warm ? {warm: true, coldRebuildSec: rebuildSec+observedCost(warm,history)} : {}) };
   });
@@ -159,7 +177,8 @@ for item in d['inputs']:
         valid=(metadata.get('affinity')==d['affinity'] or item.get('legacyAffinityAt') and metadata.get('lastUsed',1e30)<=item['legacyAffinityAt']+1 and
                (not metadata.get('affinity') or d.get('legacyAffinity') and metadata.get('affinity')==d['legacyAffinity']))
     elif valid and item['hash']!='none':
-        actual,size=fingerprint(target); valid=actual==item['hash']
+        actual,size=fingerprint(target); valid=actual==item.get('archiveHash',item['hash'])
+        if item.get('archiveHash'): valid=valid and target.is_file()
     elif valid:
         size=sum(f.stat().st_size for f in target.rglob('*') if f.is_file()) if target.is_dir() else target.stat().st_size
     if valid and not item.get('warm') and item['sizeGiB']>0:
@@ -185,7 +204,7 @@ class SeedReader:
         report_seed()
         return chunk
 report_seed(True)
-root=pathlib.Path(d['root']); target=pathlib.Path(d['path'])
+root=pathlib.Path(d['root']); target=safe(d['path'])
 if not target.is_relative_to(root/'inputs') or target.is_symlink(): raise RuntimeError('seed destination outside input store')
 target.parent.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(dir=target.parent) as staging:
@@ -202,18 +221,21 @@ with tempfile.TemporaryDirectory(dir=target.parent) as staging:
     started=time.monotonic()
     actual,size=fingerprint(staging/'content')
     seed_progress['verifySec']+=time.monotonic()-started
-    if actual!=d['hash'] or size>d['sizeGiB']*1073741824: raise RuntimeError('seed hash/size mismatch')
+    if actual!=d.get('archiveHash',d['hash']) or size>d['sizeGiB']*1073741824: raise RuntimeError('seed hash/size mismatch')
     seed_progress['phase']='publish'; report_seed(True)
     started=time.monotonic()
     # BC-148: another shard may have seeded the same input meanwhile; an identical target is success.
     if target.exists():
         existing,_=fingerprint(target)
-        if existing!=d['hash']: raise RuntimeError('seed target exists with different content; use a new hash')
+        if existing!=d.get('archiveHash',d['hash']):
+            if not d.get('archiveHash') or not target.is_file(): raise RuntimeError('seed target exists with different content; use a new hash')
+            # This is the runner-owned immutable file cache; replace a corrupt entry atomically.
+            (staging/'content').replace(target)
     else:
         try: (staging/'content').rename(target)
         except OSError:
             existing,_=fingerprint(target)
-            if existing!=d['hash']: raise
+            if existing!=d.get('archiveHash',d['hash']): raise
     seed_progress['publishSec']+=time.monotonic()-started
     seed_progress['phase']='complete'; report_seed(True)
 `;

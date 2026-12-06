@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { remoteScripts } from '../devbox-run.mjs';
-import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress } from '../lib/devbox-inputs.mjs';
+import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
   const progress={phase:'verify',bytesReceived:10240,readSec:0.1,extractSec:0.2,verifySec:0,publishSec:0};
@@ -15,6 +15,20 @@ try {
     'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,readSec:-1}), 'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,bytesReceived:null})])
     assert.equal(seedProgress(value),null,'invalid seed telemetry is ignored');
   const hash = 'a'.repeat(64);
+  const archive=manifest([`name=gate,hash=${'b'.repeat(64)},archiveHash=${hash},rebuildable=yes,cost=60s,size=2,seed=archive.tar`])[0];
+  assert.equal(archive.archiveHash,hash);assert.ok(inputKey(archive).endsWith('+'+hash));
+  assert.equal(uniqueInputs([archive,{...archive,name:'other',hash:'c'.repeat(64)}]).length,1);
+  for(const value of ['none','bad']) assert.throws(()=>manifest([`name=x,hash=${hash},archiveHash=${value},rebuildable=yes,cost=1s,size=1`]));
+  assert.throws(()=>manifest([`name=x,hash=none,archiveHash=${hash},rebuildable=yes,cost=1s,size=1`]));
+  const coldArchive={...archive,archiveBytes:1000*1e6};
+  const rateOptions={now:1001,uploadRates:{one:{at:1000,MBps:0.4},two:{at:1000,MBps:10}},deadlineSec:500};
+  const transferRows=[{slot:'slow',host:'one'},{slot:'fast',host:'two'}];
+  const transferPlan=placement(transferRows,[coldArchive],{}, {},rateOptions);
+  assert.equal(transferPlan[0].eligible,false);assert.match(transferPlan[0].hardReasons[0],/exceeds remaining/);
+  assert.equal(transferPlan[1].eligible,true);assert.equal(transferPlan[1].transferSec,140);
+  const cached=placement(transferRows,[coldArchive],{one:{inputs:{[inputKey(coldArchive)]:{verifiedAt:1000}}}}, {},rateOptions);
+  assert.equal(cached[0].eligible,true);assert.equal(cached[0].rebuildSec,0);assert.equal(cached[0].cachedSeed,true);
+  assert.equal(uploadSeconds(coldArchive,{at:1,MBps:10},1001),null,'stale rates must be remeasured');
   const [input] = manifest([`name=sdk,hash=${hash},rebuildable=yes,cost=27m,size=20`]);
   assert.throws(()=>manifest([`name=sdk,name=other,hash=${hash},rebuildable=yes,cost=1s,size=1`]));
   assert.equal(input.costSec,1620); assert.equal(duration('43s'),43);

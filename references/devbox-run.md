@@ -1278,6 +1278,47 @@ node scripts/devbox-run.mjs input-hash ./assets.tar
 
 The command prints JSON containing `hash` (SHA-256), `bytes` and `kind` (`file` or `directory`), using the same fingerprint function as seed verification. A directory hashes sorted relative UTF-8 file names, lengths and contents; a file hashes its bytes. Only public task inputs consisting of regular files/directories are accepted.
 
+File seeds are stored once per host at `inputs/.archive-cache/<archive-byte-SHA256>`.
+The runner hashes the actual input bytes and checks remote presence/content
+before uploading. Input names, run IDs, commands and gate identities do not
+change this physical cache key. Directory inputs retain their tree fingerprint
+and named storage. A corrupt file-cache entry is replaced atomically with a
+verified staged file. Workers on the same mini serialize uploads by host/archive
+using the existing PID-owned state lock, and recheck the hash after waiting.
+An already completed input survives slot reuse and is shared by later gates.
+
+The simplest stable-archive declaration uses `hash=<archive-byte-sha>` for every
+gate, with gate-specific helper inputs sent separately. If a caller needs a
+distinct probe identity in `hash`, it can declare
+`name=package,hash=<probe-sha>,archiveHash=<archive-byte-sha>,rebuildable=yes,cost=60s,size=2,seed=./stable-source.tar`.
+The runner verifies file bytes against `archiveHash`; the logical input-index
+key retains both identities. Declaring `archiveHash` does not convert a changing
+probe archive into a stable source archive: the producer must supply the stable
+source-only archive bytes and send varying probe helpers/manifests separately.
+Use the checksum of the bytes actually supplied, including any stable export
+step; a source-package provenance checksum is not interchangeable with the
+checksum of a different prepared archive. Normal transfer gates still apply.
+
+Placement uses verified cached inputs and estimated transfer time to minimize
+completion time, including waits for busy cached hosts. Fresh upload samples are
+stored in `devbox-upload-rates.json` for this mini/host pair. Cold upload estimates
+include 25% rate margin and 15 seconds of setup, with declared rebuild cost as a
+floor. A host whose estimate exceeds the remaining queue/input budget is refused
+before the archive upload; the runner can wait for a suitable faster/cached host.
+For a cache miss of at least 32 MiB without a sample from the last 15 minutes,
+the admitted runner first measures a 16 MiB upload, bounded by 45 seconds and the
+remaining input budget. Its scratch data is cleaned before proceeding. Probe
+progress and host reselection never renew the overall queue/input deadline.
+
+To inspect a link and local disk explicitly, use
+`node scripts/devbox-run.mjs probe-upload --host <registered-host> --out <new-task-directory> --reason '<why this host>' [--mib 16..64]`.
+This claims registered light capacity, measures disk write/fsync and upload
+throughput with the seed SSH profile, verifies bytes/hash, then removes only its
+UUID-owned scratch directory with a guarded `${probe_dir:?}` deletion and returns
+its lease. `probe.json` records measurements, completion time, cleanup and return.
+No registry/config override is needed. Large transfers can still vary from a
+small-file sample; the next actual seed transfer refreshes the measured rate.
+
 For an archive, declare the archive **file**, using the SHA-256 of its bytes, with no `path` field. For example, supply `--input name=assets,hash=<sha256>,rebuildable=yes,cost=30s,size=1,seed=./assets.tar`. The runner's `DEVBOX_INPUTS_FILE` is a JSON map from input names to remote paths. Read `assets` from that map and extract the archive inside the task:
 
 ```sh
