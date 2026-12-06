@@ -2319,7 +2319,7 @@ async function scenarios() {
   if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
   if (!only) { await budgetScenarios(); await stopShardScenarios(); await cleanupPendingScenarios(); }
   if (!only) await overheadScenarios();
-  const perf = { 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
+  const perf = { 'seed-allows':seedAllowanceScenarios, 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
   const baseline = ['baseline-core', 'baseline-config', 'baseline-warm', 'baseline-placement', 'baseline-artifacts', 'baseline-cleanup', 'baseline-gc', 'baseline-ssh'];
   if (only && !['baseline', 'bundle', 'ownership', ...baseline, ...Object.keys(perf)].includes(only)) throw Error('unknown devbox fixture case');
   for (const [name, scenario] of Object.entries(perf)) if (!only || only === name) await scenario();
@@ -2719,6 +2719,57 @@ async function repositoryIdentityMismatchScenario() {
   ok(await run(f, ['--ref', 'HEAD']));
   returned(f);
   console.log('PASS repo identity mismatch reports the allow entry and the normalized origin');
+}
+
+async function seedAllowanceScenarios() {
+  const marker='fixtureValue123456789', key='ACCESS_KEY', otherKey='API_KEY';
+  const make=()=>{
+    const f=fixture();f.env.RES_COMMAND=fileURLToPath(new URL('../res/res',import.meta.url));
+    const layout=path.join(f.dir,'runner'),scripts=path.join(layout,'scripts'),lib=path.join(scripts,'lib');
+    fs.mkdirSync(lib,{recursive:true});f.runner=path.join(scripts,'devbox-run.mjs');fs.copyFileSync(script,f.runner);
+    fs.symlinkSync(path.join(path.dirname(script),'res'),path.join(scripts,'res'),'dir');
+    for(const name of fs.readdirSync(path.join(path.dirname(script),'lib'))){
+      const from=path.join(path.dirname(script),'lib',name),to=path.join(lib,name);
+      if(name==='devbox-transfer-check.mjs')fs.copyFileSync(from,to);else fs.symlinkSync(from,to);
+    }
+    const refs=path.join(layout,'references');fs.mkdirSync(refs);
+    f.seedDoc=path.join(refs,'devbox-run.md');
+    f.writeAllows=entries=>fs.writeFileSync(f.seedDoc,['<!-- devbox-seed-allow -->','```json',JSON.stringify(entries),'```','<!-- /devbox-seed-allow -->'].join('\n'));
+    return f;
+  };
+  const f=make(),file=path.join(f.dir,'fixture.properties');fs.writeFileSync(file,key+'='+marker+'\n');
+  const firstHash=await fingerprint(file),entry={seedSha256:firstHash.hash,path:path.basename(file),key,count:1,reason:'Reviewed synthetic fixture'};
+  const input=async seed=>`name=fixture,hash=${(await fingerprint(seed)).hash},rebuildable=yes,cost=1s,size=0.01,seed=${seed}`;
+  f.writeAllows([entry]);const exact=await run(f,['--input',await input(file)],'true');ok(exact);returned(f);
+  assert.equal(exact.summary.shards[0].attempts[0].seeds.length,1,'exact review applies to both seed checks');
+  const refuse=async(name,entries,text)=>{
+    const f=make(),file=path.join(f.dir,'fixture.properties');fs.writeFileSync(file,text);const actual=await fingerprint(file);
+    f.writeAllows(entries(actual));const result=await run(f,['--input',await input(file)],'true');
+    assert.equal(result.code,1,name);assert.match(result.stderr,/seed contents/);assert.ok(!result.stderr.includes(marker));
+    assert.deepEqual(f.events(),[],name+' is refused before remote operations');returned(f);
+  };
+  await refuse('changed seed bytes',()=>[entry],key+'='+marker+'\n# changed\n');
+  await refuse('extra observed count',actual=>[{...entry,seedSha256:actual.hash}],key+'='+marker+'\n'+key+'='+marker+'\n');
+  await refuse('different detector key',actual=>[{...entry,seedSha256:actual.hash}],otherKey+'='+marker+'\n');
+  await refuse('different key casing',actual=>[{...entry,seedSha256:actual.hash,key:key.toLowerCase()}],key+'='+marker+'\n');
+  await refuse('different relative path',actual=>[{...entry,seedSha256:actual.hash,path:'other.properties'}],key+'='+marker+'\n');
+  const wrongDigest=make(),wrongFile=path.join(wrongDigest.dir,'fixture.properties');fs.writeFileSync(wrongFile,key+'='+marker+'\n');wrongDigest.writeAllows([]);
+  const wrong=await run(wrongDigest,['--input',`name=fixture,hash=${'0'.repeat(64)},rebuildable=yes,cost=1s,size=0.01,seed=${wrongFile}`],'true');
+  assert.equal(wrong.code,1);assert.match(wrong.stderr,/seed contents/);assert.deepEqual(wrongDigest.events(),[],'existing contents-first refusal survives a mismatched caller digest');
+
+
+  const directory=make(),seedDir=path.join(directory.dir,'tree'),relative='assets/fixture.properties';fs.mkdirSync(path.join(seedDir,'assets'),{recursive:true});
+  fs.writeFileSync(path.join(seedDir,'.gitignore'),'assets/\n');fs.writeFileSync(path.join(seedDir,relative),key+'='+marker+'\n');
+  const treeHash=await fingerprint(seedDir),treeEntry={...entry,seedSha256:treeHash.hash,path:relative};directory.writeAllows([treeEntry]);
+  const tree=await run(directory,['--input',await input(seedDir)],'true');ok(tree);returned(directory);
+  fs.writeFileSync(path.join(seedDir,'other.txt'),'changed tree bytes');
+  const changed=await run(directory,['--input',await input(seedDir)],'true');assert.equal(changed.code,1);assert.match(changed.stderr,/seed contents/);returned(directory);
+  // The secondary Git scan receives the same scoped review, even for an ignored file.
+  // An unsupported parser remains a refusal, independent of normal finding allows.
+  const malformed=make(),bad=path.join(malformed.dir,'bad.plist');fs.writeFileSync(bad,'bplist00fixture');
+  const badHash=await fingerprint(bad);malformed.writeAllows([{...entry,seedSha256:badHash.hash,path:path.basename(bad)}]);
+  const rejected=await run(malformed,['--input',await input(bad)],'true');assert.equal(rejected.code,1);assert.match(rejected.stderr,/binary plist seed/);assert.deepEqual(malformed.events(),[]);
+  console.log('PASS exact seed review, changed bytes, count/key/path bounds, canonical tree pin, ignored file coverage and parser refusal');
 }
 
 async function shallowSnapshotScenarios() {

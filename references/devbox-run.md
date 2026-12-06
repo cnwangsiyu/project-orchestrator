@@ -633,6 +633,31 @@ elsewhere.
 ```
 <!-- /devbox-nonsecret-allow -->
 
+Reviewed non-secret seed exceptions use a separate list below; repository allow entries retain their
+existing scope and behavior. Each entry pins the SHA-256 returned by `input-hash`
+for the exact seed file bytes or canonical seed tree, the exact relative file
+path and detector key, a positive maximum occurrence count, and the review reason.
+For one file, `path` is its basename. For a directory, it is the POSIX relative
+path within that directory. Matching is exact and case-sensitive; the observed
+count must not exceed `count`. Changing any seed bytes invalidates the review,
+including a change in another file of the same tree. Private-path, symlink,
+parser and binary-plist refusals remain in force.
+
+Both the staged-contents scan and the Git snapshot scan apply these entries.
+The snapshot scan validates the staged digest and clean content-only snapshot;
+seed files ignored by a seed's own `.gitignore` still enter the snapshot. The
+runner hashes and scans its staged copy, which is also the upload source.
+Seed review entries must be added by the rules owner after review; the list is
+empty by default. The entry shape is
+`{ seedSha256: <64 lowercase hex>, path: <relative file>, key: <detector key>, count: <positive integer>, reason: <review proof> }`.
+
+<!-- devbox-seed-allow -->
+```json
+[]
+```
+<!-- /devbox-seed-allow -->
+
+
 Runner output additionally masks these credential assignment families,
 multiline PEM private-key output and AKIA-style keys before streaming or
 writing shard logs. Commands must still never deliberately emit credentials;

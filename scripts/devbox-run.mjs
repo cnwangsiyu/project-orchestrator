@@ -13,7 +13,7 @@ import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress, uniqueInputs, uploadSeconds } from './lib/devbox-inputs.mjs';
-import { transferFindings } from './lib/devbox-transfer-check.mjs';
+import { transferFindings, seedAllowEntries, seedFindingAllowed } from './lib/devbox-transfer-check.mjs';
 import { fileDigest, artifactName, readArtifactManifest, retainedArtifactPython, artifactRangePython, readArchive, artifactTimeoutMs } from './lib/devbox-artifacts.mjs';
 import { sharedHostSamples } from './lib/shared-host-samples.mjs';
 import { controlOptions, muxFailure, muxRetrySafe } from './lib/devbox-ssh.mjs';
@@ -1757,6 +1757,7 @@ async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
   const args = [transferChecker, '--repo', snapshot.sourceRepo, '--commit', snapshot.commit, '--mode', snapshot.mode,
     '--repo-id', snapshot.scanId, '--scope', scope, '--cache-dir', cacheDir(), ...bases.flatMap(oid => ['--base', oid])];
   if (snapshot.mini2Source) args.push('--mini2-source');
+  if (snapshot.seed) args.push('--seed-sha256',snapshot.seed.sha256,...(snapshot.seed.name ? ['--seed-name',snapshot.seed.name] : []));
   const admission = await execute(process.execPath, args, { state, timeout: 300000, env });
   if (!admission.code) return;
   const progress = admission.stderr.match(/scanProgress phase=\S+ blobsDiscovered=\d+ blobsProcessed=\d+ cacheHits=\d+/g)?.at(-1);
@@ -2310,27 +2311,28 @@ async function prepareSeeds(opts, temp, state) {
       else files.push(file);
     };
     inspect(local);
-    const seedFindings = [];
+    const seedRepo=path.join(temp,`seed-${input.name}`); fs.mkdirSync(seedRepo);
+    const content=path.join(seedRepo,'content'); fs.cpSync(local,content,{recursive:true});
+    files.length=0; inspect(content);
+    const actual=await fingerprint(content), seedAllow=seedAllowEntries(), seedFindings=[];
     for (const file of files) {
       const bytes = fs.readFileSync(file);
       if (bytes.subarray(0,6).toString() === 'bplist') throw Error('binary plist seed needs a source-only export');
       if (bytes.includes(0)) continue;
       // Name the file (relative to the seed) and the matched key so callers can tell a real secret from a false positive; never the value.
-      for (const hit of transferFindings(bytes.toString('utf8'), { dsl: /\.(?:gradle|kts|js|mjs|ts)$/.test(file) }))
-        seedFindings.push(`${JSON.stringify(isFile ? path.basename(file) : path.relative(local, file))} key=${hit.key} count=${hit.count}`);
+      const relative=isFile ? path.basename(local) : path.relative(content,file).split(path.sep).join('/');
+      for (const hit of transferFindings(bytes.toString('utf8'), { dsl: /\.(?:gradle|kts|js|mjs|ts)$/.test(relative) }))
+        if (!seedFindingAllowed(seedAllow,actual.hash,relative,hit)) seedFindings.push(`${JSON.stringify(relative)} key=${hit.key} count=${hit.count}`);
     }
     if (seedFindings.length) throw Error(`pre-transfer credential gate refused seed contents for ${input.name}: `
       + seedFindings.slice(0, 20).join('; ') + (seedFindings.length > 20 ? `; +${seedFindings.length - 20} more` : '')
       + '. Blank those fields in the seed, or add a repo-level allow entry in references/devbox-run.md for proven non-secrets.');
-    const seedRepo = path.join(temp, `seed-${input.name}`); fs.mkdirSync(seedRepo);
-    fs.cpSync(local,path.join(seedRepo,'content'),{recursive:true});
+    if (actual.hash !== (input.archiveHash || input.hash) || input.sizeGiB > 0 && actual.bytes > input.sizeGiB * GiB) throw Error(`seed hash/size mismatch for ${input.name}`);
     const git = async args => checked(await execute('git', ['-C',seedRepo,...args],{state}), 'seed snapshot');
-    await git(['init','-q']); await git(['add','--','content']);
+    await git(['init','-q']); await git(['add','-f','--','content']);
     await git(['-c','user.name=Devbox input','-c','user.email=devbox@example.invalid','commit','-qm','Input seed']);
     const commit = (await git(['rev-parse','HEAD'])).trim();
-    await scanTransfer({sourceRepo:seedRepo,commit,mode:'HEAD',scanId:'id-'+createHash('sha256').update('seed:'+input.hash).digest('hex')},'all',[],state);
-    const actual = await fingerprint(path.join(seedRepo,'content'));
-    if (actual.hash !== (input.archiveHash || input.hash) || input.sizeGiB > 0 && actual.bytes > input.sizeGiB * GiB) throw Error(`seed hash/size mismatch for ${input.name}`);
+    await scanTransfer({sourceRepo:seedRepo,commit,mode:'HEAD',scanId:'id-'+createHash('sha256').update('seed:'+actual.hash).digest('hex'),seed:{sha256:actual.hash,...(isFile ? {name:path.basename(local)} : {})}},'all',[],state);
     if(isFile) {input.archiveHash ||= actual.hash; input.archiveBytes=actual.bytes;}
     input.seedFile = path.join(temp, `seed-${input.name}.tar`);
     checked(await execute('tar',['-cf',input.seedFile,'-C',seedRepo,'content'],{state,env:{...process.env,COPYFILE_DISABLE:'1'}}), 'seed archive');

@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { fingerprint } from './devbox-inputs.mjs';
 import { passwordStyleFindings } from './nightly-audit.mjs';
 
 const scannerVersion = '2026-11-18.1';
@@ -172,6 +174,41 @@ function allowEntries() {
   return entries;
 }
 
+export function seedAllowEntries() {
+  const doc=fs.readFileSync(fileURLToPath(new URL('../../references/devbox-run.md',import.meta.url)),'utf8');
+  const section=doc.match(/<!-- devbox-seed-allow -->\s*```json\s*([\s\S]*?)```\s*<!-- \/devbox-seed-allow -->/);
+  if (!section) return [];
+  const entries=JSON.parse(section[1]);
+  if (!Array.isArray(entries) || entries.some(entry=>!entry || typeof entry!=='object' || Array.isArray(entry)
+    || Object.keys(entry).some(name=>!['seedSha256','path','key','count','reason'].includes(name))
+    || typeof entry.seedSha256!=='string' || !/^[a-f0-9]{64}$/.test(entry.seedSha256)
+    || typeof entry.path!=='string' || !entry.path || entry.path.includes(String.fromCharCode(92)) || entry.path.includes(String.fromCharCode(0))
+    || path.posix.isAbsolute(entry.path) || entry.path==='.' || entry.path==='..' || entry.path.startsWith('../') || path.posix.normalize(entry.path)!==entry.path
+    || typeof entry.key!=='string' || !entry.key.trim() || entry.key.includes(String.fromCharCode(0))
+    || !Number.isSafeInteger(entry.count) || entry.count<1 || typeof entry.reason!=='string' || !entry.reason.trim()))
+    throw Error('invalid seed allow entry');
+  return entries;
+}
+
+export function seedFindingAllowed(entries, seedSha256, file, hit) {
+  return entries.some(entry=>entry.seedSha256===seedSha256 && entry.path===file && entry.key===hit.key
+    && Number.isSafeInteger(hit.count) && hit.count>0 && hit.count<=entry.count);
+}
+
+async function verifiedSeedContext(repo,commit,mode,repoId,scope,bases,seed) {
+  if (!seed) return null;
+  if (typeof seed.sha256!=='string' || !/^[a-f0-9]{64}$/.test(seed.sha256) || mode!=='HEAD' || scope!=='all' || bases.length
+    || seed.name!==undefined && (typeof seed.name!=='string' || !seed.name || seed.name==='.' || seed.name==='..' || seed.name.includes('/') || seed.name.includes(String.fromCharCode(92)) || seed.name.includes(String.fromCharCode(0))))
+    throw Error('invalid seed scan context');
+  const git=args=>execFileSync('git',['-C',repo,...args],{stdio:['ignore','pipe','ignore']}).toString();
+  if (git(['rev-parse','HEAD']).trim()!==commit || git(['status','--porcelain','--untracked-files=all']).trim()
+    || git(['ls-tree','--name-only','-z',commit])!=='content'+String.fromCharCode(0)) throw Error('seed scan requires a clean content-only snapshot');
+  const content=path.join(repo,'content'), actual=await fingerprint(content);
+  if (actual.hash!==seed.sha256 || fs.lstatSync(content).isFile()!==(seed.name!==undefined)
+    || repoId!=='id-'+createHash('sha256').update('seed:'+actual.hash).digest('hex')) throw Error('seed scan fingerprint mismatch');
+  return {sha256:actual.hash,name:seed.name,allow:seedAllowEntries()};
+}
+
 function cacheFile(cacheRoot, repoId) {
   if (!cacheRoot) return null;
   if (!/^id-[a-f0-9]{64}$/.test(repoId || '')) throw Error('invalid repository scan identity');
@@ -280,24 +317,27 @@ export function configContentFindings(file, bytes) {
   return configPath(file) ? contentFindings(decodedContent(bytes), file) : [];
 }
 
-export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all', bases = [], cacheRoot, onProgress, mini2Source = false } = {}) {
+export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all', bases = [], cacheRoot, onProgress, mini2Source = false, seed } = {}) {
   if (!['snapshot', 'history', 'all'].includes(scope)) throw Error('invalid scan scope');
   if (bases.some(oid => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid))) throw Error('invalid scan base');
   const git = args => execFileSync('git', ['-C', repo, ...args], { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
-  const allow = allowEntries(), seen = new Set(), findings = [], cleanFile = cacheFile(cacheRoot, repoId), clean = readCleanOids(cleanFile);
+  const seedContext=await verifiedSeedContext(repo,commit,mode,repoId,scope,bases,seed);
+  const seedPath=file=>!seedContext ? file : seedContext.name !== undefined && file==='content' ? seedContext.name : file.startsWith('content/') ? file.slice(8) : file;
+  const allow = seedContext ? [] : allowEntries(), seen = new Set(), findings = [], cleanFile = cacheFile(cacheRoot, repoId), clean = readCleanOids(cleanFile);
   const progress = { phase: 'start', blobsDiscovered: 0, blobsProcessed: 0, cacheHits: 0 };
   const report = phase => { progress.phase = phase; onProgress?.({ ...progress }); };
   const addHits = (hits, file) => {
     for (const hit of hits) {
+      if (seedContext && seedFindingAllowed(seedContext.allow,seedContext.sha256,seedPath(file),hit)) continue;
       const matching = allow.filter(entry => entry.path === file && entry.key.toLowerCase() === hit.key.toLowerCase());
       if (matching.some(entry => entry.repoId === repoId)) continue;
       const allowRepoIds = [...new Set(matching.map(entry => entry.repoId))];
-      findings.push({ path: file, ...hit, ...(allowRepoIds.length ? { allowRepoIds } : {}) });
+      findings.push({ path: seedPath(file), ...hit, ...(allowRepoIds.length ? { allowRepoIds } : {}) });
     }
   };
   const entries = [], snapshotTree = new Map(), snapshotConfigSymlinks = [], historyConfigSymlinks = [], symlinkOids = new Set();
   const blob = (oid, file, type, symlinkBucket) => {
-    if (!configPath(file)) return;
+    if (!configPath(seedPath(file))) return;
     if (type === '120000') {
       if (!mini2Source && symlinkBucket) { symlinkBucket.push({ oid, file }); symlinkOids.add(oid); }
       return;
@@ -368,7 +408,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
     if (symlinkOids.has(oid)) symlinkTargets.set(oid, bytes.toString('utf8'));
     if (!dirtyOids.has(oid)) return;
     const content = decodedContent(bytes), files = byOid.get(oid);
-    for (const file of files) addHits(contentFindings(content, file), file);
+    for (const file of files) addHits(contentFindings(content, seedPath(file)), file);
     // Cache only when every supported interpretation is clean. The finding
     // reported for this run remains path-specific, preserving existing DSL
     // reference handling while keeping the OID verdict path-independent.
@@ -438,7 +478,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   }
   await readBatch(repo, [...linkedFiles.keys()], (oid, bytes) => {
     const content = decodedContent(bytes);
-    for (const file of linkedFiles.get(oid)) addHits(contentFindings(content, file), file);
+    for (const file of linkedFiles.get(oid)) addHits(contentFindings(content, seedPath(file)), file);
   });
   appendCleanOids(cleanFile, newlyClean);
   if (scope !== 'history' && mode === 'worktree') {
@@ -471,7 +511,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
       if (stat.isFile()) {
         if (fs.realpathSync(location) !== location) { findings.push({ path: file, key: 'SYMLINK_CONFIG', count: 1 }); continue; }
         const content = decodedContent(fs.readFileSync(location));
-        addHits(contentFindings(content, file), file);
+        addHits(contentFindings(content, seedPath(file)), file);
       }
     }
   }
@@ -489,6 +529,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const repo = value('--repo'), commit = value('--commit'), mode = value('--mode'), repoId = value('--repo-id');
     options.scope = value('--scope'); options.cacheRoot = value('--cache-dir');
     options.mini2Source = args.includes('--mini2-source');
+    if (args.includes('--seed-sha256')) options.seed={sha256:value('--seed-sha256'),...(args.includes('--seed-name') ? {name:value('--seed-name')} : {})};
+    else if (args.includes('--seed-name')) throw Error('seed name requires a seed digest');
     for (let i = 0; i < args.length; i++) if (args[i] === '--base') options.bases.push(args[++i]);
     options.onProgress = progress => {
       lastProgress = progress;
