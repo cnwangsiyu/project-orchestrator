@@ -2144,9 +2144,10 @@ export async function makeBundle(snapshot, known, state) {
 }
 
 // Local short critical sections merge shared JSON without losing another shard's host/key.
-async function withStateLock(file, operation, maxAttempts = 1500) {
+export async function withStateLock(file, operation, maxAttempts = 1500, state) {
   const lock = `${file}.lock`, owner = path.join(lock, 'owner');
   for (let attempt = 0; ; attempt++) {
+    if (state?.cancel) throw Object.assign(Error('cancelled while waiting for state lock'), { code: state.cancel });
     try { fs.mkdirSync(lock); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -2163,14 +2164,17 @@ async function withStateLock(file, operation, maxAttempts = 1500) {
     }
   }
   try { fs.writeFileSync(owner, String(process.pid)); } catch { /* best effort */ }
-  try { return await operation(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+  try {
+    if (state?.cancel) throw Object.assign(Error('cancelled while waiting for state lock'), { code: state.cancel });
+    return await operation();
+  } finally { fs.rmSync(lock, { recursive: true, force: true }); }
 }
 
-async function mergeState(file, key, value) {
+async function mergeState(file, key, value, state) {
   return withStateLock(file, () => {
     let data = {}; try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     data[key] = value; writeJSON(file, data);
-  });
+  }, undefined, state);
 }
 
 function dynamicMetricHosts() {
@@ -2226,7 +2230,7 @@ async function refreshHostMetrics(rows, state, { force = false, timeout = 15000 
           sample[name] = Number.isFinite(reading) && reading >= 0 && reading <= 100 ? reading : null;
         }
         if (valid(sample)) writeJSON(file, sample);
-      }, Math.floor(timeout / 50));
+      }, Math.floor(timeout / 50), state);
     } catch {
       // Admission handles an unavailable sample using the registered static slots.
     }
@@ -2271,17 +2275,17 @@ async function resolveHostRoot(row, state, { deadline } = {}) {
           || !Number.isFinite(Date.parse(probed.probedAt))
           || (row.registeredRoot ? probed.root !== row.registeredRoot : !discoveredRoot(probed.root))) throw Error('invalid host probe facts');
       entry = probed;
-      await mergeState(cacheFile, row.host, entry);
+      await mergeState(cacheFile, row.host, entry, state);
     } catch (error) {
       if (!usable || state.cancel || /permission denied|gssapi|authentication failed/i.test(error.message)) throw error;
       // Keep last-known hardware/root without renewing the observation age.
       entry = { ...entry, retryProbeAfter: Date.now() + 60000 };
-      await mergeState(cacheFile, row.host, entry);
+      await mergeState(cacheFile, row.host, entry, state);
       console.error(`devbox-run: stale host probe ${row.host}; refresh unavailable, retaining last-known facts`);
     }
   }
   return row.registeredRoot || entry.root;
-  }, deadline === undefined ? undefined : Math.max(1, Math.floor((deadline - Date.now()) / 50)));
+  }, deadline === undefined ? undefined : Math.max(1, Math.floor((deadline - Date.now()) / 50)), state);
 }
 
 async function prepareSeeds(opts, temp, state) {
@@ -2335,6 +2339,27 @@ async function prepareSeeds(opts, temp, state) {
 
 function inputPath(root,input) { return input.path || (input.archiveHash ? `${root}/inputs/.archive-cache/${input.archiveHash}` : `${root}/inputs/${input.name}/${input.hash}`); }
 function uploadRates() { try {return JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-upload-rates.json'),'utf8'));} catch(error) {if(error.code!=='ENOENT')throw error;return {};} }
+async function recordUploadRate(host, sample, state) {
+  const file=path.join(cacheDir(),'devbox-upload-rates.json');
+  return withStateLock(file,()=>{
+    const rates=uploadRates(), previous=rates[host];
+    const samples=[...(previous?.samples || (previous ? [previous] : [])),sample]
+      .filter(value=>Number.isFinite(value.at) && value.at<=sample.at && sample.at-value.at<=900 && Number.isFinite(value.MBps) && value.MBps>0)
+      .slice(-5).map(({at,MBps,bytes,seconds})=>({at,MBps,bytes,seconds}));
+    rates[host]={...sample,MBps:median(samples.map(value=>value.MBps)),samples};
+    writeJSON(file,rates);
+  },undefined,state);
+}
+
+function requireInputHost(plan) {
+  const scores=Object.values(plan.slots);
+  if (scores.some(value=>value.eligible)) return;
+  const reasons=scores.flatMap(value=>value.hardReasons);
+  if (scores.length && scores.every(value=>value.hardReasons.length && value.hardReasons.every(reason=>reason.startsWith('seed upload estimate '))))
+    throw Object.assign(Error('upload estimate exceeds budget on all eligible hosts'),{code:75});
+  throw Error('no eligible host: '+reasons.join('; '));
+}
+
 async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare }={}) {
   const settings = opts.inputSettings || inputSettings(sharedDir());
   const file = indexFile(cacheDir(),row.host); fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -2376,7 +2401,7 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
       writeJSON(file,index);
     }
     return index;
-  }, 24000);
+  }, 24000, state);
 }
 async function inputPlan(opts,rows,state) {
   const settings=opts.inputSettings || inputSettings(sharedDir()), indices={}, holds={}, durations={};
@@ -2463,7 +2488,7 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
         averageMBps:(result.stdinBytes || 0)/1e6/Math.max(durationSec,0.001), timeoutSec:timeout/1000,
         exit:result.code, ...(receiver ? { receiver } : {}) };
       (attempt.seedTransfers ||= []).push(transfer);
-      if(transfer.streamedBytes>=1024*1024 && durationSec>=1) await mergeState(path.join(cacheDir(),'devbox-upload-rates.json'),row.host,{at:Date.now()/1000,MBps:transfer.averageMBps,bytes:transfer.streamedBytes,seconds:durationSec});
+      if(!result.code && transfer.streamedBytes>=1024*1024 && durationSec>=1) await recordUploadRate(row.host,{at:Date.now()/1000,MBps:transfer.averageMBps,bytes:transfer.streamedBytes,seconds:durationSec},state);
       emit(`[shard ${opts.shard}] input seed transfer ${JSON.stringify(transfer)}\n`);
       checked(result,'input seed');
     }
@@ -2491,7 +2516,7 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
       const lockFile=path.join(cacheDir(),'devbox-seed-locks',row.host+'-'+input.archiveHash);
       fs.mkdirSync(path.dirname(lockFile),{recursive:true});
       const waiting=performance.now();
-      await withStateLock(lockFile,async()=>{attempt.seedCacheWaitSec=(attempt.seedCacheWaitSec || 0)+(performance.now()-waiting)/1000; await seedOperation();},Math.max(1,Math.floor(remaining()/50)));
+      await withStateLock(lockFile,async()=>{attempt.seedCacheWaitSec=(attempt.seedCacheWaitSec || 0)+(performance.now()-waiting)/1000; await seedOperation();},Math.max(1,Math.floor(remaining()/50)),state);
     } else await seedOperation();
   }
   const paths=Object.fromEntries(opts.inputs.map(input=>[input.name,index.inputs[inputKey(input)]?.path || inputPath(data.root,input)]));
@@ -2752,7 +2777,7 @@ async function shard(opts) {
     if (!process.stdout.destroyed) process.stdout.write(line);
   };
   const attempts = []; let firstFailure = 0, diskRetries = 0, reruns = 0, avoid;
-  const failedSlots = new Set(), diskHosts = new Set();
+  const failedSlots = new Set(), diskHosts = new Set(), transferRefusals = new Map();
   let softExclusionsDropped = opts.batchSoftExclusionsDropped;
   const remaining = () => budgets.remaining();
   const stateFile = path.join(opts.out, `shard-${opts.shard}-state.json`);
@@ -2813,13 +2838,13 @@ async function shard(opts) {
         // Bad descriptions must not cause a lease or an implicit local-user SSH login.
         if (rows.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         const legacyWorkers = opts.unitWorkers ? runRows(opts).filter(item => !item.dynamic).map(item => item.slot) : [];
-        const retryHosts = new Set(diskHosts);
+        const retryHosts = new Set([...diskHosts,...[...transferRefusals].filter(([,count])=>count>=2).map(([host])=>host)]);
         const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host);
         if (avoid && rows.some(item => item.host !== avoid.host && callerAllows(item) && mayRetry(item))) retryHosts.add(avoid.host);
         const internalChoices = rows.filter(mayRetry);
         const choices = internalChoices.filter(callerAllows);
         const possible = opts.splitExclusions && !opts.prewarm ? internalChoices : choices;
-        if (!possible.length) throw Error('no open slot meets the requested placement constraints');
+        if (!possible.length) throw Object.assign(Error(transferRefusals.size ? 'input transfer retry limit reached on all eligible hosts' : 'no open slot meets the requested placement constraints'),{code:transferRefusals.size ? 75 : 1});
         const diskCosts = {};
         if (assigned) {
           row = choices.find(item => item.slot === assigned.slot && item.host === assigned.host);
@@ -2847,7 +2872,7 @@ async function shard(opts) {
                   if (current[opts.affinity]?.time === affinity.time && current[opts.affinity]?.slot === affinity.slot) {
                     current[opts.affinity] = { ...current[opts.affinity], verifiedWorkspace: false }; writeJSON(file, current);
                   }
-                });
+                }, undefined, state);
                 affinity = undefined;
               }
             } else affinity = undefined;
@@ -2878,11 +2903,8 @@ async function shard(opts) {
             if (opts.placementInputs.length) {
               const plan=await phases.measure('inputPlacement', () => inputPlan(opts,inputRows(),state));
               attempt.inputPlan=plan;
-              const scores=Object.values(plan.slots);
-              if (!scores.some(value=>value.eligible) && (!scores.length || scores.some(value=>value.hardReasons.some(reason=>!reason.startsWith('seed upload estimate '))))) {
-                emit(`[shard ${opts.shard}] input placement=${JSON.stringify(plan)}\n`);
-                throw Error('no eligible host: '+Object.values(plan.slots).flatMap(value=>value.hardReasons).join('; '));
-              }
+              if (!Object.values(plan.slots).some(value=>value.eligible)) emit(`[shard ${opts.shard}] input placement=${JSON.stringify(plan)}\n`);
+              requireInputHost(plan);
               writeJSON(placementFile,plan);
             }
           };
@@ -3082,7 +3104,7 @@ async function shard(opts) {
           throw Object.assign(Error('post-upload workspace disk guard'), { code: 72 });
         }
         await mergeState(path.join(cacheDir(), 'devbox-affinity.json'), opts.affinity, { host: row.host, slot: row.slot,
-          project: opts.project, repository: opts.snapshot.storeKey, refFamily: opts.refFamily, verifiedWorkspace: true, time: new Date().toISOString() });
+          project: opts.project, repository: opts.snapshot.storeKey, refFamily: opts.refFamily, verifiedWorkspace: true, time: new Date().toISOString() },state);
         if (state.cancel) throw Object.assign(Error('cancelled'), { code: state.cancel });
         const hosts = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'devbox-hosts.json'), 'utf8'));
         Object.assign(attempt, cpuBudget(sharedDir(), row.host, hosts[row.host]?.cores));
@@ -3174,7 +3196,7 @@ async function shard(opts) {
         attempt.exit = state.cancel || error.code || 1; attempt.error = error.message;
         if (error.bundleDiagnostics) attempt.bundleDiagnostics = error.bundleDiagnostics;
         if (error.infraFailure) attempt.infraFailure = true;
-        if (error.inputTransferDeadline) attempt.inputTransferDeadline=true;
+        else if (error.inputTransferDeadline) attempt.inputTransferDeadline=true;
         else if (/permission denied|gssapi|authentication failed/i.test(error.message)) attempt.authenticationBlocked = true;
         emit(`[shard ${opts.shard}] ${error.message}\n`);
       } finally {
@@ -3390,7 +3412,19 @@ async function shard(opts) {
       }
       if (state.cancel || opts.prewarm || attempt.cleanupUnconfirmed || attempt.returnError || attempt.authenticationBlocked || attempt.infraFailure) break;
       if (attempt.diskGuard && diskRetries++ === 0) { diskHosts.add(row.host); avoid = row; continue; }
-      if(attempt.inputTransferDeadline && row) {avoid=row; continue;}
+      if (attempt.inputTransferDeadline && row) {
+        transferRefusals.set(row.host,(transferRefusals.get(row.host) || 0)+1);
+        attempt.inputTransferRefusals=transferRefusals.get(row.host);
+        const remainingHosts=runRows(opts).filter(item=>(!opts.unitWorkers || item.dynamic) && hasCapabilities(opts,item)
+          && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot)) && (softExclusionsDropped || !opts.excludeReason || eligibleSlot(opts,item))
+          && !diskHosts.has(item.host) && !failedSlots.has(item.slot) && !quarantinedHosts(sharedDir()).has(item.host));
+        if (remainingHosts.every(item=>(transferRefusals.get(item.host) || 0)>=2)) {
+          attempt.inputTransferRetryLimit=true;
+          attempt.error+='; input transfer retry limit reached on all eligible hosts';
+          emit(`[shard ${opts.shard}] ${attempt.error}\n`); break;
+        }
+        avoid=row; continue;
+      }
       if (attempt.exit && !attempt.diskGuard && opts.rerunOnFail && reruns++ === 0 && row) {
         firstFailure = attempt.exit; failedSlots.add(row.slot); avoid = row; continue;
       }
@@ -3825,6 +3859,7 @@ async function acquireWorkerBatch(opts, state, by) {
     await refreshHostMetrics(rows, state, { timeout: Math.min(15000, deadline-Date.now()) });
     if (opts.placementInputs.length) {
       inputs = await inputPlan({ ...opts, deadline }, rows, state);
+      requireInputHost(inputs);
       writeJSON(placementFile, inputs);
     }
   };
@@ -3891,8 +3926,8 @@ async function measureUpload(row,root,state,{bytes=16*1024*1024,disk=false,timeo
     catch(error) {sample.cleanup={clean:false,error:error.message};failure ||= error;sample.exit ||= 1;}
     fs.rmSync(temp,{recursive:true});
     sample.finishedAt=new Date().toISOString();
-    if(sample.upload || failure && !/permission denied|gssapi|authentication failed/i.test(failure.message))
-      await mergeState(path.join(cacheDir(),'devbox-upload-rates.json'),row.host,{at:Date.now()/1000,MBps:Math.max(0.001,sample.upload?.MBps || 0),bytes:sample.upload?.bytes || 0,seconds:sample.upload?.wallSec || 0});
+    if(!failure && sample.exit===0)
+      await recordUploadRate(row.host,{at:Date.now()/1000,MBps:sample.upload.MBps,bytes:sample.upload.bytes,seconds:sample.upload.wallSec},state);
   }
   if(failure) {failure.probeReceipt=sample;throw failure;}
   return sample;

@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { remoteScripts } from '../devbox-run.mjs';
+import { remoteScripts, withStateLock } from '../devbox-run.mjs';
 import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
@@ -20,6 +20,7 @@ try {
   assert.equal(uniqueInputs([archive,{...archive,name:'other',hash:'c'.repeat(64)}]).length,1);
   for(const value of ['none','bad']) assert.throws(()=>manifest([`name=x,hash=${hash},archiveHash=${value},rebuildable=yes,cost=1s,size=1`]));
   assert.throws(()=>manifest([`name=x,hash=none,archiveHash=${hash},rebuildable=yes,cost=1s,size=1`]));
+  assert.throws(()=>manifest([`name=x,hash=${hash},archiveHash=${hash},rebuildable=yes,cost=1s,size=1`]),/requires a seed/);
   const coldArchive={...archive,archiveBytes:1000*1e6};
   const rateOptions={now:1001,uploadRates:{one:{at:1000,MBps:0.4},two:{at:1000,MBps:10}},deadlineSec:500};
   const transferRows=[{slot:'slow',host:'one'},{slot:'fast',host:'two'}];
@@ -78,5 +79,70 @@ try {
     assert.equal(remote.status,0,remote.stderr);const [verified]=JSON.parse(remote.stdout);
     assert.equal(verified.present,true);assert.equal(verified.bytes,actual.bytes);
   }
+
+  const lockFile=path.join(root,'crashed-state'), lock=lockFile+'.lock';
+  fs.mkdirSync(lock);fs.writeFileSync(path.join(lock,'owner'),'2147483647');
+  let merged=false;
+  await withStateLock(lockFile,()=>{merged=true;fs.writeFileSync(lockFile,'merged');},10,{cancel:0});
+  assert.equal(merged,true);assert.equal(fs.existsSync(lock),false,'crashed holder lock is recovered');
+  fs.mkdirSync(lock);fs.writeFileSync(path.join(lock,'owner'),String(process.pid));
+  const state={cancel:0}, started=Date.now();let ran=false;
+  const cancel=setTimeout(()=>{state.cancel=143;},100);
+  await assert.rejects(withStateLock(lockFile,()=>{ran=true;},1500,state),error=>error.code===143 && /cancelled while waiting/.test(error.message));
+  clearTimeout(cancel);assert.equal(ran,false);assert.ok(Date.now()-started<1500);assert.equal(fs.existsSync(lock),true,'cancel leaves the live holder intact');
+  fs.rmSync(lock,{recursive:true});
+
+  const receiverRoot=path.join(root,'receiver'), cache=path.join(receiverRoot,'inputs/.archive-cache');
+  fs.mkdirSync(cache,{recursive:true});
+  const seedDir=path.join(root,'seed-source');fs.mkdirSync(seedDir);fs.writeFileSync(path.join(seedDir,'content'),'fixture payload'.repeat(1000));
+  const seed=await fingerprint(path.join(seedDir,'content')), archiveFile=path.join(root,'seed.tar');
+  assert.equal(spawnSync('tar',['-cf',archiveFile,'-C',seedDir,'content'],{env:{...process.env,COPYFILE_DISABLE:'1'}}).status,0);
+  const data={root:receiverRoot,path:path.join(cache,seed.hash),hash:seed.hash,archiveHash:seed.hash,sizeGiB:0.01};
+  const encoded=Buffer.from(JSON.stringify(data)).toString('base64');
+  const child=spawn('python3',['-c',remoteScripts.seed,encoded],{stdio:['pipe','ignore','ignore']});
+  child.stdin.on('error',()=>{});child.stdin.write(fs.readFileSync(archiveFile).subarray(0,1024));
+  const interrupted=new Promise(resolve=>child.once('close',resolve));
+  let tmp;const until=Date.now()+5000;
+  while(!tmp && Date.now()<until){tmp=fs.readdirSync(cache).find(name=>name.startsWith('tmp') && fs.existsSync(path.join(cache,name,'.upload-owner.json')));await new Promise(resolve=>setTimeout(resolve,25));}
+  child.kill('SIGKILL');await interrupted;child.stdin.destroy();
+  assert.ok(tmp,'interrupted receiver created owned staging');assert.equal(fs.existsSync(data.path),false);
+  const old=new Date(Date.now()-8*86400*1000);fs.utimesSync(path.join(cache,tmp),old,old);
+  const liveTmp=path.join(cache,'tmp-live');fs.mkdirSync(liveTmp);
+  fs.writeFileSync(path.join(liveTmp,'.upload-owner.json'),JSON.stringify({pid:process.pid,uid:process.getuid(),start:null}));fs.utimesSync(liveTmp,old,old);
+  const youngTmp=path.join(cache,'tmp-young');fs.mkdirSync(youngTmp);
+  const foreignTmp=path.join(cache,'tmp-foreign');fs.mkdirSync(foreignTmp);fs.writeFileSync(path.join(foreignTmp,'.upload-owner.json'),JSON.stringify({pid:2147483647,uid:process.getuid()+1,start:null}));fs.utimesSync(foreignTmp,old,old);
+  const linked=path.join(cache,'tmp-linked');fs.symlinkSync(seedDir,linked);
+  const activeHash='b'.repeat(64), activeSeed=path.join(cache,activeHash);fs.writeFileSync(activeSeed,'live seed');fs.utimesSync(activeSeed,old,old);
+  const active=path.join(receiverRoot,'runs','active');fs.mkdirSync(active,{recursive:true});fs.writeFileSync(path.join(active,'inputs.json'),JSON.stringify({package:activeSeed}));
+  fs.writeFileSync(path.join(active,'done.json'),JSON.stringify({run:'active',gone:false}));
+  const unused=[];
+  for(let i=0;i<20;i++){const target=path.join(cache,i.toString(16).padStart(64,'0'));fs.writeFileSync(target,'old seed');fs.utimesSync(target,old,old);unused.push(target);}
+  const retry=spawnSync('python3',['-c',remoteScripts.seed,encoded],{input:fs.readFileSync(archiveFile),encoding:'utf8'});
+  assert.equal(retry.status,0,retry.stderr);assert.equal(fs.readFileSync(data.path,'utf8'),fs.readFileSync(path.join(seedDir,'content'),'utf8'));
+  assert.equal(fs.statSync(data.path).mode&0o777,0o444);assert.equal(fs.existsSync(path.join(cache,tmp)),false,'retry cleans dead stale staging');
+  assert.ok([liveTmp,youngTmp,foreignTmp,linked,activeSeed].every(p=>fs.existsSync(p)),'live, young, foreign and referenced entries survive');
+  assert.equal(unused.filter(p=>!fs.existsSync(p)).length,15,'staging plus file eviction is bounded to sixteen removals');
+  // Unknown live maps fail closed. Completed runs release references only with matching gone receipts.
+  fs.writeFileSync(path.join(active,'inputs.json'),'{broken');
+  const again=spawnSync('python3',['-c',remoteScripts.seed,encoded],{input:fs.readFileSync(archiveFile),encoding:'utf8'});assert.equal(again.status,0,again.stderr);
+  assert.equal(unused.filter(p=>!fs.existsSync(p)).length,15);
+  fs.writeFileSync(path.join(active,'inputs.json'),JSON.stringify({package:activeSeed}));fs.writeFileSync(path.join(active,'done.json'),JSON.stringify({run:'active',gone:true}));
+  const completed=spawnSync('python3',['-c',remoteScripts.seed,encoded],{input:fs.readFileSync(archiveFile),encoding:'utf8'});assert.equal(completed.status,0,completed.stderr);
+  assert.equal(fs.existsSync(activeSeed),false,'completed receipt releases old seed reference');
+  fs.utimesSync(data.path,old,old);
+  const aliasData={root:receiverRoot,inputs:[{path:data.path,hash:seed.hash,key:'legacy-alias',sizeGiB:0.01}]};
+  const aliasVerified=spawnSync('python3',['-c',remoteScripts.inputs,Buffer.from(JSON.stringify(aliasData)).toString('base64')],{encoding:'utf8'});
+  assert.equal(aliasVerified.status,0,aliasVerified.stderr);assert.equal(JSON.parse(aliasVerified.stdout)[0].present,true);
+  assert.ok(Date.now()-fs.statSync(data.path).mtimeMs<5000,'an index alias without archiveHash refreshes cache age before publishing its path');
+  const maintenance=remoteScripts.seed.slice(0,remoteScripts.seed.indexOf('seed_progress='))+"with archive_lock() as cache:\n    archive_maintain(cache,pathlib.Path(d['path']))\n";
+  const maintain=()=>{const result=spawnSync('python3',['-c',maintenance,encoded],{encoding:'utf8'});assert.equal(result.status,0,result.stderr);};
+  const aged=new Date(Date.now()-2*86400*1000), oversized=path.join(cache,'c'.repeat(64));
+  fs.closeSync(fs.openSync(oversized,'w'));fs.truncateSync(oversized,21*1073741824);fs.utimesSync(oversized,aged,aged);maintain();
+  assert.equal(fs.existsSync(oversized),false,'byte bound evicts old unreferenced sparse file before seven-day expiry');
+  const countFiles=[];
+  for(let i=100;i<228;i++){const entry=path.join(cache,i.toString(16).padStart(64,'0'));fs.writeFileSync(entry,'count fixture');fs.utimesSync(entry,aged,aged);countFiles.push(entry);}
+  maintain();assert.equal(countFiles.filter(p=>!fs.existsSync(p)).length,1,'file-count target keeps 128 entries including the protected current seed');
+  console.log('PASS crashed lock recovery, cancellation during lock wait, interrupted receiver retry, owner/age guards, live references and bounded eviction');
+
   console.log('PASS manifest validation, warm/cold placement, hard pins, TTL, observed medians, index and kill switch');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

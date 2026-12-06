@@ -368,13 +368,13 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe'].includes(operation)));
   assert.equal(hash(JSON.stringify(nonRun)), '96eed7cbe3f6045d08466387f825fc45c14c9defdaa46f360b05bf3b6dd7d35a', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
-  assert.equal(hash(remoteScripts.inputs), 'cb2f1127e7fef2db23cd733d61e38c14ef18732cb28d68554d00538e900b7570', 'input verification uses the archive byte SHA for immutable file seeds');
-  assert.equal(hash(remoteScripts['inputs-ready']), 'fae4833a38921d037a123294f4051bac8e82d9749f8a8fa41adc7351443ac700', 'input preparation shares archive verification and guarded path-map publication');
-  assert.equal(hash(remoteScripts.seed), 'ec3087e0dc973de39763100cd4af14684c6a458e7340165f21df3b8af4bc4a9f', 'seed publication verifies archive bytes and atomically replaces corrupt cache entries');
+  assert.equal(hash(remoteScripts.inputs), '378c98a92d6e4e7f06616fefeff8efd09060c6efcabfdc4c3996ecde0d22ee65', 'input verification uses the archive byte SHA for immutable file seeds');
+  assert.equal(hash(remoteScripts['inputs-ready']), '292db6b73bb1e3d2382d406e30fce426498b2c15024fe4b6116bd70d734ec676', 'input preparation shares archive verification and guarded path-map publication');
+  assert.equal(hash(remoteScripts.seed), 'cb173ff6f7d37e725d95cc0f639da3b2c1b513b076262d4473783534ed28a5bb', 'seed publication verifies archive bytes and atomically replaces corrupt cache entries');
   assert.equal(hash(remoteScripts['upload-probe']), '5e1ac7cf0d4c313e44b0f93516aae35b34189035242a45fd97e4163ad8b5f95a', 'upload probe measures receive/write/sync and cleans its owned UUID scratch directory');
   assert.equal(hash(remoteScripts.units), '586f1b7fb3e396d08f6068f169e331cc955a4f6573118148ba161e6b09bd1fec', 'serial unit entry incorporates the shared checkout-aware worker module');
   assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
-  assert.equal(hash(remoteScripts['input-exists']), 'c7833da1018f3e20a66668d29ee5566123efc51e3fec9a3419a1fc8951bdfccf', 'input creation diagnostic uses validated paths and stat-only existence checks');
+  assert.equal(hash(remoteScripts['input-exists']), 'b75a5826d9cce657b80642fcfe268406c6dcc9ba0a16e8049f4b98df2086f046', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.checkout), '162239ccf56fc01ed8ccb1239f1821525146932fa4f2744e800779c2aba9130e', 'checkout snapshot includes pinned donor completeness check');
   assert.equal(hash(remoteScripts.submodule), 'c6143ab3755aeb71b0f56d09d3e465d2e291b9f55491809330c53941b3c3d6a0', 'submodule snapshot includes pinned donor completeness and offline legacy-clone pin import');
   assert.equal(hash(remoteScripts.run), 'bfce33624c54a39cac49d872952c869a8153bda7c66d70100a0c1881ec8b8a6d', 'run wire snapshot includes the leased VAK install check');

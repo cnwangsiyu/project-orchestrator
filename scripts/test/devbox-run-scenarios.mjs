@@ -224,6 +224,7 @@ if(op==='probe') {
  const root=d.root||path.join(c.dir,'remote',host,c.dataDisk===false?'home':'data00',d.user,'devbox-run');fs.mkdirSync(root,{recursive:true});
  console.log(JSON.stringify({root,user:d.user,fs:c.dataDisk===false?'/':'/data00',freeGiB:100,totalGiB:200,cores:8,memGiB:32,probedAt:new Date().toISOString()}));return;
 }
+if(op==='upload-probe'&&d.mode==='upload'&&c.uploadProbeFailure){process.stdin.resume();await new Promise(r=>process.stdin.on('end',r));console.error('fixture upload probe failed');process.exit(1);}
 if(op==='retire-artifacts'&&c.retirementFailure){console.error('fixture retirement failure');process.exit(70);}
 if(op==='metrics') {
  if(c.metricsUnavailable)process.exit(1);
@@ -1369,10 +1370,11 @@ async function archiveCacheScenarios() {
   assert.equal(sawCachedWait,true,'cached-host wait is selected before its lease returns');
   assert.equal(waited.summary.shards[0].host,first.summary.shards[0].host,'wait for a cached host when it finishes sooner than a cold upload');
   assert.equal(waited.summary.shards[0].attempts[0].seeds.length,0);
-  fs.writeFileSync(cache,'corrupt fixture');
+  fs.chmodSync(cache,0o600);fs.writeFileSync(cache,'corrupt fixture');
   const repaired=await run(f,['--input',input('retry','c'.repeat(64),actual.hash),'--prefer-host','192.0.2.1'],'true');ok(repaired);returned(f);
   assert.equal(repaired.summary.shards[0].attempts[0].seeds.length,1,'presence without matching content hash is not a cache hit');
   assert.equal(fs.readFileSync(cache,'utf8'),'first\n');
+  assert.equal(fs.statSync(cache).mode&0o777,0o444,'published cache is read-only');
 
   const concurrent=make({dynamic:true,seedDelay:400});
   const pair=await Promise.all([
@@ -1392,6 +1394,22 @@ async function archiveCacheScenarios() {
   assert.equal(routed.summary.shards[0].host,'192.0.2.2');
   assert.equal(deadline.events().filter(event=>event.op==='seed'&&event.host==='192.0.2.1').length,0,'known slow link is refused before full seed upload');
 
+  const cancelled=make(), seedLock=path.join(cancelled.shared,'devbox-seed-locks','192.0.2.1-'+actual.hash+'.lock');
+  fs.mkdirSync(seedLock,{recursive:true});fs.writeFileSync(path.join(seedLock,'owner'),String(process.pid));
+  const cancelledAt=Date.now();
+  const cancelledRun=await run(cancelled,['--input',input('package','a'.repeat(64),actual.hash),'--exclude-host','192.0.2.2','--exclude-reason','Fixture pins the live seed-lock holder'],
+    'true',events=>events.some(event=>event.op==='inputs-ready') && !fs.existsSync(path.join(cancelled.shared,'devbox-inputs','192.0.2.1.json.lock')));
+  assert.equal(cancelledRun.code,143);assert.match(cancelledRun.stdout,/cancelled while waiting for state lock/);assert.ok(Date.now()-cancelledAt<10000);
+  assert.equal(fs.readFileSync(path.join(seedLock,'owner'),'utf8'),String(process.pid));assert.equal(cancelled.events().filter(event=>event.op==='seed'||event.op==='run').length,0);returned(cancelled);
+  fs.rmSync(seedLock,{recursive:true});
+
+  const allSlow=make();
+  fs.writeFileSync(path.join(allSlow.shared,'devbox-upload-rates.json'),JSON.stringify(Object.fromEntries(['192.0.2.1','192.0.2.2'].map(host=>[host,{at:Date.now()/1000,MBps:1e-9}]))));
+  const refusedAt=Date.now();
+  const allRefused=await run(allSlow,['--input',input('package','a'.repeat(64),actual.hash),'--queue-timeout','0.5'],'true');
+  assert.equal(allRefused.code,75);assert.match(allRefused.stdout,/upload estimate exceeds budget on all eligible hosts/);assert.ok(Date.now()-refusedAt<10000);
+  assert.equal(allSlow.events().filter(event=>event.op==='seed'||event.op==='run').length,0);returned(allSlow);
+
   const large=make();fs.writeFileSync(path.join(large.repo,'large.bin'),Buffer.alloc(32*1024*1024));
   const largeHash=await fingerprint(path.join(large.repo,'large.bin'));
   const measured=await run(large,['--input',`name=package,hash=${largeHash.hash},rebuildable=yes,cost=1s,size=0.1,seed=large.bin`],'true');ok(measured);returned(large);
@@ -1404,6 +1422,21 @@ async function archiveCacheScenarios() {
   assert.equal(result.status,0,result.stderr);
   const receipt=JSON.parse(fs.readFileSync(path.join(out,'probe.json')));
   assert.equal(receipt.bytes,16*1024*1024);assert.equal(receipt.cleanup.clean,true);assert.equal(receipt.returned,true);returned(probe);
+  const rateFile=path.join(probe.shared,'devbox-upload-rates.json'), goodRates=fs.readFileSync(rateFile,'utf8');
+  fs.writeFileSync(path.join(probe.dir,'config.json'),JSON.stringify({...probe.config,uploadProbeFailure:true}));
+  const failedProbe=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.1','--out',path.join(probe.dir,'failed-probe'),'--reason','fixture failed sample'],{env:probe.env,encoding:'utf8',timeout:30000});
+  assert.notEqual(failedProbe.status,0);assert.equal(fs.readFileSync(rateFile,'utf8'),goodRates,'one failed probe must not overwrite a healthy rate');returned(probe);
+  fs.writeFileSync(path.join(probe.dir,'config.json'),JSON.stringify(probe.config));
+  const medianRates=JSON.parse(goodRates);medianRates['192.0.2.1']={at:Date.now()/1000,MBps:100,samples:[{at:Date.now()/1000,MBps:100},{at:Date.now()/1000,MBps:100}]};fs.writeFileSync(rateFile,JSON.stringify(medianRates));
+  const medianProbe=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.1','--out',path.join(probe.dir,'median-probe'),'--reason','fixture sample median'],{env:probe.env,encoding:'utf8',timeout:30000});
+  assert.equal(medianProbe.status,0,medianProbe.stderr);assert.equal(JSON.parse(fs.readFileSync(rateFile))['192.0.2.1'].MBps,100);returned(probe);
+
+  const capped=make({uploadProbeFailure:true});fs.writeFileSync(path.join(capped.repo,'large.bin'),Buffer.alloc(32*1024*1024));
+  const cappedAt=Date.now();const capResult=await run(capped,['--input',`name=package,hash=${largeHash.hash},rebuildable=yes,cost=1s,size=0.1,seed=large.bin`,'--queue-timeout','1'],'true');
+  assert.equal(capResult.code,75);assert.match(capResult.stdout,/input transfer retry limit reached on all eligible hosts/);
+  const uploads=capped.events().filter(event=>event.op==='upload-probe');
+  for(const host of ['192.0.2.1','192.0.2.2'])assert.equal(uploads.filter(event=>event.host===host).length,4,'each host gets at most two probes, each with cleanup');
+  assert.equal(capResult.summary.shards[0].attempts.length,4);assert.ok(Date.now()-cappedAt<30000);assert.equal(capped.events().filter(event=>event.op==='seed'||event.op==='run').length,0);returned(capped);
   const refused=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.3','--out',path.join(probe.dir,'refused-probe'),'--reason','fixture refusal'],{env:probe.env,encoding:'utf8',timeout:10000});
   assert.notEqual(refused.status,0);returned(probe);
   console.log('PASS archive SHA reuse across gates/probe hashes, corrupt cache repair, concurrent single-flight, deadline routing, automatic bounded probe and guarded probe cleanup');

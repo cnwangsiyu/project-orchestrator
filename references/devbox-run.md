@@ -1285,14 +1285,23 @@ change this physical cache key. Directory inputs retain their tree fingerprint
 and named storage. A corrupt file-cache entry is replaced atomically with a
 verified staged file. Workers on the same mini serialize uploads by host/archive
 using the existing PID-owned state lock, and recheck the hash after waiting.
-An already completed input survives slot reuse and is shared by later gates.
+Cache files are mode `0444`. State-lock waits honor cancellation and recover
+crashed local holders. Before receiving a new file seed, host cache maintenance
+removes runner-owned staging directories older than 24 hours only when their
+upload owner is dead (legacy directories without markers use UID plus age).
+The cache targets 20 GiB and 128 files, expires unreferenced files after seven
+days, and removes at most 16 entries per pass. Files younger than 24 hours and
+seeds referenced by live, preparing or unknown `runs/*/inputs.json` are protected;
+malformed reference evidence disables file eviction. A host file lock serializes
+maintenance with hash verification, which refreshes cache age. Completed inputs
+survive slot reuse and can be shared by later gates until safely evicted.
 
 The simplest stable-archive declaration uses `hash=<archive-byte-sha>` for every
 gate, with gate-specific helper inputs sent separately. If a caller needs a
 distinct probe identity in `hash`, it can declare
 `name=package,hash=<probe-sha>,archiveHash=<archive-byte-sha>,rebuildable=yes,cost=60s,size=2,seed=./stable-source.tar`.
 The runner verifies file bytes against `archiveHash`; the logical input-index
-key retains both identities. Declaring `archiveHash` does not convert a changing
+key retains both identities. `archiveHash` requires a seed. Declaring it does not convert a changing
 probe archive into a stable source archive: the producer must supply the stable
 source-only archive bytes and send varying probe helpers/manifests separately.
 Use the checksum of the bytes actually supplied, including any stable export
@@ -1301,10 +1310,16 @@ checksum of a different prepared archive. Normal transfer gates still apply.
 
 Placement uses verified cached inputs and estimated transfer time to minimize
 completion time, including waits for busy cached hosts. Fresh upload samples are
-stored in `devbox-upload-rates.json` for this mini/host pair. Cold upload estimates
+stored in `devbox-upload-rates.json` for this mini/host pair. Estimates use the
+median of up to five successful samples from the last 15 minutes; failed probes
+and failed transfers do not overwrite the rate. Cold upload estimates
 include 25% rate margin and 15 seconds of setup, with declared rebuild cost as a
 floor. A host whose estimate exceeds the remaining queue/input budget is refused
-before the archive upload; the runner can wait for a suitable faster/cached host.
+before the archive upload. When every eligible slot is refused solely by this
+estimate, preparation fails immediately with exit 75 and
+`upload estimate exceeds budget on all eligible hosts`. Transfer refusal or
+bounded-probe failure allows at most one retry per host; exhaustion also exits 75.
+Suitable cached hosts can still be selected or waited for within the budget.
 For a cache miss of at least 32 MiB without a sample from the last 15 minutes,
 the admitted runner first measures a 16 MiB upload, bounded by 45 seconds and the
 remaining input budget. Its scratch data is cleaned before proceeding. Probe

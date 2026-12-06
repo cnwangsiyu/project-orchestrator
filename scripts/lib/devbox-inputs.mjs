@@ -26,7 +26,7 @@ export function parseInput(value) {
   const { name, hash, archiveHash, seed, path: inputPath } = raw;
   if (!identifier.test(name || '') || name.startsWith('warm.')) throw Error('invalid input name');
   if (!digest.test(hash || '')) throw Error('input hash needs sha256 or none');
-  if (archiveHash !== undefined && (!/^[a-f0-9]{64}$/.test(archiveHash) || hash==='none' || inputPath !== undefined)) throw Error('archiveHash requires SHA-256 and the runner cache path');
+  if (archiveHash !== undefined && (!/^[a-f0-9]{64}$/.test(archiveHash) || hash==='none' || seed === undefined || inputPath !== undefined)) throw Error('archiveHash requires a seed, SHA-256 and the runner cache path');
   if (!['yes','no',true,false].includes(raw.rebuildable)) throw Error('input rebuildable needs yes or no');
   const rebuildable = raw.rebuildable === 'yes' || raw.rebuildable === true;
   const costSec = duration(raw.cost), sizeGiB = Number(raw.size);
@@ -141,6 +141,103 @@ export async function fingerprint(file) {
   return {hash:hash.digest('hex'),bytes};
 }
 
+const archiveCachePython = `import contextlib, fcntl, re, stat, subprocess
+ARCHIVE_STALE_SECONDS=86400
+ARCHIVE_MAX_BYTES=20*1073741824
+ARCHIVE_MAX_FILES=128
+ARCHIVE_EVICT_LIMIT=16
+def archive_store():
+    cache=safe(root/'inputs'/'.archive-cache')
+    cache.mkdir(parents=True,exist_ok=True)
+    if cache.stat().st_uid!=os.getuid(): raise RuntimeError('archive cache owner mismatch')
+    return cache
+@contextlib.contextmanager
+def archive_lock():
+    cache=archive_store()
+    fd=os.open(cache/'.maintenance.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        if os.fstat(fd).st_uid!=os.getuid() or not stat.S_ISREG(os.fstat(fd).st_mode): raise RuntimeError('archive lock owner/type mismatch')
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        yield cache
+    finally: os.close(fd)
+def archive_process_start(pid):
+    try: return pathlib.Path('/proc/'+str(pid)+'/stat').read_text().rsplit(')',1)[1].split()[19]
+    except FileNotFoundError: return None
+def archive_upload_alive(record):
+    pid=record.get('pid')
+    if type(pid)!=int or pid<=0 or record.get('uid')!=os.getuid(): return True
+    try: os.kill(pid,0)
+    except ProcessLookupError: return False
+    except PermissionError: return True
+    current=archive_process_start(pid)
+    return current is None or record.get('start') is None or current==record['start']
+def archive_remove(entry):
+    # Only exact runner-owned, non-symlink children; the shell refuses an empty path.
+    cache=archive_store()
+    if entry.parent!=cache or entry.is_symlink() or entry.lstat().st_uid!=os.getuid(): raise RuntimeError('archive removal owner/path mismatch')
+    subprocess.run(['bash','-c','rm -rf -- "\${archive_entry:?}"'],env={**os.environ,'archive_entry':str(entry)},check=True)
+def archive_references(cache):
+    refs=set(); runs=root/'runs'
+    if not runs.exists(): return refs
+    if runs.is_symlink() or runs.stat().st_uid!=os.getuid(): return None
+    for count,ctl in enumerate(runs.iterdir()):
+        if count>=4096: return None
+        if not ctl.is_dir(): continue
+        if ctl.is_symlink() or ctl.stat().st_uid!=os.getuid(): return None
+        file=ctl/'inputs.json'
+        if not file.exists(): continue
+        try:
+            if file.is_symlink() or not file.is_file() or file.stat().st_uid!=os.getuid() or file.stat().st_size>1048576: return None
+            paths=json.loads(file.read_text())
+            if not isinstance(paths,dict) or not all(isinstance(p,str) for p in paths.values()): return None
+            # Preparation, live and unknown runs remain protected. Only a valid,
+            # completed supervisor receipt permits discarding its references.
+            done=ctl/'done.json'; completed=False
+            if done.is_file() and not done.is_symlink() and done.stat().st_uid==os.getuid() and done.stat().st_size<=1048576:
+                receipt=json.loads(done.read_text())
+                completed=receipt.get('run')==ctl.name and receipt.get('gone') is True
+            if completed:
+                for name in ('owner.json','group.json'):
+                    identity=ctl/name
+                    if not identity.exists(): continue
+                    if identity.is_symlink() or identity.stat().st_size>1048576: return None
+                    record=json.loads(identity.read_text())
+                    if record.get('run')!=ctl.name: return None
+                    if archive_upload_alive({**record,'uid':os.getuid()}): completed=False
+            if not completed:
+                refs.update(pathlib.Path(p) for p in paths.values() if pathlib.Path(p).parent==cache)
+        except (OSError,ValueError,TypeError,AttributeError): return None
+    return refs
+def archive_maintain(cache,protected):
+    now=time.time(); files=[]; removed=0; inspected=0
+    for entry in cache.iterdir():
+        inspected+=1
+        if inspected>4096: return
+        info=entry.lstat()
+        if entry.is_symlink() or info.st_uid!=os.getuid(): continue
+        age=now-info.st_mtime
+        if entry.name.startswith('tmp') and entry.is_dir() and age>=ARCHIVE_STALE_SECONDS:
+            owner=entry/'.upload-owner.json'
+            if owner.exists():
+                try:
+                    if owner.is_symlink() or owner.stat().st_uid!=os.getuid() or owner.stat().st_size>4096: continue
+                    if archive_upload_alive(json.loads(owner.read_text())): continue
+                except (OSError,ValueError,TypeError,AttributeError): continue
+            # Legacy interrupted staging had no marker; UID plus a full day's age is required.
+            if removed<ARCHIVE_EVICT_LIMIT: archive_remove(entry); removed+=1
+        elif re.fullmatch('[a-f0-9]{64}',entry.name) and stat.S_ISREG(info.st_mode): files.append((info.st_mtime,info.st_size,entry))
+    refs=archive_references(cache)
+    if refs is None: return
+    refs.add(protected)
+    total=sum(size for _,size,_ in files); count=len(files)
+    for modified,size,entry in sorted(files):
+        age=now-modified
+        if removed>=ARCHIVE_EVICT_LIMIT: break
+        if entry in refs or age<ARCHIVE_STALE_SECONDS: continue
+        if age<7*86400 and total<=ARCHIVE_MAX_BYTES and count<=ARCHIVE_MAX_FILES: continue
+        archive_remove(entry); removed+=1; total-=size; count-=1
+`;
+
 export const inputPython = `import hashlib
 root=pathlib.Path(d['root'])
 private={'login','cookies','cookie','session','sessions','.netrc','.npmrc','.pypirc','.ssh','.aws','.kube','.env','.git'}
@@ -167,23 +264,28 @@ def fingerprint(p):
                 if not chunk: break
                 h.update(chunk); size+=len(chunk)
     return h.hexdigest(),size
+${archiveCachePython}
 records=[]
-for item in d['inputs']:
-    verification_started=time.monotonic()
-    target=safe(item['path']); valid=target.exists(); size=0
-    if valid and item.get('warm'):
-        meta=target/'.devbox-run.json'
-        metadata=json.loads(meta.read_text()) if meta.is_file() else {}
-        valid=(metadata.get('affinity')==d['affinity'] or item.get('legacyAffinityAt') and metadata.get('lastUsed',1e30)<=item['legacyAffinityAt']+1 and
-               (not metadata.get('affinity') or d.get('legacyAffinity') and metadata.get('affinity')==d['legacyAffinity']))
-    elif valid and item['hash']!='none':
-        actual,size=fingerprint(target); valid=actual==item.get('archiveHash',item['hash'])
-        if item.get('archiveHash'): valid=valid and target.is_file()
-    elif valid:
-        size=sum(f.stat().st_size for f in target.rglob('*') if f.is_file()) if target.is_dir() else target.stat().st_size
-    if valid and not item.get('warm') and item['sizeGiB']>0:
-        valid=size<=item['sizeGiB']*1073741824
-    records.append({'key':item['key'],'present':valid,'path':str(target),'bytes':size,'verificationSec':time.monotonic()-verification_started})
+with archive_lock():
+    for item in d['inputs']:
+        verification_started=time.monotonic()
+        target=safe(item['path']); valid=target.exists(); size=0
+        if valid and item.get('warm'):
+            meta=target/'.devbox-run.json'
+            metadata=json.loads(meta.read_text()) if meta.is_file() else {}
+            valid=(metadata.get('affinity')==d['affinity'] or item.get('legacyAffinityAt') and metadata.get('lastUsed',1e30)<=item['legacyAffinityAt']+1 and
+                   (not metadata.get('affinity') or d.get('legacyAffinity') and metadata.get('affinity')==d['legacyAffinity']))
+        elif valid and item['hash']!='none':
+            actual,size=fingerprint(target); valid=actual==item.get('archiveHash',item['hash'])
+            if item.get('archiveHash'): valid=valid and target.is_file()
+        elif valid:
+            size=sum(f.stat().st_size for f in target.rglob('*') if f.is_file()) if target.is_dir() else target.stat().st_size
+        if valid and not item.get('warm') and item['sizeGiB']>0:
+            valid=size<=item['sizeGiB']*1073741824
+        if valid and target.parent==archive_store():
+            if target.stat().st_uid!=os.getuid(): raise RuntimeError('archive cache file owner mismatch')
+            target.chmod(0o444); os.utime(target,None)
+        records.append({'key':item['key'],'present':valid,'path':str(target),'bytes':size,'verificationSec':time.monotonic()-verification_started})
 print(json.dumps(records))
 `;
 export const seedPython = inputPython.slice(0,inputPython.indexOf('records=[]')) + `import tarfile, tempfile, shutil
@@ -207,8 +309,16 @@ report_seed(True)
 root=pathlib.Path(d['root']); target=safe(d['path'])
 if not target.is_relative_to(root/'inputs') or target.is_symlink(): raise RuntimeError('seed destination outside input store')
 target.parent.mkdir(parents=True,exist_ok=True)
-with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-    staging=pathlib.Path(staging)
+if d.get('archiveHash') and target.exists() and (not target.is_file() or target.stat().st_uid!=os.getuid()): raise RuntimeError('archive cache file owner/type mismatch')
+with archive_lock() as cache:
+    if d.get('archiveHash'):
+        if target.parent!=cache: raise RuntimeError('archive destination mismatch')
+        archive_maintain(cache,target)
+    staging_directory=tempfile.TemporaryDirectory(dir=target.parent)
+    staging=pathlib.Path(staging_directory.name)
+    (staging/'.upload-owner.json').write_text(json.dumps({'pid':os.getpid(),'uid':os.getuid(),'start':archive_process_start(os.getpid())}))
+with staging_directory:
+
     with tarfile.open(fileobj=SeedReader(),mode='r|') as archive:
         for member in archive:
             parts=pathlib.PurePosixPath(member.name).parts
@@ -222,6 +332,7 @@ with tempfile.TemporaryDirectory(dir=target.parent) as staging:
     actual,size=fingerprint(staging/'content')
     seed_progress['verifySec']+=time.monotonic()-started
     if actual!=d.get('archiveHash',d['hash']) or size>d['sizeGiB']*1073741824: raise RuntimeError('seed hash/size mismatch')
+    if d.get('archiveHash'): (staging/'content').chmod(0o444)
     seed_progress['phase']='publish'; report_seed(True)
     started=time.monotonic()
     # BC-148: another shard may have seeded the same input meanwhile; an identical target is success.
