@@ -17,6 +17,10 @@ def alive(value):
         return True
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # A reused PID belonging to another user is still alive. Keep the row
+        # and let the kernel flock decide admission; never signal that process.
+        return True
 
 def read():
     try:
@@ -31,7 +35,7 @@ def clean(rows):
     return [row for row in rows[:64] if isinstance(row, dict)
             and isinstance(row.get('pid'), int) and row['pid'] > 0
             and isinstance(row.get('id'), str)
-            and isinstance(row.get('action'), str) and len(row['action']) <= 80
+            and isinstance(row.get('action'), str) and len(row['action']) <= 120
             and row.get('mode') in ('passive', 'shared', 'exclusive')
             and isinstance(row.get('startedAt'), str) and len(row['startedAt']) <= 40
             and alive(row['pid'])]

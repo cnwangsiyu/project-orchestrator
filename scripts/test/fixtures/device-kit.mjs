@@ -74,6 +74,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const tool = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
+if (tool === 'adb' && args.length === 1 && args[0] === 'start-server') process.exit(0);
 const f = process.env.FIXTURE_STATE, s = JSON.parse(fs.readFileSync(f));
 const bundle = process.env.FIXTURE_BUNDLE, label = process.env.FIXTURE_NAME;
 const appURL = 'file:///private/var/containers/Bundle/Application/fixture/Fixture.app/';

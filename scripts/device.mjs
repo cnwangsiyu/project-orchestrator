@@ -175,7 +175,7 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
 function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [] }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
-    const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), exe, ...args],
+    const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
       { detached: true, stdio: ['ignore', 'pipe', 'pipe', ...transportFds] });
     const stdout = [], stderr = [];
     let size = 0, timedOut = false, error;
@@ -1874,6 +1874,12 @@ async function main() {
       if (!Array.isArray(step) || !step.every(value => typeof value === 'string') || ['run', 'hand-back'].includes(step[0])) fail('USAGE', 'invalid plan step');
       return [step[0], parse(step[0], step.slice(1))];
     });
+  }
+  if (profile.platform === 'android') {
+    // ADB may fork a persistent server. Start it before opening any lock
+    // descriptors, using the same resolved tool and verified host transport.
+    const start = await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 10_000 });
+    requireResult(start, 'ADB server startup');
   }
   const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fds) => {
     const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared');

@@ -2,8 +2,14 @@ import { spawn } from 'node:child_process';
 
 // The inherited descriptors retain the caller's transport flocks until native
 // work is gone, including when the caller dies without running signal handlers.
-const [owner, exe, ...args] = process.argv.slice(2);
-const child = spawn(exe, args, { stdio: ['ignore', 'inherit', 'inherit'] });
+const [owner, descriptorCount, exe, ...args] = process.argv.slice(2);
+if (!/^[0-2]$/.test(descriptorCount)) throw Error('invalid transport descriptor count');
+// Explicitly replace the inherited lock slots with /dev/null in every native
+// spawn. They remain open only in this supervisor, even if a tool forks into
+// a different session and outlives the controller's process group.
+const child = spawn(exe, args, {
+  stdio: ['ignore', 'inherit', 'inherit', ...Array(Number(descriptorCount)).fill('ignore')],
+});
 const stop = () => {
   // This process and every native descendant belong to our detached group.
   try { process.kill(-process.pid, 'SIGKILL'); } catch { process.exit(1); }
