@@ -42,7 +42,7 @@ const sharedDir = () => process.env.RES_DIR || process.env.RULES_SHARED || path.
 const resCommand = () => process.env.RES_COMMAND || (fs.existsSync(path.join(sharedDir(), 'res')) ? path.join(sharedDir(), 'res') : 'res');
 
 export function parseArgs(args) {
-  const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [] };
+  const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
   const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'serial-units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
@@ -53,6 +53,7 @@ export function parseArgs(args) {
     if (arg === '--worker-trees') { opts.workerTrees = true; continue; }
     if (arg === '--serial') { opts.serial = true; continue; }
     if (arg === '--submodules') { opts.submodules = true; continue; }
+    if (arg === '--allow-lfs-pointers') { opts.allowLfsPointers = true; continue; }
     if (arg === '--rerun-on-fail') { opts.rerunOnFail = true; continue; }
     if (arg === '--allow-flaky') { opts.allowFlaky = true; continue; }
     if (arg === '--retain-on-fail') { opts.retainOnFail = true; continue; }
@@ -1940,8 +1941,9 @@ function worktreeLfsEnv(env, mode) {
   // Command-scoped settings also reach the source scanners' Git subprocesses.
   // Preserve other filters and any inherited command-scoped configuration.
   const scoped = { ...env };
-  let count = Number(scoped.GIT_CONFIG_COUNT || 0);
-  if (!Number.isSafeInteger(count) || count < 0) throw Error('invalid GIT_CONFIG_COUNT');
+  const rawCount = scoped.GIT_CONFIG_COUNT;
+  let count = rawCount === undefined ? 0 : Number(rawCount);
+  if ((rawCount !== undefined && !/^\d+$/.test(rawCount)) || !Number.isSafeInteger(count + 3) || count < 0) throw Error('invalid GIT_CONFIG_COUNT');
   for (const [name, value] of [['filter.lfs.clean', ''], ['filter.lfs.process', ''], ['filter.lfs.required', 'false']]) {
     scoped[`GIT_CONFIG_KEY_${count}`] = name;
     scoped[`GIT_CONFIG_VALUE_${count++}`] = value;
@@ -1961,7 +1963,10 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   if (fs.realpathSync(top) !== opts.repo) throw Error('--repo must be the repository root');
   const commit = pinnedSubmodule ? opts.ref
     : (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
+  let indexFlags = [];
   if (opts.ref === 'worktree') {
+    indexFlags = (await git(['ls-files', '-v', '-z'])).split('\0').filter(Boolean)
+      .map(row => ({ name: row.slice(2), skip: row[0].toUpperCase() === 'S', assume: row[0] !== row[0].toUpperCase() }));
     const entries = (await git(['ls-files', '--stage', '-z'])).split('\0').filter(Boolean);
     const names = entries.map(entry => entry.slice(entry.indexOf('\t') + 1));
     const attrs = checked(await execute('git', ['-C', opts.repo, 'check-attr', '-z', '--stdin', 'filter'],
@@ -1978,6 +1983,11 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
       const changed = entries.filter(entry => lfsPaths.has(entry.slice(entry.indexOf('\t') + 1)));
       checked(await execute('git', ['-C', opts.repo, 'update-index', '-z', '--index-info'],
         { input: changed.join('\0') + '\0', state, env: gitEnv }), 'private LFS index');
+      for (const [flag, field] of [['--skip-worktree', 'skip'], ['--assume-unchanged', 'assume']]) {
+        const flagged = indexFlags.filter(row => row[field] && lfsPaths.has(row.name)).map(row => row.name);
+        if (flagged.length) checked(await execute('git', ['-C', opts.repo, 'update-index', flag, '-z', '--stdin'],
+          { input: flagged.join('\0') + '\0', state, env: gitEnv }), 'private LFS index flags');
+      }
     }
   }
   const shallow = (await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
@@ -2052,8 +2062,14 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   checked(verdict, 'source content check');
   const lfsCheck = fileURLToPath(new URL('./lib/devbox-lfs-check.py', import.meta.url));
   const lfs = JSON.parse(checked(await execute('python3', [lfsCheck, opts.repo, commit, opts.ref],
-    { input: JSON.stringify(files), state, timeout: 300000, env: gitEnv }), 'Git LFS content check'));
-  if (lfs.count) throw Error(`unhydrated Git LFS pointer(s) in ${opts.ref}: ${lfs.paths.map(file => JSON.stringify(file)).join(', ')}${lfs.count > lfs.paths.length ? ` (and ${lfs.count - lfs.paths.length} more)` : ''}. Hydrate these files locally and use --ref worktree, or select a ref containing file content.`);
+    { input: JSON.stringify({ files, ignored: indexFlags.filter(row => row.skip || row.assume).map(row => row.name) }), state, timeout: 300000, env: gitEnv }), 'Git LFS content check'));
+  const pointerPaths = result => result.paths.map(file => JSON.stringify(file)).join(', ') + (result.count > result.paths.length ? ` (and ${result.count - result.paths.length} more)` : '');
+  if (lfs.count) {
+    if (opts.lfsSubmodulePath) console.warn(`Git LFS pointer(s) in pinned submodule ${JSON.stringify(opts.lfsSubmodulePath)} at ${commit}: ${pointerPaths(lfs)}. Transferring committed pointer text as before; hydrated submodule worktree edits are outside this snapshot. Pin a commit containing file content if the build needs these files.`);
+    else if (opts.allowLfsPointers) console.warn(`Git LFS pointer text allowed by --allow-lfs-pointers in ${opts.ref}: ${pointerPaths(lfs)}.`);
+    else throw Error(`unhydrated Git LFS pointer(s) in ${opts.ref}: ${pointerPaths(lfs)}. Hydrate these files locally and use --ref worktree, or select a ref containing file content. Use --allow-lfs-pointers only when committed pointer text is intentional.`);
+  }
+  if (lfs.ignored.count) console.warn(`Git LFS pointer(s) in committed paths excluded by skip-worktree/assume-unchanged: ${pointerPaths(lfs.ignored)}. Preserving index flags and transferring committed pointer text.`);
   if (shallow && !squash) throw Error('a complete source history is required to create an incremental bundle');
   if (files.includes('.devbox-run.json')) throw Error('reserved runner manifest path in source');
   const exportRepo = path.join(temp, 'export.git');
@@ -2102,7 +2118,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
           else checked(configured, 'parent submodule origin');
         }
         const identityOrigin = submoduleOrigin(declared, parentOrigin, opts.repo);
-        const child = await snapshot({ repo, ref, submodules: true, identityOrigin }, fs.mkdtempSync(path.join(temp, 'mod-')), state, new Set([...ancestors, storeKey + commit]), objectDirs);
+        const child = await snapshot({ lfsSubmodulePath: path.posix.join(opts.lfsSubmodulePath || '', relative), allowLfsPointers: Boolean(opts.allowLfsPointers), repo, ref, submodules: true, identityOrigin }, fs.mkdtempSync(path.join(temp, 'mod-')), state, new Set([...ancestors, storeKey + commit]), objectDirs);
         const { modules: nested, ...transfer } = child;
         modules.push({ ...transfer, name, relative, parent: '' }, ...nested.map(m => ({ ...m, parent: path.posix.join(relative, m.parent) })));
       }
@@ -2116,7 +2132,8 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   }
   return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
     anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
-    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source };
+    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source,
+    allowLfsPointers: Boolean(opts.allowLfsPointers), lfsPointers: lfs };
 }
 
 function bundleDiagnostics(snapshot, args) {
@@ -4209,6 +4226,8 @@ async function main(args) {
     let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;
     // The shipped commit may be synthetic. Use sourceCommit for the original pin when present.
     const summary = { runId, project: opts.project, task: opts.task, commit: opts.snapshot.commit,
+      allowLfsPointers: Boolean(opts.allowLfsPointers), lfsPointers: opts.snapshot.lfsPointers,
+      submoduleLfsPointers: opts.snapshot.modules.filter(mod => mod.lfsPointers?.count).map(mod => ({ path: path.posix.join(mod.parent, mod.relative), commit: mod.commit, pointers: mod.lfsPointers })),
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
       time: new Date().toISOString(), exit, outcome: exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome, commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards };

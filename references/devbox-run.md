@@ -57,6 +57,7 @@ repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 | --- | --- |
 | `--project`, `--task`, `--repo` | Task and repository root are required. An explicit project names the shared repository. |
 | `--ref HEAD\|worktree\|<commit-or-ref>` | Defaults to HEAD; worktree adds the tracked diff against HEAD and nonignored untracked files |
+| `--allow-lfs-pointers` | Explicitly permit intentional pointer text (for example fixture repositories). Defaults off; `summary.json` records `allowLfsPointers` and bounded pointer findings. Source-transfer gates still apply. |
 | `--pool devbox-cn\|devbox-cn-light` | Heavy default weights; light inherits small weights for checks under about five minutes; host capacity is shared |
 | `--shards N\|auto` | 1–64 independent shard holders; auto estimates weighted host headroom and duration history for host rows |
 | `--cores N`, `--mem-gib GiB`, `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
@@ -780,14 +781,23 @@ creates `git diff --binary HEAD` with LFS clean/process conversion disabled
 for this command and the local
 source scans. A private temporary index invalidates cached LFS file metadata,
 so Git compares the bytes even when the original index considers them clean.
+It restores each LFS entry's `skip-worktree` and `assume-unchanged` flags.
+Sparse paths therefore remain in the committed tree, and local edits hidden by
+these flags remain excluded from the overlay. Pointer findings in those
+committed paths produce a warning rather than changing the index flags.
 Hydrated LFS files therefore carry their working-tree bytes,
 including when Git's normal clean filter would hide a difference from HEAD.
 These settings are command-scoped; other clean filters still run and the
 source repository's index and configuration are preserved. Unhydrated LFS
-pointers in tracked or nonignored untracked worktree files are refused before
+pointers in ordinary tracked or nonignored untracked worktree files are refused before
 any SSH or lease acquisition, with up to 20 paths and the total remainder.
 HEAD and other refs also refuse pointer blobs in their selected tree; hydrate
 locally and use `--ref worktree`, or select a ref containing file content.
+Both current Git LFS and legacy `hawser.github.com/spec/v1` pointers are
+recognized. Repositories that intentionally commit pointer text can use
+`--allow-lfs-pointers`; it permits the text and records the choice in the run
+summary. Worktree pointer reads open each directory relative to the repository
+root without following symlinks in parent directories.
 It applies the patch to both the remote index and checkout,
 so the next reset also removes staged additions. It uploads a tar of `git ls-files --others
 --exclude-standard`. Keep generated caches ignored by Git so they do not
@@ -815,7 +825,11 @@ nested URLs resolve against the parent's declared origin; equivalent SCP/SSH
 URL forms share a store. Slot clones reference that store. Each level uses
 a local URL and file-only Git transport. Uncommitted submodule changes and the
 LFS object store are outside the snapshot; pinned module trees containing LFS
-pointers are refused with paths, just like other refs. Attempt records include the superproject
+pointers transfer as before with a bounded warning naming the submodule, its
+pin and the pointer paths. Hydrated submodule worktree edits are not included;
+pin a commit containing file content when the build requires these assets.
+The summary records module pointer findings in `submoduleLfsPointers`.
+Attempt records include the superproject
 repository path and transferred bundle bytes (`submoduleBundleBytes` for modules,
 absent or zero on a warm run).
 

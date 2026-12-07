@@ -2419,8 +2419,24 @@ async function scenarios() {
 
   }
   if (group('baseline-warm')) {
+  const pointers = fixture();
+  fs.writeFileSync(path.join(pointers.repo, 'intentional.pointer'), 'version https://git-lfs.github.com/spec/v1\noid sha256:' + '1'.repeat(64) + '\nsize 0\n');
+  git(pointers.repo, 'add', 'intentional.pointer'); git(pointers.repo, 'commit', '-qm', 'intentional pointer fixture');
+  const deniedPointer = await run(pointers);
+  assert.equal(deniedPointer.code, 1);
+  assert.match(deniedPointer.stderr, /unhydrated Git LFS pointer/);
+  assert.deepEqual(pointers.events(), [], 'default pointer refusal precedes network/lease operations');
+  const allowedPointer = await run(pointers, ['--allow-lfs-pointers'], "grep -qx 'version https://git-lfs.github.com/spec/v1' intentional.pointer");
+  ok(allowedPointer);
+  assert.equal(allowedPointer.summary.allowLfsPointers, true);
+  assert.equal(allowedPointer.summary.lfsPointers.count, 1);
+  assert.deepEqual(allowedPointer.summary.lfsPointers.paths, ['intentional.pointer']);
+  returned(pointers);
+  console.log('PASS explicit LFS pointer opt-out recorded in receipt; defaults refuse before transfer');
   const warm = fixture({ dataDisk: false });
-  ok(await run(warm, [], 'mkdir -p build && echo retained > build/cache'));
+  const defaultPointerPolicy = await run(warm, [], 'mkdir -p build && echo retained > build/cache');
+  ok(defaultPointerPolicy);
+  assert.equal(defaultPointerPolicy.summary.allowLfsPointers, false);
   const ws = workspace(warm); const initialMtime = fs.statSync(path.join(ws, 'source.txt')).mtimeMs;
   const rootDir = JSON.parse(fs.readFileSync(path.join(warm.shared, 'devbox-hosts.json')))['192.0.2.1'].root;
   const legacyRepo = path.join(rootDir, 'repos', 'old-project', 'source');
