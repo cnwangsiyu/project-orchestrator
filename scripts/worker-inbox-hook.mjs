@@ -30,9 +30,9 @@ const deadline = setTimeout(timeout, 220);
 try {
   const input = await readHookInput(process.stdin, async owner => {
     if (!validOwner(owner) || !validRulesSession(owner)) return;
-    const archived = await readHookSession(owner);
-    if (archived && await orchestrator({ session_id: owner }, archived, { cheap: true }))
-      await writeHookHeartbeat(owner, 'Input', startedAt);
+    // Activity is evidence that the hook received input, never an identity decision.
+    // Record it before history I/O; canonical heartbeats and delivery still require verified identity below.
+    await writeHookHeartbeat(owner, 'Input', startedAt, { identityVerified: false });
   });
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
     || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);

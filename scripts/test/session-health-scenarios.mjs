@@ -76,7 +76,9 @@ globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 || ms === 20 ? 1
   }
   assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [path.basename(heartbeatFile(heartbeatSession))]);
   invokeHook('worker-inbox-hook', { session_id: 'worker-fixture', hook_event_name: 'Stop', session_title: 'Worker', cwd: root });
-  assert.ok(!fs.existsSync(heartbeatFile('worker-fixture')));
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).event, 'Input');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).identityVerified, false,
+    'input activity carries no worker/orchestrator identity conclusion');
 
   const stalledFs = path.join(root, 'stalled-heartbeat-io.mjs');
   fs.writeFileSync(stalledFs, `import fs from 'node:fs/promises';

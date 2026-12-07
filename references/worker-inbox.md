@@ -235,9 +235,10 @@ Acknowledgement write failure or contention is silent and never falls through to
 It shares the digest hook's orchestrator detection and delivers pending global-rule changes in the same block reason; successful output records the seen-version acknowledgement in `_shared/rules-seen.json`.
 SessionStart delivers the same inbox as additionalContext and restores the public owner bridge.
 Async disk operations have a 220 ms internal fail-open deadline; cold Node startup is outside that budget and
-is covered by the settings timeout, not a guaranteed sub-300 ms wall time. A root `session_id` recognized while
-stdin is still streaming records an `Input` activity heartbeat after checking its actual rules-history row and
-registered-worker exclusions. A complete, valid payload records `Stop` or `SessionStart`; only a complete `Stop`
+is covered by the settings timeout, not a guaranteed sub-300 ms wall time. A valid root `session_id` received while
+stdin is still streaming records an `Input` activity heartbeat with `identityVerified: false` before any rules-history I/O.
+This conveys no worker/orchestrator identity decision, including for retired or unrecognized sessions. A complete,
+valid payload records `Stop` or `SessionStart` only after actual-history and worker/title checks; only a complete `Stop`
 confirms recovery after a respawn attempt. Exceeding 1 MiB retains the activity heartbeat but cannot deliver or acknowledge results.
 Recognition uses a bounded 4 KiB per-session index of the actual history, tied to the history file's generation,
 and rechecks the source at least every 30 seconds. Archived retired titles are checked even when an input supplies
@@ -256,6 +257,8 @@ appends bounded row deltas and checkpoints; unchanged Stops do not write. Files 
 at 512 KiB; only a size-triggered fold or invalid-cache replacement rewrites the file. Cursor I/O failure does
 not prevent other already scanned work and never counts as delivery. Board/CLI inbox inspection remains read-only
 and does not use these hook cursors.
+When a log rewrite invalidates an existing cursor, the first partial prefix is saved as a fresh reset record;
+replacement of the old cache does not wait for the new scan to become complete.
 The nightly `workerInbox` section reports per owner p50/p90/max finish-to-delivery milliseconds,
 window and total pending counts, unknown latency count, seven-day retention and window launches missing identity.
 

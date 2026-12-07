@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { appendEvent, ackFile, eventFile, readAck, readEvents, inbox } from '../lib/worker-events.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
-import { HOOK_SCAN_BYTES, HOOK_FULL_READ_BYTES, HOOK_CACHE_BYTES, HOOK_CACHE_WRITE_BYTES, hookInboxFile, readHookInbox } from '../lib/hook-inbox.mjs';
+import { HOOK_SCAN_BYTES, HOOK_FULL_READ_BYTES, HOOK_CACHE_BYTES, HOOK_CACHE_WRITE_BYTES, hookInboxFile, readHookInbox, readHookCursor } from '../lib/hook-inbox.mjs';
 import { readHookSession, sessionIndexFile, SESSION_INDEX_TTL_MS } from '../lib/hook-session.mjs';
 import { HOOK_INPUT_BYTES } from '../lib/hook-input.mjs';
 
@@ -57,6 +57,34 @@ try {
   assert.equal(pending().length, 0);
   console.log('PASS six Stops with append-triggered atomic compaction between every hook');
 
+  setup('large-rewrite');
+  const largeRows = [...Array.from({ length: 145 }, (_, i) => row(i + 2, { owner: other, padding: 'x'.repeat(9000) })),
+    ...Array.from({ length: 13 }, (_, i) => row(i + 1000))];
+  writeEvents([row(1, { id: 'obsolete-cache-row' }), ...largeRows]);
+  hook({ extra: { stop_hook_active: true } });
+  const beforeRewrite = (await readHookCursor(owner)).checkpoint;
+  assert.ok(beforeRewrite.offset > 0 && beforeRewrite.rows.some(row => row.id === 'obsolete-cache-row'));
+  const rewritten = eventFile() + '.rewrite';
+  fs.writeFileSync(rewritten, largeRows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  fs.renameSync(rewritten, eventFile());
+  assert.ok(fs.statSync(eventFile()).size > HOOK_FULL_READ_BYTES);
+  let scanComplete = false;
+  for (let stop = 0; stop < 8; stop++) {
+    hook();
+    const checkpoint = (await readHookCursor(owner)).checkpoint;
+    assert.ok(checkpoint.offset > 0, 'the new scan generation persists even before it is complete');
+    assert.equal(checkpoint.identity, `${fs.statSync(eventFile()).dev}:${fs.statSync(eventFile()).ino}`);
+    assert.ok(!checkpoint.rows.some(row => row.id === 'obsolete-cache-row'), 'reset removes rows from the old generation');
+    if (stop === 0) {
+      assert.ok(checkpoint.offset < fs.statSync(eventFile()).size);
+      assert.equal(JSON.parse(fs.readFileSync(hookInboxFile(owner), 'utf8').split('\n')[0]).reset, true);
+    }
+    scanComplete ||= checkpoint.offset === fs.statSync(eventFile()).size;
+  }
+  assert.equal(scanComplete, true);
+  assert.equal(pending().length, 0, 'rewritten 1.29MiB log drains its thirteen notices within eight Stops');
+  console.log('PASS existing cursor plus atomic rewrite of a log above 1MiB preserves partial reset progress');
+
   setup('incomplete');
   const live = row(1, { event: 'running', pid: process.pid, thread: 'fixture-live', launcher: { sessionId: owner, env: { CLAUDE_CODE_TASK_ID: 'live-task' } } });
   writeEvents([live, ...Array.from({ length: 145 }, (_, i) => row(i + 2, { owner: other, padding: 'x'.repeat(9000) })), row(200)]);
@@ -85,7 +113,8 @@ try {
   fs.writeFileSync(heartbeatFile(owner), oldHeartbeat);
   assert.equal(hook(), null);
   assert.equal(hook({ extra: { session_title: 'Resumed 主对话' } }), null);
-  assert.equal(fs.readFileSync(heartbeatFile(owner), 'utf8'), oldHeartbeat);
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).identityVerified, false);
   assert.equal(pending().length, 1);
   assert.equal(fs.existsSync(ackFile(owner)), false);
 
@@ -96,13 +125,15 @@ try {
   const file = path.join(dir, 'rules-seen.json');
   const history = JSON.parse(fs.readFileSync(file)); history[owner].title = '工作秘书'; fs.writeFileSync(file, JSON.stringify(history));
   assert.equal(hook(), null, 'a changed history generation invalidates an active cache immediately');
-  assert.equal(fs.existsSync(heartbeatFile(owner)), false);
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).identityVerified, false);
   await readHookSession(owner);
   await until(() => JSON.parse(fs.readFileSync(sessionIndexFile(owner))).row.title === '工作秘书');
   const cached = JSON.parse(fs.readFileSync(sessionIndexFile(owner))); cached.row.title = 'Stale 主对话'; cached.checkedAt = Date.now() - SESSION_INDEX_TTL_MS - 1;
   fs.writeFileSync(sessionIndexFile(owner), JSON.stringify(cached));
   assert.equal(hook(), null, 'the periodic recheck cannot keep a retired session active');
-  assert.equal(fs.existsSync(heartbeatFile(owner)), false);
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).identityVerified, false);
+  assert.equal(pending().length, 1);
   console.log('PASS archived-only retired title with old heartbeat, changed index generation and periodic recheck');
 
   setup('index-write-stall');
@@ -114,6 +145,24 @@ fs.writeFile = (file, ...args) => String(file).includes('/hook-session-index/') 
   assert.equal(pending().length, 0);
   console.log('PASS deriving a stalled session index cannot delay verified identity or delivery');
 
+  setup('history-read-stall');
+  writeEvents([row(1)]);
+  const stalledHistory = path.join(dir, 'stalled-history.mjs'), orderReceipt = path.join(dir, 'history-read-order.json');
+  fs.writeFileSync(stalledHistory, `import fs from 'node:fs'; import fsp from 'node:fs/promises'; const open = fsp.open;
+fsp.open = (file, ...args) => {
+  if (!String(file).endsWith('rules-seen.json')) return open(file, ...args);
+  let entry = {}; try { entry = JSON.parse(fs.readFileSync(${JSON.stringify(heartbeatFile(owner))}, 'utf8')); } catch {}
+  fs.writeFileSync(${JSON.stringify(orderReceipt)}, JSON.stringify({event:entry.event, identityVerified:entry.identityVerified}));
+  return new Promise(() => {});
+};`);
+  assert.equal(hook({ imports: [stalledHistory] }), null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(orderReceipt)), { event: 'Input', identityVerified: false },
+    'the activity heartbeat precedes the first rules-history read');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input');
+  assert.equal(fs.existsSync(ackFile(owner)), false);
+  assert.equal(pending().length, 1);
+  console.log('PASS identity-neutral Input heartbeat survives a cold, stalled rules history without granting delivery');
+
   setup('streaming');
   writeEvents([row(1)]);
   const child = spawn(process.execPath, ['--import', clock, path.join(scripts, 'worker-inbox-hook.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -122,6 +171,7 @@ fs.writeFile = (file, ...args) => String(file).includes('/hook-session-index/') 
   child.stdin.write(`{"session_id":"${owner}","padding":"`);
   await until(() => fs.existsSync(heartbeatFile(owner)));
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).identityVerified, false);
   assert.equal(fs.existsSync(ackFile(owner)), false);
   child.stdin.end('tail","hook_event_name":"Stop"}');
   assert.deepEqual(await closed, [0, null]);
@@ -132,6 +182,7 @@ fs.writeFile = (file, ...args) => String(file).includes('/hook-session-index/') 
   writeEvents([row(1)]);
   assert.equal(hook({ raw: `{"session_id":"${owner}","padding":"${'x'.repeat(HOOK_INPUT_BYTES + 1)}","hook_event_name":"Stop"}` }), null);
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).identityVerified, false);
   assert.equal(fs.existsSync(ackFile(owner)), false);
   assert.equal(pending().length, 1);
   setup('nested-id');

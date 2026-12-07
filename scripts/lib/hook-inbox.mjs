@@ -55,7 +55,9 @@ async function saveCursor(owner, tail, added, previous, cacheBytes, reset) {
     rows, checkpoint: { ...checkpoint, rows: undefined } }) + '\n';
   let text = pack(next, reset ? next.rows : added, reset);
   let fold = !previous && cacheBytes > 0 || cacheBytes + Buffer.byteLength(text) > HOOK_CACHE_BYTES;
-  if (fold) {
+  // An invalidated cursor starts a new scan generation. Persist its reset checkpoint
+  // immediately, including a partial prefix; it must not wait for the old generation to finish.
+  if (fold && !reset) {
     if (!tail.complete()) return;
     tail.prune(await readAckAsync(owner));
     next = { ...tail.checkpoint(), boundary: next.boundary };
