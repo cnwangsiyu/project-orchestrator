@@ -175,8 +175,10 @@ export function continuationReason(issues) {
   ].join('\n');
 }
 
-export async function nudgeContinuation(project, now = Date.now()) {
-  const snapshot = await readContinuation(project, { now });
+export async function nudgeContinuation(project, now = Date.now(), { signal } = {}) {
+  const snapshot = await readContinuation(project, { now, signal });
+  // A hook that stopped waiting must not spend a nudge on an unseen reminder.
+  signal?.throwIfAborted();
   if (!snapshot.issues.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';
   const file = stateFile(project), release = acquireLock(file, { timeoutMs: 0 });
   if (!release) return '';

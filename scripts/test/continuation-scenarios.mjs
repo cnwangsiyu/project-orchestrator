@@ -6,7 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CONTINUATION_POLL_MS as POLL, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
   typedBlocker, waitForContinuation } from '../lib/continuation.mjs';
-import { readBoard, setTask } from '../lib/task-board.mjs';
+import { readBoard, setTask, mutateBoard, refreshBoard } from '../lib/task-board.mjs';
+import { continuationProject, projectForTitle } from '../lib/continuation-context.mjs';
+import { appendEvent, readAck } from '../lib/worker-events.mjs';
 import { addQuestion, updateQuestion } from '../lib/user-queue.mjs';
 
 const HOUR = 3_600_000, now = Date.parse('2026-12-02T12:00:00Z');
@@ -20,6 +22,15 @@ const run = (state, at = now - 1) => ({ state, finishedAt: iso(at) });
 const active = { auto: { workers: [run('running')] } };
 const card = (at, fields = {}) => ({ id: 'card', event: 'asked', at: iso(at), project: 'test', task: 'ask', ...fields });
 const wait = task('ask', { state: 'waiting-user', next: '', stateUpdatedAt: iso(now - 48 * HOUR) });
+
+for (const [title, project] of [['Webview 问题跟进主对话', 'vesdk-mainline'],
+  ['Video Agent Kit 主对话', 'video-agent'], ['Lynx Game 主对话', 'lynx-view'],
+  ['VAK 主对话', 'video-agent'], ['vesdk-mainline 主对话', 'vesdk-mainline']]) {
+  assert.equal(projectForTitle(title, []), project, title);
+}
+assert.equal(projectForTitle('Video Agent Kit worker', []), null);
+assert.equal(projectForTitle('Webview unrelated 主对话', []), null, 'aliases are exact, not prefix guesses');
+assert.equal(projectForTitle('VAK 主对话', ['VAK']), null, 'ambiguous names stay unresolved');
 
 for (const type of ['user', 'device:iphone11', 'dep:build.1', 'external:QA approval', 'time:2026-12-02T12:00:00Z'])
   assert.ok(typedBlocker(type), type);
@@ -98,7 +109,8 @@ assert.deepEqual(await waitForContinuation({ check: null, queueTick: async () =>
 assert.deepEqual(await waitForContinuation({ check: () => assert.fail('board won over queue'), queueTick: async () => 0 }), { queueWake: true });
 
 const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'continuation-fixture-'));
-const previous = { RULES_SHARED: process.env.RULES_SHARED, ORCH_ROOT: process.env.ORCH_ROOT, ORCHESTRATOR_PROJECT: process.env.ORCHESTRATOR_PROJECT };
+const previous = { RULES_SHARED: process.env.RULES_SHARED, ORCH_ROOT: process.env.ORCH_ROOT,
+  ORCHESTRATOR_PROJECT: process.env.ORCHESTRATOR_PROJECT, RULES_DIGEST: process.env.RULES_DIGEST };
 process.env.RULES_SHARED = path.join(scratch, '_shared');
 process.env.ORCH_ROOT = scratch;
 delete process.env.ORCHESTRATOR_PROJECT;
@@ -126,6 +138,29 @@ try {
   setTask(project, taskId, { state: 'parked', note: 'deferred by owner' }, now + 2 * HOUR + 2);
   assert.equal(await nudgeContinuation(project, now + 3 * HOUR), '', 'parked with reason stops reminders');
 
+  mutateBoard('cap', board => { board.tasks = Array.from({ length: 25 }, (_, i) => task(`cap-${i}`)); });
+  const capped = await nudgeContinuation('cap', now);
+  assert.equal(capped.split('\n').filter(line => line.startsWith('- ')).length, 12);
+  assert.equal((await nudgeContinuation('cap', now + 1)).split('\n').filter(line => line.startsWith('- ')).length, 12);
+  assert.match(await nudgeContinuation('cap', now + 2), /cap-24/);
+  assert.equal(await nudgeContinuation('cap', now + 3), '', 'all tasks retain their cooldown after sliced delivery');
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(nudgeContinuation('cap', now + HOUR, { signal: cancelled }), { name: 'AbortError' });
+
+  for (const [title, expected] of [['Webview 问题跟进主对话', 'vesdk-mainline'],
+    ['Video Agent Kit 主对话', 'video-agent'], ['Lynx Game 主对话', 'lynx-view']]) {
+    assert.equal(continuationProject({ session_id: 'replacement-owner', session_title: title },
+      { 'replacement-owner': { project: null, title } }), expected, 'replacement owners need no launch history');
+  }
+  assert.equal(continuationProject({ session_id: 'owner', cwd: path.join(scratch, 'cap') }, {}), 'cap');
+  assert.equal(continuationProject({ session_id: 'owner', project: 'explicit', session_title: 'VAK 主对话' }, {}), 'explicit');
+  const launches = path.join(process.env.RULES_SHARED, 'worker-launches/fixture');
+  await fs.mkdir(launches, { recursive: true });
+  await fs.writeFile(path.join(launches, 'lynx.json'), JSON.stringify({ account: 'fixture', thread: 'lynx-worker', t: now,
+    defaults: { owner: 'lynx-owner', project: 'lynx-view' } }));
+  assert.equal(continuationProject({ session_id: 'lynx-owner', session_title: 'Unmapped 主对话' }, {}), 'lynx-view');
+  assert.equal(continuationProject({ session_id: 'replacement-owner', session_title: 'Unmapped 主对话' }, {}), null);
+
   setTask(project, 'decision', { state: 'waiting-user', blocker: 'user', reaskHours: 1 }, now);
   setTask(project, 'decision', { state: 'waiting-user', next: 'await response' }, now + HOUR);
   assert.equal(readBoard(project).tasks.find(row => row.id === 'decision').userWaitSince, iso(now));
@@ -140,14 +175,111 @@ try {
   // Keep the behavioral check independent of host load, like the inbox fixtures.
   const preload = path.join(scratch, 'relax-deadline.mjs');
   await fs.writeFile(preload, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 220 ? 10000 : ms, ...args);');
-  const hook = input => spawnSync(process.execPath, [`--import=${preload}`, fileURLToPath(new URL('../worker-inbox-hook.mjs', import.meta.url))],
-    { encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'continuation-suite', session_title: 'hook 主对话', ...input }) });
+  const hook = (input, extraPreload) => spawnSync(process.execPath, [`--import=${preload}`,
+    ...(extraPreload ? [`--import=${extraPreload}`] : []), fileURLToPath(new URL('../worker-inbox-hook.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 15000, input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'continuation-suite', session_title: 'hook 主对话', ...input }) });
   assert.equal(hook({ agent_id: 'worker' }).status, 0);
   assert.equal(hook({ stop_hook_active: true }).status, 0, 'do not re-block a follow-up Stop');
   const foreground = hook({});
   assert.equal(foreground.status, 2, foreground.stderr);
   assert.match(foreground.stderr, /dispatch.*start it now/);
   assert.equal(hook({}).status, 0, 'immediate repeated Stop is capped');
+
+  const owner = 'busy-owner';
+  setTask('busy', 'ready', { next: 'dispatch independent work' }, now);
+  await refreshBoard('busy', { now, facts: { launches: [{ account: 'fixture', thread: 'auto-worker', t: now - 100,
+    defaults: { owner, project: 'busy', task: 'auto-result', name: 'auto-result' } }],
+    events: [{ owner, project: 'busy', task: 'auto-result', account: 'fixture', thread: 'auto-worker',
+      event: 'finished', t: now - 1 }], live: { threads: [] } } });
+  const auto = readBoard('busy').tasks.find(row => row.id === 'auto-result');
+  assert.equal(auto.title, auto.id);
+  assert.equal(auto.orchestratorUpdatedAt, null, 'launch-created task was never edited by its orchestrator');
+  assert.ok((await readContinuation('busy', { now })).issues.find(row => row.task === auto.id)?.pendingResult);
+  const emit = name => appendEvent({ owner, event: 'finished', runId: name, name, account: 'fixture' });
+  const event = emit('fresh-worker-event');
+  const busyInput = { session_id: owner, session_title: 'busy 主对话' };
+  const delivered = hook(busyInput);
+  assert.equal(delivered.status, 0, delivered.stderr);
+  assert.equal(delivered.stderr, '');
+  const reason = JSON.parse(delivered.stdout).reason;
+  assert.match(reason, /fresh-worker-event/);
+  assert.match(reason, /ready.*start it now/);
+  assert.match(reason, /auto-result.*process the finished worker result/);
+  assert.equal(reason.split('Task board continuation.').length - 1, 1);
+  assert.ok(readAck(owner).delivered[event.id], 'worker event is acknowledged alongside its reminder');
+  const states = JSON.parse(await fs.readFile(path.join(process.env.RULES_SHARED, 'board/continuation/busy.json')));
+  assert.ok(Object.values(states).every(entry => entry.count === 1));
+  const followupEvent = emit('followup-event');
+  const guarded = hook({ ...busyInput, stop_hook_active: true });
+  assert.equal(guarded.stdout, ''); assert.equal(guarded.stderr, '');
+  assert.equal(readAck(owner).delivered[followupEvent.id], undefined, 'follow-up Stop does not acknowledge or nudge');
+  const repeated = hook(busyInput);
+  assert.match(JSON.parse(repeated.stdout).reason, /followup-event/);
+  assert.doesNotMatch(JSON.parse(repeated.stdout).reason, /Task board continuation/);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(process.env.RULES_SHARED, 'board/continuation/busy.json'))), states);
+
+  setTask('answer-hook', 'ready', { next: 'dispatch after answer' }, now);
+  const answer = addQuestion({ project: 'answer-hook', raisedBy: 'answer-owner', question: 'Choose?', options: ['A', 'B'],
+    default: 'A', deadline: iso(now + HOUR) }, now);
+  updateQuestion(answer, 'answer', { choice: 'A' }, now + 1);
+  const answered = hook({ session_id: 'answer-owner', session_title: 'answer-hook 主对话' });
+  assert.equal(answered.status, 0, answered.stderr);
+  assert.match(JSON.parse(answered.stdout).reason, /User answered: A/);
+  assert.match(JSON.parse(answered.stdout).reason, /ready.*start it now/);
+
+  setTask('start-hook', 'ready', { next: 'dispatch on Stop' }, now);
+  appendEvent({ owner: 'start-owner', event: 'finished', runId: 'startup-worker', name: 'startup-worker', account: 'fixture' });
+  const startup = hook({ session_id: 'start-owner', session_title: 'start-hook 主对话', hook_event_name: 'SessionStart', source: 'resume' });
+  assert.match(JSON.parse(startup.stdout).hookSpecificOutput.additionalContext, /startup-worker/);
+  assert.doesNotMatch(startup.stdout, /Task board continuation/);
+  await assert.rejects(fs.access(path.join(process.env.RULES_SHARED, 'board/continuation/start-hook.json')), { code: 'ENOENT' });
+
+  setTask('watch-hook', 'ready', { next: 'dispatch with watcher' }, now);
+  appendEvent({ owner: 'watch-owner', event: 'running', runId: 'uncovered-worker', name: 'uncovered-worker', account: 'fixture', pid: process.pid });
+  const watcher = hook({ session_id: 'watch-owner', session_title: 'watch-hook 主对话', background_tasks: [] });
+  assert.match(JSON.parse(watcher.stdout).reason, /arm the watcher/);
+  assert.match(JSON.parse(watcher.stdout).reason, /ready.*start it now/);
+
+  setTask('slow-hook', 'ready', { next: 'retry board read' }, now);
+  const slowPreload = path.join(scratch, 'slow-board-read.mjs');
+  await fs.writeFile(slowPreload, `import fs from 'node:fs/promises';
+const read = fs.readFile;
+fs.readFile = async (file, ...args) => {
+  if (String(file).endsWith('/slow-hook/board.json')) {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return read(file, 'utf8'); // Simulate a read that completes after cancellation.
+  }
+  return read(file, ...args);
+};`);
+  const slowEvent = appendEvent({ owner: 'slow-owner', event: 'finished', runId: 'priority-result', name: 'priority-result', account: 'fixture' });
+  const slow = hook({ session_id: 'slow-owner', session_title: 'slow-hook 主对话' }, slowPreload);
+  assert.equal(slow.status, 0, slow.stderr);
+  assert.match(JSON.parse(slow.stdout).reason, /priority-result/);
+  assert.doesNotMatch(slow.stdout, /Task board continuation/);
+  assert.ok(readAck('slow-owner').delivered[slowEvent.id]);
+  await assert.rejects(fs.access(path.join(process.env.RULES_SHARED, 'board/continuation/slow-hook.json')), { code: 'ENOENT' });
+  const retry = hook({ session_id: 'slow-owner', session_title: 'slow-hook 主对话' });
+  assert.equal(retry.status, 2, retry.stderr);
+  assert.match(retry.stderr, /ready.*start it now/, 'cancelled reads leave the reminder eligible');
+
+  setTask('corrupt-hook', 'ready', { next: 'read after repair' }, now);
+  await fs.writeFile(path.join(scratch, 'corrupt-hook/board.json'), '{');
+  appendEvent({ owner: 'corrupt-owner', event: 'finished', runId: 'corrupt-board-result', name: 'corrupt-board-result', account: 'fixture' });
+  const corrupt = hook({ session_id: 'corrupt-owner', session_title: 'corrupt-hook 主对话' });
+  assert.match(JSON.parse(corrupt.stdout).reason, /corrupt-board-result/, 'corrupt board does not suppress inbox output');
+
+  setTask('rules-hook', 'ready', { next: 'dispatch after rules' }, now);
+  process.env.RULES_DIGEST = path.join(scratch, 'fixture-rules.md');
+  await fs.writeFile(process.env.RULES_DIGEST, '# Global Rules\nversion: 2030-01-01.2\n\n## Worker Rules\n- New fixture rule.\n');
+  await fs.writeFile(path.join(process.env.RULES_SHARED, 'rules-seen.json'), JSON.stringify({
+    'rules-owner': { version: '2030-01-01.1', orchestrator: true, title: 'rules-hook 主对话' },
+    __versions: { '2030-01-01.1': ['- Old fixture rule.'] },
+  }));
+  const rules = hook({ session_id: 'rules-owner', session_title: 'rules-hook 主对话' });
+  assert.equal(rules.status, 0, rules.stderr);
+  assert.match(JSON.parse(rules.stdout).reason, /Changes since the version you last saw/);
+  assert.match(JSON.parse(rules.stdout).reason, /ready.*start it now/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(process.env.RULES_SHARED, 'rules-seen.json')))['rules-owner'].version, '2030-01-01.2');
 } finally {
   for (const [name, value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[name];

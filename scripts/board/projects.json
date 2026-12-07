@@ -1,9 +1,10 @@
 {
   "video-agent": {
     "label": "VAK",
+    "aliases": ["Video Agent Kit"],
     "productionReleases": "/Users/bytedance/code/.claude-data/orchestrator/video-agent/prod-releases.tsv"
   },
-  "vesdk-mainline": { "label": "Webview" },
-  "lynx-view": { "label": "Lynx" },
+  "vesdk-mainline": { "label": "Webview", "aliases": ["Webview 问题跟进"] },
+  "lynx-view": { "label": "Lynx", "aliases": ["Lynx Game"] },
   "orchestrator": { "label": "全局规则" }
 }

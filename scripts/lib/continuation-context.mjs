@@ -9,7 +9,8 @@ export function projectForTitle(title, boards) {
   if (typeof title !== 'string' || !/主对话$/.test(title.trim())) return null;
   const name = title.trim().replace(/\s*主对话$/, '').toLowerCase();
   const matches = [...new Set([...Object.keys(projects), ...boards])].filter(project =>
-    project.toLowerCase() === name || projects[project]?.label.toLowerCase() === name);
+    [project, projects[project]?.label, ...(projects[project]?.aliases ?? [])]
+      .some(alias => alias?.toLowerCase() === name));
   return matches.length === 1 ? matches[0] : null;
 }
 

@@ -76,10 +76,29 @@ try {
     }
     const background = start ? { covered: new Set(), suppressed: new Set() }
       : await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
+    let continuation, continuationDelivered = false;
+    const boardReason = () => {
+      if (start || continuationDelivered) return Promise.resolve('');
+      return continuation ??= (async () => {
+        const project = continuationProject(input, seen);
+        if (!project) return '';
+        // Reserve time for the inbox output and its acknowledgement. Slow board
+        // I/O stays eligible for the next Stop without starving worker results.
+        const budget = Math.min(40, deadlineAt - Date.now() - 40);
+        if (budget <= 0) return '';
+        const signal = AbortSignal.timeout(budget);
+        return Promise.race([
+          nudgeContinuation(project, Date.now(), { signal }).catch(() => ''),
+          new Promise(resolve => signal.addEventListener('abort', () => resolve(''), { once: true })),
+        ]);
+      })().catch(() => '');
+    };
     const output = async (notice) => {
-      const reason = `${notice}\n\n${REPLY_LANGUAGE_REMINDER}`;
+      const reminder = await boardReason();
+      const reason = [notice, reminder, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
       await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
         : { decision: 'block', reason });
+      if (reminder) continuationDelivered = true;
       if (rules) rules.delivered = true;
     };
     const outputWithAnswers = async (reason, onlyAnswers = false) => {
@@ -102,10 +121,7 @@ try {
     if (await outputWithAnswers('', true)) return;
     if (rules) { await output(rulesReason); return; }
     const continueBoard = async () => {
-      if (start) return;
-      const project = continuationProject(input, seen);
-      if (!project) return;
-      const reason = await nudgeContinuation(project);
+      const reason = await boardReason();
       if (!reason) return;
       await new Promise((resolve, reject) => process.stderr.write(`${reason}\n\n${REPLY_LANGUAGE_REMINDER}\n`, error => error ? reject(error) : resolve()));
       process.exitCode = 2;
