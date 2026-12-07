@@ -8,11 +8,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, addCard, androidScopes,
-  digest, update, read, calls, pass, blocked, lease, short, project, register, readOnlyUrl }) => {
+  digest, update, read, calls, pass, blocked, lease, short, project, register, readOnlyUrl, appendCards, card: cardRow }) => {
   const { accountCard, androidAccount, androidScopes: scopes } = setupAndroidAccount();
   const pinned = { ...scopes, testApkSha256: digest(), deviceTestScreenRecord: true };
   const card = 'C-screenrecord';
   addCard(card, pinned);
+  addCard('C-record-denied', pinned, { approved: false });
+  appendCards(cardRow('C-record-wrong-project', 'asked', 'other-project', pinned), cardRow('C-record-wrong-project', 'answered', 'other-project'));
   let count = 0;
   const next = () => path.join(dir, `record-${++count}.mp4`);
   const args = (out = next(), approval = card, sec = '1') => [...androidAccount, '--approved-card', approval, '--seconds', sec, '--out', out];
@@ -26,6 +28,8 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     return got;
   };
   refuse('PROTECTED_APP', accountCard); // Existing screenshot approval grants no recording scope.
+  refuse('PROTECTED_APP', 'C-record-denied');
+  refuse('PROTECTED_APP', 'C-record-wrong-project');
   addCard('C-no-pin', { ...scopes, deviceTestScreenRecord: true });
   refuse('PROTECTED_APP', 'C-no-pin');
   addCard('C-wrong-device', { ...pinned, devices: ['iphone11'] });
@@ -62,9 +66,14 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
   update({ background: false, androidPID: 0 }); refuse('APP_NOT_RUNNING'); update({ androidPID: 330 });
   assert.ok(!calls().slice(beforeScreen).some(row => row.args.some(arg => /'input'|'wm'/.test(arg))));
   const out = next();
+  const orphan = '/sdcard/res-screenrecord-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.mp4';
+  fs.writeFileSync(path.join(dir, path.basename(orphan)), 'old capture');
+  const unrelated = path.join(dir, 'res-screenrecord-not-a-uuid.mp4'); fs.writeFileSync(unrelated, 'keep');
   const happy = pass('screenrecord', 's21', '--bundle', env.FIXTURE_BUNDLE, '--approved-card', card, '--seconds', '1', '--out', out);
   assert.equal(happy.status, 'PASS');
   assert.equal(happy.deviceFileRemoved, true);
+  assert.ok(happy.recovery.removed.some(row => row.deviceFile === orphan && row.removed === true));
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
   assert.equal(happy.foregroundLost, false);
   assert.equal(happy.retained, true);
   assert.equal(happy.size, fs.statSync(out).size);
@@ -75,6 +84,11 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
   assert.ok(!fs.existsSync(path.join(dir, path.basename(happy.deviceFile))));
   assert.match(recordCalls().at(-1).args[3], /screenrecord --time-limit/);
   assert.ok(!recordCalls().at(-1).args[3].includes('--audio'));
+  fs.writeFileSync(path.join(dir, path.basename(orphan)), 'old capture');
+  update({ recordRecoveryFailure: true });
+  const failedRecovery = JSON.parse(refuse('RECORDING_RECOVERY_UNVERIFIED').stdout).details;
+  assert.equal(failedRecovery.recovery.removed[0].removed, false);
+  update({ recordRecoveryFailure: false });
   for (const [fields, status] of [
     [{ recordExitCode: 1 }, 'RECORDING_FAILED'], [{ recordPullFailure: true }, 'RECORDING_PULL_FAILED'],
     [{ recordNoFile: true }, 'RECORDING_PULL_FAILED'], [{ recordEmpty: true }, 'RECORDING_SIZE'],
@@ -123,6 +137,11 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     const concurrentFile = next();
     const active = run('screenrecord', 's21', ...args(concurrentFile, card, '30'));
     await waitStart(startFile);
+    const pending = JSON.parse(fs.readFileSync(concurrentFile + '.receipt.json'));
+    assert.equal(pending.status, 'PENDING');
+    assert.equal(pending.device, 's21');
+    assert.equal(pending.deviceFile, fs.readFileSync(startFile, 'utf8'));
+    assert.equal(fs.statSync(concurrentFile + '.receipt.json').mode & 0o777, 0o600);
     const metadataFile = path.join(dir, 'locks', '.device-kit-endpoint-s21.lock');
     let metadata;
     for (let i = 0; i < 100 && !metadata; i++) {
@@ -164,11 +183,31 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     update({ recordStartFile: cancelStart, background: false });
     const cancelFile = next(), cancelled = run('screenrecord', 's21', ...args(cancelFile, card, '10'));
     await waitStart(cancelStart);
-    cancelled.kill('SIGTERM');
+    cancelled.kill('SIGINT'); await delay(50); cancelled.kill('SIGINT');
     const interrupted = await cancelled.finished;
     assert.notEqual(interrupted.status, 0); assert.equal(JSON.parse(interrupted.stdout).status, 'CANCELLED');
     assert.equal(JSON.parse(interrupted.stdout).details.deviceFileRemoved, true);
     assert.ok(!fs.existsSync(cancelFile));
+
+    const fatalStart = path.join(dir, 'fatal-start');
+    update({ recordStartFile: fatalStart, background: false });
+    const fatalFile = next(), fatal = run('screenrecord', 's21', ...args(fatalFile, card, '10'));
+    await waitStart(fatalStart);
+    const fatalPending = JSON.parse(fs.readFileSync(fatalFile + '.receipt.json'));
+    fatal.kill('SIGKILL'); await fatal.finished;
+    assert.equal(JSON.parse(fs.readFileSync(fatalFile + '.receipt.json')).status, 'PENDING');
+    update({ recordHold: false });
+    const recovered = pass('screenrecord', 's21', ...args());
+    assert.ok(recovered.recovery.removed.some(row => row.deviceFile === fatalPending.deviceFile && row.removed));
+    assert.ok(recovered.recovery.resolvedReceipts.some(file => file.endsWith(path.basename(fatalFile) + '.receipt.json')));
+    assert.equal(JSON.parse(fs.readFileSync(fatalFile + '.receipt.json')).status, 'RECOVERED');
+
+    const receiptFailedFile = next(), receiptBackup = path.join(dir, 'pending-receipt-backup.json');
+    update({ recordReceiptFailure: true, recordReceiptPath: receiptFailedFile + '.receipt.json', recordReceiptBackup: receiptBackup });
+    blocked('RECORDING_RECEIPT_FAILED', 'screenrecord', 's21', ...args(receiptFailedFile));
+    assert.ok(!fs.existsSync(receiptFailedFile));
+    fs.copyFileSync(receiptBackup, receiptFailedFile + '.receipt.json');
+    update({ recordReceiptFailure: false, recordHold: true });
 
     const changedStart = path.join(dir, 'changed-start');
     update({ recordStartFile: changedStart });

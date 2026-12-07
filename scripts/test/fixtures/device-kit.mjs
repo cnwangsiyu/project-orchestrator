@@ -252,6 +252,18 @@ else if (tool === 'xcrun') {
   const action = args[2], script = args[3] ?? '';
   const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
   if (action === 'get-state') out('device');
+  else if (action === 'shell' && script.includes("'res-screenrecord-leftovers'")) {
+    const pattern = /^res-screenrecord-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.mp4$/;
+    for (const name of fs.readdirSync(process.env.RES_DIR).filter(name => pattern.test(name))) out('/sdcard/' + name);
+  }
+  else if (action === 'shell' && script.includes("'res-screenrecord-recover'")) {
+    const match = script.match(/'(\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4)'$/);
+    if (!match) error('unexpected recording recovery');
+    if (s.recordRecoveryFailure) { out('REMOVE_FAILED'); process.exit(0); }
+    const local = path.join(process.env.RES_DIR, path.basename(match[1]));
+    for (const suffix of ['', '.stop', '.finish']) fs.rmSync(local + suffix, { force: true });
+    out('REMOVED');
+  }
   else if (action === 'shell' && script.includes("'res-screenrecord'")) {
     const match = script.match(/'res-screenrecord' '(\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4)' '([0-9]+)' '([0-9]+)'$/);
     if (!match) error('unexpected recording supervisor');
@@ -266,6 +278,10 @@ else if (tool === 'xcrun') {
   else if (action === 'exec-out' && args[3] === 'cat') {
     if (!/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(args[4])) error('unexpected recording pull');
     if (s.recordPullFailure) error('fixture recording pull failed');
+    if (s.recordReceiptFailure) {
+      fs.copyFileSync(s.recordReceiptPath, s.recordReceiptBackup);
+      fs.unlinkSync(s.recordReceiptPath);
+    }
     if (s.recordOversize) {
       const bytes = Buffer.alloc(1024 * 1024);
       let left = 201;

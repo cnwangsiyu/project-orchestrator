@@ -219,8 +219,8 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       try { checkLease(); } catch (caught) { error ??= caught; kill(); }
     }, 2000);
     const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', terminate);
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', terminate);
     child.on('close', code => {
       filtered?.end();
       clearTimeout(timer);
@@ -1232,11 +1232,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!opts.name) opts.name = registryRow(opts.bundle)?.name;
       let decision;
       const app = await owned(opts, 'screenrecord', undefined, value => { decision = value; });
-      if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact approved app before recording');
       return recordAndroidScreen({ device, bundle: opts.bundle, seconds: Number(opts.seconds), out: path.resolve(opts.out),
         card: opts['approved-card'], installedSha256: app.sha256, lease, checkLease,
         keepOnForegroundLost: decision.scope.screenRecordKeepOnForegroundLost === true,
-        fail, writeNew, screenIssue: androidScreenIssue });
+        fail, writeNew, screenIssue: androidScreenIssue, root, deviceId: id, project: context.project, task: context.task,
+        withRecoveryLock: action => lock('screenrecord-recovery-' + id, checkLease, action, { label: 'screenrecord-recovery' }),
+        checkAppRunning: async () => {
+          if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact approved app before recording');
+        } });
     },
     screenshot: async opts => {
       const approvedAndroid = !device.ios && !!opts['approved-card'];

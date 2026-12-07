@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { cleanupRecordingStage, durableRecordingJson, pendingRecordingReceipt, recordingDirectory, recordingJournal, recoverRecordings, validateRecordingOutput } from './device-recording-recovery.mjs';
 
 export const recordingByteLimit = 200 * 1024 * 1024;
 
@@ -18,23 +19,26 @@ own() {
 }
 signal_own() { own && kill "-$1" "\${pid:?}" 2>/dev/null || :; }
 cleanup() {
-  trap - EXIT HUP INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
   signal_own KILL
   [ -z "$pid" ] || wait "$pid" 2>/dev/null || :
   rm -f -- "\${file:?}" "\${stop:?}" "\${finish:?}"
   if [ ! -e "$file" ] && [ ! -e "$stop" ] && [ ! -e "$finish" ]; then
-    printf 'REMOVED\\n'
-  else printf 'REMOVE_FAILED\\n'; fi
+    printf 'REMOVED\\n' || :
+  else printf 'REMOVE_FAILED\\n' || :; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+trap '' PIPE
 umask 077
+# Android ulimit -f counts 512-byte blocks: 195312 blocks is about 95 MiB.
 ulimit -f 195312 || exit 1
 deadline=$(( $(date +%s) + lifetime ))
 screenrecord --time-limit "$seconds" --bit-rate 4000000 "$file" >/dev/null 2>&1 &
 pid=$!
 birth=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
-printf 'START %s\\n' "$pid"
+printf 'START %s\\n' "$pid" || :
 stopping=0
 while own; do
   now=$(date +%s)
@@ -46,18 +50,20 @@ while own; do
 done
 wait "$pid"; result=$?
 pid=
-printf 'DONE %s\\n' "$result"
+printf 'DONE %s\\n' "$result" || :
 while [ ! -e "$finish" ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 1; done
 `;
 
 export async function recordAndroidScreen({ device, bundle, seconds, out, card, installedSha256, lease,
-  checkLease, keepOnForegroundLost, fail, writeNew, screenIssue }) {
+  checkLease, keepOnForegroundLost, fail, writeNew, screenIssue, deviceId, root, project, task,
+  withRecoveryLock, checkAppRunning, taskDir = process.cwd() }) {
   const deviceFile = '/sdcard/res-screenrecord-' + randomUUID() + '.mp4';
   const receiptPath = out + '.receipt.json';
-  const receipt = { bundle, card, installedSha256, requestedSeconds: seconds, bitRate: 4000000,
+  const receipt = { schema: 'res-screenrecord-v1', device: deviceId, project, task, bundle, card, installedSha256, outputPath: out, requestedSeconds: seconds, bitRate: 4000000,
     audio: false, byteLimit: recordingByteLimit, deviceFile, foregroundLost: false,
     foregroundChecks: [], deviceFileRemoved: 'UNVERIFIED', retained: false };
   let staging, fd, retainedIdentity, recording, result, closed = false, done = false, started = false, recordingError, issue;
+  let journal, pending, receiptIdentity, directory, stageIdentity, stageFileIdentity;
   let protocol = '', protocolBytes = 0;
   const observe = async phase => {
     checkLease();
@@ -77,14 +83,43 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
       throw error;
     }
   };
-  const control = suffix => device.recordingControl(deviceFile, suffix);
+  const control = async suffix => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await device.recordingControl(deviceFile, suffix); }
+      catch (error) { if (error.kind !== 'CANCELLED' || attempt === 2) throw error; }
+    }
+  };
+  const cancel = signal => { issue ??= Object.assign(Error(`device step interrupted by ${signal}`), { kind: 'CANCELLED' }); };
+  const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
+  process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);
+  const discard = () => {
+    if (!receipt.retained) return;
+    // Never follow a replaced parent or remove someone else's replacement file.
+    if (recordingDirectory(path.dirname(out)).path !== directory.path) throw Error('published recording directory changed');
+    const current = fs.lstatSync(out, { throwIfNoEntry: false });
+    if (current?.ino === retainedIdentity.ino && current.dev === retainedIdentity.dev) fs.unlinkSync(out);
+    receipt.retained = false; delete receipt.out;
+  };
   try {
     if (Date.now() + (seconds + 25) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and 25 seconds of cleanup');
-    await observe('start');
+    await withRecoveryLock(async () => {
+      journal = recordingJournal(root, deviceId);
+      receipt.recovery = await recoverRecordings({ device, deviceId, journal, taskDir, card, project });
+      await checkAppRunning();
+      await observe('start');
+      if (Date.now() + (seconds + 25) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and cleanup after recovery');
+      directory = recordingDirectory(path.dirname(out));
+      validateRecordingOutput(out, taskDir, directory);
+      receiptIdentity = durableRecordingJson(receiptPath, pendingRecordingReceipt(receipt));
+      pending = journal.add(pendingRecordingReceipt(receipt), receiptPath, directory, receiptIdentity, lease);
+    });
     staging = fs.mkdtempSync(path.join(path.dirname(out), '.res-screenrecord-'));
     fs.chmodSync(staging, 0o700);
+    stageIdentity = recordingDirectory(staging);
     const stagedFile = path.join(staging, 'capture.mp4');
     fd = fs.openSync(stagedFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+    stageFileIdentity = fs.fstatSync(fd);
+    journal.update(pending, { stagedDirectory: stageIdentity, stagedFileIdentity: stageFileIdentity });
     receipt.startedAt = new Date().toISOString();
     started = true;
     recording = device.screenrecord(deviceFile, seconds, seconds + 20, {
@@ -133,6 +168,8 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
         // link is no-clobber, including if another caller creates --out mid-pull.
         if (receipt.recordingExitCode === 0 || receipt.foregroundLost && keepOnForegroundLost) {
           retainedIdentity = fs.statSync(stagedFile);
+          journal.update(pending, { publishedIdentity: retainedIdentity });
+          validateRecordingOutput(out, taskDir, directory);
           fs.linkSync(stagedFile, out); receipt.retained = true; receipt.out = out;
         }
       }
@@ -140,7 +177,7 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     if (recordingError) throw recordingError;
     if (issue) throw issue;
     if (!receipt.retained || receipt.recordingExitCode !== 0) fail('RECORDING_FAILED', 'screenrecord did not complete successfully');
-  } catch (error) { issue ??= error; }
+  } catch (error) { issue ??= error; if (error.details?.recovery) receipt.recovery = error.details.recovery; }
   finally {
     if (recording && !closed) {
       try { await control('stop'); await control('finish'); }
@@ -148,7 +185,6 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     }
     if (recording) await recording;
     if (fd !== undefined) fs.closeSync(fd);
-    if (staging) fs.rmSync(staging, { recursive: true, force: true });
     if (recording && (receipt.deviceFileRemoved !== true || result?.timedOut || result?.code !== 0 || recordingError)) {
       if (receipt.deviceFileRemoved !== true) {
         const cleanupIssue = Object.assign(Error('device recording cleanup could not be verified'), { kind: 'RECORDING_CLEANUP_UNVERIFIED' });
@@ -157,12 +193,37 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
       issue ??= recordingError ?? Object.assign(Error('device recording transport did not complete'), { kind: 'RECORDING_FAILED' });
     }
     if (issue && receipt.retained && !(receipt.foregroundLost && keepOnForegroundLost && issue.kind === 'FOREGROUND_MISMATCH')) {
-      const current = fs.lstatSync(out, { throwIfNoEntry: false });
-      if (current?.ino === retainedIdentity.ino && current.dev === retainedIdentity.dev) fs.unlinkSync(out);
-      receipt.retained = false; delete receipt.out;
+      try { discard(); } catch { receipt.localFileRemoved = 'UNVERIFIED'; }
+    }
+    if (staging) {
+      try { cleanupRecordingStage(stageIdentity, stageFileIdentity, directory); }
+      catch (error) {
+        receipt.localStageRemoved = 'UNVERIFIED';
+        issue ??= Object.assign(Error('local recording cleanup could not be verified'), { kind: 'RECORDING_CLEANUP_UNVERIFIED' });
+        try { discard(); } catch { receipt.localFileRemoved = 'UNVERIFIED'; }
+      }
     }
     receipt.status = issue?.kind ?? (issue ? 'FAILED' : 'PASS');
-    writeNew(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
+    receipt.pendingCleanup = !!pending && (receipt.deviceFileRemoved !== true || receipt.localStageRemoved === 'UNVERIFIED' || receipt.localFileRemoved === 'UNVERIFIED');
+    try {
+      if (receiptIdentity) {
+        if (recordingDirectory(path.dirname(receiptPath)).path !== directory.path) throw Error('receipt directory changed');
+        receiptIdentity = durableRecordingJson(receiptPath, receipt, receiptIdentity);
+      } else writeNew(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
+      if (pending) {
+        if (!receipt.pendingCleanup) journal.remove(pending);
+        else journal.update(pending, { ...receipt, status: 'PENDING_CLEANUP', receiptIdentity });
+      }
+    } catch (error) {
+      try { discard(); } catch (cleanupError) { receipt.localFileRemoved = 'UNVERIFIED'; }
+      issue = Object.assign(Error('final recording receipt could not be written'), { kind: 'RECORDING_RECEIPT_FAILED' });
+      receipt.status = issue.kind;
+      if (pending) {
+        try { journal.update(pending, { status: 'PENDING_CLEANUP', retained: false }); } catch { /* Keep the original durable pending journal. */ }
+      }
+    } finally {
+      process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', terminate);
+    }
   }
   if (issue) fail(issue.kind ?? 'FAILED', issue.message, { ...receipt, receipt: receiptPath });
   return { ...receipt, receipt: receiptPath };

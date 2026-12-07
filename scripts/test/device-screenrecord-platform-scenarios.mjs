@@ -62,6 +62,16 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     const abandoned = run(1, 2);
     assert.match((await abandoned.finished).stdout, /^REMOVED$/m);
     assert.ok(!fs.existsSync(abandoned.file));
+    // adbd can close stdout without sending HUP. Close the real script's pipe
+    // after START; later DONE/cleanup printf writes must not skip its EXIT trap.
+    const disconnected = run(1, 3);
+    let pipeClosed = false;
+    disconnected.child.stdout.on('data', () => {
+      if (!pipeClosed && /^START /m.test(disconnected.output())) { pipeClosed = true; disconnected.child.stdout.destroy(); }
+    });
+    await disconnected.finished;
+    assert.equal(pipeClosed, true);
+    for (const suffix of ['', '.stop', '.finish']) assert.ok(!fs.existsSync(disconnected.file + suffix));
     const rejected = spawnSync('sh', ['-c', script, 'res-screenrecord', path.join(dir, 'other.mp4'), '1', '2']);
     assert.equal(rejected.status, 2);
   } finally {

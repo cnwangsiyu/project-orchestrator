@@ -1,6 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { androidRecordingScript } from './device-screenrecord.mjs';
+import { recordingDevicePath } from './device-recording-recovery.mjs';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1037,19 +1038,46 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     screenrecord: (file, seconds, lifetime, options) => {
-      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file)) throw Error('invalid recording path or platform');
+      if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording path or platform');
       return shellResult(['sh', '-c', androidRecordingScript, 'res-screenrecord', file, String(seconds), String(lifetime)], options);
     },
     recordingControl: async (file, suffix) => {
-      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file) || !['stop', 'finish'].includes(suffix)) throw Error('invalid recording control');
+      if (ios || !recordingDevicePath.test(file) || !['stop', 'finish'].includes(suffix)) throw Error('invalid recording control');
       return shell(['sh', '-c', 'if [ -e "$1" ] || [ -L "$1" ]; then [ -f "$1" ] && [ ! -L "$1" ]; else set -C; : > "${1:?}"; fi',
         'res-screenrecord-control', file + '.' + suffix], 'screenrecord control', { timeout: 2500 });
     },
     pullRecording: (file, options) => {
-      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file)) throw Error('invalid recording path or platform');
+      if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording path or platform');
       // Stream the named output into an already-open 0600 descriptor. adb pull
       // would reopen a pathname and could change its mode or follow a symlink.
       return adb(['exec-out', 'cat', file], options);
+    },
+    recordingLeftovers: async () => {
+      if (ios) throw Error('Android recording recovery only');
+      const output = await shell(['sh', '-c', `
+for file in /sdcard/res-screenrecord-????????-????-????-????-????????????.mp4; do
+  printf '%s\\n' "$file" | grep -Eq '^/sdcard/res-screenrecord-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.mp4$' || continue
+  [ -e "$file" ] || [ -L "$file" ] || continue
+  printf '%s\\n' "$file" || exit 1
+done`, 'res-screenrecord-leftovers'], 'recording leftovers', { timeout: 2500 });
+      return output.trim() ? output.trim().split(/\r?\n/) : [];
+    },
+    removeRecording: async file => {
+      if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording recovery path');
+      const output = await shell(['sh', '-c', `
+file=$1; stop="\${file:?}.stop"; finish="\${file:?}.finish"
+# Give a surviving kit supervisor a chance to stop its own PID before removal.
+if [ -e "$file" ] || [ -L "$file" ]; then
+  for control in "$stop" "$finish"; do
+    if [ ! -e "$control" ] && [ ! -L "$control" ]; then (set -C; : > "$control") || exit 1; fi
+  done
+  sleep 4
+fi
+rm -f -- "\${file:?}" "\${stop:?}" "\${finish:?}" || exit 1
+[ ! -e "$file" ] && [ ! -L "$file" ] && [ ! -e "$stop" ] && [ ! -L "$stop" ] && [ ! -e "$finish" ] && [ ! -L "$finish" ] || exit 1
+printf 'REMOVED\\n'
+`, 'res-screenrecord-recover', file], 'recording leftover removal', { timeout: 8000 });
+      return output.trim() === 'REMOVED';
     },
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     settings: async () => {
