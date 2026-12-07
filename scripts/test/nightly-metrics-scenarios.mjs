@@ -135,6 +135,13 @@ const invalidAction = deliveryPlan(result, {actions: [{orchestrator: 'Video 主�
 assert.equal(invalidAction.droppedActions.length, 1);
 assert.deepEqual(invalidAction.droppedActions[0].findingIds, ['made-up']);
 assert.equal(invalidAction.messages.length, 2, 'deterministic findings survive bad model advice');
+assert.match(invalidAction.droppedActions[0].reason, /owned/);
+const unknownActions = deliveryPlan(result, {actions: [
+  {orchestrator: 'Missing 主对话', findingIds: ['unrouted'], text: 'missing recipient advice'},
+  {orchestrator: 'Remote 主对话', findingIds: ['unrouted'], text: 'recipient without session advice'}
+]}, recipients, '/report');
+assert.deepEqual(unknownActions.droppedActions.map(a => a.reason), ['unknown recipient', 'unknown recipient']);
+assert.equal(unknownActions.messages.length, 2, 'unknown recipients do not stop valid deterministic messages');
 const weeklyResult = computeNightly({...base, day: '2026-11-16'});
 const weeklyPlan = deliveryPlan(weeklyResult, {actions: [{orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'video-agent', evidence: ['/fixtures/week.json#video-agent'], text: 'own weekly proposal'}]}, recipients, '/report');
 assert.equal(weeklyPlan.messages.length, 1); assert.equal(weeklyPlan.messages[0].owner, 'video-session');
@@ -187,6 +194,25 @@ assert.equal(multiProjectWeekly.messages.length, 3);
 assert.equal(multiProjectWeekly.droppedActions.length, 2);
 assert.ok(multiProjectWeekly.messages.every(m => !/wrong project|wrong evidence/.test(m.text)));
 console.log('PASS historical session aliases, renamed owners, retired mini secretary, own overdue questions and evidenced multi-project weekly scope');
+
+const sharedTitle = 'Shared 主对话';
+const separateProjects = nightlyRecipients({globalRules: {acknowledgements: [
+  {orchestrator: sharedTitle, session: 'android-old', project: 'dora-android', at: 1},
+  {orchestrator: sharedTitle, session: 'ios-old', project: 'dora-ios', at: 2},
+  {orchestrator: sharedTitle, session: 'android-new', project: 'dora-android', at: 3}
+]}}, [{name: sharedTitle, sessionId: 'ios-new', project: 'dora-ios'}]);
+assert.equal(separateProjects.length, 2, 'different known projects must not merge by title');
+const androidRow = separateProjects.find(r => r.project === 'dora-android');
+const iosRow = separateProjects.find(r => r.project === 'dora-ios');
+assert.equal(androidRow.owner, 'android-new'); assert.equal(iosRow.owner, 'ios-new');
+assert.deepEqual(androidRow.projects, ['dora-android']); assert.deepEqual(iosRow.projects, ['dora-ios']);
+assert.ok(androidRow.aliases.includes('android-old') && !androidRow.aliases.includes('ios-old'));
+assert.ok(iosRow.aliases.includes('ios-old') && !iosRow.aliases.includes('android-new'));
+const agentConflict = nightlyRecipients({globalRules: {acknowledgements: [
+  {orchestrator: sharedTitle, session: 'android-owner', project: 'dora-android'}
+]}}, [{name: sharedTitle, sessionId: 'ios-owner', project: 'dora-ios'}]);
+assert.equal(agentConflict.length, 2, 'agent title match must also respect a different known project');
+console.log('PASS unknown-recipient reasons and project isolation for acknowledgement and agent title matches');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-delivery-'));
 const saved = process.env.RULES_SHARED; process.env.RULES_SHARED = tmp;

@@ -6,9 +6,12 @@ import path from 'node:path';
 
 export function nightlyRecipients(review, agents = [], roster = '') {
   const rows = [];
+  // Session identity can join projects; a shared title alone cannot.
+  const matchRow = (name, session, project) => rows.find(r => validOwner(session) && r.aliases.includes(session))
+    ?? rows.find(r => r.aliases.includes(name) && (!project || !r.projects.length || r.projects.includes(project)));
   for (const a of review?.globalRules?.acknowledgements ?? []) {
     if (retiredOrchestratorTitle(a.orchestrator)) continue;
-    const match = rows.find(r => r.aliases.includes(a.orchestrator) || validOwner(a.session) && r.aliases.includes(a.session));
+    const match = matchRow(a.orchestrator, a.session, a.project);
     if (!match) {
       rows.push({ name: a.orchestrator, owner: a.session, project: a.project, host: a.host,
         aliases: [a.orchestrator, a.session].filter(Boolean), projects: a.project ? [a.project] : [], at: a.at ?? 0 });
@@ -26,7 +29,7 @@ export function nightlyRecipients(review, agents = [], roster = '') {
   }
   for (const a of Array.isArray(agents) ? agents : []) {
     if (!/主对话$/.test(a?.name ?? '') || retiredOrchestratorTitle(a.name)) continue;
-    const match = rows.find(r => r.aliases.includes(a.name) || a.sessionId && r.aliases.includes(a.sessionId));
+    const match = matchRow(a.name, a.sessionId, a.project);
     // Only sessionId can be used by hooks; a job id is not a session identity.
     if (match) {
       match.aliases = [...new Set([...match.aliases, a.name, a.sessionId].filter(Boolean))];
@@ -90,6 +93,7 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
     const drop = (reason, findingIds = a?.findingIds) => droppedActions.push({ index, recipient: a?.orchestrator ?? null, findingIds, reason });
     if (typeof a?.text !== 'string' || !a.text.trim()) { drop('model action requires concrete text'); continue; }
     const recipient = resolve(a.orchestrator);
+    if (!recipient || !validOwner(recipient.owner)) { drop('unknown recipient'); continue; }
     const ownedFindings = recipient ? result.findings.filter(f => f.class !== 'weekly' && !f.scriptOnly &&
       (f.items?.length ? f.items.some(i => (resolve(i.owner) ?? resolve(i.project) ?? routing)?.owner === recipient.owner)
         : (resolve(f.owner) ?? resolve(f.project) ?? routing)?.owner === recipient.owner)) : [];

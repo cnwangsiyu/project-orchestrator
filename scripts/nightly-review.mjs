@@ -455,9 +455,10 @@ async function finish() {
   atomic(outbox, plan);
   const receipt = await deliverNightly(plan, { day, outFile: outbox });
   atomic(path.join(attemptDir, 'delivery.json'), receipt);
-  if (receipt.delivery !== 'sent') { update('notify', 'blocked', receipt.note); return 1; }
-  fs.appendFileSync(path.join(dir, `${day}.md`), `\nDelivery: ${receipt.sent.map(r => `${r.recipient}: ${r.delivery} (unconfirmed)`).join('; ') || 'no messages'}.\n`);
-  update('finish', 'done', '报告和 inbox 已交付；全局规则主对话直接出卡'); return 0;
+  const droppedSummary = `; dropped model actions: ${receipt.droppedActions.length} (see delivery.json)`;
+  fs.appendFileSync(path.join(dir, `${day}.md`), `\nDelivery: ${receipt.sent.map(r => `${r.recipient}: ${r.delivery} (unconfirmed)`).join('; ') || 'no messages'}${droppedSummary}.\n`);
+  if (receipt.delivery !== 'sent') { update('notify', 'blocked', receipt.note + droppedSummary); return 1; }
+  update('finish', 'done', '报告和 inbox 已交付；全局规则主对话直接出卡' + droppedSummary); return 0;
 }
 
 function newAttempt() {

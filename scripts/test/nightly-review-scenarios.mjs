@@ -87,7 +87,12 @@ if (scenario === 'long') {
 if (scenario !== 'no-report') {
   fs.writeFileSync(value('--out'), 'fixture final report');
   fs.writeFileSync(path.join(attempt, 'report.md'), 'fixture report ' + path.basename(attempt));
-  fs.writeFileSync(path.join(attempt, 'notify.json'), JSON.stringify({ actions: [], decisions: ['decisions', 'owner-offline'].includes(scenario) ? [{id: 'd1', question: '是否调整?', options: [{label: '维持', description: '保留当前策略'}, {label: '调整', description: '另行评估'}], recommended: 0, default: '不回答则保持现状'}] : [] }));
+  const actions = ['dropped-actions', 'owner-offline'].includes(scenario) ? [
+    {orchestrator: 'Missing 主对话', findingIds: ['unrouted'], text: 'unknown recipient advice'},
+    {orchestrator: '全局规则主对话', findingIds: ['unrouted'], text: 'wrong owner advice'},
+    {orchestrator: 'P 主对话', findingIds: ['unrouted'], text: 'valid owner advice'}
+  ] : [];
+  fs.writeFileSync(path.join(attempt, 'notify.json'), JSON.stringify({ actions, decisions: ['decisions', 'owner-offline'].includes(scenario) ? [{id: 'd1', question: '是否调整?', options: [{label: '维持', description: '保留当前策略'}, {label: '调整', description: '另行评估'}], recommended: 0, default: '不回答则保持现状'}] : [] }));
 }
 console.log('turn completed');
 `;
@@ -234,8 +239,23 @@ try {
   assert.equal(events.length, 1); assert.equal(events[0].owner, 'p-session'); assert.match(events[0].text, /task-0/);
   assert.equal(one.calls().filter(a => a[1] === 'claude-tools').length, 0);
   assert.match(fs.readFileSync(path.join(one.dir, day + '.md'), 'utf8'), /Metric.*Value[\s\S]*unrouted[\s\S]*Model analysis[\s\S]*fixture report/);
+  assert.match(fs.readFileSync(path.join(one.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 0 \(see delivery\.json\)/);
+  assert.match(one.status().note, /; dropped model actions: 0 \(see delivery\.json\)/);
   assert.equal(one.execute().status, 0); assert.equal(one.count('start-count'), 1);
   console.log('PASS one finding only in brief; direct recipient inbox; report includes script plus analysis; idempotent');
+
+  const dropped = fixture('dropped-actions'); const dr = dropped.execute();
+  assert.equal(dr.status, 0, dr.stdout + dr.stderr);
+  const droppedReceipt = json(path.join(dropped.run, 'attempt-1/delivery.json'));
+  assert.equal(droppedReceipt.droppedActions.length, 2);
+  assert.deepEqual(droppedReceipt.droppedActions.map(a => a.reason), ['unknown recipient', 'model action must reference only findings owned by its recipient']);
+  assert.match(fs.readFileSync(path.join(dropped.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 2 \(see delivery\.json\)/);
+  assert.match(dropped.status().note, /; dropped model actions: 2 \(see delivery\.json\)/);
+  const droppedEvents = fs.readFileSync(path.join(dropped.home, '.claude/orchestrator/_shared/worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(droppedEvents.length, 1); assert.equal(droppedEvents[0].owner, 'p-session');
+  assert.match(droppedEvents[0].text, /valid owner advice/);
+  assert.doesNotMatch(droppedEvents[0].text, /unknown recipient advice|wrong owner advice/);
+  console.log('PASS successful delivery surfaces dropped action count and keeps valid advice');
 
   const decisions = fixture('decisions'); assert.equal(decisions.execute().status, 0);
   const delivered = fs.readFileSync(path.join(decisions.home, '.claude/orchestrator/_shared/worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
@@ -248,6 +268,9 @@ try {
   assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
   assert.equal(offline.status().state, 'blocked');
   const receipt = () => json(path.join(offline.run, 'attempt-1/delivery.json'));
+  assert.equal(receipt().droppedActions.length, 2);
+  assert.match(offline.status().note, /; dropped model actions: 2 \(see delivery\.json\)/);
+  assert.match(fs.readFileSync(path.join(offline.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 2 \(see delivery\.json\)/);
   assert.equal(receipt().unresolved[0].recipient, '全局规则主对话');
   const findingEventId = receipt().sent.find(e => e.recipient === 'P 主对话').eventId;
   fs.writeFileSync(path.join(offline.home, 'owner-online'), '');
