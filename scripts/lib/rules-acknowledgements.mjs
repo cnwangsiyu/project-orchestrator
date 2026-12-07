@@ -28,7 +28,9 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
       continue;
     }
     const plain = text.replaceAll('**', '').replaceAll('`', '');
-    const orchestrator = plain.match(/^\s*(?:[-*+]\s+)?Orchestrator session:\s*(.+)$/mi)?.[1]?.trim().replace(/^"|"$/g, '') ?? entry.name;
+    const label = plain.match(/^\s*(?:[-*+]\s+)?Orchestrator session:\s*(.+)$/mi)?.[1]?.trim();
+    // A quoted title may be followed by migration notes; those notes are not its name.
+    const orchestrator = label?.match(/^"([^"]+)"(?:\s|$)/)?.[1] ?? label?.replace(/^"|"$/g, '') ?? entry.name;
     if (retiredOrchestratorTitle(orchestrator)) continue;
     const ack = [...plain.matchAll(/\brules-ack\s*:?[ \t]*(\d{4}-\d{2}-\d{2}\.\d+)\b/g)].at(-1)?.[1] ?? null;
     legacy.push({ project: entry.name, orchestrator, version: ack, current: ack === version, status: 'KNOWN', ledger });

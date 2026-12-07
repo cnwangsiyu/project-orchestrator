@@ -6,6 +6,7 @@ import path from 'node:path';
 import { computeNightly, resourceLogMetrics, thresholds, metricTable, nightlyBrief } from '../lib/nightly-metrics.mjs';
 import { nightlyRecipients, rulesOwner, deliveryPlan, decisionMessage, deliverNightly } from '../lib/nightly-delivery.mjs';
 import { readEvents, inbox, eventLine } from '../lib/worker-events.mjs';
+import { rulesAcknowledgements } from '../lib/rules-acknowledgements.mjs';
 
 const now = Date.parse('2026-11-17T12:00:00Z');
 const review = {
@@ -93,7 +94,9 @@ const imbalancePlan = deliveryPlan(imbalance, {actions: [], decisions: []}, reci
 assert.deepEqual(imbalancePlan.messages.map(m => m.owner).sort(), ['routing-session', 'video-session']);
 assert.ok(imbalancePlan.messages.every(m => /portable \(non-macOS\).*wait-pool devbox-cn/.test(m.text)));
 assert.doesNotMatch(imbalancePlan.messages.find(m => m.owner === 'video-session').text, /routing \(/);
-assert.throws(() => deliveryPlan(imbalance, {actions: [{orchestrator: 'Video 主对话', findingIds: ['lane-devbox-imbalance'], text: 'model advice'}]}, recipients, '/fixture/report'), /owned/);
+const forbiddenAdvice = deliveryPlan(imbalance, {actions: [{orchestrator: 'Video 主对话', findingIds: ['lane-devbox-imbalance'], text: 'model advice'}]}, recipients, '/fixture/report');
+assert.equal(forbiddenAdvice.droppedActions.length, 1);
+assert.ok(forbiddenAdvice.messages.every(m => !m.text.includes('model advice')));
 for (const config of [{...thresholds, laneWaitP90MinutesMax: 40}, {...thresholds, devboxIdlePctMin: 6.25}])
   assert.equal(computeNightly({...base, resourceLog: historyLog, config}).findings.length, 0, 'strict threshold boundaries');
 const busyLog = historyLog + '2026-11-16T12:00:00Z\ttake\tdevbox-cn-2\tbusy2 (routing/b2)\tfixture\n' +
@@ -128,15 +131,81 @@ const decisionBundle = plan.messages.find(m => m.type === 'decisions');
 assert.equal(decisionBundle.owner, 'routing-session');
 assert.match(decisionBundle.text, /全局规则主对话[\s\S]*保持（推荐）[\s\S]*不回答则保持现状/);
 assert.throws(() => decisionMessage(base.day, [{...decision, default: ''}], '/report'), /explicit default/);
-assert.throws(() => deliveryPlan(result, {actions: [{orchestrator: 'Video 主对话', findingIds: ['made-up'], text: 'act'}]}, recipients, '/report'), /owned/);
+const invalidAction = deliveryPlan(result, {actions: [{orchestrator: 'Video 主对话', findingIds: ['made-up'], text: 'act'}]}, recipients, '/report');
+assert.equal(invalidAction.droppedActions.length, 1);
+assert.deepEqual(invalidAction.droppedActions[0].findingIds, ['made-up']);
+assert.equal(invalidAction.messages.length, 2, 'deterministic findings survive bad model advice');
 const weeklyResult = computeNightly({...base, day: '2026-11-16'});
 const weeklyPlan = deliveryPlan(weeklyResult, {actions: [{orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'video-agent', evidence: ['/fixtures/week.json#video-agent'], text: 'own weekly proposal'}]}, recipients, '/report');
 assert.equal(weeklyPlan.messages.length, 1); assert.equal(weeklyPlan.messages[0].owner, 'video-session');
 console.log('PASS recipient isolation, one direct rules-owner decision bundle, validated defaults and model action scope');
 
+const migrated = structuredClone(review);
+migrated.globalRules.acknowledgements.push(
+  {orchestrator: 'Video 主对话', session: 'new-video-session', at: 2},
+  {orchestrator: 'Dora Android 主对话', session: 'dora-session', project: 'dora-android', at: 1},
+  {orchestrator: 'Dora iOS 主对话', session: 'dora-ios-session', project: 'dora-ios', at: 1},
+  {orchestrator: '全局规则主对话', session: 'routing-session', project: 'orchestrator', at: 1},
+  {orchestrator: 'mini 工作秘书', session: 'retired-mini', project: 'routing', at: 99});
+const migratedRows = nightlyRecipients(migrated, [{name: 'Renamed Video 主对话', sessionId: 'new-video-session'}], 'mini 工作秘书\n');
+assert.ok(!migratedRows.some(r => r.owner === 'retired-mini'));
+assert.ok(migratedRows.find(r => r.owner === 'new-video-session').aliases.includes('video-session'));
+assert.equal(migratedRows.find(r => r.owner === 'new-video-session').project, 'video-agent');
+const migratedPlan = deliveryPlan(result, {actions: [
+  {orchestrator: 'Video 主对话', findingIds: ['unrouted'], text: 'consume own old-session result'},
+  {orchestrator: 'mini 工作秘书', findingIds: ['unrouted'], text: 'retired advice'},
+  {orchestrator: '全局规则主对话', findingIds: ['unrouted', 'made-up'], text: 'mixed wrong advice'},
+  {orchestrator: 'Video 主对话', findingIds: ['unrouted'], text: 'independent valid advice'},
+  null, {text: ''}
+]}, migratedRows, '/report');
+const videoMessage = migratedPlan.messages.find(m => m.owner === 'new-video-session');
+assert.match(videoMessage.text, /consume own old-session result.*independent valid advice/);
+assert.ok(migratedPlan.messages.every(m => !/retired advice|mixed wrong advice/.test(m.text)));
+assert.equal(migratedPlan.droppedActions.length, 4);
+assert.equal(migratedPlan.unresolved.length, 0);
+const overdue = structuredClone(review);
+overdue.overdueQuestions = [
+  {owner: 'video-session', name: 'video-question'},
+  {owner: 'routing-session', name: 'routing-question'}
+];
+const overdueResult = computeNightly({...base, review: overdue, config: {...thresholds, overdueQuestionsMax: 0}});
+const overduePlan = deliveryPlan(overdueResult, {actions: [
+  {orchestrator: 'Video 主对话', findingIds: ['overdue-questions'], text: 'resolve video question'},
+  {orchestrator: '全局规则主对话', findingIds: ['overdue-questions'], text: 'resolve routing question'}
+]}, migratedRows, '/report');
+assert.equal(overduePlan.droppedActions.length, 0);
+assert.match(overduePlan.messages.find(m => m.owner === 'new-video-session').text, /video-question.*resolve video question/);
+assert.doesNotMatch(overduePlan.messages.find(m => m.owner === 'new-video-session').text, /routing-question/);
+const multiProjectWeekly = deliveryPlan(weeklyResult, {actions: [
+  {orchestrator: '全局规则主对话', findingIds: ['weekly-full-review'], project: 'orchestrator', evidence: '/fixtures/week.json', text: 'own orchestrator weekly'},
+  {orchestrator: 'Dora Android 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: ['/fixtures/week.json'], text: 'own Android weekly'},
+  {orchestrator: 'Dora iOS 主对话', findingIds: ['weekly-full-review'], project: 'dora-ios', evidence: '/fixtures/week.json', text: 'own iOS weekly'},
+  {orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: '/fixtures/week.json', text: 'wrong project'},
+  {orchestrator: 'Dora Android 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: '/fixtures/other.json', text: 'wrong evidence'}
+]}, migratedRows, '/report');
+assert.equal(multiProjectWeekly.messages.length, 3);
+assert.equal(multiProjectWeekly.droppedActions.length, 2);
+assert.ok(multiProjectWeekly.messages.every(m => !/wrong project|wrong evidence/.test(m.text)));
+console.log('PASS historical session aliases, renamed owners, retired mini secretary, own overdue questions and evidenced multi-project weekly scope');
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-delivery-'));
 const saved = process.env.RULES_SHARED; process.env.RULES_SHARED = tmp;
 try {
+  const ledgerRoot = path.join(tmp, 'ledgers'), shared = path.join(tmp, 'public');
+  fs.mkdirSync(path.join(ledgerRoot, 'lynx-view'), {recursive: true}); fs.mkdirSync(shared);
+  fs.writeFileSync(path.join(ledgerRoot, 'lynx-view', 'ledger.md'), '- Orchestrator session: "Lynx Game 主对话" (id old; renamed from "Lynx Game"). Migrated ledger\n');
+  fs.writeFileSync(path.join(shared, 'rules-seen.json'), JSON.stringify({
+    'lynx-old': {orchestrator: true, title: 'Lynx Game 主对话', version: '2026-12-04.7', at: 1},
+    'lynx-new': {orchestrator: true, title: 'Lynx Game 主对话', version: '2026-12-04.7', at: 2}
+  }));
+  const ledgerRows = rulesAcknowledgements({ledgerRoot, shared});
+  assert.equal(ledgerRows[0].orchestrator, 'Lynx Game 主对话');
+  assert.equal(ledgerRows[0].project, 'lynx-view');
+  assert.equal(ledgerRows[0].session, 'lynx-new');
+  assert.ok(nightlyRecipients({globalRules: {acknowledgements: ledgerRows}})[0].aliases.includes('lynx-old'));
+  const badRecipient = await deliverNightly({messages: [{owner: 'retired-mini', recipient: 'mini 工作秘书', text: 'must not deliver'}], unresolved: []},
+    {day: base.day, outFile: path.join(tmp, 'retired-outbox.json')});
+  assert.equal(badRecipient.delivery, 'blocked'); assert.equal(readEvents().length, 0);
   let receipt = await deliverNightly(plan, {day: base.day, outFile: path.join(tmp, 'outbox.json')});
   assert.equal(receipt.delivery, 'sent'); assert.equal(readEvents().length, 3);
   receipt = await deliverNightly(plan, {day: base.day, outFile: path.join(tmp, 'outbox.json')});

@@ -201,9 +201,9 @@ function statusMessage(s) {
 async function recipients(data = path.join(attemptDir || runDir, 'data')) {
   const review = read(path.join(data, 'review-data-24h.json')) ?? { globalRules: { acknowledgements: rulesAcknowledgements() } };
   const current = rulesAcknowledgements();
-  const names = new Set(current.map(a => a.orchestrator));
   review.globalRules ??= {};
-  review.globalRules.acknowledgements = [...current, ...(review.globalRules.acknowledgements ?? []).filter(a => !names.has(a.orchestrator))];
+  // Retain old session identities so their findings can follow an evidenced handoff.
+  review.globalRules.acknowledgements = [...(review.globalRules.acknowledgements ?? []), ...current];
   const rosterFile = path.join(data, 'roster.txt');
   let roster = ''; try { roster = fs.readFileSync(fs.existsSync(rosterFile) ? rosterFile : path.join(process.env.RULES_SHARED || path.dirname(dir), 'orchestrators.txt'), 'utf8'); } catch {}
   let agents = read(path.join(data, 'agents.json'));

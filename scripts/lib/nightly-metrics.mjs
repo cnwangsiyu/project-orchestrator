@@ -166,7 +166,11 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
     add(`quota-expiry-hours/${a.name}`, finite(a.quotaExpiresAt) ? (a.quotaExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', 'companyHealth', { comparison: 'at-or-below', unknownClass: 'company-quota-expiry' });
   }
   if (review?.quota?.traeReconciliation?.status === 'UNKNOWN') unknown.add('trae-cost-reconciliation');
-  if (Array.isArray(review?.overdueQuestions)) add('overdue-questions', review.overdueQuestions.length, config.overdueQuestionsMax, 'review', 'overdueQuestions', {comparison: 'above'});
+  if (Array.isArray(review?.overdueQuestions)) {
+    add('overdue-questions', review.overdueQuestions.length, config.overdueQuestionsMax, 'review', 'overdueQuestions', {comparison: 'above'});
+    if (findings.at(-1)?.id === 'overdue-questions') findings.at(-1).items = review.overdueQuestions.map(q =>
+      ({ name: q.name ?? q.questionId, owner: q.owner ?? null, project: q.project ?? null }));
+  }
   if (review?.catalog) add('catalog-changes', (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
   if (usage === null) unknown.add('orchestrator-usage');
   if (usage) {

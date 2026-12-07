@@ -5,27 +5,46 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export function nightlyRecipients(review, agents = [], roster = '') {
-  const named = new Map();
+  const rows = [];
   for (const a of review?.globalRules?.acknowledgements ?? []) {
     if (retiredOrchestratorTitle(a.orchestrator)) continue;
-    const previous = named.get(a.orchestrator);
-    if (!previous || (a.at ?? 0) >= (previous.at ?? 0)) named.set(a.orchestrator, a);
+    const match = rows.find(r => r.aliases.includes(a.orchestrator) || validOwner(a.session) && r.aliases.includes(a.session));
+    if (!match) {
+      rows.push({ name: a.orchestrator, owner: a.session, project: a.project, host: a.host,
+        aliases: [a.orchestrator, a.session].filter(Boolean), projects: a.project ? [a.project] : [], at: a.at ?? 0 });
+      continue;
+    }
+    match.aliases = [...new Set([...match.aliases, a.orchestrator, a.session].filter(Boolean))];
+    match.projects = [...new Set([...match.projects, a.project].filter(Boolean))];
+    if ((a.at ?? 0) >= match.at) {
+      match.name = a.orchestrator;
+      match.owner = a.session ?? match.owner;
+      match.project = a.project ?? match.project;
+      match.host = a.host ?? match.host;
+      match.at = a.at ?? 0;
+    }
   }
-  const rows = [...named.values()].map(a => ({ name: a.orchestrator, owner: a.session, project: a.project, host: a.host }));
   for (const a of Array.isArray(agents) ? agents : []) {
     if (!/主对话$/.test(a?.name ?? '') || retiredOrchestratorTitle(a.name)) continue;
-    const match = rows.find(r => r.name === a.name || a.sessionId && r.owner === a.sessionId);
+    const match = rows.find(r => r.aliases.includes(a.name) || a.sessionId && r.aliases.includes(a.sessionId));
     // Only sessionId can be used by hooks; a job id is not a session identity.
-    if (match) match.owner = a.sessionId ?? match.owner;
-    else rows.push({ name: a.name, owner: a.sessionId ?? null, project: a.project ?? null, host: a.host ?? null });
+    if (match) {
+      match.aliases = [...new Set([...match.aliases, a.name, a.sessionId].filter(Boolean))];
+      match.projects = [...new Set([...match.projects, a.project].filter(Boolean))];
+      match.name = a.name;
+      match.owner = a.sessionId ?? match.owner;
+      match.project = a.project ?? match.project;
+    } else rows.push({ name: a.name, owner: a.sessionId ?? null, project: a.project ?? null, host: a.host ?? null,
+      aliases: [a.name, a.sessionId].filter(Boolean), projects: a.project ? [a.project] : [] });
   }
   for (const name of roster.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#') && !retiredOrchestratorTitle(s))) {
     if (!rows.some(r => r.name === name)) rows.push({ name, owner: null });
   }
-  return rows;
+  return rows.map(({ at, ...row }) => row);
 }
 
 export function rulesOwner(recipients) {
+  recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
   return recipients.find(r => r.name === '全局规则主对话')
     ?? recipients.find(r => r.project === 'routing')
     ?? recipients.find(r => r.project === 'orchestrator');
@@ -43,8 +62,10 @@ export function decisionMessage(day, decisions, reportPath) {
 }
 
 export function deliveryPlan(result, notify, recipients, reportPath) {
-  const groups = new Map(), unresolved = [];
-  const resolve = key => typeof key === 'string' && key ? recipients.find(r => r.owner === key || r.name === key || r.project === key) : undefined;
+  const groups = new Map(), unresolved = [], droppedActions = [];
+  recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
+  const resolve = identity => typeof identity === 'string' && identity ? recipients.find(r =>
+    r.owner === identity || r.name === identity || r.project === identity || r.aliases?.includes(identity) || r.projects?.includes(identity)) : undefined;
   const routing = rulesOwner(recipients);
   const push = (recipient, text, findingId) => {
     if (!recipient || !validOwner(recipient.owner)) { unresolved.push({ recipient: recipient?.name ?? 'unknown routing owner', findingId, text }); return; }
@@ -57,37 +78,43 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
       const own = new Map();
       for (const i of f.items) {
         const r = resolve(i.owner) ?? resolve(i.project) ?? routing;
-        const key = r?.owner ?? r?.name ?? 'unknown';
-        if (!own.has(key)) own.set(key, { r, names: [] });
-        own.get(key).names.push(i.name ?? '(unnamed)');
+        const identity = r?.owner ?? r?.name ?? 'unknown';
+        if (!own.has(identity)) own.set(identity, { r, names: [] });
+        own.get(identity).names.push(i.name ?? '(unnamed)');
       }
       const advice = f.id === 'lane-devbox-imbalance' ? `mini lane p90 ${f.laneWaitP90Minutes} min; devbox occupancy ${f.devboxOccupancyPct}%; ${f.recommendation}; ` : '';
       for (const { r, names } of own.values()) push(r, `${f.id}: ${names.length} own items (${names.join(', ')}); ${advice}${f.evidence.join(', ')}`, f.id);
     } else push(resolve(f.owner) ?? resolve(f.project) ?? routing, `${f.id}: ${f.value}; threshold ${f.comparison ?? ''} ${f.threshold ?? ''}; ${f.evidence.join(', ')}`, f.id);
   }
-  for (const a of notify.actions ?? []) {
-    if (typeof a.text !== 'string' || !a.text.trim()) throw Error('model action requires concrete text');
+  for (const [index, a] of (notify.actions ?? []).entries()) {
+    const drop = (reason, findingIds = a?.findingIds) => droppedActions.push({ index, recipient: a?.orchestrator ?? null, findingIds, reason });
+    if (typeof a?.text !== 'string' || !a.text.trim()) { drop('model action requires concrete text'); continue; }
     const recipient = resolve(a.orchestrator);
     const ownedFindings = recipient ? result.findings.filter(f => f.class !== 'weekly' && !f.scriptOnly &&
       (f.items?.length ? f.items.some(i => (resolve(i.owner) ?? resolve(i.project) ?? routing)?.owner === recipient.owner)
         : (resolve(f.owner) ?? resolve(f.project) ?? routing)?.owner === recipient.owner)) : [];
     const weekly = result.findings.find(f => f.id === 'weekly-full-review');
-    if (weekly && recipient?.project && a.project === recipient.project && Array.isArray(a.evidence) && a.evidence.length
-      && a.evidence.every(p => typeof p === 'string' && weekly.evidence.some(e => p === e || p.startsWith(e + '#')))) ownedFindings.push(weekly);
-    if (!Array.isArray(a.findingIds) || !a.findingIds.length || !a.findingIds.every(id => ownedFindings.some(f => f.id === id))) throw Error('model action must reference only findings owned by its recipient');
+    const evidence = typeof a.evidence === 'string' ? [a.evidence] : a.evidence;
+    if (weekly && a.project && (a.project === recipient?.project || recipient?.projects?.includes(a.project)) && Array.isArray(evidence) && evidence.length
+      && evidence.every(p => typeof p === 'string' && weekly.evidence.some(e => p === e || p.startsWith(e + '#')))) ownedFindings.push(weekly);
+    if (!Array.isArray(a.findingIds) || !a.findingIds.length) { drop('model action requires findingIds'); continue; }
+    const rejected = a.findingIds.filter(id => !ownedFindings.some(f => f.id === id));
+    // Text can mix scopes: keep the whole offending action out of every inbox.
+    // Deterministic findings above and independent valid actions still survive.
+    if (rejected.length) { drop('model action must reference only findings owned by its recipient', rejected); continue; }
     push(recipient, a.text, a.findingIds.join(','));
   }
   const messages = [...groups.values()].map(g => ({ owner: g.owner, recipient: g.name,
     text: `夜间复盘 ${result.day}：${g.items.join('; ')}。报告 ${reportPath}。无需回复。` }));
   if (notify.decisions?.length) messages.push({ owner: routing?.owner ?? null,
     recipient: routing?.name ?? '全局规则主对话', type: 'decisions', text: decisionMessage(result.day, notify.decisions, reportPath) });
-  return { messages, unresolved };
+  return { messages, unresolved, droppedActions };
 }
 
 export async function deliverNightly(plan, { day, outFile, append = appendEvent, events = readEvents } = {}) {
   const sent = [], unresolved = [...plan.unresolved];
   for (const m of plan.messages) {
-    if (!validOwner(m.owner)) { unresolved.push(m); continue; }
+    if (!validOwner(m.owner) || retiredOrchestratorTitle(m.recipient)) { unresolved.push(m); continue; }
     const type = m.type ?? 'findings';
     const runId = `nightly/${day}/${m.owner}/${type}`;
     // A replay after a receipt-write crash must not duplicate the retained event.
@@ -106,6 +133,6 @@ export async function deliverNightly(plan, { day, outFile, append = appendEvent,
     }
     sent.push({ recipient: m.recipient, owner: m.owner, eventId: event.id, delivery: 'inbox', confirmed: false });
   }
-  return { delivery: unresolved.length ? 'blocked' : 'sent', sent, unresolved,
+  return { delivery: unresolved.length ? 'blocked' : 'sent', sent, unresolved, droppedActions: plan.droppedActions ?? [],
     note: unresolved.length ? 'Recipient session unavailable; no guessed owner or delivery acknowledgement' : 'queued in worker-event inbox; receipt is enqueue, not task acceptance' };
 }

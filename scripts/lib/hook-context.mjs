@@ -57,7 +57,7 @@ export const registeredWorker = async (sessionId, shared = rulesShared()) => {
 };
 
 export const retiredOrchestratorTitle = title =>
-  typeof title === 'string' && /^(?:工作秘书|秘书|secretary)(?:主对话)?(?:$|[\s（(])/i.test(title.trim());
+  typeof title === 'string' && /^(?:mini\s+)?(?:工作秘书|秘书|secretary)(?:主对话)?(?:$|[\s（(])/i.test(title.trim());
 
 export const orchestratorRoster = async (shared = rulesShared()) =>
   new Set((await readSmall(path.join(shared, 'orchestrators.txt'))).split('\n')
