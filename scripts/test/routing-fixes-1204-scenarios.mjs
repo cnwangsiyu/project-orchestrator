@@ -67,9 +67,78 @@ try {
     assert.equal(rows.find(r=>r.model===sol&&r.account==='trae'&&r.effort==='high').highPriority,false);
     assert.ok(rows.every(r=>r.predicates.every(p=>['pass','exclude'].includes(p.result)&&p.code)));
   });
-  check('ready separate old Sol pool is eligible while new Sol still has quota',()=>{
-    const raw=fixture();Object.assign(lane(raw,sol),{readyAt:null,position:5,queueState:'queued'});
-    assert.equal(pick(raw).modelId,oldSol);
+  const queueSol = (raw, wait, drain = 1) => Object.assign(lane(raw, sol), {
+    readyAt: null, position: wait, drainPerMin: drain, queueState: 'queued',
+  });
+  const fasterOldSol = (raw, category = 'implement', effort = 'high') => {
+    raw.etaHistory = [sol, oldSol].flatMap(modelId => [1, 2, 3].map(i => ({
+      attemptId: `${modelId}-${i}`, accountId: 'trae', modelId, category, effort, attributed: true,
+      minutes: modelId === sol ? 30 : 25,
+    })));
+  };
+  const solCases = [
+    ['both startable', () => {}, sol, /user decision 2026-12-07/],
+    ['5-minute queue', raw => queueSol(raw, 5), sol],
+    ['15-minute queue', raw => queueSol(raw, 15), sol],
+    ['16-minute queue', raw => queueSol(raw, 16), oldSol, /16 min exceeds 15 min/],
+    ['depleted with short queue', raw => exhaust(raw, sol), oldSol, /day quota exhausted/],
+    ['6.1 bucket expiring', raw => { quota(raw, oldSol).usage.resetsAt = now + 60 * min; }, sol],
+    ['6.2 lane excluded', () => {}, oldSol, /excluded/, { 'exclude-lane': `trae:${sol}` }],
+    ['6.2 model excluded', () => {}, oldSol, /excluded/, { 'exclude-model': sol }],
+    ['ETA favours 6.1', fasterOldSol, sol],
+    ['observed stall', raw => queueSol(raw, 5, 0), oldSol, /stall/],
+    ['supplier cooldown', raw => raw.health.push({ accountId: 'trae', modelId: sol, restricted: true }), oldSol, /restriction|cooldown/],
+  ];
+  for (const [name, setup, expected, why, flags] of solCases) check(`TRAE Sol order: ${name}`, () => {
+    const raw = fixture(); setup(raw);
+    const { plan, snapshot } = run(raw, spec({ flags }));
+    assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId], ['trae', expected]);
+    const result = renderPlan(plan, { snapshot, root });
+    if (why) assert.match(result.why.find(line => line.includes('2026-12-07')) ?? '', why);
+    if (name === '15-minute queue') {
+      assert.equal(result.queuePatienceMin, 15);
+      assert.equal(result.queueAlternative.routeArgs.at(-1), `trae:${sol}`);
+      const reroute = spec({ flags: { 'exclude-lane': `trae:${sol}` }, autoRerouteDepth: 1, previousAttempts: [{
+        id: 'queued-sol', taskId: 'routing-fixes', role: 'primary', actualStatus: 'KNOWN',
+        actual: { accountId: 'trae', modelId: sol, effort: 'high' }, state: 'cancelled-no-work', usefulWork: false,
+        rerouteReason: 'queue-too-slow', rerouteDecision: result.queueAlternative.decision, cancellationEvidenceId: 'fixture-cancel',
+      }] });
+      const next = run(raw, reroute).plan;
+      assert.deepEqual([next.primary.candidate.accountId, next.primary.candidate.modelId], ['trae', oldSol]);
+      assert.match(renderPlan(next, { snapshot, root }).why.join('\n'), /6\.2 did not start within 15 min/);
+    }
+  });
+  check('automatic queue choice keeps 6.2 until a capacity exception, not merely a faster 6.1', () => {
+    const raw = fixture();
+    raw.accounts = raw.accounts.filter(a => a.id === 'trae');
+    raw.accounts[0].catalog = [sol, oldSol];
+    fasterOldSol(raw);
+    const row = { owner: 'fixture-owner', account: 'trae', model: sol, effort: 'high', thread: 'queued', turn: 'initial' };
+    const options = ({ waited = 5, position = 5, drainPerMin = 1 } = {}) => queueOptions(row, {
+      state: 'queued', since: now - waited * min, position, drainPerMin,
+    }, {}, now, { snapshot: createSnapshot(raw), task: spec(), root, now });
+    const previous = list => list.find(o => o.account === 'trae' && o.model === oldSol && o.type === 'switch');
+    assert.equal(previous(options()).bestEligible, true, 'the owner can still explicitly switch');
+    assert.notEqual(previous(options()).automaticDefault, true, 'do not auto-switch for a faster finish');
+    assert.notEqual(previous(options({ position: 15 })).automaticDefault, true);
+    assert.equal(previous(options({ position: 16 })).automaticDefault, true);
+    assert.equal(previous(options({ drainPerMin: 0 })).automaticDefault, true);
+    assert.equal(previous(options({ waited: 15 })).automaticDefault, true);
+    exhaust(raw, sol);
+    assert.equal(previous(options()).automaticDefault, true);
+  });
+  check('hard, light fallback and background use the Sol order only within that rung', () => {
+    const raw = fixture();
+    queueSol(raw, 5);
+    assert.equal(pick(raw, spec({ category: 'implement-hard' })).modelId, astra);
+    assert.equal(pick(raw, spec({ category: 'implement-hard', flags: { 'exclude-model': `${astra},${oldAstra}` } })).modelId, sol);
+    for (const task of [spec({ category: 'lookup' }), spec({ category: 'analysis', flags: { background: true } })]) {
+      assert.equal(pick(raw, task).modelId, terra);
+      const onlySol = structuredClone(raw);
+      onlySol.accounts = onlySol.accounts.filter(a => a.id === 'trae');
+      onlySol.accounts[0].catalog = [sol, oldSol];
+      assert.equal(pick(onlySol, task).modelId, sol);
+    }
   });
   check('ready high-priority Sol precedes a faster lower-tier company model',()=>{
     const raw=fixture();exhaust(raw,sol);

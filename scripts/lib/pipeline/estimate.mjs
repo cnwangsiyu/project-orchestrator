@@ -155,7 +155,8 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const projectedOut=!!(tq&&tb&&tb.resetsAt===tq.resetsAt&&tb.projectedAtReset>=tq.limit);
   const expiresSoon=remainingShare!==null&&ttShare!==null&&dq.resetsAt-now<6*3600000&&remainingShare>ttShare;
   const triggers=[lowTask&&'low-priority task',projectedOut&&'TTADK projected to run out',expiresSoon&&'TRAE daily quota expires soon'].filter(Boolean);
-  const traeExpiry=a.kind==='trae'&&l.mode==='priority'&&dq&&dq.limit>0&&dq.used<dq.limit&&dq.resetsAt>now&&dq.resetsAt-now<6*3600000;
+  // TRAE Sol follows the release order rather than spending an expiring bucket.
+  const traeExpiry=a.kind==='trae'&&policyModel(l.modelId)!=='sol'&&l.mode==='priority'&&dq&&dq.limit>0&&dq.used<dq.limit&&dq.resetsAt>now&&dq.resetsAt-now<6*3600000;
   const expiryOpportunity=a.kind==='ttadk'?ttExpiryOpportunity:a.kind==='trae'?!!traeExpiry:null;
   const expiryEvidence=expiryOpportunity?{modelId:candidate.modelId,bucketId:a.kind==='ttadk'?'ttadk-daily':candidate.modelId,unit:a.kind==='ttadk'?'tokens':'model-bucket',resetsAt:(a.kind==='ttadk'?q:dq).resetsAt,used:(a.kind==='ttadk'?q:dq).used,limit:(a.kind==='ttadk'?q:dq).limit}:null;
   // Compatibility name retained for serialized route evidence. It now means the

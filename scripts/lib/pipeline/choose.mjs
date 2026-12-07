@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, indep
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { companyRowCanServe } from './personal-fallback.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -90,6 +90,19 @@ export function orderCandidates(task, snapshot, rows) {
     const serving = cohort.filter(r => r.ok && ready(r) && companyRowCanServe(snapshot, r)
       && ['sol', 'astra'].includes(policyModel(r.candidate.modelId)) && company(parts(r).account));
     if (serving.length) cohort = serving;
+  }
+  // Resolve the two TRAE Sol releases before the immediate-start and finish races.
+  // An admitted short queue still serves; a usable priority bucket beats low priority.
+  const traePool = model => cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && r.candidate.modelId === model);
+  const currentSol = traePool(traeSolPreferredModel), previousSol = traePool(traeStrongFallbackModel);
+  if (currentSol.length && previousSol.length) {
+    const capacity = rows => rows.some(r => ready(r) && r.estimate.balance.admission.highPriority) ? 0
+      : rows.some(ready) ? 1 : 2;
+    const newest = capacity(currentSol), older = capacity(previousSol);
+    if (Math.min(newest, older) < 2) {
+      const superseded = newest <= older ? previousSol : currentSol;
+      cohort = cohort.filter(r => !superseded.includes(r));
+    }
   }
   // A free high-priority pool precedes a depleted pool's low-priority queue,
   // even when that depleted pool belongs to the newer release.

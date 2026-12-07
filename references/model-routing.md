@@ -54,10 +54,19 @@ are independent first-class candidates within the Sol/Astra tier: TRAE offers
 `gpt_6_2` maps to `gpt-6.2-sol`, `gpt_6_1` to `gpt-6.1-sol`,
 `gpt_6` to `gpt-6-astra`, and `gpt_6_2_astra` to `gpt-6.2-astra`, including
 when the provider omits its model-to-quota mapping. Do not hide a same-tier
-older release with its own daily bucket. Prefer startable high-priority pools
-across both releases before a depleted pool's low-priority queue, a tier downgrade,
-or personal quota. Equally available pools retain the current-release tie-break.
-TTADK offers `gpt-6.1-sol`; company comparisons use the qualified model class.
+older release with its own daily bucket. On TRAE, `gpt-6.2-sol` precedes
+`gpt-6.1-sol` (user decision 2026-12-07), even when 6.1 would finish sooner or
+its daily bucket is about to expire. Use 6.1 when 6.2 cannot serve: for example,
+6.2 has lost priority capacity and 6.1 has it, the predicted 6.2 wait exceeds
+15 minutes, the queue has stalled, or 6.2 is restricted, excluded, or fails
+another existing eligibility check. A wait of exactly 15 minutes is admitted.
+An already queued 6.2 turn does not automatically switch to TRAE 6.1 for ETA
+alone; unless a capacity exception occurs sooner, confirm no work at the
+15-minute deadline, exclude the 6.2 lane and rerun. Explicit owner choices
+still apply. Expiry is not a TRAE Sol ranking signal. Astra and the other rungs keep their
+existing order; light and background work keep their existing model lists and
+use this precedence only when both TRAE Sol releases qualify. TTADK offers
+`gpt-6.1-sol`; its expiry policy is unchanged.
 Personal account eligibility follows the current registry, including main and b;
 historical c entries do not declare a current account. GPT-5.6-Sol has its own
 bucket and counts as a downgrade for normal/hard work, alongside Terra and Flash.

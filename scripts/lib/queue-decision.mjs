@@ -14,7 +14,9 @@ import { orderCandidates } from './pipeline/choose.mjs';
 import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
-import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource } from './pipeline/policy.mjs';
+import { pAvailable } from './pipeline/filters.mjs';
+import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource,
+  traeSolPreferredModel, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
@@ -145,8 +147,17 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
   const eligibleRows=[], automaticRows=[], options=[], groups=new Map(), healthyCurrent=new Set();
   const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
   const source = candidates.find(c => c.accountId === row.account && c.modelId === row.model && c.effort === (row.effort ?? context.effort));
-  const sourceWork = source && estimateCandidate(context.task,context.snapshot,source).workMin;
+  const sourceEstimate = source && estimateCandidate(context.task,context.snapshot,source);
+  const sourceWork = sourceEstimate?.workMin;
   const queueDelay = queue.position > 0 && queue.drainPerMin > 0 ? queue.position / queue.drainPerMin : null;
+  const switchDue = initialQueueSwitchDue(row, queue, context);
+  const sourceIsPreferredSol = row.model === traeSolPreferredModel
+    && context.snapshot.accounts.some(a => a.id === row.account && a.kind === 'trae');
+  // The general faster-lane rule must not switch an admitted 6.2 queue to 6.1
+  // on ETA alone. Keep explicit owner choices and other lane pairs unchanged.
+  const solFallbackDue = sourceIsPreferredSol && (switchDue || queueDelay > TRAE_QUEUE_SKIP_MIN
+    || queue.position > 0 && queue.drainPerMin === 0 || sourceEstimate?.stalled
+    || sourceEstimate?.balance?.admission?.queueExceeded || !source || !pAvailable(context.task, context.snapshot, source).ok);
   const executable = route => route.pick?.command && !route.blocked && !route.needsUserOK.length && !route.redeemFirst;
   const efforts = ['low','medium','high','xhigh','max'];
   for (const c of [...candidates].sort((a,b)=>efforts.indexOf(a.effort)-efforts.indexOf(b.effort))) {
@@ -175,11 +186,12 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       : r.estimate.startDelayMin === 0 && r.estimate.workMin <= sourceWork);
     const standingPersonal = account.kind === 'chatgpt'
       && companyUnavailableQueueGrant(route.pick,context.snapshot.personalFallback,(context.now-queue.since)/60000);
+    const solFallback = sourceIsPreferredSol && account.kind === 'trae' && c.modelId === traeStrongFallbackModel;
     const automaticEligible = strict && (company(account) || standingPersonal) && route.pick?.workerArgs && !route.signing
       && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
       && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
       && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)
-      && (faster || initialQueueSwitchDue(row, queue, context));
+      && (solFallback ? solFallbackDue : faster || switchDue);
     if (strict) {
       const eligible = {...r,ok:true};
       eligibleRows.push(eligible);

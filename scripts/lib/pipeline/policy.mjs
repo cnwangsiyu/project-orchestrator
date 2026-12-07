@@ -13,6 +13,8 @@ export const normalTierOverflow = task => ['normal', 'hard'].includes(task.tier)
   && !task.flags['allow-low-priority-queue'] && (!task.queueOwnerChoice || task.queueOwnerChoice.requireFloor) && !task.requirements.resetRedemption;
 export const traeStrongSince = '2026-12-01';
 export const traeStrongDecision = 'C-20261201-25';
+export const traeSolPreferredModel = 'gpt-6.2-sol';
+export const traeSolOrderDecision = '2026-12-07';
 // Shared by TRAE admission, company availability and confirmed no-work handoff.
 export const TRAE_QUEUE_SKIP_MIN = 15;
 export const traeStrongModels = Object.freeze({

@@ -211,8 +211,10 @@ and ask freshly every time. Check `quota.mjs` for batch planning and at least ev
 while work is queued; act on login/reset/ready-work suggestions within authority. Keep Claude
 context lean. Account expiry/budget projections belong to the owner/nightly process.
 
-Router-owned free-TRAE preference, company-quota expiry notices and Astra-first hard trial (2026-11-16; revisit
-2026-11-23 success/rework) remain. Queueing alone is not stalled; confirmed no-progress cancellation
+On the TRAE Sol rung, route `gpt-6.2-sol` before `gpt-6.1-sol` when it can serve,
+regardless of ETA differences or expiring quota (user decision 2026-12-07).
+See [model routing](references/model-routing.md) for capacity and fallback rules.
+Queueing alone is not stalled; confirmed no-progress cancellation
 allows bounded company handoff. Never replace active/background turns, duplicate unconfirmed turns,
 hold resources while queued or auto-launch personal/signing. Follow printed recovery/gates;
 [codex workers](references/codex-workers.md) has details. TRAE throughput: QPM/TPM, no total-cost caps.
