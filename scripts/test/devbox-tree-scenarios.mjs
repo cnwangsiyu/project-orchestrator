@@ -368,9 +368,9 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe'].includes(operation)));
   assert.equal(hash(JSON.stringify(nonRun)), '96eed7cbe3f6045d08466387f825fc45c14c9defdaa46f360b05bf3b6dd7d35a', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
-  assert.equal(hash(remoteScripts.inputs), '378c98a92d6e4e7f06616fefeff8efd09060c6efcabfdc4c3996ecde0d22ee65', 'input verification uses the archive byte SHA for immutable file seeds');
-  assert.equal(hash(remoteScripts['inputs-ready']), '292db6b73bb1e3d2382d406e30fce426498b2c15024fe4b6116bd70d734ec676', 'input preparation shares archive verification and guarded path-map publication');
-  assert.equal(hash(remoteScripts.seed), 'cb173ff6f7d37e725d95cc0f639da3b2c1b513b076262d4473783534ed28a5bb', 'seed publication verifies archive bytes and atomically replaces corrupt cache entries');
+  assert.equal(hash(remoteScripts.inputs), '2f7439d7f41be7d5edc228f60c77ef46a86790308d880d5f78b73fde583ff9d6', 'input verification can check the byte SHA without touching cached archives');
+  assert.equal(hash(remoteScripts['inputs-ready']), '177b0879df75553c261f896d019574b2aa52289945e55402890b7bbca7a45272', 'input preparation shares archive verification and guarded path-map publication');
+  assert.equal(hash(remoteScripts.seed), 'ede91105682880df3e735876db2dcb39b16fc369fb2fe894d39f219297f200cd', 'seed reports progress from receive start and verifies bytes before atomic publication');
   assert.equal(hash(remoteScripts['upload-probe']), '5e1ac7cf0d4c313e44b0f93516aae35b34189035242a45fd97e4163ad8b5f95a', 'upload probe measures receive/write/sync and cleans its owned UUID scratch directory');
   assert.equal(hash(remoteScripts.units), '586f1b7fb3e396d08f6068f169e331cc955a4f6573118148ba161e6b09bd1fec', 'serial unit entry incorporates the shared checkout-aware worker module');
   assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
