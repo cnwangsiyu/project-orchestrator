@@ -2066,6 +2066,9 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const pointerPaths = result => result.paths.map(file => JSON.stringify(file)).join(', ') + (result.count > result.paths.length ? ` (and ${result.count - result.paths.length} more)` : '');
   if (lfs.count) {
     if (opts.lfsSubmodulePath) console.warn(`Git LFS pointer(s) in pinned submodule ${JSON.stringify(opts.lfsSubmodulePath)} at ${commit}: ${pointerPaths(lfs)}. Transferring committed pointer text as before; hydrated submodule worktree edits are outside this snapshot. Pin a commit containing file content if the build needs these files.`);
+    // Committed blobs of LFS paths are always pointer text, so an exact ref (HEAD or a SHA) ships them as before with a warning.
+    // Only a worktree transfer is expected to carry hydrated bytes.
+    else if (opts.ref !== 'worktree') console.warn(`Git LFS pointer text in ${opts.ref} at ${commit}: ${pointerPaths(lfs)}. Transferring committed pointer text as before; use --ref worktree with hydrated files when the build needs file content.`);
     else if (opts.allowLfsPointers) console.warn(`Git LFS pointer text allowed by --allow-lfs-pointers in ${opts.ref}: ${pointerPaths(lfs)}.`);
     else throw Error(`unhydrated Git LFS pointer(s) in ${opts.ref}: ${pointerPaths(lfs)}. Hydrate these files locally and use --ref worktree, or select a ref containing file content. Use --allow-lfs-pointers only when committed pointer text is intentional.`);
   }

@@ -791,10 +791,11 @@ These settings are command-scoped; other clean filters still run and the
 source repository's index and configuration are preserved. Unhydrated LFS
 pointers in ordinary tracked or nonignored untracked worktree files are refused before
 any SSH or lease acquisition, with up to 20 paths and the total remainder.
-HEAD and other refs also refuse pointer blobs in their selected tree; hydrate
-locally and use `--ref worktree`, or select a ref containing file content.
+HEAD and other exact refs transfer the committed pointer text of LFS paths
+unchanged and warn with the paths (committed LFS blobs are always pointers);
+use `--ref worktree` with hydrated files when the build needs file content.
 Both current Git LFS and legacy `hawser.github.com/spec/v1` pointers are
-recognized. Repositories that intentionally commit pointer text can use
+recognized. Worktree transfers of repositories that intentionally keep pointer text can use
 `--allow-lfs-pointers`; it permits the text and records the choice in the run
 summary. Worktree pointer reads open each directory relative to the repository
 root without following symlinks in parent directories.

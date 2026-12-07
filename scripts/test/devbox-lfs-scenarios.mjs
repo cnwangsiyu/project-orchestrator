@@ -86,10 +86,13 @@ try {
   assert.equal(fs.existsSync(path.join(deleted, 'image.bin')), false);
   console.log('PASS deleted LFS path does not block worktree transfer');
 
+  // Committed LFS blobs are always pointer text: exact refs ship them as before, with a warning naming the paths.
   for (const ref of ['HEAD', git(repo, 'rev-parse', 'HEAD')]) {
-    await assert.rejects(take(repo, ref), error => /unhydrated Git LFS pointer/.test(error.message) && error.message.includes('image.bin'));
+    const exact = await withWarnings(() => take(repo, ref));
+    assert.ok(exact.messages.some(message => message.includes('Git LFS pointer text in') && message.includes('image.bin') && message.includes('--ref worktree')));
+    assert.equal(fs.readFileSync(path.join(await delivered(exact.value), 'image.bin'), 'utf8'), pointer);
   }
-  console.log('PASS HEAD and pinned refs refuse pointer blobs even when local bytes differ');
+  console.log('PASS HEAD and pinned refs transfer committed pointer text with a warning');
 
   const required = fixture('required-process');
   const processDriver = path.join(temp, 'process.py');
@@ -167,8 +170,8 @@ try {
   fs.writeFileSync(path.join(legacy, 'image.bin'), oldPointer);
   git(legacy, '-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', 'add', 'image.bin');
   git(legacy, 'commit', '-qm', 'intentional legacy pointer');
-  for (const ref of ['worktree', 'HEAD']) {
-    await assert.rejects(take(legacy, ref), /unhydrated Git LFS pointer/);
+  await assert.rejects(take(legacy, 'worktree'), /unhydrated Git LFS pointer/);
+  for (const ref of ['worktree']) {
     const allowed = await withWarnings(() => take(legacy, ref, { allowLfsPointers: true }));
     assert.equal(allowed.value.allowLfsPointers, true);
     assert.equal(allowed.value.lfsPointers.count, 1);
