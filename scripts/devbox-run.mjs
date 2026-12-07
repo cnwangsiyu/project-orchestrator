@@ -4442,7 +4442,9 @@ async function main(args) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === script) {
+// Node resolves module paths through symlinks (including macOS /var -> /private/var).
+// Compare both real paths so an aliased CLI entry still runs main and writes its summary.
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(script)) {
   if (process.argv[2] === '--internal-shard' && process.send) {
     process.once('message', async opts => {
       try { const result = await shard(opts); process.send(result, () => { process.disconnect(); process.exit(result.exit); }); }

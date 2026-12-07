@@ -6,32 +6,43 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, readRegistry, remoteScripts, storeIdentity, submoduleOrigin, makeBundle, cpuBudget, cpuEnvironment, parseUnits, discoverUnits, assignUnits, planShards, runBudgets, commandOutcome, runDataCleanupPython } from '../devbox-run.mjs';
 
-import { makeSubmoduleFixture } from './devbox-submodule-fixture.mjs';
-import { fingerprint, inputKey, indexFile } from '../lib/devbox-inputs.mjs';
-import { transferFindings } from '../lib/devbox-transfer-check.mjs';
-import { retentionPython } from '../lib/devbox-retention.mjs';
-import { runTmpdirPython } from '../lib/devbox-tmpdir.mjs';
-import { muxFailure, muxRetrySafe } from '../lib/devbox-ssh.mjs';
 
 const script = fileURLToPath(new URL('../devbox-run.mjs', import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-scenarios-'));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-// Fixture Git commands must not inherit caller command-scope configuration.
-for (const name of Object.keys(process.env))
-  if (['GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'].includes(name) || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(name)) delete process.env[name];
+// Keep only explicit suite controls and the installed tool PATH. Shared fixture
+// helpers also spawn Git directly, so isolate the test process before importing
+// runner modules that capture their environment at module initialization.
+const controls = Object.fromEntries(['DEVBOX_TEST_CASE', 'DEVBOX_TEST_TIMEOUT_MIN', 'DEVBOX_TEST_WATCHDOG_MS']
+  .filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
+const fixtureEnv = Object.fromEntries(['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT']
+  .filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
+Object.assign(fixtureEnv, { HOME: path.join(temp, 'home'), TMPDIR: temp, TMP: temp, TEMP: temp,
+  LANG: 'C', LC_ALL: 'C', TZ: 'UTC', PYTHONDONTWRITEBYTECODE: '1',
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
+fs.mkdirSync(fixtureEnv.HOME);
 // Apple's git shim repeatedly resolves Xcode under a synthetic HOME. Resolve
 // the installed binary once, retaining fixture shims ahead of it in each PATH.
-const gitBin = path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../bin/git');
-if (fs.existsSync(gitBin)) process.env.PATH = `${path.dirname(gitBin)}:${process.env.PATH}`;
-// Hosts without a global git identity (devbox 8) must still run every fixture commit.
-Object.assign(process.env, { GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
-const git = (repo, ...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const gitBin = path.resolve(execFileSync('git', ['--exec-path'], { env: fixtureEnv, encoding: 'utf8' }).trim(), '../../bin/git');
+if (fs.existsSync(gitBin)) fixtureEnv.PATH = `${path.dirname(gitBin)}:${fixtureEnv.PATH}`;
+process.env = { ...fixtureEnv, ...controls };
+const { parseArgs, readRegistry, remoteScripts, storeIdentity, submoduleOrigin, makeBundle, cpuBudget, cpuEnvironment, parseUnits, discoverUnits, assignUnits, planShards, runBudgets, commandOutcome, runDataCleanupPython } = await import('../devbox-run.mjs');
+const { makeSubmoduleFixture } = await import('./devbox-submodule-fixture.mjs');
+const { fingerprint, inputKey, indexFile } = await import('../lib/devbox-inputs.mjs');
+const { transferFindings } = await import('../lib/devbox-transfer-check.mjs');
+const { retentionPython } = await import('../lib/devbox-retention.mjs');
+const { runTmpdirPython } = await import('../lib/devbox-tmpdir.mjs');
+const { muxFailure, muxRetrySafe } = await import('../lib/devbox-ssh.mjs');
+
+const git = (repo, ...args) => execFileSync('git', ['-C', repo, ...args], { env: fixtureEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 let count = 0;
 function fixture(options = {}) {
   const dir = path.join(options.canonical ? fs.realpathSync(temp) : temp, `case-${++count}`), bin = path.join(dir, 'bin'), shared = path.join(dir, 'shared'), repo = path.join(dir, 'source');
-  for (const p of [bin, shared, repo, path.join(shared, 'locks')]) fs.mkdirSync(p, { recursive: true });
+  const home = path.join(dir, 'home');
+  for (const p of [bin, shared, repo, home, path.join(shared, 'locks')]) fs.mkdirSync(p, { recursive: true });
   const cleanupPython = 'import os,sys,json,pathlib,time\n' + retentionPython + runDataCleanupPython + '\nd=json.loads(sys.stdin.read())\nproc_root=pathlib.Path(d["control"])/"fixture-proc"\nproc_root.mkdir(parents=True,exist_ok=True)\ndocker_workspace_live=lambda workspace: False\nprint(json.dumps(cleanup_run_data(d,proc_root)))\n';
   const cleanupOutputPython = 'import json,sys,pathlib\n' + runDataCleanupPython + '\nprint_data_cleanup(json.loads(sys.stdin.read()))\n';
   const tmpdirPython = 'import os,json,pathlib,sys\n' + runTmpdirPython + '\nctl=pathlib.Path(sys.argv[2])\nif sys.argv[1]=="create": print(create_run_tmpdir(ctl))\nelse: cleanup_run_tmpdir(ctl)\n';
@@ -52,7 +63,8 @@ function fixture(options = {}) {
   fs.writeFileSync(path.join(bin, 'res'), `#!${process.execPath}\n${fakeRes}`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}\n${fakeSsh}`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'docker'), `#!${process.execPath}\n${shimHeader}\nif(process.argv.slice(2).join(' ')!=='image prune --force')process.exit(9);event('docker-prune');`, { mode: 0o755 });
-  const env = { ...process.env, PATH: `${bin}:${path.dirname(process.execPath)}:${process.env.PATH}`, RES_DIR: shared, RULES_SHARED: shared, DEVBOX_CACHE_DIR: shared, RES_COMMAND: 'res', DEVBOX_FIXTURE: path.join(dir, 'config.json') };
+  const env = { ...fixtureEnv, HOME: home, TMPDIR: dir, TMP: dir, TEMP: dir,
+    PATH: `${bin}:${path.dirname(process.execPath)}:${fixtureEnv.PATH}`, RES_DIR: shared, RULES_SHARED: shared, DEVBOX_CACHE_DIR: shared, RES_COMMAND: 'res', DEVBOX_FIXTURE: path.join(dir, 'config.json') };
   return { dir, repo, shared, env, config, events: () => fs.existsSync(path.join(dir, 'events.jsonl')) ? fs.readFileSync(path.join(dir, 'events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [] };
 }
 
@@ -2465,6 +2477,7 @@ async function reviewRegressions() {
 
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }
   if (!only || only === 'dynamic-probe') { await dynamicProbeScenarios(); if (only) return; }
@@ -2608,17 +2621,21 @@ async function scenarios() {
   const pointers = fixture();
   fs.writeFileSync(path.join(pointers.repo, 'intentional.pointer'), 'version https://git-lfs.github.com/spec/v1\noid sha256:' + '1'.repeat(64) + '\nsize 0\n');
   git(pointers.repo, 'add', 'intentional.pointer'); git(pointers.repo, 'commit', '-qm', 'intentional pointer fixture');
-  const deniedPointer = await run(pointers);
+  const deniedPointer = await run(pointers, ['--ref', 'worktree']);
   assert.equal(deniedPointer.code, 1);
   assert.match(deniedPointer.stderr, /unhydrated Git LFS pointer/);
-  assert.deepEqual(pointers.events(), [], 'default pointer refusal precedes network/lease operations');
-  const allowedPointer = await run(pointers, ['--allow-lfs-pointers'], "grep -qx 'version https://git-lfs.github.com/spec/v1' intentional.pointer");
+  assert.deepEqual(pointers.events(), [], 'worktree pointer refusal precedes network/lease operations');
+  const exactRefPointer = await run(pointers, ['--ref', 'HEAD']); ok(exactRefPointer); returned(pointers);
+  assert.equal(exactRefPointer.summary.allowLfsPointers, false);
+  assert.equal(exactRefPointer.summary.lfsPointers.count, 1);
+  assert.match(exactRefPointer.stderr, /Git LFS pointer text in HEAD/);
+  const allowedPointer = await run(pointers, ['--ref', 'worktree', '--allow-lfs-pointers'], "grep -qx 'version https://git-lfs.github.com/spec/v1' intentional.pointer");
   ok(allowedPointer);
   assert.equal(allowedPointer.summary.allowLfsPointers, true);
   assert.equal(allowedPointer.summary.lfsPointers.count, 1);
   assert.deepEqual(allowedPointer.summary.lfsPointers.paths, ['intentional.pointer']);
   returned(pointers);
-  console.log('PASS explicit LFS pointer opt-out recorded in receipt; defaults refuse before transfer');
+  console.log('PASS worktree LFS pointers refused before transfer; exact refs warn and explicit opt-out is recorded');
   const warm = fixture({ dataDisk: false });
   const defaultPointerPolicy = await run(warm, [], 'mkdir -p build && echo retained > build/cache');
   ok(defaultPointerPolicy);
@@ -2923,12 +2940,37 @@ async function repositoryIdentityMismatchScenario() {
   console.log('PASS repo identity mismatch reports the allow entry and the normalized origin');
 }
 
+async function cliEntryScenarios() {
+  const f = fixture(), directoryAlias = path.join(f.dir, 'runner-alias'), fileAlias = path.join(f.dir, 'devbox-run.mjs');
+  fs.symlinkSync(path.dirname(script), directoryAlias, 'dir');
+  fs.symlinkSync(script, fileAlias);
+  const entries = [script, path.join(directoryAlias, path.basename(script)), fileAlias];
+  for (const entry of entries) {
+    const help = spawnSync(process.execPath, [entry, '--help'], { env: f.env, encoding: 'utf8' });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /Usage: devbox-run\.mjs/, 'CLI help must run through file and directory aliases');
+    f.runner = entry;
+    const result = await run(f); ok(result);
+    assert.ok(result.summary, 'successful aliased CLI run must write a summary');
+    assert.equal(result.summary.shards[0].exit, 0);
+    returned(f);
+  }
+  const imported = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `await import(${JSON.stringify(new URL('../devbox-run.mjs', import.meta.url).href)}); console.log('imported');`],
+  { env: f.env, encoding: 'utf8' });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.stdout, 'imported\n', 'importing the runner must not invoke its CLI');
+  console.log('PASS direct and aliased CLI entries write summaries; module import remains idle');
+}
+
 async function seedAllowanceScenarios() {
   const marker='fixtureValue123456789', key='ACCESS_KEY', otherKey='API_KEY';
   const make=()=>{
     const f=fixture();f.env.RES_COMMAND=fileURLToPath(new URL('../res/res',import.meta.url));
     const layout=path.join(f.dir,'runner'),scripts=path.join(layout,'scripts'),lib=path.join(scripts,'lib');
-    fs.mkdirSync(lib,{recursive:true});f.runner=path.join(scripts,'devbox-run.mjs');fs.copyFileSync(script,f.runner);
+    fs.mkdirSync(lib,{recursive:true});fs.copyFileSync(script,path.join(scripts,'devbox-run.mjs'));
+    // Exercise Node's realpath/argv mismatch on every host, not only macOS TMPDIR aliases.
+    const alias=path.join(f.dir,'runner-alias');fs.symlinkSync(layout,alias,'dir');f.runner=path.join(alias,'scripts','devbox-run.mjs');
     fs.symlinkSync(path.join(path.dirname(script),'res'),path.join(scripts,'res'),'dir');
     for(const name of fs.readdirSync(path.join(path.dirname(script),'lib'))){
       const from=path.join(path.dirname(script),'lib',name),to=path.join(lib,name);
@@ -2943,6 +2985,7 @@ async function seedAllowanceScenarios() {
   const firstHash=await fingerprint(file),entry={seedSha256:firstHash.hash,path:path.basename(file),key,count:1,reason:'Reviewed synthetic fixture'};
   const input=async seed=>`name=fixture,hash=${(await fingerprint(seed)).hash},rebuildable=yes,cost=1s,size=0.01,seed=${seed}`;
   f.writeAllows([entry]);const exact=await run(f,['--input',await input(file)],'true');ok(exact);returned(f);
+  assert.ok(exact.summary,'successful reviewed seed run must write a summary');
   assert.equal(exact.summary.shards[0].attempts[0].seeds.length,1,'exact review applies to both seed checks');
   const refuse=async(name,entries,text)=>{
     const f=make(),file=path.join(f.dir,'fixture.properties');fs.writeFileSync(file,text);const actual=await fingerprint(file);
