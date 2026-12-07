@@ -71,7 +71,7 @@ try {
       if (args[0] === 'date') return '1796400000.000000000';
       assert.deepEqual(args, ['pidof', '-s', bundle]); return '1234';
     },
-    async device(args, _, { operation, packageReply, beforeDispatch } = {}) {
+    async device(args, timeout, { operation, packageReply, beforeDispatch } = {}) {
       if (beforeDispatch) {
         atDispatch?.();
         await beforeDispatch();
@@ -91,11 +91,16 @@ try {
       if (args[1].startsWith("'cmd' 'package' 'resolve-activity'")) return answer(`${bundle}/.MainActivity`);
       const window = /^'dumpsys' '-t' '5' 'window' '(-a|displays|windows)'$/.exec(args[1])?.[1];
       if (window === '-a') {
+        assert.equal(timeout, 10_000);
         if (wmTransportTimeout) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
         return answer(wmDisplays + '\n' + wmWindows + "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***");
       }
-      if (window === 'displays') return answer(wmDisplays);
-      if (window === 'windows') return answer(failSplit ? 'WINDOW MANAGER WINDOWS (dumpsys window windows)' : wmWindows);
+      if (window === 'displays') { assert.equal(timeout, 10_000); return answer(wmDisplays); }
+      if (window === 'windows') {
+        assert.equal(timeout, 25_000);
+        if (failSplit === 'timeout') throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+        return answer(failSplit ? wmWindows + "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***" : wmWindows);
+      }
       assert(operation, 'native app dispatch must request the provider lease gate');
       if (args[1].startsWith("'am' 'start'")) return answer('Status: ok');
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
@@ -197,9 +202,13 @@ try {
   await realUi('tap', tapOpts);
   assert.deepEqual(calls.slice(geometryStart).filter(call => call.includes("'dumpsys' '-t' '5' 'window'"))
     .map(call => call.split(' ').at(-1)), ["'-a'", "'displays'", "'windows'", "'displays'"]);
-  failSplit = true;
-  wmTransportTimeout = false; // Do not accept a partial detailed dump before its service timeout trailer.
   const beforeSplitRefusal = calls.filter(call => call.includes("'input' 'tap'")).length;
+  failSplit = 'timeout';
+  await assert.rejects(realUi('tap', tapOpts), error => {
+    assert.deepEqual(error.doraEvidence, { stage: 'window-geometry:windows', outcome: 'TIMEOUT' }); return true;
+  });
+  failSplit = 'partial';
+  wmTransportTimeout = false; // Do not accept either partial dump before its service timeout trailer.
   await assert.rejects(realUi('tap', tapOpts), /UI_WINDOW_UNVERIFIED/);
   assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, beforeSplitRefusal);
   mode = 'editor';

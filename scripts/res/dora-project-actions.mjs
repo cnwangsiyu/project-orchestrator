@@ -93,6 +93,9 @@ function hierarchyFailure(data) {
   return 'MALFORMED_OR_UNEXPECTED_HIERARCHY_OUTPUT';
 }
 
+const windowTransportMs = 10_000;
+const splitWindowsTransportMs = 25_000;
+
 export function projectActions({ profile, context, board, dir, stage, ops, readApproval, ui: injectedUi }) {
   const raw = async (args, timeout, operation = false, beforeDispatch) => {
     const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch });
@@ -106,7 +109,10 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       'unexpected Dora UI transport');
     return probe(`window-geometry:${kind}`, async () => {
       try {
-        const result = await shell(['dumpsys', '-t', '5', 'window', kind], 10_000);
+        // One UI's split window list can outlast the usual ADB wall-clock cap.
+        // Allow more time for its reply, not for the WindowManager service.
+        const result = await shell(['dumpsys', '-t', '5', 'window', kind],
+          kind === 'windows' ? splitWindowsTransportMs : windowTransportMs);
         // dumpsys can report a service timeout after emitting a partial dump.
         const expired = /^\s*(?:\*{3} SERVICE 'window' )?DUMP TIMEOUT\b/m;
         return { ...result, timedOut: expired.test(result.stdout.toString()) || expired.test(result.stderr.toString()) };
@@ -231,7 +237,8 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     // Budget before touching the transport. Every native mutation and every
     // evidence write also has a fresh provider-generation check.
     const retry = { available: true }; // At most one extra hierarchy read per action.
-    ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 : action === 'ui-dump' ? 90_000 : 65_000);
+    ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
+      : action === 'ui-dump' ? 90_000 : 65_000);
     const app = await ops.verify(bundle);
     need(app.cardId === cardId && app.name === name, 'Dora action card or name differs from the install claim');
     const recheck = () => grant(board, context, bundle, cardId,
