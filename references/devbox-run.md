@@ -228,8 +228,9 @@ node scripts/devbox-run.mjs prewarm --project video-agent --repo "$PWD" \
   --input 'name=sg-prepare,hash=SHA256,rebuildable=yes,cost=45s,size=1,seed=./prepare-inputs'
 ```
 
-An input-only prewarm command defaults to `true`; optional `--command` still
-runs once per idle host at nice 10. No prewarm queues or busy-host work is added.
+An input-only prewarm command defaults to `true` and skips hosts where all
+inputs are already verified. An explicit build `--command` still runs once per
+idle host at nice 10. Prewarm never seeds or runs a build on a busy host.
 
 `devbox-inputs/HOST.json` (under the normal runner cache directory) records
 version 1, `inputs`, and entries keyed `NAME+HASH`, with `path`, `bytes`, and
@@ -673,7 +674,7 @@ redaction cannot identify arbitrary unlabeled sensitive strings.
 
 ## Nightly prewarm
 
-`prewarm --project P --repo PATH --ref main --command '<build cmd>' [--need CAP]`
+`prewarm --project P --repo PATH --ref main --command '<build cmd>' [--need CAP] [--wait-idle MIN]`
 uses the same source checks, incremental store sync, persistent worktrees,
 space guards and supervised cleanup as a regular run. Its default ref is
 `main` and task is `prewarm`. It runs once per idle eligible CN box, preferring
@@ -695,10 +696,21 @@ within the selected host; omitting `--host` keeps all eligible CN boxes.
 
 Prewarm uses only nonblocking `res take`, never `wait` or `wait-pool`. A held
 heavy or light slot makes the box busy; quarantined boxes are also skipped.
-It rechecks holder and quarantine state after taking its own slot
-and returns it without starting a command if another holder appeared. Busy
-boxes are skipped, and no idle eligible boxes is a successful no-op. It does
-not move a failed prewarm to another box, rerun it, or accept unit sharding.
+It rechecks holder and quarantine state after taking its own slot and returns
+it without starting a command if another holder appeared. By default busy boxes
+are skipped immediately. With `--wait-idle MIN` (greater than 0, up to 120), if no
+host that needs work is idle, prewarm polls for one without holding a lease. The
+wait is capped by and deducted from `--queue-timeout`.
+
+`summary.json` records `prewarm.seededHostCount`, `prewarm.seededHosts`,
+`prewarm.alreadyCachedHosts`, `prewarm.warmedHosts` (completed commands), and
+`prewarm.hosts` with per-host outcomes and reasons. Zero hosts seeded is not a
+successful input prewarm unless all eligible hosts have all requested inputs:
+in that case a live verification reports `already-cached` without uploading.
+Otherwise a no-work prewarm exits 75 with `nothing-seeded`, even if no shards
+were started. A command-only prewarm must complete its command on at least one
+host to succeed. Prewarm does not move a failed attempt to another box, rerun it,
+or accept unit sharding.
 New arrivals can still start after the idle check; niceness limits interference.
 This command is intended for a nightly-review caller. The runner does not
 install or schedule a nightly job.
@@ -1372,18 +1384,25 @@ Placement uses verified cached inputs and estimated transfer time to minimize
 completion time, including waits for busy cached hosts. Fresh upload samples are
 stored in `devbox-upload-rates.json` for this mini/host pair. Estimates use the
 median of up to five successful samples from the last 15 minutes; failed probes
-and failed transfers do not overwrite the rate. Cold upload estimates
-include 25% rate margin and 15 seconds of setup, with declared rebuild cost as a
-floor. A host whose estimate exceeds the remaining queue/input budget is refused
-before the archive upload. When every eligible slot is refused solely by this
-estimate, preparation fails immediately with exit 75 and
-`upload estimate exceeds budget on all eligible hosts`. Transfer refusal or
-bounded-probe failure allows at most one retry per host; exhaustion also exits 75.
-Suitable cached hosts can still be selected or waited for within the budget.
+and failed transfers do not overwrite the rate. Cold upload estimates use the
+size of the tar sent on the wire, including 25% rate margin and 15 seconds of
+setup, with declared rebuild cost as a placement floor. A host whose estimate
+exceeds the remaining queue/input budget is refused before the archive upload.
+When every eligible slot fails the estimate, preparation exits 75 with
+`upload estimate exceeds budget on all eligible hosts`. After a measured refusal,
+that host is not retried. A cold, unmeasured alternate can still be probed if it
+can be admitted immediately, but the runner does not spend the rest of the budget
+queuing when only unmeasured alternatives remain. Suitable cached or measured
+hosts can still be waited for within budget. A failed bounded probe can be retried
+once per host; exhaustion also exits 75.
 For a cache miss of at least 32 MiB without a sample from the last 15 minutes,
 the admitted runner first measures a 16 MiB upload, bounded by 45 seconds and the
 remaining input budget. Its scratch data is cleaned before proceeding. Probe
-progress and host reselection never renew the overall queue/input deadline.
+progress and host reselection never renew the overall queue/input deadline. If
+the receiver's progress shows the remaining bytes cannot fit, only that upload
+is stopped early. Measured refusals report archive size, measured rate, estimated
+seconds and remaining budget: prewarm the archive or size `--queue-timeout` for the
+full archive at the measured rate plus other preparation time.
 
 To inspect a link and local disk explicitly, use
 `node scripts/devbox-run.mjs probe-upload --host <registered-host> --out <new-task-directory> --reason '<why this host>' [--mib 16..64]`.

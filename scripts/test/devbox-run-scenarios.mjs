@@ -83,7 +83,7 @@ if(c.dynamic) {
 if(c.noHelp&&(op==='help'||a.includes('--help'))){console.error('res: broken');process.exit(1);}
 if(c.liveHelp&&a.includes('--help')){console.error('res: wait-pool needs a resource prefix');process.exit(1);}
 if(c.liveHelp&&op==='help'){console.log('res wait-pool <prefix> --by S [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>]');return;}
-if(a.includes('--help')) {console.log('res wait-pool'+(c.legacy?'':' --prefer-host IP --need CAP --exclude-slot IDS --exclude-host IPS'+(c.preferSlot?' --prefer-slot SLOT':'')+(c.diskCosts?' --disk-gib-file JSON':'')+(c.warmFamily?' --warm-family REF':'')));return;}
+if(a.includes('--help')) {console.log('res wait-pool'+(c.legacy?'':' --prefer-host IP --need CAP --exclude-slot IDS --exclude-host IPS'+(c.preferSlot?' --prefer-slot SLOT':'')+(c.diskCosts?' --disk-gib-file JSON':'')+(c.warmFamily?' --warm-family REF':'')+(c.inputPlacement?' --placement-file JSON':'')));return;}
 const rows=fs.readFileSync(path.join(c.shared,'resources.tsv'),'utf8').trim().split('\n').map(l=>{const [slot,kind,policy,,desc]=l.split('\t');return {slot,kind,policy,host:desc.match(/@(\d+\.\d+\.\d+\.\d+)/)?.[1],caps:desc.match(/caps=([\w,-]+)/)?.[1].split(',')||[]};});
 if(op==='return'||op==='release-dead'){
  if(c.returnFailure){console.error('fixture lease return failure');process.exit(70);}
@@ -190,6 +190,13 @@ if(op==='seed'&&c.seedStall){
  console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived:0,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
  await sleep(60000);return;
 }
+if(op==='seed'&&c.slowSeed){
+ let bytesReceived=0;
+ const report=()=>console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
+ report();
+ for(let i=0;i<12;i++){await sleep(4000);bytesReceived+=process.stdin.read(65536)?.length||0;report();}
+ process.exit(1);
+}
 if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
@@ -225,6 +232,7 @@ if(op==='probe') {
  console.log(JSON.stringify({root,user:d.user,fs:c.dataDisk===false?'/':'/data00',freeGiB:100,totalGiB:200,cores:8,memGiB:32,probedAt:new Date().toISOString()}));return;
 }
 if(op==='upload-probe'&&d.mode==='upload'&&c.uploadProbeFailure){process.stdin.resume();await new Promise(r=>process.stdin.on('end',r));console.error('fixture upload probe failed');process.exit(1);}
+if(op==='upload-probe'&&d.mode==='upload'&&c.uploadProbeDelay)await sleep(c.uploadProbeDelay);
 if(op==='retire-artifacts'&&c.retirementFailure){console.error('fixture retirement failure');process.exit(70);}
 if(op==='metrics') {
  if(c.metricsUnavailable)process.exit(1);
@@ -627,6 +635,13 @@ async function workerScenarios() {
 }
 
 async function prewarmScenarios() {
+  const nothing = result => {
+    assert.equal(result.code,75,result.stdout+result.stderr);
+    assert.equal(result.summary.outcome,'nothing-seeded');
+    assert.equal(result.summary.prewarm.seededHostCount,0);
+    assert.deepEqual(result.summary.prewarm.seededHosts,[]);
+    assert.match(result.stdout,/nothing seeded.*--wait-idle/);
+  };
   const selected = fixture(), selectedRun = await run(selected, ['prewarm', '--host', '192.0.2.1']); ok(selectedRun);
   assert.deepEqual(selectedRun.summary.shards.map(shard => shard.host), ['192.0.2.1']);
   assert.equal(selectedRun.summary.shards[0].slot, 'devbox-cn-light');
@@ -656,17 +671,18 @@ async function prewarmScenarios() {
   console.log('PASS selected prewarm host, last repeated host, unknown/closed/incapable/excluded refusals and unchanged regular-run placement');
   const f = fixture(), r = await run(f, ['prewarm'], 'mkdir -p build; echo warmed > build/cache'); ok(r);
   assert.equal(r.summary.mode, 'prewarm'); assert.equal(r.summary.shards.length, 2);
+  assert.deepEqual(r.summary.prewarm.warmedHosts, ['192.0.2.1','192.0.2.2']);
   assert.deepEqual(r.summary.shards.map(shard => shard.slot).sort(), ['devbox-cn-light', 'devbox-cn-light-2']);
   assert.ok(f.events().filter(e => e.op === 'run').every(e => e.nice === true));
   assert.ok(f.events().filter(e => e.op === 'acquire-call').every(e => e.args[0] === 'take'));
   returned(f);
   const busy = path.join(f.shared, 'locks/devbox-cn-1.d'); fs.mkdirSync(busy); fs.writeFileSync(path.join(busy, 'info'), 'by\tforeign\npid\t1\n');
-  const beforeBusy = f.events().length, selectedBusy = await run(f, ['prewarm', '--host', '192.0.2.1']); ok(selectedBusy);
+  const beforeBusy = f.events().length, selectedBusy = await run(f, ['prewarm', '--host', '192.0.2.1']); nothing(selectedBusy);
   assert.deepEqual(selectedBusy.summary.shards, []);
   assert.deepEqual(f.events().slice(beforeBusy), [], 'busy selected host must not redirect work to the idle host');
   const eligible = await run(f, ['prewarm', '--need', 'vesdk-android']); ok(eligible); assert.equal(eligible.summary.shards.length, 1);
   const otherBusy = path.join(f.shared, 'locks/devbox-cn-2.d'); fs.mkdirSync(otherBusy);
-  const none = await run(f, ['prewarm']); ok(none); assert.deepEqual(none.summary.shards, []);
+  const none = await run(f, ['prewarm']); nothing(none); assert.deepEqual(none.summary.shards, []);
   fs.rmSync(busy, { recursive: true }); fs.rmdirSync(otherBusy); returned(f);
   const registry = path.join(f.shared, 'resources.tsv');
   fs.writeFileSync(registry, fs.readFileSync(registry, 'utf8').split('\n').filter(line => !line.startsWith('devbox-cn-light')).join('\n'));
@@ -675,20 +691,71 @@ async function prewarmScenarios() {
   const mru = await run(f, ['prewarm', '--exclude-host', '192.0.2.2'], 'test "$(cat build/cache)" = mru'); ok(mru);
   assert.equal(mru.summary.shards[0].slot, 'devbox-cn-5'); returned(f);
   assert.equal(parseArgs(['prewarm', '--project', 'p', '--repo', f.repo, '--command', 'true']).ref, 'main');
-  const race = fixture({ prewarmBusyOnAcquire: true }), skipped = await run(race, ['prewarm']); ok(skipped);
+  for (const minutes of ['0','-1','121','NaN'])
+    assert.throws(() => parseArgs(['prewarm','--project','p','--repo',f.repo,'--command','true','--wait-idle',minutes]),/--wait-idle must be/);
+  assert.throws(() => parseArgs(['--project','p','--task','t','--repo',f.repo,'--wait-idle','1','--','true']),/prewarm only/);
+  const race = fixture({ prewarmBusyOnAcquire: true }), skipped = await run(race, ['prewarm']); nothing(skipped);
   assert.ok(skipped.summary.shards.every(shard => shard.skipped));
+  assert.ok(skipped.summary.prewarm.hosts.every(host => host.reason === 'host became busy'));
   assert.ok(!race.events().some(event => event.op === 'run'));
   for (const slot of ['devbox-cn-1', 'devbox-cn-2']) fs.rmSync(path.join(race.shared, 'locks', slot + '.d'), { recursive: true });
   returned(race);
   const health = fixture(), healthFile = path.join(health.shared, 'box-health.json');
   fs.writeFileSync(healthFile, JSON.stringify({ '192.0.2.1': { manual: true }, '192.0.2.2': { quarantinedUntil: Date.now() / 1000 + 60 } }));
-  const blocked = await run(health, ['prewarm']); ok(blocked); assert.deepEqual(blocked.summary.shards, []);
-  const selectedBlocked = await run(health, ['prewarm', '--host', '192.0.2.1']); ok(selectedBlocked);
+  const blocked = await run(health, ['prewarm']); nothing(blocked); assert.deepEqual(blocked.summary.shards, []);
+  assert.ok(blocked.summary.prewarm.hosts.every(host => host.outcome === 'quarantined'));
+  const selectedBlocked = await run(health, ['prewarm', '--host', '192.0.2.1']); nothing(selectedBlocked);
   assert.deepEqual(selectedBlocked.summary.shards, []);
   assert.ok(!health.events().some(event => ['probe', 'run', 'take'].includes(event.op)));
   fs.writeFileSync(healthFile, JSON.stringify({ '192.0.2.1': { manual: true }, '192.0.2.2': { quarantinedUntil: 1 } }));
   const expired = await run(health, ['prewarm']); ok(expired); assert.equal(expired.summary.shards.length, 1); returned(health);
-  console.log('PASS prewarm idle/capability filtering, light preference, nice, no queues, busy no-op, heavy MRU fallback and warm cache reuse');
+  const inputs = fixture({inputPlacement:true});
+  const {hash} = await fingerprint(path.join(inputs.repo,'source.txt'));
+  const archive = `name=package,hash=${'a'.repeat(64)},archiveHash=${hash},rebuildable=yes,cost=1s,size=0.01,seed=source.txt`;
+  const flags = ['prewarm','--input',archive];
+  const hold = slot => {
+    const lock = path.join(inputs.shared,'locks',slot + '.d');
+    fs.mkdirSync(lock); fs.writeFileSync(path.join(lock,'info'),`by\tfixture-other\npid\t${process.pid}\n`);
+    return () => fs.rmSync(lock,{recursive:true,force:true});
+  };
+  const freeFirst = hold('devbox-cn-1'), freeSecond = hold('devbox-cn-2');
+  let releaseTimer;
+  try {
+    const cold = await run(inputs,flags,'true'); nothing(cold);
+    assert.equal(cold.summary.shardPlan.count,0);
+    assert.ok(cold.summary.prewarm.hosts.every(host => host.outcome === 'busy'));
+    const bounded = await run(inputs,[...flags,'--wait-idle','0.1','--queue-timeout','0.025'],'true'); nothing(bounded);
+    assert.ok(bounded.summary.prewarm.hosts.every(host => host.outcome === 'wait-idle-timeout'));
+    assert.ok(bounded.summary.prewarm.idleWaitSec >= 1.4 && bounded.summary.prewarm.idleWaitSec < 4);
+    assert.ok(!inputs.events().some(event => ['seed','take','run'].includes(event.op)));
+    const prior = inputs.events().length;
+    const waited = await run(inputs,[...flags,'--host','192.0.2.1','--wait-idle','0.1'],'true',
+      events => events.slice(prior).some(event => event.op === 'inputs'), () => { releaseTimer = setTimeout(freeFirst, 1500); });
+    ok(waited);
+    assert.ok(waited.summary.prewarm.idleWaitSec > 0);
+    assert.equal(waited.summary.prewarm.seededHostCount,1);
+    assert.deepEqual(waited.summary.prewarm.seededHosts,['192.0.2.1']);
+    assert.ok(inputs.events().slice(prior).every(event => event.host !== '192.0.2.2'));
+  } finally { clearTimeout(releaseTimer); freeFirst(); freeSecond(); }
+  const fill = await run(inputs,flags,'true'); ok(fill);
+  assert.deepEqual(fill.summary.prewarm.seededHosts,['192.0.2.2']);
+  assert.deepEqual(fill.summary.prewarm.alreadyCachedHosts,['192.0.2.1']);
+  const freeCachedFirst = hold('devbox-cn-1'), freeCachedSecond = hold('devbox-cn-2');
+  try {
+    const before = inputs.events().length;
+    const cached = await run(inputs,[...flags,'--wait-idle','0.1'],'true'); ok(cached);
+    assert.equal(cached.summary.outcome,'already-cached');
+    assert.match(cached.stdout,/prewarm: already cached/);
+    assert.equal(cached.summary.prewarm.idleWaitSec,0);
+    assert.equal(cached.summary.prewarm.seededHostCount,0);
+    assert.deepEqual(cached.summary.prewarm.alreadyCachedHosts,['192.0.2.1','192.0.2.2']);
+    assert.ok(!inputs.events().slice(before).some(event => ['seed','take','run'].includes(event.op)));
+    fs.unlinkSync(fill.summary.shards[0].attempts[0].seeds[0].path);
+    const evicted = await run(inputs,flags,'true'); nothing(evicted);
+    assert.deepEqual(evicted.summary.prewarm.alreadyCachedHosts,['192.0.2.1'],'old index does not prove an evicted archive is cached');
+  } finally { freeCachedFirst(); freeCachedSecond(); }
+  returned(inputs);
+  console.log('PASS prewarm idle/capability filtering, light preference, nice, typed empty results, bounded idle wait, seeded counts and live cached readback');
 }
 
 async function credentialScenarios() {
@@ -1440,6 +1507,52 @@ async function archiveCacheScenarios() {
   const refused=spawnSync(process.execPath,[script,'probe-upload','--host','192.0.2.3','--out',path.join(probe.dir,'refused-probe'),'--reason','fixture refusal'],{env:probe.env,encoding:'utf8',timeout:10000});
   assert.notEqual(refused.status,0);returned(probe);
   console.log('PASS archive SHA reuse across gates/probe hashes, corrupt cache repair, concurrent single-flight, deadline routing, automatic bounded probe and guarded probe cleanup');
+}
+
+async function uploadBudgetScenarios() {
+  const payload = Buffer.alloc(32*1024*1024);
+  const make = options => {
+    const f = fixture({inputPlacement:true,...options});
+    fs.writeFileSync(path.join(f.repo,'large.bin'),payload);
+    return f;
+  };
+  const busy = make({uploadProbeDelay:5000});
+  const hash = (await fingerprint(path.join(busy.repo,'large.bin'))).hash;
+  const input = `name=package,hash=${'a'.repeat(64)},archiveHash=${hash},rebuildable=yes,cost=1s,size=0.1,seed=large.bin`;
+  const rateFile = f => path.join(f.shared,'devbox-upload-rates.json');
+  fs.writeFileSync(rateFile(busy),JSON.stringify({'192.0.2.2':{at:Date.now()/1000-901,MBps:100}}));
+  const held = path.join(busy.shared,'locks','devbox-cn-2.d');
+  fs.mkdirSync(held);fs.writeFileSync(path.join(held,'info'),`by\tfixture-other\npid\t${process.pid}\n`);
+  try {
+    const result = await run(busy,['--input',input,'--queue-timeout','0.5'],'true');
+    assert.equal(result.code,75,result.stdout+result.stderr);
+    assert.equal(result.summary.outcome,'preparation-failed');
+    const [measured,reselection] = result.summary.shards[0].attempts;
+    assert.equal(measured.rateProbe.bytes,16*1024*1024);
+    assert.equal(measured.returned,true);
+    assert.equal(reselection.host,null);
+    assert.ok(reselection.durationSec < 10,'do not queue for a busy, unmeasured alternate');
+    assert.match(reselection.error,/archive \d+ bytes, measured [\d.]+ MB\/s, estimated \d+s, remaining budget \d+s; prewarm the archive or size --queue-timeout/);
+    assert.ok(busy.events().some(event=>event.op==='acquire-call' && event.args[event.args.indexOf('--timeout')+1]==='0'));
+    assert.ok(busy.events().every(event=>event.op!=='seed' && event.op!=='run'));
+    assert.equal(fs.readFileSync(path.join(held,'info'),'utf8'),`by\tfixture-other\npid\t${process.pid}\n`);
+  } finally { fs.rmSync(held,{recursive:true}); }
+  returned(busy);
+
+  const slowed = make({slowSeed:true});
+  fs.writeFileSync(rateFile(slowed),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:100}}));
+  const aborted = await run(slowed,['--input',input,'--queue-timeout','0.6',
+    '--exclude-host','192.0.2.2','--exclude-reason','fixture measures the chosen connection'],'true');
+  assert.equal(aborted.code,75,aborted.stdout+aborted.stderr);
+  const attempt = aborted.summary.shards[0].attempts[0], transfer = attempt.seedTransfers[0];
+  assert.equal(transfer.exit,75);
+  assert.ok(transfer.durationSec < transfer.timeoutSec - 5,'abort early, not at the queue deadline');
+  assert.ok(transfer.receiver.bytesReceived > 0 && transfer.receiver.bytesReceived < transfer.archiveBytes);
+  assert.ok(transfer.budgetRefusal.estimateSec > transfer.budgetRefusal.remainingSec);
+  assert.match(attempt.error,/archive \d+ bytes \(\d+ bytes remaining\), measured [\d.]+ MB\/s, estimated \d+s, remaining budget \d+s; prewarm the archive or size --queue-timeout/);
+  assert.ok(slowed.events().every(event=>event.op!=='run'));
+  returned(slowed);
+  console.log('PASS slow cold probe refuses before seed, only a nonwaiting cold alternate claim, and receiver slowdown cancels seed early');
 }
 
 async function seedPolicyScenarios() {
@@ -2315,6 +2428,7 @@ async function scenarios() {
   if (only === 'artifact-direct') { await artifactDirectScenarios(); return; }
   if (only === 'overhead') { await overheadScenarios(); return; }
   if (only === 'budget') { await budgetScenarios(); return; }
+  if (!only || only === 'upload-budget') { await uploadBudgetScenarios(); if (only) return; }
   if (only === 'stop-shards') { await stopShardScenarios(); return; }
   if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
   if (!only) { await budgetScenarios(); await stopShardScenarios(); await cleanupPendingScenarios(); }

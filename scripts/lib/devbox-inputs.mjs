@@ -50,10 +50,55 @@ export function uniqueInputs(inputs) {
   }
   return [...values.values()];
 }
-export function uploadSeconds(input, rate, now=Date.now()/1000) {
-  if (!input.archiveBytes || !Number.isFinite(rate?.MBps) || rate.MBps<=0 || !Number.isFinite(rate.at) || now<rate.at || now-rate.at>900) return null;
+export const uploadProbeThreshold = 32 * 1024 * 1024;
+const seedBytes = input => input.seedBytes ?? input.archiveBytes;
+const transferSeconds = (bytes, MBps) => bytes / (MBps * 1e6);
+const budgetSeconds = (bytes, MBps) => transferSeconds(bytes, MBps) * 1.25 + 15;
+
+export function uploadEstimate(input, rate, now=Date.now()/1000) {
+  const archiveBytes = seedBytes(input);
+  if (!archiveBytes || !Number.isFinite(rate?.MBps) || rate.MBps<=0 || !Number.isFinite(rate.at) || now<rate.at || now-rate.at>900) return null;
   // Include connection, hashing and ordinary rate variation in the estimate.
-  return input.archiveBytes/(rate.MBps*1e6)*1.25+15;
+  return { name: input.name, archiveBytes, MBps: rate.MBps, estimateSec: budgetSeconds(archiveBytes, rate.MBps) };
+}
+export function uploadSeconds(input, rate, now) {
+  return uploadEstimate(input, rate, now)?.estimateSec ?? null;
+}
+
+export function describeUploadBudget({ name, archiveBytes, MBps, estimateSec, remainingSec, remainingBytes, plannedMBps = MBps }) {
+  const seconds = Number.isFinite(estimateSec) ? `${Math.ceil(estimateSec)}s` : 'unbounded';
+  const fit = Math.ceil(budgetSeconds(archiveBytes, plannedMBps) / 60);
+  const suggested = Number.isFinite(fit) && fit <= 120 ? ` (at least ${fit} min for this archive alone)` : '';
+  return `input ${name}: archive ${archiveBytes} bytes${remainingBytes === undefined ? '' : ` (${remainingBytes} bytes remaining)`}, measured ${Number(MBps.toPrecision(3))} MB/s, estimated ${seconds}, remaining budget ${Math.floor(remainingSec)}s; prewarm the archive or size --queue-timeout for the full archive at a sustained measured rate${suggested} plus other preparation`;
+}
+
+export function watchSeedUpload(archiveBytes, remaining, now = () => performance.now()) {
+  let receiving = false, baseline, latest, lastAdvance;
+  return {
+    observe(progress) {
+      receiving = progress.phase === 'receive-extract';
+      if (!receiving) return;
+      const at = now(), bytesReceived = progress.bytesReceived;
+      if (!latest || bytesReceived > latest.bytesReceived) lastAdvance = at;
+      if (!latest || bytesReceived >= latest.bytesReceived) latest = { at, bytesReceived };
+      baseline ??= latest;
+    },
+    check() {
+      if (!receiving || !latest || latest.bytesReceived >= archiveBytes) return null;
+      let MBps = 0;
+      // Reports are about five seconds apart. Measure between reports rather
+      // than against the polling clock, and tolerate jitter before calling a stall.
+      if (now() - lastAdvance < 15000) {
+        const elapsedSec = (latest.at - baseline.at) / 1000;
+        if (elapsedSec < 10 || latest.bytesReceived <= baseline.bytesReceived) return null;
+        MBps = (latest.bytesReceived - baseline.bytesReceived) / 1e6 / elapsedSec;
+        baseline = latest;
+      }
+      const remainingBytes = archiveBytes - latest.bytesReceived;
+      const estimateSec = transferSeconds(remainingBytes, MBps), remainingSec = remaining() / 1000;
+      return estimateSec >= remainingSec ? { archiveBytes, MBps, estimateSec: Number.isFinite(estimateSec) ? estimateSec : null, remainingSec, remainingBytes } : null;
+    },
+  };
 }
 export const indexFile = (root, host) => path.join(root, 'devbox-inputs', `${host}.json`);
 export function readIndex(root, host) {
@@ -112,12 +157,16 @@ export function placement(rows, inputs, indices, history = {}, { now = Date.now(
       .find(value => Number.isFinite(value) && value > 0);
     const elapsed = Math.max(0, now - Number(hold?.start || now));
     const waitSec = hold ? Math.min(maxWaitSec, measured > elapsed ? measured - elapsed : measured || 300) : 0;
-    const rebuildSec = uniqueInputs(missing).reduce((sum,input) => sum+Math.max(observedCost(input,history),uploadSeconds(input,uploadRates[row.host],now) || 0),0);
-    const transferSec = uniqueInputs(missing).reduce((sum,input)=>sum+(uploadSeconds(input,uploadRates[row.host],now) || 0),0);
-    if(transferSec>0 && waitSec+rebuildSec>=deadlineSec) hardReasons.push(`seed upload estimate ${Math.ceil(waitSec+rebuildSec)}s exceeds remaining input budget ${Math.floor(deadlineSec)}s`);
+    const cold = uniqueInputs(missing).map(input => ({ input, upload: uploadEstimate(input, uploadRates[row.host], now) }));
+    const rebuildSec = cold.reduce((sum,{input,upload}) => sum+Math.max(observedCost(input,history),upload?.estimateSec || 0),0);
+    const transferSec = cold.reduce((sum,{upload})=>sum+(upload?.estimateSec || 0),0);
+    const uploadBudget = !hardReasons.length && transferSec>0 && waitSec+rebuildSec>=deadlineSec;
+    if(uploadBudget) hardReasons.push(`seed upload estimate ${Math.ceil(waitSec+rebuildSec)}s exceeds remaining input budget ${Math.floor(deadlineSec)}s`);
     const warm = inputs.find(input => input.warm && !missing.includes(input));
     return { slot: row.slot, host: row.host, waitSec, rebuildSec, totalSec: waitSec+rebuildSec, eligible: !hardReasons.length, hardReasons, missing: missing.map(input => input.name),
       cachedSeed: inputs.some(input=>input.archiveHash && !missing.includes(input)), transferSec,
+      ...(cold.some(({input,upload}) => seedBytes(input) >= uploadProbeThreshold && !upload) ? { unmeasuredUpload: true } : {}),
+      ...(uploadBudget ? { uploadBudget: cold.flatMap(({upload}) => upload ? [{ ...upload, remainingSec: deadlineSec }] : []) } : {}),
       ...(hold && measured > 0 ? {holderStart: String(hold.start), holderDurationSec: measured} : {}),
       ...(warm ? {warm: true, coldRebuildSec: rebuildSec+observedCost(warm,history)} : {}) };
   });
@@ -284,7 +333,7 @@ with archive_lock():
             valid=size<=item['sizeGiB']*1073741824
         if valid and target.parent==archive_store():
             if target.stat().st_uid!=os.getuid(): raise RuntimeError('archive cache file owner mismatch')
-            target.chmod(0o444); os.utime(target,None)
+            if not d.get('readOnly'): target.chmod(0o444); os.utime(target,None)
         records.append({'key':item['key'],'present':valid,'path':str(target),'bytes':size,'verificationSec':time.monotonic()-verification_started})
 print(json.dumps(records))
 `;
@@ -305,7 +354,6 @@ class SeedReader:
         seed_progress['bytesReceived']+=len(chunk)
         report_seed()
         return chunk
-report_seed(True)
 root=pathlib.Path(d['root']); target=safe(d['path'])
 if not target.is_relative_to(root/'inputs') or target.is_symlink(): raise RuntimeError('seed destination outside input store')
 target.parent.mkdir(parents=True,exist_ok=True)
@@ -318,7 +366,7 @@ with archive_lock() as cache:
     staging=pathlib.Path(staging_directory.name)
     (staging/'.upload-owner.json').write_text(json.dumps({'pid':os.getpid(),'uid':os.getuid(),'start':archive_process_start(os.getpid())}))
 with staging_directory:
-
+    report_seed(True)
     with tarfile.open(fileobj=SeedReader(),mode='r|') as archive:
         for member in archive:
             parts=pathlib.PurePosixPath(member.name).parts
