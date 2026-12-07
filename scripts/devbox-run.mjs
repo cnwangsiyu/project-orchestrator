@@ -1935,15 +1935,51 @@ export async function squashSnapshotCommit(exportRepo, sourceCommit, tree, state
     tree, '-m', name + ' snapshot of ' + sourceCommit], { state, env: offlineGitEnv(identity) }), 'snapshot commit').trim();
 }
 
+function worktreeLfsEnv(env, mode) {
+  if (mode !== 'worktree') return env;
+  // Command-scoped settings also reach the source scanners' Git subprocesses.
+  // Preserve other filters and any inherited command-scoped configuration.
+  const scoped = { ...env };
+  let count = Number(scoped.GIT_CONFIG_COUNT || 0);
+  if (!Number.isSafeInteger(count) || count < 0) throw Error('invalid GIT_CONFIG_COUNT');
+  for (const [name, value] of [['filter.lfs.clean', ''], ['filter.lfs.process', ''], ['filter.lfs.required', 'false']]) {
+    scoped[`GIT_CONFIG_KEY_${count}`] = name;
+    scoped[`GIT_CONFIG_VALUE_${count++}`] = value;
+  }
+  scoped.GIT_CONFIG_COUNT = String(count);
+  // Git gives -c parameters higher priority than GIT_CONFIG_COUNT entries.
+  if (scoped.GIT_CONFIG_PARAMETERS) scoped.GIT_CONFIG_PARAMETERS += " 'filter.lfs.clean=' 'filter.lfs.process=' 'filter.lfs.required=false'";
+  return scoped;
+}
+
 export async function snapshot(opts, temp, state, ancestors = new Set(), parentObjects = []) {
   const pinnedSubmodule = ancestors.size > 0 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.ref);
   let scanAlternates = parentObjects;
-  let gitEnv = offlineGitEnv(withObjectAlternates(process.env, scanAlternates));
+  let gitEnv = worktreeLfsEnv(offlineGitEnv(withObjectAlternates(process.env, scanAlternates)), opts.ref);
   const git = async args => checked(await execute('git', ['-C', opts.repo, ...args], { state, rawCapture: true, env: gitEnv }), 'git snapshot');
   const top = (await git(['rev-parse', '--show-toplevel'])).trim();
   if (fs.realpathSync(top) !== opts.repo) throw Error('--repo must be the repository root');
   const commit = pinnedSubmodule ? opts.ref
     : (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
+  if (opts.ref === 'worktree') {
+    const entries = (await git(['ls-files', '--stage', '-z'])).split('\0').filter(Boolean);
+    const names = entries.map(entry => entry.slice(entry.indexOf('\t') + 1));
+    const attrs = checked(await execute('git', ['-C', opts.repo, 'check-attr', '-z', '--stdin', 'filter'],
+      { input: names.length ? names.join('\0') + '\0' : '', state, env: gitEnv }), 'LFS attributes').split('\0');
+    const lfsPaths = new Set();
+    for (let i = 0; i + 2 < attrs.length; i += 3) if (attrs[i + 2] === 'lfs') lfsPaths.add(attrs[i]);
+    if (lfsPaths.size) {
+      const index = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
+      const privateIndex = path.join(temp, 'worktree.index');
+      fs.copyFileSync(index, privateIndex);
+      gitEnv = { ...gitEnv, GIT_INDEX_FILE: privateIndex };
+      // Same blobs/stages, zero stat data: Git must compare hydrated bytes even
+      // when the source index cached them as matching their LFS pointer blob.
+      const changed = entries.filter(entry => lfsPaths.has(entry.slice(entry.indexOf('\t') + 1)));
+      checked(await execute('git', ['-C', opts.repo, 'update-index', '-z', '--index-info'],
+        { input: changed.join('\0') + '\0', state, env: gitEnv }), 'private LFS index');
+    }
+  }
   const shallow = (await git(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
   if (shallow && ancestors.size) {
     throw Error(`shallow submodule at ${JSON.stringify(opts.repo)}. On the main mini, complete its history with: git -C ${quote(opts.repo)} fetch --unshallow`);
@@ -1974,7 +2010,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
       const hydrated = await hydrateSubmodulePin(opts.repo, commit, temp, state, gitEnv);
       if (!hydrated) throw error;
       scanAlternates = [...parentObjects, hydrated];
-      gitEnv = offlineGitEnv(withObjectAlternates(process.env, scanAlternates));
+      gitEnv = worktreeLfsEnv(offlineGitEnv(withObjectAlternates(process.env, scanAlternates)), opts.ref);
       await assertCompleteHistory(opts.repo, commit, state, gitEnv);
     }
   }
@@ -2014,6 +2050,10 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
     throw Error('credential setting refused in ' + JSON.stringify(file) + ' (' + key + ')');
   }
   checked(verdict, 'source content check');
+  const lfsCheck = fileURLToPath(new URL('./lib/devbox-lfs-check.py', import.meta.url));
+  const lfs = JSON.parse(checked(await execute('python3', [lfsCheck, opts.repo, commit, opts.ref],
+    { input: JSON.stringify(files), state, timeout: 300000, env: gitEnv }), 'Git LFS content check'));
+  if (lfs.count) throw Error(`unhydrated Git LFS pointer(s) in ${opts.ref}: ${lfs.paths.map(file => JSON.stringify(file)).join(', ')}${lfs.count > lfs.paths.length ? ` (and ${lfs.count - lfs.paths.length} more)` : ''}. Hydrate these files locally and use --ref worktree, or select a ref containing file content.`);
   if (shallow && !squash) throw Error('a complete source history is required to create an incremental bundle');
   if (files.includes('.devbox-run.json')) throw Error('reserved runner manifest path in source');
   const exportRepo = path.join(temp, 'export.git');
@@ -2028,7 +2068,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   let patchFile, extra;
   if (opts.ref === 'worktree') {
     patchFile = path.join(temp, 'worktree.patch');
-    checked(await execute('git', ['-C', opts.repo, 'diff', '--binary', ...(opts.submodules ? ['--ignore-submodules=all'] : []), '--no-ext-diff', '--no-textconv', 'HEAD'], { outputFile: patchFile, state, ...(squash ? { env: gitEnv } : {}) }), 'worktree diff');
+    checked(await execute('git', ['-C', opts.repo, 'diff', '--binary', ...(opts.submodules ? ['--ignore-submodules=all'] : []), '--no-ext-diff', '--no-textconv', 'HEAD'], { outputFile: patchFile, state, env: gitEnv }), 'worktree diff');
     if (untracked.length) {
       const list = path.join(temp, 'untracked.list'); fs.writeFileSync(list, `${untracked.join('\0')}\0`);
       extra = path.join(temp, 'untracked.tar');

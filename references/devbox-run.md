@@ -776,7 +776,19 @@ Checkout resets tracked files to the requested commit and removes only the
 previous overlay's uploaded untracked files. It leaves build outputs,
 `node_modules`, `.gradle`, and other generated files in place. It does not run
 `git clean -fdx`. Unchanged tracked files retain their mtimes. Worktree mode
-then applies `git diff --binary HEAD` to both the remote index and checkout,
+creates `git diff --binary HEAD` with LFS clean/process conversion disabled
+for this command and the local
+source scans. A private temporary index invalidates cached LFS file metadata,
+so Git compares the bytes even when the original index considers them clean.
+Hydrated LFS files therefore carry their working-tree bytes,
+including when Git's normal clean filter would hide a difference from HEAD.
+These settings are command-scoped; other clean filters still run and the
+source repository's index and configuration are preserved. Unhydrated LFS
+pointers in tracked or nonignored untracked worktree files are refused before
+any SSH or lease acquisition, with up to 20 paths and the total remainder.
+HEAD and other refs also refuse pointer blobs in their selected tree; hydrate
+locally and use `--ref worktree`, or select a ref containing file content.
+It applies the patch to both the remote index and checkout,
 so the next reset also removes staged additions. It uploads a tar of `git ls-files --others
 --exclude-standard`. Keep generated caches ignored by Git so they do not
 become upload overlays. Each project name selects one repository identity, including across linked
@@ -801,8 +813,9 @@ store per submodule identity, derived from the selected parent's pinned
 `.gitmodules` URL rather than a source clone's local-mirror origin. Relative
 nested URLs resolve against the parent's declared origin; equivalent SCP/SSH
 URL forms share a store. Slot clones reference that store. Each level uses
-a local URL and file-only Git transport. Uncommitted submodule changes and LFS
-objects are outside the snapshot. Attempt records include the superproject
+a local URL and file-only Git transport. Uncommitted submodule changes and the
+LFS object store are outside the snapshot; pinned module trees containing LFS
+pointers are refused with paths, just like other refs. Attempt records include the superproject
 repository path and transferred bundle bytes (`submoduleBundleBytes` for modules,
 absent or zero on a warm run).
 
