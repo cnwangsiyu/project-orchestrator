@@ -130,6 +130,7 @@ withDeviceFixture(({
   assert.equal(pass('tap', 's21', ...uiApproved, ...addSound).tapped, true);
   const beforeWindowFailures = uiCalls().length + 1;
   for (const similar of [displayDecoration.replace('NOT_TOUCHABLE ', ''),
+    displayDecoration.replace('NOT_FOCUSABLE ', ''), displayDecoration.replace('package=com.android.systemui', 'package=org.example.overlay'),
     displayDecoration.replace(' TRUSTED_OVERLAY', ''), displayDecoration.replace('ScreenDecorHwcOverlay', 'NotificationShade'),
     displayDecoration.replace('NAVIGATION_BAR_PANEL', 'SYSTEM_DIALOG')]) {
     update({ uiWindows: samsungWindows(similar) });

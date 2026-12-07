@@ -1850,7 +1850,7 @@ async function main() {
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
-  if (id === 'dora-android' || /^dora-(?:lease|status|renew|release)$/.test(verb)) {
+  if (id === 'dora-android' || /^dora-(?:lease|status|renew|release|reconcile)$/.test(verb)) {
     if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'Dora project lease verbs require dora-android');
     const { doraProjectCli } = await import('./res/dora-project.mjs');
     const result = await doraProjectCli(verb, args, { root, lock, emit, profile: leaseProfiles[id], profiles });

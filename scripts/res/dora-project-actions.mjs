@@ -94,33 +94,55 @@ function hierarchyFailure(data) {
 }
 
 export function projectActions({ profile, context, board, dir, stage, ops, readApproval, ui: injectedUi }) {
-  const raw = async (args, timeout, operation = false) => {
-    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation });
+  const raw = async (args, timeout, operation = false, beforeDispatch) => {
+    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch });
     return { code, stdout: output, stderr };
   };
-  const shell = (args, timeout, operation) => raw(['shell', args.map(shellQuote).join(' ')], timeout, operation);
-  const ui = injectedUi ?? platform({ platform: 'android' }, 'private', (exe, args, options) => {
-    need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell', 'unexpected Dora UI transport');
-    return probe(`window-geometry:${args[3].split(' ').at(-1)}`, () => raw(args.slice(2), Math.max(options?.timeout ?? 0, 10_000)));
+  const shell = (args, timeout, operation, beforeDispatch) =>
+    raw(['shell', args.map(shellQuote).join(' ')], timeout, operation, beforeDispatch);
+  const ui = injectedUi ?? platform({ platform: 'android' }, 'private', async (exe, args) => {
+    const kind = /^'dumpsys' 'window' '(-a|displays|windows)'$/.exec(args[3])?.[1];
+    need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell' && kind,
+      'unexpected Dora UI transport');
+    return probe(`window-geometry:${kind}`, async () => {
+      try {
+        const result = await shell(['dumpsys', '-t', '5', 'window', kind], 10_000);
+        // dumpsys can report a service timeout after emitting a partial dump.
+        const expired = /^\s*(?:\*{3} SERVICE 'window' )?DUMP TIMEOUT\b/m;
+        return { ...result, timedOut: expired.test(result.stdout.toString()) || expired.test(result.stderr.toString()) };
+      } catch (error) {
+        // The broad -a probe on One UI can exceed even the transport cap.
+        // The shared window guard already has a checked split-read fallback.
+        if (kind !== '-a' || !(error instanceof DoraError) || error.code !== 'TIMEOUT') throw error;
+        return { code: 1, timedOut: true };
+      }
+    });
   });
-  const readView = async (bundle, mode, selection, sameWindow) => {
+  const readView = async (bundle, mode, selection, sameWindow, retry) => {
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
     const data = await probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000));
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
       { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
-    if (parsed.status !== 0) failProbe('Dora UIAutomator hierarchy could not be verified', {
-      stage: 'uiautomator-parse', outcome: parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data),
-      ...(parsed.status !== null && { exit: parsed.status }),
-    });
+    if (parsed.status !== 0) {
+      const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
+      if (retry?.available && ['EMPTY_OUTPUT', 'NO_IDLE_STATE', 'NULL_ROOT'].includes(outcome)) {
+        retry.available = false;
+        await delay(500);
+        return readView(bundle, mode, selection, window, retry);
+      }
+      failProbe('Dora UIAutomator hierarchy could not be verified', {
+        stage: 'uiautomator-parse', outcome, ...(parsed.status !== null && { exit: parsed.status }),
+      });
+    }
     const view = JSON.parse(parsed.stdout);
     need(view.ownedRoot === true, 'Dora hierarchy is not owned by the approved app');
     await probe('uiautomator-foreground-after', () => ops.foreground(bundle, true, window));
     return { ...view, window };
   };
-  const stable = async (bundle, mode, selection, first) => {
+  const stable = async (bundle, mode, selection, first, retry) => {
     need(first.target, 'Dora UI selector did not resolve to a unique safe node');
     await delay(300);
-    const after = await readView(bundle, mode, selection, first.window);
+    const after = await readView(bundle, mode, selection, first.window, retry);
     need(equal(after.target, first.target), 'Dora UI target changed before input');
     const [l, t, r, b] = after.target.bounds;
     const point = [Math.floor((l + r) / 2), Math.floor((t + b) / 2)];
@@ -131,8 +153,8 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     });
     return point;
   };
-  const input = async (...args) => {
-    const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true));
+  const input = async (args, beforeDispatch) => {
+    const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true, beforeDispatch));
     need(!androidCommandRejected(result), 'Dora Android input was rejected');
   };
   const pid = async bundle => {
@@ -208,10 +230,13 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     await grant(board, context, bundle, cardId, request, readApproval);
     // Budget before touching the transport. Every native mutation and every
     // evidence write also has a fresh provider-generation check.
-    ops.assertBudget(['tap', 'text'].includes(action) ? 130_000 : 65_000);
+    const retry = { available: true }; // At most one extra hierarchy read per action.
+    ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 : action === 'ui-dump' ? 90_000 : 65_000);
     const app = await ops.verify(bundle);
     need(app.cardId === cardId && app.name === name, 'Dora action card or name differs from the install claim');
-    const decision = await grant(board, context, bundle, cardId, { ...request, testSha256: app.sha256, installedSha256: app.sha256 }, readApproval);
+    const recheck = () => grant(board, context, bundle, cardId,
+      { ...request, testSha256: app.sha256, installedSha256: app.sha256 }, readApproval);
+    const decision = await recheck();
     const labels = decision.selectors.map(parseUiSelector);
     let result;
     if (action === 'launch' || action === 'open-url') {
@@ -232,7 +257,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       runs.set(bundle, { since, pid: process });
       result = { foreground: true, window, pids: [process], since };
     } else if (action === 'ui-dump') {
-      const view = await readView(bundle, 'ui-dump', { labels });
+      const view = await readView(bundle, 'ui-dump', { labels }, undefined, retry);
       await ops.checkpoint();
       writeNew(out, view.dump + '\n');
       result = { out, foreground: true };
@@ -243,11 +268,15 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       if (action === 'text') need(field && !sensitive.test(field), 'Dora refuses account data entry fields');
       const target = fixtureProbe ? ['text', 'Dora Trial Fixture\nR-DORA-A93C', null] : parseUiSelector(field || selector);
       const selection = { target, labels };
-      const first = await readView(bundle, mode, selection);
-      const point = await stable(bundle, mode, selection, first);
+      const first = await readView(bundle, mode, selection, undefined, retry);
+      const point = await stable(bundle, mode, selection, first, retry);
       await ops.foreground(bundle, true, first.window);
+      const beforeDispatch = async () => {
+        const current = await recheck();
+        if (field) need(current.scope.textField === field, 'Dora approved text field changed before input');
+      };
       if (action === 'tap') {
-        await input('tap', ...point);
+        await input(['tap', ...point], beforeDispatch);
         try {
           const capture = await probe('post-tap-screenshot', () => shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`))));
           result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
@@ -256,8 +285,8 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
           throw error;
         }
       } else {
-        await input('text', opts.value.replaceAll(' ', '%s'));
-        const after = await readView(bundle, mode, selection, first.window);
+        await input(['text', opts.value.replaceAll(' ', '%s')], beforeDispatch);
+        const after = await readView(bundle, mode, selection, first.window, retry);
         const [l, t, r, b] = first.target.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
         need(after.target && equal(after.target.node, first.target.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
           'Dora editable field could not be reverified after input');
@@ -268,7 +297,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     } else if (action === 'keyevent') {
       const before = await ops.foreground(bundle, true);
       if (opts.key === 'POWER') ops.markPower(await ops.screenState());
-      await input('keyevent', `KEYCODE_${opts.key}`);
+      await input(['keyevent', `KEYCODE_${opts.key}`]);
       if (opts.key === 'POWER') {
         const state = await ops.screenState();
         need(state.screen === 'off-or-dozing', 'Dora POWER screen-off readback is unverified');

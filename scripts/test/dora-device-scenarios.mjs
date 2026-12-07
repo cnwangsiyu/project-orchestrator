@@ -240,9 +240,16 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     async close() { add('close'); return !options.adbStuck; },
   });
   try {
-    const session = options.projectLease ? {
+    const session = options.projectLease || options.recovery ? {
       checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
+      recordInstall: ({ bundle: app, sha256 }) => {
+        if (options.checkJournal) {
+          assert.equal(sha256, app === bundle ? fingerprint : 'd'.repeat(64));
+          add(app === bundle ? 'journal' : 'journalSecond');
+        }
+      },
       serve: async ops => {
+        if (options.recovery) { await ops.assertAbsent(bundle); return; }
         await ops.install({ bundle, sha256: fingerprint, artifact: '/task/fixture.apk' });
         await ops.verify(bundle);
         await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
@@ -293,6 +300,16 @@ for (const failure of ['leaseStolen', 'lostOnRenew']) {
   assert(lost.result.packages.every(row => row.cleanup === 'UNVERIFIED'));
   assert(!lost.calls.some(step => ['uninstall', 'uninstallSecond', 'release', 'renewVerified'].includes(step)), failure);
   assert.equal(lost.result.cleanup.adb, 'stopped');
+}
+
+const journaled = await scenario({ projectLease: true, checkJournal: true });
+assert.equal(journaled.result.status, 'PASS');
+assert.deepEqual(journaled.calls.filter(step => /^(journal|install)/.test(step)), ['journal', 'install', 'journalSecond', 'installSecond']);
+for (const options of [{}, { present: true }, { user: 'managed', profileBefore: true }]) {
+  const recovery = await scenario({ ...options, recovery: true });
+  assert.equal(recovery.result.status, options.present || options.profileBefore ? 'FAILED' : 'PASS');
+  assert.equal(recovery.result.cleanup.release, 'generation absent');
+  assert(!recovery.calls.some(step => /^(?:uninstall|install|wake|launch|journal)/.test(step)));
 }
 
 const ok = await scenario();

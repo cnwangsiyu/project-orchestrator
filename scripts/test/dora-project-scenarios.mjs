@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { candidateGuard, discover, requestProjectLease, serveProjectLease } from '../res/dora-project.mjs';
+import { candidateGuard, discover, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { leaseProfiles } from '../res/device-host.mjs';
@@ -31,6 +31,15 @@ try {
   await assert.rejects(check({ testSha256: 'b'.repeat(64) }), /SHA-256/);
   await assert.rejects(grant(root, { ...context, project: 'another-project' }, bundle, cardId, { testSha256: sha256 }), /lease project/);
   await assert.rejects(grant(root, context, bundle + '.other', cardId, { testSha256: sha256 }), /exact device and package/);
+  const orchestrator = path.join(root, 'orchestrator'), shared = path.join(orchestrator, '_shared');
+  const myTask = path.join(orchestrator, context.project, 'tasks', context.task);
+  const otherTask = path.join(orchestrator, 'other', 'tasks', context.task);
+  const sharedTask = path.join(shared, 'tasks', context.task);
+  for (const dir of [myTask, otherTask, sharedTask]) fs.mkdirSync(dir, { recursive: true });
+  assert.equal(taskDirectory(shared, context, { supplied: myTask }), myTask);
+  assert.throws(() => taskDirectory(shared, context, { supplied: otherTask }), /lease project and task/);
+  assert.throws(() => taskDirectory(shared, context, { supplied: sharedTask }), /lease project and task/);
+  assert.equal(taskDirectory(shared, { ...context, project: 'orchestrator' }, { supplied: sharedTask }), sharedTask);
   fs.writeFileSync(resourceFile, 's21\tdevice\tnever\tRegistered-1234\tregistered phone\n');
   assert.throws(() => candidateGuard(root, { model: 'Pixel 9', serial: 'registered-1234' }), /excludes registered/);
   for (const model of ['SM-G9910', 'Galaxy S21', 'iPhone 15 Pro Max', 'iPad Air']) {
@@ -45,7 +54,7 @@ try {
   assert.equal(selected.serial, row.serial);
 
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
-  let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false;
+  let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   const ops = {
     assertBudget() {},
@@ -53,12 +62,20 @@ try {
     async checkpoint() { if (removed) throw new DoraError('lease generation changed'); },
     async install(apk) { calls.push('install'); installed = apk; return { bundle, sha256 }; },
     async prepareScreen() { calls.push('screen'); },
-    async foreground(app, strict) { assert.equal(app, bundle); assert.equal(strict, true); return 'abc'; },
+    async foreground(app, strict, expected) {
+      assert.equal(app, bundle); assert.equal(strict, true);
+      if (expected !== undefined) assert.equal(expected, 'abc');
+      return 'abc';
+    },
     async shell(...args) {
       if (args[0] === 'date') return '1796400000.000000000';
       assert.deepEqual(args, ['pidof', '-s', bundle]); return '1234';
     },
-    async device(args, _, { operation, packageReply } = {}) {
+    async device(args, _, { operation, packageReply, beforeDispatch } = {}) {
+      if (beforeDispatch) {
+        atDispatch?.();
+        await beforeDispatch();
+      }
       calls.push(args.join(' '));
       const answer = value => packageReply ? { code: 0, output: Buffer.from(value), stderr: Buffer.alloc(0) } : Buffer.from(value);
       if (args[0] === 'exec-out') { assert(operation); return fakePng; }
@@ -68,9 +85,17 @@ try {
       }
       if (args[1] === '-tt') {
         if (timedOut) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+        if (emptyDumps > 0) { emptyDumps--; return answer(''); }
         return answer(badHierarchy ? 'ERROR: could not get idle state.' : xml());
       }
       if (args[1].startsWith("'cmd' 'package' 'resolve-activity'")) return answer(`${bundle}/.MainActivity`);
+      const window = /^'dumpsys' '-t' '5' 'window' '(-a|displays|windows)'$/.exec(args[1])?.[1];
+      if (window === '-a') {
+        if (wmTransportTimeout) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+        return answer(wmDisplays + '\n' + wmWindows + "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***");
+      }
+      if (window === 'displays') return answer(wmDisplays);
+      if (window === 'windows') return answer(failSplit ? 'WINDOW MANAGER WINDOWS (dumpsys window windows)' : wmWindows);
       assert(operation, 'native app dispatch must request the provider lease gate');
       if (args[1].startsWith("'am' 'start'")) return answer('Status: ok');
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
@@ -78,6 +103,17 @@ try {
       assert.fail('unrouted transport');
     },
   };
+  const wmDisplays = [
+    'WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)', '  Display: mDisplayId=0',
+    `  mCurrentFocus=Window{abc u0 ${bundle}/.MainActivity}`, '  InsetsState',
+    '    mDisplayFrame=Rect(0, 0 - 400, 700)',
+    '      InsetsSource id=1 type=statusBars frame=[0,0][400,12] visible=true flags=[]',
+  ].join('\n');
+  const wmWindows = [
+    'WINDOW MANAGER WINDOWS (dumpsys window windows)', `  Window #0 Window{abc u0 ${bundle}/.MainActivity}:`,
+    '    mDisplayId=0', `    mOwnerUid=12345 package=${bundle}`, '    mAttrs={ty=BASE_APPLICATION}',
+    '    Frames: frame=[0,0][400,700]', '    isVisible=true', '  mTopFocusedDisplayId=0',
+  ].join('\n');
   let staged = 0;
   const run = projectActions({ profile, context, board: root, dir: root, ops,
     stage: async (_, sha) => {
@@ -95,13 +131,26 @@ try {
   }
   save({ approved: true }, { deviceTestTransport: 'dora-resign' });
   await assert.rejects(install(), /exact device test transport/);
+  save({ approved: true }, { devices: ['s21'] });
+  await assert.rejects(install(), /exact device and package/);
   assert.equal(staged, 0);
   assert.deepEqual(calls, []);
   save({ approved: true });
   await install();
   await run('launch', scope);
   await run('open-url', { ...scope, url: 'project://preview' });
+  const beforeDenied = calls.length;
   await assert.rejects(run('open-url', { ...scope, url: 'project://different' }), /match/);
+  await assert.rejects(run('keyevent', { ...scope, key: 'HOME' }), /explicitly listed/);
+  await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/unlisted` }), /explicitly listed/);
+  const cardLog = path.join(root, 'cards.ndjson'), alternate = 'C-alternate';
+  fs.appendFileSync(cardLog, [
+    { ...card, id: alternate, event: 'asked', at: '2026-12-04T00:02:00Z' },
+    { id: alternate, event: 'answered', at: '2026-12-04T00:03:00Z', approved: true },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  await assert.rejects(run('launch', { ...scope, 'approved-card': alternate }), /differs from the install claim/);
+  assert.equal(calls.length, beforeDenied);
+  save({ approved: true });
   await run('keyevent', { ...scope, key: 'BACK' });
   await run('ui-dump', { ...scope, out: path.join(root, 'ui.xml') });
   timedOut = true;
@@ -114,6 +163,19 @@ try {
     assert.deepEqual(error.doraEvidence, { stage: 'uiautomator-parse', outcome: 'NO_IDLE_STATE', exit: 42 }); return true;
   });
   badHierarchy = false;
+  const countDumps = () => calls.filter(call => call.includes('uiautomator dump')).length;
+  const firstDumpCount = countDumps();
+  emptyDumps = 1;
+  await run('ui-dump', { ...scope, out: path.join(root, 'recovered-empty.xml') });
+  assert.equal(countDumps() - firstDumpCount, 2);
+  emptyDumps = 2;
+  const secondDumpCount = countDumps();
+  const noHierarchy = path.join(root, 'persistent-empty.xml');
+  await assert.rejects(run('ui-dump', { ...scope, out: noHierarchy }), error => {
+    assert.equal(error.doraEvidence.outcome, 'EMPTY_OUTPUT'); return true;
+  });
+  assert.equal(countDumps() - secondDumpCount, 2);
+  assert(!fs.existsSync(noHierarchy));
   occluded = true;
   const before = calls.filter(call => call.includes("'input' 'tap'")).length;
   await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/button` }), error => {
@@ -123,8 +185,30 @@ try {
   });
   assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before);
   occluded = false;
-  await run('tap', { ...scope, 'element-id': `${bundle}:id/button` });
+  const tapOpts = { ...scope, 'element-id': `${bundle}:id/button` };
+  atDispatch = () => save({ approved: false });
+  await assert.rejects(run('tap', tapOpts), /approved:true/);
+  assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before);
+  atDispatch = undefined;
+  save({ approved: true });
+  await run('tap', tapOpts);
+  const realUi = projectActions({ profile, context, board: root, dir: root, ops });
+  const geometryStart = calls.length;
+  await realUi('tap', tapOpts);
+  assert.deepEqual(calls.slice(geometryStart).filter(call => call.includes("'dumpsys' '-t' '5' 'window'"))
+    .map(call => call.split(' ').at(-1)), ["'-a'", "'displays'", "'windows'", "'displays'"]);
+  failSplit = true;
+  wmTransportTimeout = false; // Do not accept a partial detailed dump before its service timeout trailer.
+  const beforeSplitRefusal = calls.filter(call => call.includes("'input' 'tap'")).length;
+  await assert.rejects(realUi('tap', tapOpts), /UI_WINDOW_UNVERIFIED/);
+  assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, beforeSplitRefusal);
   mode = 'editor';
+  const textCount = calls.filter(call => call.includes("'input' 'text'")).length;
+  atDispatch = () => save({ approved: true, deviceTestTextField: `id:${bundle}:id/other` });
+  await assert.rejects(run('text', { ...scope, value: 'Test sample' }), /approved text field changed/);
+  assert.equal(calls.filter(call => call.includes("'input' 'text'")).length, textCount);
+  atDispatch = undefined;
+  save({ approved: true });
   await assert.rejects(run('text', { ...scope, value: '5550123456' }), /non-credential/);
   await run('text', { ...scope, value: 'Test sample' });
   await run('screenshot', { ...scope, out: capture });
@@ -143,7 +227,7 @@ try {
   const finalized = new Promise(resolve => { finish = resolve; });
   const published = new Promise(resolve => { ready = resolve; });
   const server = serveProjectLease({ socketFile, context, execute: run, publish: ready, finalized, assertRunning() {},
-    authorizeRenew: () => check({ testSha256: sha256 }), ops: { ...row, deadline: () => expiry,
+    authorizeRenew: () => requireProjectRenewal(() => check({ testSha256: sha256 }), false), ops: { ...row, deadline: () => expiry,
       checkpoint: async () => {}, remaining: () => expiry - Date.now(), reserve: () => 30_000, assertBudget() {},
       renew: async seconds => { expiry += seconds * 1000; } } });
   void server.then(() => finish({ status: 'PASS', cleanup: { release: 'generation absent' } }));
@@ -154,11 +238,27 @@ try {
   for (const field of ['by', 'project', 'task']) {
     assert.equal((await request('dora-status', {}, { ...context, [field]: 'wrong-owner' })).status, 'FAILED');
   }
+  assert.equal((await request('dora-status', { generation: 'wrong-generation' })).status, 'FAILED');
   const renewed = await request('dora-renew', { minutes: '1' });
   assert.equal(Date.parse(renewed.expiresAt) - Date.parse(lease.expiresAt), 60_000);
   assert.equal(renewed.generation, lease.generation);
   assert.equal((await request('dora-release')).cleanup.release, 'generation absent');
   await server;
   await assert.rejects(request('dora-status'), /not available|not verified/);
+  save({ approved: true }, { deviceTestDoraRenew: undefined });
+  let deniedReady, finalizeDenied;
+  const denied = serveProjectLease({ socketFile, context, execute: run, assertRunning() {},
+    publish: value => deniedReady(value), finalized: new Promise(resolve => { finalizeDenied = resolve; }),
+    authorizeRenew: () => requireProjectRenewal(() => check({ testSha256: sha256 }), false),
+    ops: { ...row, deadline: () => expiry, remaining: () => expiry - Date.now(), reserve: () => 30_000,
+      assertBudget() { assert.fail('renew should have been refused at the card gate'); },
+      async renew() { assert.fail('provider renew dispatched'); } } });
+  const deniedDone = denied.then(() => assert.fail('renew without a grant should stop the lease'), error => {
+    assert.match(error.message, /explicit project card scope/);
+    finalizeDenied({ status: 'FAILED', failure: error.message });
+  });
+  await new Promise(resolve => { deniedReady = resolve; });
+  assert.equal((await request('dora-renew', { minutes: '1' })).status, 'FAILED');
+  await deniedDone;
   console.log('Dora project action, scope, lease handle and private transport scenarios passed');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

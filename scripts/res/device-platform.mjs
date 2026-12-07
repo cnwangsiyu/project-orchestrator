@@ -219,21 +219,17 @@ function androidWindowGeometry(section) {
     if (display !== undefined) row.display = Number(display);
     const pkg = androidWindowPackage(line);
     if (androidPackageName(pkg)) row.package = pkg;
-    if (/^\s*mOwnerUid=\d+\b/.test(line)) row.systemUid = /^\s*mOwnerUid=1000\b/.test(line);
     if (/^[ \t]*(?:mAttrs[ \t]*[:=]|ty=|type=)/.test(line)) {
       const type = line.match(/\b(?:ty|type)[ \t]*[:=][ \t]*(\w+)\b/)?.[1];
       row.type = /^\d{1,5}$/.test(type ?? '') || windowTypes.has(type) ? type : null;
     }
-    if (/^[ \t]*(?:mAttrs[ \t]*[:=]|(?:fl|pfl|if)=)/.test(line)) {
+    if (/^[ \t]*(?:mAttrs[ \t]*[:=]|(?:fl|pfl)=)/.test(line)) {
       if (/(?:^|\s)fl=/.test(line.trimStart())) {
         row.notTouchable = windowFlag(line, 'fl', 'NOT_TOUCHABLE');
         row.notFocusable = windowFlag(line, 'fl', 'NOT_FOCUSABLE');
       }
       if (/(?:^|\s)pfl=/.test(line.trimStart())) row.trustedOverlay = windowFlag(line, 'pfl', 'TRUSTED_OVERLAY');
-      if (/(?:^|\s)if=/.test(line.trimStart())) row.noInputChannel = windowFlag(line, 'if', 'INPUT_FEATURE_NO_INPUT_CHANNEL');
     }
-    const occlusion = line.match(/^\s*(?:mTouchOcclusionMode|touchOcclusionMode)[ \t]*[:=][ \t]*(ALLOW|BLOCK_UNTRUSTED|USE_OPACITY)\b/)?.[1];
-    if (occlusion) row.touchOcclusionMode = occlusion;
     if (/^[ \t]*(?:(?:Frames|mWindowFrames)[ \t]*:|(?:frame|mFrame)[ \t]*[:=])/.test(line)) {
       row.frame = windowFrame(line);
     }

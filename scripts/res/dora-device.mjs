@@ -237,11 +237,16 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       && (!transport || selector === transport), 'private ADB transport is missing, changed or not exclusive');
     transport = selector;
   };
-  const device = async (args, timeout = 8000, { onDispatch, packageReply = false, operation = false } = {}) => {
+  const device = async (args, timeout = 8000, { beforeDispatch, onDispatch, packageReply = false, operation = false } = {}) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     if (session && operation) await dispatchCheckpoint('before-dispatch');
     need(transport, 'private ADB transport was not verified');
+    if (beforeDispatch) {
+      await beforeDispatch();
+      assertRunning();
+      withinLease();
+    }
     onDispatch?.();
     const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
     if (session && operation) await dispatchCheckpoint('after-dispatch');
@@ -489,6 +494,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
         await checkpoint();
         assertBudget(105_000);
+        session.recordInstall?.({ bundle, sha256 });
         const app = { sha256, ...metadata, verified: false };
         const outcome = await packageCommand(['install', '--user', '0', artifact], 35_000,
           () => { ownedInstalls.set(bundle, app); }, true);
@@ -514,8 +520,14 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         deadline = renewed;
         await checkpoint();
       };
+      const assertAbsent = async bundle => {
+        await checkpoint();
+        await session.guard(bundle);
+        need(await absentForAll(bundle), 'quarantined package still present; no removal on a different lease');
+        await checkpoint();
+      };
       await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
-        checkedUsers, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
+        checkedUsers, assertAbsent, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {
