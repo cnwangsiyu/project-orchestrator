@@ -18,7 +18,8 @@ export function withDeviceFixture(run) {
   const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'ipad-air': 'FAKEIPAD', 'iphone15pm': 'PERSONAL' };
   const bundle = 'com.example.device.fixture', label = 'Device Fixture', by = 'device-kit-fixture', project = 'fixture', task = 'test-kit';
   const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, RES_DIR: dir, FIXTURE_STATE: state,
-    FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label, FIXTURE_LOCKS: path.join(dir, 'locks') };
+    FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label, FIXTURE_LOCKS: path.join(dir, 'locks'),
+    FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
   const read = () => JSON.parse(fs.readFileSync(state));
@@ -251,6 +252,29 @@ else if (tool === 'xcrun') {
   const action = args[2], script = args[3] ?? '';
   const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
   if (action === 'get-state') out('device');
+  else if (action === 'shell' && script.includes("'res-screenrecord'")) {
+    const match = script.match(/'res-screenrecord' '(\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4)' '([0-9]+)' '([0-9]+)'$/);
+    if (!match) error('unexpected recording supervisor');
+    const child = require('node:child_process').spawn(process.execPath, [process.env.FIXTURE_RECORD_HELPER, ...match.slice(1)], { stdio: ['ignore', 'inherit', 'inherit'] });
+    child.on('close', code => { process.exitCode = code; });
+  }
+  else if (action === 'shell' && script.includes("'res-screenrecord-control'")) {
+    const match = script.match(/'(\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4\.(?:stop|finish))'$/);
+    if (!match) error('unexpected recording control');
+    fs.writeFileSync(path.join(process.env.RES_DIR, path.basename(match[1])), '');
+  }
+  else if (action === 'exec-out' && args[3] === 'cat') {
+    if (!/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(args[4])) error('unexpected recording pull');
+    if (s.recordPullFailure) error('fixture recording pull failed');
+    if (s.recordOversize) {
+      const bytes = Buffer.alloc(1024 * 1024);
+      let left = 201;
+      const send = () => {
+        while (left-- > 0) if (!process.stdout.write(bytes)) { process.stdout.once('drain', send); return; }
+      };
+      send();
+    } else process.stdout.write(fs.readFileSync(path.join(process.env.RES_DIR, path.basename(args[4]))));
+  }
   else if (action === 'exec-out') {
     if (s.captureFailure) error('fixture screencap unavailable');
     if (s.dialogOnCapture) s.dialog = 'confirm-pending';

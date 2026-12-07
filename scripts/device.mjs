@@ -17,6 +17,7 @@ import { doraUsage, doraProjectUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
+import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -44,6 +45,7 @@ const options = {
   terminate: ['bundle', 'name', 'approved-card'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
+  screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
   volume: ['set', 'observe', 'app-receipt'],
@@ -52,7 +54,7 @@ const options = {
 };
 const androidAccountOnly = new Set(['dumpsys', 'keyevent', 'dismiss-debug-dialog', 'ui-dump', 'tap', 'text']);
 const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
-const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', 'launch', 'screenshot', 'terminate']);
+const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
@@ -172,7 +174,7 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
   }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [] }) {
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [], onStdout, onCancel, outputFd, outputLimit = nativeOutputLimit }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
@@ -185,11 +187,23 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     };
     const cancel = signal => {
       error = new DeviceError('CANCELLED', `device step interrupted by ${signal}`);
-      kill();
+      if (!onCancel?.(signal)) kill();
     };
     const finish = channel => chunk => {
       size += chunk.length;
-      if (size <= nativeOutputLimit) channel.push(chunk);
+      if (size <= outputLimit) {
+        if (channel === stdout && outputFd !== undefined) {
+          try {
+            let offset = 0;
+            while (offset < chunk.length) {
+              const written = fs.writeSync(outputFd, chunk, offset, chunk.length - offset);
+              if (!written) throw Error('recording output write made no progress');
+              offset += written;
+            }
+          } catch (caught) { error ??= caught; kill(); }
+        } else channel.push(chunk);
+        if (channel === stdout && onStdout) onStdout(chunk);
+      }
       else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
     };
     const filtered = logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
@@ -514,6 +528,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       ...(action === 'keyevent' && { key: opts.key }),
       ...(action === 'tap' && { selector: opts.uiSelector }),
       ...(action === 'text' && { text: opts.value, submit: opts.submit === true }),
+      ...(action === 'screenrecord' && { screenRecordSeconds: Number(opts.seconds) }),
       ...(action === 'prepare-replacement' || action === 'install' && !replacement?.restoreFor
         ? { testSha256: opts.sha256 } : {}),
       ...(action === 'install' && replacement?.restoreFor && { restoreSha256: opts.sha256 }),
@@ -601,7 +616,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
-    if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
+    if (!device.ios && action === 'screenrecord' && (!protectedApp || accountHost)) {
+      approval = await accountApproval(opts, action, false);
+    } else if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
       approval = await accountApproval(opts, action, false);
     } else if (!device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
@@ -648,7 +665,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
       }
     }
-    const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest, allowMissingVersion });
+    const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion });
     const pendingTest = pendingRestore || stopTest;
     const verifiedPendingTest = pendingTest && app && !app.split && app.sha256 === pendingTest.sha256;
     const verifiedOriginal = stopTest && app && !app.split && app.sha256 === stopTest.original.sha256;
@@ -693,10 +710,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
       const installedSha256 = device.ios ? identity && cache.get(bundle, identity)?.sha256 : !app.split && app.sha256;
-      const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot'].includes(action);
+      const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
-    if (cardId && approvedUiActions.has(action)) onApproval(approval.decision);
+    if (cardId && (approvedUiActions.has(action) || action === 'screenrecord')) onApproval(approval.decision);
     else if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return ownedOpenUrl ? { ...app, urlClaim: row } : app;
   }
@@ -1206,6 +1223,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return wake(opts, true);
     },
     wake: opts => wake(opts, false),
+    screenrecord: async opts => {
+      if (device.ios) fail('DEVICE_UNSUPPORTED', 'screenrecord supports Android only');
+      if (!/^[1-9][0-9]{0,2}$/.test(opts.seconds ?? '') || Number(opts.seconds) > 180) fail('USAGE', '--seconds must be 1–180');
+      if (!opts.out?.endsWith('.mp4')) fail('USAGE', 'screenrecord requires a new --out FILE.mp4');
+      taskOutputAvailable(opts.out);
+      taskOutputAvailable(opts.out + '.receipt.json');
+      if (!opts.name) opts.name = registryRow(opts.bundle)?.name;
+      let decision;
+      const app = await owned(opts, 'screenrecord', undefined, value => { decision = value; });
+      if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact approved app before recording');
+      return recordAndroidScreen({ device, bundle: opts.bundle, seconds: Number(opts.seconds), out: path.resolve(opts.out),
+        card: opts['approved-card'], installedSha256: app.sha256, lease, checkLease,
+        keepOnForegroundLost: decision.scope.screenRecordKeepOnForegroundLost === true,
+        fail, writeNew, screenIssue: androidScreenIssue });
+    },
     screenshot: async opts => {
       const approvedAndroid = !device.ios && !!opts['approved-card'];
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
@@ -1851,6 +1883,7 @@ async function main() {
     return;
   }
   if (id === 'dora-android' || /^dora-(?:lease|status|renew|release|reconcile)$/.test(verb)) {
+    if (id === 'dora-android' && verb === 'screenrecord') fail('DEVICE_UNSUPPORTED', 'screenrecord is not yet supported through the Dora lease transport; no recording was started');
     if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'Dora project lease verbs require dora-android');
     const { doraProjectCli } = await import('./res/dora-project.mjs');
     const result = await doraProjectCli(verb, args, { root, lock, emit, profile: leaseProfiles[id], profiles });
@@ -1908,7 +1941,7 @@ async function main() {
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
   if (profile.platform === 'android' && !plan) {
-    if (verb === 'logs') mode = 'passive';
+    if (['logs', 'screenrecord'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';
     // App mutations still perform all existing ownership and approval checks.
     // Lease/ownership handoffs and plans always take the full exclusive lock.

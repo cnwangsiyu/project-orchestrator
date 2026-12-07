@@ -1,5 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import { androidRecordingScript } from './device-screenrecord.mjs';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1035,6 +1036,21 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
+    screenrecord: (file, seconds, lifetime, options) => {
+      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file)) throw Error('invalid recording path or platform');
+      return shellResult(['sh', '-c', androidRecordingScript, 'res-screenrecord', file, String(seconds), String(lifetime)], options);
+    },
+    recordingControl: async (file, suffix) => {
+      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file) || !['stop', 'finish'].includes(suffix)) throw Error('invalid recording control');
+      return shell(['sh', '-c', 'if [ -e "$1" ] || [ -L "$1" ]; then [ -f "$1" ] && [ ! -L "$1" ]; else set -C; : > "${1:?}"; fi',
+        'res-screenrecord-control', file + '.' + suffix], 'screenrecord control', { timeout: 2500 });
+    },
+    pullRecording: (file, options) => {
+      if (ios || !/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(file)) throw Error('invalid recording path or platform');
+      // Stream the named output into an already-open 0600 descriptor. adb pull
+      // would reopen a pathname and could change its mode or follow a symlink.
+      return adb(['exec-out', 'cat', file], options);
+    },
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     settings: async () => {
       const safely = async (probe) => {

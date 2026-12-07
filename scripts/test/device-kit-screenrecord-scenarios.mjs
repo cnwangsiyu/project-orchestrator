@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, addCard, androidScopes,
+  digest, update, read, calls, pass, blocked, lease, short, project, register, readOnlyUrl }) => {
+  const { accountCard, androidAccount, androidScopes: scopes } = setupAndroidAccount();
+  const pinned = { ...scopes, testApkSha256: digest(), deviceTestScreenRecord: true };
+  const card = 'C-screenrecord';
+  addCard(card, pinned);
+  let count = 0;
+  const next = () => path.join(dir, `record-${++count}.mp4`);
+  const args = (out = next(), approval = card, sec = '1') => [...androidAccount, '--approved-card', approval, '--seconds', sec, '--out', out];
+  const recordCalls = () => calls().filter(row => row.args.some(arg => arg.includes("'res-screenrecord'")));
+  const refuse = (kind, approval = card, sec = '1') => {
+    const before = recordCalls().length;
+    const out = next();
+    const got = blocked(kind, 'screenrecord', 's21', ...args(out, approval, sec));
+    assert.equal(recordCalls().length, before);
+    assert.ok(!fs.existsSync(out));
+    return got;
+  };
+  refuse('PROTECTED_APP', accountCard); // Existing screenshot approval grants no recording scope.
+  addCard('C-no-pin', { ...scopes, deviceTestScreenRecord: true });
+  refuse('PROTECTED_APP', 'C-no-pin');
+  addCard('C-wrong-device', { ...pinned, devices: ['iphone11'] });
+  refuse('PROTECTED_APP', 'C-wrong-device');
+  addCard('C-wrong-package', { ...pinned, deviceTestPackage: 'com.example.other' });
+  refuse('PROTECTED_APP', 'C-wrong-package');
+  refuse('PROTECTED_APP', 'C-fixture-other');
+  addCard('C-wrong-sha', { ...pinned, testApkSha256: 'a'.repeat(64) });
+  refuse('PROTECTED_APP', 'C-wrong-sha');
+  addCard('C-cap', { ...pinned, deviceTestScreenRecordMaxSeconds: 1 });
+  refuse('PROTECTED_APP', 'C-cap', '2');
+  addCard('C-invalid-cap', { ...pinned, deviceTestScreenRecordMaxSeconds: 181 });
+  refuse('PROTECTED_APP', 'C-invalid-cap');
+  for (const sec of ['0', '181', '1.5', '-1']) refuse('USAGE', card, sec);
+  blocked('PROTECTED_APP', 'screenrecord', 's21', ...androidAccount, '--seconds', '1', '--out', next());
+  lease('iphone8');
+  blocked('DEVICE_UNSUPPORTED', 'screenrecord', 'iphone8', ...args());
+  blocked('DEVICE_UNSUPPORTED', 'screenrecord', 'dora-android', ...args());
+  const outside = path.join(os.tmpdir(), `outside-${path.basename(dir)}.mp4`);
+  blocked('EVIDENCE_PATH', 'screenrecord', 's21', ...args(outside));
+  const existing = next(); fs.writeFileSync(existing, 'keep me');
+  blocked('EVIDENCE_PATH', 'screenrecord', 's21', ...args(existing));
+  assert.equal(fs.readFileSync(existing, 'utf8'), 'keep me');
+  const symlink = next(); fs.symlinkSync(existing, symlink);
+  blocked('EVIDENCE_PATH', 'screenrecord', 's21', ...args(symlink));
+  register('s21', 'other-project', '2.0/2');
+  refuse('WRONG_OWNER'); register('s21', project, '2.0/2');
+  update({ splitApk: true }); refuse('PROTECTED_APP'); update({ splitApk: false });
+  const beforeScreen = calls().length;
+  update({ awake: false }); refuse('SCREEN_OFF');
+  update({ awake: true, locked: true, androidSecure: true }); refuse('SCREEN_LOCKED_SECURE');
+  update({ androidSecure: false }); refuse('SCREEN_LOCKED');
+  update({ locked: false, background: true }); refuse('FOREGROUND_MISMATCH');
+  update({ background: false, androidPID: 0 }); refuse('APP_NOT_RUNNING'); update({ androidPID: 330 });
+  assert.ok(!calls().slice(beforeScreen).some(row => row.args.some(arg => /'input'|'wm'/.test(arg))));
+  const out = next();
+  const happy = pass('screenrecord', 's21', '--bundle', env.FIXTURE_BUNDLE, '--approved-card', card, '--seconds', '1', '--out', out);
+  assert.equal(happy.status, 'PASS');
+  assert.equal(happy.deviceFileRemoved, true);
+  assert.equal(happy.foregroundLost, false);
+  assert.equal(happy.retained, true);
+  assert.equal(happy.size, fs.statSync(out).size);
+  assert.equal(happy.sha256, createHash('sha256').update(fs.readFileSync(out)).digest('hex'));
+  assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(happy.receipt).mode & 0o777, 0o600);
+  assert.deepEqual(happy.foregroundChecks.map(row => row.phase).filter(phase => phase !== 'periodic'), ['start', 'end']);
+  assert.ok(!fs.existsSync(path.join(dir, path.basename(happy.deviceFile))));
+  assert.match(recordCalls().at(-1).args[3], /screenrecord --time-limit/);
+  assert.ok(!recordCalls().at(-1).args[3].includes('--audio'));
+  for (const [fields, status] of [
+    [{ recordExitCode: 1 }, 'RECORDING_FAILED'], [{ recordPullFailure: true }, 'RECORDING_PULL_FAILED'],
+    [{ recordNoFile: true }, 'RECORDING_PULL_FAILED'], [{ recordEmpty: true }, 'RECORDING_SIZE'],
+    [{ recordCleanupFailure: true }, 'RECORDING_CLEANUP_UNVERIFIED'],
+    [{ recordOversize: true }, 'OUTPUT_LIMIT'],
+    [{ recordBackgroundAtEnd: true }, 'FOREGROUND_MISMATCH'],
+  ]) {
+    update({ ...fields });
+    const file = next();
+    const failure = JSON.parse(blocked(status, 'screenrecord', 's21', ...args(file)).stdout).details;
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(failure.deviceFileRemoved, fields.recordCleanupFailure ? false : true);
+    if (fields.recordBackgroundAtEnd) assert.equal(failure.foregroundLost, true);
+    update(Object.fromEntries(Object.keys(fields).map(key => [key, false]))); update({ recordExitCode: 0, background: false });
+  }
+  addCard('C-keep', { ...pinned, deviceTestScreenRecordKeepOnForegroundLost: true });
+  update({ recordBackgroundAtEnd: true });
+  const keptFile = next();
+  const kept = JSON.parse(blocked('FOREGROUND_MISMATCH', 'screenrecord', 's21', ...args(keptFile, 'C-keep')).stdout).details;
+  assert.equal(kept.foregroundLost, true); assert.equal(kept.retained, true); assert.ok(fs.existsSync(keptFile));
+  update({ background: false, recordCleanupFailure: true });
+  const unsafeKeepFile = next();
+  const unsafeKeep = JSON.parse(blocked('RECORDING_CLEANUP_UNVERIFIED', 'screenrecord', 's21', ...args(unsafeKeepFile, 'C-keep')).stdout).details;
+  assert.equal(unsafeKeep.foregroundLost, true); assert.equal(unsafeKeep.retained, false); assert.ok(!fs.existsSync(unsafeKeepFile));
+  update({ recordCleanupFailure: false });
+  update({ recordBackgroundAtEnd: false, background: false });
+
+  const live = new Set();
+  const run = (...argv) => {
+    const child = spawn(res, ['device', ...argv.slice(0, 2), ...context, ...argv.slice(2)], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    live.add(child);
+    child.finished = new Promise((resolve, reject) => {
+      let stdout = '', stderr = '';
+      child.stdout.on('data', bytes => { stdout += bytes; }); child.stderr.on('data', bytes => { stderr += bytes; });
+      child.on('error', reject); child.on('close', status => { live.delete(child); resolve({ status, stdout, stderr }); });
+    });
+    return child;
+  };
+  const waitStart = async file => {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(file)) { assert.ok(Date.now() < deadline); await delay(50); }
+  };
+  try {
+    const startFile = path.join(dir, 'record-start');
+    update({ recordStartFile: startFile, recordHold: true });
+    const concurrentFile = next();
+    const active = run('screenrecord', 's21', ...args(concurrentFile, card, '30'));
+    await waitStart(startFile);
+    const metadataFile = path.join(dir, 'locks', '.device-kit-endpoint-s21.lock');
+    let metadata;
+    for (let i = 0; i < 100 && !metadata; i++) {
+      try { metadata = JSON.parse(fs.readFileSync(metadataFile)); } catch { await delay(25); }
+    }
+    assert.ok(metadata.holders.some(row => row.action === 'screenrecord' && row.mode === 'passive'));
+    assert.equal(pass('screenshot', 's21', ...androidAccount, '--approved-card', card, '--out', path.join(dir, 'during.png')).foreground, undefined);
+    assert.equal(pass('open-url', 's21', ...androidAccount, '--approved-card', card, '--url', readOnlyUrl).foreground, true);
+    assert.equal(pass('launch', 's21', ...androidAccount, '--approved-card', card).foreground, true);
+    pass('logs', 's21', ...androidAccount, '--approved-card', card, '--seconds', '1', '--out', path.join(dir, 'during.log'));
+    pass('keyevent', 's21', ...androidAccount, '--approved-card', card, '--key', 'HOME');
+    const lost = await active.finished;
+    assert.notEqual(lost.status, 0); const evidence = JSON.parse(lost.stdout).details;
+    assert.equal(evidence.foregroundLost, true); assert.equal(evidence.deviceFileRemoved, true);
+    // HOME can land between window and activity dumps. Unknown foreground is
+    // also a required refusal; never require a coherent false during mutation.
+    assert.ok(evidence.foregroundChecks.some(row => row.phase === 'periodic' && row.foreground !== true),
+      JSON.stringify({ status: JSON.parse(lost.stdout).status, checks: evidence.foregroundChecks.map(({ phase, foreground, status }) => ({ phase, foreground, status })) }));
+    assert.ok(!fs.existsSync(concurrentFile));
+
+    // A stable foreground departure before the first periodic probe proves
+    // the known-false path separately from HOME's inconsistent snapshots.
+    const stableStart = path.join(dir, 'stable-loss-start');
+    update({ recordStartFile: stableStart, background: false });
+    const stableFile = next(), stable = run('screenrecord', 's21', ...args(stableFile, card, '10'));
+    await waitStart(stableStart);
+    const transition = env.FIXTURE_STATE + '.transition';
+    fs.writeFileSync(transition, JSON.stringify({ ...read(), background: true }));
+    fs.renameSync(transition, env.FIXTURE_STATE);
+    const stableLost = await stable.finished;
+    assert.equal(JSON.parse(stableLost.stdout).status, 'FOREGROUND_MISMATCH');
+    const stableEvidence = JSON.parse(stableLost.stdout).details;
+    assert.equal(stableEvidence.foregroundLost, true);
+    assert.equal(stableEvidence.deviceFileRemoved, true);
+    assert.ok(stableEvidence.foregroundChecks.some(row => row.phase === 'periodic' && row.foreground === false));
+    assert.ok(!fs.existsSync(stableFile));
+
+    const cancelStart = path.join(dir, 'cancel-start');
+    update({ recordStartFile: cancelStart, background: false });
+    const cancelFile = next(), cancelled = run('screenrecord', 's21', ...args(cancelFile, card, '10'));
+    await waitStart(cancelStart);
+    cancelled.kill('SIGTERM');
+    const interrupted = await cancelled.finished;
+    assert.notEqual(interrupted.status, 0); assert.equal(JSON.parse(interrupted.stdout).status, 'CANCELLED');
+    assert.equal(JSON.parse(interrupted.stdout).details.deviceFileRemoved, true);
+    assert.ok(!fs.existsSync(cancelFile));
+
+    const changedStart = path.join(dir, 'changed-start');
+    update({ recordStartFile: changedStart });
+    const changeFile = next(), changing = run('screenrecord', 's21', ...args(changeFile, card, '10'));
+    await waitStart(changedStart);
+    lease('s21', { project: 'foreign-project', start: short() });
+    const before = recordCalls().length;
+    blocked('LEASE_REQUIRED', 'screenrecord', 's21', ...args());
+    assert.equal(recordCalls().length, before);
+    const changed = await changing.finished;
+    assert.notEqual(changed.status, 0); assert.match(JSON.parse(changed.stdout).status, /^LEASE_/);
+    assert.ok(!fs.existsSync(changeFile));
+  } finally {
+    for (const child of live) child.kill('SIGTERM');
+    await Promise.allSettled([...live].map(child => child.finished));
+  }
+});
+console.log('device-kit screenrecord scenarios passed');

@@ -130,6 +130,27 @@ try {
     await save({ ...asked, ...invalid }, answered);
     assert.match((await read()).error, /invalid device test scope/);
   }
+  const recording = { deviceTestScreenRecord: true };
+  await save(asked, answered);
+  assert.match((await read()).refusal({ screenRecordSeconds: 1 }), /deviceTestScreenRecord:true/);
+  await save({ ...asked, ...recording }, answered);
+  card = await read();
+  assert.equal(card.refusal({ screenRecordSeconds: 180, installedSha256: alpha }), null);
+  assert.match(card.refusal({ screenRecordSeconds: 181 }), /hard maximum 180/);
+  assert.match(card.refusal({ screenRecordSeconds: 0 }), /card cap/);
+  assert.match(card.refusal({ screenRecordSeconds: 1, installedSha256: beta }), /SHA-256/);
+  assert.match((await read({ device: 'iphone11' })).refusal({ screenRecordSeconds: 1 }), /exact device and package/);
+  await save({ ...asked, ...recording, deviceTestScreenRecordMaxSeconds: 5 }, answered);
+  assert.equal((await read()).refusal({ screenRecordSeconds: 5 }), null);
+  assert.match((await read()).refusal({ screenRecordSeconds: 6 }), /card cap/);
+  for (const invalid of [{ deviceTestScreenRecord: 'true' }, { deviceTestScreenRecordMaxSeconds: 181 },
+    { deviceTestScreenRecordMaxSeconds: 0 }, { deviceTestScreenRecordMaxSeconds: 1.5 },
+    { deviceTestScreenRecordKeepOnForegroundLost: 'true' }]) {
+    await save({ ...asked, ...invalid }, answered);
+    assert.match((await read()).error, /invalid device test scope/);
+  }
+  await save(asked, answered, { ...peer, ...recording });
+  assert.equal((await read()).refusal({ screenRecordSeconds: 1 }), scopeChange);
   const board = path.join(data, 'board');
   await fs.mkdir(board);
   const cli = fileURLToPath(new URL('../user-queue.mjs', import.meta.url));
