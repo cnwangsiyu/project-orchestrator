@@ -339,8 +339,8 @@ out-of-place development signing method with its same-ref baseline.
 Follow the [maintained res contract](res-contract.md)
 and [build/cache discipline](../SKILL.md#build-discipline); observations never supersede their scope or authorization rules.
 
-The main mini admits weighted compute claims using fresh measured five-minute load, available memory,
-disk and pressure, with FIFO and bounded bypass. Capacity is not a number of lanes. `res status` lists
+The main mini admits weighted compute claims using a fresh host CPU-idle window, available memory,
+disk and pressure, with FIFO and bounded bypass. Five-minute load stays visible as diagnostics, not a CPU veto. Capacity is not a number of lanes. `res status` lists
 only active local claims and the live headroom gate. IDs such as `heavy-lane-N` are allocated on demand.
 Full iOS/Android SDK + host packaging acquires an atomic build/lane pair through `take-build`/`wait-build`,
 holding neither while waiting. SG packaging, sustained compiles and long multiprocess tests use `wait-lane`.

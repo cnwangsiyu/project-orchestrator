@@ -173,6 +173,13 @@ from hardware. Mini2 uses `wait-pool mini2` with `--profile heavy|light` and the
 same explicit weight overrides. A claim retains its full declared reservation
 for life, even when measured work materializes or exits.
 
+On the main mini, CPU headroom is the least idle physical-core equivalent over
+three one-second Darwin host samples, minus one core of margin and any unbound
+or newly admitted reservations (15-second startup allowance). Declared claims
+also still count against the configured CPU capacity. Five-minute load remains
+diagnostic; it cannot veto an idle host. Missing or stale idle samples close
+admission. The memory floor, memory guard, disk and pressure checks are unchanged.
+
 Use `res status` or `res status local` for active main-mini claims (holder, profile,
 cores, memory, and the paired lane ID for a build) and the live headroom gate.
 `res status local --json` and `res pool-capacity local|local-light|mini2` provide

@@ -29,7 +29,7 @@ class BytecodeTests(unittest.TestCase):
             (state / "machine.conf").write_text("# scratch\n")
             (state / "sample.json").write_text(json.dumps(dict(
                 at=time.time(), host=os.uname().nodename, cores=14, totalGiB=64,
-                load5=0, availableGiB=64, pressure=1, freeGiB=1000,
+                load5=0, cpuIdleFraction=1, availableGiB=64, pressure=1, freeGiB=1000,
                 swapGiB=0, compressorGiB=0)))
             env = {**os.environ, "HOME": str(root / "home"), "RES_DIR": str(state),
                    "RULES_SHARED": str(state), "RES_TEST_LOCAL_SAMPLE": str(state / "sample.json")}
