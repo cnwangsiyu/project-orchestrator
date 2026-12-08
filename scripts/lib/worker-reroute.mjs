@@ -234,10 +234,12 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
-  const preamble = fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
-    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary,
-    sameProvider: pick.vendor === 'codex' && to.account === from.account,
+  const renderPreamble = sameProvider => fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
+    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary, sameProvider,
     launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
+  const preamble = renderPreamble(pick.vendor === 'codex' && to.account === from.account);
+  // Reviewers get only handoff metadata. Capture it before the replacement can overwrite the predecessor's output.
+  const reviewPreamble = route.secondOpinion ? renderPreamble(false) : null;
   const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
   if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} confirmed no-work cancellation after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
   else if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
@@ -313,8 +315,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     if (bounded) fs.mkdirSync(checkedMaskPath(reviewDir), { recursive: true, mode: 0o700 });
     reviewArgs = setRouteFlag(reviewArgs, 'log', path.join(reviewDir, `reroute-review-${depth + 1}.jsonl`));
     reviewArgs = setRouteFlag(reviewArgs, 'out', path.join(reviewDir, `reroute-review-${depth + 1}.md`));
-    const reviewed = await runNode(path.join(scripts, 'codex-worker.mjs'), [...reviewArgs,
-      `Independent second opinion on the completed replacement attempt; do not redo or edit its work.\n\n${handover}`]);
+    const reviewPrompt = ['Independent second opinion on the completed replacement attempt; do not redo or edit its work.',
+      reviewPreamble ?? laneSummary, message].filter(Boolean).join('\n\n');
+    const reviewed = await runNode(path.join(scripts, 'codex-worker.mjs'), [...reviewArgs, reviewPrompt]);
     if (reviewed.code !== 0) return reviewed.code;
   }
   return result.code;

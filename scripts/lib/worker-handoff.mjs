@@ -16,7 +16,7 @@ const PREAMBLE_BYTES = 24 * 1024;
 export const OWNER_MESSAGE_BOUNDARY = '--- END OF HANDOFF / OWNER MESSAGE ---';
 const mask = text => maskLogText(text).text;
 const sensitiveInline = text => transferFindings(text).length > 0 || /\bsk-ant-[A-Za-z0-9_-]{16,}\b/.test(text);
-const lineBreak = /\r\n?|[\n\u2028\u2029]/;
+const lineBreak = /\r\n?|[\n\v\f\u0085\u2028\u2029]/;
 const oneLine = (text, bytes) => clip(String(text).split(lineBreak).join(' '), bytes);
 const clip = (text, bytes) => {
   const buffer = Buffer.from(text);
