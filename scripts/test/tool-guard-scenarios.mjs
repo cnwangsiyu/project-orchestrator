@@ -10,7 +10,7 @@ import { sharedCliEnv } from '../lib/worker-launch.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-guard-'))), home = path.join(temp, 'home'), shared = path.join(home, '_shared');
 const cli = path.join(root, 'scripts/hooks/tool-guard.mjs'), shims = path.join(root, 'scripts/hooks/shims');
-const env = { ...process.env, HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
+const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
 const config = { ...defaults, H2: true };
 const input = { tool: 'Bash', host: 'Bytedances-Mac-mini-main.local', cwd: root, background: false };
 const bash = (cmd, action, rule, extra = {}, cfg = config) => {
@@ -109,7 +109,7 @@ try {
   fs.writeFileSync(sf, JSON.stringify(existing));
   const hook = path.join(other,'.git/hooks/pre-push'); fs.writeFileSync(hook, 'existing');
   assert.equal(install().status, 1); assert.deepEqual(JSON.parse(fs.readFileSync(sf)), existing); fs.unlinkSync(hook);
-  assert.equal(install().status, 0); const once = fs.readFileSync(sf,'utf8'); assert.equal(install().status, 0); assert.equal(fs.readFileSync(sf,'utf8'), once);
+  const installed = install(); assert.equal(installed.status, 0, installed.stderr); const once = fs.readFileSync(sf,'utf8'); assert.equal(install().status, 0); assert.equal(fs.readFileSync(sf,'utf8'), once);
   assert.ok(fs.existsSync(hook)); assert.equal(fs.readdirSync(path.dirname(sf)).filter(n => n.includes('before-tool-guard')).length, 1);
   assert.equal(install('--uninstall').status, 0); assert.deepEqual(JSON.parse(fs.readFileSync(sf)), existing); assert.equal(fs.existsSync(hook), false);
   assert.equal(install('--uninstall').status, 0);

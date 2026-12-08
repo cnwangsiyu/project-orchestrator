@@ -12,7 +12,7 @@ import { readRegularFile, withLock } from '../lib/shared-file.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const fragment = JSON.parse(readRegularFile(path.join(root, 'templates/tool-guard-hooks.json')));
 const settingsFile = path.join(os.homedir(), '.claude/settings.json');
-const git = args => execFileSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', ...args], { encoding: 'utf8' }).trim();
+const gitPath = args => path.resolve(root, execFileSync('git', ['-C', root, 'rev-parse', ...args], { encoding: 'utf8' }).trim());
 const shellQuote = s => "'" + s.replaceAll("'", "'\\''") + "'";
 const hookText = `#!/bin/sh\n# project-orchestrator tool-guard H2\n${shellQuote(process.execPath)} ${shellQuote(path.join(root, 'scripts/hooks/tool-guard.mjs'))} --pre-push "$1"\n[ "$?" != 2 ]\n`;
 const readOptional = file => { try { return readRegularFile(file).toString(); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
@@ -42,7 +42,7 @@ function merge(settings, uninstall) {
   return changed;
 }
 function install(uninstall) {
-  const common = git(['--git-common-dir']), prePush = git(['--git-path', 'hooks/pre-push']);
+  const common = gitPath(['--git-common-dir']), prePush = gitPath(['--git-path', 'hooks/pre-push']);
   if (prePush !== path.join(common, 'hooks/pre-push')) throw Error('Custom core.hooksPath; no changes. Owner: chain the --pre-push adapter in the kit-only hook.');
   withLock(settingsFile, () => {
     const prior = readOptional(settingsFile), parsed = JSON.parse(prior ?? '{}');
