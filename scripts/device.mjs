@@ -41,13 +41,14 @@ const options = {
   'cancel-reclaim': ['bundle'],
   'cancel-replacement': ['bundle', 'approved-card'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok'],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', 'auto-alerts', 'wda-session', 'wda-bundle', 'wda-name'],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'wda-session', 'wda-bundle', 'wda-name'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'wda-session', 'wda-bundle', 'wda-name', 'auto-alerts', 'out'],
+  alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'out', 'wda-session', 'wda-bundle', 'wda-name'],
   text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir'],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
@@ -88,7 +89,7 @@ function parse(verb, args, global = false, warn = console.error) {
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual', 'submit'].includes(name)) {
+    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -573,7 +574,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function accountApproval(opts, action, packageOperation, replacement) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
-    const iosTap = device.ios && action === 'tap';
+    const iosTap = device.ios && ['tap', 'alert'].includes(action);
     if ((!packageOperation && !iosTap && !allowed.has(action) && (device.ios || action !== 'preflight'))
       || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
@@ -730,9 +731,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const separatelyProtected = profile.protectedApps.includes(bundle)
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
-    const iosTap = device.ios && action === 'tap';
+    const iosTap = device.ios && ['tap', 'alert'].includes(action);
     const tapRunner = device.ios && action === 'ios-tap-runner';
-    if ((iosTap || tapRunner) && (protectedApp || /^com\.apple\./i.test(bundle))) {
+    if ((iosTap || tapRunner) && (protectedApp || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
       fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
     }
     const packageOperation = ['install', 'prepare-replacement', 'cancel-replacement'].includes(action);
@@ -848,7 +849,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
-    if (cardId && (approvedUiActions.has(action) || action === 'screenrecord')) onApproval(approval.decision);
+    if (cardId && (approvedUiActions.has(action) || ['alert', 'screenrecord'].includes(action))) onApproval(approval.decision);
     else if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
     return ownedOpenUrl ? { ...app, urlClaim: row } : app;
   }
@@ -860,45 +861,136 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function iosTap(opts, kind, value) {
+  function iosWdaOptions(opts, targetBundle) {
+    if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'this device profile has no calibrated WDA backend');
     const runner = { bundle: opts['wda-bundle'], name: opts['wda-name'] };
     const session = opts['wda-session'];
-    if (opts['row-text'] || opts['task-dir']) fail('USAGE', 'iOS tap does not accept Android row anchors or evidence options');
     if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$/.test(session ?? '') || !bundlePattern.test(runner.bundle ?? '')
-      || !textLine(runner.name) || runner.bundle === opts.bundle) {
+      || !textLine(runner.name) || runner.bundle === targetBundle) {
       fail('IOS_TAP_UNAVAILABLE', 'provide the existing owned --wda-session, --wda-bundle and --wda-name');
     }
-    const uiSelector = kind + ':' + value;
-    const app = await owned({ ...opts, uiSelector }, 'tap', undefined, () => {});
+    return { runner, session };
+  }
+
+  async function iosWda(opts, targetBundle) {
+    const { runner, session } = iosWdaOptions(opts, targetBundle);
     const wda = await owned(runner, 'ios-tap-runner');
     if (!(await device.pids(wda.bundle, wda)).length) fail('IOS_TAP_UNAVAILABLE', 'owned WDA runner has no live process');
+    const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
+    return async (mode, request) => {
+      const result = await invoke('python3', ['-B', '-c', mode === 'alert' ? alerts + '\n' + source : source,
+        lease.target, session, JSON.stringify(request), ...profile.wda.viewport.map(String), mode],
+      { timeout: 55_000, operation: mode === 'tap' && !request.readOnly || mode === 'alert' && !!request.proof });
+      if (result.code !== 0 || result.timedOut) {
+        fail(mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
+      }
+      try { return JSON.parse(result.stdout); }
+      catch { fail('IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
+    };
+  }
+
+  function iosAlerts(opts, app, pid, grant, wda) {
+    const handled = [], handledProofs = new Set();
+    const dismiss = opts.dismiss === true;
+    const cardId = opts['approved-card'];
+    const out = opts.out && path.resolve(opts.out);
+    const paths = out && Array.from({ length: 5 }, (_, index) => out + '.alert-' + (index + 1) + '.png');
+    if (paths) paths.forEach(taskOutputAvailable);
+    const base = { bundle: app.bundle, name: app.name, pid, grant: grant ?? false, dismiss };
+    const refuse = result => fail('ALERT_PRESENT', 'iOS system alert needs a human', {
+      alertKind: result.alertKind ?? result.kind ?? 'unrecognized',
+      alertTitle: masked(typeof result.alertTitle === 'string' ? result.alertTitle : '[MASKED]'),
+      handled,
+    });
+    return {
+      handled,
+      async drain(once = false) {
+        for (;;) {
+          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < 5 });
+          if (probe.status === 'CLEAR') return;
+          if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
+            && (handled.length >= 5 || handledProofs.has(probe.proof))) refuse(probe);
+          if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
+            fail('IOS_TAP_UNAVAILABLE', 'could not verify the bound SpringBoard alert readback');
+          }
+          const screenshot = paths?.[handled.length];
+          if (screenshot) {
+            const png = typeof probe.png === 'string' && Buffer.from(probe.png, 'base64');
+            if (!png || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+              fail('ALERT_UNVERIFIED', 'pre-tap alert screenshot could not be verified');
+            }
+            taskOutputAvailable(screenshot);
+            writeNew(screenshot, png);
+          }
+          const entry = { kind: probe.kind, button: probe.button, appName: masked(app.name), at: new Date().toISOString(),
+            ...(screenshot && { screenshot }) };
+          const detail = ' alert=' + JSON.stringify(entry);
+          logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
+          let status = UNKNOWN;
+          try {
+            const click = await wda('alert', { ...base, proof: probe.proof });
+            if (click.status === 'ALERT_PRESENT') {
+              status = 'REFUSED';
+              refuse(click);
+            }
+            if (click.status !== 'HANDLED' || click.proof !== probe.proof) fail('ALERT_UNVERIFIED', 'alert click not verified; do not retry blindly');
+            status = 'HANDLED';
+            handledProofs.add(probe.proof);
+            handled.push(entry);
+          } finally {
+            logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false);
+          }
+          if (once) {
+            const after = await wda('alert', base);
+            if (after.status === 'CLEAR') return;
+            if (after.status === 'READY' || after.status === 'ALERT_PRESENT') refuse(after);
+            fail('ALERT_UNVERIFIED', 'could not read back the alert after the click', { handled });
+          }
+        }
+      },
+    };
+  }
+
+  async function iosTap(opts, kind, value) {
+    if (opts['row-text'] || opts['task-dir'] || opts.out && !opts['auto-alerts']) {
+      fail('USAGE', 'iOS tap does not use Android row anchors or task-dir; --out requires --auto-alerts');
+    }
+    iosWdaOptions(opts, opts.bundle);
+    const uiSelector = kind + ':' + value;
+    let grant;
+    const app = await owned({ ...opts, uiSelector }, 'tap', undefined, decision => { grant = decision.scope.alerts; });
+    const wda = await iosWda(opts, app.bundle);
     const pids = await device.pids(app.bundle, app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-
-    const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    const alerts = opts['auto-alerts'] && iosAlerts(opts, app, pids[0], grant, wda);
     const cardId = opts['approved-card'];
     const detail = ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
     let outcome = UNKNOWN;
+    let tapped = false;
     try {
-      const result = await invoke('python3', ['-B', '-c', source, lease.target, session,
-        JSON.stringify({ bundle: app.bundle, pid: pids[0], kind, value }), ...profile.wda.viewport.map(String), 'tap'],
-      { timeout: 55_000, operation: true });
-      if (result.code !== 0 || result.timedOut) {
-        fail('IOS_TAP_UNAVAILABLE', 'WDA tap helper did not return a verified result; do not retry blindly');
-      }
-      const view = JSON.parse(result.stdout);
-      if (view.status !== 'PASS') {
+      for (;;) {
+        const view = await wda('tap', { bundle: app.bundle, pid: pids[0], kind, value, readOnly: tapped });
+        tapped ||= view.tapped === true;
+        if (view.status === 'PASS') break;
+        if (view.status === 'ALERT_PRESENT' && alerts) {
+          const count = alerts.handled.length;
+          await alerts.drain();
+          if (alerts.handled.length > count) continue;
+        }
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
-        outcome = view.status + (view.tapped === true ? '_AFTER_TAP' : '');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
-          tapped: view.tapped === true ? true : view.status === 'TAP_UNVERIFIED' ? UNKNOWN : false,
           ...(view.status === 'ALERT_PRESENT' && { alertTitle: masked(view.alertTitle) }),
         });
       }
       outcome = 'PASS';
-      return { bundle: app.bundle, tapped: true, foreground: true, target: masked(uiSelector), approvedCard: cardId };
+      return { bundle: app.bundle, tapped: true, foreground: true, target: masked(uiSelector), approvedCard: cardId,
+        ...(alerts && { alerts: alerts.handled }) };
+    } catch (error) {
+      outcome = (error.kind ?? UNKNOWN) + (tapped ? '_AFTER_TAP' : '');
+      fail(error.kind ?? UNKNOWN, error.message, { ...error.details, tapped: tapped || (error.kind === 'TAP_UNVERIFIED' ? UNKNOWN : false) });
     } finally {
       // Retain the outcome even if the lease vanished during dispatch.
       logAccountAction('tap', app.bundle, cardId, detail + ' result=' + outcome, false);
@@ -1601,9 +1693,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     terminate: async opts => opts['replace-approved-by'] || opts['reclaim-for']
       ? stopLoan(opts) : stop(opts, await owned(opts, 'terminate')),
     launch: async opts => {
-      const app = await owned(opts, 'launch');
+      if ((!opts['auto-alerts'] && wdaOptions.some(name => opts[name])) || !device.ios && opts['auto-alerts']) {
+        fail('USAGE', 'WDA launch options require iOS --auto-alerts');
+      }
+      if (opts['auto-alerts'] && !profile.wda) fail('IOS_TAP_UNAVAILABLE', 'this device profile has no calibrated WDA backend');
+      let grant, wda;
+      const app = await owned(opts, opts['auto-alerts'] ? 'alert' : 'launch', undefined, decision => { grant = decision.scope.alerts; });
+      if (opts['auto-alerts']) {
+        wda = await iosWda(opts, app.bundle);
+        if (opts.out) Array.from({ length: 5 }, (_, i) => opts.out + '.alert-' + (i + 1) + '.png').forEach(taskOutputAvailable);
+      }
       await trustPreflight(app, 'launch', opts);
-      return launch(opts, app);
+      const launched = await launch(opts, app);
+      if (!wda) return launched;
+      if (launched.pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique approved app PID after launch');
+      const alerts = iosAlerts(opts, app, launched.pids[0], grant, wda);
+      await alerts.drain();
+      return { ...launched, alerts: alerts.handled };
     },
     'open-url': async opts => {
       if (id === 'ipad-air') fail('DEVICE_FORBIDDEN', `${id} is forbidden for open-url`);
@@ -1816,7 +1922,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     tap: async opts => {
       if (device.ios && !profile.wda) fail('IOS_TAP_UNAVAILABLE', 'this device profile has no calibrated WDA backend');
-      if (!device.ios && wdaOptions.some(name => opts[name])) fail('USAGE', 'WDA options apply only to iOS tap');
+      if (!device.ios && (opts.out || opts['auto-alerts'] || wdaOptions.some(name => opts[name]))) {
+        fail('USAGE', 'WDA options apply only to iOS tap');
+      }
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
       if (kinds.length !== 1) fail('USAGE', 'tap requires exactly one --element-text, --element-desc or --element-id');
       const [kind] = kinds, value = opts['element-' + kind], row = opts['row-text'];
@@ -1848,6 +1956,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       writeNew(screenshot, capture.stdout);
       return { bundle: opts.bundle, tapped: true, foreground: true, window, screenshot, capture: image,
         ...boundsReceipt(first.target, after) };
+    },
+    alert: async opts => {
+      if (!device.ios || !profile.wda) fail('IOS_TAP_UNAVAILABLE', 'this device profile has no calibrated WDA alert backend');
+      if (Boolean(opts.accept) === Boolean(opts.dismiss)) fail('USAGE', 'alert requires exactly one --accept or --dismiss');
+      let grant;
+      const app = await owned(opts, 'alert', undefined, decision => { grant = decision.scope.alerts; });
+      const wda = await iosWda(opts, app.bundle);
+      const pids = await device.pids(app.bundle, app);
+      if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+      const alerts = iosAlerts(opts, app, pids[0], grant, wda);
+      await alerts.drain(true);
+      return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
     },
     text: async opts => {
       if (device.ios) fail('USAGE', 'text is available only for approved Android tests');

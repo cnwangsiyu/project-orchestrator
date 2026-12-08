@@ -1,5 +1,6 @@
 """Narrow, USB-bound adapter for an already owned, calibrated WDA session."""
 from contextlib import contextmanager
+import hashlib
 import http.client
 import json
 import re
@@ -244,12 +245,15 @@ def element_id(row):
 class TestTap(BoundWda):
     strict_session = True
 
-    def guard(self, bundle, pid):
+    def binding(self, bundle):
         conf = self.call('/appium/settings')
         if (conf.get('defaultActiveApplication') != bundle
                 or conf.get('autoClickAlertSelector') != ''
                 or conf.get('defaultAlertAction') != ''):
             raise TapRefused('IOS_TAP_UNAVAILABLE')
+
+    def guard(self, bundle, pid):
+        self.binding(bundle)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
@@ -295,6 +299,8 @@ def run_tap(target, session, request, width, height):
     try:
         with usb_wda(TestTap, target, session, width, height) as client:
             client.guard(bundle, pid)
+            if request.get('readOnly') is True:
+                return dict(status='PASS')
             first = client.sample(kind, value)
             time.sleep(0.3)
             client.guard(bundle, pid)
@@ -313,11 +319,89 @@ def run_tap(target, session, request, width, height):
         return dict(status=status, tapped=tapped)
 
 
+class SystemAlert(TestTap):
+    def sample_alert(self, req):
+        bundle, pid = req['bundle'], req['pid']
+        self.binding(bundle)
+        alert = self.call('/alert/text', no_alert_ok=True)
+        if alert is no_alert:
+            return None
+        title = alert.splitlines()[0] if isinstance(alert, str) and alert.splitlines() else ''
+
+        def refuse(kind='unverified-owner'):
+            raise TapRefused('ALERT_PRESENT', alertKind=kind, alertTitle=title[:256] or '[MASKED]')
+
+        apps = self.call('/wda/apps/list')
+        springboard = 'com.apple.springboard'
+        if (not isinstance(apps, list) or len(apps) not in (1, 2)
+                or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
+                or any(app.get('bundleId') != springboard and (app.get('bundleId'), app.get('pid')) != (bundle, pid) for app in apps)
+                or self.call('/wda/locked') is not False):
+            refuse()
+        # Use the session's actual source, not an app-local dialog or a title
+        # inferred from the global alert endpoint alone.
+        root = ET.fromstring(self.call('/source'))
+        root_apps = [node for node in root.iter('XCUIElementTypeApplication')]
+        if len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard):
+            refuse()
+        alerts = [node for node in root_apps[0].iter('XCUIElementTypeAlert') if node.get('visible') == 'true']
+        if len(alerts) != 1:
+            refuse()
+        visible = [node for node in alerts[0].iter() if node.get('visible') == 'true']
+        text = next((node.get('label') for node in visible if node.tag == 'XCUIElementTypeStaticText'), None)
+        if not title or text != title:
+            refuse()
+        kind, button = classify_alert(title, [node.get('label') for node in visible if node.tag == 'XCUIElementTypeButton'],
+                                      req['name'], req['grant'], req['dismiss'])
+        if not button or any(node.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+                                         'XCUIElementTypeTextView') for node in visible):
+            refuse(kind)
+        app_name = literal(root_apps[0].get('name'))
+        expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
+                f'//XCUIElementTypeAlert[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
+                f'//XCUIElementTypeButton[@label={literal(button)} and @visible="true" and @enabled="true"]')
+        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
+        if not isinstance(matches, list) or len(matches) != 1:
+            refuse(kind)
+        handle = element_id(matches[0])
+        if self.call('/element/' + handle + '/attribute/hittable') is not True:
+            refuse(kind)
+        proof = hashlib.sha256(json.dumps([handle, kind, button, title], ensure_ascii=True).encode('ascii')).hexdigest()
+        return dict(proof=proof, handle=handle, kind=kind, button=button, alertTitle=title[:256])
+
+
+def run_alert(target, session, request, width, height):
+    status = 'IOS_TAP_UNAVAILABLE'
+    try:
+        with usb_wda(SystemAlert, target, session, width, height) as client:
+            first = client.sample_alert(request)
+            if first is None:
+                return dict(status='CLEAR')
+            time.sleep(0.3)
+            second = client.sample_alert(request)
+            if first != second or request.get('proof', first['proof']) != first['proof']:
+                raise TapRefused('ALERT_PRESENT', alertKind=first['kind'], alertTitle=first['alertTitle'])
+            receipt = {name: first[name] for name in ('proof', 'kind', 'button')}
+            if not request.get('proof'):
+                if request.get('screenshot'):
+                    receipt['png'] = client.call('/screenshot')
+                return dict(status='READY', alertTitle=first['alertTitle'], **receipt)
+            status = 'ALERT_UNVERIFIED'
+            client.call('/element/' + first['handle'] + '/click', {})
+            return dict(status='HANDLED', **receipt)
+    except TapRefused as exc:
+        return exc.result
+    except wda_errors + (ET.ParseError,):
+        return dict(status=status)
+
+
 if __name__ == '__main__':
     try:
         args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
         if sys.argv[6:] == ['tap']:
             print(json.dumps(run_tap(*args)))
+        elif sys.argv[6:] == ['alert']:
+            print(json.dumps(run_alert(*args)))
         else:
             run(*args)
     except (ReadbackError, OSError, ValueError, KeyError):
