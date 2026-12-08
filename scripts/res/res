@@ -5131,13 +5131,7 @@ overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())
     observe_resource device-lease "$@" ;;
   device)
     shift
-    case "${1:-}" in
-      take|return|status)
-        verb="$1"; shift
-        registry_record "${1:-}" && [ "$REG_DEVICE" != - ] || die 'expected a registered device'
-        "cmd_$verb" "$@" ;;
-      *) exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
-    esac ;;
+    exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
   device-app) shift; cmd_device_app "$@" ;;
   log) shift; cmd_log "$@" ;;
   -h|--help|help|'') usage ;;

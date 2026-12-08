@@ -28,15 +28,15 @@ const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const provenancePattern = /^[a-f0-9]{64}$/;
 const options = {
   info: [],
-  preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card'],
-  wake: ['bundle', 'name', 'out', 'approved-card'],
+  preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
+  wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
-  'ensure-unlocked': ['bundle', 'name', 'out'],
+  'ensure-unlocked': ['bundle', 'name', 'out', 'offline-ok'],
   'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card'],
   'cancel-replacement': ['bundle', 'approved-card'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'approved-card'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card'],
-  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt'],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok'],
+  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
@@ -86,6 +86,9 @@ function parse(verb, args, global = false) {
     }
     const value = args[++i];
     if (value === undefined || !textLine(value)) fail('USAGE', `missing or invalid --${name}`);
+    if (['reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
+      fail('USAGE', `--${name} requires a reason of 1–500 characters`);
+    }
     if (name === 'arg' || name === 'env' || name === 'grep') {
       if (name === 'grep' && ((parsed.grep?.length ?? 0) >= maxLogGreps || Buffer.byteLength(value) > maxLogGrepBytes)) {
         fail('USAGE', `--grep accepts at most ${maxLogGreps} strings of 1–${maxLogGrepBytes} UTF-8 bytes`);
@@ -100,12 +103,13 @@ function parse(verb, args, global = false) {
   return parsed;
 }
 
-function runLocal(exe, args, config = {}) {
+function runLocal(exe, args, { forwardStderr, ...config } = {}) {
   const result = spawnSync(exe, args, { encoding: 'utf8', timeout: 10_000, ...config });
   if (result.error || result.status !== 0) {
     const err = result.stderr?.trim() || result.error?.code || `exit ${result.status}`;
     fail('PREFLIGHT_FAILED', `${path.basename(exe)}: ${err}`);
   }
+  if (forwardStderr && result.stderr) process.stderr.write(result.stderr);
   return result.stdout.trim();
 }
 
@@ -507,29 +511,49 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const radios = radioJournal(root, id, { owner: context.by, project: context.project, task: context.task,
     leaseStart: lease.start, leaseGeneration: lease.generation });
 
-  async function trustPreflight(app) {
+  async function trustPreflight(app, action, opts = {}) {
     if (!ios || app.developerSigned === false || !Object.keys(expectedRadios).length) return;
     const cached = app.bundle && cache.get(app.bundle, iosInstallIdentity(app));
-    const knownDeveloper = app.developerSigned ?? cached?.developerSigned;
-    if (knownDeveloper === false) return;
-    let latest;
-    try { latest = radios.state().latest; }
+    let developer = app.developerSigned ?? cached?.developerSigned;
+    if (developer === false) return;
+    let evidence;
+    try { evidence = radios.state(); }
     catch { /* Unavailable journal is not proof that the phone is offline. */ }
-    const fields = latest?.leaseGeneration === lease.generation ? latest.fields : undefined;
-    const offline = trustNetworkBlock(fields);
+    const launchOnly = ['launch', 'wake', 'open-url'].includes(action);
+    const fresh = evidence?.fresh.leaseGeneration === lease.generation ? evidence.fresh : undefined;
+    // Launching an already-trusted app does not validate trust. Judge deliberate offline
+    // operation by last known evidence, not by the install/verify freshness window.
+    const readback = launchOnly ? evidence?.offline : fresh;
+    const offline = launchOnly ? readback?.reason : trustNetworkBlock(readback?.fields);
     const remedy = 'Turn Airplane Mode OFF, connect to a working network, and record a fresh radio readback before retrying.';
-    if (offline) {
-      let developer = knownDeveloper;
-      if (developer === undefined) {
-        try { developer = (await device.signingIdentity(app)).developerSigned; }
-        catch (error) { if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error; }
+    if (!offline) {
+      const fields = fresh?.fields;
+      if (fields?.airplane !== false || !(fields.networkReachable === true || fields.wifiConnected === true || fields.cellular === true)) {
+        console.error(`res device: ${id}: radio/network readiness unverified; check Airplane Mode is OFF and a working network is available for iOS developer trust.`);
       }
-      if (developer === true) fail('IOS_TRUST_NEEDS_NETWORK', `${id}: ${offline}; iOS developer trust needs a network. ${remedy}`,
-        { radios: fields, observedAt: latest.observedAt, fieldObservedAt: latest.fieldObservedAt, remedy });
-      if (developer === undefined) console.error(`res device: ${id}: ${offline}; signing class unverified. ${remedy}`);
-    } else if (fields?.airplane !== false || !(fields.networkReachable === true || fields.wifiConnected === true || fields.cellular === true)) {
-      console.error(`res device: ${id}: radio/network readiness unverified; check Airplane Mode is OFF and a working network is available for iOS developer trust.`);
+      return;
     }
+    if (developer === undefined && action !== 'verify-developer') {
+      try { developer = (await device.signingIdentity(app)).developerSigned; }
+      catch (error) { if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error; }
+    }
+    if (developer === false) return;
+    const details = { radios: readback.fields, observedAt: readback.observedAt, fieldObservedAt: readback.fieldObservedAt, remedy };
+    if (launchOnly) {
+      const intent = evidence.explainingIntent;
+      if (opts['offline-ok']) {
+        checkLease();
+        radios.append({ event: 'radio-offline-override', action, bundle: opts.bundle, reason: masked(opts['offline-ok']),
+          observedAt: readback.observedAt, observedLeaseGeneration: readback.leaseGeneration, fields: readback.fields });
+        console.error(`res device: ${id}: ${offline}; proceeding offline as requested. Only already-trusted developer apps can launch offline.`);
+      } else if (intent?.leaseGeneration === lease.generation) {
+        console.error(`res device: ${id}: ${offline}; intentional offline radio change recorded for this lease. Only already-trusted developer apps can launch offline.`);
+      } else if (developer === true) {
+        fail('IOS_OFFLINE_UNEXPLAINED', `${id}: last known radio state: ${offline}. ${remedy} For an intentional offline test, use --offline-ok "<reason>".`, details);
+      } else console.error(`res device: ${id}: ${offline}; signing class unverified. ${remedy}`);
+    } else if (action === 'verify-developer' || (action === 'install' && developer === true)) {
+      fail('IOS_TRUST_NEEDS_NETWORK', `${id}: ${offline}; iOS developer trust needs a network. ${remedy}`, details);
+    } else console.error(`res device: ${id}: ${offline}; ${developer === true ? 'iOS developer trust needs a network.' : 'signing class unverified.'} ${remedy}`);
   }
 
   async function accountApproval(opts, action, packageOperation, replacement) {
@@ -1033,7 +1057,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }));
     const args = opts.arg ?? [];
     if (!device.ios) return launchAndroid(opts, app, env, args);
-    await trustPreflight(app);
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     let result;
     if (core) {
@@ -1079,6 +1102,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = guardedApp ?? await owned(opts, 'wake');
     let state = await device.screen();
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, state);
+    await trustPreflight(app, 'wake', opts);
     let launched, captureResult;
     for (const method of profile.wake) {
       const core = method === 'coredevice';
@@ -1177,16 +1201,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const changes = capable.filter(field => typeof target[field] === 'boolean' && target[field] !== original[field]);
     let change;
     if (!issue && changes.length) {
-      if (!opts.reason?.trim() || opts.reason.length > 500) fail('USAGE', 'radio changes require --reason (1–500 characters)');
+      const reason = opts.reason ?? (opts.restore ? 'restore declared baseline' : undefined);
+      if (!reason) fail('USAGE', 'radio changes require --reason (1–500 characters)');
       checkLease();
       radios.state(); // Fail before dispatch if the existing journal cannot be read.
+      if (Object.keys(radioEvidence(raw)).length) radios.observe(raw, source, new Date().toISOString());
       change = randomUUID();
       // An airplane-mode change can also affect Wi-Fi, Bluetooth or cellular.
       const plannedRestore = Object.fromEntries(radioFields.filter(field => changes.includes(field)
         || changes.includes('airplane') && (typeof original[field] === 'boolean' || Object.hasOwn(expectedRadios, field)))
         .map(field => [field, expectedRadios[field]
           ?? (opts.restore && typeof target[field] === 'boolean' ? target[field] : original[field])]));
-      radios.append({ event: 'radio-change-intent', change, reason: masked(opts.reason), plannedRestore,
+      radios.append({ event: 'radio-change-intent', change, reason: masked(reason), plannedRestore,
         before: Object.fromEntries(Object.keys(plannedRestore).map(field => [field, original[field]])),
         target: Object.fromEntries(changes.map(field => [field, target[field]])) });
     }
@@ -1276,6 +1302,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('USAGE', '--approved-card on preflight requires iOS --wake or a read-only check of the exact Android app');
         }
         if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
+        if (opts['offline-ok'] && !opts.wake) fail('USAGE', 'preflight --offline-ok requires --wake');
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
         if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
@@ -1287,7 +1314,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (opts.bundle || opts.name) {
           const app = wakeApp ?? await owned(opts, 'preflight');
           view.ownership = { verified: true, bundle: app.bundle, version: app.version };
-          if (!opts.wake) await trustPreflight(app);
+          if (!opts.wake) await trustPreflight(app, 'preflight');
         }
         view.screen = await device.screen();
         view.volume = profile.volume;
@@ -1358,7 +1385,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
     },
     terminate: async opts => stop(opts, await owned(opts, 'terminate')),
-    launch: async opts => launch(opts, await owned(opts, 'launch')),
+    launch: async opts => {
+      const app = await owned(opts, 'launch');
+      await trustPreflight(app, 'launch', opts);
+      return launch(opts, app);
+    },
     'open-url': async opts => {
       if (id === 'ipad-air') fail('DEVICE_FORBIDDEN', `${id} is forbidden for open-url`);
       if (device.ios && opts.receipt) fail('USAGE', '--receipt is supported for Android open-url');
@@ -1374,7 +1405,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           checkUrlClaim(app);
         }
       }
-      if (device.ios) return launch(opts, app, true);
+      if (device.ios) {
+        await trustPreflight(app, 'open-url', opts);
+        return launch(opts, app, true);
+      }
       const intent = ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle];
       let component;
       if (app.urlClaim) {
@@ -1662,7 +1696,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     'verify-developer': async opts => {
       if (!device.ios) return { status: 'not-applicable', platform: profile.platform };
-      const result = await launch(opts, await owned(opts, 'verify-developer'));
+      const app = await owned(opts, 'verify-developer');
+      await trustPreflight(app, 'verify-developer');
+      const result = await launch(opts, app);
       return { ...result, developer: 'approved app launch passed' };
     },
     'prepare-replacement': async opts => {
@@ -1769,7 +1805,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('SIGNATURE_OR_VERSION', 'installed and candidate iOS team or application-identifier prefix differ');
         }
       }
-      await trustPreflight(candidate);
+      await trustPreflight(candidate, 'install');
       if (checkLease().deadline - Date.now() < 270_000) {
         fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus cleanup time');
       }
@@ -1896,10 +1932,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         catch (error) { issue = error; }
       }
       checkLease();
-      let radioWarnings;
-      try { radioWarnings = radioView(radios, expectedRadios).warnings; }
+      let radioWarnings, radioObservation, radioPending;
+      try { ({ warnings: radioWarnings, observation: radioObservation, pending: radioPending } = radioView(radios, expectedRadios)); }
       catch { radioWarnings = [{ kind: 'RADIO_JOURNAL_UNVERIFIED', message: 'radio journal unavailable at return' }]; }
-      runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt']);
+      runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt'], { forwardStderr: true });
       let final = UNKNOWN;
       try {
         const observed = JSON.parse(runLocal(res, ['holder', id, '--by', context.by]));
@@ -1907,7 +1943,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         else if (observed.state === 'held' && observed.mine === 'no') final = 'returned; another holder acquired the device';
       } catch { /* Preserve unverified lease readback in the receipt. */ }
       const receipt = { ...state, ...timestamp(), stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
-        lease: final, cleanup, ...(radioWarnings && { radioWarnings }), ...(issue && { cleanupError: issue.message }) };
+        lease: final, cleanup, radioObservation, radioWarnings, radioPending, ...(issue && { cleanupError: issue.message }) };
       writeNew(opts.receipt, json(receipt));
       if (issue || final === UNKNOWN) fail('HANDBACK_UNVERIFIED', 'lease returned; cleanup or lease readback unverified', receipt);
       return receipt;

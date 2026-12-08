@@ -13,12 +13,13 @@ export function withDeviceFixture(run) {
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-kit-fixtures-'));
-  const bin = path.join(dir, 'bin'), state = path.join(dir, 'state.json');
+  const bin = path.join(dir, 'bin'), runtime = path.join(dir, 'runtime'), state = path.join(dir, 'state.json');
   const trace = path.join(dir, 'calls.jsonl');
   const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'ipad-air': 'FAKEIPAD', 'iphone15pm': 'PERSONAL' };
   const bundle = 'com.example.device.fixture', label = 'Device Fixture', by = 'device-kit-fixture', project = 'fixture', task = 'test-kit';
-  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, RES_DIR: dir, FIXTURE_STATE: state,
-    FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label, FIXTURE_LOCKS: path.join(dir, 'locks'),
+  const env = { HOME: dir, PATH: [bin, runtime, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
+    RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
+    FIXTURE_LOCKS: path.join(dir, 'locks'),
     FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
@@ -63,6 +64,16 @@ export function withDeviceFixture(run) {
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
     fs.mkdirSync(bin);
+    fs.mkdirSync(runtime);
+    // Allow individual runtime binaries, not their host directories. The Darwin
+    // system Python is an Xcode shim; prefer a direct interpreter if installed.
+    fs.symlinkSync(process.execPath, path.join(runtime, 'node'));
+    if (process.platform === 'darwin') {
+      const python = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3'].find(file => {
+        try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
+      });
+      if (python) fs.symlinkSync(python, path.join(runtime, 'python3'));
+    }
     fs.mkdirSync(path.join(dir, 'locks'));
     fs.writeFileSync(trace, '');
     fs.writeFileSync(state, JSON.stringify({ awake: false, locked: true, androidPresent: false, volume: 3, airplane: false,

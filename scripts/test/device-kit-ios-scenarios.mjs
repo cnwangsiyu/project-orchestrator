@@ -99,9 +99,28 @@ withDeviceFixture(({
   const iosInstallArgs = [...app, '--artifact', packageDir, '--sha256', appPin];
   const preset = ['--preset', 'webview-silent', ...wdaArgs];
   const journalFile = path.join(dir, 'notes', 'iphone11.radio.jsonl');
-  const journal = () => fs.readFileSync(journalFile, 'utf8').trim().split('\n').map(JSON.parse);
+  const journal = () => fs.readFileSync(journalFile, 'utf8').trim().split('\n').flatMap(line => {
+    try {
+      const row = JSON.parse(line);
+      return row?.event ? [row] : [];
+    } catch { return []; }
+  });
+  const ageJournal = () => {
+    const rows = journal().map(row => {
+      for (const key of ['at', 'observedAt']) if (row[key]) row[key] = new Date(Date.parse(row[key]) - 65_000).toISOString();
+      return JSON.stringify(row);
+    });
+    fs.writeFileSync(journalFile, rows.join('\n') + '\n');
+  };
   const receipt = result => JSON.parse(result.stdout).details;
   const resFixture = (...args) => spawnSync(res, args, { env, encoding: 'utf8' });
+  const iosCommand = (verb, ...args) => resFixture('device', verb, 'iphone11', ...context, ...args);
+  const reminded = (kind, verb, ...args) => {
+    const result = iosCommand(verb, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr.trim().split('\n').filter(line => kind.test(line)).length, 1, result.stderr);
+    return JSON.parse(result.stdout);
+  };
   const observation = path.join(dir, 'observed.json');
   const observe = (fields, timestamp = new Date().toISOString()) => {
     const { leaseStart, leaseGeneration } = pass('info', 'iphone11');
@@ -110,7 +129,8 @@ withDeviceFixture(({
     return ['--observe', observation];
   };
   // Recording the run-start state never makes it the return target.
-  update({ airplane: true, wifi: false, bluetooth: true, iosDeveloperSigned: true, candidateDeveloperSigned: true });
+  update({ airplane: true, wifi: false, bluetooth: true, iosDeveloperSigned: true, candidateDeveloperSigned: true,
+    iosURLTypes: [{ CFBundleURLSchemes: ['Fixture'] }] });
   const snapshot = path.join(dir, 'wda-snapshot.json');
   const offline = pass('safe-state', 'iphone11', '--snapshot', snapshot, ...wdaArgs);
   assert.equal(offline.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
@@ -128,14 +148,33 @@ withDeviceFixture(({
   assert.deepEqual(unsafe.radioRestoreExpected, { airplane: false, wifi: true });
   assert.equal(unsafe.restoredTo, undefined);
   const beforeTrustGate = calls().length;
-  blocked('IOS_TRUST_NEEDS_NETWORK', 'preflight', 'iphone11', ...app);
-  blocked('IOS_TRUST_NEEDS_NETWORK', 'preflight', 'iphone11', ...app, ...observe({ networkReachable: true }));
-  blocked('IOS_TRUST_NEEDS_NETWORK', 'launch', 'iphone11', ...app);
+  assert.equal(reminded(/iOS developer trust needs a network/, 'preflight', ...app,
+    ...observe({ networkReachable: true })).ready, true);
+  blocked('IOS_TRUST_NEEDS_NETWORK', 'verify-developer', 'iphone11', ...app);
   blocked('IOS_TRUST_NEEDS_NETWORK', 'install', 'iphone11', ...iosInstallArgs);
+  blocked('USAGE', 'verify-developer', 'iphone11', ...app, '--offline-ok', 'not a trust override');
+  blocked('USAGE', 'install', 'iphone11', ...iosInstallArgs, '--offline-ok', 'not a trust override');
+  blocked('USAGE', 'launch', 'iphone11', ...app, '--offline-ok', '   ');
+  for (const [verb, args] of [['launch', app], ['wake', app], ['open-url', ownedUrlArgs]]) {
+    blocked('IOS_OFFLINE_UNEXPLAINED', verb, 'iphone11', ...args);
+  }
+  ageJournal();
+  assert.ok(pass('info', 'iphone11').radio.warnings[0].fields.every(field => field.ageSeconds >= 60));
+  blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app);
   assert.ok(!calls().slice(beforeTrustGate).some(row => isCoreLaunch(row) || row.args[2] === 'install' || row.args[3] === 'terminate'));
-  blocked('USAGE', 'safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
+  reminded(/radio\/network readiness unverified/, 'verify-developer', ...app);
+  for (const [verb, args] of [['launch', app], ['wake', app], ['open-url', ownedUrlArgs]]) {
+    reminded(/proceeding offline as requested/, verb, ...args, '--offline-ok', `Fixture offline ${verb}`);
+  }
+  assert.deepEqual(journal().filter(row => row.event === 'radio-offline-override').map(row => [row.action, row.reason, row.leaseGeneration]),
+    ['launch', 'wake', 'open-url'].map(verb => [verb, `Fixture offline ${verb}`, offline.leaseGeneration]));
+  blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app); // Overrides are per command.
+  fs.appendFileSync(journalFile, '{bad line}\nnull\n{"interrupted":');
+  assert.equal(pass('info', 'iphone11').radio.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
   update({ connectedWifiLabel: 'Fixture Saved Network' });
-  const wda = pass('safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs, '--reason', 'Restore shared phone baseline');
+  const wda = pass('safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
+  assert.equal(journal().find(row => row.event === 'radio-change-intent').reason, 'restore declared baseline');
+  assert.equal(pass('info', 'iphone11').radio.warnings, undefined);
   assert.deepEqual([wda.fields.airplane, wda.fields.wifi, wda.fields.bluetooth], [false, true, true]);
   assert.deepEqual(wda.restoredTo, { airplane: false, wifi: true });
   assert.equal(wda.comparison.volume.status, 'VERIFIED');
@@ -143,8 +182,9 @@ withDeviceFixture(({
   assert.ok(!JSON.stringify(journal()).includes('Fixture Saved Network'));
 
   // A confirmed absent path is a separate reason; positive Wi-Fi toggles alone are not reachability evidence.
-  assert.match(blocked('IOS_TRUST_NEEDS_NETWORK', 'preflight', 'iphone11', ...app,
-    ...observe({ airplane: false, wifi: true, networkReachable: false })).stderr, /no network path/);
+  reminded(/no network path/, 'preflight', ...app, ...observe({ airplane: false, wifi: true, networkReachable: false }));
+  assert.match(blocked('IOS_TRUST_NEEDS_NETWORK', 'verify-developer', 'iphone11', ...app).stderr, /no network path/);
+  assert.match(blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app).stderr, /no network path/);
   assert.equal(pass('preflight', 'iphone11', ...app,
     ...observe({ airplane: false, wifi: true, networkReachable: true })).ready, true);
   const onlineObservation = fs.readFileSync(observation, 'utf8');
@@ -157,27 +197,58 @@ withDeviceFixture(({
   fs.writeFileSync(observation, onlineObservation);
   blocked('OBSERVATION_UNVERIFIED', 'safe-state', 'iphone11', '--observe', observation);
 
+  blocked('IOS_TRUST_NEEDS_NETWORK', 'verify-developer', 'iphone11', ...app);
+  blocked('IOS_TRUST_NEEDS_NETWORK', 'install', 'iphone11', ...iosInstallArgs);
+  reminded(/intentional offline radio change/, 'launch', ...app);
+  ageJournal();
+  for (const [verb, args] of [['launch', app], ['wake', app], ['open-url', ownedUrlArgs]]) {
+    reminded(/intentional offline radio change/, verb, ...args);
+  }
+
   const finalState = path.join(dir, 'final-state.json');
-  pass('safe-state', 'iphone11', ...observe({ airplane: true, wifi: false, bluetooth: true, volume: 0 }), '--receipt', finalState);
-  const released = pass('hand-back', 'iphone11', ...app, '--state-receipt', finalState, '--receipt', path.join(dir, 'returned.json'));
+  // A partial readback does not refresh or erase the known airplane/Wi-Fi mismatch.
+  const finalReadback = pass('safe-state', 'iphone11', ...observe({ bluetooth: true, volume: 0 }), '--receipt', finalState);
+  ageJournal();
+  finalReadback.observedAt = new Date(Date.parse(finalReadback.observedAt) - 65_000).toISOString();
+  fs.writeFileSync(finalState, JSON.stringify(finalReadback));
+  const handBack = iosCommand('hand-back', ...app, '--state-receipt', finalState, '--receipt', path.join(dir, 'returned.json'));
+  assert.equal(handBack.status, 0, handBack.stderr);
+  assert.match(handBack.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.match(handBack.stderr, /radio restore pending.*Silent fixture trial/);
+  const released = JSON.parse(handBack.stdout);
   assert.equal(released.lease, 'free');
+  assert.ok(released.radioObservation.ageSeconds >= 60);
   assert.equal(released.radioWarnings[0].kind, 'RADIO_BASELINE_MISMATCH');
+  assert.ok(released.radioWarnings[0].fields.every(field => field.ageSeconds >= 60));
+  assert.equal(released.radioPending[0].change, pending.change);
   const returned = journal().find(row => row.event === 'radio-baseline-mismatch' && row.phase === 'return');
   assert.equal(returned.owner, context[1]);
   assert.equal(returned.task, task);
-  const taken = resFixture('device', 'take', 'iphone11', ...context, '--for', 'Fixture lease', '--offline', '--pid', String(process.pid));
+  assert.deepEqual(returned.observed, { airplane: true, wifi: false });
+  const taken = resFixture('take', 'iphone11', ...context, '--for', 'Fixture lease', '--offline', '--pid', String(process.pid));
   assert.equal(taken.status, 0, taken.stderr);
   assert.match(taken.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.match(taken.stderr, /last known: Airplane Mode \d+s ago/);
+  assert.match(resFixture('status', 'iphone11').stderr, /RADIO_BASELINE_MISMATCH/);
   blocked('BASELINE_UNVERIFIED', 'safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
-  const noEvidence = resFixture('device', 'launch', 'iphone11', ...context, ...app);
-  assert.equal(noEvidence.status, 0, noEvidence.stderr);
-  assert.match(noEvidence.stderr, /radio\/network readiness unverified/);
-  pass('safe-state', 'iphone11', ...observe({ airplane: true, wifi: false, bluetooth: true }));
+  blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app); // Another lease's intent cannot authorize even the same holder.
+  reminded(/radio\/network readiness unverified/, 'verify-developer', ...app);
   update({ iosDeveloperSigned: false, candidateDeveloperSigned: false });
   assert.ok(pass('launch', 'iphone11', ...app).pids.length, 'distribution-signed launch is not gated');
-  const directReturn = resFixture('device', 'return', 'iphone11', '--by', context[1]);
+  update({ iosDeveloperSigned: true, candidateDeveloperSigned: true });
+  pass('safe-state', 'iphone11', ...observe({ airplane: false, wifi: true, bluetooth: true, networkReachable: true }));
+  assert.equal(pass('info', 'iphone11').radio.warnings, undefined);
+  assert.deepEqual(pass('info', 'iphone11').radio.pending, []);
+  assert.ok(pass('launch', 'iphone11', ...app).pids.length);
+
+  const previous = fs.readFileSync(journalFile, 'utf8');
+  fs.writeFileSync(journalFile, 'x'.repeat(2 * 1024 * 1024) + '\n' + previous);
+  const limited = pass('info', 'iphone11').radio;
+  assert.equal(limited.warnings[0].kind, 'RADIO_JOURNAL_UNVERIFIED');
+  assert.equal(limited.observation.fields.airplane, false);
+  const directReturn = resFixture('return', 'iphone11', '--by', context[1]);
   assert.equal(directReturn.status, 0, directReturn.stderr);
-  assert.match(directReturn.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.doesNotMatch(directReturn.stderr, /RADIO_BASELINE_MISMATCH/);
   blocked('LEASE_REQUIRED', 'info', 'iphone11');
 
   console.log('device-kit ios scenarios passed');
