@@ -544,10 +544,13 @@ def report(root,args):
     cpu=details.get("cpu")
     available=details.get("availableBeforeFloorGiB")
     count=0 if reason!="open" else max(0,min(math.floor(cpu["availableCores"]/cost[0]),math.floor((available-floor)/cost[1]),(math.floor((sample["freeGiB"]-cfg["LOCAL_MIN_FREE_GIB"]-amounts[2])/cost[2]) if cost[2] else math.inf)))
-    return {os.uname().nodename:dict(claims=count,gate="headroom" if reason=="open" else reason,
+    value=dict(claims=count,gate="headroom" if reason=="open" else reason,
                                    cores=numeric_metric(sample["cores"],True),memGiB=numeric_metric(sample["totalGiB"],True),loadLimit=load,memoryFloorGiB=floor,
                                    load5=numeric_metric(sample.get("load5")),availableGiB=numeric_metric(sample.get("availableGiB")),pressure=numeric_metric(sample.get("pressure")),freeGiB=numeric_metric(sample.get("freeGiB")),diskFloorGiB=cfg["LOCAL_MIN_FREE_GIB"],
-                                   reserved=amounts,cpu=cpu,held=len(details["holders"]),holders=details["holders"],dynamic=activated(root))}
+                                   reserved=amounts,cpu=cpu,held=len(details["holders"]),dynamic=activated(root))
+    # A single-resource status must not name holders of other resources.
+    if args.action!="status" or args.resource=="local": value["holders"]=details["holders"]
+    return {os.uname().nodename:value}
 
 
 def main():
