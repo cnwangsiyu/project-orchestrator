@@ -240,8 +240,9 @@ const releaseClaim = () => {
   const released = spawnSync(res, ['return', owned.lane, '--by', owned.holder, '--note', 'full suite finished'], { encoding: 'utf8' });
   if (released.status !== 0) process.stderr.write(`WARNING: could not return suite slot ${owned.lane}: ${(released.stderr || released.error?.message || `exit ${released.status}`).trim()}\n`);
 };
-const capacity = () => {
-  const result = spawnSync(res, ['pool-capacity', 'local'], { encoding: 'utf8' });
+const suiteCost = profile => ['--profile', profile, '--cores', '1', '--mem-gib', '2'];
+const capacity = profile => {
+  const result = spawnSync(res, ['pool-capacity', 'local', ...suiteCost(profile)], { encoding: 'utf8' });
   if (result.error || result.status !== 0) return { result, row: null };
   try { return { result, row: Object.values(JSON.parse(result.stdout))[0] ?? null }; }
   catch { return { result, row: null }; }
@@ -257,16 +258,16 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
     if (!process.stdin.isTTY && !reason) throw Error('--no-claim is refused without a TTY unless SUITE_NO_CLAIM_REASON is set');
     console.log(`suite claim bypassed: reason=${reason || 'interactive operator override'}`);
   } else {
-    const before = capacity();
+    const before = capacity(claimProfile);
     if (!before.row) {
       throw Error('res admission unavailable; refusing full suite without a memory guard');
     } else if (!['headroom', 'load'].includes(before.row.gate)) {
-      throw Error(`res admission closed (${before.row.gate}); refusing full suite without a memory guard`);
+      throw Error(`res admission closed (${before.row.gate}${before.row.reason ? ': ' + before.row.reason : ''}); refusing full suite without a memory guard`);
     } else {
       const ahead = Number(before.row?.claims ?? before.row?.held ?? 0);
       console.log(`waiting for a suite slot: ${Number.isFinite(ahead) ? ahead : 0} ahead`);
       const holder = `suite-${process.pid}-${Date.now()}`;
-      const acquired = spawnSync(res, ['wait-lane', '--by', holder, '--project', 'project-orchestrator', '--task', 'full-suite', '--for', 'full project-orchestrator fixture suite', '--timeout', claimTimeout, '--profile', claimProfile, '--cores', '1', '--mem-gib', '2', '--wrapper', '--pid', String(process.pid)], { encoding: 'utf8' });
+      const acquired = spawnSync(res, ['wait-lane', '--by', holder, '--project', 'project-orchestrator', '--task', 'full-suite', '--for', 'full project-orchestrator fixture suite', '--timeout', claimTimeout, ...suiteCost(claimProfile), '--wrapper', '--pid', String(process.pid)], { encoding: 'utf8' });
       const lane = acquired.stdout?.match(/^lane=(.+)$/m)?.[1];
       if (acquired.status === 0 && lane) {
         claim = { lane, holder };

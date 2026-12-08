@@ -80,11 +80,12 @@ def darwin(root, args, machine):
         if main:
             if not local.activated(root): return candidate(machine, "unmigrated-local")
             cfg, parsed = local.configuration(root)
-            sample = local.measured(root, parsed)
+            sample = local.sample_with_refresh(root, cfg, parsed)
             _, cost = local.cost_for(args, cfg, sample)
-            reason = local.gate(root, cfg, sample, cost, details)
+            now = time.time()
+            reason = local.gate(root, cfg, sample, cost, details, now=now)
             if reason == "open" and queue_blocks(root/"local-waiters", cost,
-                    lambda old: local.gate(root, cfg, sample, old["cost"]), cfg["LOCAL_MAX_BYPASS"]):
+                    lambda old: local.gate(root, cfg, sample, old["cost"], now=now), cfg["LOCAL_MAX_BYPASS"]):
                 reason = "fifo"
             if reason == "open" and args.lane and (root/"locks"/(args.lane+".d")).exists():
                 reason = "held"
@@ -106,6 +107,8 @@ def darwin(root, args, machine):
         charged = details.get("chargedCores")
         spare = details["limits"][0] - charged - cost[0] if charged is not None else None
         return candidate(machine, reason, spare)
+    except (local.LocalConfigError, local.MetricsUnavailable) as error:
+        return dict(candidate(machine, local.failure_gate(error)), detail=str(error))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return candidate(machine, "invalid-registry-config-or-metrics")
 

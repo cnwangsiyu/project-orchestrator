@@ -93,7 +93,8 @@ try {
   const localCached=path.join(root,'local-sample.json');
   fs.writeFileSync(localCached,fs.readFileSync(localCached,'utf8').replace('"load5":0','"load5":NaN'));
   const invalidLocal=JSON.parse(run('pool-capacity','local'))[os.hostname()];
-  assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'invalid-metrics');
+  assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'METRICS_UNAVAILABLE');
+  assert.match(invalidLocal.reason,/load5; refresh:/);
   const corrupt=(name,value,fields)=>{
     let content=JSON.stringify({...value,...Object.fromEntries(fields.map(field=>[field,'INVALID_METRIC']))});
     content=content.replaceAll('"INVALID_METRIC"',currentInvalid);

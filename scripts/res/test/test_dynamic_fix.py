@@ -266,7 +266,7 @@ class DynamicFixTests(unittest.TestCase):
              patch.object(local.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"37.5\n","")),\
              patch.object(local.os,"statvfs",side_effect=materialize),patch.object(local.os,"getloadavg",return_value=(0,0,0)):
             now=time.time()
-            sample=local.measured(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
+            sample=local.refresh_metrics(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
         self.assertEqual(sample["availableGiB"],24)
         self.assertEqual(actual["available"],16)
         self.assertNotIn("leaseUsage",sample)
