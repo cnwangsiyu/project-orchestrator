@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
-import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
+import { doraDeviceLock, readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
-import { command, checked, dora, detail, findOccupied, matchGeneration, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
+import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const doraModelPattern = /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/;
@@ -213,7 +213,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need(matchGeneration(device, row, sessionId), 'Dora lease generation or current occupancy changed');
     need((session ? epoch(device.session.to_release_at) === providerDeadline : epoch(device.session.to_release_at) >= deadline) && device.online
       && device.device.os === 1 && device.device.device_type === 1 && device.device.model === model
-      && device.device.sdk === sdk && device.device.country === profile.country, 'Dora lease detail differs from the selected Android device');
+      && device.device.sdk === sdk && device.device.country === profile.country
+      && (!session?.osVersion || device.device.version === session.osVersion), 'Dora lease detail differs from the selected Android device');
   };
   const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora transient registration is absent or expiring');
   const gate = async (cleaning = false) => {
@@ -423,6 +424,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   };
 
   try {
+    const requestDeadline = now() + seconds * 1000;
+    hardDeadline = now() + profile.maxLeaseSec * 1000;
+    if (session?.resume) { sessionId = session.resume; issued = true; } else {
     await timed('idle', async () => {
       const listing = await call('list', '--scope', 'public', '--os', 'android', '--device-type', 'physical',
         '--usage', 'idle', '--connect-state', 'online', '--country', profile.country, '--keyword', serial);
@@ -441,13 +445,28 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     });
     assertRunning();
     hardDeadline = now() + profile.maxLeaseSec * 1000;
-    const requestDeadline = now() + seconds * 1000;
     await timed('occupy', async () => {
       issued = true;
-      const result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
-      need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not return a lease generation');
+      let result;
+      const attemptedAt = now();
+      try {
+        result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
+        need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not return a lease generation');
+      }
+      catch (error) {
+        try {
+          const observed = await settleOccupy(call, serial, attemptedAt, seconds, now);
+          if (observed.neverOccupied) { issued = false; cleanup.release = 'never occupied'; }
+          else {
+            sessionId = observed.sessionId;
+            session?.recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(observed.expiresAt).toISOString() });
+          }
+        } catch { /* Ambiguous ownership retains quarantine. */ }
+        throw error;
+      }
       sessionId = result.session_id;
     });
+    }
     await timed('leaseReadback', async () => {
       const current = await get();
       providerDeadline = epoch(current.session.to_release_at);
@@ -455,6 +474,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       need(now() + 35_000 < deadline, 'Dora expiry is unverified or too close');
       await owned(current);
       receipt.leaseVerified = true;
+      session?.recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(providerDeadline).toISOString() });
     });
     // Only this wrapper dispatches to the transient device, and only while
     // both the registered deadline and the provider's generation are current.
@@ -469,7 +489,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       await adb.run(['connect', target], 8000);
       await verifyTransport();
       need(await shell('getprop', 'ro.serialno') === serial && await shell('getprop', 'ro.product.model') === model
-        && await shell('getprop', 'ro.build.version.sdk') === String(sdk), 'ADB phone serial, model or SDK mismatch');
+        && await shell('getprop', 'ro.build.version.sdk') === String(sdk)
+        && (!session?.osVersion || await shell('getprop', 'ro.build.version.release') === session.osVersion), 'ADB phone serial, model or SDK mismatch');
     });
     if (session) {
       delete receipt.outcomes;
@@ -511,7 +532,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await checkpoint();
         // Bound both additive and from-now interpretations of the provider API.
         need(providerDeadline + seconds * 1000 + 15_000 <= hardDeadline,
-          'Dora renewal would exceed the 30-minute lease limit');
+          'Dora renewal would exceed the four-hour lease limit');
         try { await call('renew', '--serial', serial, '--time-sec', String(seconds)); } catch { /* Read back; do not resend. */ }
         const current = await get(), row = await findOccupied(call, serial);
         const renewed = epoch(current.session.to_release_at);
@@ -521,6 +542,19 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         deadline = renewed;
         await checkpoint();
       };
+      const recover = async packages => {
+        for (const { bundle, sha256 } of packages) {
+          assertBudget(55_000);
+          await checkpoint();
+          await session.guard(bundle);
+          if (!await absentForAll(bundle)) {
+            await installedOnlyForUser0(bundle);
+            await verifyApk(bundle, sha256);
+          }
+          ownedInstalls.set(bundle, { sha256, verified: true, installOutcome: 'RECOVERY_JOURNAL' });
+        }
+        await checkpoint();
+      };
       const assertAbsent = async bundle => {
         await checkpoint();
         await session.guard(bundle);
@@ -528,7 +562,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await checkpoint();
       };
       await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
-        checkedUsers, assertAbsent, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
+        checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {
@@ -600,6 +634,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
   } catch (error) {
     receipt.failure = safeMessage(error);
+    if (error.code === 'QUOTA') Object.assign(receipt, { status: 'QUOTA', current: error.current, limit: error.limit });
     if (error instanceof DoraError && error.doraEvidence) receipt.failureDetails = error.doraEvidence;
     if (lastUserInventory) receipt.userInventory = lastUserInventory;
   } finally {
@@ -763,13 +798,13 @@ export async function doraCli(args, { profile, root, lock }) {
   }
   need(required.every(key => values.has(key)), doraUsage);
   const { by, project, task, serial, model, artifact, sha256, screenshot, log } = Object.fromEntries(values);
-  const sdk = Number(values.get('sdk')), seconds = Number(values.get('seconds') ?? profile.maxLeaseSec);
+  const sdk = Number(values.get('sdk')), seconds = Number(values.get('seconds') ?? Math.min(1800, profile.maxLeaseSec));
   const allowedVendor = values.get('allow-confirmation-vendor')?.toLowerCase();
   need([by, project, task].every(value => idPattern.test(value)) && serialPattern.test(serial)
     && (allowedVendor === undefined || confirmationVendors.includes(allowedVendor))
     && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model)
     && Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99
-    && Number.isInteger(seconds) && seconds >= 90 && seconds <= profile.maxLeaseSec
+    && Number.isInteger(seconds) && seconds >= 90 && seconds <= Math.min(1800, profile.maxLeaseSec)
     && shaPattern.test(sha256) && [artifact, screenshot, log].every(file => path.isAbsolute(file) && path.normalize(file) === file)
     && artifact.endsWith('.apk') && screenshot.endsWith('.png') && /\.(log|txt)$/.test(log)
     && !fs.lstatSync(screenshot, { throwIfNoEntry: false }) && !fs.lstatSync(log, { throwIfNoEntry: false }), doraUsage);
@@ -795,9 +830,9 @@ export async function doraCli(args, { profile, root, lock }) {
       assertRunning();
       need(fixture.registrationExpiry > Date.now(), 'Dora fixture signing registration expired');
     };
-    return await lock('dora-android', assertActive, async () => {
-      need(!fs.lstatSync(path.join(root, 'locks', '.device-kit-dora-android-quarantine.json'), { throwIfNoEntry: false }),
-        'Dora Android requires owner reconciliation of an earlier lease');
+    return await lock(doraDeviceLock('android', serial), assertActive, async () => {
+      const { requireNoQuarantine } = await import('./dora-android-quarantine.mjs');
+      requireNoQuarantine(root, serial);
       await authorize();
       await guard();
       assertActive();

@@ -6,11 +6,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
-import { dora, command, DoraError, need, safeMessage } from './dora-common.mjs';
-import { leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
+import { dora, command, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
+import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
-import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine, requireRecoveryOwner } from './dora-android-quarantine.mjs';
+import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
 
 import { doraObserveGeneration, doraObserveOptions, doraObserveRecord } from '../lib/device-observe-dora.mjs';
 
@@ -25,10 +25,11 @@ const clean = value => String(value).trim();
 const writeJson = (file, data) => writeNew(file, JSON.stringify(data, null, 2) + '\n');
 const boundedModel = model => typeof model === 'string' && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model);
 
-const leaseOptions = ['model', 'sdk', 'os', 'minutes', 'approved-card', 'bundle', 'sha256'];
+const leaseOptions = ['model', 'sdk', 'os', 'task-dir', 'minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
-  'dora-reconcile': ['prior', 'receipt'],
+  'dora-reconcile': ['prior', 'receipt', 'task-dir'],
+  'dora-cleanup': ['prior', 'receipt', 'task-dir'],
   'dora-status': [],
   'dora-release': [],
   'dora-renew': ['minutes'],
@@ -39,7 +40,7 @@ const allowedOptions = {
 function parse(verb, args) {
   need(Object.hasOwn(allowedOptions, verb), 'operation is not supported on Dora project leases');
   const options = Object.create(null);
-  const allowed = [...leaseIdentity, ...(['dora-lease', 'dora-reconcile'].includes(verb) ? [] : ['lease']), ...allowedOptions[verb]];
+  const allowed = [...leaseIdentity, ...(['dora-lease', 'dora-reconcile', 'dora-cleanup'].includes(verb) ? [] : ['lease']), ...allowedOptions[verb]];
   for (let i = 0; i < args.length; i += 2) {
     const [flag, value] = args.slice(i, i + 2), name = flag.slice(2);
     need(flag.startsWith('--') && allowed.includes(name) && !Object.hasOwn(options, name)
@@ -52,7 +53,7 @@ function parse(verb, args) {
 }
 
 function minutes(value, min) {
-  need(/^\d{1,2}$/.test(value ?? '') && Number(value) >= min && Number(value) <= 30, 'invalid bounded Dora lease duration');
+  need(/^\d{1,3}$/.test(value ?? '') && Number(value) >= min && Number(value) <= 240, 'invalid bounded Dora lease duration');
   return Number(value) * 60;
 }
 
@@ -76,6 +77,7 @@ export function candidateGuard(root, row) {
 export async function discover(profile, opts, checkCandidate, call = dora) {
   const minSdk = profile.fixture.minSdk;
   const sdk = opts.sdk === undefined ? undefined : Number(opts.sdk);
+  need(!opts.os || /^\d{1,2}(?:\.\d{1,2}){0,2}$/.test(opts.os), 'invalid Android OS filter');
   need((opts.model === undefined || boundedModel(opts.model)) && (sdk === undefined
     || /^\d{2}$/.test(opts.sdk) && sdk >= minSdk && sdk <= 99), 'invalid exact Dora model or SDK filter');
   const candidates = [];
@@ -90,7 +92,7 @@ export async function discover(profile, opts, checkCandidate, call = dora) {
     for (const row of devices) {
       if (row?.type !== 1 || row.os !== 1 || row.sessionUsage !== 1 || row.country !== profile.country
         || !Number.isInteger(row.sdk) || row.sdk < minSdk || row.sdk > 99
-        || opts.model && row.model !== opts.model || sdk !== undefined && row.sdk !== sdk) continue;
+        || opts.model && row.model !== opts.model || opts.os && row.version !== opts.os || sdk !== undefined && row.sdk !== sdk) continue;
       try { checkCandidate(row); checkCandidateVendor(row.manufacturer); } catch (error) {
         if (!(error instanceof DoraError)) throw error;
         continue;
@@ -139,7 +141,7 @@ function socketPath(generation) {
 function transmit(socket, message) { socket.end(JSON.stringify(message) + '\n'); }
 
 // A single owner process holds the host lock and private ADB for the entire
-// generation. The socket exposes only typed, card-checked verbs, never ADB.
+// generation. The socket exposes only typed, app-scoped verbs, never ADB.
 export async function serveProjectLease({ socketFile, context, ops, execute, authorizeRenew, assertRunning, publish, finalized }) {
   let close, busy = false, closing = false, interrupted, server;
   const complete = new Promise((resolve, reject) => { close = error => error ? reject(error) : resolve(); });
@@ -154,7 +156,7 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
     try { request = JSON.parse(line); } catch { return transmit(socket, { status: 'FAILED', failure: 'invalid Dora request' }); }
     const { verb, generation, ...opts } = request?.options ?? {};
     if (closing || busy || generation !== context.generation || !matchesLeaseIdentity(request?.context, context)
-      || !Object.hasOwn(allowedOptions, verb) || ['dora-lease', 'dora-reconcile'].includes(verb)) {
+      || !Object.hasOwn(allowedOptions, verb) || ['dora-lease', 'dora-reconcile', 'dora-cleanup'].includes(verb)) {
       return transmit(socket, { status: 'FAILED', failure: 'Dora lease is busy, unavailable or did not match its exact owner' });
     }
     busy = true;
@@ -180,6 +182,7 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
       } else {
         result = await execute(verb, opts);
       }
+      if (result?.status && result.status !== 'PASS') throw new DoraError(result.failure ?? 'Dora action failed; closing lease');
       if (interrupted) throw interrupted;
       transmit(socket, { status: 'PASS', ...result });
     } catch (error) {
@@ -244,10 +247,8 @@ export async function requestProjectLease(socketFile, request) {
   });
 }
 
-export async function requireProjectRenewal(checkCard, fixture) {
-  const decision = await checkCard();
-  need(!fixture && decision.scope.doraRenew === true,
-    'Dora renewal requires explicit project card scope and is never allowed for the blank-fixture trial');
+export async function requireProjectRenewal() {
+  // Normal project leases are bounded by the provider duration, not a card.
 }
 
 function protectedPackageGuard(profiles) {
@@ -271,7 +272,7 @@ function appGuard(root, serial, project, guardPackage) {
   };
 }
 
-export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, profiles, assertRunning, runLease = runDoraLease }) {
+export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, profiles, assertRunning, runLease = runDoraLease, call = dora }) {
   const pending = openAndroidQuarantine(root, dir, context, prior);
   const receiptPath = evidencePath(dir, receipt);
   need(receiptPath.endsWith('.json') && receiptPath !== prior, 'use a new JSON reconciliation receipt');
@@ -286,24 +287,27 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   const check = () => { assertRunning(); pending.check(); };
   const guard = appGuard(root, serial, context.project, protectedPackageGuard(profiles));
   for (const { bundle } of packages) await guard(bundle);
-  const absent = [];
-  const session = { checkCandidate, guard, serve: async ops => {
+  let recovered = false, resume;
+  if (pending.record.providerGeneration) {
+    const current = detail(await call('get', '--serial', serial), serial);
+    const occupied = await findOccupied(call, serial);
+    if (matchGeneration(current, occupied, pending.record.providerGeneration)) resume = pending.record.providerGeneration;
+    else need(current.session.usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
+  }
+  const session = { checkCandidate, guard, resume, serve: async ops => {
     await ops.checkpoint();
     await ops.checkedUsers();
-    for (const { bundle } of packages) {
-      ops.assertBudget(55_000);
-      await ops.assertAbsent(bundle);
-      absent.push(bundle);
-    }
+    await ops.recover(packages);
+    recovered = true;
     await ops.checkpoint();
   } };
   check();
-  const result = await runLease({ profile, serial, model, sdk, seconds: Math.min(900, profile.maxLeaseSec), session }, { assertRunning: check });
-  const verified = result.status === 'PASS' && result.leaseVerified === true && absent.length === packages.length
+  const result = await runLease({ profile, serial, model, sdk, seconds: Math.min(900, profile.maxLeaseSec), session }, { assertRunning: check, call });
+  const verified = result.status === 'PASS' && result.leaseVerified === true && recovered && result.cleanup.packages === 'all absent'
     && result.cleanup.release === 'generation absent' && result.cleanup.disconnect === 'disconnected'
     && result.cleanup.adb === 'stopped' && result.cleanup.registration === 'deregistered';
   const saved = { ...result, ...context, status: verified ? 'PASS' : 'UNVERIFIED', receipt: receiptPath,
-    reconciliation: { prior, packages: absent, verifiedReadback: verified } };
+    reconciliation: { prior, packages: packages.map(app => app.bundle), verifiedReadback: verified } };
   writeJson(receiptPath, saved);
   if (!verified) return saved;
   check();
@@ -316,25 +320,25 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const canonicalRoot = path.join(os.homedir(), '.claude/orchestrator/_shared');
   need(os.hostname() === profile.host && fs.realpathSync(root) === fs.realpathSync(canonicalRoot),
     'Dora project leases require the main mini and its live res registry');
-  if (verb === 'dora-reconcile') {
-    requireRecoveryOwner();
-    const dir = taskDirectory(root, context, { shared: context.project === 'dora-android' });
-    need(opts.prior && opts.receipt, 'Dora reconciliation needs --prior and --receipt');
+  if (['dora-reconcile', 'dora-cleanup'].includes(verb)) {
+    const dir = taskDirectory(root, context, { shared: context.project === 'dora-android', supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
+    need(opts.prior, 'Dora cleanup needs --prior');
+    opts.receipt ??= path.join(dir, 'dora-cleanup-' + randomUUID() + '.json');
     return withLeaseOwner('Dora reconciliation owner stopped or exited', assertRunning =>
-      lock(label, assertRunning, () => reconcileAndroid({ root, dir, context, prior: opts.prior,
+      lock(doraDeviceLock('android', openAndroidQuarantine(root, dir, context, opts.prior).record.serial), assertRunning, () => reconcileAndroid({ root, dir, context, prior: opts.prior,
         receipt: opts.receipt, profile, profiles, assertRunning }), { label: verb }));
   }
   if (verb !== 'dora-lease') {
     const generation = verb === 'record' && lease === undefined ? doraObserveGeneration(root, context) : lease;
     return requestProjectLease(socketPath(generation), { context, options: { verb, generation, ...opts } });
   }
-  const seconds = minutes(opts.minutes ?? '30', 3);
+  const seconds = minutes(opts.minutes ?? '30', 1);
   const bundle = opts.bundle, sha256 = opts.sha256, cardId = opts['approved-card'];
   need(!bundle || bundlePattern.test(bundle), 'invalid Dora package');
   need(!sha256 || shaPattern.test(sha256), 'invalid Dora artifact SHA-256');
   if (bundle === profile.fixture.bundle && sha256) need(isFixture(profile, bundle, sha256), 'Dora fixture identity mismatch');
   const fixture = isFixture(profile, bundle, sha256, cardId);
-  const dir = taskDirectory(root, context, { shared: fixture && context.project === 'dora-android' });
+  const dir = taskDirectory(root, context, { shared: fixture && context.project === 'dora-android', supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   const board = path.join(root, 'board');
   const checkCard = async () => ({ scope: { doraRenew: true } });
   await checkCard();
@@ -345,17 +349,18 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const guardPackage = protectedPackageGuard(profiles);
   if (bundle) guardPackage(bundle);
   return withLeaseOwner('Dora lease owner stopped or exited', async assertRunning => {
-    return await lock(label, assertRunning, async () => {
-      requireNoQuarantine(root);
-      const checkCandidate = row => candidateGuard(root, row);
-      const { serial, model, sdk } = await select(profile, opts, checkCandidate);
+    const checkCandidate = row => candidateGuard(root, row);
+    const { serial, model, sdk } = await select(profile, opts, row => { checkCandidate(row); requireNoQuarantine(root, row.serial); });
+    const deviceLock = doraDeviceLock('android', serial);
+    return await lock(deviceLock, assertRunning, async () => {
+      requireNoQuarantine(root, serial);
       await checkCard();
       const guard = appGuard(root, serial, context.project, guardPackage);
       if (bundle) await guard(bundle);
-      const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk });
+      const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
-      const session = { checkCandidate, guard, recordInstall: pending.record, serve: async ops => {
+      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordLease: pending.recordLease, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
         const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, ops });

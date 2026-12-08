@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { need } from './dora-common.mjs';
 import { androidCommandRejected, shellQuote } from './device-platform.mjs';
 
@@ -11,12 +12,33 @@ export function parseDoraUi(mode, bundle, name, input) {
   return JSON.parse(result.stdout);
 }
 
-export async function androidAlerts(ops, bundle, name) {
+export function hierarchyFailure(data) {
+  const output = data.toString();
+  if (!output.trim()) return 'EMPTY_OUTPUT';
+  if (/could not get idle state/i.test(output)) return 'NO_IDLE_STATE';
+  if (/null root node/i.test(output)) return 'NULL_ROOT';
+  if (!output.includes('</hierarchy>')) return 'HIERARCHY_NOT_RETURNED_OR_TRUNCATED';
+  return 'MALFORMED_OR_UNEXPECTED_HIERARCHY_OUTPUT';
+}
+
+export async function readHierarchy(read, retry = { available: true }) {
+  const data = await read();
+  if (retry.available && ['EMPTY_OUTPUT', 'NO_IDLE_STATE', 'NULL_ROOT'].includes(hierarchyFailure(data))) {
+    retry.available = false;
+    await delay(500);
+    return read();
+  }
+  return data;
+}
+
+export async function androidAlerts(ops, bundle, name, retry = { available: true }) {
   const handled = [];
   let mode = 'alert';
   const read = async () => {
-    await ops.checkpoint();
-    const xml = await ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+    const xml = await readHierarchy(async () => {
+      await ops.checkpoint();
+      return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+    }, retry);
     return parseDoraUi(mode, bundle, name, xml);
   };
   for (let count = 0; count < 10; count++) {

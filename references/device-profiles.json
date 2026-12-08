@@ -6,7 +6,7 @@
       "platform": "ios",
       "host": "Bytedances-Mac-mini-main.local",
       "country": "CN",
-      "maxLeaseSec": 1800,
+      "maxLeaseSec": 14400,
       "minOsMajor": 17,
       "screenshot": "bdc-screenshot",
       "reboot": "bdc-reboot",
@@ -37,7 +37,7 @@
       "platform": "android",
       "host": "Bytedances-Mac-mini-main.local",
       "country": "CN",
-      "maxLeaseSec": 1800,
+      "maxLeaseSec": 14400,
       "card": "C-20261204-dora-android",
       "fixture": {
         "registration": "dora-android-blank-r20261204a93c",

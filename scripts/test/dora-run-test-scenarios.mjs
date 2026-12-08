@@ -61,6 +61,7 @@ try {
   const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');
   assert.equal(unsupported.result.status, 'UNSUPPORTED');
   assert.deepEqual(unsupported.trace, []);
+  await assert.rejects(simulate([...base, '--sdk', '34'], undefined, 'dora-ios'), /Android only/);
   await assert.rejects(simulate([...base, '--bundle', 'org.example.wrong']), /differs/);
   await assert.rejects(simulate([...base, '--record', '301']), /1..300/);
   console.log('Dora one-shot derivation, sequencing, failures and cleanup scenarios passed');

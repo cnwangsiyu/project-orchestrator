@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { candidateGuard, discover, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
+import { doraObserveGeneration } from '../lib/device-observe-dora.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { leaseProfiles } from '../res/device-host.mjs';
 
@@ -38,6 +39,7 @@ try {
   const sharedTask = path.join(shared, 'tasks', context.task);
   for (const dir of [myTask, otherTask, sharedTask]) fs.mkdirSync(dir, { recursive: true });
   assert.equal(taskDirectory(shared, context, { supplied: myTask }), myTask);
+  assert.equal(taskDirectory(shared, context, { supplied: '' }), myTask);
   assert.throws(() => taskDirectory(shared, context, { supplied: otherTask }), /lease project and task/);
   assert.throws(() => taskDirectory(shared, context, { supplied: sharedTask }), /lease project and task/);
   assert.equal(taskDirectory(shared, { ...context, project: 'orchestrator' }, { supplied: sharedTask }), sharedTask);
@@ -53,6 +55,12 @@ try {
     return { page: 1, page_size: 24, total: 3, devices: [{ ...row, serial: 'registered-1234' }, { ...row, sdk: 35 }, row] };
   });
   assert.equal(selected.serial, row.serial);
+  await assert.rejects(discover(profile, { os: '15' }, () => {}, async () => ({ page: 1, page_size: 24, total: 1, devices: [{ ...row, version: '14' }] })), /no eligible idle/);
+  fs.mkdirSync(path.join(root, 'locks'));
+  fs.writeFileSync(path.join(root, 'project-aliases.json'), JSON.stringify({ 'old-project': 'project' }));
+  const generation = 'c'.repeat(32);
+  fs.writeFileSync(path.join(root, 'locks', `.device-kit-dora-android-${generation}-quarantine.json`), JSON.stringify({ generation, project: 'old-project', task: context.task }), { mode: 0o600 });
+  assert.equal(doraObserveGeneration(root, context), generation);
 
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
@@ -143,6 +151,7 @@ try {
   assert.deepEqual(calls, []);
   save({ approved: true });
   await install();
+  await assert.rejects(run('alert', { ...scope, button: 'Allow' }), /--button is unsupported/);
   await run('launch', scope);
   await run('open-url', { ...scope, url: 'project://preview' });
   const beforeDenied = calls.length;
