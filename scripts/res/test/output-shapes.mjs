@@ -91,7 +91,9 @@ try {
   const invalid=JSON.parse(run('pool-capacity','mini2'))[mini];
   assert.equal(invalid.claims,0); assert.equal(invalid.gate,'invalid-metrics');
   const localCached=path.join(root,'local-sample.json');
-  fs.writeFileSync(localCached,fs.readFileSync(localCached,'utf8').replace('"load5":0','"load5":NaN'));
+  // Keep the timestamp readable: malformed JSON tests the missing-sample
+  // gate rather than validation of an invalid metric in a fresh sample.
+  write('local-sample.json',{...JSON.parse(fs.readFileSync(localCached,'utf8')),at:Date.now()/1000,load5:'NaN'});
   const invalidLocal=JSON.parse(run('pool-capacity','local'))[os.hostname()];
   assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'invalid-metrics');
   const corrupt=(name,value,fields)=>{

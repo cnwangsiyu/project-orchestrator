@@ -14,9 +14,10 @@ export const rulesLog = () => process.env.ROUTE_LOG_FILE || path.join(rulesShare
 export const parseDigest = (source) => {
   const text = source.trim();
   const version = text.match(/^version: (\d{4}-\d{2}-\d{2}\.\d+)$/m)?.[1];
+  const orchestrator = text.split(/^## Orchestrator Rules\s*$/m)[1]?.split(/^## /m)[0]?.trim();
   const worker = text.split(/^## Worker Rules\s*$/m)[1]?.split(/^## /m)[0]?.trim();
   if (!version || !worker) throw Error('global rules digest is missing version/worker rules');
-  return { text, version, coreWorker:worker, worker: `${worker}\n${fixedWorkerInstructions()}` };
+  return { text, version, orchestrator, coreWorker:worker, worker: `${worker}\n${fixedWorkerInstructions()}` };
 };
 export const digestFile = () => path.resolve(process.env.RULES_DIGEST || path.join(SKILL_ROOT, 'references/global-rules.md'));
 export const loadDigest = () => parseDigest(fs.readFileSync(digestFile(), 'utf8'));

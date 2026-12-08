@@ -95,7 +95,7 @@ try {
     if (task.flags.json) {
       const detachedLaunch = recorded && out.executable
         && owner && task.flags['task-dir'] && task.flags.cwd
-        ? { taskDir: task.taskDir, owner } : undefined;
+        ? { taskDir: task.taskDir, owner, ...(task.deviceId || task.flags['needs-device'] || task.flags['device-lease'] ? { device: true } : {}) } : undefined;
       console.log(JSON.stringify({ ...out, detachedLaunch }));
     }
     else {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Exercise the GC CLI, acquired payload, generated supervisor and lease return.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

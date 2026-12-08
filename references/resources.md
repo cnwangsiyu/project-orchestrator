@@ -397,8 +397,8 @@ tests compare CLI help and scratch stdout/stderr/exit transcripts against that b
 scratch paths and the approved appended `lane3=OPEN|CLOSED` field. Registry, journal, notes and original
 metadata fields are compared too; the historical legacy suite covers 27 device/checkout/policy commands.
 
-Change process: branch -> `node scripts/test/run-all.mjs` (defaults to the supported CN-devbox/local split;
-use `--on local` only when local execution is required) -> compatibility evidence/review -> **owner switches**
+Change process: branch -> `node scripts/test/run-all.mjs` (leased CN devbox and Mini2; no main-mini
+fallback for a full sweep) -> compatibility evidence/review -> **owner switches**
 the installation -> owner publishes the dated rules digest and asks callers to acknowledge/re-invoke waiters.
 After the switch, `_shared/res` remains the public CLI symlink but points to this repo's `scripts/res/res`.
 Do not change hard-coded caller paths, use private locks, migrate live state, or merge over the old installed
@@ -712,12 +712,13 @@ node scripts/resource-review.mjs --hours 24 --json
 node scripts/resource-review.mjs --hours 96 --json
 ```
 
-The full-suite command defaults to `--on devbox`: Linux-capable suites run from the current `HEAD`
-through `scripts/devbox-run.mjs`, while the documented local-only suites run afterward under a
-weighted local `res` claim. Use `--on local` to force the whole run onto the current machine and
-`--on devbox` to require the split without automatic fallback. `SUITE_ON=local|devbox` is equivalent.
-Selections of at most eight `--files` need no claim. `--no-claim` is only for runner fixtures or an
-interactive override; non-interactive callers must record `SUITE_NO_CLAIM_REASON`.
+Full sweeps and selections of more than three suites run from committed `HEAD` through `devbox-run`
+and `mini2-run`. They never fall back to main-mini execution. `--changed [--base origin/main]`
+selects by name, imports and known component paths, including working-tree changes. Use `--files`
+for an explicit list or to cover a dependency that the heuristic does not see. Up to three focused
+suites run locally by default; choose `--on devbox` to offload them too. Commit before offloading
+`--changed`, so the remote executes the code used for selection. `--no-claim` is for runner fixtures
+or interactive overrides; non-interactive callers must record `SUITE_NO_CLAIM_REASON`.
 
 Full host attribution, full-probe timing, actual message round trips, browser reconnect/recovery and actual launchd
 scheduling require authorized host qualification. Unit tests do not substitute for those boundaries. Process identity

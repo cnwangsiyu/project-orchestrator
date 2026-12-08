@@ -11,6 +11,7 @@ import { parseTaskSpec } from './lib/pipeline/taskspec.mjs';
 import { taskContext } from './lib/route-data.mjs';
 import { processIdentity, sameProcessIdentity } from './lib/process-identity.mjs';
 import { readRegularFile, replaceRegularFile, withLock } from './lib/shared-file.mjs';
+import { lintBriefFile } from './lib/brief-lint.mjs';
 import { hasWatcher, inbox, readEvents, resolveOwner, validWorkerIdentifier } from './lib/worker-events.mjs';
 
 const self = fileURLToPath(import.meta.url);
@@ -18,11 +19,12 @@ const routeCli = fileURLToPath(new URL('./route.mjs', import.meta.url));
 const exec = promisify(execFile);
 const waitMs = 30_000;
 const usage = `Usage:
-  scripts/launch [--relaunch] TASK_DIR...
-  scripts/launch [--relaunch] --route CATEGORY ... --cwd WORKSPACE --task-dir TASK_DIR
+  scripts/launch [--relaunch] [--strict-brief] TASK_DIR...
+  scripts/launch [--relaunch] [--strict-brief] --route CATEGORY ... --cwd WORKSPACE --task-dir TASK_DIR
 Batch input: save each executable route.mjs --json result as TASK_DIR/route.out.
 Keep an owner-scoped codex-worker watch armed for the routed owner.
---relaunch explicitly permits another attempt even if one may still be active.`;
+--relaunch explicitly permits another attempt even if one may still be active.
+--strict-brief refuses brief lint warnings before reserving or starting an attempt.`;
 const readJson = file => JSON.parse(readRegularFile(file));
 const publish = (file, value) => replaceRegularFile(file, JSON.stringify(value) + '\n');
 const attemptFor = row => row.launcher?.env?.ORCHESTRATOR_LAUNCH_ID;
@@ -65,7 +67,7 @@ function openLog(file) {
   return fd;
 }
 
-async function supervise(taskDir, relaunch, routeArgs) {
+async function supervise(taskDir, relaunch, strict, routeArgs) {
   const send = value => {
     if (process.connected) process.send(value, () => {});
   };
@@ -74,6 +76,11 @@ async function supervise(taskDir, relaunch, routeArgs) {
   try {
     if (!attempt.process) throw Error('could not establish launcher process identity');
     const routeFile = path.join(taskDir, 'route.out');
+    const savedRoute = routeArgs.length ? null : readJson(routeFile);
+    const needsDevice = savedRoute?.detachedLaunch?.device || routeArgs.some(arg => /^--(?:needs-device|device-lease|device)(?:=|$)/.test(arg));
+    const warnings = lintBriefFile(taskDir, { category: needsDevice ? 'device' : savedRoute?.category ?? routeArgs[0] });
+    for (const message of warnings) send({ kind: 'warn', message });
+    if (strict && warnings.length) throw Error('brief lint failed (--strict-brief); correct brief.md and retry');
     receipt = reserve(taskDir, relaunch, attempt);
     send({ kind: 'reserved', pid: process.pid });
     if (routeArgs.length) {
@@ -81,7 +88,7 @@ async function supervise(taskDir, relaunch, routeArgs) {
         { maxBuffer: 4 * 1024 * 1024 });
       replaceRegularFile(routeFile, stdout);
     }
-    const route = readJson(routeFile);
+    const route = savedRoute ?? readJson(routeFile);
     if (!route.executable || !route.detachedLaunch || typeof route.pick?.command !== 'string' || !route.pick.command.trim())
       throw Error('route.out has no executable launch; use a live route with --cwd, --task-dir and an owner');
     const { owner, taskDir: routedDir } = route.detachedLaunch;
@@ -144,11 +151,11 @@ async function supervise(taskDir, relaunch, routeArgs) {
   }
 }
 
-async function dispatch(rawDir, relaunch, routeArgs = []) {
+async function dispatch(rawDir, relaunch, strict, routeArgs = []) {
   const dir = fs.realpathSync.native(rawDir);
   if (!fs.statSync(dir).isDirectory()) throw Error('expected a task directory');
   const label = JSON.stringify(dir);
-  const child = spawn('/usr/bin/nohup', [process.execPath, self, '--supervise', dir, String(relaunch), ...routeArgs],
+  const child = spawn('/usr/bin/nohup', [process.execPath, self, '--supervise', dir, String(relaunch), String(strict), ...routeArgs],
     { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   child.unref();
   return new Promise((resolve, reject) => {
@@ -166,6 +173,7 @@ async function dispatch(rawDir, relaunch, routeArgs = []) {
     }, waitMs);
     child.once('error', done);
     child.on('message', msg => {
+      if (msg.kind === 'warn') console.error(`WARN ${label}/brief.md: ${msg.message}`);
       if (msg.kind === 'reserved') pid = msg.pid;
       if (msg.kind === 'started') {
         started = true;
@@ -189,23 +197,24 @@ const args = process.argv.slice(2);
 try {
   if (args[0] === '--supervise') {
     if (!process.send) throw Error('supervisor requires a launcher');
-    await supervise(args[1], args[2] === 'true', args.slice(3));
+    await supervise(args[1], args[2] === 'true', args[3] === 'true', args.slice(4));
   } else if (!args.length || ['-h', '--help'].includes(args[0])) {
     console.log(usage);
     if (!args.length) process.exitCode = 2;
   } else {
-    const relaunch = args[0] === '--relaunch';
-    if (relaunch) args.shift();
+    const flags = new Set();
+    while (['--relaunch', '--strict-brief'].includes(args[0])) flags.add(args.shift());
+    const relaunch = flags.has('--relaunch'), strict = flags.has('--strict-brief');
     if (args[0] === '--route') {
       const routeArgs = args.slice(1);
       const task = parseTaskSpec(routeArgs, taskContext());
       if (task.kind === 'table' || task.flags.dry || !task.flags['task-dir'] || !task.flags.cwd)
         throw Error('--route requires a live task route with --cwd and --task-dir');
       verifyWatch(resolveOwner(task.flags.owner));
-      await dispatch(task.taskDir, relaunch, routeArgs);
+      await dispatch(task.taskDir, relaunch, strict, routeArgs);
     } else {
       if (!args.length || args.some(arg => arg.startsWith('-'))) throw Error(usage);
-      const results = await Promise.allSettled(args.map(dir => dispatch(dir, relaunch)));
+      const results = await Promise.allSettled(args.map(dir => dispatch(dir, relaunch, strict)));
       results.forEach((result, index) => {
         if (result.status === 'rejected') {
           console.error(`launch ${JSON.stringify(args[index])}: ${result.reason.message}`);

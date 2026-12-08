@@ -72,14 +72,15 @@ def latest(raw):
     return obj["hosts"] if isinstance(obj.get("hosts"),dict) else {}
 
 
-def shared(root, host, now, darwin=False):
+def shared(root, host, now, darwin=False, *, minimum_ttl=0, include_stale=False):
     path = Path(root)/"host-samples/latest.json"
     try:
         raw = small_file(path, 1024**2)
         cfg = options(root)
         row = latest(raw).get(host)
-        if cfg["SHARED_SAMPLES"] and valid(row,host,darwin) and 0 <= now-row["at"] < cfg["SAMPLE_TTL"]:
-            return dict(row, availableGiB=row["memAvailableGiB"], sampleSource="shared", sampleTTL=cfg["SAMPLE_TTL"])
+        ttl=max(minimum_ttl,cfg["SAMPLE_TTL"])
+        if cfg["SHARED_SAMPLES"] and valid(row,host,darwin) and (include_stale or 0 <= now-row["at"] < ttl):
+            return dict(row, availableGiB=row["memAvailableGiB"], sampleSource="shared", sampleTTL=ttl)
     except (ValueError,OSError,RecursionError):
         pass
     return {}

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Real hook/launch/wrapper/review entry points; synthetic metadata and stub providers/res only.
 import fs from 'node:fs';
 import { WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';
@@ -10,6 +11,7 @@ import { once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { loadDigest } from '../lib/global-rules.mjs';
+import { kitSuitePreamble } from '../lib/worker-launch.mjs';
 import { workerResultInstructions } from '../lib/worker-result.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -56,7 +58,10 @@ try {
   assert.equal(output.hookSpecificOutput.hookEventName, 'SessionStart');
   assert.ok(output.hookSpecificOutput.additionalContext.includes(digest.text));
   assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'rules-seen.json'))).s1.version, digest.version);
-  assert.match(invoke(event({ source: 'compact' })).hookSpecificOutput.additionalContext, /No changes since/);
+  const compact = invoke(event({ source: 'compact' })).hookSpecificOutput.additionalContext;
+  assert.match(compact, /No changes since/);
+  assert.ok(compact.includes(`## Orchestrator Rules\n${digest.orchestrator}`));
+  assert.match(compact, /# Owner playbook/);
   fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# comment\nRoster owner\n工作秘书 mini\n');
   assert.ok(invoke(event({ session_id: 's2', session_title: 'Roster owner' })));
   assert.equal(invoke(event({ session_id: 'retired-roster', session_title: '工作秘书 mini' })), null);
@@ -84,7 +89,10 @@ try {
   for (const input of ['{broken', '{}', event({ source: 'invalid' }), event({ session_id: '__proto__' })]) assert.equal(invoke(input), null);
   assert.equal(invoke(event({ session_title: 'Fail 主对话' }), { RULES_DIGEST: path.join(tmp, 'missing') }), null);
   fs.mkdirSync(path.join(shared, 'rules-seen.json.lock'));
-  assert.equal(invoke(event({ session_title: 'Contended 主对话', session_id: 's4' })), null);
+  const contended = invoke(event({ session_title: 'Contended 主对话', session_id: 's4' })).hookSpecificOutput.additionalContext;
+  assert.match(contended, /Rules acknowledgement unavailable/);
+  assert.ok(contended.includes(`## Orchestrator Rules\n${digest.orchestrator}`));
+  assert.match(contended, /# Owner playbook/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'rules-seen.json'))).s4, undefined);
   fs.rmdirSync(path.join(shared, 'rules-seen.json.lock'));
   console.log('ok   hook identity, roster/transcript, versions, fail-open parsing/contention and bounded SessionStart wall time');
@@ -136,9 +144,11 @@ if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify(
     '--cwd', tmp, '--effort', 'high', '--sandbox', 'read-only', '--model', 'gpt-6.1-sol', '--name', 'digest-fixture', '--log', path.join(tmp, 'worker.jsonl'), 'reply DONE'],
   { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured }, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
   assert.equal(JSON.parse(fs.readFileSync(captured)).config.shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE, '1');
-  assert.equal(JSON.parse(fs.readFileSync(captured)).developerInstructions, `Global worker rules ${digest.version}\n${digest.worker}\n${workerResultInstructions}`);
-  for(const clause of Object.values(WORKER_NOTES)) assert.ok(JSON.parse(fs.readFileSync(captured)).developerInstructions.includes(clause), clause);
-  assert.match(JSON.parse(fs.readFileSync(captured)).developerInstructions, /never overwrite, delete or move files outside the task's scope.*restore.*byte-for-byte/);
+  const { developerInstructions } = JSON.parse(fs.readFileSync(captured));
+  const expected = `Global worker rules ${digest.version}\n${digest.worker}\n${workerResultInstructions}\n${kitSuitePreamble}`;
+  assert.ok(developerInstructions === expected, 'worker launch must send the exact digest, outcome protocol and suite preamble');
+  for (const clause of Object.values(WORKER_NOTES)) assert.ok(developerInstructions.includes(clause), clause);
+  assert.match(developerInstructions, /never overwrite, delete or move files outside the task's scope.*restore.*byte-for-byte/);
   const workerLaunch = rows().findLast((row) => row.kind === 'launch');
   assert.equal(workerLaunch.account, 'main'); assert.equal(workerLaunch.sandbox, 'read-only');
   assert.equal(rows().at(-1).kind, 'launch-model'); assert.equal(rows().at(-1).thread, 'fixture');
@@ -334,6 +344,13 @@ ${cleanupShield}`));
   assert.equal(report.routing.decisions, rows().filter((row) => (!row.kind||row.kind==='route') && row.t > Date.now() - 86400000).length);
   console.log('ok   real review-data globalRules: actual launches/OK/security/ack/owner flags without counting events as decisions');
   console.log('\nall pass');
+} catch (error) {
+  const location = error.stack?.match(/rules-enforcement-scenarios\.mjs:(\d+):\d+/)?.[1];
+  // Do not print the entire rules digest when an equality fails: the log
+  // masker can then suppress the assertion site along with the payload.
+  const safe = value => value === null || ['number', 'boolean'].includes(typeof value) ? ` ${value}` : '';
+  console.error(`rules-enforcement fixture failed at line ${location ?? 'unknown'}: ${error.name}${safe(error.actual)}${safe(error.expected)}`);
+  process.exitCode = 1;
 } finally {
   for (const [child, exited] of wrapperChildren) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // BC-29/30/31: public synthetic metadata, no provider/session/credential access.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

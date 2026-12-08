@@ -1,3 +1,4 @@
+import '../lib/suite-direct-hint.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 

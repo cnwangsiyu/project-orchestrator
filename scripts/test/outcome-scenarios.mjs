@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Exercise the outcome/review CLIs with synthetic logs and stubbed provider commands only.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

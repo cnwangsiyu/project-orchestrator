@@ -1,3 +1,4 @@
+import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import { androidRuntimeGrants } from '../res/device-runtime-grants.mjs';
 

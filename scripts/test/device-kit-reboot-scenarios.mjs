@@ -1,3 +1,4 @@
+import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 import { waitForReboot } from '../res/device-reboot.mjs';

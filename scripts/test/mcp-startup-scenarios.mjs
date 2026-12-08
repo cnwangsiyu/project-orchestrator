@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import {mcpStartupMonitor} from '../lib/mcp-startup.mjs';
 const notify = (monitor, threadId, status, failureReason) => monitor.observe({

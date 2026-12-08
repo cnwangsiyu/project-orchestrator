@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import shlex
 import sys
@@ -19,7 +20,7 @@ import subprocess
 import time
 import uuid
 from host_records import decision, evidence, completion
-from host_samples import shared, basis
+from host_samples import shared, basis, valid
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
 from xml.parsers.expat import ExpatError
 
@@ -27,6 +28,8 @@ HOST = "Bytedances-Mac-mini.local"
 SLOT = "mini2-exec-1"
 LEASE_ID = re.compile(r"mini2-exec-[1-9][0-9]*\Z")
 MAX_BYPASS = 3
+MONITOR_INTERVAL = 300
+METRICS_TTL = 2 * MONITOR_INTERVAL
 DEVICE_CAP = "xcode-ios-device-compile-unsigned"
 DEFAULT = dict(enabled=False, maintenance=False, load5Limit="derived", minAvailableGiB="derived",
                minFreeGiB=20, owner="9850afbb-edd7-492b-b885-913ccbf40020", generation=0)
@@ -442,20 +445,55 @@ def registry_slots(root):
     return [resolve(root,id) for id in sorted(ids)]
 
 
+def metrics_fresh(sample, now, ttl):
+    return sample.get("host")==HOST and fresh(sample.get("at"), now, ttl)
+
+
 def metrics(root, now):
-    return shared(root, HOST, now, darwin=True) or read(root/"mini2-metrics.json", {})
+    cached=shared(root, HOST, now, darwin=True, minimum_ttl=METRICS_TTL, include_stale=True)
+    # Keep rolling evidence while regularly sampled. Prefer a more recent
+    # direct probe after the scheduled sample ages, not its stale predecessor.
+    if metrics_fresh(cached,now,MONITOR_INTERVAL): return cached
+    direct=read(root/"mini2-metrics.json", {})
+    if not cached: return direct
+    if metrics_fresh(direct,now,math.inf) and (not metrics_fresh(cached,now,math.inf) or direct["at"]>cached["at"]):
+        return direct
+    return cached
 
 
-def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
-    if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
+def link_gate(root, cfg, now, qualification):
     if not cfg["enabled"] and not qualification: return "disabled"
     if cfg["maintenance"]: return "maintenance"
     link = read(root/"mini2-link.json", {})
     if link.get("maintenance", True): return "link-maintenance"
-    if not fresh(link.get("at"), now, 300) or link.get("link") != "UP": return "link-stale-or-down"
+    if not fresh(link.get("at"), now, MONITOR_INTERVAL) or link.get("link") != "UP": return "link-stale-or-down"
+
+
+def refresh_metrics(root):
+    # Reuse the monitor sampler's cable-only probe (8 seconds total), without
+    # scanning other hosts, changing monitor state, or holding the lease guard.
+    with guard(root,"mini2-metrics-refresh.guard"):
+        now=time.time()
+        if metrics_fresh(metrics(root,now),now,MONITOR_INTERVAL): return None
+        try:
+            sampler=runpy.run_path(str(Path(__file__).with_name("host-sampler.py")))
+            row=dict(sampler["collect"]("mini2","",""), schema=1, host=HOST, at=now, ok=True)
+            if not valid(row,HOST,True): return "invalid-sample"
+            atomic(root/"mini2-metrics.json",dict(row,availableGiB=row["memAvailableGiB"]))
+        except FileNotFoundError: return "sampler-unavailable"
+        except (KeyError,ValueError): return "invalid-sample"
+        except OSError: return "sampler-io-error"
+        except subprocess.SubprocessError as error: return sampler["error_class"](error)
+    return None
+
+
+def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
+    if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
+    if reason:=link_gate(root,cfg,now,qualification): return reason
     sample = metrics(root, now)
     if details is not None: details.update(evidence(sample))
-    if not fresh(sample.get("at"), now, sample.get("sampleTTL",300)) or sample.get("host") != HOST: return "metrics-stale-or-foreign"
+    if not metrics_fresh(sample,now,max(METRICS_TTL,numeric_metric(sample.get("sampleTTL")) or 0)):
+        return "metrics-stale-or-foreign"
     if any(numeric_metric(sample.get(name)) is None for name in ("load5","availableGiB","freeGiB","pressure","swapGiB","compressorGiB")):
         return "invalid-metrics"
     for key in ("load5", "availableGiB", "freeGiB", "pressure", "swapGiB", "compressorGiB"):
@@ -515,8 +553,9 @@ def status(root, now=None):
     def safe(name):
         try: return read(root/name, {})
         except (ValueError, OSError): return {}
-    link, metrics, facts = (safe("mini2-"+name+".json") for name in ("link", "metrics", "facts"))
-    metrics = shared(root,HOST,now,darwin=True) or metrics
+    link, facts = (safe("mini2-"+name+".json") for name in ("link", "facts"))
+    try: sample = metrics(root,now)
+    except (ValueError,OSError): sample = {}
     held = len(lease_holds(root))
     takes = 0
     try:
@@ -529,10 +568,10 @@ def status(root, now=None):
     reservations=pending_status(root,now)
     return dict(host=HOST, slot=SLOT, pool="mini2", enabled=cfg["enabled"],
                 maintenance=cfg["maintenance"] or link.get("maintenance", True),
-                link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, 300) else "UNKNOWN",
+                link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, MONITOR_INTERVAL) else "UNKNOWN",
                 lastSuccess=link.get("lastSuccess") if iso_timestamp(link.get("lastSuccess")) is not None else None, reason="held" if reason == "open" and held and not dynamic else reason,
                 slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), pendingReservations=reservations,
-                capacity=capacity(root,cfg,metrics,dynamic), takes24h=takes, metricsAge=age(metrics,now),
+                capacity=capacity(root,cfg,sample,dynamic), takes24h=takes, metricsAge=age(sample,now),
                 factsAge=age(facts,now), caps=facts.get("caps", []),
                 alert=link.get("alert", "UNCONFIGURED"))
 
@@ -594,6 +633,13 @@ def observe(root, observation, now=None, generation=None):
         return state
 
 
+def request_gate(row, required, qualification):
+    if qualification: return None
+    approved = re.search(r"\bcaps=([a-zA-Z0-9_,.-]+)", row[4])
+    if row[2] != "open": return "policy"
+    if not set(required) <= set(approved[1].split(",") if approved else []): return "registry-capability"
+
+
 def acquire(root, args):
     if not args.by or not args.project or not args.task or not args.purpose or not args.pid or args.pid <= 1:
         raise ValueError("mini2 take requires --by --project --task --for --pid")
@@ -617,10 +663,20 @@ def acquire(root, args):
     deadline = time.monotonic()+args.timeout*60
     atomic(ticket, dict(pid=args.pid, controller=os.getpid(), host=os.uname().nodename, at=time.time(),
                         cost=cost, need=args.need, bypasses=0))
+    required = args.need.split(",") if args.need else []
+    refresh_attempted = False
+    refresh_error = None
     try:
         while True:
-            os.kill(args.pid, 0)
+            if process_start(args.pid)!=pid_start: raise ValueError("holder exited or changed")
+            if not refresh_attempted:
+                now=time.time()
+                if not request_gate(registry_row(root),required,qualification) and not link_gate(root,config(root),now,qualification):
+                    if not metrics_fresh(metrics(root,now),now,MONITOR_INTERVAL):
+                        refresh_attempted=True
+                        refresh_error=refresh_metrics(root)
             with guard(root):
+                if process_start(args.pid)!=pid_start: raise ValueError("holder exited or changed")
                 if qualification:
                     q=read(Path(args.qualification),{})
                     if q.get("task") != args.task or q.get("by") != args.by or q.get("enabled") is not True or not fresh(q.get("at"),time.time(),7200):
@@ -629,13 +685,13 @@ def acquire(root, args):
                 row = registry_row(root)
                 dynamic = dynamic_row(row)
                 reap_dead(root)
-                required = args.need.split(",") if args.need else []
                 profile=args.profile or ("light" if set(required)<={"cmake-native"} else "heavy")
                 details=evidence({})
-                approved = re.search(r"\bcaps=([a-zA-Z0-9_,.-]+)", row[4])
-                if not qualification and row[2] != "open": reason="policy"
-                elif not qualification and not set(required) <= set(approved[1].split(",") if approved else []): reason="registry-capability"
-                else: reason=admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details)
+                reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details)
+                stale=reason=="metrics-stale-or-foreign"
+                if stale:
+                    sample_age=age(details["sample"],time.time())
+                    details.update(metricsAgeSeconds=sample_age,metricsRefreshError=refresh_error)
                 for file in queue.glob("*.json"):
                     value = read(file)
                     if value is None: continue
@@ -663,6 +719,7 @@ def acquire(root, args):
                 elif resource == "mini2": resource=SLOT
                 hold = root/"locks"/(resource+".d")
                 if (hold.exists() or (root/"mini2-pending"/resource).exists()) and reason == "open": reason = "held-or-pending"
+                if stale: reason="metrics-stale-or-foreign"
                 decision(root,HOST,args.project,args.task,profile,cost,reason,reason=="open",details)
                 if reason == "open":
                     hold.mkdir(parents=True)
@@ -686,7 +743,11 @@ def acquire(root, args):
                     return
                 if time.monotonic() >= deadline:
                     ticket.unlink(missing_ok=True)
-                    raise ValueError("mini2 admission closed: "+reason)
+                    diagnostic=""
+                    if stale:
+                        seconds=f"{sample_age:.0f}s" if sample_age is not None else "unknown"
+                        diagnostic=f" (sample_age={seconds}, refresh_error={refresh_error or 'no-fresh-sample'})"
+                    raise ValueError("mini2 admission closed: "+reason+diagnostic)
             if os.environ.get("RES_PLACEMENT_REQUEST"):
                 from placement import reconsider
                 reconsider()

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Public policy/quota fixtures and the existing in-memory worker transport only.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

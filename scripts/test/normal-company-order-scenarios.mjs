@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Tonight's company capacity snapshot; fixtures only, no provider or hub calls.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Controlled subprocess contention on synthetic telemetry files only; no hubs, providers or credentials.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
