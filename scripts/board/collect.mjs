@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { isMain } from '../lib/is-main.mjs';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -366,9 +367,11 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const active = (await pending.workers).data;
   pending.notes = fetch('notes', active);
   const routeWorkers = [...active, ...(await pending.notes).data.failed];
-  for (const id of ['routes', ...Object.keys(projects).map((p) => `tasks:${p}`)]) pending[id] = fetch(id, routeWorkers);
+  const { resolve } = readProjectAliases(shared);
+  const projectTabs = Object.fromEntries(Object.keys(projects).map(project => [project, resolve(project)]));
+  for (const id of ['routes', ...new Set(Object.values(projectTabs).map(p => `tasks:${p}`))]) pending[id] = fetch(id, routeWorkers);
   const blocks = Object.fromEntries(await Promise.all(Object.entries(pending).map(async ([id, value]) => [id, await value])));
-  const snapshot = { at, version: 1, ...derive(blocks, now), blocks };
+  const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now), blocks };
   await fs.mkdir(data, { mode: 0o700, recursive: true });
   const history = path.join(data, 'history');
   await fs.mkdir(history, { mode: 0o700, recursive: true });

@@ -1,20 +1,23 @@
 #!/usr/bin/env node
 // Private storage helper for `res device-app`.  The public interface and lease
 // check live in res; keeping JSON I/O here makes updates atomic and testable.
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
 import { logDeviceAppVersion } from './device-app-history.mjs';
-import { deviceAppState, loanWindowInstant } from './device-app-state.mjs';
+import { appProjectView, deviceAppState, loanWindowInstant } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
 if (!root) fail('device-app registry root required');
+const { resolve } = readProjectAliases(root);
+const view = row => appProjectView(row, resolve);
 const { readState, withLock, writeState } = deviceAppState(root, fail);
 const text = (value, label) => {
   if (typeof value !== 'string' || !value || value.length > 240 || /[\n\r\0]/.test(value)) fail(`invalid ${label}`);
   return value;
 };
 const deviceId = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? value : fail('invalid device id');
-const project = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? value : fail('invalid project');
+const project = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? resolve(value) : fail('invalid project');
 const bundle = value => /^[A-Za-z0-9._-]{1,255}$/.test(value ?? '') && value.includes('.') ? value : fail('invalid bundle id');
 function record(state, device, id) {
   const byDevice = state.devices[device];
@@ -25,7 +28,7 @@ function record(state, device, id) {
     || value.urlSchemes.some(scheme => normalizeUrlScheme(scheme) !== scheme || scheme === null))) {
     fail('device-app registry has invalid URL schemes; refusing to use it');
   }
-  return value;
+  return view(value);
 }
 function outputCheck(value, caller, expected) {
   if (!value) { console.log('UNREGISTERED'); process.exitCode = 5; return; }
@@ -41,26 +44,26 @@ if (action === 'check') {
 } else if (action === 'list') {
   const [device] = args;
   if (args.length !== 1) fail('device-app list internal arguments invalid');
-  const entries = readState().devices[deviceId(device)] ?? {};
-  const rows = Object.entries(entries).map(([id, value]) => ({ bundle: bundle(id), ...record(readState(), device, id) }));
+  const state = readState();
+  const rows = Object.keys(state.devices[deviceId(device)] ?? {}).map(id => ({ bundle: bundle(id), ...record(state, device, id) }));
   console.log(JSON.stringify(rows.sort((a, b) => a.bundle.localeCompare(b.bundle))));
 } else if (action === 'check-finish') {
   const [device, id, leaseProject, leaseTask] = args;
   const old = record(readState(), deviceId(device), bundle(id));
   const loan = old?.replacement;
   const current = loan?.phase === 'pending' ? loan : old;
-  if (!loan || !(current.project === leaseProject && current.task === leaseTask
-    || old.reclaim?.project === leaseProject && old.reclaim.task === leaseTask && loan.owner === leaseProject)) {
+  if (!loan || !(current.project === resolve(leaseProject) && current.task === leaseTask
+    || old.reclaim?.project === resolve(leaseProject) && old.reclaim.task === leaseTask && loan.owner === resolve(leaseProject))) {
     fail('replacement does not belong to the lease project/task');
   }
 } else if (action === 'prepare-self') {
   const [deviceValue, idValue, expectedValue, loanValue] = args;
   if (args.length !== 4) fail('device-app preparation arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue);
-  const expected = JSON.parse(expectedValue), loan = JSON.parse(loanValue);
+  const expected = view(JSON.parse(expectedValue)), loan = view(JSON.parse(loanValue));
   withLock(() => {
     const state = readState(), old = record(state, device, id);
-    if (!old || old.replacement || JSON.stringify(old) !== JSON.stringify(expected)
+    if (!old || old.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))
       || old.project !== loan.owner || old.project !== loan.project || old.task !== loan.task) {
       fail('same-project replacement requires the unchanged owner project and task');
     }
@@ -72,13 +75,13 @@ if (action === 'check') {
   const [deviceValue, idValue, expectedValue, name, version] = args;
   if (args.length !== (restoring ? 5 : 3)) fail('device-app pending replacement arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue);
-  const expected = JSON.parse(expectedValue);
+  const expected = view(JSON.parse(expectedValue));
   withLock(() => {
     const state = readState(), old = record(state, device, id);
     const loan = old?.replacement;
     if (loan?.phase !== 'pending' || !loan.approvedCard || !loan.original
       || loan.owner !== old.project || loan.project !== old.project || loan.approvedBy !== old.project
-      || loan.task !== old.task || JSON.stringify(old) !== JSON.stringify(expected)) {
+      || loan.task !== old.task || JSON.stringify(old) !== JSON.stringify(view(expected))) {
       fail('completion requires the unchanged same-project pending replacement');
     }
     if (restoring) {
@@ -90,6 +93,7 @@ if (action === 'check') {
       old.at = Math.floor(Date.now() / 1000);
     }
     delete old.replacement;
+    state.devices[device][id] = old;
     writeState(state);
   });
 } else if (action === 'claim') {
@@ -97,7 +101,7 @@ if (action === 'check') {
   if (args.length < 6 || schemes.length > 16) fail('device-app claim internal arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue), caller = project(projectValue);
   const name = text(nameValue, 'app name'), version = text(versionValue, 'app version'), task = text(taskValue, 'task');
-  const transfer = transferValue && text(transferValue, 'transfer approver');
+  const transfer = transferValue && project(text(transferValue, 'transfer approver'));
   const reason = reasonValue && text(reasonValue, 'transfer reason');
   if ((transfer && !reason) || (!transfer && reason)) fail('transfer needs approver and reason');
   if (windowEnd && (!prepareHash || !Number.isFinite(loanWindowInstant(windowEnd)))) fail('invalid prepared loan window end');
@@ -118,7 +122,7 @@ if (action === 'check') {
         approvedBy: transfer, reason, ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
     } else if (finishValue) {
       const { expected, previousName, reclaiming, approvedCard, sha256, original } = JSON.parse(finishValue);
-      if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(expected)) {
+      if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
         fail('replacement registry changed before readback could be committed');
       }
       const loan = old.replacement;

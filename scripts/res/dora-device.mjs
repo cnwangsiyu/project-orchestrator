@@ -1,3 +1,4 @@
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -723,7 +724,7 @@ async function prepareDoraFixture(profile, root, artifact, suppliedSha, scratch)
   need(entry.kind === 'android-apk' && entry.approved_card === profile.card && entry.identity_id === fixture.identity
     && entry.input?.sha256 === fixture.inputSha256 && entry.expected_certificate?.sha256 === fixture.certSha256
     && entry.output?.application_id === fixture.bundle && entry.output.target_device === profile.kind
-    && entry.output.target_sdk === fixture.targetSdk && entry.output.path === artifact
+    && entry.output.target_sdk === fixture.targetSdk && typeof entry.output.path === 'string' && readProjectAliases(root).samePath(entry.output.path, artifact)
     && receipt.status === 'PASS' && receipt.id === fixture.registration && receipt.identityId === fixture.identity
     && receipt.inputSha256 === fixture.inputSha256 && receipt.outputSha256 === suppliedSha
     && receipt.certSha256 === fixture.certSha256 && receipt.applicationId === fixture.bundle && receipt.targetSdk === fixture.targetSdk,

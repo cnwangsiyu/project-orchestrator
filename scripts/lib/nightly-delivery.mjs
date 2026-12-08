@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 // Named recipients come from the existing ledger/ack, local session and roster union.
 import { appendEvent, readEvents, validOwner } from './worker-events.mjs';
 import { retiredOrchestratorTitle } from './hook-context.mjs';
@@ -8,7 +9,7 @@ export function nightlyRecipients(review, agents = [], roster = '') {
   const rows = [];
   // Session identity can join projects; a shared title alone cannot.
   const matchRow = (name, session, project) => rows.find(r => validOwner(session) && r.aliases.includes(session))
-    ?? rows.find(r => r.aliases.includes(name) && (!project || !r.projects.length || r.projects.includes(project)));
+    ?? rows.find(r => r.aliases.includes(name) && (!project || !r.projects.length || r.projects.some(slug => sameProject(slug, project))));
   for (const a of review?.globalRules?.acknowledgements ?? []) {
     if (retiredOrchestratorTitle(a.orchestrator)) continue;
     const match = matchRow(a.orchestrator, a.session, a.project);
@@ -68,7 +69,7 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
   const groups = new Map(), unresolved = [], droppedActions = [];
   recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
   const resolve = identity => typeof identity === 'string' && identity ? recipients.find(r =>
-    r.owner === identity || r.name === identity || r.project === identity || r.aliases?.includes(identity) || r.projects?.includes(identity)) : undefined;
+    r.owner === identity || r.name === identity || sameProject(r.project, identity) || r.aliases?.includes(identity) || r.projects?.some(slug => sameProject(slug, identity))) : undefined;
   const routing = rulesOwner(recipients);
   const push = (recipient, text, findingId) => {
     if (!recipient || !validOwner(recipient.owner)) { unresolved.push({ recipient: recipient?.name ?? 'unknown routing owner', findingId, text }); return; }
@@ -99,7 +100,7 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
         : (resolve(f.owner) ?? resolve(f.project) ?? routing)?.owner === recipient.owner)) : [];
     const weekly = result.findings.find(f => f.id === 'weekly-full-review');
     const evidence = typeof a.evidence === 'string' ? [a.evidence] : a.evidence;
-    if (weekly && a.project && (a.project === recipient?.project || recipient?.projects?.includes(a.project)) && Array.isArray(evidence) && evidence.length
+    if (weekly && a.project && (sameProject(a.project, recipient?.project) || recipient?.projects?.some(slug => sameProject(slug, a.project))) && Array.isArray(evidence) && evidence.length
       && evidence.every(p => typeof p === 'string' && weekly.evidence.some(e => p === e || p.startsWith(e + '#')))) ownedFindings.push(weekly);
     if (!Array.isArray(a.findingIds) || !a.findingIds.length) { drop('model action requires findingIds'); continue; }
     const rejected = a.findingIds.filter(id => !ownedFindings.some(f => f.id === id));

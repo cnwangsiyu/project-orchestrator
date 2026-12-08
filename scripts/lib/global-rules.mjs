@@ -1,6 +1,6 @@
+import { projectShared, readProjectAliases, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import { fixedWorkerInstructions } from './fixed-worker-notes.mjs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +9,7 @@ import { modelFamily } from './worker-model.mjs';
 import { assertExclusiveNewThread } from './personal-launch-admission.mjs';
 
 export const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-export const rulesShared = () => process.env.RULES_SHARED || path.join(process.env.ORCH_ROOT || path.join(os.homedir(), '.claude/orchestrator'), '_shared');
+export const rulesShared = projectShared;
 export const rulesLog = () => process.env.ROUTE_LOG_FILE || path.join(rulesShared(), 'route-log.jsonl');
 export const parseDigest = (source) => {
   const text = source.trim();
@@ -22,7 +22,7 @@ export const digestFile = () => path.resolve(process.env.RULES_DIGEST || path.jo
 export const loadDigest = () => parseDigest(fs.readFileSync(digestFile(), 'utf8'));
 export const workerInstructions = (digest = loadDigest(), { project, vendor } = {}) => {
   const profiles = JSON.parse(fs.readFileSync(path.join(SKILL_ROOT, 'references/project-risk-profiles.json'), 'utf8'));
-  const profile = profiles[project];
+  const profile = readProjectAliases().setting(profiles, project);
   const core = vendor === 'claude'
     ? digest.coreWorker.split('\n').filter(line => !line.startsWith('- Mid-turn talkback:')).join('\n') : digest.coreWorker;
   const worker = vendor === 'claude' || profile?.workerLanding === 'ff-main'
@@ -35,15 +35,20 @@ export const readRecords = (file) => {
   }); } catch { return []; }
 };
 export const isRouteDecision = (row) => row && (!row.kind || row.kind === 'route') && typeof row.category === 'string';
+const projectNames = (project, name) => {
+  const aliases = readProjectAliases();
+  if (aliases.names(project).length < 2) return [name, project && `${project}-${name}`].filter(Boolean);
+  const bare = aliases.bareTask(project, name);
+  return [name, bare, ...aliases.names(project).filter(Boolean).map(slug => `${slug}-${bare}`)];
+};
 export const nameMatches = (name, row) => typeof name === 'string' && typeof row.name === 'string'
-  && [row.name, row.project && `${row.project}-${row.name}`].filter(Boolean)
-    .some((base) => name === base || name.startsWith(`${base}-`));
+  && projectNames(row.project, row.name).some(base => name === base || name.startsWith(`${base}-`));
 export const findDecision = (records, name, time = Date.now(), project) => records.filter((row) => isRouteDecision(row)
-  && (project===undefined||row.project===project)
+  && (project===undefined||sameProject(row.project, project))
   && Number.isFinite(row.t) && row.t <= time && row.t >= time - 86400000 && nameMatches(name, row))
   .sort((a, b) => b.t - a.t)[0] ?? null;
 export const routedSeat = (decision, name, role='primary') => {
-  const second=role==='second'||[decision?.name,decision?.project&&`${decision.project}-${decision.name}`].filter(Boolean).some(base=>name===`${base}-second`);
+  const second=role==='second'||projectNames(decision?.project, decision?.name).filter(Boolean).some(base=>name===`${base}-second`);
   return second?decision?.second:decision?.pick;
 };
 export const companyAccount = (account, profiles={}) => ['ttadk','trae','cursor'].includes(account)||company(profiles[account]);
@@ -70,7 +75,7 @@ export function compareLaunch(expected, actual, profiles={}) {
 export const auditLaunch = ({ name, project, account, model, effort, vendor = 'codex', sandbox, userOK, role='primary', seat, continuation, time = Date.now(), log = rulesLog() }) => {
   let profiles={};try { profiles=JSON.parse(fs.readFileSync(process.env.CODEX_ACCOUNTS||path.join(rulesShared(),'codex-accounts.json'),'utf8'))??{}; } catch {}
   const decision = findDecision(readRecords(log), name, time, project);
-  const supplied=seat&&seat.name===name&&(project===undefined||seat.project===project)?seat:null;
+  const supplied=seat&&seat.name===name&&(project===undefined||sameProject(seat.project, project))?seat:null;
   const recorded=routedSeat(decision,name,role);
   const expected=recorded?{...recorded,sandbox:recorded.sandbox??supplied?.sandbox,
     company:recorded.company??(decision.company===recorded.account||supplied?.account===recorded.account&&supplied?.company===true)}:supplied;

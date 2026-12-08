@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact } from './lib/task-storage.mjs';
 import { workerFacts } from './lib/task-board.mjs';
@@ -14,7 +15,7 @@ export async function main(argv = process.argv.slice(2)) {
   const projects = opts.project ? [opts.project] : allStatusProjects(facts, queue), pages = [];
   const resources = projects.length ? resourceStatus() : null;
   for (const project of projects) pages.push(await projectStatus(project, { facts, queue,
-    resources: { ...resources, holds: resources.holds.filter(hold => hold.project === project) } }));
+    resources: { ...resources, holds: resources.holds.filter(hold => sameProject(hold.project, project)) } }));
   console.log(opts.json ? JSON.stringify(redact(opts.project ? pages[0] : pages), null, 2) : statusText(pages) || 'No project boards.');
   if (!opts.json) {
     try { console.log('\nFleet (24h):\n' + fleetBoxLines(readFleet()).join('\n')); }

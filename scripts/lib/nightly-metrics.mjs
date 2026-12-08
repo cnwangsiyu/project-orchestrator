@@ -1,3 +1,4 @@
+import { readProjectAliases } from './project-aliases.mjs';
 // Pure calculations over frozen collector output. No CLI, shared writes or model calls.
 import fs from 'node:fs';
 
@@ -79,11 +80,12 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
     if (triggered) findings.push({ ...row, class: id.split('/')[0] });
   };
   const rules = review?.globalRules;
-  const ownerFor = project => rules?.acknowledgements?.find(a => a.project === project)?.session ?? null;
+  const aliases = readProjectAliases();
+  const ownerFor = project => rules?.acknowledgements?.find(a => aliases.same(a.project, project))?.session ?? null;
   const projects = review?.reviews?.window?.byProject;
   if (!projects) add('review-share', null, null, 'review', 'reviews.window.byProject');
   for (const [project, p] of entries(projects)) {
-    const target = p.targetExcluded ? null : p.targetPct ?? config.reviewTargetPct[project] ?? config.reviewTargetPct.default;
+    const target = p.targetExcluded ? null : p.targetPct ?? aliases.setting(config.reviewTargetPct, project) ?? config.reviewTargetPct.default;
     // Compare the exact ratio, not the collector's rounded display percentage.
     add(`review-share/${project}`, p.dispatches > 0 ? p.reviews / p.dispatches * 100 : null, target, 'review', `reviews.window.byProject.${project}`,
       { project, owner: ownerFor(project), comparison: target == null ? 'observe' : 'above', unknownClass: 'review-share' });

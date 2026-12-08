@@ -1,4 +1,5 @@
 // Follower-owned provisional outcomes. No provider calls or private configuration reads.
+import { readProjectAliases, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { rulesLog, readRecords, isRouteDecision } from './global-rules.mjs';
@@ -6,8 +7,8 @@ import { withLock } from './shared-file.mjs';
 import { completionKind } from './worker-completion.mjs';
 import { blockedEnvironmentFinal, environmentOutcome } from './worker-result.mjs';
 
-const bare = (project, name) => name.startsWith(`${project}-`) ? name.slice(project.length + 1) : name;
-const sameTask = (project, name, row) => row.project === project && typeof row.name === 'string'
+const bare = (project, name) => readProjectAliases().bareTask(project, name);
+const sameTask = (project, name, row) => sameProject(row.project, project) && typeof row.name === 'string'
   && bare(project, row.name) === bare(project, name);
 export const reviewSeat = ({ category, role, name }) => ['review', 'review-high', 'adversarial', 'second-opinion'].includes(category)
   || role === 'second' || /-R\d*$/.test(name ?? '');
@@ -27,7 +28,7 @@ export function recordWorkerOutcome({ project, name, category, role, account = '
   if (skip || [4, 7, 8, 9, 10, 130, 143, 129].includes(exit)) return null;
   const records = readRecords(log);
   const routes = records.filter(isRouteDecision);
-  const decision = routes.filter(row => (!project || row.project === project) && typeof row.name === 'string' && (!project ? row.name === name : bare(project, row.name) === bare(project, name))).at(-1);
+  const decision = routes.filter(row => (!project || sameProject(row.project, project)) && typeof row.name === 'string' && (!project ? row.name === name : bare(project, row.name) === bare(project, name))).at(-1);
   project ??= decision?.project; category ??= decision?.category;
   if (typeof project !== 'string' || typeof name !== 'string' || !name || !category) return null;
   // Only proven completions can pass; other terminal/launcher failures provisionally count as infra failures.

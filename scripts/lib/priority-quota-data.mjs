@@ -1,4 +1,5 @@
 // Read only public numeric quota history and worker lifecycle metadata.
+import { readProjectAliases } from './project-aliases.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readEvents, quotaRunningWorkers } from './worker-events.mjs';
 import { readQuotaWarnings } from './worker-quota-warnings.mjs';
@@ -6,7 +7,7 @@ import { median, workMinutes, ETA, RUNNING_QUOTA_RESERVE_MIN } from './eta.mjs';
 
 const MINUTE = 60000, WINDOW = 120 * MINUTE;
 const canonical = model => Object.keys(normalizeTraeDaily({ [String(model ?? '').toLowerCase()]: {} }))[0];
-const taskName = (name, project) => project && name?.startsWith(`${project}-`) ? name.slice(project.length + 1) : name;
+
 const matching = (rows, account, model) => [...new Map(rows.filter(r => r.account === account
   && canonical(r.actualModel ?? r.model) === model && !['queued', 'waiting'].includes(r.status))
   .map(r => [JSON.stringify([r.thread ?? r.runId, r.turn]), r])).values()];
@@ -44,6 +45,7 @@ export function priorityBurn(samples, { now, resetsAt, used, limit }) {
 }
 
 export function readPriorityQuotaData(shared, quotaHistory, now, { rows, warnings, alive, routeRows = [] } = {}) {
+  const aliases = readProjectAliases(shared);
   try { rows ??= readEvents(`${shared}/worker-events.jsonl`); } catch { rows = []; }
   try { warnings ??= readQuotaWarnings(`${shared}/worker-quota-warnings.json`); } catch { warnings = { buckets: {} }; }
   const running = quotaRunningWorkers(rows.filter(r => r.t == null || r.t <= now), alive);
@@ -59,8 +61,8 @@ export function readPriorityQuotaData(shared, quotaHistory, now, { rows, warning
     const start = Number.isFinite(rawStart) && rawStart <= now ? rawStart : now;
     const route = routeRows.findLast(r => r.kind === 'route' && r.t <= start && r.pick?.account === row.account
       && canonical(r.pick.model) === canonical(row.actualModel ?? row.model)
-      && (row.routeId ? r.routeId === row.routeId : r.project === row.project
-        && taskName(r.name, r.project) === taskName(row.name ?? row.task, row.project)));
+      && (row.routeId ? r.routeId === row.routeId : aliases.same(r.project, row.project)
+        && aliases.bareTask(r.project, r.name) === aliases.bareTask(row.project, row.name ?? row.task)));
     const category = row.category ?? route?.category ?? 'implement';
     const tier = row.tier ?? route?.tier ?? (category === 'implement-hard' ? 'hard' : 'normal');
     const effort = row.effort ?? route?.pick?.effort;

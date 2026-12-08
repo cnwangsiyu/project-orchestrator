@@ -1,3 +1,4 @@
+import { canonicalProject } from './project-aliases.mjs';
 import { readEvents, processWorker, workerKey, workerRunStates } from './worker-events.mjs';
 import { readTurnState, reconcileTurnEvents } from './worker-turn.mjs';
 import fs from 'node:fs';
@@ -59,7 +60,7 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
     if (!live) return null;
     const queue = queueStatus(row, profiles);
     const worker = { account: row.account, thread: row.thread, turn: row.turn ?? null, owner: row.owner ?? null, model: row.model ?? null,
-      effort: row.effort ?? null, project: row.project ?? null, task: row.task ?? row.name ?? null,
+      effort: row.effort ?? null, project: canonicalProject(row.project) ?? null, task: row.task ?? row.name ?? null,
       runId: row.runId, followerCommand: row.followerCommand ?? null, pid: row.pid,
       queue, queueStalled: queueStallLabel(queue, now, row),
       name: row.name ?? null, startedAt: starts.get(row.runId) ?? row.t,

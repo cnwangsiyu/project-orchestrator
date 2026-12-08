@@ -1,3 +1,4 @@
+import { readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { rulesShared } from './global-rules.mjs';
@@ -6,6 +7,7 @@ import { retiredOrchestratorTitle } from './hook-context.mjs';
 
 // Public metadata only. Shared hook receipts take precedence; ledger lines remain a migration fallback.
 export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rulesShared()), shared = rulesShared() } = {}) => {
+  const { resolve } = readProjectAliases(shared);
   const file = path.join(shared, 'rules-seen.json');
   let automatic = [];
   try {
@@ -13,7 +15,7 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
     automatic = Object.entries(parseSeen(fs.readFileSync(file, 'utf8')))
       .filter(([id, row]) => validRulesSession(id) && row?.orchestrator === true && !retiredOrchestratorTitle(row.title))
       .map(([session, row]) => ({ session, orchestrator: row.title || session, title: row.title ?? null,
-        project: row.project ?? null, host: row.host ?? null, version: row.version ?? null, at: row.at ?? null,
+        project: resolve(row.project) ?? null, host: row.host ?? null, version: row.version ?? null, at: row.at ?? null,
         current: row.version === version, status: 'KNOWN', source: 'hook', file }));
   } catch {}
   const legacy = [];
@@ -24,7 +26,7 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
     }
     const ledger = path.join(ledgerRoot, entry.name, 'ledger.md');
     let text; try { text = fs.readFileSync(ledger, 'utf8'); } catch {
-      legacy.push({ project: entry.name, orchestrator: entry.name, version: null, current: null, status: 'UNKNOWN', ledger });
+      legacy.push({ project: resolve(entry.name), orchestrator: entry.name, version: null, current: null, status: 'UNKNOWN', ledger });
       continue;
     }
     const plain = text.replaceAll('**', '').replaceAll('`', '');
@@ -33,7 +35,7 @@ export const rulesAcknowledgements = ({ version, ledgerRoot = path.dirname(rules
     const orchestrator = label?.match(/^"([^"]+)"(?:\s|$)/)?.[1] ?? label?.replace(/^"|"$/g, '') ?? entry.name;
     if (retiredOrchestratorTitle(orchestrator)) continue;
     const ack = [...plain.matchAll(/\brules-ack\s*:?[ \t]*(\d{4}-\d{2}-\d{2}\.\d+)\b/g)].at(-1)?.[1] ?? null;
-    legacy.push({ project: entry.name, orchestrator, version: ack, current: ack === version, status: 'KNOWN', ledger });
+    legacy.push({ project: resolve(entry.name), orchestrator, version: ack, current: ack === version, status: 'KNOWN', ledger });
   } } catch { legacy.push({ project: '(ledger root)', orchestrator: '(unknown owner)', version: null,
     current: null, status: 'UNKNOWN', ledger: ledgerRoot }); }
   const used = new Set();

@@ -1,9 +1,11 @@
+import { sameProject } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import { readCardApproval } from '../board/card-approval.mjs';
 import { need } from './dora-common.mjs';
 
 export const leaseIdentity = ['by', 'project', 'task'];
-export const matchesLeaseIdentity = (left, right) => leaseIdentity.every(name => left?.[name] === right[name]);
+export const matchesLeaseIdentity = (left, right, root) => leaseIdentity.every(name => name === 'project'
+  ? sameProject(left?.project, right.project, root) : left?.[name] === right[name]);
 export const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 
 export async function readDoraGrant(board, target, request, readApproval = readCardApproval) {

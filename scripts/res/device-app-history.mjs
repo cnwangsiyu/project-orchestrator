@@ -1,3 +1,4 @@
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -13,13 +14,14 @@ export function logDeviceAppVersion(root, device, bundle, project, version) {
 
 export async function lastDeviceAppVersion(root, device, bundle, owner) {
   const file = path.join(root, 'log.tsv');
-  const prefix = `\t${event}\t${device}\t${owner}\t`;
+  const prefixes = readProjectAliases(root).names(owner).map(project => `\t${event}\t${device}\t${project}\t`);
   const stream = fs.createReadStream(file);
   let latest;
   try {
     for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) {
       const index = line.indexOf('\t');
-      if (index < 0 || !line.startsWith(prefix, index)) continue;
+      const prefix = index >= 0 && prefixes.find(value => line.startsWith(value, index));
+      if (!prefix) continue;
       let entry;
       try { entry = JSON.parse(line.slice(index + prefix.length)); } catch { continue; }
       if (entry?.bundle === bundle && typeof entry.version === 'string' && versionPattern.test(entry.version)) latest = entry.version;

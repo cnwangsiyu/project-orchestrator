@@ -1,3 +1,4 @@
+import { canonicalProject } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { iso, jsonLines, publicId, readText, sharedDir, withLock } from '../lib/task-storage.mjs';
@@ -25,7 +26,7 @@ export function answerBoardCard(id, { choice, note, approved }) {
     if (!choice?.trim()) throw Error('answer needs the user’s choice');
     const asked = card.asked.row;
     if (deviceScoped(asked)) requireDecision(approved);
-    const row = { id, event: 'answered', at: iso(Math.max(now, Date.parse(card.asked.at) + 1)), project: asked.project,
+    const row = { id, event: 'answered', at: iso(Math.max(now, Date.parse(card.asked.at) + 1)), project: canonicalProject(asked.project),
       answer: choice, ...(note && { note }), ...(approved !== undefined && { approved }) };
     fs.appendFileSync(file, (prior.endsWith('\n') ? '' : '\n') + JSON.stringify(row) + '\n', { mode: 0o600 });
     return true;

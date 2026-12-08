@@ -282,7 +282,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, readyFile
         action = body.action;
         need(Object.hasOwn(actionOptions, action) && Array.isArray(body.args), 'invalid Dora iOS action');
         opts = parse(action, body.args, false);
-        need(matchesLeaseIdentity(opts, context), 'Dora iOS lease holder, project or task does not match');
+        need(matchesLeaseIdentity(opts, context, root), 'Dora iOS lease holder, project or task does not match');
       } catch (error) { reply(socket, failure(error)); return; }
       if (busy || stopping) { reply(socket, { status: 'BUSY' }); return; }
       busy = true;

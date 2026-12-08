@@ -1,3 +1,4 @@
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -64,7 +65,7 @@ export function taskDirectory(root, { project, task }, { shared = false,
   const canonicalRoot = fs.realpathSync(root);
   const alternateRoot = path.join(os.homedir(), 'code/.claude-data/orchestrator');
   const dirs = [path.dirname(canonicalRoot), fs.existsSync(alternateRoot) ? fs.realpathSync(alternateRoot) : alternateRoot]
-    .map(parent => path.join(parent, project, 'tasks', task));
+    .map(parent => readProjectAliases(root).existing(project, slug => path.join(parent, slug, 'tasks', task)));
   if (shared || project === 'orchestrator') dirs.push(path.join(canonicalRoot, 'tasks', task));
   const resolved = fs.realpathSync(dir);
   need(dirs.includes(resolved) && path.resolve(dir) === resolved && fs.statSync(resolved).isDirectory(),

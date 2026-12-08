@@ -131,7 +131,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-const projects = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view': 'Lynx', orchestrator: '全局规则' };
+const projectLabels = { 'video-agent': 'VAK', 'vesdk-mainline': 'Webview', 'lynx-view': 'Lynx', orchestrator: '全局规则' };
 const accountLabel = id => id === 'trae' || id === 'ttadk' ? id.toUpperCase() : id === 'cursor' ? 'Cursor' : id === 'claude' ? 'Claude'
   : snapshot?.quota.items.some(q => q.id === id && Object.hasOwn(q, 'resetCards')) ? `个人 ${id}` : id;
 const sources = { workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进', sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史', audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本', devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度' };
@@ -140,7 +140,8 @@ const order = ['开发机 9', '开发机 8', '开发机 1', '主 mini', 'mini2']
 const signatures = new WeakMap();
 const taskNodes = new Map();
 const laneNodes = new Map();
-let selected = 'all', snapshot, unavailable = false, historyTarget = null, historyController = null;
+let projects = projectLabels;
+let selectedTab = 'all', selected = 'all', snapshot, unavailable = false, historyTarget = null, historyController = null;
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const fullClock = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
 const time = (at, formatter = clock) => Number.isFinite(Date.parse(at)) ? formatter.format(new Date(at)) : '—';
@@ -433,6 +434,9 @@ function quotaSample(quota, block) {
   return { text: `${label} · ${time(quota.checkedAt, fullClock)} · ${ago}前`, warn };
 }
 function render() {
+  const tabs = snapshot?.projectTabs ?? {};
+  projects = Object.fromEntries(Object.entries(projectLabels).map(([slug, label]) => [tabs[slug] ?? slug, label]));
+  selected = tabs[selectedTab] ?? selectedTab;
   if (!snapshot) return;
   const { at, tasks, machines, devices, cards, health, sessionHealth = [], recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
   const old = historyTarget == null ? age(at) : 0;
@@ -477,7 +481,7 @@ function render() {
 $('tabs').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-project]');
   if (!button) return;
-  selected = button.dataset.project;
+  selectedTab = button.dataset.project;
   for (const tab of $('tabs').querySelectorAll('button')) tab.setAttribute('aria-pressed', String(tab === button));
   render();
 });

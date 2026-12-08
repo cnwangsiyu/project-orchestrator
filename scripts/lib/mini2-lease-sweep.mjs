@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +35,7 @@ export async function sweepMini2Leases({sessions=[],clock=Date.now,recover=runSw
       const observation = holders[row.slot] = {lease,reason:row.reason,
         ...(before?.lease === lease ? {notifiedDay:before.notifiedDay} : {})};
       if (observation.notifiedDay === day) continue;
-      const owners = [...new Set(sessions.filter(session => session.project === row.project && validRulesSession(session.sessionId))
+      const owners = [...new Set(sessions.filter(session => sameProject(session.project, row.project) && validRulesSession(session.sessionId))
         .map(session => session.sessionId))];
       const owner = owners.length === 1 ? owners[0] : RULES_OWNER;
       try {

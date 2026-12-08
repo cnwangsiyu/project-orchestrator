@@ -4,6 +4,15 @@ import path from 'node:path';
 export const loanWindowInstant = value => typeof value === 'string'
   && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN;
 
+export const appProjectFields = ['project', 'owner', 'approvedBy', 'transferApprovedBy', 'borrower', 'ownerAttestsRelease'];
+export function appProjectView(row, resolve) {
+  if (!row || typeof row !== 'object') return row;
+  const view = { ...row };
+  for (const field of appProjectFields) if (typeof view[field] === 'string') view[field] = resolve(view[field]);
+  for (const field of ['replacement', 'reclaim', 'installProof']) if (view[field]) view[field] = appProjectView(view[field], resolve);
+  return view;
+}
+
 export function deviceAppState(root, fail) {
   const statePath = path.join(path.resolve(root), 'device-apps.json');
   const lockPath = `${statePath}.lock`;

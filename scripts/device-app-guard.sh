@@ -35,6 +35,13 @@ fi
 [ "$actual_version" != - ] || [ "$actual_name" = - ] || { echo 'DEVICE-APP-GUARD REFUSED: absent app must use actual-name/version -' >&2; exit 3; }
 
 res="${DEVICE_APP_RES:-$(cd "$(dirname "$0")" && pwd)/res/res}"
+# The list response uses canonical ownership names, including nested loan data.
+shared=${RES_DIR:-$HOME/.claude/orchestrator/_shared}
+if [ -e "$shared/project-aliases.json" ] || [ -L "$shared/project-aliases.json" ]; then
+  helper="$(dirname "$0")/project-alias.mjs"
+  project=$(node "$helper" resolve "$shared" "$project") || exit 2
+  if [ -n "$reclaim_owner" ]; then reclaim_owner=$(node "$helper" resolve "$shared" "$reclaim_owner") || exit 2; fi
+fi
 check=$("$res" device-app check --device "$device" --bundle "$bundle" --project "$project" --expect-name "$expected" 2>&1) || true
 case "$check" in
   OWNED-BY-YOU)

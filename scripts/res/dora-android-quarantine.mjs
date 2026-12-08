@@ -1,3 +1,4 @@
+import { sameProject } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -73,13 +74,13 @@ export function beginAndroidQuarantine(root, receipt, { generation, project, tas
 export function openAndroidQuarantine(root, dir, context, prior) {
   const marker = androidQuarantine(root), initial = snapshot(marker);
   const row = JSON.parse(initial.text);
-  need(/^[a-f0-9]{32}$/.test(row?.generation ?? '') && row.project === context.project && row.task === context.task
+  need(/^[a-f0-9]{32}$/.test(row?.generation ?? '') && sameProject(row.project, context.project, root) && row.task === context.task
     && prior === path.join(dir, `dora-${row.generation}-receipt.json`) && row.receipt === prior,
   'Dora Android reconciliation requires the exact quarantined task and prior receipt path');
   need(row.journalVersion === undefined || row.journalVersion === 1, 'Dora Android quarantine version is not supported');
   const source = row.journalVersion === 1 ? journalFor(prior) : prior;
   const evidence = snapshot(source), record = JSON.parse(evidence.text);
-  need(record?.kind === 'dora-android' && record.project === row.project && record.task === row.task
+  need(record?.kind === 'dora-android' && sameProject(record.project, row.project, root) && record.task === row.task
     && record.generation === row.generation && (row.journalVersion === 1 || record.leaseVerified === true)
     && Array.isArray(record.packages) && record.packages.length <= limit
     && record.packages.every(app => bundlePattern.test(app?.bundle ?? '') && app.bundle.length <= 255 && shaPattern.test(app.sha256 ?? ''))

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
 // Linux work runs under a public res hold; this process never takes a mini lane.
 import fs from 'node:fs';
@@ -3088,7 +3089,7 @@ async function shard(opts) {
         } else {
           let affinities = {}; try { affinities = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'devbox-affinity.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
           let affinity = affinities[opts.affinity];
-          if (affinity?.project !== opts.project || affinity?.repository !== opts.snapshot.storeKey || affinity?.refFamily !== opts.refFamily) affinity = undefined;
+          if (!sameProject(affinity?.project, opts.project) || affinity?.repository !== opts.snapshot.storeKey || affinity?.refFamily !== opts.refFamily) affinity = undefined;
           if (affinity) {
             const candidate = possible.find(item => item.slot === affinity.slot && item.host === affinity.host);
             if (candidate) {
@@ -3155,7 +3156,7 @@ async function shard(opts) {
           if (opts.diskCostsSupported) for (const [host, candidate] of new Map(possible.map(item => [item.host, item]))) {
             const root = await hostRoot(candidate, state, { deadline: opts.deadline });
             const present = treeInventory[host]
-              ? treeInventory[host].filter(item => item.project === opts.project && item.store === opts.snapshot.storeKey).map(item => item.slot)
+              ? treeInventory[host].filter(item => sameProject(item.project, opts.project) && item.store === opts.snapshot.storeKey).map(item => item.slot)
               : JSON.parse(checked(await ssh(candidate, 'workspaces', { root, project: opts.project, key: opts.snapshot.storeKey,
                 slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'workspace disk inventory'));
             for (const slot of present) if (possible.some(item => item.host === host && item.slot === slot)) diskCosts[slot] = 0;
@@ -4335,7 +4336,7 @@ async function main(args) {
     if (opts.unitSerialReason) opts.workers = undefined;
     const coordinateWorkers = opts.workers && opts.shards === 1;
     if (coordinateWorkers) batchBy = `${opts.task}-batch-${runId}`;
-    opts.validateVakInstall = opts.project === 'video-agent' && opts.snapshot.files.includes('scripts/verify-devbox-remote.mjs');
+    opts.validateVakInstall = sameProject(opts.project, 'video-agent') && opts.snapshot.files.includes('scripts/verify-devbox-remote.mjs');
     delete opts.snapshot.files;
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
     if (opts.units && !opts.workers && !opts.unitSerialReason)

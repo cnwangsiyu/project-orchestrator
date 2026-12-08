@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import { findDecision, isRouteDecision, nameMatches, routedSeat, compareLaunch } from './global-rules.mjs';
 import { rulesAcknowledgements } from './rules-acknowledgements.mjs';
 
@@ -14,7 +15,7 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   const personalQuotaWithoutOK = [], traeGPTOnSecurity = [];
   for (const launch of launches) {
     const route = Number.isFinite(launch.routeAt)
-      ? records.find((row) => isRouteDecision(row) && row.t === launch.routeAt && nameMatches(launch.name, row)&&(!launch.project||row.project===launch.project))
+      ? records.find((row) => isRouteDecision(row) && row.t === launch.routeAt && nameMatches(launch.name, row)&&(!launch.project||sameProject(row.project,launch.project)))
       : findDecision(records, launch.name, launch.t,launch.project??undefined);
     const mismatch=compareLaunch(launch.routed??routedSeat(route,launch.name,launch.role),launch,profiles);
     if(mismatch&&!launchMismatches.some(r=>r.auditId?r.auditId===launch.auditId:r.t===launch.t&&r.name===launch.name))
@@ -33,7 +34,7 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   const acknowledgements = rulesAcknowledgements({ version, ledgerRoot, shared });
   const byOrchestrator = {};
   const add = (row, violation) => {
-    const owner = row.attributedOwner ?? row.orchestrator ?? acknowledgements.find((ack) => ack.project === row.project
+    const owner = row.attributedOwner ?? row.orchestrator ?? acknowledgements.find((ack) => sameProject(ack.project, row.project)
       || (!row.project && typeof row.name === 'string' && row.name.startsWith(`${ack.project}-`)))?.orchestrator
       ?? row.project ?? '(unknown owner)';
     (byOrchestrator[owner] ??= []).push({ violation, name: row.name ?? null, account: row.account ?? null, model: row.model ?? null });

@@ -194,3 +194,19 @@ existing worker threads, and moves outstanding user decisions into the queue. Re
 current-status sections from the ledger, retaining historical decisions and resource maps.
 Use `status`/`user-queue list` thereafter. Do not auto-import old prose or duplicate cards:
 the owners reconcile each outstanding decision once.
+
+### Project slug changes
+
+The rules owner can preview a rename with `node scripts/project-rename.mjs --from OLD --to NEW --dry-run`.
+Deploy alias-aware readers first. `--apply --allow-running` publishes the alias only, even if the
+last worker just ended. Both names refer to the same identity, and the old directories remain in
+place. Do not start writing through a new slug with older, non-alias-aware tools still active.
+
+For the full `--apply`, pause project dispatch and state writers, including any manual updates
+to shared cards or the signing registry, and verify no old or new project worker is live or
+unresolved. The tool locks shared state, backs up changed files, moves each distinct project root,
+and leaves an old-path link. It changes typed project keys and supported project paths, not free
+text or approval fingerprints. Leave the links and alias in place for historical paths and
+worker launch receipts. The owning session updates its own `ORCHESTRATOR_PROJECT` separately.
+Re-run the same apply after an interruption; `--rollback` uses the journal and backups and
+refuses to overwrite files changed since migration. Rollback of the move retains the alias.

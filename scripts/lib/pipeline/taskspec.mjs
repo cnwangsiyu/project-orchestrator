@@ -213,11 +213,13 @@ export function createTaskSpec(input) {
   if (f['previous-attempt'] && !attempts.length && !task.transportFailures.length) task.floor.previousAttemptIds = unique([...task.floor.previousAttemptIds, f['previous-attempt']]);
   if (!['primary', 'second', 'followup', 'finisher'].includes(task.role)) fail('INVALID_ROLE', 'Unknown task role.');
   // Derive from constraints, never accept a caller-supplied hash as authority.
-  const { requestId: ignored, previousAttempts: prior, approvalRefs: refs, warnings, ...constraints } = task;
-  constraints.flags = scopedFlags(constraints.flags);
-  task.constraintHash = fingerprint(constraints);
+  task.constraintHash = taskConstraintHash(task);
   return freeze(task);
 }
+export function taskConstraintHash({ requestId, previousAttempts, approvalRefs, warnings, constraintHash, ...constraints }) {
+  return fingerprint({ ...constraints, flags: scopedFlags(constraints.flags) });
+}
+
 export function deriveReview(task, { role = 'second', authorAttemptId = null, artifactRevision = task.artifactRevision } = {}) {
   const flags = { ...task.flags, 'read-only': true };
   for (const k of ['writes', 'signing', 'runs-tests', 'author', 'against', 'apps', 'origins', 'failures', 'previous-attempt', 'actual', 'auto-reroute-depth', 'failure-kind', 'no-browser-preflight']) delete flags[k];

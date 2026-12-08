@@ -1,3 +1,4 @@
+import { readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import { checkedMaskPath, worktreeFor } from './masking-scope.mjs';
 import path from 'node:path';
@@ -21,7 +22,7 @@ function git(repo, args, input, env = gitEnv()) {
 export function loadProfile(name) {
   if (!/^[a-z][a-z0-9-]*$/.test(name)) throw Error('invalid profile name');
   let profile;
-  try { profile = JSON.parse(fs.readFileSync(path.join(profilesDir, name + '.json'), 'utf8')); }
+  try { profile = JSON.parse(fs.readFileSync(readProjectAliases().existing(name, slug => path.join(profilesDir, slug + '.json')), 'utf8')); }
   catch { throw Error('unknown exporter profile'); }
   if (profile.name !== name) throw Error('profile identity mismatch');
   return validateProfile(profile);

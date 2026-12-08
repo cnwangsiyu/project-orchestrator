@@ -1,5 +1,6 @@
 // Effectful acquisition boundary: refresh account status through authenticated
 // read-only interfaces, then pass immutable observations to the pure pipeline.
+import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import { activeModelCooldowns, MODEL_NOT_FOUND } from './model-availability.mjs';
@@ -195,7 +196,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const outcomes=dedupeOutcomes(rows.filter(r=>r.kind==='outcome'&&r.t<=now))
     .filter(r=>!r.reviewRun && r.role !== 'second' && !['review','review-high','adversarial','second-opinion'].includes(r.category));
   const projectProfiles = read(path.join(root,'references/project-risk-profiles.json'),{});
-  const projectConfig = projectProfiles[parsed.project] ?? {};
+  const aliases = readProjectAliases(shared);
+  const projectConfig = aliases.setting(projectProfiles, parsed.project) ?? {};
   const cachedAt = data.checkedAt ?? (env.ROUTE_SNAPSHOT_FILE ? read(env.ROUTE_SNAPSHOT_FILE)?.decisionAt : undefined);
   const cacheAgeMs = nonnegative(cachedAt) && cachedAt <= now ? now - cachedAt : null;
   const flags = parsed.flags, id = flags.name ?? parsed.taskId, role = parsed.role;
@@ -204,10 +206,12 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const injectedSnapshot=env.ROUTE_SNAPSHOT_FILE ? read(env.ROUTE_SNAPSHOT_FILE) : null;
   const retryHistory = parsed.failures > 0;
   const ownedDir = flags['task-dir'] ?? (flags.name && flags.project && !['.','..'].includes(flags.project) && /^[\w.-]+$/.test(flags.project)
-    ? path.join(shared,'..',flags.project,'tasks',id) : null);
+    ? aliases.existing(flags.project, project => path.join(shared, '..', project, 'tasks', id)) : null);
   const metadata = file => { try { return fs.lstatSync(file).isSymbolicLink() ? null : read(file); } catch { return null; } };
-  const sameTask = r => object(r) && r.project === parsed.project && r.category === parsed.category
-    && (r.taskId ?? r.name) === id && (r.role ?? 'primary') === role;
+  const sameId = (project, name) => name === id || aliases.names(parsed.project).length > 1
+    && aliases.bareTask(project, name) === aliases.bareTask(parsed.project, id);
+  const sameTask = r => object(r) && aliases.same(r.project, parsed.project) && r.category === parsed.category
+    && sameId(r.project, r.taskId ?? r.name) && (r.role ?? 'primary') === role;
   const terminalByTurn = new Map();
   const terminalId = r => JSON.stringify([r.thread,r.turn]);
   for (const row of rows.filter(r => r.kind === 'outcome' && sameTask(r) && r.t <= now && r.thread && r.turn)) {
@@ -220,8 +224,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const turnOutcome = r => terminalByTurn.get(terminalId(r));
   // Terminal receipts outlive the automatic follower. Ordinary retries must
   // reconcile the same accepted turn, even when task-owned metadata is older.
-  const scopedReceipt = r => object(r) && r.project === parsed.project
-    && (r.taskId ?? r.name) === id && (r.role ?? 'primary') === role
+  const scopedReceipt = r => object(r) && aliases.same(r.project, parsed.project)
+    && sameId(r.project, r.taskId ?? r.name) && (r.role ?? 'primary') === role
     && (!r.category || r.category === parsed.category) && r.t <= now;
   const noWorkCancellation = result => ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(result);
   const terminalReceipts = [];

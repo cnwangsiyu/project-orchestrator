@@ -1,3 +1,4 @@
+import { canonicalProject, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -35,7 +36,7 @@ const waitTask = (board, item, now) => {
 };
 const resumeTask = (board, item, items, now) => {
   const task = board.tasks.find(row => row.id === item.task);
-  if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && row.project === item.project && row.task === item.task && queueOpen(row))) return;
+  if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && sameProject(row.project, item.project) && row.task === item.task && queueOpen(row))) return;
   if (task.blocker?.trim() === 'user') task.blocker = '';
   delete task.userWaitSince;
   const workers = task.auto.workers.filter(worker => worker.state !== 'rerouted');
@@ -56,6 +57,7 @@ export const addQuestion = ({ project, question, options, recommended, default: 
   const item = { schemaVersion: 1, event: 'add', id: randomUUID(), t: iso(now), project, question, options,
     recommended: recommended ?? null, default: defaultAction, deadline, task: task ?? null, raisedBy: raisedBy ?? null };
   return withLock(queueFile(), () => {
+    project = canonicalProject(project);
     if (task && !readBoard(project).tasks.some(row => row.id === task)) setTask(project, task, {}, now);
     // Persist the question first so a failed board transition cannot lose a user decision.
     appendLogLocked(queueFile(), [item]);
@@ -103,7 +105,7 @@ export const deliverAnswers = async ({ owner, project, projectOfOwner, print, no
   // Idle hooks do not create queue directories/locks.
   const snapshot = foldQueue(jsonLines(await asyncText(file)));
   if (!project && snapshot.some(item => item.status === 'answered' && queueOpen(item) && !item.raisedBy)) project = projectOfOwner?.();
-  const matches = item => item.status === 'answered' && queueOpen(item) && (item.raisedBy ? item.raisedBy === owner : item.project === project);
+  const matches = item => item.status === 'answered' && queueOpen(item) && (item.raisedBy ? item.raisedBy === owner : sameProject(item.project, project));
   if (!snapshot.some(matches)) return [];
   const release = await tryAsyncLock(file); if (!release) return [];
   const delivered = [], boards = new Map(), releases = [];

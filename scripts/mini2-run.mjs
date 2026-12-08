@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
 // Cable-only Darwin execution. Remote work never acquires a main-mini lane.
 import fs from 'node:fs';
@@ -256,7 +257,7 @@ export async function main(argv) {
     await refresh();
     if (opts.parentLease) {
       const held = JSON.parse(await ctl(['holder', opts.parentLease]));
-      if (held.pid !== process.ppid || held.by !== opts.by || held.project !== opts.project ||
+      if (held.pid !== process.ppid || held.by !== opts.by || !sameProject(held.project, opts.project, shared()) ||
           held.task !== opts.task || held.dispatch !== 'unbound' || held.slot !== opts.parentLease ||
           held.weights[2] !== +opts.diskGiB) throw Error('placed lease ownership or cost mismatch');
       lease = held;

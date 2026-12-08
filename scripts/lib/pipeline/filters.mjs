@@ -1,3 +1,5 @@
+import { readProjectAliases } from '../project-aliases.mjs';
+import { taskConstraintHash } from './taskspec.mjs';
 import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
 import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from '../cursor-lane.mjs';
@@ -24,10 +26,33 @@ export function approvalScope(t, c, action) {
   return { taskId: t.taskId, constraintHash: t.constraintHash, roles: [t.role], action, accounts: [c.accountId], models: [c.modelId],
     efforts: [c.effort], artifactHash: t.artifactRevision, origins: t.allowedOrigins, apps: t.allowedApps, allowPersonalWithCompany: false };
 }
+export function approvalIdentityMatches(t, record, scope, aliases) {
+  if (scope.taskId === t.taskId && scope.constraintHash === t.constraintHash) return true;
+  const approved = record.routeFlags;
+  if (!approved?.project) return false;
+  aliases ??= readProjectAliases();
+  if (!aliases.same(approved.project, t.project) || aliases.names(t.project).length < 2) return false;
+  // Reconstruct the original spelling of only the known identity fields, then
+  // require the exact historical hash. All other constraints and pins stay bound.
+  const candidate = { ...t, flags: { ...t.flags }, project: approved.project };
+  if (Object.hasOwn(t.flags, 'project')) candidate.flags.project = approved.project;
+  const bare = name => aliases.bareTask(t.project, name);
+  if (scope.taskId !== t.taskId && (scope.taskId !== approved.name || bare(scope.taskId) !== bare(t.taskId))) return false;
+  candidate.taskId = scope.taskId;
+  if (typeof approved.name === 'string' && bare(approved.name) === bare(t.flags.name)) candidate.flags.name = approved.name;
+  for (const [field, property] of [['cwd', 'cwd'], ['task-dir', 'taskDir'], ['trusted-cwd', null]]) {
+    if (typeof approved[field] === 'string' && aliases.samePath(approved[field], t.flags[field])) {
+      candidate.flags[field] = approved[field];
+      if (property && aliases.samePath(approved[field], t[property])) candidate[property] = approved[field];
+    }
+  }
+  return taskConstraintHash(candidate) === scope.constraintHash;
+}
+
 export function matchingApproval(t, s, c, action, bypass = false) {
   if (action === 'personal-quota' && (['image-gen','claude-tools'].includes(t.category))) return true;
   return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && (action !== 'reset-redemption' || !a.consumed && resetApprovalRef(a.id) && resetApprovalRef(a.userDecisionRef))
-    && a.grantedAt <= s.decisionAt && s.decisionAt < a.expiresAt && a.scopes.some((p) => p.taskId === t.taskId && p.constraintHash === t.constraintHash
+    && a.grantedAt <= s.decisionAt && s.decisionAt < a.expiresAt && a.scopes.some((p) => approvalIdentityMatches(t, a, p)
       && p.roles.includes(t.role) && p.action === action && p.accounts.includes(c.accountId)
       && (action !== 'reset-redemption' || p.cardId === known(candidateParts(s,c).account.budget)?.redemption?.cardId)
       && p.models.some(id => matchesModel(id, c.modelId) || action === 'astra' && isAstra(id) && isAstra(c.modelId))

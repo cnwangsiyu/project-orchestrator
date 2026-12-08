@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import { readLeases } from './resource-data.mjs';
 import { rulesShared } from './global-rules.mjs';
@@ -34,7 +35,7 @@ export function completionLeases({ by, account, thread, pid, project, task, name
   const leases = readLeases(shared);
   const holders = [by, thread && `codex:${thread}`, thread && `${account}:${thread}`].filter(Boolean);
   return { ...leases, held: leases.held.filter(hold => holders.includes(hold.holder)
-    || pid && hold.pid === pid || project && hold.project === project && [task, name].filter(Boolean).includes(hold.task)) };
+    || pid && hold.pid === pid || project && sameProject(hold.project, project, shared) && [task, name].filter(Boolean).includes(hold.task)) };
 }
 export function classifyCompletion({ turn, evidence, live = false, completedEvent = true, unconfirmed = false, leases = [],
   requiredMarker = null, final = '' }) {

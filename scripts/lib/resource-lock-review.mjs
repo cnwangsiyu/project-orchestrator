@@ -1,9 +1,10 @@
+import { sameProject } from './project-aliases.mjs';
 import { isHeavyId, RES_CONTRACT_VERSION, heavyCheckLanes, heavyCheckLimit, laneAdmission } from './resource-locks.mjs';
 import { GIB } from './resource-data.mjs';
 
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 const who = (v) => v?.project ? `${v.project}/${v.task ?? '(project only)'}` : '(unknown)';
-const sameHolder = (a, b) => !!a.holder && a.holder === b.holder && (!a.project || !b.project || a.project === b.project) && (!a.task || !b.task || a.task === b.task);
+const sameHolder = (a, b) => !!a.holder && a.holder === b.holder && (!a.project || !b.project || sameProject(a.project, b.project)) && (!a.task || !b.task || a.task === b.task);
 const minutes = (n) => finite(n) ? +(n / 60000).toFixed(2) : null;
 const observedLimits = (gate, fallback) => gate?.thresholds
   ? { empty: gate.thresholds.LOAD_LIMIT, one: gate.thresholds.LOAD_LIMIT_WITH_LANES } : fallback;

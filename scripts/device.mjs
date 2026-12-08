@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readProjectAliases } from './lib/project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,12 +23,13 @@ import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { observabilityActions, observabilityOptions } from './lib/device-observe.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion } from './res/device-app-history.mjs';
-import { deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
+import { appProjectView, deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
 import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
 const root = path.resolve(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
+const projectView = () => readProjectAliases(root);
 const namePattern = /^[A-Za-z0-9._-]{1,120}$/;
 const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const provenancePattern = /^[a-f0-9]{64}$/;
@@ -130,13 +132,13 @@ function runLocal(exe, args, { forwardStderr, ...config } = {}) {
 
 function leaseReader(id, context, profile) {
   if (!['main-mini', 'mini2'].includes(profile.host) || profile.policy === 'never') fail('DEVICE_FORBIDDEN', `${id} is forbidden`);
-  if (profile.forbiddenProjects?.includes(context.project)) fail('DEVICE_FORBIDDEN', `${id} is unavailable to this project`);
+  if (profile.forbiddenProjects?.some(project => projectView().same(project, context.project))) fail('DEVICE_FORBIDDEN', `${id} is unavailable to this project`);
   let generation;
   return () => {
     let observed;
     try { observed = JSON.parse(runLocal(res, ['device-lease', id, context.by])); }
     catch (error) { fail('LEASE_REQUIRED', error.message.replace(/^res: /, '')); }
-    if (observed.project !== context.project || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
+    if (!projectView().same(observed.project, context.project) || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
     if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
     const relative = observed.until?.match(/^\+(\d+)([mh])$/);
     const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
@@ -145,7 +147,7 @@ function leaseReader(id, context, profile) {
     const hold = fs.lstatSync(path.join(root, 'locks', id + '.d'), { bigint: true, throwIfNoEntry: false });
     if (!hold?.isDirectory()) fail('LEASE_CHANGED', 'device hold disappeared during lease readback');
     const current = JSON.stringify([id, observed.target, observed.pid, observed.start, observed.policy,
-      context.by, context.project, context.task, String(hold.ino), String(hold.birthtimeNs)]);
+      context.by, observed.project, context.task, String(hold.ino), String(hold.birthtimeNs)]);
     if (generation && generation !== current) fail('LEASE_CHANGED', 'lease generation changed during device operation');
     generation = current;
     return { ...observed, generation: createHash('sha256').update(current).digest('hex'), radioLeaseInstance: radioLeaseInstance(hold),
@@ -640,11 +642,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       try {
         return withLock(() => {
           checkLease();
-          const state = readState(), current = state.devices[id]?.[bundle];
+          const state = readState(), current = appProjectView(state.devices[id]?.[bundle], projectView().resolve);
           if (!current || JSON.stringify(current) !== JSON.stringify(expected)) {
             fail('TRANSFER_REQUIRED', 'device-app registry changed before update');
           }
           update(current);
+          state.devices[id][bundle] = current;
           writeState(state);
         });
       } catch (error) {
@@ -767,7 +770,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const accountHost = profile.accountBundleNames?.includes(bundle)
-      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && context.project === 'video-agent' && name === 'VideoAgent');
+      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(context.project, 'video-agent') && name === 'VideoAgent');
     const separatelyProtected = profile.protectedApps.includes(bundle)
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
@@ -1468,7 +1471,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const evidence = readJson(file);
     const at = Date.parse(evidence.observedAt);
     const age = Date.now() - at;
-    if (evidence.device !== id || evidence.task !== context.task || evidence.project !== context.project
+    if (evidence.device !== id || evidence.task !== context.task || !projectView().same(evidence.project, context.project)
       || evidence.leaseStart !== lease.start || (evidence.leaseGeneration && evidence.leaseGeneration !== lease.generation)
       || at < lease.startedAtMs || !(age >= 0 && age <= 60_000)
       || !['approved-wda', 'test-app'].includes(evidence.source) || !evidence.fields) {
@@ -1507,7 +1510,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (opts.restore) {
       const baseline = readJson(opts.restore);
       if (baseline.device !== id || baseline.leaseStart !== lease.start || baseline.leaseGeneration !== lease.generation
-        || baseline.project !== context.project || baseline.task !== context.task || !baseline.fields) {
+        || !projectView().same(baseline.project, context.project) || baseline.task !== context.task || !baseline.fields) {
         fail('BASELINE_UNVERIFIED', 'snapshot must belong to the current device lease generation');
       }
       target = Object.fromEntries(fields.filter(field => field !== 'screen'
@@ -2403,7 +2406,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (opts['since-receipt']) {
           const run = readJson(opts['since-receipt']);
           const elapsed = Number(since) - Number(run.since);
-          if (run.device !== id || run.bundle !== opts.bundle || run.project !== context.project
+          if (run.device !== id || run.bundle !== opts.bundle || !projectView().same(run.project, context.project)
             || run.task !== context.task || run.leaseStart !== lease.start || run.card !== opts['approved-card']
             || run.installedVersion !== app.version || !Array.isArray(run.pids) || !run.pids.includes(pid)
             || !androidClockPattern.test(run.since ?? '') || !(elapsed >= 0 && elapsed <= 600)) {
@@ -2433,7 +2436,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!opts['state-receipt']) fail('USAGE', 'hand-back requires --state-receipt from safe-state');
       const state = readJson(opts['state-receipt']);
       const age = Date.now() - Date.parse(state.observedAt);
-      if (state.device !== id || state.host !== profile.host || state.project !== context.project
+      if (state.device !== id || state.host !== profile.host || !projectView().same(state.project, context.project)
         || state.task !== context.task || state.leaseStart !== lease.start || state.leaseGeneration !== lease.generation
         || !(age >= 0 && age <= 120_000)) {
         fail('BASELINE_UNVERIFIED', 'hand-back needs a fresh safe-state receipt from this lease');
@@ -2549,7 +2552,11 @@ async function main() {
   if (![by, project, task].every(value => namePattern.test(value ?? ''))) fail('USAGE', 'valid --by, --project and --task are required');
   if (!Object.hasOwn(profiles, id)) fail('UNKNOWN_DEVICE', 'no profile for that registered resource');
   const profile = profiles[id];
-  const context = { by, project, task };
+  const { resolve } = projectView();
+  for (const field of ['replace-approved-by', 'reclaim-for', 'restore-for', 'owner-attests-release']) {
+    if (opts[field] !== undefined) opts[field] = resolve(opts[field]);
+  }
+  const context = { by, project: resolve(project), task };
   const host = os.hostname();
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
   const checkLease = leaseReader(id, context, profile);

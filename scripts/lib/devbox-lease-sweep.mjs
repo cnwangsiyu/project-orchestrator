@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,7 +18,7 @@ const identity = ({ slot }, { by, host, pid, start }) =>
   createHash('sha256').update(JSON.stringify([slot, by, host, pid, start])).digest('hex');
 
 function projectOwner(sessions, project) {
-  const matches = new Set(sessions.filter(row => row.project === project && validRulesSession(row.sessionId))
+  const matches = new Set(sessions.filter(row => sameProject(row.project, project) && validRulesSession(row.sessionId))
     .map(row => row.sessionId));
   return matches.size === 1 ? [...matches][0] : RULES_OWNER;
 }

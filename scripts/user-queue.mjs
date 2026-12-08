@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact, oneLine } from './lib/task-storage.mjs';
 import { addQuestion, updateQuestion, readQueue, queueOpen } from './lib/user-queue.mjs';
@@ -26,7 +27,7 @@ export function main(argv = process.argv.slice(2)) {
   }
   if (cmd === 'list') {
     if (id || opts.open && opts.all) throw Error('list takes --open or --all, not both');
-    const items = readQueue().filter(item => (!opts.project || item.project === opts.project) && (opts.all || queueOpen(item)));
+    const items = readQueue().filter(item => (!opts.project || sameProject(item.project, opts.project)) && (opts.all || queueOpen(item)));
     if (opts.json) console.log(JSON.stringify(redact(items), null, 2));
     else for (const item of items) console.log(`${item.id}\t${item.project}${item.task ? `/${item.task}` : ''}\t${item.status}${item.cardedAt ? ' carded' : ''}\t${oneLine(item.question, 300)}\tdeadline=${item.deadline}`);
     return;

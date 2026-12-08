@@ -1,3 +1,4 @@
+import { readProjectAliases } from './project-aliases.mjs';
 // Shared telemetry contract. Read only ledgers, explicit task metadata and route outcomes.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -158,11 +159,12 @@ export async function readJsonl(files, since = -Infinity, end = Infinity) {
   return { rows, errors };
 }
 export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], routeFile = path.join(SHARED, 'route-log.jsonl') } = {}) {
+  const aliases = readProjectAliases();
   const tasks = new Map(), projects = [], mappings = [], errors = [], seen = new Set();
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
-    for (const project of fs.readdirSync(root).filter((p) => p !== '_shared' && safeId(p))) {
-      const dir = path.join(root, project), ledger = path.join(dir, 'ledger.md');
+    for (const project of new Set(fs.readdirSync(root).filter(p => p !== '_shared' && safeId(p)).map(aliases.resolve))) {
+      const dir = aliases.existing(project, slug => path.join(root, slug)), ledger = path.join(dir, 'ledger.md');
       if (!fs.existsSync(ledger)) continue;
       const real = fs.realpathSync(ledger); if (seen.has(real)) continue; seen.add(real);
       try {
@@ -234,8 +236,12 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
     const read = await readJsonl([routeFile]); errors.push(...read.errors);
     const latest = new Map();
     for (const r of read.rows) if ((!r.kind || ['route', 'outcome'].includes(r.kind)) && safeId(r.project) && safeId(r.name)) {
-      const candidates = [...tasks.values()].filter((t) => t.project === r.project && (r.name === t.task || r.name.startsWith(`${t.project}-${t.task}`) && /^(?:-|$)/.test(r.name.slice(t.project.length + t.task.length + 1))));
-      if (candidates.length === 1) { const key = `${r.project}/${candidates[0].task}`; if (!latest.has(key) || r.t >= latest.get(key).t) latest.set(key, r); }
+      const project = aliases.resolve(r.project);
+      const candidates = [...tasks.values()].filter(t => t.project === project && (r.name === t.task || aliases.names(project).some(slug => {
+        const prefix = `${slug}-${t.task}`;
+        return r.name === prefix || r.name.startsWith(`${prefix}-`);
+      })));
+      if (candidates.length === 1) { const key = `${project}/${candidates[0].task}`; if (!latest.has(key) || r.t >= latest.get(key).t) latest.set(key, r); }
     }
     for (const [key, r] of latest) {
       const t = tasks.get(key); t.route = { t: r.t, terminal: r.kind === 'outcome' && ['pass', 'rework'].includes(r.result) };

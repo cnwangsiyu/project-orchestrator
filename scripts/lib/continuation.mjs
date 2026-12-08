@@ -1,3 +1,4 @@
+import { projectMutationGate, readProjectAliases } from './project-aliases.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -14,7 +15,7 @@ export const CONTINUATION_POLL_MS = 25 * 60_000;
 const terminal = new Set(['done', 'cancelled']);
 const publicId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 const signature = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const stateFile = (project, shared = sharedDir()) => path.join(shared, 'board', 'continuation', `${project}.json`);
+const stateFile = (project, shared = sharedDir()) => readProjectAliases(shared).existing(project, slug => path.join(shared, 'board', 'continuation', `${slug}.json`));
 
 export function typedBlocker(value) {
   const text = value?.trim() ?? '';
@@ -29,7 +30,7 @@ export function typedBlocker(value) {
 
 // Both logs are append-only. A native card can refer to the queue item by queueId or its id.
 // The two log records of a single send count once when associated within the same minute.
-function cardEvidence(cardStates, queueRows, now, board) {
+function cardEvidence(cardStates, queueRows, now, board, sameProject) {
   const sent = [], queueTasks = new Map();
   for (const row of queueRows) {
     if (row.event === 'add') queueTasks.set(row.id, row);
@@ -44,11 +45,11 @@ function cardEvidence(cardStates, queueRows, now, board) {
   for (const row of cardSends(cardStates)) {
     const id = row.queueId ?? row.id, item = queueTasks.get(id);
     const project = row.project ?? item?.project;
-    const task = row.task ?? item?.task ?? (project === board.project ? titles.get(row.title) : null);
+    const task = row.task ?? item?.task ?? (sameProject(project, board.project) ? titles.get(row.title) : null);
     native.push({ id, project, task, at: timeOf(row.at), resolution: row.resolution, source: 'native' });
   }
   for (const card of native) {
-    const twin = sent.findIndex(row => row.source === 'queue' && row.id === card.id && row.project === card.project &&
+    const twin = sent.findIndex(row => row.source === 'queue' && row.id === card.id && sameProject(row.project, card.project) &&
       row.task === card.task && Math.floor(row.at / 60_000) === Math.floor(card.at / 60_000));
     if (twin !== -1) sent.splice(twin, 1);
     sent.push(card);
@@ -74,7 +75,7 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now) } = {}) {
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readProjectAliases() } = {}) {
   const tasks = new Map(board.tasks.map(task => [task.id, task]));
   const history = new Map(archive.map(row => [row.task?.id, row]));
   const done = id => {
@@ -83,8 +84,9 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
     const past = history.get(id);
     return past?.action !== 'remove' && past?.task?.state === 'done';
   };
-  const queue = foldQueue(queueRows).filter(row => row.project === board.project);
-  const sent = cardEvidence(cardStates, queueRows, now, board).filter(row => row.project === board.project);
+  const { same } = aliases;
+  const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
+  const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
   const issues = [];
   for (const task of board.tasks) {
     if (task.aliasOf || terminal.has(task.state)) continue;
@@ -133,9 +135,12 @@ export async function readContinuation(project, { board, now = Date.now(), share
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
     readOptional(stateFile(project, shared), signal),
   ]);
+  const aliases = readProjectAliases(shared);
+  project = aliases.resolve(project);
   board ??= boardText ? JSON.parse(boardText) : { project, schemaVersion: 1, tasks: [] };
-  if (board.project !== project || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
-  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now });
+  if (!aliases.same(board.project, project) || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
+  board = { ...board, project };
+  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases });
   return { issues, nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
@@ -180,9 +185,13 @@ export async function nudgeContinuation(project, now = Date.now(), { signal } = 
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
   if (!snapshot.issues.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';
-  const file = stateFile(project), release = acquireLock(file, { timeoutMs: 0 });
-  if (!release) return '';
+  const gate = acquireLock(projectMutationGate(), { timeoutMs: 0, ownerPid: true });
+  if (!gate) return '';
+  let release;
   try {
+    const file = stateFile(project);
+    release = acquireLock(file, { timeoutMs: 0 });
+    if (!release) return '';
     const prior = readJson(file, {});
     const eligible = snapshot.issues.filter(issue => canNudge(prior[issue.task], now))
       .sort((a, b) => (prior[a.task]?.recent?.at(-1) ?? 0) - (prior[b.task]?.recent?.at(-1) ?? 0)).slice(0, 12);
@@ -215,7 +224,7 @@ export async function nudgeContinuation(project, now = Date.now(), { signal } = 
     }
     atomicJson(file, current);
     return continuationReason(eligible);
-  } finally { release(); }
+  } finally { release?.(); gate(); }
 }
 
 // Queue notices keep their fast cadence while a worker is active. Board checks

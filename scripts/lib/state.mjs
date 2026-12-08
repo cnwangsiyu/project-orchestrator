@@ -1,5 +1,6 @@
 // state: read Claude's and every Codex account's usage, and derive the quota state that quota.mjs prints and route.mjs
 // routes on. All quota policy lives here (POLICY, analyze, leanLines), so both scripts and the docs agree.
+import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './personal-accounts.mjs';
 import { policyModel } from './pipeline/common.mjs';
 import fs from 'node:fs';
@@ -487,7 +488,7 @@ export const ROUTE_LOG = process.env.ROUTE_LOG_FILE || path.join(process.env.RUL
 export const isReviewDecision = (r) => ['review', 'review-high', 'adversarial', 'second-opinion'].includes(r.category) || r.reviewRun === true || r.role === 'second' || /-R\d*$/.test(r.name ?? '');
 // Names are compared without a leading "<project>-" (orchestrators write both T17 and lynx-view-T17). A decision belongs to
 // an outcome when its name is the outcome's name or derives from it (NAME-fix1, NAME-r2, NAME-<subtask>).
-const bare = (project, name) => (name.startsWith(`${project}-`) ? name.slice(project.length + 1) : name);
+const bare = (project, name) => readProjectAliases().bareTask(project, name);
 // Model comparisons count code rework only: rework whose recorded cause is spec, process, infra or scope is not the
 // model's (rework retro 2026-11-10, user-approved). Records without a cause (older ones) count as before.
 export const modelView = (o) => (o.result === 'rework' && o.cause && o.cause !== 'code' ? { ...o, nonCodeRework: true, rounds: null } : o);
@@ -560,7 +561,7 @@ export const harnessDrift = (model = 'gpt-6.1-sol') => {
 };
 export const outcomeOwns = (project, outcomeName, r) => {
   if (['launch', 'unrouted', 'approval'].includes(r.kind)) return false;
-  if (r.project !== project || !r.name) return false;
+  if (!readProjectAliases().same(r.project, project) || !r.name) return false;
   const o = bare(project, outcomeName), d = bare(project, r.name);
   return d === o || d.startsWith(`${o}-`);
 };

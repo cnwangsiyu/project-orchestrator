@@ -15,6 +15,7 @@
 // --reviewed marks that an independent review (not just your own look) judged it. --minutes is the wall-clock time from
 // the first launch to acceptance. The record joins the task's routing decisions in route-log.jsonl by project + name,
 // so it carries the vendor, model, effort and category of the first attempt and of the attempt that was accepted.
+import { sameProject } from './lib/project-aliases.mjs';
 import fs from 'node:fs';
 import { ROUTE_LOG, outcomeOwns, isReviewDecision, dedupeOutcomes, effectiveFirst, effectiveAccepted } from './lib/state.mjs';
 import { environmentOutcome } from './lib/worker-result.mjs';
@@ -83,7 +84,7 @@ let rec = {
 };
 // Record each task once, at close. A second record merges into the first in review-data (latest result, most rounds),
 // so it only corrects; say so rather than let it pass as a new task (nightly review 2026-11-09).
-const prior = routes.filter((r) => r.kind === 'outcome' && r.project === opts.project && (outcomeOwns(opts.project, opts.name, r) && outcomeOwns(opts.project, r.name, { project: opts.project, name: opts.name })));
+const prior = routes.filter((r) => r.kind === 'outcome' && sameProject(r.project, opts.project) && (outcomeOwns(opts.project, opts.name, r) && outcomeOwns(opts.project, r.name, { project: opts.project, name: opts.name })));
 if ((opts.correct || metadataOnly) && !prior.some((r) => !r.correction)) die(`${opts.correct ? '--correct' : '--actual without --result'} needs an existing outcome for this project/name`);
 if (opts.correct || metadataOnly) {
   rec = { t: rec.t, kind: 'outcome', project: opts.project, name: opts.name,

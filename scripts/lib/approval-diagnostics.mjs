@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import { scopedFlags, scopedRouteArgs } from './route-args.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
@@ -33,11 +34,11 @@ export function approvalMismatchHints(plan, snapshot, root, inheritedOwner) {
     const candidates = [];
     for (const approval of snapshot.approvals) {
       if (approval.revoked || approval.grantedAt > snapshot.decisionAt || snapshot.decisionAt >= approval.expiresAt
-        || (approval.project !== null && approval.project !== undefined && approval.project !== task.project)) continue;
+        || (approval.project !== null && approval.project !== undefined && !sameProject(approval.project, task.project))) continue;
       for (const prior of approval.scopes) {
         if (prior.action !== 'personal-quota' || prior.taskId !== scope.taskId || !prior.accounts.includes(account)
           || !prior.roles.includes(scope.roles[0]) || prior.constraintHash === scope.constraintHash) continue;
-        const flags = approval.project === task.project && approval.routeFlags ? scopedFlags(approval.routeFlags)
+        const flags = sameProject(approval.project, task.project) && approval.routeFlags ? scopedFlags(approval.routeFlags)
           : scope.roles[0] === task.role ? legacyFlags(task, prior.constraintHash, inheritedOwner) : null;
         if (!flags) continue;
         const differences = [...new Set([...Object.keys(current), ...Object.keys(flags)])].sort()

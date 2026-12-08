@@ -1,5 +1,5 @@
+import { projectStateRoot, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { rulesShared } from './global-rules.mjs';
@@ -7,15 +7,13 @@ import { withLock } from './shared-file.mjs';
 import { maskPasswordStyleValues } from './nightly-audit.mjs';
 
 export { withLock };
-export const orchRoot = () => process.env.ORCH_ROOT || (process.env.RULES_SHARED
-  ? path.basename(process.env.RULES_SHARED) === '_shared' ? path.dirname(process.env.RULES_SHARED) : path.join(process.env.RULES_SHARED, 'projects')
-  : path.join(os.homedir(), '.claude/orchestrator'));
+export const orchRoot = projectStateRoot;
 export const sharedDir = () => rulesShared();
 export const publicId = (value, label = 'id') => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(value)) throw Error(`invalid ${label}`);
   return value;
 };
-export const projectDir = project => path.join(orchRoot(), publicId(project, 'project'));
+export const projectDir = project => readProjectAliases().existing(publicId(project, 'project'), slug => path.join(orchRoot(), slug));
 export const iso = time => new Date(time).toISOString();
 export const timeOf = value => typeof value === 'number' ? value : Date.parse(value) || 0;
 export const maskSecrets = value => maskPasswordStyleValues(String(value ?? '')).text;

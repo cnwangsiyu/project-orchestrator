@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -74,7 +75,7 @@ export function queueSourceArgs(row, launch) {
   const seat = parseSaved(defaults['routed-seat']);
   const project = defaults.project ?? seat?.project ?? launch?.project ?? row.project;
   const decision = seat?.routeId && readRecords(rulesLog()).find(r => r.kind === 'route'
-    && r.routeId === seat.routeId && r.project === project && r.name === seat.name);
+    && r.routeId === seat.routeId && sameProject(r.project, project) && r.name === seat.name);
   if (usableArgs(decision?.routeArgs) && seat.role === 'primary') return { args: decision.routeArgs };
   const category = seat?.category ?? defaults.category ?? launch?.category ?? row.category;
   if (!category || !project) throw Error('saved route arguments and launch category/project unavailable');

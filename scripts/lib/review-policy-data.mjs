@@ -1,3 +1,4 @@
+import { readProjectAliases } from './project-aliases.mjs';
 // Shared policy constants and classification. No quota or host-state reads.
 export const REVIEW_CLASSES=['A','B','C','D'];
 export const mandatoryReview=t=>REVIEW_CLASSES.includes(t.reviewClass??t.flags?.['review-class']);
@@ -7,14 +8,14 @@ export const PROJECT_REVIEW_POLICIES={
   webview:{reviewTargetPct:20,externalRelease:true},
 };
 export const projectReviewPolicy=(project,profiles={})=>{
-  const entry=profiles[project]??{}, base=profiles.default??{profile:'standard',externalRelease:true};
+  const aliases=readProjectAliases(), entry=aliases.setting(profiles,project)??{}, base=profiles.default??{profile:'standard',externalRelease:true};
   const named=profiles.profiles?.[entry.profile??base.profile]??{};
-  return {reviewTargetPct:10,externalRelease:false,...base,...PROJECT_REVIEW_POLICIES[project],...named,...entry};
+  return {reviewTargetPct:10,externalRelease:false,...base,...aliases.setting(PROJECT_REVIEW_POLICIES,project),...named,...entry};
 };
 export const reviewScope=t=>{
   const explicit=t.reviewScope??t.flags?.['review-scope'];if(explicit)return explicit;
   let name=String(t.name??t.flags?.name??t.taskId??'');const project=t.project??t.flags?.project;
-  if(project&&name.startsWith(`${project}-`))name=name.slice(project.length+1);
+  if(project)name=readProjectAliases().bareTask(project,name);
   return name.replace(/(?:[-_](?:r\d*|review\d*|re-review\d*))+$/ig,'');
 };
 export function reviewYield(values) {

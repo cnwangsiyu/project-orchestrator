@@ -1,3 +1,4 @@
+import { sameProject } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -422,7 +423,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   if (reconcile) {
     need(permit?.card === 'C-20261205-dora-ios-install' && permit.bundle === 'org.example.doraiostrial.r20261205'
       && permit.inputSha256 === '01b113f59d4bf765c5b8417b6f00fe357ba3ef93718ee889475878789e5a8e38'
-      && project === permit.project && task === permit.task && seconds >= 360 && seconds <= Math.min(permit.maxLeaseSec, 900)
+      && sameProject(project, permit.project, root) && task === permit.task && seconds >= 360 && seconds <= Math.min(permit.maxLeaseSec, 900)
       && profile.screenshot === 'bdc-screenshot', 'Dora iOS install trial requires the exact card, task, IPA hash and a 360..900s lease');
     need(reconcile === path.join(root, 'tasks', permit.task, 'attempt-1', 'receipt.json')
       && serial === '00008140-00023C3A1487801C' && model === 'iPhone 16 Pro' && osVersion === '18.5',
@@ -452,7 +453,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
       'Dora iOS quarantine changed during reconciliation');
     const prior = JSON.parse(fs.readFileSync(reconcile, 'utf8'));
     need(prior?.kind === profile.kind && prior.serial === serial && prior.model === model && prior.os === osVersion
-      && prior.project === project && prior.task === task && prior.status === unknown && prior.leaseVerified === true
+      && sameProject(prior.project, project, root) && prior.task === task && prior.status === unknown && prior.leaseVerified === true
       && prior.trial?.card === permit.card && prior.trial.bundle === permit.bundle && prior.trial.inputSha256 === permit.inputSha256
       && prior.outcomes?.absence === 'VERIFIED'
       && [unknown, 'RESIGN_FAILED', 'INSTALL_FAILED', 'COMMAND_FAILED', 'ACKNOWLEDGED', 'NOT_CONFIRMED'].includes(prior.outcomes.install)

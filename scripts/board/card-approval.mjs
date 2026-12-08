@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { readCardLog } from './card-log.mjs';
 
 const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
@@ -60,11 +62,12 @@ function mergeScope(base, change) {
 // Board display and reminder readers can fold the raw log. Authorization callers
 // get only checked decisions; no raw scope event is a grant on its own.
 export async function readCardApproval(data, { cardId, project, device, bundle }) {
+  const { same } = readProjectAliases(data ? path.dirname(data) : undefined);
   const { cards } = await readCardLog(data);
   const card = cards.get(cardId);
   const asked = card?.asked?.row, answer = card?.latest?.row;
-  if (!asked || answer?.event !== 'answered' || answer.approved !== true || asked.project !== project
-    || (answer.project !== undefined && answer.project !== project) || card.asked.index >= card.latest.index) {
+  if (!asked || answer?.event !== 'answered' || answer.approved !== true || !same(asked.project, project)
+    || (answer.project !== undefined && !same(answer.project, project)) || card.asked.index >= card.latest.index) {
     return { error: 'approval card must be answered with approved:true and belong to the lease project' };
   }
   const askScope = scopeFields(asked), answerScope = scopeFields(answer);
@@ -72,7 +75,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
   const base = mergeScope(askScope, answerScope);
   const trusted = [base], ignored = [];
   for (const row of card.scopes ?? []) {
-    if (row.project !== project || !textLine(asked.title) || row.scopeSource !== asked.title) continue;
+    if (!same(row.project, project) || !textLine(asked.title) || row.scopeSource !== asked.title) continue;
     const change = scopeFields(row);
     if (!change) continue;
     (row.by === rulesOwner ? trusted : ignored).push(mergeScope(base, change));

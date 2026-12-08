@@ -1,3 +1,4 @@
+import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { accountRegistryPath, configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -34,8 +35,8 @@ const boardError = (message) => Object.assign(new Error(message), { boardMessage
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
 const number = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const string = (value) => typeof value === 'string' ? value : '';
-const taskKey = ({ project, task }) => key(project, task);
-const nameKey = ({ project, name }) => key(project, name);
+const taskKey = ({ project, task }, aliases) => key(aliases.resolve(project), aliases.bareTask(project, task));
+const nameKey = ({ project, name }, aliases) => key(aliases.resolve(project), aliases.bareTask(project, name));
 const episodeRef = (row, since) => row.account && row.thread && row.turn && Number.isFinite(since)
   ? key(row.owner, row.account, row.thread, row.turn, since) : null;
 export const ticket = (value) => /^([WT]\d+[a-z]?)(?=$|[-_\s])/.exec(value ?? '')?.[1];
@@ -65,16 +66,16 @@ async function jsonFile(file, signal, { optional = false } = {}) {
   try { return JSON.parse(await fs.readFile(file, { encoding: 'utf8', signal })); }
   catch (error) { if (optional && error.code === 'ENOENT') return null; throw error; }
 }
-function worker(row, state, startedAt = row.startedAt) {
-  const project = string(row.project) || 'general';
+function worker(row, state, startedAt = row.startedAt, aliases = readProjectAliases()) {
+  const project = aliases.resolve(string(row.project) || 'general');
   const task = string(row.task) || string(row.name) || '未命名任务';
   const name = string(row.name) || task;
   const account = string(row.account);
   const queue = row.queue ?? {};
   return {
-    id: key(account, row.runId ?? row.thread ?? name), taskRef: key(project, task), routeRef: key(project, name),
+    id: key(account, row.runId ?? row.thread ?? name), taskRef: taskKey({ project, task }, aliases), routeRef: nameKey({ project, name }, aliases),
     project, task, name, owner: !string(row.owner) ? null : /^[\w-]{30,}$/.test(row.owner) ?
-      (Object.hasOwn(projects, project) ? `${projects[project]} 主对话` : '负责会话') : row.owner,
+      (aliases.setting(projects, project) !== undefined ? `${aliases.setting(projects, project)} 主对话` : '负责会话') : row.owner,
     account, model: string(row.actualModel) || string(row.model), effort: string(row.effort), state,
     startedAt: iso(startedAt), lastActivityAt: iso(row.lastActivityAt), queueSince: iso(queue.since ?? queue.queuedAt ?? queue.at),
     queuePosition: number(queue.position), queueState: string(queue.state),
@@ -86,9 +87,9 @@ function worker(row, state, startedAt = row.startedAt) {
     finishedNotExited: object(row.finishedNotExited) ? row.finishedNotExited : null,
   };
 }
-export function parseWorkers(data) {
+export function parseWorkers(data, aliases = readProjectAliases()) {
   return rows(data?.threads, 'worker').map((row) => worker(row,
-    ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running'));
+    ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running', undefined, aliases));
 }
 
 export function parseQuota(data, fallback = false, now = Date.now(), personal = configuredPersonalAccounts()) {
@@ -370,6 +371,7 @@ async function quotaHistory(data, signal, now) {
 }
 
 async function activityState(shared, rulesFile, signal, now) {
+  const { resolve } = readProjectAliases(shared);
   const personal = personalFor(shared);
   const laneLabel = id => id === 'ttadk' || id === 'trae' ? id.toUpperCase() : personal.includes(id) ? `个人 ${id}` : string(id) || '其他通道';
   const cutoff = now - 12 * 3600_000;
@@ -379,13 +381,13 @@ async function activityState(shared, rulesFile, signal, now) {
     const at = iso(row.t);
     if (!at || Date.parse(at) < cutoff || !row.project || !(row.task || row.name)) return;
     const task = string(row.task) || string(row.name);
-    if (row.event === 'finished') events.push({ at, project: string(row.project), text: `${task} 已完成`, tone: 'ok' });
-    else if (row.event === 'failed') events.push({ at, project: string(row.project),
+    if (row.event === 'finished') events.push({ at, project: resolve(string(row.project)), text: `${task} 已完成`, tone: 'ok' });
+    else if (row.event === 'failed') events.push({ at, project: resolve(string(row.project)),
       text: row.status === 'interrupted' ? `${task} 已中断` : `${task} 失败`, tone: row.status === 'interrupted' ? 'warn' : 'bad' });
     else if (row.event === 're-routed') {
       const lane = laneLabel(row.account);
-      events.push({ at, project: string(row.project), text: `${task} 已改派到 ${lane}`, tone: 'warn' });
-      rerouted.add(`${row.project}\0${task}`);
+      events.push({ at, project: resolve(string(row.project)), text: `${task} 已改派到 ${lane}`, tone: 'warn' });
+      rerouted.add(`${resolve(row.project)}\0${task}`);
     }
   }, { optional: true });
   const route = new Map();
@@ -393,16 +395,16 @@ async function activityState(shared, rulesFile, signal, now) {
     const at = iso(row.t);
     if (!at || Date.parse(at) < cutoff) return;
     if (row.kind === MODEL_NOT_FOUND) {
-      events.push({ at, project: string(row.project) || 'general',
+      events.push({ at, project: resolve(string(row.project)) || 'general',
         text: `${laneLabel(row.account)} / ${string(row.model)}：供应商不支持此模型，已暂停路由`, tone: 'warn' });
       return;
     }
     if (row.kind !== 'launch-model' || !row.project || !row.name) return;
-    const id = `${row.project}\0${row.name}`;
+    const id = `${resolve(row.project)}\0${row.name}`;
     const before = route.get(id);
     if (row.state === 'running' && before?.account && before.account !== row.account && before.state !== 'completed') {
       const lane = laneLabel(row.account);
-      if (!rerouted.has(id)) events.push({ at, project: string(row.project), text: `${string(row.name)} 已改派到 ${lane}`, tone: 'warn' });
+      if (!rerouted.has(id)) events.push({ at, project: resolve(string(row.project)), text: `${string(row.name)} 已改派到 ${lane}`, tone: 'warn' });
     }
     if (row.actualStatus === 'KNOWN' || row.state !== 'running') route.set(id, { account: string(row.account), state: string(row.state) });
   }, { optional: true });
@@ -416,6 +418,9 @@ async function activityState(shared, rulesFile, signal, now) {
 
 export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
   sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }) }) {
+  const aliases = readProjectAliases(shared);
+  const idsForTabs = [...new Set(Object.keys(projects).map(aliases.resolve))];
+  const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
   const res = (...args) => command(path.join(shared, 'res'), args.slice(1), args[0]);
   const quota = (signal, ...args) => command(process.execPath, [quotaScript, ...args], signal).then(JSON.parse);
   // Share these subprocesses across sources; each consumer still has its own
@@ -425,10 +430,10 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const names = async () => ({ local: labels.local, mini2: labels['mini2-exec-1'], remote: hostAliases(await getRegistry(), labels) });
   const getStatus = () => status ??= (async () => {
     const signal = AbortSignal.timeout(10_000);
-    try { return parseStatus(await res(signal, 'status', '--json')); }
+    try { return parseStatus(await res(signal, 'status', '--json')).map(projectRow); }
     catch (error) {
       if (!/unknown resource|unrecognized arguments|unsupported|usage/i.test(string(error.stderr))) throw error;
-      return parseStatus(await res(signal, 'status'));
+      return parseStatus(await res(signal, 'status')).map(projectRow);
     }
   })();
   const sources = {
@@ -439,17 +444,17 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         if (error.code === 'ENOENT') return [];
         throw error;
       });
-      const ids = new Set([...Object.keys(projects), ...entries.filter(entry => entry.isDirectory() &&
-        /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => entry.name)]);
+      const ids = new Set([...idsForTabs, ...entries.filter(entry => entry.isDirectory() &&
+        /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => aliases.resolve(entry.name))]);
       let cardLog;
       const rows = await Promise.all([...ids].map(async project => {
-        const file = path.join(root, project, 'board.json');
+        const file = aliases.existing(project, slug => path.join(root, slug, 'board.json'));
         try {
           await fs.access(file);
           cardLog ??= readCardLog(data, now, signal);
           return { project, ...continuationCounts(await readContinuation(project, { shared, now, file, signal, cardLog })) };
         } catch (error) {
-          return error.code === 'ENOENT' && !Object.hasOwn(projects, project) ? null : { project, unavailable: true };
+          return error.code === 'ENOENT' && !idsForTabs.includes(project) ? null : { project, unavailable: true };
         }
       }));
       return rows.filter(Boolean);
@@ -462,9 +467,9 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const { at, sessions } = record(JSON.parse(raw), '主对话健康');
       const age = now - Date.parse(at);
       if (!Number.isFinite(age) || age < 0 || age > 12 * 60_000) throw boardError('健康检查超过 12 分钟未更新');
-      return rows(sessions, '主对话健康');
+      return rows(sessions, '主对话健康').map(projectRow);
     },
-    workers: (signal) => quota(signal, '--running', '--json').then(parseWorkers),
+    workers: (signal) => quota(signal, '--running', '--json').then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
@@ -530,14 +535,17 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         .map((row) => ({ ...row, host: row.id.startsWith('mini2') ? labels['mini2-exec-1'] : labels.local,
           label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },
-    cards: async (signal) => summarizeCards(await readCardLog(data, now, signal), now),
+    cards: async (signal) => {
+      const { open, recent, timeline, ...rest } = summarizeCards(await readCardLog(data, now, signal), now);
+      return { ...rest, open: open.map(projectRow), recent: recent.map(projectRow), timeline: timeline.map(projectRow) };
+    },
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
       const episodes = new Set(workers.map(row => row.queueEpisodeRef).filter(Boolean));
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {
         if (!row.project || !(row.task || row.name)) return;
         if (row.event === 'message' && typeof row.text === 'string') {
-          const id = taskKey({ ...row, task: row.task || row.name });
+          const id = taskKey({ ...row, task: row.task || row.name }, aliases);
           if (['queue-stalled','queue-waiting'].includes(row.kind)) {
             const episode = episodeRef(row, row.queueSince);
             if (!episodes.has(episode) || !row.id) return;
@@ -552,12 +560,12 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
           }
         }
         if (row.event === 're-routed' && iso(row.t)) {
-          const id = taskKey({ ...row, task: row.task || row.name });
+          const id = taskKey({ ...row, task: row.task || row.name }, aliases);
           if (!rerouted.has(id) || row.t > rerouted.get(id)) rerouted.set(id, row.t);
         }
         if (['failed', 'running', 'finished', 'retired'].includes(row.event) && row.name && iso(row.t)) {
           if (now - Date.parse(iso(row.t)) > 30 * 60_000) return;
-          const id = nameKey(row);
+          const id = nameKey(row, aliases);
           if (!lifecycle.has(id) || row.t >= lifecycle.get(id).t) lifecycle.set(id, row);
         }
       });
@@ -574,7 +582,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const latest = new Map(), wanted = new Set(workers.map((w) => w.routeRef));
       await ndjson(path.join(shared, 'route-log.jsonl'), signal, (row) => {
         if ((!row.kind || row.kind === 'route') && row.name && Array.isArray(row.why)) {
-          const id = nameKey(row);
+          const id = nameKey(row, aliases);
           if (wanted.has(id) && (!latest.has(id) || row.t >= latest.get(id).t)) latest.set(id, { text: row.why.filter((v) => typeof v === 'string').join('；'), t: row.t });
         }
       });
@@ -593,13 +601,13 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     return poolItems(pool, raw, name);
   };
   // Each project's board/brief lookup is independent of the other projects.
-  for (const project of Object.keys(projects)) sources[`tasks:${project}`] = async (signal, workers) => {
+  for (const project of idsForTabs) sources[`tasks:${project}`] = async (signal, workers) => {
     const target = workers.filter((w) => w.project === project);
     if (!target.length) return {};
-    const dir = path.join(home, '.claude/orchestrator', project);
+    const dir = aliases.existing(project, slug => path.join(home, '.claude/orchestrator', slug));
     const board = await jsonFile(path.join(dir, 'board.json'), signal, { optional: true });
     const entries = new Map((board ? rows(board.tasks, '项目任务板') : []).map((r) => [r.id, r]));
-    const briefRoot = path.join(home, 'code/.claude-data/orchestrator', project, 'tasks');
+    const briefRoot = aliases.existing(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug, 'tasks'));
     return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef }) => {
       const item = entries.get(task) ?? entries.get(ticket(task));
       let title = string(item?.title);

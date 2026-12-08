@@ -1,3 +1,4 @@
+import { canonicalProject, projectMutationGate, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readEvents, workerKey } from './worker-events.mjs';
@@ -14,16 +15,23 @@ export const archiveFile = (project, file = boardFile(project)) => path.join(pat
 const emptyBoard = project => ({ schemaVersion: BOARD_VERSION, project, tasks: [], updatedAt: null });
 export const readBoard = project => {
   const board = readJson(boardFile(project), emptyBoard(project));
-  if (board.schemaVersion !== BOARD_VERSION || board.project !== project || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
-  return board;
+  if (board.schemaVersion !== BOARD_VERSION || !sameProject(board.project, project) || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
+  return { ...board, project: canonicalProject(board.project) };
+};
+const writeBoard = (project, board) => {
+  const file = boardFile(project);
+  // Alias-only deployment must not change the on-disk board header on an
+  // ordinary write; old long-running readers still open this directory.
+  const spelling = readJson(file, null)?.project ?? board.project;
+  atomicJson(file, { ...board, project: spelling });
 };
 export const visibleBoard = board => ({ ...board, tasks: board.tasks.filter(task => !task.aliasOf) });
-export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => withLock(boardFile(project), () => {
+export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => withLock(projectMutationGate(), () => withLock(boardFile(project), () => {
   const board = readBoard(project), before = JSON.stringify(board);
   const result = fn(board);
-  if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); atomicJson(boardFile(project), board); }
+  if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(project, board); }
   return result ?? board;
-}, options);
+}, options), { ...options, ownerPid: true });
 const authored = task => Boolean(task.orchestratorUpdatedAt);
 const canonicalTask = (board, id) => {
   const seen = new Set();
@@ -147,13 +155,13 @@ export const readLaunches = () => {
 const routeValue = (launch, flag) => {
   try { const args = JSON.parse(launch.defaults?.['route-args'] ?? '[]'); const i = args.indexOf(`--${flag}`); return i < 0 ? null : args[i + 1]; } catch { return null; }
 };
-export const launchProject = launch => launch?.defaults?.project ?? routeValue(launch ?? {}, 'project') ?? launch?.project ?? null;
+export const launchProject = launch => canonicalProject(launch?.defaults?.project ?? routeValue(launch ?? {}, 'project') ?? launch?.project ?? null);
 export const projectForOwner = (owner, launches = readLaunches()) => owner
   ? launchProject(launches.filter(launch => launch.defaults.owner === owner && launchProject(launch)).sort((a, b) => b.t - a.t)[0]) : null;
-export const resolveProject = (project, launches) => publicId(project || process.env.ORCHESTRATOR_PROJECT
-  || projectForOwner(process.env.ORCHESTRATOR_OWNER || process.env.CODEX_WORKER_OWNER, launches) || '', 'project (pass --project or ORCHESTRATOR_PROJECT)');
-export const boardProjects = () => entries(orchRoot()).filter(entry => entry.isDirectory() && !entry.name.startsWith('_')
-  && fs.existsSync(path.join(orchRoot(), entry.name, 'board.json'))).map(entry => entry.name);
+export const resolveProject = (project, launches) => canonicalProject(publicId(project || process.env.ORCHESTRATOR_PROJECT
+  || projectForOwner(process.env.ORCHESTRATOR_OWNER || process.env.CODEX_WORKER_OWNER, launches) || '', 'project (pass --project or ORCHESTRATOR_PROJECT)'));
+export const boardProjects = () => [...new Set(entries(orchRoot()).filter(entry => entry.isDirectory() && !entry.name.startsWith('_')
+  && fs.existsSync(path.join(orchRoot(), entry.name, 'board.json'))).map(entry => canonicalProject(entry.name)))];
 
 // Read a bounded tail through a regular, non-symlink file descriptor, never a FIFO or auth/config file.
 const tail = (file, cached, limit = 128 * 1024) => {
@@ -245,7 +253,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const existing = board.tasks.find(task => task.auto.workers.some(worker => workerKey(worker) === key || base.runId && worker.runId === base.runId));
       const owner = latest?.owner ?? defaults.owner;
       const inferredProject = launchProject(launch) ?? [...events].reverse().find(event => event.project)?.project ?? projectForOwner(owner, facts.launches);
-      if (!manual && !existing && inferredProject !== project) continue;
+      if (!manual && !existing && !sameProject(inferredProject, project)) continue;
       const inferredId = manual?.id ?? defaults.task ?? latest?.task ?? existing?.id ?? defaults.name ?? latest?.name;
       const id = canonicalTask(board, inferredId)?.id ?? inferredId;
       if (!id) continue;
@@ -338,16 +346,18 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   for (let attempt = 0; attempt < 3; attempt++) {
     const snapshot = readBoard(project), before = JSON.stringify(snapshot);
     const candidate = update(structuredClone(snapshot));
+    const gate = acquireLock(projectMutationGate(), { timeoutMs: 0, ownerPid: true });
+    if (!gate) return readBoard(project);
     const release = acquireLock(boardFile(project), { timeoutMs: 0 });
-    if (!release) return readBoard(project);
+    if (!release) { gate(); return readBoard(project); }
     try {
       const current = readBoard(project);
       if (JSON.stringify(current) !== before) continue;
       if (JSON.stringify(candidate) !== before) {
-        candidate.updatedAt = iso(now); atomicJson(boardFile(project), candidate);
+        candidate.updatedAt = iso(now); writeBoard(project, candidate);
       }
       return candidate;
-    } finally { release(); }
+    } finally { release(); gate(); }
   }
   return readBoard(project);
 };

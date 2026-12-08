@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readProjectAliases } from './lib/project-aliases.mjs';
 import {mandatoryReview,projectReviewPolicy,reviewYield} from './lib/review-policy-data.mjs';
 // review-data: the facts the nightly routing review starts from, for the last N hours (default 24).
 //
@@ -29,7 +30,8 @@ const H = Number(opt('hours') ?? 24), since = Date.now() - H * 3600000;
 const lines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
 const count = (xs, key) => xs.reduce((m, x) => { const k = key(x); m[k] = (m[k] ?? 0) + 1; return m; }, {});
 const pct = (n, d) => d ? Math.round(n / d * 1000) / 10 : null;
-const bareName = (project, name = '') => name.startsWith(`${project}-`) ? name.slice(project.length + 1) : name;
+const aliases = readProjectAliases();
+const bareName = (project, name = '') => aliases.bareTask(project, name);
 const reviewBase = (r) => bareName(r.project ?? '', r.name ?? '')
   .replace(/-(?:re-?review|rereview)(?:-?\d+)?$/i, '')
   .replace(/-(?:review|r)(?:-?\d+)?$/i, '');
@@ -41,7 +43,7 @@ const recordedYield = (outcomes, evidence) => outcomes.some(o => o.autoRecords >
 const reviewProfiles=JSON.parse(fs.readFileSync(new URL('../references/project-risk-profiles.json',import.meta.url),'utf8'));
 
 // ---- routing ----
-const all = lines(ROUTE_LOG);
+const all = lines(ROUTE_LOG).map(row => row.project ? { ...row, project: aliases.resolve(row.project) } : row);
 const routes = all.filter((r) => r.t >= since && isRouteDecision(r));
 // Outcomes (outcome.mjs): first-pass rate, rework rounds and time per vendor / model / category of the first attempt.
 // Older records said `pass` with fix rounds; outcome.mjs now records those as rework, so read them the same way.
@@ -122,7 +124,7 @@ const background = (() => {
   for (const r of routes.filter((r) => r.background && r.project && r.name && !isReviewDecision(r))) {
     const ended = outs.find((o) => outcomeOwns(o.project, o.name, r));
     const name = ended?.name ?? r.name;
-    const bareName = name.startsWith(`${r.project}-`) ? name.slice(r.project.length + 1) : name;
+    const bareName = aliases.bareTask(r.project, name);
     const key = `${r.project}/${bareName.replace(/-(fix|r)\d+$/, '')}`;
     tasks.set(key, { task: key, minutes: ended?.minutes ?? null, result: ended?.result ?? null });
   }
@@ -449,7 +451,7 @@ const residents = checkResidents();
 // A completed task without an outcome stays in the denominator. Follower-ended/stalled is not completion.
 const terminalEvents = events.filter(row => ['finished', 'failed'].includes(row.event) && !row.mayRun && row.t >= since).map(row => {
   // Older lifecycle events omitted project/category. Attribute only an unambiguous recorded route name.
-  const matching = all.filter(r => isRouteDecision(r) && r.project && (!row.project || row.project === r.project) && r.name && row.name
+  const matching = all.filter(r => isRouteDecision(r) && r.project && (!row.project || aliases.same(row.project, r.project)) && r.name && row.name
     && bareName(r.project, row.name) === bareName(r.project, r.name) && r.t <= row.t);
   const projects = [...new Set(matching.map(r => r.project))];
   const route = projects.length === 1 ? matching.sort((a, b) => a.t - b.t).at(-1) : null;

@@ -1,7 +1,8 @@
+import { canonicalProject, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { boardProjects, projectForOwner } from './task-board.mjs';
-import { orchRoot, publicId } from './task-storage.mjs';
+import { projectDir, publicId } from './task-storage.mjs';
 
 const projects = JSON.parse(fs.readFileSync(new URL('../board/projects.json', import.meta.url), 'utf8'));
 
@@ -11,21 +12,23 @@ export function projectForTitle(title, boards) {
   const matches = [...new Set([...Object.keys(projects), ...boards])].filter(project =>
     [project, projects[project]?.label, ...(projects[project]?.aliases ?? [])]
       .some(alias => alias?.toLowerCase() === name));
-  return matches.length === 1 ? matches[0] : null;
+  const canonical = [...new Set(matches.map(project => canonicalProject(project)))];
+  return canonical.length === 1 ? canonical[0] : null;
 }
 
 export function continuationProject(input, seen) {
   const owner = input.session_id;
   const explicit = input.project ?? input.project_name ?? (process.env.ORCHESTRATOR_PROJECT || seen[owner]?.project);
   if (explicit) {
-    try { return publicId(explicit, 'project'); } catch { /* use the owner association below */ }
+    try { return canonicalProject(publicId(explicit, 'project')); } catch { /* use the owner association below */ }
   }
   const title = input.session_title ?? input.session_name ?? input.title ?? input.name ?? seen[owner]?.title;
   const boards = boardProjects();
   const namedProject = projectForTitle(title, boards);
   if (namedProject) return namedProject;
   if (typeof input.cwd === 'string') {
-    const project = boards.find(project => path.resolve(input.cwd) === path.resolve(orchRoot(), project));
+    const { samePath } = readProjectAliases();
+    const project = boards.find(project => samePath(path.resolve(input.cwd), path.resolve(projectDir(project))));
     if (project) return project;
   }
   return boards.length ? projectForOwner(owner) : null;

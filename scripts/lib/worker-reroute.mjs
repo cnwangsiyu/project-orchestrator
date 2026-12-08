@@ -1,3 +1,4 @@
+import { readProjectAliases, sameProject } from './project-aliases.mjs';
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt, armQueueSourceInterrupt, completedQueueItems, queueLateInterruptRefusal, publishRecoveredTurn } from './queue-cutover.mjs';
@@ -78,7 +79,7 @@ export const heldTaskResources = (args, name) => {
   if (!leases.complete) return 'resource metadata incomplete';
   const project = routeFlag(args, 'project');
   const hold = leases.held.find((r) => r.pid === process.pid || r.pid === process.ppid || r.holder === name
-    || (project && r.project === project && r.task && [r.task, `${project}-${r.task}`].includes(name)));
+    || (project && sameProject(r.project, project) && r.task && readProjectAliases().bareTask(project, name) === r.task));
   return hold ? `resource ${hold.id} is still held; exit the owning wrapper so it returns the hold before redispatch` : null;
 };
 const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMessage,env } = {}) => new Promise((resolve, reject) => {

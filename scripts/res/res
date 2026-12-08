@@ -885,6 +885,21 @@ WAITER_STALE_SECONDS="${RES_WAITER_STALE_SECONDS:-300}"  # 45 s expired the FIFO
 # Polling guards need neither the admission parser nor its large controller.
 # Exec also removes a shell/process wait from the single-resource path.
 export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
+# A single validated snapshot per process; do not invoke Node inside wait loops.
+export PROJECT_ALIASES=
+if [ -e "$RES_DIR/project-aliases.json" ] || [ -L "$RES_DIR/project-aliases.json" ]; then
+  PROJECT_ALIASES=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../project-alias.mjs" table "$RES_DIR") || exit 2
+fi
+canonical_project() {
+  local old new
+  if [ -n "$PROJECT_ALIASES" ]; then
+    while IFS=$'\t' read -r old new; do
+      if [ "$old" = "$1" ]; then printf '%s\n' "$new"; return; fi
+    done <<<"$PROJECT_ALIASES"
+  fi
+  printf '%s\n' "$1"
+}
+
 device_tools_loaded=
 load_device_tools() {
   [ -z "$device_tools_loaded" ] || return 0
@@ -1469,7 +1484,9 @@ field() {
   local key value
   [ -f "$LOCKS/$1.d/info" ] || return 0
   while IFS=$'\t' read -r key value; do
-    [ "$key" != "$2" ] || { printf '%s\n' "$value"; return 0; }
+    [ "$key" = "$2" ] || continue
+    if [ "$key" = project ] && [ -n "$PROJECT_ALIASES" ]; then canonical_project "$value"; else printf '%s\n' "$value"; fi
+    return 0
   done <"$LOCKS/$1.d/info"
   return 0
 }
@@ -1541,7 +1558,9 @@ waiter_field() {
   local key value
   [ -f "$1/info" ] || return 0
   while IFS=$'\t' read -r key value; do
-    [ "$key" != "$2" ] || { printf '%s\n' "$value"; return 0; }
+    [ "$key" = "$2" ] || continue
+    if [ "$key" = project ] && [ -n "$PROJECT_ALIASES" ]; then canonical_project "$value"; else printf '%s\n' "$value"; fi
+    return 0
   done <"$1/info"
   return 0
 }
@@ -2016,7 +2035,7 @@ parse() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --by) BY="$2"; shift 2 ;;
-      --project) PROJECT="$2"; shift 2 ;;
+      --project) PROJECT="$2"; [ -z "$PROJECT_ALIASES" ] || PROJECT=$(canonical_project "$PROJECT"); shift 2 ;;
       --for) PURPOSE="$2"; shift 2 ;;
       --task) TASK="$2"; shift 2 ;;
       --until) UNTIL="$2"; shift 2 ;;
@@ -2812,6 +2831,11 @@ from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
 root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file = sys.argv[1:]
+aliases = dict(line.split('\t', 1) for line in os.environ.get('PROJECT_ALIASES', '').splitlines())
+def project_names(project):
+    canonical = aliases.get(project, project)
+    return [canonical] + [old for old, new in aliases.items() if new == canonical]
+
 build_namespace = {'__name__': 'res_build_processes'}
 exec(os.environ['RES_BUILD_PROCESS_SOURCE'], build_namespace)
 build_probe = build_namespace['probe']
@@ -3097,7 +3121,8 @@ try:
         enrolled.update(host_rows)
         return {box: dict({key: values.get('DEVBOX_' + key + '.' + box, values.get('DEVBOX_' + key, default))
                            for key, default in defaults.items()},
-                          project_disk={kind: values.get('DEVBOX_' + kind + '_DISK_GIB.project.' + project)
+                          project_disk={kind: next((values[key] for key in ('DEVBOX_' + kind + '_DISK_GIB.project.' + slug
+                                                                      for slug in project_names(project)) if key in values), None)
                                         for kind in ('HEAVY', 'LIGHT')})
                 for box in enrolled if box}, reclaim, soft_minutes
     def slot_type(id):
@@ -3479,7 +3504,8 @@ try:
             if not isinstance(affinities, dict): return {}
         except (OSError, ValueError): return {}
         # Match devbox-run's project identity and its default identity+branch keys.
-        identity = project if re.fullmatch(r'id-[a-f0-9]{64}', project) else 'id-' + hashlib.sha256(('project:' + project).encode()).hexdigest()
+        identities = tuple((slug if re.fullmatch(r'id-[a-f0-9]{64}', slug) else 'id-' + hashlib.sha256(('project:' + slug).encode()).hexdigest()) + '+'
+                           for slug in project_names(project))
         warm = {}
         latest = {}
         for value in affinities.values():
@@ -3488,7 +3514,7 @@ try:
             except (AttributeError, TypeError, ValueError, OverflowError): continue
             if 0 < used <= now: latest[value.get('slot')] = max(latest.get(value.get('slot'), 0), used)
         for key, value in affinities.items():
-            if not key.startswith(identity + '+') or not isinstance(value, dict): continue
+            if not key.startswith(identities) or not isinstance(value, dict): continue
             if value.get('verifiedWorkspace') is False or warm_family and value.get('refFamily') != warm_family: continue
             slot = value.get('slot')
             if not isinstance(slot, str) or slot not in remote or value.get('host') != remote[slot][1]: continue
@@ -5014,7 +5040,7 @@ cmd_device_app() {
     case "$1" in
       --device) device_id="$2" ;;
       --bundle) bundle_id="$2" ;;
-      --project) app_project="$2" ;;
+      --project) app_project="$2"; [ -z "$PROJECT_ALIASES" ] || app_project=$(canonical_project "$app_project") ;;
       --expect-name) expect_name="$2" ;;
       --name) app_name="$2" ;;
       --version) app_version="$2" ;;

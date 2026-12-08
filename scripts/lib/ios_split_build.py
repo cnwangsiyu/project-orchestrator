@@ -259,10 +259,19 @@ def signature(app):
         version=value["CFBundleVersion"], marketingVersion=value.get("CFBundleShortVersionString"))
 
 
+def same_project_path(first, second):
+    if first == second:
+        return True
+    if not isinstance(first, str) or not (SHARED / "project-aliases.json").is_file():
+        return False
+    helper = Path(__file__).resolve().parent.parent / "project-alias.mjs"
+    return subprocess.run(["node", helper, "same-path", SHARED, first, second]).returncode == 0
+
+
 def registered_product(args, build, entry):
     prepared = verified_manifest(args, build)
     pins = entry["input"]
-    require(pins.get("manifest_path") == str(args.out / "manifest.json")
+    require(same_project_path(pins.get("manifest_path"), str(args.out / "manifest.json"))
             and pins.get("sha256_bundle") == prepared["bundleSHA256"]
             and pins.get("sha256_executable") == prepared["preparedExecutableSHA256"],
             "registered manifest path or product hashes differ")

@@ -1,3 +1,4 @@
+import { sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -62,7 +63,7 @@ const holdsFor = (row, launch) => {
   if (!leases.complete) return null;
   const taskIds = [row.task, row.name, launch?.defaults?.task, launch?.defaults?.name].filter(Boolean);
   return leases.held.some(hold => (hold.pid !== null && hold.pid === row.pid)
-    || (hold.project === row.project && taskIds.includes(hold.task)));
+    || (sameProject(hold.project, row.project) && taskIds.includes(hold.task)));
 };
 const lastProgress = (row, notes) => notes.findLast(n => n.account === row.account && n.thread === row.thread
   && (n.turn ? n.turn === row.turn : n.runId === row.runId) && !['queue-stalled','queue-waiting', 'pool-stalled', 'quota-warning'].includes(n.kind)
@@ -148,7 +149,7 @@ export function createPoolStallMonitor(owner, { emit, waitsOf = readPoolWaits } 
             || wait.worker_owner && wait.worker_owner !== owner) continue;
         const matches = rows.filter(row => row.owner === owner && !row.stale && (wait.worker_thread
           ? row.thread === wait.worker_thread && (!wait.worker_account || row.account === wait.worker_account)
-          : wait.worker_owner && row.project === wait.project && [row.task, row.name].includes(wait.task)));
+          : wait.worker_owner && sameProject(row.project, wait.project) && [row.task, row.name].includes(wait.task)));
         if (matches.length !== 1) continue;
         if (notes.some(note => note.kind === 'pool-stalled' && note.poolEpisode === wait.key)) {
           states[wait.key] = now;

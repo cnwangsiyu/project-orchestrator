@@ -1,3 +1,4 @@
+import { projectDataRoot, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,14 +19,15 @@ export function validateResTaskDir(dir, name) {
 
   const tasks = path.dirname(dir), projectRoot = path.dirname(tasks);
   const home = canonicalPath(os.homedir());
-  const orchestrators = [path.join(home, '.claude/orchestrator'), path.join(home, 'code/.claude-data/orchestrator'),
+  const orchestrators = [path.join(home, '.claude/orchestrator'), projectDataRoot(),
     process.env.ORCH_ROOT].filter(Boolean).map(root => canonicalPath(root));
   const sharedRoots = [resStateRoot(), canonicalPath(rulesShared())];
   if (!sharedRoots.includes(projectRoot) && !orchestrators.includes(path.dirname(projectRoot)))
     throw Error('--needs-res --task-dir must be in an orchestrator tasks tree');
-  if (canonicalPath(dir) !== dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())
-    throw Error('--needs-res --task-dir must already exist as a canonical directory');
-  return dir;
+  const resolved = canonicalPath(dir);
+  if ((resolved !== dir && !readProjectAliases().samePath(dir, resolved)) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+    throw Error('--needs-res --task-dir must already exist as a canonical directory or its recorded project alias');
+  return resolved;
 }
 
 // Resolve the actual interpreter outside the sandbox. Darwin's /usr/bin/python3
