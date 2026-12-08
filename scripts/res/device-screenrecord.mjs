@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cleanupRecordingStage, durableRecordingJson, pendingRecordingReceipt, recordingDirectory, recordingJournal, recoverRecordings, validateRecordingOutput } from './device-recording-recovery.mjs';
+import { cleanupRecordingStage, durableRecordingJson, pendingRecordingReceipt, recordingCleanupSeconds, recordingDirectory, recordingJournal, recoverRecordings, validateRecordingOutput } from './device-recording-recovery.mjs';
 
 export const recordingByteLimit = 200 * 1024 * 1024;
 
 // The remote supervisor owns these three exact paths. A disconnected host
-// cannot leave a recording indefinitely: the supervisor has its own deadline.
+// cannot leave the recorder running indefinitely; the capture itself needs an ACK.
 // PID birth-time readback prevents signalling a reused PID, even another recorder.
 export const androidRecordingScript = `
 file=$1; seconds=$2; lifetime=$3; pid=; birth=
@@ -23,10 +23,13 @@ cleanup() {
   trap '' HUP INT TERM PIPE
   signal_own KILL
   [ -z "$pid" ] || wait "$pid" 2>/dev/null || :
-  rm -f -- "\${file:?}" "\${stop:?}" "\${finish:?}"
+  # Only an explicit host acknowledgement permits deleting the capture. A
+  # deadline/disconnect must not race a slow pull or erase its only copy.
+  if [ -f "$finish" ] && [ ! -L "$finish" ] && [ "$(cat "$finish")" = finish ]; then rm -f -- "\${file:?}"; fi
+  rm -f -- "\${stop:?}" "\${finish:?}"
   if [ ! -e "$file" ] && [ ! -e "$stop" ] && [ ! -e "$finish" ]; then
     printf 'REMOVED\\n' || :
-  else printf 'REMOVE_FAILED\\n' || :; fi
+  elif [ -f "$file" ]; then printf 'PRESENT\\n' || :; else printf 'REMOVE_FAILED\\n' || :; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -34,7 +37,7 @@ trap '' PIPE
 umask 077
 # Android ulimit -f counts 512-byte blocks: 195312 blocks is about 95 MiB.
 ulimit -f 195312 || exit 1
-deadline=$(( $(date +%s) + lifetime ))
+start=$(date +%s); stop_at=$((start + seconds)); deadline=$((start + lifetime))
 screenrecord --time-limit "$seconds" --bit-rate 4000000 "$file" >/dev/null 2>&1 &
 pid=$!
 birth=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
@@ -42,17 +45,64 @@ printf 'START %s\\n' "$pid" || :
 stopping=0
 while own; do
   now=$(date +%s)
-  if [ -e "$stop" ] || [ "$now" -ge "$deadline" ]; then
+  if [ -e "$stop" ] || [ "$now" -ge "$stop_at" ]; then
     if [ "$stopping" -eq 0 ]; then signal_own INT; stopping=$now; fi
-    if [ $((now - stopping)) -ge 3 ]; then signal_own KILL; fi
+    if [ $((now - stopping)) -ge 10 ]; then signal_own KILL; fi
   fi
   sleep 1
 done
 wait "$pid"; result=$?
 pid=
 printf 'DONE %s\\n' "$result" || :
-while [ ! -e "$finish" ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 1; done
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  # Redirection creates the marker before printf fills it. Wait for its value.
+  if [ -f "$finish" ] && [ ! -L "$finish" ]; then case "$(cat "$finish")" in finish|keep) break ;; esac; fi
+  sleep 1
+done
 `;
+
+// Inspect only top-level ISO BMFF box headers; never load or log a frame.
+export function recordingFormat(fd, expectedSize) {
+  const size = fs.fstatSync(fd).size, header = Buffer.alloc(16);
+  const result = classification => ({ size, classification });
+  if (size !== expectedSize) return result('truncated');
+  if (!size) return result('empty');
+  let ftyp = false, moov = false;
+  for (let offset = 0; offset < size;) {
+    const n = fs.readSync(fd, header, 0, 16, offset);
+    if (n < 8) return result(ftyp ? 'truncated' : 'no-ftyp');
+    const type = header.toString('ascii', 4, 8);
+    if (type === 'ftyp') ftyp = true;
+    let length = header.readUInt32BE(0), minimum = 8;
+    if (length === 1) { minimum = 16; length = n < 16 ? NaN : Number(header.readBigUInt64BE(8)); }
+    else if (length === 0) length = size - offset;
+    if (!Number.isSafeInteger(length) || length < minimum || length > size - offset) return result(ftyp ? 'truncated' : 'no-ftyp');
+    if (type === 'moov') moov = true;
+    offset += length;
+  }
+  return result(!ftyp ? 'no-ftyp' : !moov ? 'not-finalized' : 'mp4');
+}
+
+async function stableRecordingSize(device, file) {
+  let prior = await device.recordingSize(file);
+  for (let i = 0; i < 5; i++) {
+    await delay(350);
+    const size = await device.recordingSize(file);
+    if (size !== null && size === prior) return size;
+    prior = size;
+  }
+  return null;
+}
+
+// The second pull goes to an unlinked private descriptor: a failed retry can
+// never truncate the first sample. Copy back only the selected retry result.
+function selectRecording(source, destination) {
+  const bytes = Buffer.alloc(256 * 1024);
+  fs.ftruncateSync(destination, 0);
+  for (let at = 0, n; (n = fs.readSync(source, bytes, 0, bytes.length, at)); at += n) {
+    for (let i = 0; i < n;) i += fs.writeSync(destination, bytes, i, n - i, at + i);
+  }
+}
 
 export async function recordAndroidScreen({ device, bundle, seconds, out, card, installedSha256, lease,
   checkLease, keepOnForegroundLost, fail, writeNew, screenIssue, deviceId, root, project, task,
@@ -61,9 +111,9 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
   const receiptPath = out + '.receipt.json';
   const receipt = { schema: 'res-screenrecord-v1', device: deviceId, project, task, bundle, card, installedSha256, outputPath: out, requestedSeconds: seconds, bitRate: 4000000,
     audio: false, byteLimit: recordingByteLimit, deviceFile, foregroundLost: false,
-    foregroundChecks: [], deviceFileRemoved: 'UNVERIFIED', retained: false };
+    foregroundChecks: [], recordingExitCode: 'UNVERIFIED', deviceFileRemoved: 'UNVERIFIED', retained: false };
   let staging, fd, retainedIdentity, recording, result, closed = false, done = false, started = false, recordingError, issue;
-  let journal, pending, receiptIdentity, directory, stageIdentity, stageFileIdentity;
+  let journal, pending, receiptIdentity, directory, stageIdentity, stageFileIdentity, needsPull = false;
   let protocol = '', protocolBytes = 0;
   const observe = async phase => {
     checkLease();
@@ -102,14 +152,14 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     receipt.retained = false; delete receipt.out;
   };
   try {
-    if (Date.now() + (seconds + 25) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and 25 seconds of cleanup');
+    if (Date.now() + (seconds + recordingCleanupSeconds) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and finalization, pull and cleanup');
     await withRecoveryLock(async () => {
       journal = recordingJournal(root, deviceId);
       receipt.recovery = await recoverRecordings({ device, deviceId, journal, taskDir, card, project });
       await checkAppRunning();
       await observe('start');
       if (issue) throw issue;
-      if (Date.now() + (seconds + 25) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and cleanup after recovery');
+      if (Date.now() + (seconds + recordingCleanupSeconds) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and cleanup after recovery');
       directory = recordingDirectory(path.dirname(out));
       validateRecordingOutput(out, taskDir, directory);
       receiptIdentity = durableRecordingJson(receiptPath, pendingRecordingReceipt(receipt));
@@ -120,14 +170,15 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     fs.chmodSync(staging, 0o700);
     stageIdentity = recordingDirectory(staging);
     const stagedFile = path.join(staging, 'capture.mp4');
-    fd = fs.openSync(stagedFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+    fd = fs.openSync(stagedFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
     stageFileIdentity = fs.fstatSync(fd);
     journal.update(pending, { stagedDirectory: stageIdentity, stagedFileIdentity: stageFileIdentity });
     if (issue) throw issue;
     receipt.startedAt = new Date().toISOString();
     started = true;
-    recording = device.screenrecord(deviceFile, seconds, seconds + 20, {
-      timeout: (seconds + 25) * 1000,
+    needsPull = true;
+    recording = device.screenrecord(deviceFile, seconds, seconds + recordingCleanupSeconds - 5, {
+      timeout: (seconds + recordingCleanupSeconds) * 1000,
       onCancel: signal => {
         issue ??= Object.assign(Error(`device step interrupted by ${signal}`), { kind: 'CANCELLED' });
         return true; // Keep the native connection for PID stop and cleanup readback.
@@ -141,7 +192,7 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
         const exit = /^DONE ([0-9]+)$/m.exec(protocol)?.[1];
         if (exit !== undefined) { done = true; receipt.recordingExitCode = Number(exit); }
         if (/^REMOVED$/m.test(protocol)) receipt.deviceFileRemoved = true;
-        if (/^REMOVE_FAILED$/m.test(protocol)) receipt.deviceFileRemoved = false;
+        if (/^(?:PRESENT|REMOVE_FAILED)$/m.test(protocol)) receipt.deviceFileRemoved = false;
       },
     }).then(value => { result = value; closed = true; }, error => { recordingError = error; closed = true; });
     while (!done && !closed) {
@@ -154,20 +205,74 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     while (!done && !closed) await delay(100);
     receipt.endedAt = new Date().toISOString();
     receipt.durationSeconds = (Date.parse(receipt.endedAt) - Date.parse(receipt.startedAt)) / 1000;
-    if (!closed) {
+    if (done && !closed) {
       try { await observe('end'); } catch (error) { issue ??= error; }
-      const pulled = await device.pullRecording(deviceFile, { outputFd: fd, outputLimit: recordingByteLimit, timeout: 20000 });
-      if (pulled.code !== 0 || pulled.timedOut) fail('RECORDING_PULL_FAILED', 'recording could not be pulled');
-      fs.closeSync(fd); fd = undefined;
-      const size = fs.statSync(stagedFile).size;
-      if (!size || size > recordingByteLimit) fail('RECORDING_SIZE', 'recording was empty or exceeded 200 MiB');
-      const header = Buffer.alloc(12), headerFd = fs.openSync(stagedFile, 'r');
-      try { fs.readSync(headerFd, header, 0, header.length, 0); } finally { fs.closeSync(headerFd); }
-      if (header.subarray(4, 8).toString() !== 'ftyp') fail('RECORDING_FORMAT', 'recording was not an MP4');
+      // Signals and unapproved foreground loss must not publish incidental UI.
+      const canRetain = () => !issue || receipt.foregroundLost && keepOnForegroundLost && issue.kind === 'FOREGROUND_MISMATCH';
+      needsPull = canRetain();
+      journal.update(pending, { needsPull });
+      receipt.pullAttempts = [];
+      let format;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const probe = { attempt };
+        receipt.pullAttempts.push(probe);
+        let expected;
+        try { expected = await stableRecordingSize(device, deviceFile); }
+        catch (error) {
+          if (/^(LEASE|CANCELLED)/.test(error.kind)) throw error;
+          probe.status = 'size-unverified'; continue;
+        }
+        probe.deviceSize = expected;
+        if (expected === null) { probe.status = 'size-unverified'; continue; }
+        if (expected > recordingByteLimit) fail('OUTPUT_LIMIT', 'device recording exceeds 200 MiB');
+        let sample = fd;
+        if (attempt === 2) {
+          const retry = path.join(staging, 'retry.mp4');
+          sample = fs.openSync(retry, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+          fs.unlinkSync(retry);
+        }
+        try {
+          const pulled = await device.pullRecording(deviceFile, { outputFd: sample, outputLimit: recordingByteLimit, timeout: 20000 });
+          if (pulled.code !== 0 || pulled.timedOut) { probe.status = 'pull-failed'; continue; }
+          const classified = recordingFormat(sample, expected);
+          Object.assign(probe, classified);
+          if (!format || classified.classification === 'mp4' || classified.size >= format.size) {
+            if (sample !== fd) selectRecording(sample, fd);
+            format = classified;
+          }
+          if (format.classification === 'mp4') break;
+        } catch (error) {
+          if (/^(LEASE|CANCELLED)/.test(error.kind) || error.kind === 'OUTPUT_LIMIT' && !format) throw error;
+          probe.status = 'pull-failed';
+        } finally { if (sample !== fd) fs.closeSync(sample); }
+      }
+      if (!format) fail('RECORDING_PULL_FAILED', 'could not pull a size-stable device recording after two attempts');
+      receipt.size = format.size;
+      receipt.classification = format.classification;
+      fs.fsyncSync(fd);
+      if (format.classification !== 'mp4') {
+        if (canRetain()) {
+          const preferred = out + '.raw';
+          const raw = fs.lstatSync(preferred, { throwIfNoEntry: false }) ? preferred + '-' + randomUUID() : preferred;
+          validateRecordingOutput(raw, taskDir, directory);
+          fs.linkSync(stagedFile, raw);
+          // Acknowledge only after the no-clobber link is durable.
+          const parent = fs.openSync(directory.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+          try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+          receipt.raw = { path: raw, ...format };
+          receipt.rawRetained = true;
+        }
+        needsPull = false;
+        receipt.message = format.classification === 'not-finalized'
+          ? 'MP4 has ftyp but no moov: not finalized; re-pulling did not repair it.'
+          : 'Invalid recording after retry: ' + format.classification;
+        fail('RECORDING_FORMAT', receipt.message);
+      }
+      needsPull = false;
       // Hash only our captured test output; never extract or log frames.
       const hash = createHash('sha256');
       for await (const bytes of fs.createReadStream(stagedFile)) hash.update(bytes);
-      receipt.size = size; receipt.sha256 = hash.digest('hex');
+      receipt.sha256 = hash.digest('hex');
       if (!issue || receipt.foregroundLost && keepOnForegroundLost && issue.kind === 'FOREGROUND_MISMATCH') {
         // link is no-clobber, including if another caller creates --out mid-pull.
         if (receipt.recordingExitCode === 0 || receipt.foregroundLost && keepOnForegroundLost) {
@@ -183,11 +288,13 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     if (!receipt.retained || receipt.recordingExitCode !== 0) fail('RECORDING_FAILED', 'screenrecord did not complete successfully');
   } catch (error) { issue ??= error; if (error.details?.recovery) receipt.recovery = error.details.recovery; }
   finally {
+    if (issue?.kind === 'CANCELLED' || receipt.foregroundLost && !keepOnForegroundLost) needsPull = false;
     if (recording && !closed) {
-      try { await control('stop'); await control('finish'); }
+      try { if (!done) await control('stop'); await control(needsPull ? 'keep' : 'finish'); }
       catch (error) { issue ??= error; }
     }
     if (recording) await recording;
+    if (pending) receipt.needsPull = needsPull && receipt.deviceFileRemoved !== true;
     if (!started) receipt.deviceFileRemoved = true; // The new device path was never used.
     if (fd !== undefined) fs.closeSync(fd);
     if (recording && (receipt.deviceFileRemoved !== true || result?.timedOut || result?.code !== 0 || recordingError)) {

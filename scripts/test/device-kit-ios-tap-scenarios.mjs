@@ -9,9 +9,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   const runnerArgs = ['--wda-bundle', runner, '--wda-name', 'Fixture WDA', '--wda-session', 'FWDA'];
   const selection = ['--element-id', 'fixture.record'];
   const base = [...app, ...runnerArgs];
-  const args = [...base, ...approval(cardId), ...selection];
-  const opts = { devices: [id], deviceTestPackage: bundle, testArtifactSha256: appPin,
-    deviceTestUiTargets: ['id:fixture.record', 'text:Start Recording', 'desc:Start Recording', 'text:It\'s "recording"'] };
+  const args = [...base, ...selection, '--no-auto-alerts'];
   const rows = () => calls().filter(row => row.tool === 'wda');
   const clicks = () => rows().filter(row => row.args[1].endsWith('/click'));
   const notTapped = (kind, ...args) => {
@@ -21,74 +19,31 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
     return got;
   };
 
-  lease('iphone8');
-  blocked('IOS_TAP_UNAVAILABLE', 'tap', 'iphone8', ...args);
   blocked('LEASE_REQUIRED', 'tap', id, ...args);
   lease(id);
-  update({ wdaTap: true, wdaBundle: runner, wdaRunnerPid: 201, iosPID: 0 });
-  register(id);
+  update({ wdaTap: true, wdaBundle: runner, wdaRunnerPid: 201, iosPID: 200 });
   const at = Math.floor(Date.now() / 1000);
-  const registry = (appRow, runnerRow) => fs.writeFileSync(registryPath, JSON.stringify({
+  const registry = (appRow = {}, runnerRow = {}) => fs.writeFileSync(registryPath, JSON.stringify({
     schema: 1, devices: { [id]: {
-      [bundle]: { project, task, name: label, version: '2.0/2', at, ...appRow },
-      [runner]: { project, task: 'runner-task', name: 'Fixture WDA', version: '1.0/1', at, ...runnerRow },
+      [bundle]: { project, task: 'previous-task', name: label, version: '1.0/1', at, ...appRow },
+      [runner]: { project: 'runner-owner', task: 'runner-task', name: 'Fixture WDA', version: '1.0/1', at, ...runnerRow },
     } },
   }));
-  addCard(cardId, opts);
-  const { testArtifactSha256, ...unpinned } = opts;
-  addCard('C-unpinned', unpinned);
-  addCard('C-restore-only', { ...unpinned, restoreArtifactSha256: appPin });
-  addCard('C-device', { ...opts, devices: ['iphone8'] });
-  addCard('C-package', { ...opts, deviceTestPackage: runner });
-  addCard('C-hash', { ...opts, testArtifactSha256: 'f'.repeat(64) });
-  addCard('C-other-project', opts, { project: 'wrong-project' });
-  appendCards(card('C-denied', 'asked', project, opts), card('C-denied', 'answered', project, { approved: false }));
-  appendCards(card('C-open', 'asked', project, opts));
-  notTapped('USAGE', ...base, ...approval(cardId), '--x', '20');
-  notTapped('USAGE', ...args, '--element-text', 'Start Recording');
-  notTapped('USAGE', ...args, '--row-text', 'row');
-  notTapped('IOS_TAP_UNAVAILABLE', ...app, ...approval(cardId), ...selection);
-  notTapped('PROTECTED_APP', ...base, ...selection);
-  for (const blockedCard of ['C-unpinned', 'C-restore-only', 'C-device', 'C-package', 'C-other-project', 'C-denied', 'C-open']) {
-    notTapped('PROTECTED_APP', ...base, ...approval(blockedCard), ...selection);
-  }
-  notTapped('PROTECTED_APP', ...base, ...approval(cardId), '--element-id', 'unlisted');
-  notTapped('PROTECTED_APP', ...args); // Installed version exists but has no verified kit provenance.
-  update({ coreMissing: true });
-  notTapped('APP_GUARD_REFUSED', ...args);
-  update({ coreMissing: false });
-  assert.equal(rows().length, 0);
-
-  pass('install', id, ...app, '--artifact', packageDir, '--sha256', testArtifactSha256);
-  update({ iosPID: 200 });
-  const badRunner = (reason, ...opts) => {
-    const got = notTapped(reason, ...opts);
-    assert.match(got.stderr, /registered to the lease project; borrowed or shared runners are not supported/);
-    assert.equal(rows().length, 0);
-    return got;
-  };
-  badRunner('OWNER_UNVERIFIED', ...args); // No registered runner.
-  const foreignProject = 'runner-owner';
-  registry({}, { project: foreignProject });
-  assert.match(badRunner('WRONG_OWNER', ...args).stderr, /OWNED-BY-OTHER runner-owner/);
-  const loan = { owner: foreignProject, project, task };
-  registry({}, { project: foreignProject, replacement: { ...loan, phase: 'pending' } });
-  badRunner('WRONG_OWNER', ...args);
-  registry({}, { replacement: { ...loan, phase: 'active' } });
-  badRunner('OWNER_UNVERIFIED', ...args);
+  register(id);
+  notTapped('OWNER_UNVERIFIED', ...args);
+  registry({}, { replacement: { phase: 'active' } });
+  notTapped('OWNER_UNVERIFIED', ...args);
   registry({}, { name: 'Other WDA' });
-  assert.match(badRunner('OWNER_UNVERIFIED', ...args).stderr, /--wda-name must match/);
-  registry({ task: 'wrong-task' });
   notTapped('OWNER_UNVERIFIED', ...args);
   registry({ project: 'wrong-project' });
   notTapped('WRONG_OWNER', ...args);
   registry();
-  notTapped('PROTECTED_APP', ...base, ...approval('C-hash'), ...selection);
-  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/reinstalled/Fixture.app/' });
-  notTapped('PROTECTED_APP', ...args);
-  update({ coreAppURL: null, wdaRunnerPid: 0 });
-  notTapped('IOS_TAP_UNAVAILABLE', ...args);
-  update({ wdaRunnerPid: 201, iosPID: 0 });
+  notTapped('USAGE', ...base, '--x', '20');
+  notTapped('USAGE', ...args, '--element-text', 'Start Recording');
+  notTapped('USAGE', ...args, '--row-text', 'row');
+  update({ coreMissing: true });
+  notTapped('APP_GUARD_REFUSED', ...args);
+  update({ coreMissing: false, iosPID: 0 });
   notTapped('FOREGROUND_MISMATCH', ...args);
   update({ iosPID: 200 });
   assert.equal(rows().length, 0);
@@ -158,10 +113,10 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
     ['/elements', '/element/approved-root/elements', '/element/approved-control/click'].includes(row.args[1])));
   assert.deepEqual(clicks()[0].body, {});
   for (const option of ['--element-text', '--element-desc']) {
-    assert.equal(pass('tap', id, ...base, ...approval(cardId), option, 'Start Recording').tapped, true);
+    assert.equal(pass('tap', id, ...base, option, 'Start Recording').tapped, true);
   }
   update({ wdaLabel: 'It\'s "recording"' });
-  assert.equal(pass('tap', id, ...base, ...approval(cardId), '--element-text', 'It\'s "recording"').tapped, true);
+  assert.equal(pass('tap', id, ...base, '--element-text', 'It\'s "recording"').tapped, true);
   assert.equal(clicks().length, 4);
   update({ wdaLabel: null, wdaClickFailed: true });
   blocked('TAP_UNVERIFIED', 'tap', id, ...args);
@@ -170,9 +125,25 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(JSON.parse(blocked('ALERT_PRESENT', 'tap', id, ...args).stdout).details.tapped, true);
   assert.equal(clicks().length, 6);
   const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
-  assert.match(journal, /action=tap .*approved-card=C-fixture-ios-tap target="id:fixture.record" result=PASS/);
+  assert.match(journal, /action=tap .*lease-owned target="id:fixture.record" result=PASS/);
   assert.match(journal, /action=tap .*result=TAP_UNVERIFIED/);
   assert.match(journal, /action=tap .*result=ALERT_PRESENT_AFTER_TAP/);
   assert.ok(!calls().some(row => row.tool === 'xcrun' && row.args.includes('launch')));
+  // No WDA flags, app name, card, selector registration or same-lease install.
+  update({ wdaAlert: null, wdaAlertAt: null, wdaRunnerPid: 0 });
+  assert.equal(pass('tap', id, '--bundle', bundle, '--x', '20', '--y', '40').tapped, true);
+  assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args.includes('xcuitest')));
+  assert.ok(rows().some(row => row.args.join(' ') === 'POST /session'));
+  assert.equal(rows().filter(row => row.args[1] === '/wda/tap/0').length, 1);
+  update({ wdaRunnerPid: 201, wdaStaleSession: true });
+  const sessions = () => rows().filter(row => row.args.join(' ') === 'POST /session').length;
+  const beforeRecovery = sessions();
+  assert.equal(pass('text', id, '--bundle', bundle, '--value', 'fixture text').textSent, true);
+  assert.equal(sessions(), beforeRecovery + 1, 'replace a stale discovered session only once');
+  const textPosts = () => rows().filter(row => row.args.join(' ') === 'POST /element/field/value').length;
+  const beforePrivateField = textPosts();
+  update({ wdaFieldLabel: 'Verification code' });
+  blocked('UI_TARGET_UNRESOLVED', 'text', id, '--bundle', bundle, '--value', 'fixture text');
+  assert.equal(textPosts(), beforePrivateField);
   console.log('device-kit ios-tap scenarios passed');
 });

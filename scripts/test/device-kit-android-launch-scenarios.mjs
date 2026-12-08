@@ -98,7 +98,7 @@ withDeviceFixture(({
   const permissionStart = calls().length;
   update({ launchWindow: windowList, launchWindowDisplays: androidDumps.permissionDisplays,
     launchActivities: androidDumps.activities, permissionXml: androidDumps.permissionXml });
-  const permission = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  const permission = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app, '--no-auto-alerts'));
   assert.equal(permission.foreground, false);
   assert.equal(permission.foregroundReadback, undefined);
   assert.equal(permission.attempts, 1);
@@ -112,12 +112,12 @@ withDeviceFixture(({
 
   update({ permissionXml: androidDumps.permissionXml
     .replace('<node package="' + controller + '" class="android.widget.Button"', '<node package="' + bundle + '" class="android.widget.Button"') });
-  const mixedHierarchy = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  const mixedHierarchy = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app, '--no-auto-alerts'));
   assert.equal(mixedHierarchy.systemDialog.text, undefined);
   assert.equal(mixedHierarchy.systemDialog.packageName, controller);
 
   update({ permissionXml: androidDumps.permissionXml, postInstallNextWindow: actualMain });
-  const permissionMoved = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));
+  const permissionMoved = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app, '--no-auto-alerts'));
   assert.equal(permissionMoved.systemDialog.text, undefined);
 
   const activityFallbackStart = calls().length;

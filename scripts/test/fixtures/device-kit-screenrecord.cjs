@@ -10,7 +10,11 @@ const pending = fs.readdirSync(pendingDir).map(name => JSON.parse(fs.readFileSyn
   .find(entry => entry.deviceFile === file && entry.status === 'PENDING');
 if (!pending || JSON.parse(fs.readFileSync(pending.receiptPath)).status !== 'PENDING'
   || (fs.statSync(pending.receiptPath).mode & 0o777) !== 0o600) throw Error('durable pending receipt missing before recorder start');
-const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703432', 'hex');
+const ftyp = Buffer.from('000000186674797069736f6d0000020069736f6d6d703432', 'hex');
+const moov = Buffer.from('000000086d6f6f76', 'hex');
+const samples = { 'no-ftyp': Buffer.from('not a recording'), 'not-finalized': ftyp,
+  truncated: Buffer.concat([ftyp, Buffer.from('000000206d646174', 'hex')]) };
+const mp4 = samples[initial.recordFormat] ?? Buffer.concat([ftyp, moov]);
 if (initial.recordStartFile) fs.writeFileSync(initial.recordStartFile, file);
 if (initial.recordPidFile) fs.writeFileSync(initial.recordPidFile, String(process.pid));
 if (!initial.recordNoFile) fs.writeFileSync(local, initial.recordEmpty ? '' : mp4, { mode: 0o600 });
@@ -21,15 +25,17 @@ const cleanup = () => {
   clearInterval(timer);
   const current = state();
   if (current.recordCleanupFailure) { process.stdout.write('REMOVE_FAILED\n'); return; }
-  for (const suffix of ['', '.stop', '.finish']) fs.rmSync(local + suffix, { force: true });
-  process.stdout.write('REMOVED\n');
+  const remove = fs.existsSync(local + '.finish') && fs.readFileSync(local + '.finish', 'utf8') === 'finish';
+  for (const suffix of [...(remove ? [''] : []), '.stop', '.finish']) fs.rmSync(local + suffix, { force: true });
+  process.stdout.write(fs.existsSync(local) ? 'PRESENT\n' : 'REMOVED\n');
 };
 const finish = () => {
   if (done) return;
   done = true;
   const current = state();
   if (current.recordBackgroundAtEnd) {
-    fs.writeFileSync(process.env.FIXTURE_STATE, JSON.stringify({ ...current, background: true }));
+    const next = process.env.FIXTURE_STATE + '.' + process.pid;
+    fs.writeFileSync(next, JSON.stringify({ ...current, background: true })); fs.renameSync(next, process.env.FIXTURE_STATE);
   }
   process.stdout.write(`DONE ${current.recordExitCode ?? 0}\n`);
 };

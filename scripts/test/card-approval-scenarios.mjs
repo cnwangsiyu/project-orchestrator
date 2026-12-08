@@ -130,6 +130,16 @@ try {
     await save({ ...asked, ...invalid }, answered);
     assert.match((await read()).error, /invalid device test scope/);
   }
+  await save({ ...asked, deviceTestAlerts: ['legacy annotation'] }, answered);
+  assert.equal((await read()).refusal({ testSha256: alpha }), null);
+  assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
+  await save({ ...asked, deviceUninstall: true }, { ...answered, deviceUninstall: false });
+  assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
+  await save(asked, { ...answered, deviceUninstall: true });
+  assert.equal((await read()).refusal({ uninstall: true }), null);
+  await save(asked, { ...answered, deviceUninstall: 'true' });
+  assert.match((await read()).error, /invalid device test scope/);
+
   const recording = { deviceTestScreenRecord: true };
   await save(asked, answered);
   assert.match((await read()).refusal({ screenRecordSeconds: 1 }), /deviceTestScreenRecord:true/);

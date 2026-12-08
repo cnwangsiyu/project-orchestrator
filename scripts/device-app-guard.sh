@@ -5,11 +5,11 @@
 set -euo pipefail
 
 usage() {
-  echo 'usage: device-app-guard.sh --device ID --bundle BID --project P --expect-name NAME --actual-name NAME|- --actual-version VERSION|- [--pending-test-sha256 SHA256 | --prepared-reclaim-sha256 SHA256 --reclaim-owner OWNER --reclaim-task TASK]' >&2
+  echo 'usage: device-app-guard.sh --device ID --bundle BID --project P --expect-name NAME --actual-name NAME|- --actual-version VERSION|- [--operation install | --pending-test-sha256 SHA256 | --prepared-reclaim-sha256 SHA256 --reclaim-owner OWNER --reclaim-task TASK]' >&2
   exit 2
 }
 
-device= bundle= project= expected= actual_name= actual_version= pending_test_sha= reclaim_sha= reclaim_owner= reclaim_task=
+device= bundle= project= expected= actual_name= actual_version= operation= pending_test_sha= reclaim_sha= reclaim_owner= reclaim_task=
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
@@ -19,6 +19,7 @@ while [ "$#" -gt 0 ]; do
     --expect-name) expected="$2" ;;
     --actual-name) actual_name="$2" ;;
     --actual-version) actual_version="$2" ;;
+    --operation) operation="$2" ;;
     --pending-test-sha256) pending_test_sha="$2" ;;
     --prepared-reclaim-sha256) reclaim_sha="$2" ;;
     --reclaim-owner) reclaim_owner="$2" ;;
@@ -30,6 +31,9 @@ done
 [ -n "$device" ] && [ -n "$bundle" ] && [ -n "$project" ] && [ -n "$expected" ] && [ -n "$actual_name" ] && [ -n "$actual_version" ] || usage
 if [ -n "$reclaim_sha$reclaim_owner$reclaim_task" ]; then
   [ -n "$reclaim_sha" ] && [ -n "$reclaim_owner" ] && [ -n "$reclaim_task" ] && [ -z "$pending_test_sha" ] || usage
+fi
+if [ -n "$operation" ]; then
+  [ "$operation" = install ] && [ -z "$pending_test_sha$reclaim_sha$reclaim_owner$reclaim_task" ] || usage
 fi
 [ "$actual_name" != - ] || [ "$actual_version" = - ] || { echo 'DEVICE-APP-GUARD REFUSED: absent app must use actual-name/version -' >&2; exit 3; }
 [ "$actual_version" != - ] || [ "$actual_name" = - ] || { echo 'DEVICE-APP-GUARD REFUSED: absent app must use actual-name/version -' >&2; exit 3; }
@@ -69,6 +73,18 @@ if (!(row?.project === borrower && row.name === expected && loan?.phase === "act
         exit 0
       fi
       echo 'DEVICE-APP-GUARD REFUSED: observed app does not match the prepared reclaim' >&2
+      exit 3
+    fi
+    if [ "$operation" = install ] && [ "$actual_name" = - ]; then
+      if "$res" device-app list --device "$device" 2>/dev/null | node -e '
+const [bundle, project, expected] = process.argv.slice(1);
+const row = JSON.parse(require("fs").readFileSync(0, "utf8")).find(value => value.bundle === bundle);
+if (!(row?.project === project && row.name === expected && !row.replacement && !row.reclaim)) process.exit(3);
+' "$bundle" "$project" "$expected"; then
+        echo "DEVICE-APP-GUARD PASS: $project owns the empty install slot for $bundle"
+        exit 0
+      fi
+      echo 'DEVICE-APP-GUARD REFUSED: empty install needs a verified own claim without a pending transfer' >&2
       exit 3
     fi
     # Check returns OUR ownership and the expected registered display name.

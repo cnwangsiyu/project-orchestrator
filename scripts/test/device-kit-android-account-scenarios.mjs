@@ -5,7 +5,7 @@ import { androidProcessIds } from '../res/device-platform.mjs';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 withDeviceFixture(({
-  rulesOwner, dir, env, bundle, by, project, update, calls, lease, pass, blocked,
+  rulesOwner, dir, env, bundle, by, project, update, calls, lease, pass, blocked, fastForegroundCommand,
   blockedAfterForegroundWait, register, sha256, approval, readOnlyUrl, card, appendCards, addCard,
   isAndroidStart, isAndroidForeground, isScreencap, assertFailureShot, apk, digest, setupAndroid
 }) => {
@@ -59,8 +59,8 @@ withDeviceFixture(({
     ` 31671\t${env.FIXTURE_BUNDLE}:service with space\r\n  99 [kworker/u16:3 some queue]\n` +
     ` 98 ${env.FIXTURE_BUNDLE}.other\n PID NAME\n 31670 ${env.FIXTURE_BUNDLE}\n`, env.FIXTURE_BUNDLE), [31670, 31671]);
   assert.throws(() => androidProcessIds('PID NAME\nabc malformed', env.FIXTURE_BUNDLE), /inventory row/);
+  assert.equal(pass('open-url', 's21', '--bundle', env.FIXTURE_BUNDLE, '--url', 'fixture://control/page').foreground, true);
   const noDeviceCalls = calls().length;
-  blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, '--url', readOnlyUrl);
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidApproved, '--url', secondUrl + 'x');
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-package'), '--url', readOnlyUrl);
   blocked('PROTECTED_APP', 'open-url', 's21', ...androidAccount, ...approval('C-fixture-android-other-device'), '--url', readOnlyUrl);
@@ -98,7 +98,11 @@ withDeviceFixture(({
   const transition = ['splash-gap', 'starting-window', 'starting-window', ...Array(8).fill('splash'), 'route'];
   update({ androidPID: 0, launchWindow: null, launchActivities: null, focusSequence: transition });
   const coldOpenStart = calls().length;
-  const coldOpen = pass('open-url', 's21', ...openUrlArgs, '--receipt', androidRun);
+  env.FIXTURE_FOREGROUND_TICK = '500';
+  const coldResult = fastForegroundCommand('open-url', 's21', ...openUrlArgs, '--receipt', androidRun);
+  delete env.FIXTURE_FOREGROUND_TICK;
+  assert.equal(coldResult.status, 0, coldResult.stderr);
+  const coldOpen = JSON.parse(coldResult.stdout);
   assert.equal(coldOpen.foreground, true);
   assert.deepEqual(coldOpen.pids, [330]);
   assert.equal(JSON.parse(fs.readFileSync(androidRun)).pids[0], 330);

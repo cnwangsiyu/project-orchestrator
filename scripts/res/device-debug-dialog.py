@@ -177,6 +177,45 @@ def permission_message(root, package):
     return None
 
 
+def permission_controls(root, package, selection):
+    message = permission_message(root, package)
+    if not message:
+        return {}
+    nodes = list(root[0].iter('node'))
+    choices = [(n.get('text') or n.get('content-desc'), bounds(n)) for n in nodes
+               if n.get('enabled') == 'true' and n.get('clickable') == 'true' and bounds(n)]
+    buttons = [label for label, _ in choices if label]
+    result = dict(text=message, buttons=buttons)
+    # The permission controller, not the app, supplies this interpolated title.
+    name = re.escape(selection['name'])
+    if not re.search(r'^(?:(?:Allow|Choose whether to allow)\s+[“"]?' + name + r'[”"]?\s+to\b'
+                     r'|(?:是否)?允许[“"]?' + name + r'[”"]?)', message, re.I):
+        return result
+    if re.search(r'passcode|password|payment|purchase|erase|install.{0,40}profile|software update|trust this computer|apple id|密码|付款|支付|抹掉|描述文件|软件更新', message + ' ' + ' '.join(buttons), re.I):
+        return result
+    precise = [n for n in nodes if n.get('resource-id', '').endswith(':id/permission_location_accuracy_radio_fine')
+               and n.get('checked') == 'false' and n.get('enabled') == 'true' and bounds(n)]
+    ranked = ['Change to allow all the time', 'Allow all the time', 'Always allow', 'Allow full access', 'Allow all', 'While using the app',
+              'While using this app', 'Allow', 'OK', '始终允许', '允许完全访问', '仅在使用该应用时允许', '允许', '确定', 'Only this time']
+    if precise and not selection.get('button') and not selection.get('dismiss'):
+        if len(precise) != 1:
+            return result
+        button, box = 'Precise', bounds(precise[0])
+    else:
+        priorities = [selection['button']] if selection.get('button') else ["Don’t allow", "Don't allow", '不允许'] if selection.get('dismiss') else ranked
+        for label in priorities:
+            matches = [(button, box) for button, box in choices if button and button.casefold() == label.casefold()]
+            if matches:
+                if len(matches) != 1:
+                    return result
+                button, box = matches[0]
+                break
+        else:
+            return result
+    x1, y1, x2, y2 = box
+    return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
+
+
 def account_like(value):
     return bool(re.search(r'[@＠][\w.-]+|(?<!\w)\+?\d(?:[\s().-]*\d){6,}', value))
 
@@ -289,7 +328,7 @@ def approved_ui(root, package, mode, selection):
 
     kind, value, anchor = selection['target']
     attr = {'text': 'text', 'desc': 'content-desc', 'id': 'resource-id'}[kind]
-    candidates = [node for node in usable if label_match(node, attr) == value and (
+    candidates = [node for node in usable if (mode == 'ui-field' and value is None or label_match(node, attr) == value) and (
         mode == 'ui-field' and editable(node) and not private_field(node)
         or mode == 'ui-fixture-tap'
         or mode == 'ui-tap' and any(parent.get('clickable') == 'true' and enabled(parent) and visible(parent)
@@ -345,6 +384,8 @@ try:
         print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
     elif mode == 'post-install':
         print(post_install_marker(root, package))
+    elif mode == 'permission-controls':
+        print(json.dumps(permission_controls(root, package, json.loads(sys.argv[3]))))
     elif mode == 'runtime-permission':
         if message := permission_message(root, package):
             print(json.dumps(message))

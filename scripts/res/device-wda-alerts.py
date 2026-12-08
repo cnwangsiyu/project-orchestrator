@@ -25,35 +25,28 @@ titles = {
     'paste': (('en', '"{app}" Would Like to Paste'), ('zh', '\u201c{app}\u201d\u60f3\u8981\u7c98\u8d34')),
 }
 
-default_kinds = frozenset(('microphone', 'camera', 'photos', 'tracking', 'paste'))
-
 never = (
-    ('trust-computer', r'trust this computer|\u4fe1\u4efb\u6b64\u7535\u8111'),
-    ('developer-trust', r'untrusted (?:enterprise )?developer|trust .*developer|developer mode|\u4e0d\u53d7\u4fe1\u4efb\u7684\u5f00\u53d1\u8005|\u5f00\u53d1\u8005\u6a21\u5f0f'),
-    ('passcode', r'passcode|\u5bc6\u7801|\u53e3\u4ee4'),
-    ('password', r'password'),
-    ('apple-id', r'apple (?:id|account)|\u82f9\u679c\u8d26\u6237'),
-    ('payment', r'payment|purchase|\u4ed8\u6b3e|\u8d2d\u4e70|\u652f\u4ed8'),
-    ('software-update', r'software update|\u8f6f\u4ef6\u66f4\u65b0'),
-    ('carrier', r'\bsim\b|\bcarrier\b|\u8fd0\u8425\u5546'),
-    ('erase-reset', r'\berase\b|\breset\b|\u62b9\u6389|\u91cd\u7f6e'),
-    ('profile-vpn', r'\bvpn\b|install.{0,40}profile|\u63cf\u8ff0\u6587\u4ef6'),
-    ('location-always', r'\balways allow\b|location|\u59cb\u7ec8\u5141\u8bb8|\u4f4d\u7f6e'),
+    ('trust-computer', r'trust this computer|信任此电脑'),
+    ('passcode', r'passcode|password|密码|口令'),
+    ('apple-id', r'apple (?:id|account)|苹果账户'),
+    ('payment', r'payment|purchase|apple pay|付款|购买|支付'),
+    ('software-update', r'software update|软件更新'),
+    ('erase-reset', r'\berase\b|\breset\b|抹掉|还原|恢复出厂'),
+    ('profile-install', r'install.{0,40}profile|安装.{0,12}描述文件'),
 )
 
-buttons = {
-    'allow': {'en': ('Allow',), 'zh': ('\u5141\u8bb8',)},
-    'deny': {'en': ("Don't Allow", 'Don\u2019t Allow'), 'zh': ('\u4e0d\u5141\u8bb8',)},
-    'open': {'en': ('Open',), 'zh': ('\u6253\u5f00',)},
-    'cancel': {'en': ('Cancel',), 'zh': ('\u53d6\u6d88',)},
-    'paste': {'en': ('Allow Paste',), 'zh': ('\u5141\u8bb8\u7c98\u8d34',)},
-    'deny-paste': {'en': ("Don't Allow Paste", 'Don\u2019t Allow Paste'), 'zh': ('\u4e0d\u5141\u8bb8\u7c98\u8d34',)},
-    'no-track': {'en': ('Ask App Not to Track',), 'zh': ('\u8981\u6c42App\u4e0d\u8ddf\u8e2a', '\u8981\u6c42App\u4e0d\u8981\u8ddf\u8e2a')},
-    'all-photos': {'en': ('Allow Full Access',), 'zh': ('\u5141\u8bb8\u5b8c\u5168\u8bbf\u95ee',)},
-    'select-photos': {
-        'en': ('Select Photos', 'Select Photos...', 'Select Photos\u2026', 'Limit Access'),
-        'zh': ('\u9009\u62e9\u7167\u7247', '\u9009\u62e9\u7167\u7247...', '\u9009\u62e9\u7167\u7247\u2026', '\u9650\u5236\u8bbf\u95ee'),
-    },
+# Most permissive first, independent of button order or locale.
+allow = ('Precise: Off', '精确位置：关', 'Turn On All', '全部打开', 'Change to Always Allow', '更改为始终允许',
+         'Always Allow', 'Allow Always', '始终允许', 'Allow Full Access', 'Allow Access to All Photos', 'Allow Access to All Contacts', 'Allow Full Calendar Access', '允许完全访问', '允许访问所有照片',
+         'Allow While Using App', 'Allow While Using the App', '使用App时允许', '使用 App 时允许',
+         'Allow Paste', '允许粘贴', 'Allow', '允许', 'Open', '打开', 'OK', '好', '确定', 'Got It', '知道了', 'Allow Once', '允许一次', 'Allow Add Events Only', 'Select Photos', 'Select Photos…', '选择照片')
+deny = ("Don't Allow", 'Don’t Allow', "Don't Allow Paste", 'Don’t Allow Paste', 'Ask App Not to Track', 'Cancel', '不允许', '取消')
+extra = {
+    'location': r'location|位置', 'notifications': r'(?:critical|time.sensitive) alerts?|notifications|通知|警报',
+    'homekit': r'home data|homekit|家庭数据', 'health': r'health|健康', 'face-id': r'face id|面容',
+    'contacts': r'contacts|通讯录', 'calendar': r'calendar|日历', 'paste': r'paste|粘贴',
+    'camera': r'camera|相机', 'microphone': r'microphone|麦克风', 'motion': r'motion|fitness|运动',
+    'speech-recognition': r'speech recognition|语音识别', 'tracking': r'\btrack(?:ing)?\b|跟踪', 'photos': r'photos|照片', 'bluetooth': r'bluetooth|蓝牙', 'local-network': r'local network|本地网络',
 }
 
 
@@ -61,43 +54,22 @@ def blocked_kind(text):
     return next((kind for kind, pattern in never if re.search(pattern, text, re.IGNORECASE)), None)
 
 
-def classify_alert(title, labels, app, grant, dismiss, body=()):
-    # iOS varies typographic quotes; normalize only these delimiters, not names.
-    blocked = blocked_kind('\n'.join((title, *body)))
+def classify_alert(title, labels, app, dismiss=False, body=(), button=None):
+    blocked = blocked_kind('\n'.join((title, *body, *labels)))
     if blocked:
         return blocked, None
-    match = [(kind, locale) for kind, variants in titles.items() for locale, text in variants
-             if title in (text.format(app=app), text.replace('"{app}"', '\u201c{app}\u201d').format(app=app),
-                          text.replace('\u201c{app}\u201d', '"{app}"').format(app=app))]
-    if len(match) != 1:
-        return 'unrecognized', None
-    kind, locale = match[0]
-    # Routing dialogs may identify a second app in the message, not the title.
-    if kind in ('open-in', 'paste') and any(line.strip() for line in body):
-        return 'unrecognized', None
-    for line in body:
-        for pattern in (r'"([^"\n]+)"', r'\u201c([^\u201d\n]+)\u201d', r'\u300c([^\u300d\n]+)\u300d'):
-            if any(name != app for name in re.findall(pattern, line)):
-                return 'unrecognized', None
-    if kind not in (default_kinds if grant is True else grant or ()):
-        return kind, None
-    if kind == 'tracking':
-        policy = 'no-track'
-    elif kind == 'open-in':
-        policy = 'cancel' if dismiss else 'open'
-    elif kind == 'paste':
-        policy = 'deny-paste' if dismiss else 'paste'
-    elif dismiss:
-        policy = 'deny'
-    elif kind == 'photos':
-        full = isinstance(grant, list) and 'photos-full-access' in grant
-        policy = 'select-photos'
-        if full and any(b in buttons['all-photos'][locale] for b in labels):
-            policy = 'all-photos'
-        elif full and len(labels) == 2 and any(b in buttons['deny'][locale] for b in labels) \
-                and any(b in buttons['allow'][locale] for b in labels):
-            policy = 'allow'
-    else:
-        policy = 'allow'
-    matches = [label for label in labels if label in buttons[policy][locale]]
-    return kind, matches[0] if len(matches) == 1 else None
+    normalized = title.replace('“', '"').replace('”', '"')
+    kind = next((kind for kind, variants in titles.items() for _, template in variants
+                 if normalized == template.format(app=app).replace('“', '"').replace('”', '"')), None)
+    names = re.findall(r'"([^"\n]+)"', normalized)
+    if names and names[0] != app:
+        return 'unverified-owner', None
+    if not kind and re.search(r'(?<!\w)' + re.escape(app) + r'(?!\w)', ' '.join((title, *body))):
+        kind = next((k for k, pattern in extra.items() if re.search(pattern, title, re.I)), None)
+    if kind is None and len(labels) == 1 and labels[0] in ('OK', '好', '确定', 'Got It', '知道了'):
+        kind = 'acknowledgement'
+    priorities = (button,) if button else deny if dismiss and kind else allow if kind else ()
+    for choice in priorities:
+        if choice in labels:
+            return kind or 'named-button', choice if labels.count(choice) == 1 else None
+    return kind or 'unrecognized', None
