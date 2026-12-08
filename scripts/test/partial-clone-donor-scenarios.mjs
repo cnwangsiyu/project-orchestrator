@@ -74,16 +74,24 @@ try {
   const parent = init('parent');
   fs.writeFileSync(path.join(parent, '.gitmodules'), `[submodule "engine"]\npath = engine\nurl = ${pathToFileURL(remote).href}\n`);
   git(parent, 'add', '.gitmodules'); git(parent, 'update-index', '--add', '--cacheinfo', `160000,${pin},engine`);
-  const data = { workspace: parent, parent: '', relative: 'engine', name: 'engine', commit: pin, repository: path.dirname(donorObjects) };
-  const workspace = path.join(tmp, 'remote-worktree');
-  const checkout = spawnSync('python3', ['-c', remoteScripts.checkout, Buffer.from(JSON.stringify({ repository: data.repository,
-    workspace, commit: pin })).toString('base64')], { env, encoding: 'utf8' });
+  git(parent, 'commit', '-qm', 'pin engine');
+  const root = path.join(tmp, 'devbox-run'), slot = 'devbox-cn-1';
+  const slotRepository = path.join(root, 'repos/fixture/app'), workspace = path.join(root, 'wt/fixture/app', slot);
+  fs.mkdirSync(path.dirname(slotRepository), { recursive: true });
+  git(tmp, 'clone', '--bare', parent, slotRepository);
+  git(tmp, '--git-dir=' + slotRepository, 'worktree', 'add', '--detach', workspace, 'HEAD');
+  const data = { root, slot, workspace, slotRepository, parent: '', relative: 'engine', name: 'engine', commit: pin, repository: path.dirname(donorObjects) };
+  const incompleteStore = path.join(root, 'repos/fixture/partial'), missingTree = path.join(root, 'wt/fixture/partial', slot);
+  git(tmp, 'init', '--bare', incompleteStore);
+  fs.writeFileSync(path.join(incompleteStore, 'objects/info/alternates'), donorObjects + '\n');
+  const checkout = spawnSync('python3', ['-c', remoteScripts.checkout, Buffer.from(JSON.stringify({ root, slot, repository: incompleteStore,
+    workspace: missingTree, commit: pin })).toString('base64')], { env, encoding: 'utf8' });
   assert.notEqual(checkout.status, 0); assert.match(checkout.stderr, /worktree donor has incomplete pinned objects/);
-  assert.ok(!fs.existsSync(workspace), 'incomplete worktree donor is rejected before checkout creation');
+  assert.ok(!fs.existsSync(missingTree), 'incomplete worktree donor is rejected before checkout creation');
   const submodule = () => spawnSync('python3', ['-c', remoteScripts.submodule, Buffer.from(JSON.stringify(data)).toString('base64')], { env, encoding: 'utf8' });
   let result = submodule();
   assert.notEqual(result.status, 0); assert.match(result.stderr, /reference donor has incomplete pinned objects/);
-  assert.ok(!fs.existsSync(path.join(parent, 'engine/.git')), 'reference clone is not created from an incomplete store');
+  assert.ok(!fs.existsSync(path.join(workspace, 'engine/.git')), 'reference clone is not created from an incomplete store');
 
   // The marker in the donor's packs is sufficient even without config flags.
   git(donor, 'config', '--unset', 'remote.origin.promisor');
@@ -117,8 +125,8 @@ try {
   assert.ok(!git(imported, 'rev-list', '--objects', '--missing=print', complete.commit).split('\n').some(line => line.startsWith('?')));
   for (let n = 0; n < 5; n++) assert.equal(git(imported, 'cat-file', '-t', `${complete.commit}:file-${n}.txt`), 'blob');
   result = submodule();
-  assert.equal(result.status, 0, result.stderr); assert.equal(git(path.join(parent, 'engine'), 'rev-parse', 'HEAD'), pin);
-  for (let n = 0; n < 5; n++) assert.equal(fs.readFileSync(path.join(parent, 'engine', `file-${n}.txt`), 'utf8'), `fixture payload ${n}\n`);
+  assert.equal(result.status, 0, result.stderr); assert.equal(git(path.join(workspace, 'engine'), 'rev-parse', 'HEAD'), pin);
+  for (let n = 0; n < 5; n++) assert.equal(fs.readFileSync(path.join(workspace, 'engine', `file-${n}.txt`), 'utf8'), `fixture payload ${n}\n`);
   probe = repro();
   assert.equal(probe.status, 0, probe.stderr); assert.equal(JSON.parse(probe.stdout).status, 'PASS');
   console.log('PASS hydrated donor: complete graph accepted, self-contained bundle imports all five blobs, reference submodule checkout succeeds');
