@@ -2446,13 +2446,13 @@ function uploadBudgetError(reason, refusals) {
 const verifiedInput = (entry, input, now, ttlSec) => entry && (!input.path || entry.path === input.path)
   && Number.isFinite(entry.verifiedAt) && 0 <= now - entry.verifiedAt && now - entry.verifiedAt < ttlSec;
 
-async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare, readOnly=false, deadline }={}) {
+async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare, readOnly=false, deadline, killGrace=1000 }={}) {
   const settings = opts.inputSettings || inputSettings(sharedDir());
   const file = indexFile(cacheDir(),row.host); fs.mkdirSync(path.dirname(file),{recursive:true});
   // Verification holds the lock across SSH hashing; other shards wait for it (up to 20 min) and then reuse the fresh index.
   return withStateLock(file, async () => {
     const index = readIndex(cacheDir(),row.host), now=Date.now()/1000;
-    const sshOptions = deadline === undefined ? {state,timeout} : {state,deadline,noRetry:true,killGrace:1000};
+    const sshOptions = deadline === undefined ? {state,timeout} : {state,deadline,noRetry:true,killGrace};
     const root = prepare?.data.root || await hostRoot(row,state,{deadline:deadline ?? Date.now()+timeout,killGrace:sshOptions.killGrace});
     const probes=[];
     for (const input of inputs) {
@@ -2589,11 +2589,12 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
         });
       } finally { clearInterval(timer); }
       const durationSec = (performance.now()-started)/1000;
-      if (overBudget && result.code && !state.cancel && remaining() > 0) {
+      if (overBudget && result.code && !state.cancel) {
         // Killing SSH can race the receiver's atomic publish. Only a live hash
         // readback (not sender bytes or the last progress line) proves success.
+        const deadline = Date.now() + Math.min(120000, remaining());
         try {
-          const index = await verifyInputs(row,[input],opts,state,{force:true,deadline:Date.now()+remaining()});
+          const index = await verifyInputs(row,[input],opts,state,{force:true,deadline,killGrace:0});
           if (index.inputs[inputKey(input)]?.path === target) verified = index;
         } catch { /* Unconfirmed; keep the budget refusal. */ }
       }
@@ -2928,7 +2929,7 @@ export function runBudgets(opts, stop, now = Date.now, schedule = setTimeout, un
 export function commandOutcome(exit, expiredBudget, signal, started = true) {
   if (expiredBudget === 'queue-transfer') return { outcome: 'queue-transfer-timeout', expiredBudget,
     message: 'queue/transfer limit reached; command did not get its budget' };
-  if (exit === 124 || expiredBudget === 'command') return { outcome: 'command-timeout', expiredBudget: 'command', message: 'command timed out (--timeout command budget)' };
+  if ((started && exit === 124) || expiredBudget === 'command') return { outcome: 'command-timeout', expiredBudget: 'command', message: 'command timed out (--timeout command budget)' };
   if (signal || [129, 130, 143].includes(exit)) return { outcome: 'cancelled', message: `command cancelled (exit=${exit}${signal ? ` signal=${signal}` : ''})` };
   if (!started && exit !== 0) return { outcome: 'preparation-failed', message: `command did not start; preparation exit=${exit}` };
   return { outcome: exit === 0 ? 'success' : 'command-failed', message: exit === 0 ? 'command succeeded (exit=0)' : `command failed (exit=${exit})` };

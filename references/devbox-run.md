@@ -113,7 +113,8 @@ Prewarm summaries can also report `already-cached` (exit 0) or `nothing-seeded`
 Timeouts also record `expiredBudget: "command"` or `"queue-transfer"` on shards
 and attempts. Queue/transfer expiry prints “queue/transfer limit reached;
 command did not get its budget” and is a preparation limit, with exit 125.
-Attempts preserve `commandExit` separately from later cleanup/return errors.
+A preparation substep that times out before command launch is not a command
+timeout. Attempts preserve `commandExit` separately from later cleanup/return errors.
 Every command outcome line, including artifact failure diagnostics, derives
 from the exit/signal; recovered exit 124 always prints a command timeout.
 `commandTimeoutMin` and `queueTimeoutMin` appear in the summary. Phase timings
@@ -1406,13 +1407,15 @@ miss without a rate sample from the last 15 minutes triggers a 16 MiB upload
 probe after admission. The probe is bounded by 45 seconds and the remaining
 input budget; its scratch data is cleaned before proceeding. Probe progress and
 host reselection never renew the overall queue/input deadline. During the
-upload, the runner uses the cumulative receiver rate and the same estimate
-margin as preflight, after at least 20 seconds and 10% of the wire bytes. A pause
-alone is not a refusal unless it eats the remaining slack. A budget refusal does
-not override a hard failure on another slot. Measured refusals report archive
-size, measured rate, estimated seconds and remaining budget: prewarm the archive
-or size `--queue-timeout` for the full archive at the measured rate plus other
-preparation time.
+upload, after at least 20 seconds and 10% of the wire bytes, the runner uses the
+better of the cumulative and recent receiver rates. An overrun must persist
+across progress reports at the raw rate, without the preflight margin. A pause
+alone is not a refusal unless it eats the remaining slack. If an abort races
+publish, hash readback is capped at 120 seconds and by the remaining input budget.
+A budget refusal does not override a hard failure on another slot. Measured
+refusals report archive size, measured rate, estimated seconds and remaining
+budget: prewarm the archive or size `--queue-timeout` for the full archive at the
+measured rate plus other preparation time.
 
 To inspect a link and local disk explicitly, use
 `node scripts/devbox-run.mjs probe-upload --host <registered-host> --out <new-task-directory> --reason '<why this host>' [--mib 16..64]`.

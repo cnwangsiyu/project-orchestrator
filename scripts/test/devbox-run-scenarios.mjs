@@ -235,6 +235,7 @@ if(c.postStartFailure&&op==='run'){
  console.error(command.match(/'(DEVBOX_STARTED_[^']+)'/)[1]);console.error(c.postStartMessage||'Connection closed by remote host');process.exit(255);
 }
 if(op==='probe') {
+ if(c.rootProbeExit)process.exit(c.rootProbeExit);
  if(c.probeFailure)process.exit(1);
  const root=d.root||path.join(c.dir,'remote',host,c.dataDisk===false?'home':'data00',d.user,'devbox-run');fs.mkdirSync(root,{recursive:true});
  console.log(JSON.stringify({root,user:d.user,fs:c.dataDisk===false?'/':'/data00',freeGiB:100,totalGiB:200,cores:8,memGiB:32,probedAt:new Date().toISOString()}));return;
@@ -1597,7 +1598,18 @@ async function uploadBudgetScenarios() {
   assert.ok(scores.some(score=>score.uploadBudget) && scores.some(score=>!score.uploadBudget&&!score.eligible));
   assert.ok(!pinned.events().some(event=>event.op==='take'));
   returned(pinned);
-  console.log('PASS cold probe, nonwaiting alternate, sustained receiver slowdown, publish race and hard failure precedence');
+
+  const probe = make({rootProbeExit:124});
+  const probeTimedOut = await run(probe,['--input',input,'--queue-timeout','1'],'true');
+  assert.equal(probeTimedOut.code,124,probeTimedOut.stdout+probeTimedOut.stderr);
+  assert.equal(probeTimedOut.summary.outcome,'preparation-failed');
+  assert.equal(probeTimedOut.summary.expiredBudget,undefined);
+  const probeAttempt = probeTimedOut.summary.shards[0].attempts[0];
+  assert.equal(probeAttempt.outcome,'preparation-failed');
+  assert.match(probeAttempt.error,/root probe failed \(124\)/);
+  assert.ok(!probe.events().some(event=>event.op==='run'));
+  returned(probe);
+  console.log('PASS cold probe, nonwaiting alternate, sustained receiver slowdown, publish race, hard failure precedence and preparation timeout outcome');
 }
 
 async function seedPolicyScenarios() {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { remoteScripts, withStateLock } from '../devbox-run.mjs';
+import { commandOutcome, remoteScripts, withStateLock } from '../devbox-run.mjs';
 import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds, watchSeedUpload } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
@@ -32,38 +32,56 @@ try {
   assert.equal(uploadSeconds(coldArchive,{at:1,MBps:10},1001),null,'stale rates must be remeasured');
   assert.equal(uploadSeconds({ ...coldArchive, seedBytes: 40e6 },{at:1000,MBps:2},1001),40,'estimate uses the wire archive, not the inner file size');
   assert.equal(placement([{slot:'cold',host:'one'}],[{...coldArchive,seedBytes:40e6}],{},{},{now:1001,uploadRates:{one:{at:1,MBps:10}}})[0].unmeasuredUpload,true);
+  // Receiver reports every 5 seconds; the watch checks every second.
+  const steady = mbps => [[Infinity, mbps]];
+  const traces = [
+    { name:'noisy first window', mb:900, budget:240, rates:[[10,3], ...steady(5)], finish:184 },
+    { name:'steady 4.6 MB/s', mb:900, budget:240, rates:steady(4.6), finish:196 },
+    { name:'steady 4.8 MB/s', mb:900, budget:240, rates:steady(4.8), finish:188 },
+    { name:'30s slow start then 8 MB/s', mb:900, budget:240, rates:[[30,1], ...steady(8)], finish:139 },
+    { name:'30s slow start then 10 MB/s', mb:1000, budget:300, rates:[[30,1], ...steady(10)], finish:127 },
+    { name:'60s slow start then 20 MB/s', mb:1000, budget:300, rates:[[60,1], ...steady(20)], finish:107 },
+    { name:'15s quiet with slack', mb:1000, budget:3600, rates:[[40,5], [15,0], ...steady(5)], finish:215 },
+    { name:'120s quiet with slack', mb:1000, budget:3600, rates:[[40,5], [120,0], ...steady(5)], finish:320 },
+    { name:'hopeless 1 GB', mb:1000, budget:240, rates:steady(1), abort:[105,110] },
+    { name:'hopeless 10 GB', mb:10000, budget:600, rates:steady(2), abort:[505,510] },
+    { name:'full stall after 50 MB', mb:1000, budget:240, rates:[[10,5], ...steady(0)], abort:[68,80] },
+  ];
+  assert.equal(uploadSeconds({ ...coldArchive, archiveBytes:900e6 },{at:1000,MBps:5},1001),240,
+    'the review trace uses the exact guarded preflight estimate at 5 MB/s');
+  for (const { name, mb, budget, rates, finish, abort } of traces) {
+    let second = 0, bytesReceived = 0, segment = 0, elapsed = 0, refusal;
+    const watch = watchSeedUpload(mb*1e6, () => (budget-second)*1000, { now:() => second*1000, plannedMBps:5 });
+    watch.observe({ phase:'receive-extract', bytesReceived });
+    while (second < budget && bytesReceived < mb*1e6) {
+      const [duration, mbps] = rates[segment];
+      bytesReceived = Math.min(mb*1e6, bytesReceived + mbps*1e6);
+      if (++elapsed === duration) { segment++; elapsed = 0; }
+      second++;
+      if (bytesReceived === mb*1e6) watch.observe({ phase:'verify', bytesReceived });
+      else if (second % 5 === 0) watch.observe({ phase:'receive-extract', bytesReceived });
+      refusal = watch.check();
+      if (refusal) break;
+    }
+    if (abort) {
+      assert.ok(refusal, `${name} must abort before the deadline`);
+      assert.ok(second >= abort[0] && second <= abort[1], `${name} abort at ${second}s outside ${abort.join('–')}s`);
+      assert.equal(refusal.estimateSec, refusal.remainingBytes / (refusal.MBps * 1e6), `${name} must project at the raw rate`);
+    } else {
+      assert.equal(refusal,null,`${name} must not abort at ${second}s`);
+      assert.equal(bytesReceived,mb*1e6,name);
+      assert.equal(second,finish,name);
+    }
+  }
   let time = 0;
-  const monitor = (budget, plannedMBps = 5) => {
-    time = 0;
-    const watch = watchSeedUpload(1e9, () => budget - time, { now:() => time, plannedMBps });
-    const receive = (at, bytesReceived, phase = 'receive-extract') => {
-      time = at; watch.observe({ phase, bytesReceived }); return watch.check();
-    };
-    receive(0,0);
-    return { watch, receive };
-  };
-  const roomy = monitor(3655000);
-  assert.equal(roomy.receive(40000,200e6),null);
-  time = 55000; assert.equal(roomy.watch.check(),null,'15s without a report is not fatal with 3600s remaining');
-  time = 101000; assert.equal(roomy.watch.check(),null,'even a longer stall still fits when it has not consumed the slack');
-  assert.equal(roomy.receive(105000,700e6),null,'a healthy link can recover after a stall');
-  const noisy = monitor(270000);
-  assert.ok(uploadSeconds(coldArchive,{at:1000,MBps:5},1001)<270,'the guarded preflight admits this transfer');
-  assert.equal(noisy.receive(10000,30e6),null,'do not refuse on the noisy 3 MB/s first window');
-  assert.equal(noisy.receive(20000,90e6),null,'wait for a meaningful share of the wire bytes');
-  assert.equal(noisy.receive(30000,160e6),null,'cumulative rate recovers');
-  const slow = monitor(240000, 10);
-  assert.equal(slow.receive(10000,65e6),null);
-  assert.equal(slow.receive(19000,105e6),null,'even enough bytes need a minimum observation time');
-  assert.deepEqual(slow.receive(25000,125e6),{archiveBytes:1e9,MBps:5,estimateSec:233.75,remainingSec:215,remainingBytes:875e6},
-    'a sustained rate that cannot fit is refused with the preflight margin');
-  assert.equal(slow.receive(26000,1e9,'verify'),null,'verification is not part of the receiver rate');
-  const stalled = monitor(155000, 10);
-  assert.equal(stalled.receive(20000,200e6),null);
-  time = 39000; assert.equal(stalled.watch.check(),null,'a quiet receiver still has slack');
-  time = 55000;
-  assert.deepEqual(stalled.watch.check(),{archiveBytes:1e9,MBps:10,estimateSec:115,remainingSec:100,remainingBytes:800e6},
-    'the stall itself consumed the remaining slack');
+  const watch = watchSeedUpload(1e9, () => 60000-time, { now:() => time });
+  watch.observe({ phase:'receive-extract', bytesReceived:0 });
+  time = 10000; watch.observe({ phase:'receive-extract', bytesReceived:120e6 });
+  assert.equal(watch.check(),null);
+  time = 15000; watch.observe({ phase:'receive-extract', bytesReceived:150e6 });
+  assert.equal(watch.check(),null,'even enough bytes and two overruns need a minimum observation time');
+  time = 20000; watch.observe({ phase:'verify', bytesReceived:930e6 });
+  time = 59000; assert.equal(watch.check(),null,'receiver verification is not a transfer stall');
   const [input] = manifest([`name=sdk,hash=${hash},rebuildable=yes,cost=27m,size=20`]);
   assert.throws(()=>manifest([`name=sdk,name=other,hash=${hash},rebuildable=yes,cost=1s,size=1`]));
   assert.equal(input.costSec,1620); assert.equal(duration('43s'),43);
@@ -120,6 +138,12 @@ try {
   await withStateLock(lockFile,()=>{merged=true;fs.writeFileSync(lockFile,'merged');},10,{cancel:0});
   assert.equal(merged,true);assert.equal(fs.existsSync(lock),false,'crashed holder lock is recovered');
   fs.mkdirSync(lock);fs.writeFileSync(path.join(lock,'owner'),String(process.pid));
+  await assert.rejects(withStateLock(lockFile,()=>assert.fail('expired lock entered'),1500,undefined,Date.now()), error => {
+    assert.match(error.message,/state lock deadline expired/);
+    assert.equal(commandOutcome(error.code,undefined,undefined,false).outcome,'preparation-failed');
+    assert.equal(commandOutcome(error.code).outcome,'command-timeout','a recorded command exit 124 still means timeout');
+    return true;
+  });
   const state={cancel:0}, started=Date.now();let ran=false;
   const cancel=setTimeout(()=>{state.cancel=143;},100);
   await assert.rejects(withStateLock(lockFile,()=>{ran=true;},1500,state),error=>error.code===143 && /cancelled while waiting/.test(error.message));

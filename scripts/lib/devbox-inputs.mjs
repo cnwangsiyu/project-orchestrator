@@ -73,30 +73,44 @@ export function describeUploadBudget({ name, archiveBytes, MBps, estimateSec, re
 }
 
 export function watchSeedUpload(archiveBytes, remaining, { now = () => performance.now(), plannedMBps } = {}) {
-  let receiving = false, started, latest, checked;
+  let receiving = false, started, latest, checked, overSince;
+  const samples = [];
   return {
     observe(progress) {
       receiving = progress.phase === 'receive-extract';
       if (!receiving) return;
       const at = now(), bytesReceived = progress.bytesReceived;
       started ??= at;
-      if (!latest || bytesReceived > latest.bytesReceived) latest = { at, bytesReceived };
+      if (latest && bytesReceived <= latest.bytesReceived) return;
+      latest = { at, bytesReceived };
+      samples.push(latest);
+      while (samples[0].at < at - 30000) samples.shift();
     },
     check() {
       if (!receiving || !latest || latest.bytesReceived >= archiveBytes) return null;
       const elapsedSec = (latest.at - started) / 1000;
-      const observedMBps = elapsedSec >= 20 && latest.bytesReceived >= archiveBytes * 0.1
-        ? latest.bytesReceived / 1e6 / elapsedSec : null;
+      let observedMBps;
+      if (elapsedSec >= 20 && latest.bytesReceived >= archiveBytes * 0.1) {
+        const first = samples[0], windowSec = (latest.at - first.at) / 1000;
+        const recentMBps = windowSec >= 15 ? (latest.bytesReceived - first.bytesReceived) / 1e6 / windowSec : 0;
+        observedMBps = Math.max(latest.bytesReceived / 1e6 / elapsedSec, recentMBps);
+      }
       const remainingBytes = archiveBytes - latest.bytesReceived, remainingSec = remaining() / 1000;
       const quietSec = (now() - latest.at) / 1000;
-      // Rate decisions use a new cumulative sample, not the polling clock. In
-      // a stall, keep the last credible rate and wait until the pause eats its slack.
       const stalled = quietSec >= Math.max(15, Math.min(60, (remainingSec + quietSec) / 4));
       const MBps = stalled ? observedMBps ?? plannedMBps : observedMBps;
-      if (!MBps || !stalled && (latest === checked || quietSec >= 5)) return null;
-      if (!stalled) checked = latest;
-      const estimateSec = budgetSeconds(remainingBytes, MBps);
-      return estimateSec >= remainingSec ? { archiveBytes, MBps, estimateSec, remainingSec, remainingBytes } : null;
+      if (!MBps || (!stalled && (latest === checked || quietSec >= 5))) return null;
+      // The full preflight margin is for planning, not proof of a live overrun.
+      const estimateSec = transferSeconds(remainingBytes, MBps);
+      if (!stalled) {
+        checked = latest;
+        if (estimateSec <= remainingSec) overSince = undefined;
+        else overSince ??= latest.at;
+        // Let at least one full reporting interval confirm a raw overrun so a
+        // slowdown at startup doesn't win just as the recent rate is recovering.
+        if (overSince === undefined || latest.at - overSince < 5000) return null;
+      }
+      return estimateSec > remainingSec ? { archiveBytes, MBps, estimateSec, remainingSec, remainingBytes } : null;
     },
   };
 }
