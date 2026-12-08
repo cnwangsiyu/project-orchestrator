@@ -59,8 +59,10 @@ try {
   assert.equal(audited.pick.contextWindow, 600000);
   assert.match(audited.why.join('\n'), /600,000 raw tokens/);
   const oneShot = JSON.parse(cli(['second-opinion', '--against', 'claude', '--exclude-model', 'gpt-6.1-sol', '--context', 'large', '--json']));
-  assert.equal(oneShot.pick?.launcher, 'traecli-exec', JSON.stringify(oneShot.why));
-  assert.match(oneShot.pick.command, /model_context_window=600000/);
+  // Owner 2026-12-07: every NORMAL company launch keeps automatic 15-minute patience via the worker wrapper.
+  assert.equal(oneShot.pick?.launcher, 'codex-worker', JSON.stringify(oneShot.why));
+  assert.match(oneShot.pick.command, /--context large/);
+  assert.equal(oneShot.pick.contextWindow, 600000);
   fs.writeFileSync(snapshot, JSON.stringify(raw));
   const unsupported = JSON.parse(cli([...args, '--exclude-account', 'trae', '--context', 'large', '--json']));
   assert.equal(unsupported.pick.account, 'ttadk');

@@ -85,7 +85,10 @@ try {
   pick('TTADK Sol precedes scoped Cursor', { cursor: true, category: 'review', ttadk: true }, OLD, 'ttadk');
   const uncertain = fixture({ legacy: 1, astra: 1 });
   const unknownSnapshot = createSnapshot({ ...uncertain.snapshot, accounts: uncertain.snapshot.accounts.map(a => a.id === 'ttadk' ? { ...a, auth: null, transport: null } : a) });
-  assert.equal(routePure(uncertain.task, unknownSnapshot).kind, 'blocked', 'unknown login status retains personal quota gate');
+  const unknownPlan = routePure(uncertain.task, unknownSnapshot);
+  assert.equal(unknownPlan.kind, 'launch', 'unknown TTADK cannot grant personal quota, but the qualified TRAE queue remains a dead-end fallback');
+  assert.equal(unknownPlan.primary.candidate.accountId, 'trae');
+  assert.equal(unknownPlan.primary.personalFallback, null);
   pick('LIGHT Sol rungs use the same fresh short-queue release order', { latest: 0, older: 80, legacy: 0, astra: 0, telemetry: { [SOL]: queue(5) }, category: 'lookup' }, SOL);
   pick('HARD retains Astra before legacy Sol', { latest: 80, older: 80, telemetry: {}, category: 'implement-hard' }, ASTRA);
   const hardLogin = pick('HARD known down company login supports standing personal fallback', { latest:0, older:0, legacy:0, astra:0, category:'implement-hard', personalModels:[SOL,ASTRA] }, ASTRA, 'main');
@@ -116,13 +119,33 @@ try {
       if (model === LEGACY && !option.blocked) assert.equal(option.belowTier, false);
     }
   }
-  const deferred = fixture({ legacy:1, astra:1, grant:false });
-  // All priority-short normal candidates, including Astra, appear in reset reasons.
-  const companyOnlyTask = { ...deferred.task, exclusions:[{scope:'account',value:'main'},{scope:'account',value:'claude'}] };
-  const deferPlan = routePure(companyOnlyTask, deferred.snapshot);
-  assert.equal(deferPlan.kind, 'defer');
-  assert.match(deferPlan.reason.text, /gpt-6.2-astra/);
-  assert.match(deferPlan.reason.text, /gpt-6-astra/);
+  for (const left of [0, 1]) {
+    const deadEnd = pick(`${left} units and no standing grant launches the best Sol queue`,
+      { latest:left, older:left, legacy:left, astra:left, grant:false }, SOL);
+    assert.match(deadEnd.view.why.join(' '), /headroom-short or depleted buckets/);
+    const companyOnly = createSnapshot({ ...deadEnd.snapshot, accounts:deadEnd.snapshot.accounts.filter(a => a.id !== 'main'),
+      lanes:deadEnd.snapshot.lanes.filter(l => l.accountId !== 'main') });
+    const companyPlan = routePure(deadEnd.task, companyOnly);
+    assert.equal(companyPlan.kind, 'launch');
+    assert.equal(companyPlan.primary.candidate.modelId, SOL);
+    assert.ok(validatePlan(companyPlan, companyOnly).ok);
+    pick(`${left} units and excluded modern Sol queues selects legacy Sol next`,
+      { latest:left, older:left, legacy:left, astra:left, grant:false, flags:['--exclude-model', `${SOL},${OLD}`] }, LEGACY);
+    const astraQueue = pick(`${left} units and only Astra qualified launches its queue`,
+      { latest:left, older:left, legacy:left, astra:left, grant:false, flags:['--exclude-model', `${SOL},${OLD},${LEGACY}`] }, ASTRA);
+    assert.ok(!astraQueue.view.why.some(s => s.includes('2026-12-01')));
+    const astraOnly = createSnapshot({ ...astraQueue.snapshot, accounts:astraQueue.snapshot.accounts.filter(a => a.id !== 'main'),
+      lanes:astraQueue.snapshot.lanes.filter(l => l.accountId !== 'main') });
+    const astraPlan = routePure(astraQueue.task, astraOnly);
+    assert.equal(astraPlan.kind, 'launch');
+    assert.equal(astraPlan.primary.candidate.modelId, ASTRA);
+    assert.ok(validatePlan(astraPlan, astraOnly).ok);
+  }
+  const blocked = fixture({ latest:0, older:0, legacy:0, astra:0, grant:false });
+  const restricted = createSnapshot({ ...blocked.snapshot, health:models.map(modelId => ({accountId:'trae',modelId,restricted:true,generation:'fixture'})) });
+  assert.equal(routePure(blocked.task, restricted).kind, 'blocked', 'model restriction is not a queue fallback');
+  const noLogin = createSnapshot({ ...blocked.snapshot, accounts:blocked.snapshot.accounts.map(a => a.id === 'trae' ? {...a,auth:false} : a) });
+  assert.equal(routePure(blocked.task, noLogin).kind, 'blocked', 'a denied login cannot launch a queue');
   console.log('PASS queue-switch qualification shares service predicates and treats eligible 5.6-Sol as NORMAL');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

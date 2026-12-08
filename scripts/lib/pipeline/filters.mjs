@@ -56,7 +56,7 @@ export function pExclusions(t, s, c) {
     && (e.scope === 'account' ? e.value === c.accountId : e.scope === 'family' ? e.value === c.family : matchesModel(e.value, c.modelId)));
   return excluded ? deny('pExclusions', 'EXCLUDED', 'Candidate matches an explicit exclusion.', c) : pass('pExclusions');
 }
-export function pAvailable(t, s, c) {
+export function pAvailable(t, s, c, context = {}) {
   const { account: a, model: m, lane: l } = candidateParts(s, c);
   if (!a || !m || !l || !known(a.catalog)?.includes(c.modelId) || !m.efforts.includes(c.effort) || !known(l.efforts)?.includes(c.effort)
     || l.accountId !== a.id || l.modelId !== m.id || l.harness !== c.harness || l.harness === 'UNKNOWN'
@@ -92,6 +92,8 @@ export function pAvailable(t, s, c) {
   const estimate = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
     ? estimateCandidate(t, s, c) : null;
   const exhausted = unavailableDayQuota(a, l, s, { estimate });
+  if (exhausted && a.kind === 'trae' && context.normalQueueFallbackIds?.includes(c.id))
+    return { ...pass('pAvailable'), normalQueueFallback: true };
   if (exhausted && !(a.kind === 'trae' && t.flags['allow-low-priority-queue']))
     return deny('pAvailable', exhausted.code ?? 'DAY_QUOTA_EXHAUSTED', exhausted.headroom
       ? `${quotaHeadroomText(a.id, m.id, exhausted.headroom)}; low-priority admission: ${exhausted.reason}`
@@ -144,7 +146,7 @@ export function pTierFloor(t, s, c, context = {}) {
     && t.queueOwnerChoice.decisionId && account.kind === 'trae' && t.queueOwnerChoice.allowLowerFloor && !releaseFallback;
   const normalAstra = rung === 'astra' && t.tier === 'normal' && account.kind === 'trae';
   if (normalAstra && t.category !== 'image-read' && !explicitEscalation) {
-    if (!estimateCandidate(t, s, c).balance?.admission?.highPriority)
+    if (!estimateCandidate(t, s, c).balance?.admission?.highPriority && !context.normalQueueFallbackIds?.includes(c.id))
       return deny('pTierFloor', 'NORMAL_ASTRA_PRIORITY_REQUIRED', 'C-20261204-astra-normal requires high-priority TRAE Astra quota.', c);
     const solRows = context.companyRows?.length ? context.companyRows : enumerateCandidates(t, s).candidates
       .filter(candidate => company(candidateParts(s, candidate).account) && ['sol', 'gpt-5.6-sol'].includes(policyModel(candidate.modelId)))

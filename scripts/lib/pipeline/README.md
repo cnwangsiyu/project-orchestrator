@@ -133,3 +133,11 @@ LIGHT retains Terra/Flash preference; within Sol, fresh <=15-minute depleted
 starts rank by release just like NORMAL. HARD order stays unchanged, while
 known-negative company login can establish its existing personal grant.
 Active overdue turns reserve at least one remaining minute, prorated to reset.
+
+`assessment.mjs` shares capacity qualification between routing and plan
+validation. In a NORMAL dead end, otherwise qualified TRAE rows blocked only
+by headroom or bucket depletion can launch as fallback queues in ladder order.
+The same decision controls queue choices; it is recomputed from the snapshot
+and cannot be supplied through a route flag. Granted personal alternatives and
+any serving company lane prevent this exception. Observed stalls, provider/login
+blocks, restrictions, capabilities, resources and actual floors remain gates.

@@ -166,7 +166,15 @@ export function orderCandidates(task, snapshot, rows) {
     } else {
       // No admitted alternative: preserve the best qualified company queue,
       // rather than replacing the old launch with a personal approval block.
-      normalCompanyFallback = cohort.some(r => r.ok && company(parts(r).account));
+      normalCompanyFallback = !cohort.some(readyPersonal)
+        && !cohort.some(r => r.ok && normalCompanyCanServe(task, snapshot, r))
+        && cohort.some(r => r.ok && company(parts(r).account));
+      const queues = normalCompanyFallback ? cohort.filter(r => r.ok && company(parts(r).account)
+        && Number.isFinite(normalCompanyRank(snapshot, r))) : [];
+      if (queues.length) {
+        const rank = Math.min(...queues.map(r => normalCompanyRank(snapshot, r)));
+        cohort = queues.filter(r => normalCompanyRank(snapshot, r) === rank);
+      }
     }
   }
   // Other tiers and special channels retain their existing Cursor preference.

@@ -1,4 +1,4 @@
-import { company, policyModel, adversarial } from './common.mjs';
+import { company, policyModel, adversarial, known } from './common.mjs';
 import { candidateParts } from './candidates.mjs';
 import { TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 
@@ -39,4 +39,19 @@ export function normalCompanyCanServe(task, snapshot, row) {
   // NORMAL reserves legacy Sol and Astra for priority quota with headroom.
   return !normalCompanyOrder(task) || rank < 4 || rank > 6
     || row.estimate.balance?.admission?.highPriority === true;
+}
+
+// Owner 2026-12-07: a NORMAL dead end may still launch a qualified TRAE queue.
+// Never reinterpret login, provider denial, restrictions, scope or actual floors.
+export function normalQueueFallbackCandidates(task, snapshot, rows) {
+  if (!normalCompanyOrder(task) || known(snapshot.resources)?.held === true || task.deviceId || task.flags['device-lease'] || task.flags['shared-lock']) return [];
+  if (rows.some(row => normalCompanyCanServe(task, snapshot, row)
+    || !company(candidateParts(snapshot, row.candidate).account) && row.predicates.every(p => p.ok)
+      && !row.estimate.stalled && !row.estimate.capacityReset && row.estimate.startDelayMin === 0)) return [];
+  return rows.filter(row => candidateParts(snapshot, row.candidate).account.kind === 'trae'
+    && Number.isFinite(normalCompanyRank(snapshot, row)) && !row.estimate.stalled && !row.estimate.capacityReset
+    && row.predicates.every(p => p.ok || p.ruleId === 'pAvailable'
+      && ['QUOTA_HEADROOM', 'DAY_QUOTA_EXHAUSTED'].includes(p.reason?.code)
+      || p.ruleId === 'pTierFloor' && p.reason?.code === 'NORMAL_ASTRA_PRIORITY_REQUIRED'))
+    .map(row => row.candidate.id);
 }

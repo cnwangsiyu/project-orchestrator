@@ -1,3 +1,5 @@
+import { assessCandidates } from './assessment.mjs';
+import { normalCompanyOrder } from './company-service.mjs';
 import { evaluateCandidate, pReviewerSet } from './filters.mjs';
 import { enumerateCandidates, candidateParts } from './candidates.mjs';
 import { company, result, stable } from './common.mjs';
@@ -36,10 +38,20 @@ export function validatePlan(plan, snapshot, { proposed = null } = {}) {
       predicates: evaluateCandidate(seat.task, snapshot, candidate, context), estimate: estimateCandidate(seat.task, snapshot, candidate) })) : null;
     const eligibleCompany = companyRows ? companyRows.some(r => r.predicates.every(p => p.ok))
       : companyCandidates.some(c => evaluateCandidate(seat.task, snapshot, c, context).every(p => p.ok));
-    checks.push(...validateSeat(seat.task, snapshot, seat.candidate, { ...context, companyEligible: eligibleCompany,
+    const qualification = { ...context, companyEligible: eligibleCompany,
       ...(companyRows ? { companyRows, tierDowngrade: companyWouldDowngrade(seat.task, snapshot, companyRows) } : {}),
       companyUnknown: enumeration.diagnostics.some((d) => snapshot.accounts.some((a) => company(a) && d.subjects.includes(a.id))),
-      ...(seat === plan.primary ? { proposed } : {}) }));
+      ...(seat === plan.primary ? { proposed } : {}) };
+    let predicates = validateSeat(seat.task, snapshot, seat.candidate, qualification);
+    const failures = predicates.filter(p => !p.ok);
+    if (failures.length && normalCompanyOrder(seat.task) && candidateParts(snapshot, seat.candidate).account.kind === 'trae'
+      && failures.every(p => p.ruleId === 'pAvailable' && ['QUOTA_HEADROOM', 'DAY_QUOTA_EXHAUSTED'].includes(p.reason?.code)
+        || p.ruleId === 'pTierFloor' && p.reason?.code === 'NORMAL_ASTRA_PRIORITY_REQUIRED')) {
+      const assessed = assessCandidates(seat.task, snapshot, context);
+      predicates = validateSeat(seat.task, snapshot, seat.candidate, { ...qualification,
+        ...assessed.qualification, ...(seat === plan.primary ? { proposed } : {}) });
+    }
+    checks.push(...predicates);
     check(argvMatches(plan, seat), 'LAUNCH_ARGV_MISMATCH', 'Launch arguments must match account/model/effort, scope and sandbox.');
     check(seat.dependsOnRoles.every((r) => allSeats.some((s) => s.role === r) && r !== seat.role), 'DEPENDENCY_UNKNOWN', 'Seat dependency does not resolve.');
     if (seat !== plan.primary) check(seat.task.contentLabels.every((l) => l === 'adversarial' || plan.task.contentLabels.includes(l))

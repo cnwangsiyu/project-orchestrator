@@ -53,7 +53,9 @@ export function presentRoute(plan, view, context) {
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
   if (plan.kind==='launch' && t.tier==='normal' && t.category!=='image-read' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
-    why.push('C-20261204-astra-normal: no qualified company Sol lane can serve; high-priority TRAE Astra precedes downgrades and personal quota.');
+    why.push(seat.estimate.balance?.admission?.highPriority
+      ? 'NORMAL company order 2026-12-07: modern Sol, TTADK, scoped Cursor and priority 5.6-Sol cannot serve; priority TRAE Astra is the next company rung.'
+      : 'NORMAL dead-end fallback 2026-12-07: no company lane can serve and no granted alternative can start; launching the qualified TRAE Astra low-priority queue.');
   if(c && candidateParts(snapshot,c).account.kind==='chatgpt' && plan.trace?.comparator?.personalLaunchWhy)
     why.push(plan.trace.comparator.personalLaunchWhy);
   const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)
@@ -65,7 +67,7 @@ export function presentRoute(plan, view, context) {
   if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
-    const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6-astra'].includes(c.modelId)
+    const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol'].includes(c.modelId)
       ? `NORMAL company ${c.accountId}/${c.modelId} under the routing decision 2026-12-07`
       : `${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision})`;
     why.push(`${subject}; if it has not started in ${TRAE_QUEUE_SKIP_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
@@ -123,7 +125,7 @@ export function presentRoute(plan, view, context) {
     }
     if (skipped.size) why.push(`${[...skipped.values()].join('; ')}; ${c.accountId}/${c.modelId} is the next company rung.`);
     if (plan.trace?.comparator?.normalCompanyFallback)
-      why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue rather than holding work for personal approval.');
+      why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue in the NORMAL ladder (including headroom-short or depleted buckets) rather than holding work for personal approval or reset.');
   }
   if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)
     && !(normalCompanyOrder(t) && c.modelId === 'gpt-5.6-sol')) {
@@ -165,7 +167,8 @@ export function presentRoute(plan, view, context) {
   const capacityDefer = plan.kind === 'defer' && plan.trigger === 'capacity-reset';
   for (const h of quotaHeadroom) if (!capacityDefer && (h.verdict === 'QUOTA_HEADROOM' || h.account === c?.accountId && h.model === c?.modelId)) {
     const row = [...headroomByLane.values()].find(r => r.candidate.accountId === h.account && r.candidate.modelId === h.model);
-    why.push(quotaHeadroomText(h.account, h.model, h) + (h.allowed ? '' : f['allow-low-priority-queue']
+    why.push(quotaHeadroomText(h.account, h.model, h) + (h.allowed ? '' : row?.predicates.some(p => p.normalQueueFallback)
+      ? '; NORMAL dead-end fallback queue; automatic 15-minute patience' : f['allow-low-priority-queue']
       ? '; low-priority queue explicitly allowed' : row?.estimate.balance?.admission?.allowed
         ? '; fresh low-priority evidence admits this lane' : '; low-priority admission unavailable'));
   }

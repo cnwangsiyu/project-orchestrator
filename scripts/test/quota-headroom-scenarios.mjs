@@ -185,10 +185,12 @@ try {
   r = fixture({ remaining: 1, older: 1, ttadk: false, telemetry: { [SOL]: { t: now, state: 'ready', position: 0 } } });
   assert.equal(r.plan.primary.candidate.modelId, SOL, 'short lane uses the same fresh queue evidence as empty');
   r = fixture({ remaining: 1, older: 1, ttadk: false });
-  assert.equal(r.plan.kind, 'defer');
-  assert.equal((r.plan.reason.text.match(/trae\/gpt-6\.2-sol/g) ?? []).length, 1);
-  assert.equal((r.plan.reason.text.match(/trae\/gpt-6\.1-sol/g) ?? []).length, 1);
-  console.log('PASS actual 80/80 + 0.97/44 case, empty/short flag table, fresh low-priority evidence and deduplicated defer reasons');
+  // Owner 2026-12-07: capacity-only NORMAL rows remain fallback queues when no granted alternative exists.
+  assert.equal(r.plan.kind, 'launch');
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
+  assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${SOL} priority quota:`)).length, 1);
+  assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${OLD} priority quota:`)).length, 1);
+  console.log('PASS actual 80/80 + 0.97/44 case, empty/short flag table, fresh low-priority evidence and deduplicated fallback reasons');
 
   const data = { checkedAt: now, codexAccounts: [{ name: 'trae', kind: 'trae', quota: {
     sampledAt: now, daily: { [SOL]: usage(10) } } }] };

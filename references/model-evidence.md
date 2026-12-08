@@ -676,3 +676,17 @@ known-negative company login evidence and names the unavailable/expired login.
 LIGHT retains its Terra/Flash preference and expiry policy; within Sol, it now
 uses the same fresh <=15-minute release order as NORMAL. Active overdue turns
 reserve at least one remaining minute of burn, still capped and prorated to reset.
+
+Owner 2026-12-07, NORMAL dead-end clarification: when no lane serves and no
+granted alternative can start, a qualified TRAE row blocked only by priority
+headroom or an exhausted bucket remains a fallback queue. Short and fully empty
+buckets use the same ladder: Sol 6.2 then 6.1, 5.6-Sol, Astra 6.2 then 6.
+The request is queued with automatic 15-minute no-work patience instead of an
+8-hour reset defer. Login, provider denial, restriction, capability, actual-floor,
+resource and observed-stall failures still forbid launch. Validation and queue
+options recompute the same qualification from the snapshot.
+
+Two policy changes are explicit: the tier-routing tie/proper cases change from
+main to company TRAE 5.6-Sol under the owner's reading of “company first”;
+NORMAL removes the expiring-unused-TTADK exception from pipeline ordering, so
+expiry cannot displace serving TRAE Sol. LIGHT keeps its existing expiry policy.

@@ -1324,7 +1324,8 @@ for (const [sc, args] of ERRORS) {
     ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6-astra'], undefined],
     ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6.1-sol'], undefined],
     // Retain the escalation floor when the required Sol bucket is depleted.
-    ['quotaBoth', ['lookup', '--failures', '1'], undefined],
+    // Owner 2026-12-07: a qualified NORMAL queue preserves the Sol escalation floor instead of deferring.
+    ['quotaBoth', ['lookup', '--failures', '1'], 'gpt-6.1-sol'],
     ['quotaBoth', ['build-run'], 'gpt-5.6-sol'],
     ['quotaMissing', ['implement'], 'gpt-6.1-sol'],
     ['quotaMissingModel', ['implement'], 'gpt-6.1-sol'], // fresh slow Sol telemetry beats an unknown bucket
@@ -1332,18 +1333,19 @@ for (const [sc, args] of ERRORS) {
     ['quotaNoAstra', ['implement'], 'gpt-6.1-sol'],
     ['quotaPausedAstra', ['implement'], 'gpt-6.1-sol'],
     // Owner 2026-12-07: with no serving lane or granted alternative, launch the best qualified company queue.
-    ['quotaSecondFallback', ['implement'], 'gpt-5.6-sol'],
+    ['quotaSecondFallback', ['implement'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--exclude-model', 'gpt-6-astra'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--exclude-model', 'gpt'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--security'], 'deepseek-v4.1-flash'],
     ['quotaAstra', ['implement', '--failures', '1'], 'gpt-6-astra'],
     ['quotaFallbackBusy', ['implement', '--failures', '2'], 'gpt-6-astra'],
-    ['quotaAllBusy', ['implement'], undefined],
+    // Owner 2026-12-07: no serving lane or grant; launch the qualified company queue with 15-minute patience.
+    ['quotaAllBusy', ['implement'], 'gpt-6.1-sol'],
     ['quotaTT', ['implement'], 'gpt-6.1-sol'], // healthy TTADK remains first
     ['quotaExpiredSol', ['implement'], 'gpt-6-astra'], // expiry does not erase fresh model queue evidence
     ['quotaExpiredAstra', ['implement'], 'gpt-6.1-sol'],
-    // Owner 2026-12-07: the qualified 5.6 queue remains capacity when its priority counter is unknown.
-    ['quotaExpiredFallback', ['implement'], 'gpt-5.6-sol'], // The fallback bucket has passed its reset.
+    // Owner 2026-12-07: capacity-only modern Sol remains the first queue rung when no granted alternative exists.
+    ['quotaExpiredFallback', ['implement'], 'gpt-6.1-sol'], // The fallback bucket has passed its reset.
   ]) {
     // Exercise company reset timing with all personal alternatives explicitly excluded.
     const r = route(sc, want === undefined ? [...args,'--exclude-account','main,b,claude'] : args);
@@ -1382,8 +1384,9 @@ for (const [sc, args] of ERRORS) {
     [route('quotaExpiredSol').why.some((n) => /bucket is depleted/.test(n)), false],
     [note(idle, /queue patience.*cancellation/), true],
     [note(idle, /provider-assigned low-priority\/depleted lanes remain capacity/), true],
-    [route('quotaAllBusy',['implement','--exclude-account','main,b,claude']).plan.trigger, 'capacity-reset'],
-    [route('quotaBoth').needsUserOK.length, 0], [route('quotaAllBusy').plan.gates.some(g=>g.kind==='personal-quota'), true],
+    // Owner 2026-12-07: a launchable company queue replaces the 8-hour reset defer.
+    [route('quotaAllBusy',['implement','--exclude-account','main,b,claude']).kind, 'launch'],
+    [route('quotaBoth').needsUserOK.length, 0], [route('quotaAllBusy').plan.gates.some(g=>g.kind==='personal-quota'), false],
     [route('quotaAstra', ['lookup']).pick?.launcher, 'traecli-exec'],
     [route('quotaBoth', ['lookup']).pick?.launcher, 'traecli-exec'],
     [note(route('quotaBoth', ['lookup', '--failures', '1']), /this retry is not stronger/), false],

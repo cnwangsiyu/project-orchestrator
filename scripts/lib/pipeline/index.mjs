@@ -1,31 +1,18 @@
+import { assessCandidates as assess } from './assessment.mjs';
 import { createTaskSpec, deriveReview } from './taskspec.mjs';
 import { createSnapshot, isNormalizedSnapshot } from './snapshot.mjs';
-import { enumerateCandidates, candidateParts } from './candidates.mjs';
-import { evaluateCandidate, needsReviewer, pReviewerSet } from './filters.mjs';
+import { candidateParts } from './candidates.mjs';
+import { needsReviewer, pReviewerSet } from './filters.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
-import { companyWouldDowngrade, orderCandidates, orderDispatch, prefersPersonalCodex } from './choose.mjs';
+import { orderCandidates, orderDispatch, prefersPersonalCodex } from './choose.mjs';
 import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
 import { isAstra, EFFORTS, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
 import { mandatoryClaudeReview } from './policy.mjs';
 
-function assess(task, snapshot, context = {}) {
-  const { candidates, diagnostics } = enumerateCandidates(task, snapshot);
-  const companyUnknown = diagnostics.some((d) => snapshot.accounts.some((a) => company(a) && d.subjects.includes(a.id)))
-    || snapshot.diagnostics.some((d) => ['accounts', 'models', 'lanes', 'schemaVersion'].some((p) => d.subjects.includes(p)));
-  const rows = candidates.map((candidate) => ({ candidate, predicates: evaluateCandidate(task, snapshot, candidate, { ...context, companyRows: [] }),
-    estimate: estimateCandidate(task, snapshot, candidate) }));
-  const companyEligible = rows.some((r) => company(candidateParts(snapshot, r.candidate).account) && r.predicates.every((p) => p.ok));
-  const companyRows = rows.filter(r => company(candidateParts(snapshot, r.candidate).account));
-  const tierDowngrade = companyWouldDowngrade(task, snapshot, companyRows);
-  for (const row of rows) {
-    row.predicates = evaluateCandidate(task, snapshot, row.candidate, { ...context, companyEligible, companyUnknown, companyRows, tierDowngrade });
-    row.ok = row.predicates.every((p) => p.ok);
-  }
-  return { rows, diagnostics, companyUnknown };
-}
+
 const dedupe = (xs) => [...new Map(xs.map((x) => [fingerprint(x), x])).values()].sort((a, b) => compare(fingerprint(a), fingerprint(b)));
 const proposal = (task, row) => ({ role: task.role, task, candidate: row.candidate, estimate: row.estimate,
   personalFallback: row.predicates.find(p => p.ruleId === 'pScopedApproval')?.personalFallback ?? null, dependsOnRoles: [] });

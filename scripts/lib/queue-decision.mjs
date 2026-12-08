@@ -17,7 +17,7 @@ import { candidateParts } from './pipeline/candidates.mjs';
 import { pAvailable } from './pipeline/filters.mjs';
 import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource,
   traeSolPreferredModel, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
-import { normalCompanyOrder, normalCompanyCanServe } from './pipeline/company-service.mjs';
+import { normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
@@ -138,7 +138,8 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   const seat={role:task.role,task,candidate:c,estimate:r.estimate,dependsOnRoles:[],
     personalFallback:r.predicates.find(p=>p.ruleId==='pScopedApproval')?.personalFallback??null};
   const reviewGates=base.gates.filter(g=>['independent-review','review-decision'].includes(g.kind));
-  const cannotServe = normalCompanyOrder(task) && company(account) && !normalCompanyCanServe(task, snapshot, r);
+  const cannotServe = normalCompanyOrder(task) && company(account) && !normalCompanyCanServe(task, snapshot, r)
+    && !normalQueueFallbackCandidates(task, snapshot, base.trace?.candidates ?? []).includes(c.id);
   const blocked = failed.length || cannotServe || requireFloor && (belowTier || r.estimate.stalled);
   const plan=makePlan(blocked?'blocked':'launch',task,snapshot,{trace:base.trace,rejected:base.rejected,
     ...(blocked?{primaryProposal:seat,reasons:failed.map(p=>p.reason)}:{primary:seat}),
