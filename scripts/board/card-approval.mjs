@@ -7,8 +7,6 @@ const scopeChange = 'scope change needs a new user card or the rules owner';
 const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const shaPattern = /^[a-f0-9]{64}$/;
-const alertKinds = new Set(['microphone', 'camera', 'photos', 'photos-full-access', 'local-network', 'notifications',
-  'bluetooth', 'motion', 'speech-recognition', 'contacts', 'calendar', 'tracking', 'open-in', 'paste']);
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const matches = pattern => value => typeof value === 'string' && pattern.test(value);
 const list = value => Array.isArray(value) ? value : [value];
@@ -30,9 +28,7 @@ function scopeFields(row) {
     ['uiTargets', ['deviceTestUiTargets'], value => Array.isArray(value) && value.every(parseUiSelector)],
     ['textValues', ['deviceTestText'], value => Array.isArray(value) && value.every(item => textLine(item) && [...item].length <= 64)],
     ['textField', ['deviceTestTextField'], value => parseUiSelector(value)?.[0] === 'id'],
-    ['alerts', ['deviceTestAlerts'], value => typeof value === 'boolean' || Array.isArray(value)
-      && value.length && value.every(kind => alertKinds.has(kind))
-      && (!value.includes('photos-full-access') || value.includes('photos'))],
+    ['uninstall', ['deviceUninstall'], value => typeof value === 'boolean'],
     ['submit', ['deviceTestSubmit'], value => typeof value === 'boolean'],
     ['doraRenew', ['deviceTestDoraRenew'], value => typeof value === 'boolean'],
     ['screenRecord', ['deviceTestScreenRecord'], value => typeof value === 'boolean'],
@@ -45,7 +41,7 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = ['bundle', 'transport', 'textField', 'alerts', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
+    scope[field] = ['bundle', 'transport', 'textField', 'uninstall', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
   }
   return scope;
 }
@@ -110,7 +106,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
       const withSelector = withKey.filter(matchesSelector), withText = withSelector.filter(matchesText);
       const withField = withText.filter(matchesField), permitted = withField.filter(matchesSubmit);
       const recording = permitted.filter(matchesRecording);
-      const grant = recording.find(scope => matchesShas(scope, requiresInstalledSha));
+      const grant = recording.find(scope => (!request.uninstall || scope.uninstall === true) && matchesShas(scope, requiresInstalledSha));
       if (grant) {
         const evidence = targets.filter(scope => !Object.hasOwn(request, 'installedSha256') || !requiresInstalledSha
           || hasSha(scope.testShas, installedSha256));
@@ -118,9 +114,10 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
         return { scope: grant, selectors: [...new Set(selectors)] };
       }
       if (ignoredTargets.some(scope => matchesTransport(scope) && matchesUrl(scope) && matchesKey(scope) && matchesSelector(scope) && matchesText(scope)
-        && matchesField(scope) && matchesSubmit(scope) && matchesRecording(scope)
+        && matchesField(scope) && matchesSubmit(scope) && matchesRecording(scope) && (!request.uninstall || scope.uninstall === true)
         && matchesShas(scope, requiresInstalledSha || isPinned(scope)))) return { error: scopeChange };
       if (!targets.length) return { error: 'approval card must identify the exact device and package' };
+      if (request.uninstall && !recording.some(scope => scope.uninstall === true)) return { error: 'explicit deviceUninstall:true approval required' };
       if (!withTransport.length) return { error: 'approval card must name the exact device test transport' };
       if (!withUrl.length) return { error: 'URL must match the read-only navigation URL recorded on the approval card' };
       if (!withKey.length) return { error: 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card' };

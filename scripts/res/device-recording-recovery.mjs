@@ -6,6 +6,7 @@ import { processIdentity, processIdentityActive } from '../lib/process-identity.
 export const recordingUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 export const recordingDevicePath = new RegExp('^/sdcard/res-screenrecord-' + recordingUuid + '\\.mp4$');
 const schema = 'res-screenrecord-v1';
+export const recordingCleanupSeconds = 90; // finalize, two stable-size probes/pulls and cleanup
 const identity = stat => ({ dev: stat.dev, ino: stat.ino });
 const same = (a, b) => a?.dev === b?.dev && a?.ino === b?.ino;
 const error = message => Object.assign(Error(message), { kind: 'RECORDING_RECOVERY_UNVERIFIED' });
@@ -117,7 +118,7 @@ export function recordingJournal(root, deviceId) {
       const owner = processIdentity(process.pid);
       if (!owner) throw error('could not read recording journal owner process identity: ' + file);
       const value = { ...receipt, receiptPath, receiptDirectory, receiptIdentity, owner,
-        leaseGeneration: lease.generation, deadline: Date.now() + (receipt.requestedSeconds + 25) * 1000 };
+        leaseGeneration: lease.generation, deadline: Date.now() + (receipt.requestedSeconds + recordingCleanupSeconds) * 1000 };
       return { file, value, identity: durableRecordingJson(file, value) };
     },
     update(entry, receipt) {
@@ -135,7 +136,7 @@ export async function recoverRecordings({ device, deviceId, journal, taskDir, ca
   const entries = journal.entries();
   const active = entries.filter(({ value }) => value.status === 'PENDING' && processIdentityActive(value.owner));
   const activeFiles = new Set(active.map(({ value }) => value.deviceFile));
-  const stale = entries.filter(entry => !active.includes(entry));
+  let stale = entries.filter(entry => !active.includes(entry));
   const removed = [], receipts = [];
   const recovery = { removed, resolvedReceipts: receipts, missingArtifacts: [], activeRecordingsSkipped: [...activeFiles] };
   const verifyRemoval = async (deviceFile, label) => {
@@ -147,6 +148,12 @@ export async function recoverRecordings({ device, deviceId, journal, taskDir, ca
   };
   const files = await device.recordingLeftovers();
   if (!Array.isArray(files) || files.length > 64 || files.some(file => !recordingDevicePath.test(file))) throw error('unverified device recording inventory');
+  const preserve = stale.filter(({ value }) => value.needsPull && files.includes(value.deviceFile));
+  if (preserve.length) {
+    recovery.preservedDeviceFiles = preserve.map(({ value }) => value.deviceFile);
+    for (const file of recovery.preservedDeviceFiles) activeFiles.add(file);
+    stale = stale.filter(entry => !preserve.includes(entry));
+  }
   for (const deviceFile of new Set([...files, ...stale.map(({ value }) => value.deviceFile)])) {
     if (!activeFiles.has(deviceFile)) await verifyRemoval(deviceFile, 'leftover recording');
   }

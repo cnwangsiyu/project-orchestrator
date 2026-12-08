@@ -11,7 +11,7 @@ if (process.env.FIXTURE_STATE && basename(process.argv[1] ?? '') === 'device.mjs
   timers.setTimeout = (ms, ...args) => {
     if (ms !== 500) return delay(ms, ...args);
     // Model a foreground poll waking 2 s later, without sleeping in real time.
-    now += 2000;
+    now += process.env.FIXTURE_FOREGROUND_TICK === '500' ? 500 : 2000;
     return delay(1, ...args);
   };
   require('node:module').syncBuiltinESMExports();

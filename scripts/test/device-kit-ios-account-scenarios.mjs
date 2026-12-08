@@ -34,14 +34,9 @@ withDeviceFixture(({
   register('iphone11');
   register('iphone8', project, '2.0/2');
   const beforeRefusals = calls().length;
-  blocked('PROTECTED_APP', 'preflight', 'iphone8', ...account, '--wake');
-  blocked('PROTECTED_APP', 'wake', 'iphone8', ...account);
-  blocked('PROTECTED_APP', 'launch', 'iphone11', ...account);
   const accountLog = path.join(dir, 'account.log');
   const accountShot = path.join(dir, 'account.png');
   blocked('PROTECTED_APP', 'logs', 'iphone8', ...account, '--out', accountLog);
-  blocked('PROTECTED_APP', 'screenshot', 'iphone8', ...account, '--out', accountShot);
-  blocked('PROTECTED_APP', 'open-url', 'iphone11', ...account, '--url', readOnlyUrl);
   for (const id of ['open', 'other', 'missing', 'withdrawn']) {
     blocked('PROTECTED_APP', 'launch', 'iphone11', ...account, ...approval('C-fixture-' + id));
   }
@@ -60,7 +55,12 @@ withDeviceFixture(({
   update({ legacyUnlocked: true, legacyBlack: false, legacyVersion: '1.0/1' });
   register('iphone8');
   assert.equal(pass('preflight', 'iphone8', ...account).ownership.version, '1.0/1');
-  assert.equal(pass('preflight', 'iphone8', ...approved, '--wake').screen.capture.image, 'visible');
+  assert.equal(pass('preflight', 'iphone8', ...account, '--wake').screen.capture.image, 'visible');
+  assert.equal(pass('wake', 'iphone8', ...account).capture.image, 'visible');
+  assert.equal(pass('launch', 'iphone11', '--bundle', accountBundle).bundle, accountBundle);
+  update({ iosURLTypes: [{ CFBundleURLSchemes: ['fixture'] }] });
+  assert.equal(pass('open-url', 'iphone11', ...account, '--url', readOnlyUrl).bundle, accountBundle);
+  assert.equal(pass('screenshot', 'iphone8', ...account, '--out', accountShot + '.card-free.png').image, 'visible');
   assert.equal(pass('launch', 'iphone11', ...approved).bundle, accountBundle);
   assert.equal(pass('open-url', 'iphone11', ...approved, '--url', readOnlyUrl).bundle, accountBundle);
   assert.ok(calls().some(row => row.tool === 'xcrun' && row.args.includes('--payload-url')
@@ -70,8 +70,12 @@ withDeviceFixture(({
   pass('terminate', 'iphone11', ...approved);
   const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
     .filter(line => line.includes('\tdevice-action\t'));
-  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['wake', 'launch', 'open-url', 'screenshot', 'logs', 'terminate']);
-  assert.ok(journal.every(line => line.includes('approved-card=C-fixture-approved')));
+  const actions = entries => entries.map(line => line.match(/action=([\w-]+)/)[1]);
+  const leased = journal.filter(line => line.includes('lease-owned'));
+  assert.deepEqual(actions(leased), ['wake', 'wake', 'launch', 'open-url', 'screenshot']);
+  assert.ok(leased.every(line => line.includes(`bundle=${accountBundle}`)));
+  const approvedJournal = journal.filter(line => line.includes('approved-card=C-fixture-approved'));
+  assert.deepEqual(actions(approvedJournal), ['launch', 'open-url', 'screenshot', 'logs', 'terminate']);
 
   const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
   fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);

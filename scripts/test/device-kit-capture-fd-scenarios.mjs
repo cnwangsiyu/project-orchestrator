@@ -91,9 +91,15 @@ os.execv(${JSON.stringify(path.join(nativeDir, 'adb'))}, [${JSON.stringify(path.
 `, { mode: 0o700 });
 
   const records = file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
-  const waitFor = async predicate => {
-    const deadline = Date.now() + 10000;
-    while (!predicate()) { assert.ok(Date.now() < deadline, 'fixture capture did not start'); await delay(50); }
+  const waitFor = async (predicate, running) => {
+    const deadline = Date.now() + (running ? 30_000 : 10_000);
+    let finished;
+    running?.then(result => { finished = result; }, error => { finished = { stderr: error.message }; });
+    while (!predicate()) {
+      assert.ok(!finished, finished?.stderr || finished?.stdout || 'fixture capture exited before starting');
+      assert.ok(Date.now() < deadline, 'fixture marker did not appear');
+      await delay(50);
+    }
   };
   const children = new Set();
   const terminated = new Set();
@@ -140,7 +146,7 @@ for name in sys.argv[1:]:
       const running = mode === 'passive'
         ? command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'killed.log'))
         : command('install', ...androidAccount, '--approved-card', androidInstallCard, '--artifact', apk, '--sha256', digest());
-      await waitFor(() => fs.existsSync(start) && records(daemonFile).length >= before + 2);
+      await waitFor(() => fs.existsSync(start) && records(daemonFile).length >= before + 2, running);
       const holder = JSON.parse(fs.readFileSync(lockFile)).holders[0];
       process.kill(holder.pid, 'SIGKILL');
       assert.notEqual((await running).status, 0);

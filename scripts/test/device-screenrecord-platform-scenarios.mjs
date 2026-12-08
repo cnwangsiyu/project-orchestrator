@@ -12,9 +12,8 @@ for (const script of [androidRecordingScript, androidRecordingLeftoversScript, a
   const checked = spawnSync('sh', ['-n'], { input: script, encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stderr);
 }
-// Exercise the actual supervisor on Linux, using only a scratch device path
-// and a fake screenrecord process. /proc birth-time checks are real here.
-if (process.platform === 'linux') {
+// Exercise the actual supervisor using a scratch path and a fake recorder.
+if (['darwin', 'linux'].includes(process.platform)) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'record-supervisor-'));
   const bin = path.join(dir, 'bin'); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'screenrecord'), `#!${process.execPath}\n` + String.raw`
@@ -23,7 +22,11 @@ fs.writeFileSync(process.argv.at(-1), 'fake mp4');
 process.once('SIGINT', () => process.exit(0));
 setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number(process.argv[process.argv.indexOf('--time-limit') + 1]) * 1000);
 `, { mode: 0o700 });
-  const script = androidRecordingScript.replaceAll('/sdcard/', dir + '/');
+  // Darwin has no /proc. Substitute just the two process-start probes for this
+  // scratch child; run the actual stop/wait/ack/cleanup shell on both hosts.
+  const remap = androidRecordingScript.replaceAll('/sdcard/', dir + '/');
+  const birthProbe = `awk '{print $22}' "/proc/$pid/stat" 2>/dev/null`;
+  const script = process.platform === 'linux' ? remap : remap.replaceAll(birthProbe, 'kill -0 "$pid" 2>/dev/null && printf fixture');
   const live = new Set();
   const run = (seconds, lifetime, extra = {}) => {
     const file = path.join(dir, 'res-screenrecord-' + randomUUID() + '.mp4');
@@ -45,6 +48,9 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     assert.equal(fs.readFileSync(happy.file, 'utf8'), 'fake mp4');
     assert.equal(fs.statSync(happy.file).mode & 0o777, 0o600);
     fs.writeFileSync(happy.file + '.finish', '');
+    await delay(1100); // Marker creation is not the host acknowledgement.
+    assert.equal(happy.child.exitCode, null); assert.ok(fs.existsSync(happy.file));
+    fs.writeFileSync(happy.file + '.finish', 'finish');
     const finished = await happy.finished;
     assert.equal(finished.code, 0, finished.stderr); assert.match(finished.stdout, /^REMOVED$/m);
     for (const suffix of ['', '.stop', '.finish']) assert.ok(!fs.existsSync(happy.file + suffix));
@@ -54,18 +60,18 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     await wait(() => fs.existsSync(unrelated.file) && fs.existsSync(stopped.file));
     fs.writeFileSync(stopped.file + '.stop', '');
     await wait(() => /^DONE /m.test(stopped.output()));
-    fs.writeFileSync(stopped.file + '.finish', '');
+    fs.writeFileSync(stopped.file + '.finish', 'finish');
     assert.match((await stopped.finished).stdout, /^REMOVED$/m);
     assert.ok(fs.existsSync(unrelated.file), 'stopping one recording touched another');
     fs.writeFileSync(unrelated.file + '.stop', '');
     await wait(() => /^DONE /m.test(unrelated.output()));
-    fs.writeFileSync(unrelated.file + '.finish', '');
+    fs.writeFileSync(unrelated.file + '.finish', 'finish');
     await unrelated.finished;
 
-    // No host acknowledgement: bounded autonomous cleanup still removes files.
+    // A disconnected host must not cause a deadline to erase the only media copy.
     const abandoned = run(1, 2);
-    assert.match((await abandoned.finished).stdout, /^REMOVED$/m);
-    assert.ok(!fs.existsSync(abandoned.file));
+    assert.match((await abandoned.finished).stdout, /^PRESENT$/m);
+    assert.ok(fs.existsSync(abandoned.file));
     // adbd can close stdout without sending HUP. Close the real script's pipe
     // after START; later DONE/cleanup printf writes must not skip its EXIT trap.
     const disconnected = run(1, 3);
@@ -75,7 +81,8 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     });
     await disconnected.finished;
     assert.equal(pipeClosed, true);
-    for (const suffix of ['', '.stop', '.finish']) assert.ok(!fs.existsSync(disconnected.file + suffix));
+    assert.ok(fs.existsSync(disconnected.file));
+    for (const suffix of ['.stop', '.finish']) assert.ok(!fs.existsSync(disconnected.file + suffix));
     const rejected = spawnSync('sh', ['-c', script, 'res-screenrecord', path.join(dir, 'other.mp4'), '1', '2']);
     assert.equal(rejected.status, 2);
 
@@ -87,6 +94,7 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
       if (ran.error) throw ran.error;
       return { code: ran.status, stdout: ran.stdout.replaceAll(dir + '/', '/sdcard/'), stderr: ran.stderr };
     });
+    for (const file of [disconnected.file, abandoned.file]) assert.equal(await device.removeRecording('/sdcard/' + path.basename(file)), true);
     assert.deepEqual(await device.recordingLeftovers(), []);
     const old = path.basename(abandoned.file), devicePath = '/sdcard/' + old;
     const sentinel = path.join(dir, 'res-screenrecord-gggggggg-gggg-gggg-gggg-gggggggggggg.mp4');
@@ -105,7 +113,7 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     for (const child of live) child.kill('SIGTERM');
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  console.log('device screenrecord platform scenarios passed (Linux: ran supervisor, recordingLeftovers and removeRecording scripts)');
+  console.log(`device screenrecord platform scenarios passed (${process.platform}: scratch supervisor, inventory and removal; /proc birth check ${process.platform === 'linux' ? 'real' : 'stubbed'})`);
 } else {
   console.log(`device screenrecord platform syntax checks only (${process.platform === 'darwin' ? 'macOS' : process.platform}); script execution requires Linux`);
 }

@@ -117,6 +117,23 @@ export function privateBdc(profile) {
       need(evidence.category === 'matched', `BDC ${name} reply was ${evidence.category}`);
       return value;
     },
+    async bootTime(timeout) {
+      const data = payload(await run(['get-boot-time', '--type', 'time', ...flags(timeout)], timeout));
+      const value = data?.bootTime ?? data?.boot_time ?? data?.time ?? data;
+      const text = String(value).trim();
+      const ms = /^\d{10}(?:\.\d+)?$/.test(text) ? Number(text) * 1000 : /^\d{13}$/.test(text) ? Number(text)
+        : /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d/.test(text) ? Date.parse(text) : NaN;
+      need(Number.isFinite(ms) && ms >= Date.UTC(2007, 0), 'BDC boot time unavailable');
+      return Math.floor(ms);
+    },
+    async reboot(timeout) { await run(['reboot', ...flags(timeout)], timeout); },
+    async locked(timeout) {
+      const data = payload(await run(['check-lock-status', ...flags(timeout)], timeout));
+      const value = data?.locked ?? data?.isLocked ?? data?.lockStatus ?? data;
+      if ([true, 'true', 'locked', 1, '1'].includes(value)) return true;
+      if ([false, 'false', 'unlocked', 0, '0'].includes(value)) return false;
+      return unknown;
+    },
     async contains(bundle, timeout) {
       return inventoryContains(payload(await run(['list-apps', '--type', 'User', '--option', 'json', ...flags(timeout)], timeout)), bundle);
     },
@@ -261,7 +278,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
   };
   let leaseStarted;
   const get = async () => detail(await call('get', '--serial', serial), serial);
-  const matching = observed => observed.online && observed.device.os === 2 && observed.device.device_type === 1
+  const matching = (observed, allowOffline = false) => (observed.online || allowOffline) && observed.device.os === 2 && observed.device.device_type === 1
     && observed.device.country === profile.country && observed.device.model === model && observed.device.version === osVersion;
   const owned = (observed, row) => matchGeneration(observed, row, sessionId) && observed.session.occupier === leaseOwner;
   const renew = async duration => {
@@ -284,14 +301,15 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     return deadline;
   };
   const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora iOS registration is absent or expiring');
-  const gate = async (cleaningUp = false) => {
+  const gate = async (cleaningUp = false, allowOffline = false) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     const observed = await get(), row = await findOccupied(call, serial);
-    need(owned(observed, row) && matching(observed)
+    need(owned(observed, row) && matching(observed, allowOffline)
       && epoch(observed.session.to_release_at) >= deadline, 'Dora iOS lease identity, occupancy or device changed');
     withinLease();
     if (!cleaningUp) assertRunning();
+    return observed.online;
   };
   const budget = (cap = 8000) => { withinLease(); return Math.min(cap, deadline - now() - 5000); };
   const phone = async (action, cleaningUp = false, cap = 8000) => {
@@ -373,7 +391,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       if (recovery || operate) need(versionVerified, 'BDC did not verify the leased iOS version');
     });
     if (operate) {
-      completed = await operate({ bdc, phone, gate, budget, renew, receipt, deadline: () => deadline,
+      completed = await operate({ bdc, phone, gate, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, deadline: () => deadline,
         setCleanup: callback => { operationCleanup = callback; } });
       return receipt;
     }

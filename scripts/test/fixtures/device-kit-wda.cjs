@@ -17,7 +17,7 @@ module.exports = ({ port, bundle, s }) => {
     ...JSON.parse(fs.readFileSync(fixtureState, 'utf8')), ...fields,
   }));
   const escape = text => text.replace(/[<&"]/g, character => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[character]);
-  let sample = 0, guard = 0, clicked = false;
+  let sample = 0, guard = 0, clicked = false, preciseSwitch = false;
   http.createServer(async (request, response) => {
     let data = '';
     for await (const chunk of request) data += chunk;
@@ -32,10 +32,22 @@ module.exports = ({ port, bundle, s }) => {
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/status') {
+      if (state.wdaXCTestUnavailable && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
-      return response.end(JSON.stringify({ value, sessionId: null }));
-    } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: 896 };
-    else if (route === '/appium/settings') value = {
+      return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
+    } else if (route === '/session' && request.method === 'POST') {
+      update({ wdaCreated: true, wdaStaleSession: false });
+      value = { sessionId };
+    } else if (route === '/wda/tap/0' || route === '/element/field/value') {
+      value = null;
+    } else if (route === '/element/active') value = element('field');
+    else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
+    else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
+    else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.buttons ?? [];
+    } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: s.wdaHeight ?? 896 };
+    else if (route === '/appium/settings' && state.wdaStaleSession) {
+      response.statusCode = 404; value = { error: 'invalid session id' };
+    } else if (route === '/appium/settings') value = {
       defaultActiveApplication: s.wdaDefault ?? bundle,
       autoClickAlertSelector: s.wdaAutoSelector ?? '',
       defaultAlertAction: s.wdaDefaultAlert ?? '',
@@ -61,17 +73,20 @@ module.exports = ({ port, bundle, s }) => {
         escape(scene.title) + '"/>' + (sourceMessage ? '<XCUIElementTypeStaticText visible="true" label="' +
         escape(sourceMessage) + '"/>' : '') + scene.buttons.map(label =>
         '<XCUIElementTypeButton visible="true" enabled="true" label="' + escape(label) + '"/>').join('') +
+        (scene.precise !== undefined ? `<XCUIElementTypeSwitch visible="true" enabled="true" label="Precise Location" value="${scene.precise ? 1 : 0}"/>` : '') +
         (scene.secure ? '<XCUIElementTypeSecureTextField visible="true"/>' : '') +
         '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';
     } else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
       require('node:assert/strict').match(body.value, /^\/\/XCUIElementTypeApplication\[@name='SpringBoard'\]\/\/XCUIElementTypeAlert/);
+      preciseSwitch = body.value.includes('//XCUIElementTypeSwitch');
       value = [element('system-alert-' + (state.wdaSystemAlertIndex ?? 0))];
     } else if (route.startsWith('/element/system-alert-') && scene) {
       const target = '/element/system-alert-' + (state.wdaSystemAlertIndex ?? 0);
       if (route === target + '/attribute/hittable') value = true;
       else if (route === target + '/click' && request.method === 'POST') {
-        if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaSystemAlertIndex: (state.wdaSystemAlertIndex ?? 0) + 1 });
+        if (preciseSwitch) update({ wdaSystemAlerts: [{ ...scene, precise: true }, ...state.wdaSystemAlerts.slice(1)] });
+        else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaSystemAlertIndex: (state.wdaSystemAlertIndex ?? 0) + 1 });
       } else response.statusCode = 404;
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'class name'
       && body.value === 'XCUIElementTypeApplication') value = s.wdaMissingRoot ? [] : [element('approved-root')];

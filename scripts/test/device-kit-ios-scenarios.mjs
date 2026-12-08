@@ -262,7 +262,16 @@ withDeviceFixture(({
   assert.equal(coreLaunches.length, 2);
   assert.ok(coreLaunches[1].at - coreLaunches[0].at >= 2400);
   assert.equal(retried.filter(row => row.args[3] === 'apps').length, 2);
-  const wdaArgs = ['--wda-bundle', bundle, '--wda-name', label, '--wda-session', 'FWDA'];
+  const runner = 'com.example.RadioWDA.xctrunner', radioRegistry = path.join(dir, 'device-apps.json');
+  function radioRunner(enabled) {
+    const registry = JSON.parse(fs.readFileSync(radioRegistry));
+    if (enabled) registry.devices.iphone11[runner] = { project: 'other', task, name: 'Fixture WDA', version: '1.0/1', at: 1 };
+    else delete registry.devices.iphone11[runner];
+    fs.writeFileSync(radioRegistry, JSON.stringify(registry));
+    update({ wdaBundle: enabled ? runner : undefined, wdaRunnerPid: enabled ? 201 : 0 });
+  }
+  radioRunner(true);
+  const wdaArgs = ['--wda-bundle', runner, '--wda-name', 'Fixture WDA', '--wda-session', 'FWDA'];
   const iosInstallArgs = [...app, '--artifact', packageDir, '--sha256', appPin];
   const preset = ['--preset', 'webview-silent', ...wdaArgs];
   const journalFile = path.join(dir, 'notes', 'iphone11.radio.jsonl');
@@ -274,7 +283,7 @@ withDeviceFixture(({
     });
     fs.writeFileSync(journalFile, rows.join('\n') + '\n');
   };
-  const iosCommand = (verb, ...args) => resFixture('device', verb, 'iphone11', ...context, ...args);
+  const iosCommand = (verb, ...args) => resFixture('device', verb, 'iphone11', ...context, ...args, ...(['launch', 'verify-developer'].includes(verb) ? ['--no-auto-alerts'] : []));
   const reminded = (kind, verb, ...args) => {
     const result = iosCommand(verb, ...args);
     assert.equal(result.status, 0, result.stderr);
@@ -314,6 +323,7 @@ withDeviceFixture(({
     fs.rmdirSync(legacyJournal);
     fs.renameSync(savedLegacyJournal, legacyJournal);
   }
+  radioRunner(false); // unavailable readback still reports UNVERIFIED
   const unsafe = receipt(blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone11', '--restore', snapshot));
   assert.deepEqual(unsafe.warnings[0].fields, ['airplane', 'wifi']);
   assert.deepEqual(pass('info', 'iphone11').radio.warnings.map(row => row.kind), ['RADIO_BASELINE_MISMATCH', 'RADIO_UNVERIFIED']);
@@ -346,7 +356,8 @@ withDeviceFixture(({
   fs.appendFileSync(journalFile, '{bad line}\nnull\n{"interrupted":');
   assert.equal(pass('info', 'iphone11').radio.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
   update({ connectedWifiLabel: 'Fixture Saved Network' });
-  const wda = pass('safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
+  radioRunner(true);
+  const wda = pass('safe-state', 'iphone11', '--restore', snapshot);
   assert.equal(journal().find(row => row.event === 'radio-change-intent').reason, 'restore declared baseline');
   assert.equal(pass('info', 'iphone11').radio.warnings, undefined);
   assert.deepEqual([wda.fields.airplane, wda.fields.wifi, wda.fields.bluetooth], [false, true, true]);
@@ -407,6 +418,7 @@ withDeviceFixture(({
   blocked('BASELINE_UNVERIFIED', 'safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
   blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app); // Another lease's intent cannot authorize even the same holder.
   reminded(/last known offline state \(\d+s ago\): Airplane Mode is ON/, 'verify-developer', ...app);
+  radioRunner(false);
   pass('safe-state', 'iphone11', ...observe({ airplane: false }));
   reminded(/last known offline state \(\d+s ago\): the phone reports no network path/, 'verify-developer', ...app);
   assert.match(blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app).stderr, /no network path/);
