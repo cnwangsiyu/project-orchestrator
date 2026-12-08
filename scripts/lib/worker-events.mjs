@@ -92,18 +92,20 @@ const parseAck = (text, owner) => {
     const transaction = typeof tx?.token === 'string' && Number.isFinite(tx.t) && Array.isArray(tx.events)
       ? { token: tx.token, t: tx.t, pid: tx.pid, events: tx.events.filter((row) => typeof row?.id === 'string').slice(0, ACK_RECEIPTS) } : null;
     return { owner, highWater: Number.isSafeInteger(ack.highWater) ? ack.highWater : 0, transaction,
+      ...(ack.noteAcks ? {noteAcks:ack.noteAcks} : {}),
       delivered: ack.delivered && typeof ack.delivered === 'object' && !Array.isArray(ack.delivered) ? ack.delivered : {} };
   } catch { return emptyAck(owner); }
 };
 export const readAck = (owner) => {if(shortOwner(owner)) owner=eventOwner(owner,readEvents());return parseAck(readText(ackFile(owner)),owner);};
 const acknowledged = (row, ack) => (Number.isSafeInteger(row.seq) && row.seq <= (ack.highWater ?? 0))
-  || Number.isFinite(row.ackAt) || Number.isFinite(ack.delivered?.[row.id]?.t);
+  || Number.isFinite(row.ackAt) || Number.isFinite(ack.delivered?.[row.id]?.t) || Number.isFinite(ack.noteAcks?.[row.id]);
 const nextAck = (ack, rows, transaction = ack.transaction) => {
   const t = Date.now(), delivered = Object.fromEntries(Object.entries(ack.delivered).filter(([, receipt]) => receipt?.t >= t - RETENTION_MS).slice(-ACK_RECEIPTS));
   for (const row of rows) delivered[row.id] = { t, seq: row.seq, name: row.name, event: row.event, outFile: row.outFile,
     finalLine: row.finalLine ?? '', runId: row.runId, owner: row.owner, account: row.account, thread: row.thread,
     kind: row.kind, text: row.text, wake: row.wake, questionId: row.questionId, timeoutMin: row.timeoutMin, expiresAt: row.expiresAt, questionText: row.questionText, default: row.default };
   return { owner: ack.owner, transaction: transaction ?? null,
+    ...(ack.noteAcks ? {noteAcks:ack.noteAcks} : {}),
     highWater: rows.reduce((high, row) => Math.max(high, row.seq ?? 0), ack.highWater ?? 0),
     delivered: Object.fromEntries(Object.entries(delivered).slice(-ACK_RECEIPTS)) };
 };
@@ -384,6 +386,20 @@ const noteLocked = (metadata, kind, text, wake = false) => {
     truncated: text.length > 500, wake: (wake || ['risk', 'scope'].includes(kind)) && count < 6 && text.length <= 500 });
 };
 export const appendNote = (metadata, kind, text, wake = false) => withEventLock(() => noteLocked(metadata, kind, text, wake));
+export function acknowledgeNote(owner, id) {
+  if(!fullOwner(owner))throw Error('ack needs the launching owner session id');
+  const row=readEvents().find(row=>row.id===id && row.event==='message' && row.owner===owner);
+  if(!row)throw Error('no such note for this owner');
+  const release=acquireAckLock(owner);
+  if(!release)throw Error('note acknowledgement is busy; retry');
+  try {
+    const ack=readAck(owner), now=Date.now();
+    if(acknowledged(row,ack))return;
+    const noteAcks=Object.fromEntries(Object.entries(ack.noteAcks??{}).filter(([,at])=>at>=now-RETENTION_MS));
+    // A targeted acknowledgement must not advance the delivery high-water mark.
+    atomicSync(ackFile(owner),JSON.stringify({...ack,noteAcks:{...noteAcks,[id]:now}}));
+  } finally { release(); }
+}
 export const appendTalkback = (metadata, request) => withEventLock(() => {
   const prior = readEvents().find((row) => row.account === metadata.account && row.thread === metadata.thread
     && row.talkbackId === request.id && ['message', 'question'].includes(row.event));
@@ -436,7 +452,7 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
     return `[${alertTag}] ${detail}`;
   }
   if (row.event === 'answered') return `worker ${clean(row.name ?? row.thread)} answered: ${clean(row.questionText)} → ${clean(row.text)}`;
-  if (row.event === 'message') return `worker ${clean(row.name ?? row.thread)} notes [${clean(row.kind)}]: ${clean(row.text, ['queue-stalled', 'quota-warning'].includes(row.kind) || row.alertId?.startsWith('truncated:') ? Infinity : 2000)}`;
+  if (row.event === 'message') return `worker ${clean(row.name ?? row.thread)} notes [${clean(row.kind)}]${row.kind==='info' ? ` (id ${clean(row.id)})` : ''}: ${clean(row.text, ['queue-stalled', 'quota-warning'].includes(row.kind) || row.alertId?.startsWith('truncated:') ? Infinity : 2000)}`;
   if (row.event === 'question') return `worker ${clean(row.name ?? row.thread)} asks (id ${clean(row.questionId)}): ${clean(row.text)}`
     + `${row.default !== undefined ? ` — default: ${clean(row.default)}` : ''} — timeout ${row.timeoutMin}m`
     + `${Number.isFinite(row.expiresAt) && Number.isFinite(new Date(row.expiresAt).getTime()) ? `; deadline ${new Date(row.expiresAt).toISOString()}` : ''}`

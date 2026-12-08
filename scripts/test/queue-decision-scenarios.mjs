@@ -652,7 +652,7 @@ try {
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
-    ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['hard-first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+    ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['late-interrupt-completed-first-source-failed',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['hard-first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -708,7 +708,8 @@ try {
     const lateInterrupt=label.startsWith('late-interrupt'), workRace=label.startsWith('work-then-interrupt-'), overlap=label.startsWith('overlap-');
     const overlapRetainsSource=overlap && !label.endsWith('source-stops');
     const noRecovery=['late-interrupt-owner','late-interrupt-130000','late-interrupt-tool','late-interrupt-foreign'].includes(label);
-    const completedFirst=label==='late-interrupt-completed-first';
+    const sourceFailed=label==='late-interrupt-completed-first-source-failed';
+    const completedFirst=label==='late-interrupt-completed-first'||sourceFailed;
     const cancelCase=label.startsWith('cancel-')||overlap||lateInterrupt;
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
@@ -730,7 +731,7 @@ try {
         midSamples:strongQueue ? [5,15,16] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
       ...(fixtureCancel?{cancel:fixtureCancel}:{})};
     if(lateInterrupt)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:label==='late-interrupt-4600'||label.endsWith('unavailable')?4600:8000,
-      lateInterruptRecovery:true,rejectRecoveryLane:label.endsWith('unavailable'),completedFirstSuccessor:completedFirst,
+      lateInterruptRecovery:true,rejectRecoveryLane:label.endsWith('unavailable'),completedFirstSuccessor:completedFirst,sourceTerminalStatus:sourceFailed?'failed':null,
       manualRelaunchAtMs:label==='late-interrupt-owner'?7000:null,
       lateGuard:({'late-interrupt-owner':'owner','late-interrupt-tool':'completed-work','late-interrupt-foreign':'foreign','late-interrupt-130000':'expired'})[label],
       virtualLateMs:label==='late-interrupt-130000'?130000:label==='late-interrupt-30000'||label==='late-interrupt-tool'?30000:null,
@@ -746,7 +747,7 @@ try {
     if(label==='dispatch-filter-rejected')config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
-    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery?1:0,r.stderr+r.stdout);
+    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery||sourceFailed?1:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
@@ -900,6 +901,15 @@ try {
       const completed=Object.values(turns).filter(turn=>turn.status==='completed');
       const inProgress=Object.values(turns).filter(turn=>turn.status==='inProgress');
       assert.equal(inProgress.length,0,'fixture finishes without overlapping live turns');
+      if(sourceFailed) {
+        assert.equal(completed.length,1);
+        assert.equal(calls.filter(c=>c.method==='turn/start').length,2,'never rerun a completed successor');
+        assert.equal(diagnostic.status,'source-retained','legacy receipt exits rolled-back-following');
+        assert.ok(readEvents().some(e=>e.event==='finished'&&e.account==='ttadk'&&e.thread==='fresh-successor-ttadk'&&e.finalLine.includes('DONE automatic replacement')),
+          'publish the completed successor even though the source also ended without a refusal');
+        console.log(`PASS one-step queue choice ${label}`);
+        continue;
+      }
       const unavailable=label.endsWith('unavailable');
       assert.equal(completed.length,unavailable||noRecovery?0:1,'at most one replacement result is delivered');
       assert.equal(calls.filter(c=>c.method==='turn/start').length,noRecovery||completedFirst||unavailable?2:3,'ineligible or completed attempts are never re-dispatched');
@@ -911,7 +921,7 @@ try {
         assert.equal(receipts[0].successorThread,completedFirst?'fresh-successor-ttadk':'fresh-successor-ttadk-recovery-2');
         assert.match(fs.readFileSync(out,'utf8'),/DONE automatic replacement/);
       }
-      if(!completedFirst)assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.wake&&e.text.includes('fixture/turn')&&e.text.includes('fresh-successor-ttadk/turn')));
+      if(!completedFirst)assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.wake===(label!=='late-interrupt-tool')&&e.text.includes('fixture/turn')&&e.text.includes('fresh-successor-ttadk/turn')));
       if(label==='late-interrupt-owner') {const manual=calls.find(c=>c.method==='fixture/manual-relaunch');assert.ok(manual&&manual.status!==0);assert.match(manual.stderr,/task dispatch is already claimed/);assert.equal(calls.filter(c=>c.pid===manual.pid&&c.method==='thread/start').length,0);}
       if(noRecovery) {assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.text.includes('Automatic recovery disabled:')&&e.text.includes('codex-worker.mjs')));
         const {readQueueCutover}=await import('../lib/queue-cutover.mjs');const record=readQueueCutover(owner,diagnostic.queueCutoverId);assert.equal(record.sourceInterruptOutstanding,false);

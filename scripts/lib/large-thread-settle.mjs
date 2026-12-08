@@ -2,7 +2,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hubRPC } from './hub-state.mjs';
 import { stopQueueCutoverTurn } from './queue-cutover.mjs';
-import { processAlive, sameProcessIdentity } from './process-identity.mjs';
+import { processAlive, processIdentityActive, sameProcessIdentity } from './process-identity.mjs';
 import { readRegularFile } from './shared-file.mjs';
 import { readEvents, workerRunStates, validWorkerIdentifier } from './worker-events.mjs';
 import { savedLaunch } from './worker-launch.mjs';
@@ -62,10 +62,11 @@ export async function settleLargeThread({account,thread,hub,owner,self,terminalT
   const excluded=new Set([process.pid,process.ppid,...(self?.ancestorPids??[])]);
   const owned=rows.filter(row=>row.turn===turnId && !excluded.has(row.pid));
   const stop=async(identity)=>{
-    if (!sameProcessIdentity(identity)) return true;
+    if (!identity) return true;
+    if (!sameProcessIdentity(identity)) return !processIdentityActive(identity);
     try {process.kill(identity.pid,'SIGTERM');} catch(error) {if(error.code!=='ESRCH')return false;}
     const until=performance.now()+4000;
-    while(sameProcessIdentity(identity)) {
+    while(processIdentityActive(identity)) {
       if(performance.now()>=until)return false;
       await delay(50);
     }

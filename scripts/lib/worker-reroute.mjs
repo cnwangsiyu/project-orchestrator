@@ -2,7 +2,7 @@ import { readProjectAliases } from './project-aliases.mjs';
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt, armQueueSourceInterrupt, completedQueueItems, queueLateInterruptRefusal, publishRecoveredTurn } from './queue-cutover.mjs';
-import { acquireQueueDispatch, verifyQueueDispatch } from './queue-dispatch.mjs';
+import { acquireQueueDispatch, queueDispatchTaskDir, verifyQueueDispatch } from './queue-dispatch.mjs';
 import { processIdentity } from './process-identity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -174,7 +174,7 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
 
 export async function queueParkRelaunch({args, depth, from, opts, turn, prompt}) {
   const cwd=path.resolve(opts.cwd??routeFlag(args,'cwd')??'.');
-  const taskDir=checkedMaskPath(path.resolve(opts['task-dir']??routeFlag(args,'task-dir')??path.dirname(opts.log??path.join(cwd,'worker.log'))));
+  const taskDir=checkedMaskPath(queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd,name:opts.name}));
   let routeArgs=nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth);
   for(const [name,value] of Object.entries({cwd,name:opts.name,owner:opts.owner,'task-dir':taskDir}))
     if(value)routeArgs=setRouteFlag(routeArgs,name,value);
@@ -223,8 +223,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (from.threadId) try { predecessorLaunch = savedLaunch(from.account, from.threadId); } catch {}
   if (!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') {
     if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
-    else if (typeof predecessor?.taskDir === 'string') args = setRouteFlag(args, 'task-dir', predecessor.taskDir);
-    else if (typeof opts.log === 'string') args = setRouteFlag(args, 'task-dir', path.dirname(path.resolve(opts.log)));
+    else if (typeof predecessorLaunch?.defaults?.['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', predecessorLaunch.defaults['task-dir']);
   }
   if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return REROUTE_EXIT.limit; }
   if (policy && !routeFlag(args, 'security') && !routeFlag(args, 'adversarial')) return REROUTE_EXIT.stopped;
@@ -243,9 +242,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (usageLimit) next = setRouteFlag(next, 'exclude-account',
     [...new Set([...(routeFlag(next, 'exclude-account') || '').split(',').filter(Boolean), from.account])].join(','));
   const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const taskDir = typeof routeFlag(args, 'task-dir') === 'string' ? routeFlag(args, 'task-dir')
-    : path.join(path.resolve(opts.cwd ?? '.'), '.reroute', String(opts.name ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_'));
-  const dispatch=cutover?acquireQueueDispatch({owner:opts.owner??selection?.owner,project:routeFlag(args,'project'),taskDir,
+  const taskDir = queueDispatchTaskDir({taskDir:routeFlag(args,'task-dir'),cwd:opts.cwd??routeFlag(args,'cwd'),name:opts.name});
+  const dispatch=cutover?acquireQueueDispatch({owner:opts.owner??selection?.owner,project:opts.project??routeFlag(args,'project'),taskDir,
     cwd:opts.cwd,name:opts.name,role:opts.role,category:args[0]},{inherited:opts.queueDispatchReceipt}):null;
   if(cutover&&!dispatch){console.log('reroute-blocked: another controller holds this task dispatch claim');return REROUTE_EXIT.stopped;}
   try {
@@ -505,19 +503,20 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         state.status='finished';state.exitCode=result.code;persist();
         return {...result,recovered:true,collectedCompletedSuccessor:true};
       }
+      if(stopped?.status==='completed') {
+        const delivery=await publishRecoveredTurn(transaction,'successor');
+        if(delivery)transaction.delivery={...transaction.delivery,successor:delivery};
+      }
       if(refusal) {
         transaction.sourceInterruptOutstanding=false;transaction.recoveryStatus='ineligible';transaction.recoveryError=refusal;
-        if(stopped?.status==='completed') {
-          const delivery=await publishRecoveredTurn(transaction,'successor');
-          if(delivery)transaction.delivery={...transaction.delivery,successor:delivery};
-        }
         state.status='source-retained';trackCutover('rolled-back');persist();
-        reportQueueLateInterrupt(transaction,`Automatic recovery disabled: ${refusal}. The source remains followed and its terminal result is delivered; no replacement is dispatched.`);
+        reportQueueLateInterrupt(transaction,`Automatic recovery disabled: ${refusal}. The source remains followed and its terminal result is delivered; no replacement is dispatched.`,
+          {wake:['completed','failed','interrupted','cancelled'].includes(source?.status)});
         if(['completed','failed','interrupted','cancelled'].includes(source?.status))e.sourceTurn=source;
         throw e;
       }
       if(!['interrupted','cancelled'].includes(source.status)) {
-        transaction.sourceInterruptOutstanding=false;trackCutover('rolled-back');
+        transaction.sourceInterruptOutstanding=false;state.status='source-retained';trackCutover('rolled-back');persist();
         e.sourceTurn=source;throw e;
       }
       // Rollback is not sufficient on its own: prove both old turns terminal

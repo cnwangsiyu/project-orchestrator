@@ -90,7 +90,7 @@ export function queueSourceArgs(row, launch) {
     'auto-check': decision?.autoCheck, 'runs-tests': decision?.runsTests, 'no-local-build': decision?.noLocalBuild,
     'no-redeem': decision?.noRedeem, 'browser-origins': defaults['browser-origins'], apps: defaults['computer-use-apps'],
     sandbox: defaults.sandbox === 'danger-full-access' ? undefined : defaults.sandbox,
-    'task-dir': defaults['task-dir'] ?? (defaults.log ? path.dirname(defaults.log) : undefined) };
+    'task-dir': defaults['task-dir'] };
   for (const k of ['signing','security','defensive','adversarial','background']) flags[k] = defaults[k] || decision?.[k];
   return { args: [category, ...flagArgs(flags)], derived: true };
 }

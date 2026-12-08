@@ -1,5 +1,7 @@
 # Model and effort routing
 
+Use `build-run` to execute a procedure and monitor a long run without code changes; duration alone does not make it `implement-hard`.
+
 Why `scripts/route.mjs` routes the way it does, and the quota policy behind it. The script is the source of truth;
 this file is its rationale. Researched 2026-11-03 (Claude Code 2.1.317,
 codex-cli 0.166); re-check `claude --help`, `codex debug models` and the sources at the bottom when a model changes.

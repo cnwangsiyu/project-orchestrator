@@ -29,6 +29,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker steer  --thread ID                                                                     "<message>"
 //   codex-worker note [--kind progress|risk|scope|info] [--wake] "<text>"         (worker: notify without ending the turn)
 //   codex-worker ask [--timeout-min N] [--default TEXT] "<question>"    (worker: wait for an orchestrator answer)
+//   codex-worker ack --note ID [--owner SESSION_ID]                    (dismiss one handled note)
 //   codex-worker reply --thread ID [--question ID] "<text>"            (orchestrator: answer, or fall back to steer)
 //   codex-worker interrupt --thread ID [--turn ID]
 //   codex-worker status --thread ID
@@ -111,7 +112,7 @@ import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.m
 import { CONTEXT_MODES, traeContextWindow } from './lib/trae-context.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
-import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
+import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, acknowledgeNote, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
   saveWorkerContext, workerContext, answerQuestion, followerAlive, retiredWorkers, workerKey, retireWorker, validWorkerIdentifier, workerRunStates, processWorker } from './lib/worker-events.mjs';
 import { runningWorker, trackedWorkers } from './lib/worker-running.mjs';
 import { pollWorkerQuota } from './lib/worker-quota-refresh.mjs';
@@ -136,7 +137,7 @@ const writeAccounts = (reg) => {
 };
 const argv = process.argv.slice(2);
 const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
-  'mine', 'watch', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
+  'mine', 'watch', 'ack', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
 const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
@@ -496,6 +497,11 @@ if (cmd === 'note' || cmd === 'ask') {
       awaitCommand: (metadata, id) => `RULES_SHARED=${shellQuote(path.resolve(rulesShared()))} ${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(import.meta.url))} --account ${metadata.account} ask --thread ${metadata.thread} --await ${id}` }));
   } catch (e) { die(e.message, e.exitCode ?? 1); }
 }
+if (cmd === 'ack') {
+  if (!validWorkerIdentifier(opts.note) || text.trim()) die('ack needs --note <note-id> and --owner <session-id> (or ORCHESTRATOR_OWNER)');
+  try { acknowledgeNote(resolveOwner(opts.owner),opts.note); console.log(`acknowledged note ${opts.note}`); process.exit(0); }
+  catch (error) { die(error.message,error.exitCode??2); }
+}
 if (cmd === 'reply') {
   if (!opts.thread || !text.trim()) die('reply needs --thread and text');
   try {
@@ -728,6 +734,17 @@ let outBaseline;
 const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
 const launchDecision = cmd === 'start' && account !== 'cursor' ? auditStart() : null;
+const claimTaskDispatch = (args,category=args?.[0]) => {
+  let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
+    ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
+  const dispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(args??[],'project'),
+    taskDir:opts['task-dir']??routeFlag(args??[],'task-dir'),cwd:opts.cwd,name:opts.name,
+    role:opts.role,category:category??args?.[0]},{inherited});
+  if(!dispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
+  opts.queueDispatchReceipt=dispatch.receipt;
+  process.env.WORKER_TASK_DISPATCH=JSON.stringify(dispatch.receipt);
+  return dispatch;
+};
 if (account === 'cursor' && cmd !== 'note-failure') {
   if (cmd === 'interrupt') {
     const owner = resolveOwner(opts.owner);
@@ -769,6 +786,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   try { profile = cursorProfile(rulesShared()); }
   catch { /* An invalid installation cannot prove admission. */ }
   if (!profile) die('BLOCKED: Cursor company CLI installation is unavailable.\nWORKER-RESULT: blocked-environment', 1);
+  try { process.once('exit',claimTaskDispatch(ROUTE_ARGS,category).release); } catch(error) {die(error.message,7);}
   auditStart(opts.model, opts.sandbox, previous ? { thread: opts.thread, name: previous.defaults.name } : undefined);
   const runId = tracker.metadata().runId;
   let claim, result;
@@ -1450,15 +1468,8 @@ const cleanups = new Set();
 let taskDispatch;
 const ensureTaskDispatch = () => {
   if(taskDispatch)return;
-  let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
-    ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
-  taskDispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(ROUTE_ARGS??[],'project'),
-    taskDir:opts['task-dir']??routeFlag(ROUTE_ARGS??[],'task-dir'),cwd:opts.cwd,name:opts.name,
-    role:opts.role,category:ROUTE_ARGS?.[0]},{inherited});
-  if(!taskDispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
-  opts.queueDispatchReceipt=taskDispatch.receipt;
-  process.env.WORKER_TASK_DISPATCH=JSON.stringify(taskDispatch.receipt);
-  cleanups.add(()=>taskDispatch.release());
+  taskDispatch=claimTaskDispatch(ROUTE_ARGS,routedMetadata?.category);
+  cleanups.add(taskDispatch.release);
 };
 let exitCode = null;
 let activeTurn = null, attemptThreadId = null, workStarted = false, hopProgressRecorded = false, preserveQueueNotice = false;

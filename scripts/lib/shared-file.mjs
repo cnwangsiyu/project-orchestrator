@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { processAlive, processIdentity, processIdentityActive } from './process-identity.mjs';
 
 export function readRegularFile(file) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -46,8 +47,10 @@ export const acquireLock = (file, { timeoutMs = 10000, retryMs = 100, ownerPid =
         if (Date.now() - fs.statSync(lock).mtimeMs > 30000) {
           let alive = false;
           if (ownerPid) {
-            const pid = Number(fs.readFileSync(path.join(lock, 'pid'), 'utf8'));
-            if (Number.isSafeInteger(pid) && pid > 0) try { process.kill(pid, 0); alive = true; } catch (error) { alive = error.code === 'EPERM'; }
+            const saved = fs.readFileSync(path.join(lock, 'pid'), 'utf8');
+            let identity; try { identity = JSON.parse(saved); } catch {}
+            if (identity?.started) alive = processIdentityActive(identity);
+            else if (Number.isSafeInteger(identity) && identity > 0) alive = processAlive(identity); // Legacy lock.
           }
           if (!alive) {
             if (ownerPid) fs.rmSync(path.join(lock, 'pid'), { force: true });
@@ -64,7 +67,7 @@ export const acquireLock = (file, { timeoutMs = 10000, retryMs = 100, ownerPid =
     }
   }
   if (ownerPid) {
-    try { fs.writeFileSync(path.join(lock, 'pid'), String(process.pid)); }
+    try { fs.writeFileSync(path.join(lock, 'pid'), JSON.stringify(processIdentity(process.pid) ?? process.pid)); }
     catch (error) { try { fs.rmdirSync(lock); } catch {} throw error; }
   }
   return () => { try { if (ownerPid) fs.unlinkSync(path.join(lock, 'pid')); fs.rmdirSync(lock); } catch {} };
