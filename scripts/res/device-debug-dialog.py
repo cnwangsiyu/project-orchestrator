@@ -376,21 +376,22 @@ def approved_ui(root, package, mode, selection):
     return {'ownedRoot': True, 'dump': masked_dump(), 'matches': len(candidates), 'reason': reason}
 
 
-try:
-    root = read_dump()
-    package = sys.argv[1]
-    mode = sys.argv[2]
-    if mode in ('ui-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
-        print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
-    elif mode == 'post-install':
-        print(post_install_marker(root, package))
-    elif mode == 'permission-controls':
-        print(json.dumps(permission_controls(root, package, json.loads(sys.argv[3]))))
-    elif mode == 'runtime-permission':
-        if message := permission_message(root, package):
-            print(json.dumps(message))
-    else:
-        print(json.dumps(inspect(root, package)))
-except (ET.ParseError, ValueError, RecursionError):
-    print('invalid UIAutomator hierarchy', file=sys.stderr)
-    sys.exit(42)
+if __name__ == '__main__':
+    try:
+        root = read_dump()
+        package = sys.argv[1]
+        mode = sys.argv[2]
+        if mode in ('ui-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
+            print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
+        elif mode == 'post-install':
+            print(post_install_marker(root, package))
+        elif mode == 'permission-controls':
+            print(json.dumps(permission_controls(root, package, json.loads(sys.argv[3]))))
+        elif mode == 'runtime-permission':
+            if message := permission_message(root, package):
+                print(json.dumps(message))
+        else:
+            print(json.dumps(inspect(root, package)))
+    except (ET.ParseError, ValueError, RecursionError):
+        print('invalid UIAutomator hierarchy', file=sys.stderr)
+        sys.exit(42)

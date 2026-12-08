@@ -3527,7 +3527,7 @@ try:
                 if stamp.tzinfo is None or not math.isfinite(used) or used <= 0 or used > now: continue
             except (AttributeError, TypeError, ValueError, OverflowError): continue
             if used < latest.get(slot, 0): continue
-            if sample(remote[slot][1], now) and (not value.get('verifiedWorkspace') or value.get('repository') != identity): continue
+            if sample(remote[slot][1], now) and (not value.get('verifiedWorkspace') or (value.get('repository') or '') + '+' not in identities): continue
             warm[slot] = max(warm.get(slot, 0), used)
         return warm
     hosts = {value[1] for value in remote.values()}

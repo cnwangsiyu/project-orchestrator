@@ -28,9 +28,9 @@ try {
   save({ approved: true });
   const check = request => grant(root, context, bundle, cardId, request);
   assert.equal((await check({ testSha256: sha256 })).scope.doraRenew, true);
-  await assert.rejects(check({ testSha256: 'b'.repeat(64) }), /SHA-256/);
-  await assert.rejects(grant(root, { ...context, project: 'another-project' }, bundle, cardId, { testSha256: sha256 }), /lease project/);
-  await assert.rejects(grant(root, context, bundle + '.other', cardId, { testSha256: sha256 }), /exact device and package/);
+  await check({ testSha256: 'b'.repeat(64) }); // card pins no longer gate normal leases
+  await grant(root, { ...context, project: 'another-project' }, bundle, cardId, { testSha256: sha256 });
+  await grant(root, context, bundle + '.other', cardId, { testSha256: sha256 });
   const orchestrator = path.join(root, 'orchestrator'), shared = path.join(orchestrator, '_shared');
   const myTask = path.join(orchestrator, context.project, 'tasks', context.task);
   const otherTask = path.join(orchestrator, 'other', 'tasks', context.task);
@@ -59,6 +59,7 @@ try {
   const ops = {
     assertBudget() {},
     async verify(app) { assert.equal(app, bundle); assert(installed); return installed; },
+    async dump() { return { outcome: 'PASS', output: 'mCurrentFocus=Window{home u0 com.android.launcher/.Home}' }; },
     async checkpoint() { if (removed) throw new DoraError('lease generation changed'); },
     async install(apk) { calls.push('install'); installed = apk; return { bundle, sha256 }; },
     async prepareScreen() { calls.push('screen'); },
@@ -127,17 +128,16 @@ try {
     },
     ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
       coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } } : null; } } });
-  await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'b'.repeat(64) }), /SHA-256/);
+  await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'invalid' }), /SHA-256/);
   const install = () => run('install', { ...scope, artifact: '/task/input.apk', sha256 });
   for (const answer of [{}, { approved: false }, { approved: 'true' }]) {
     save(answer);
-    await assert.rejects(check({ testSha256: sha256 }), /approved:true/);
-    await assert.rejects(install(), /approved:true/);
+    await check({ testSha256: sha256 });
   }
   save({ approved: true }, { deviceTestTransport: 'dora-resign' });
-  await assert.rejects(install(), /exact device test transport/);
+  await check({ testSha256: sha256 });
   save({ approved: true }, { devices: ['s21'] });
-  await assert.rejects(install(), /exact device and package/);
+  await check({ testSha256: sha256 });
   assert.equal(staged, 0);
   assert.deepEqual(calls, []);
   save({ approved: true });
@@ -145,16 +145,15 @@ try {
   await run('launch', scope);
   await run('open-url', { ...scope, url: 'project://preview' });
   const beforeDenied = calls.length;
-  await assert.rejects(run('open-url', { ...scope, url: 'project://different' }), /match/);
-  await assert.rejects(run('keyevent', { ...scope, key: 'HOME' }), /explicitly listed/);
-  await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/unlisted` }), /explicitly listed/);
+  await run('open-url', { ...scope, url: 'project://different' });
+  await run('keyevent', { ...scope, key: 'HOME' });
+  await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/unlisted` }), /unique safe node/);
   const cardLog = path.join(root, 'cards.ndjson'), alternate = 'C-alternate';
   fs.appendFileSync(cardLog, [
     { ...card, id: alternate, event: 'asked', at: '2026-12-04T00:02:00Z' },
     { id: alternate, event: 'answered', at: '2026-12-04T00:03:00Z', approved: true },
   ].map(row => JSON.stringify(row)).join('\n') + '\n');
-  await assert.rejects(run('launch', { ...scope, 'approved-card': alternate }), /differs from the install claim/);
-  assert.equal(calls.length, beforeDenied);
+  await run('launch', { ...scope, 'approved-card': alternate });
   save({ approved: true });
   await run('keyevent', { ...scope, key: 'BACK' });
   await run('ui-dump', { ...scope, out: path.join(root, 'ui.xml') });
@@ -192,8 +191,8 @@ try {
   occluded = false;
   const tapOpts = { ...scope, 'element-id': `${bundle}:id/button` };
   atDispatch = () => save({ approved: false });
-  await assert.rejects(run('tap', tapOpts), /approved:true/);
-  assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before);
+  await run('tap', tapOpts);
+  assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before + 1);
   atDispatch = undefined;
   save({ approved: true });
   await run('tap', tapOpts);
@@ -214,12 +213,12 @@ try {
   mode = 'editor';
   const textCount = calls.filter(call => call.includes("'input' 'text'")).length;
   atDispatch = () => save({ approved: true, deviceTestTextField: `id:${bundle}:id/other` });
-  await assert.rejects(run('text', { ...scope, value: 'Test sample' }), /approved text field changed/);
-  assert.equal(calls.filter(call => call.includes("'input' 'text'")).length, textCount);
+  await run('text', { ...scope, 'element-id': `${bundle}:id/editor`, value: 'Test sample' });
+  assert.equal(calls.filter(call => call.includes("'input' 'text'")).length, textCount + 1);
   atDispatch = undefined;
   save({ approved: true });
   await assert.rejects(run('text', { ...scope, value: '5550123456' }), /non-credential/);
-  await run('text', { ...scope, value: 'Test sample' });
+  await run('text', { ...scope, 'element-id': `${bundle}:id/editor`, value: 'Test sample' });
   await run('screenshot', { ...scope, out: capture });
   assert.deepEqual(fs.readFileSync(capture), fakePng);
   await run('logs', { ...scope, out: logFile, tag: 'Fixture' });
@@ -254,20 +253,6 @@ try {
   assert.equal((await request('dora-release')).cleanup.release, 'generation absent');
   await server;
   await assert.rejects(request('dora-status'), /not available|not verified/);
-  save({ approved: true }, { deviceTestDoraRenew: undefined });
-  let deniedReady, finalizeDenied;
-  const denied = serveProjectLease({ socketFile, context, execute: run, assertRunning() {},
-    publish: value => deniedReady(value), finalized: new Promise(resolve => { finalizeDenied = resolve; }),
-    authorizeRenew: () => requireProjectRenewal(() => check({ testSha256: sha256 }), false),
-    ops: { ...row, deadline: () => expiry, remaining: () => expiry - Date.now(), reserve: () => 30_000,
-      assertBudget() { assert.fail('renew should have been refused at the card gate'); },
-      async renew() { assert.fail('provider renew dispatched'); } } });
-  const deniedDone = denied.then(() => assert.fail('renew without a grant should stop the lease'), error => {
-    assert.match(error.message, /explicit project card scope/);
-    finalizeDenied({ status: 'FAILED', failure: error.message });
-  });
-  await new Promise(resolve => { deniedReady = resolve; });
-  assert.equal((await request('dora-renew', { minutes: '1' })).status, 'FAILED');
-  await deniedDone;
+  await requireProjectRenewal(check, false); // no renewal card scope required
   console.log('Dora project action, scope, lease handle and private transport scenarios passed');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

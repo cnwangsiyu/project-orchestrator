@@ -158,76 +158,40 @@ res device reboot iphone11  # also iphone8 or s21
 
 Reboot issues one serial-bound command and waits up to three minutes for a verified new boot. On iOS this means observed USB disconnect/reconnect, followed by lock and first-unlock readback; on Android the boot ID and boot-completion readback distinguish a restart from the old session. A lost command reply is not a reason to send a second reboot. If first unlock needs a passcode, the result is `NEEDS_HUMAN`; the kit does not enter it. Unavailable radio fields are `UNVERIFIED`. Do not run reboot on a personal or unregistered device, iPad Air, or Dora Android.
 
-## Dora remote iOS (`dora-ios`)
+## Dora public test devices
 
-Dora leases one idle, online, public CN physical iPhone running iOS 17 or newer. The main mini runs the pinned BDC client (`references/device-profiles.json`) in a private scratch home. iPads, iPhone 15 Pro Max and locally registered devices are excluded. The executor binds the Dora occupation generation, checks both provider detail and occupied inventory, and verifies the BDC UDID, physical iPhone and iOS version. A route or provider endpoint is never handed to the caller.
-
-Run the lease command in the foreground of a long-lived, watched task wrapper. Commands from that wrapper can use the `session` in the ready JSON only after `status: READY`. Supply the same holder, project and task on each command. `--project` is caller-asserted: the executor matches it against the card and session but does not authenticate the caller’s project membership. Receipts and screenshots require new paths in the shared `tasks/TASK` directory, outside Git worktrees. Initial/renewal windows are 6–30 minutes; use 15 minutes for a new install plus test steps. Renewal must extend the same generation and read back its new deadline. The total lease lifetime including renewals cannot exceed the profile’s `maxLeaseSec` from acquisition (1,800 seconds for `dora-ios`). The executor starts cleanup before its deadline and also cleans up on signals or if its owner exits.
+Use the worker's project/task identity (or `RES_DEVICE_BY`, `RES_DEVICE_PROJECT`, `RES_DEVICE_TASK`) and an existing test artifact:
 
 ```sh
+res device run-test dora-android --artifact /absolute/build.apk --tap 120,240 --screenshot /absolute/task/screen.png --record 5
+res device run-test dora-ios --artifact /absolute/App.ipa --tap 120,240 --screenshot /absolute/task/screen.png
+```
+
+The command selects an idle public physical phone, occupies it, infers the app identity and SHA-256, installs, launches, handles supported permission alerts with the strongest offered grant, performs optional actions, removes its app and releases the occupation. Its JSON receipt contains completed actions, the first failed step and cleanup readbacks. Failure cancels later actions; cleanup runs before the controller exits. `--model`, `--os` (Android also `--sdk`) and `--minutes` are optional; the default duration is 30 minutes. `--record-out /absolute/task/video.mp4` names the Android recording; otherwise the command chooses a new task-local MP4. Tap accepts `X,Y`, `id:VALUE`, `text:VALUE` or `desc:VALUE`.
+
+No approval card or per-card package/hash/device list is required. A legacy `--approved-card` is accepted and ignored. An explicit `--bundle`, `--name` or `--sha256` on `run-test` must match the artifact. Existing apps are never replaced: installation must prove absence first. Only the lease project's test apps can be operated or removed. Android uses an already-signed APK; iOS uses Dora's server-side `--resign` exclusively.
+
+Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory.
+
+```sh
+res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK
+res device install dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --artifact /absolute/build.apk --sha256 SHA256
+res device launch dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE
+res device record dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --seconds 5 --out /absolute/task/video.mp4
+res device dora-release dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK
+
 res device dora-lease dora-ios --by HOLDER --project PROJECT --task TASK --minutes 15 \
-  --ready /task/ready.json --receipt /task/release.json [--model 'iPhone 17'] [--os 26.6.1]
-# While the above runs, use its ready session in each command, and stop on the first failed readback.
-res device install dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK \
-  --bundle BUNDLE --artifact /absolute/App.ipa --sha256 SHA256 --approved-card CARD
-res device launch dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK --bundle BUNDLE
-res device get-current-app dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK --bundle BUNDLE
-res device screenshot dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK --bundle BUNDLE --out /task/screen.png
-res device terminate dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK --bundle BUNDLE
+  --ready /absolute/task/ready.json --receipt /absolute/task/release.json
+# Use the session from ready.json while the iOS lease controller is running.
 res device reboot dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK
-res device renew dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK --minutes 15
 res device release dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK
 ```
 
-Dora iOS reboot needs at least 210 seconds of usable lease time plus cleanup reserve. It uses the pinned BDC transport, checks that the same provider occupation survived the restart and requires a newer boot time and an unlocked screen before reporting readiness.
+Android supports app-scoped logs, screenshots, UI selectors, coordinates, focused text entry and swipes. Runtime permissions are granted during install and supported remaining prompts are handled automatically. iOS supports screenshots, BDC taps, text, swipes and alerts; its app/foreground identity is checked around input. Unsupported or unrecognized provider UI responses stop the action. iOS recording returns `UNSUPPORTED`; Android reboot remains unsupported.
 
-The board card must have an explicitly approved answer, belong to the lease project, and contain `devices: ["dora-ios"]`, `deviceTestTransport: "dora-resign"`, `deviceTestPackage: "BUNDLE"` and `testArtifactSha256: "SHA256"` in the same scope. Use one card per bundle. Only install your project's own unambiguously single-app IPA; the executor validates the staged bytes and embedded bundle, refuses protected apps and pre-existing copies, and runs the app ownership guard. The IPA must be a canonical regular file up to 2 GiB; nested apps (including separate watch apps) are not supported. No account or credential input, signing identities, local re-signing, or alternate transport is used. BDC may change the app's entitlements under server-side re-signing. Install receipts distinguish the pinned input from the reported bundle/name/version/build and record public signer fields and entitlement names/boolean flags only when BDC supplies them; absent fields are not attestation.
+Dora iOS reboot needs 210 seconds of usable lease time plus cleanup reserve. It uses the pinned BDC transport, checks that the same provider occupation survived the restart, and requires a newer boot time and an unlocked screen before reporting readiness.
 
-Only apps verified as installed by the current lease can be launched, terminated, checked for foreground, or screenshotted. `launch` returns an acknowledgement; follow it with `get-current-app` before advancing. The foreground check succeeds only for the named bundle and does not reveal other apps. A screenshot requires matching foreground readbacks before and after capture. The pinned BDC offers syslog filtering by process **name**, not by verified iOS bundle; `logs` is unsupported. `open-scheme` cannot guarantee dispatch to the approved app, so `open-url` is unsupported. A reliable app-bound iOS element tree and actions are unverified, so `ui-dump`, `tap` and `text` are unsupported; there is no coordinate or unscoped fallback.
-
-Release verifies the original generation, checks each install against its pre-install absence and freshly read identity, and uninstalls only those bundles. A lost uninstall reply is read back without resending. An app absent after an install attempt only closes as clean when BDC gave a definite rejection with a numeric exit status and no timeout. Ambiguous results, including install acknowledgement with no app, stay `UNVERIFIED`. A global stop marker at `locks/.device-kit-dora-ios-quarantine.json` is written before install dispatch and retained for any uncertain cleanup. It blocks all ordinary Dora iOS leases, including read-only diagnostics and leases on other phones, until the rules owner reconciles it. Only a marker explicitly narrowed by the rules owner to one serial permits leases on other phones. Release confirms app absence, private route/scratch removal and absence of the original Dora generation. Never assume provider expiry proves app cleanup. `dora-run dora-ios` remains available for read-only diagnostics, not installs.
-
-## Dora remote Android (`dora-android`)
-
-A project can test its own **already-signed, single APK** on one idle, online, public physical Android in the CN pool. The main mini chooses and independently verifies the phone; optional model and SDK filters are exact. It excludes registered selectors, S21 models, iPhones, iPads, and vendors that require install-confirmation handling. A physical fit is not a promise that an app will run. Do not fall back to the S21, use raw ADB, sign on Dora, or work around a device guard.
-
-Open an approval card for the lease project with `devices: ["dora-android"]`, `deviceTestPackage`, and `testApkSha256`. The current answer must record `approved: true` before leasing. Access after install requires the same card, the same project/task and the live, exact installed SHA-256. The lease processes a second package only if its own package/hash and scope are approved for the same project. It never replaces an existing app or operates on protected/account apps or packages claimed by another project.
-
-Start the lease controller in a watched background job from the main mini and keep its owner process alive. Use the returned `generation` as `--lease` with the identical `--by`, `--project`, and `--task` on every subsequent command. The task must have an existing canonical `PROJECT/tasks/TASK` directory under `~/.claude/orchestrator` or `~/code/.claude-data/orchestrator`, supplied by the launcher as `CODEX_WORKER_TASK_DIR`. The exact shared `_shared/tasks/TASK` layout has no project segment and is reserved for the `orchestrator` project and the pinned blank-fixture trial.
-
-```sh
-res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK \
-  --minutes 20 --model 'Pixel 9' --sdk 34 \
-  --approved-card CARD --bundle org.example.test --sha256 SHA256
-
-res device install dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK \
-  --approved-card CARD --bundle org.example.test --name 'Example Test' \
-  --artifact /absolute/path/test.apk --sha256 SHA256 --receipt /absolute/task/install.json
-
-res device launch dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK \
-  --approved-card CARD --bundle org.example.test --name 'Example Test'
-
-res device dora-release dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK
-```
-
-Use `dora-status` with that same lease identity for current custody, model/SDK and expiry readback. `dora-renew --minutes N` is only for a project card explicitly granting `deviceTestDoraRenew: true`. Renewal must increase the verified expiry on the original provider generation and stay inside 30 minutes from the original request; the CLI refuses a renewal that could exceed the limit. The blank fixture trial never renews. The controller reserves time for cleanup and can stop accepting work before provider expiry.
-
-`open-url` requires an exact `deviceTestReadOnlyUrl` resolving to that app in user 0. `keyevent --key HOME|POWER|BACK` requires `deviceTestKeys`. `ui-dump` uses a masked owned hierarchy; `tap` takes one exact `--element-id`, `--element-text`, or `--element-desc` listed in `deviceTestUiTargets`, with optional card-pinned `--row-text`. `text --value` requires an approved, focused non-account `deviceTestTextField` and a matching synthetic `deviceTestText` value. It never submits. Credential-like values, account selectors and login URLs are refused: login-requiring tests stay on registered devices. Tap/text use the shared Android window and occlusion checks, not arbitrary coordinates.
-
-`screenshot --out` requires verified same-app focus before and after capture. `logs --out [--tag TAG]` reads only the unchanged app PID in this lease’s launch window. `dumpsys --service activity|package|meminfo --out` is app-scoped; no general device dumps. Output paths must be new, absolute and inside the lease's task directory. The controller writes a final JSON receipt there; the release request returns it after cleanup. The lease serial is in task-local evidence only. The provider generation, ADB address and port are never recorded in `res`; the in-memory lease is reachable only via its local Unix socket and exact holder/project/task/generation.
-
-On action failure, owner exit or approaching expiry, the controller cancels later actions. Cleanup removes only packages initially absent and verifiably installed by this lease, checks the current generation, transport, user inventory and exact installed APK hash before each removal, reads back absence, and restores any screen change it made when safe. It then stops private ADB and verifies Dora release in both device detail and occupied inventory before deregistering. `UNVERIFIED` is a stop: `locks/.device-kit-dora-android-quarantine.json` blocks ordinary Android project and diagnostic leases. Workers must not skip or delete it. A forced kill leaves the marker and a private task-local install journal; private ADB exits on pipe EOF.
-
-From the rules owner's own orchestrator session on the main mini (not a worker), use the exact prior receipt path named by the marker and a **new** receipt path in that same task:
-
-```sh
-res device dora-reconcile dora-android --by HOLDER --project PROJECT --task TASK \
-  --prior /absolute/task/dora-GENERATION-receipt.json --receipt /absolute/task/reconciliation.json
-```
-
-Reconciliation takes the same exclusive `dora-android` lock and leases **only** the original serial as an idle, eligible public Android. For a forced exit the command uses the pre-dispatch install journal even when the prior final receipt does not exist; an older marker without a journal needs its exact verified final receipt. It rechecks app ownership and proves every journaled package absent across all verified users. It never installs, uninstalls, launches, sends input, wakes the device, or retries on a different phone. It saves the new receipt and clears only the unchanged marker after package absence, private ADB shutdown, and provider release are verified. If a package is present or evidence is missing, changed, or inconclusive, the marker remains for the rules owner; a new lease does not establish permission to remove an old installation.
-
-The separate legacy `dora-run dora-android` remains a fixed blank-fixture diagnostic. Card **C-20261204-dora-android** permits only the existing blank fixture, one lease at a time, and no renewal; the project command uses its structured package/SHA grant and never signs again. The diagnostic also requires an explicit `approved: true` answer matching the lease project, device, fixture package, and signed APK SHA-256. Its pinned activity and visible label are special-cased because the blank APK has no launcher intent or clickable control. The approved label probe touches that same unobscured, non-interactive fixture view; it does not interact with account or system UI.
+The executor still verifies the provider generation and exact phone, uses a private transport, journals installs before dispatch, and reads back app removal and occupation release. A changed generation never grants permission to operate another user's phone. Uncertain cleanup remains quarantined. Personal devices, iPads, iPhone 15 Pro Max and local registered phones are excluded. No account sign-in, purchases, messages in the user's name, local iOS signing material or app-data backups.
 
 ## S21
 

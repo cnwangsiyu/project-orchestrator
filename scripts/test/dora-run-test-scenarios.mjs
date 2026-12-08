@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { doraRunTest, tapOptions } from '../res/dora-run-test.mjs';
+import { stageApk } from '../res/dora-project.mjs';
+import { createHash } from 'node:crypto';
+import { DoraError } from '../res/dora-common.mjs';
+
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-run-test-')));
+const base = ['--by', 'fixture', '--project', 'project', '--task', 'task', '--artifact', '/fixture.apk'];
+const metadata = { bundle: 'org.example.fixture', name: 'Fixture', sha256: 'a'.repeat(64) };
+try {
+  const apk = path.join(dir, 'fixture.apk'), bytes = Buffer.from('fixture APK bytes');
+  fs.writeFileSync(apk, bytes);
+  const pin = createHash('sha256').update(bytes).digest('hex');
+  const staged = await stageApk(apk, undefined, async () => metadata);
+  assert.equal(staged.sha256, pin);
+  staged.dispose();
+  await assert.rejects(stageApk(apk, 'b'.repeat(64), async () => metadata), /expected SHA-256/);
+  assert.deepEqual(tapOptions('12,30'), { x: '12', y: '30' });
+  assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
+  assert.throws(() => tapOptions('12'), /--tap/);
+  const simulate = async (args, failureAt, id = 'dora-android') => {
+    const trace = [];
+    const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
+      leaseCli: async (verb, leaseArgs, { operate }) => {
+        assert.equal(verb, 'dora-lease');
+        assert(!leaseArgs.includes('--approved-card'));
+        assert(!leaseArgs.includes('--sha256'));
+        trace.push('occupy');
+        let status = 'PASS', failure;
+        try {
+          await operate(async (action, opts) => {
+            assert.equal(opts.bundle, metadata.bundle);
+            assert(!Object.hasOwn(opts, 'approved-card'));
+            trace.push(action);
+            if (action === failureAt) throw new DoraError('fixture action failed');
+            return { status: 'PASS', ...(action === 'record' && { out: opts.out }) };
+          }, {});
+        } catch (error) { status = 'FAILED'; failure = error.message; }
+        finally { trace.push('uninstall', 'release', 'readback'); }
+        return { status, failure, cleanup: { packages: 'all absent', release: 'generation absent' } };
+      } });
+    return { trace, result };
+  };
+  const success = await simulate([...base, '--approved-card', 'obsolete-card', '--tap', '5,6',
+    '--screenshot', path.join(dir, 's.png'), '--record', '5']);
+  assert.equal(success.result.status, 'PASS');
+  assert.deepEqual(success.trace, ['occupy', 'install', 'launch', 'tap', 'screenshot', 'record', 'uninstall', 'release', 'readback']);
+  for (const action of ['install', 'launch', 'tap', 'screenshot', 'record']) {
+    const failed = await simulate([...base, '--tap', 'id:start', '--screenshot', path.join(dir, 's.png'), '--record', '5'], action);
+    assert.equal(failed.result.failedStep, action);
+    assert.equal(failed.result.status, 'FAILED');
+    assert.deepEqual(failed.trace.slice(-3), ['uninstall', 'release', 'readback']);
+    assert.equal(failed.result.actions.length, ['install', 'launch', 'tap', 'screenshot', 'record'].indexOf(action));
+  }
+  const ios = await simulate([...base.slice(0, -1), '/fixture.ipa'], undefined, 'dora-ios');
+  assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
+  const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');
+  assert.equal(unsupported.result.status, 'UNSUPPORTED');
+  assert.deepEqual(unsupported.trace, []);
+  await assert.rejects(simulate([...base, '--bundle', 'org.example.wrong']), /differs/);
+  await assert.rejects(simulate([...base, '--record', '301']), /1..300/);
+  console.log('Dora one-shot derivation, sequencing, failures and cleanup scenarios passed');
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }
