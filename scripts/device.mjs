@@ -529,7 +529,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!offline) {
       const fields = fresh?.fields;
       const oldOffline = evidence?.offline;
-      if (oldOffline || fields?.airplane !== false || !(fields.networkReachable === true || fields.wifiConnected === true || fields.cellular === true)) {
+      if (evidence?.latest?.source === 'manual' || oldOffline || fields?.airplane !== false
+          || !(fields.networkReachable === true || fields.wifiConnected === true || fields.cellular === true)) {
         const lastKnown = oldOffline
           ? `; last known offline state (${radioAgeSeconds(oldOffline.observedAt)}s ago): ${oldOffline.reason}` : '';
         console.error(`res device: ${id}: radio/network readiness unverified${lastKnown}. Check Airplane Mode is OFF and a working network is available for iOS developer trust.`);
@@ -1156,7 +1157,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (['snapshot', 'restore', 'preset', 'observe', 'wda-session', 'wda-bundle', 'wda-name'].some(name => opts[name])) {
         fail('USAGE', '--manual-readback cannot be combined with snapshot, restore, preset or runner/backend options');
       }
-      if (!opts.reason) fail('USAGE', '--manual-readback requires --reason (who checked and how)');
+      if (!device.ios || profile.wda) fail('MANUAL_READBACK_UNAVAILABLE', 'this device profile has an observation backend; use --observe with approved runner evidence');
+      if ((opts.reason?.trim().length ?? 0) < 12) fail('USAGE', '--manual-readback requires --reason of at least 12 characters (who checked and how)');
       manual = {};
       for (const entry of opts['manual-readback'].split(',')) {
         const match = /^(airplane|wifi|bluetooth|cellular)=(on|off)$/.exec(entry);
@@ -1268,7 +1270,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       ...(issue && { readback: 'partial or unverified' }) });
     const leaseLost = issue && /^(?:LEASE|CANCELLED)/.test(issue.kind ?? '');
     const warning = radioMismatch(expectedRadios, final, { unavailable: radioFields.filter(field => !capable.includes(field)) });
-    const note = opts.restore && radioUnverified(Object.keys(expectedRadios).filter(field => typeof final[field] !== 'boolean'));
+    const retainedReadback = {};
+    if (opts.restore && device.ios && !profile.wda) {
+      const { baselineEvidence } = radios.state();
+      for (const [field, value] of Object.entries(expectedRadios)) {
+        const evidence = baselineEvidence.get(field);
+        if (typeof final[field] !== 'boolean' && evidence?.leaseGeneration === lease.generation && evidence.value === value) {
+          retainedReadback[field] = evidence;
+        }
+      }
+    }
+    const note = opts.restore && radioUnverified(Object.keys(expectedRadios)
+      .filter(field => typeof final[field] !== 'boolean' && !retainedReadback[field]));
     const warnings = [warning, note].filter(Boolean);
     const phase = manual ? 'manual' : opts.snapshot ? 'snapshot' : opts.restore ? 'restore' : undefined;
     const hasReadback = Object.keys(radioEvidence(raw)).length > 0;
@@ -1287,7 +1300,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
       leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison,
       ...(manual && { source }), ...(warnings.length && { warnings }), ...(opts.restore && {
-        radioRestoreExpected: expectedRadios, ...(!warnings.length && { restoredTo: expectedRadios }),
+        radioRestoreExpected: expectedRadios,
+        ...(Object.keys(retainedReadback).length && { radioRestoreReadback: retainedReadback }),
+        ...(!warnings.length && Object.entries(expectedRadios).every(([field, value]) => final[field] === value) && { restoredTo: expectedRadios }),
         radioRestoreTarget: 'declared baseline where present; otherwise lease snapshot' }) };
     if (opts.snapshot) writeNew(opts.snapshot, json(receipt));
     if (opts.receipt) writeNew(opts.receipt, json(receipt));
@@ -1298,7 +1313,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (leaseLost) fail(issue.kind, issue.message, receipt);
     if (opts.restore && warnings.length) fail(warnings[0].kind, warnings[0].message, receipt);
     if (issue) fail(issue.kind ?? 'RESTORE_UNVERIFIED', issue.message, receipt);
-    if (Object.entries(target).some(([field, value]) => value === UNKNOWN || final[field] !== value)) {
+    if (Object.entries(target).some(([field, value]) => !retainedReadback[field] && (value === UNKNOWN || final[field] !== value))) {
       fail('RESTORE_UNVERIFIED', device.ios
         ? 'apply only the selected fields in Settings or through the approved calibrated UI runner; supply a fresh readback'
         : 'safe-state restore mismatched or unverified', receipt);
@@ -1313,8 +1328,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const actions = {
-    info: async () => ({ device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(),
-      radio: radioView(radios.state(), expectedRadios) }),
+    info: async () => {
+      const radio = radioView(radios.state(), expectedRadios);
+      if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
+      return { device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(), radio };
+    },
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
       try {

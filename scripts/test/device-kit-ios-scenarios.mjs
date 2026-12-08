@@ -90,6 +90,10 @@ withDeviceFixture(({
     blocked('USAGE', 'safe-state', 'iphone8', manualFlag, values, ...checked);
   }
   blocked('USAGE', 'safe-state', 'iphone8', manualFlag, 'wifi=on');
+  for (const reason of ['x', '12345678901', '            ']) {
+    blocked('USAGE', 'safe-state', 'iphone8', manualFlag, 'wifi=on', '--reason', reason);
+  }
+  pass('safe-state', 'iphone8', manualFlag, 'wifi=on', '--reason', '123456789012');
   blocked('USAGE', 'safe-state', 'iphone8', ...online, '--snapshot', path.join(dir, 'not-a-snapshot.json'));
   const verified = pass('safe-state', 'iphone8', ...online);
   assert.equal(verified.source, 'manual');
@@ -102,15 +106,19 @@ withDeviceFixture(({
 
   const secondSnapshot = path.join(dir, 'legacy-second-snapshot.json');
   pass('safe-state', 'iphone8', '--snapshot', secondSnapshot);
-  blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot);
+  const repeatedRestore = receipt(blocked('RESTORE_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot));
+  assert.equal(repeatedRestore.warnings, undefined, 'same-lease matching radio readback must not require another manual check');
+  assert.equal(repeatedRestore.restoredTo, undefined, 'retained evidence must not claim a new switch readback');
+  assert.equal(repeatedRestore.comparison.airplane.status, 'UNVERIFIED');
+  assert.equal(repeatedRestore.radioRestoreReadback.airplane.source, 'manual');
+  assert.equal(repeatedRestore.radioRestoreReadback.airplane.observedAt, journaled.observedAt);
   assert.deepEqual(legacyRadio().observation.fields, journaled.fields, 'missing readback must not overwrite a match');
-  assert.deepEqual(legacyRadio().warnings.map(note => note.kind), ['RADIO_UNVERIFIED']);
-  pass('safe-state', 'iphone8', ...online);
-  assert.equal(legacyRadio().warnings, undefined, 'a matching manual readback retires the note');
-  blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot);
+  assert.equal(legacyRadio().warnings, undefined);
   const manualMismatch = pass('safe-state', 'iphone8', manualFlag, 'airplane=on', ...checked);
   assert.equal(manualMismatch.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
-  assert.deepEqual(legacyRadio().warnings[1].fields, ['wifi'], 'only the fields checked retire their notes');
+  const unmatchedRestore = receipt(blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot));
+  assert.deepEqual(unmatchedRestore.warnings[0].fields, ['airplane']);
+  assert.deepEqual(legacyRadio().warnings[1].fields, ['airplane'], 'a previous mismatch cannot satisfy missing readback');
   assert.equal(radioJournal(legacyJournal).findLast(row => row.phase === 'manual').warning.fields[0].observed, true);
 
   const hold = fs.openSync(path.join(dir, 'locks', 'iphone8.d'), 'r');
@@ -139,8 +147,70 @@ withDeviceFixture(({
   assert.equal(take('iphone8').status, 0);
   pass('safe-state', 'iphone8', ...online);
   assert.equal(legacyRadio().warnings, undefined);
+  const attributed = line => assert.match(line, /iphone8: last known radios \(\d+s ago, .*\): .*source manual by device-kit-fixture: "Fixture holder checked Settings"/);
+  attributed(take('iphone8').stderr);
+  attributed(resFixture('status', 'iphone8').stderr);
+  const infoResult = resFixture('device', 'info', 'iphone8', ...context);
+  assert.equal(infoResult.status, 0, infoResult.stderr);
+  attributed(infoResult.stderr);
+  attributed(JSON.parse(infoResult.stdout).radio.observation.message);
+  const manualReceipt = path.join(dir, 'legacy-manual-final.json');
+  pass('safe-state', 'iphone8', ...online, '--receipt', manualReceipt);
+  const manualHandBack = resFixture('device', 'hand-back', 'iphone8', ...context, '--state-receipt', manualReceipt,
+    '--receipt', path.join(dir, 'legacy-manual-return.json'));
+  assert.equal(manualHandBack.status, 0, manualHandBack.stderr);
+  attributed(manualHandBack.stderr);
+  attributed(JSON.parse(manualHandBack.stdout).radioObservation.message);
+  assert.equal(take('iphone8').status, 0);
+  const crossLeaseSnapshot = path.join(dir, 'legacy-cross-lease.json');
+  pass('safe-state', 'iphone8', '--snapshot', crossLeaseSnapshot);
+  blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', crossLeaseSnapshot);
+  assert.deepEqual(legacyRadio().warnings[0].fields, ['airplane', 'wifi'], 'prior-lease matching evidence must not suppress the note');
 
+  // A real backend reading can also satisfy the same-lease hand-back check.
+  const legacyObservation = path.join(dir, 'legacy-runner.json');
+  const legacyInfo = pass('info', 'iphone8');
+  fs.writeFileSync(legacyObservation, JSON.stringify({ device: 'iphone8', project, task, leaseStart: legacyInfo.leaseStart,
+    leaseGeneration: legacyInfo.leaseGeneration, observedAt: new Date().toISOString(), source: 'approved-wda',
+    fields: { airplane: false, wifi: true } }));
+  pass('safe-state', 'iphone8', '--observe', legacyObservation);
+  const runnerRestore = receipt(blocked('RESTORE_UNVERIFIED', 'safe-state', 'iphone8', '--restore', crossLeaseSnapshot));
+  assert.equal(runnerRestore.warnings, undefined);
+  assert.equal(runnerRestore.radioRestoreReadback.airplane.source, 'approved-wda');
+
+  // Manual cellular ON never supplies positive trust readiness or erases old offline evidence.
+  update({ iosDeveloperSigned: true, candidateDeveloperSigned: true, legacyVersion: '2.0/2' });
+  register('iphone8', project, '2.0/2');
+  // A manual reading must leave a reminder even when earlier backend evidence was online.
+  const earlierOnline = JSON.parse(fs.readFileSync(legacyObservation));
+  earlierOnline.observedAt = new Date().toISOString();
+  earlierOnline.fields.networkReachable = true;
+  fs.writeFileSync(legacyObservation, JSON.stringify(earlierOnline));
+  pass('safe-state', 'iphone8', '--observe', legacyObservation);
+  pass('safe-state', 'iphone8', manualFlag, 'cellular=on', ...checked);
+  const manualTrust = resFixture('device', 'verify-developer', 'iphone8', ...context, ...app);
+  assert.equal(manualTrust.status, 0, manualTrust.stderr);
+  assert.match(manualTrust.stderr, /radio\/network readiness unverified/);
+  const oldAt = new Date(Date.now() - 65_000).toISOString();
+  fs.appendFileSync(legacyJournal, JSON.stringify({ event: 'radio-observation', device: 'iphone8', at: oldAt, observedAt: oldAt,
+    source: 'test-app', leaseGeneration: legacyInfo.leaseGeneration, fields: { airplane: false, wifi: false, cellular: false,
+      networkReachable: false } }) + '\n');
+  // Age the existing same-lease evidence as well; only a manual reading remains fresh.
+  const oldRows = radioJournal(legacyJournal).map(row => ({ ...row, at: oldAt, ...(row.observedAt && { observedAt: oldAt }) }));
+  fs.writeFileSync(legacyJournal, oldRows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  pass('safe-state', 'iphone8', manualFlag, 'airplane=off,wifi=on,cellular=on', ...checked);
+  assert.equal(legacyRadio().warnings, undefined);
+  for (const [verb, args] of [['verify-developer', app], ['install', [...app, '--artifact', packageDir, '--sha256', appPin]]]) {
+    const result = resFixture('device', verb, 'iphone8', ...context, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /radio\/network readiness unverified; last known offline state \(\d+s ago\): the phone reports no network path/);
+  }
+
+  lease('s21');
+  assert.match(blocked('MANUAL_READBACK_UNAVAILABLE', 'safe-state', 's21', ...online).stderr, /use --observe/);
   lease('iphone11');
+  assert.match(blocked('MANUAL_READBACK_UNAVAILABLE', 'safe-state', 'iphone11', ...online).stderr, /use --observe/);
+
   const beforeOwnedIos = calls().length;
   const isCoreLaunch = row => row.tool === 'xcrun' && row.args[3] === 'launch';
   blocked('OWNER_UNVERIFIED', 'open-url', 'iphone11', ...ownedUrlArgs);

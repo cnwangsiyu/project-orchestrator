@@ -32,7 +32,7 @@ export function radioMismatch(expected, observed, { unavailable = [] } = {}) {
 export function radioUnverified(fields) {
   if (!fields.length) return;
   return { kind: 'RADIO_UNVERIFIED', fields,
-    message: `no readback for ${fields.map(field => label[field]).join(', ')}; use safe-state --manual-readback after checking Settings` };
+    message: `no readback for ${fields.map(field => label[field]).join(', ')}; use safe-state --observe, or --manual-readback on profiles without an observation backend` };
 }
 
 // Include the directory's creation time so a same-second re-take is a new lease.
@@ -116,13 +116,22 @@ export function radioJournal(root, device, actor = {}) {
         const observed = radioEvidence(row.fields);
         if (Object.keys(observed).length) latest = { ...row, fields: observed };
         for (const [field, value] of Object.entries(observed)) {
-          const evidence = { value, observedAt: row.observedAt, leaseGeneration: row.leaseGeneration };
-          fieldEvidence.set(field, evidence);
+          const evidence = { value, observedAt: row.observedAt, leaseGeneration: row.leaseGeneration,
+            source: row.source, owner: row.owner, reason: row.reason };
+          if (row.source === 'manual') fieldEvidence.delete(field);
+          else fieldEvidence.set(field, evidence);
           baselineEvidence.set(field, evidence);
           if (Date.parse(unverified.get(field)?.at) <= validAfter) unverified.delete(field);
           const intent = intentTargets.get(field);
           if (intent && (intent.value !== value || intent.row.leaseGeneration !== row.leaseGeneration)) intentTargets.delete(field);
         }
+        for (const [change, item] of pending) {
+          if (Object.entries(item.plannedRestore).every(([field, value]) => typeof value === 'boolean' && observed[field] === value)) {
+            pending.delete(change);
+          }
+        }
+        // Manual switch readings can clear hand-back flags, never trust evidence.
+        if (row.source === 'manual') continue;
         let network = fieldView([...fieldEvidence]);
         let reason = trustNetworkBlock(network.fields);
         let leaseGeneration = row.leaseGeneration;
@@ -145,11 +154,6 @@ export function radioJournal(root, device, actor = {}) {
               .reduce((a, b) => Date.parse(a) <= Date.parse(b) ? a : b);
           offline = { ...network, leaseGeneration, observedAt, reason };
         } else offline = undefined;
-        for (const [change, item] of pending) {
-          if (Object.entries(item.plannedRestore).every(([field, value]) => typeof value === 'boolean' && observed[field] === value)) {
-            pending.delete(change);
-          }
-        }
       } else if (row.event === 'radio-unverified' && Array.isArray(row.note?.fields)) {
         for (const field of row.note.fields) if (radioFields.includes(field)) unverified.set(field, row);
       } else if (row.event === 'radio-unverified-retired') {
@@ -189,6 +193,16 @@ export function radioJournal(root, device, actor = {}) {
   } };
 }
 
+export function radioObservationLine(observation) {
+  const switches = radioFields.filter(field => Object.hasOwn(observation.fields, field))
+    .map(field => `${label[field]}=${switchValue(observation.fields[field])}`);
+  const network = observation.fields.networkReachable;
+  if (typeof network === 'boolean') switches.push(`network path ${network ? 'available' : 'unavailable'}`);
+  if (typeof observation.fields.wifiConnected === 'boolean') switches.push(`Wi-Fi ${observation.fields.wifiConnected ? 'connected' : 'disconnected'}`);
+  const source = observation.source === 'manual' ? `; source manual by ${observation.owner}: ${JSON.stringify(observation.reason)}` : '';
+  return `${observation.device}: last known radios (${observation.ageSeconds}s ago, ${observation.observedAt}): ${switches.join(', ')}${source}`;
+}
+
 export function radioView({ latest, baselineEvidence, pending, limited, unverified }, expected) {
   const warnings = [];
   const observed = Object.fromEntries([...baselineEvidence].map(([field, { value }]) => [field, value]));
@@ -203,7 +217,9 @@ export function radioView({ latest, baselineEvidence, pending, limited, unverifi
   const note = radioUnverified(Object.keys(expected).filter(field => unverified.has(field)));
   if (note) warnings.push(note);
   if (limited) warnings.push({ kind: 'RADIO_JOURNAL_UNVERIFIED', message: 'older journal history is outside the read limit; only retained readbacks and intents are shown' });
-  return { expected, ...(latest && { observation: { ...latest, ageSeconds: radioAgeSeconds(latest.observedAt) } }),
+  const observation = latest && { ...latest, ageSeconds: radioAgeSeconds(latest.observedAt) };
+  if (observation) observation.message = radioObservationLine(observation);
+  return { expected, ...(observation && { observation }),
     ...(warnings.length && { warnings }), pending };
 }
 
@@ -230,14 +246,7 @@ function cli() {
         }
       }
       const { warnings, pending, observation } = radioView(state, radioBaseline(profile));
-      if (observation) {
-        const switches = radioFields.filter(field => Object.hasOwn(observation.fields, field))
-          .map(field => `${label[field]}=${switchValue(observation.fields[field])}`);
-        const network = observation.fields.networkReachable;
-        if (typeof network === 'boolean') switches.push(`network path ${network ? 'available' : 'unavailable'}`);
-        if (typeof observation.fields.wifiConnected === 'boolean') switches.push(`Wi-Fi ${observation.fields.wifiConnected ? 'connected' : 'disconnected'}`);
-        console.error(`res: ${device}: last known radios (${observation.ageSeconds}s ago, ${observation.observedAt}): ${switches.join(', ')}`);
-      }
+      if (observation) console.error(`res: ${observation.message}`);
       for (const warning of warnings ?? []) {
         const age = warning.kind === 'RADIO_BASELINE_MISMATCH'
           ? warning.fields.map(field => `${label[field.field]} ${field.ageSeconds}s ago`).join(', ') : '';
