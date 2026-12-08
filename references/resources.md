@@ -179,6 +179,32 @@ maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default
 specified inputs, and verifies the returned artifact hash before receipt-matched
 cleanup. Keep signing, provisioning and attached-device steps on main.
 
+### Mini2 process budgets and receipts
+
+`res status` shows each live run's leased cores, summed process CPU (`100%` = one
+core) and simulator count/limit. A run takes a five-second process-table sample;
+`summary.json` contains `receipt.treeUsage` with count, CPU and host load1
+peaks/means, separate simulator CPU/count attribution, five offenders (command
+name, CPU, scope and numeric job flags only), missed
+samples and any sustained overage. The live file is overwritten, and unverified
+or stale CPU samples display as `UNKNOWN`. An overage strictly above **2×** the
+reservation for at least **30 seconds** emits one deduplicated owner inbox alert
+linked to the run and lease project/task, not a worker or board entry;
+it does not pause, throttle or terminate the build. Caps are cooperative, not
+an OS quota: different tools and multiple simultaneous tool pools can exceed them.
+See [the mini2 runner's tool table](../docs/mini2-runner.md#process-budget).
+
+Declare simulator work with `--need xcode-ios-sim-compile`. This makes the
+lease exclusive and allows at most one newly booted simulator on a ≤4-core
+lease (two on a larger lease). Do not boot simulators outside the runner on
+this host. The supervisor accounts for newly booted launchd_sim families when
+it can map them, stops a run for a measured simulator-count breach, and verifies
+shutdown of its observed simulator UDIDs before release. Baseline and unproved
+post-run boots are never shut down. Use `--idle-only --claim-timeout 0` for a
+bounded diagnostic that must yield to a new claimant. For an explicitly
+approved mini2-only suite, `SUITE_MINI2_IDLE_ONLY=1` adds the same guard to
+`run-all`; explicit `--on devbox` disables local fallback.
+
 ### Split a development iPhoneOS app build
 
 For a pinned offline snapshot, invoke `scripts/mini2-run.mjs` with

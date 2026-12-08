@@ -27,7 +27,9 @@ const receiptFile = (owner) => path.join(rulesShared(), 'worker-ack-history', `$
 const watcherFile = (owner) => path.join(rulesShared(), 'worker-watchers', `${ownerKey(owner)}.claim`);
 const clean = (value, limit = 2000) => typeof value === 'string' ? value.replace(/[\r\n\t\x00-\x1f]/g, ' ').slice(0, limit) : '-';
 const live = (pid) => { try { return Number.isInteger(pid) && pid > 0 && (process.kill(pid, 0), true); } catch (e) { return e.code === 'EPERM'; } };
-const talkback = (row) => ['message', 'question', 'answered'].includes(row.event);
+export const isOwnerAlert = row => row.event === 'owner-alert' ||
+  (row.event === 'message' && row.name === 'mini2-run' && row.alertId?.startsWith('mini2-over-lease:'));
+const talkback = (row) => isOwnerAlert(row) || ['message', 'question', 'answered'].includes(row.event);
 const terminal = (row) => !talkback(row) && row.event !== 'running';
 const notification = (row) => row.event !== 'running' && row.event !== 'observed' && row.event !== 'answered' && row.event !== 'retired';
 const waking = (row) => notification(row) && (!['message', 'owner-interrupted'].includes(row.event) || row.wake !== false);
@@ -61,7 +63,7 @@ export const retiredWorkers = rows => {
 };
 const parseRows = (text) => text.split('\n').flatMap((line) => {
   try { const row = JSON.parse(line); return typeof row?.id === 'string' && typeof row.runId === 'string' && Number.isFinite(row.t)
-    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'follower-ended', 'observed', 'message', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
+    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'follower-ended', 'observed', 'message', 'owner-alert', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
 });
 const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const fullOwner = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -200,6 +202,14 @@ export const readEventHistory = () => auditRows();
 // Durable alert identity covers a follower crash between event append and its own state write.
 export const appendWorkerAlert = (row, alertId) => withEventLock(() =>
   auditRows().find(event => event.alertId === alertId) ?? appendLocked({ ...row, alertId }));
+
+// Durable inbox delivery without a synthetic worker identity or lifecycle row.
+export function appendOwnerAlert({ owner, runId, project, task, kind, text }, alertId) {
+  if (!validOwner(owner) || !validWorkerIdentifier(runId) || !validWorkerIdentifier(kind) ||
+      typeof text !== 'string' || !text.trim() || typeof alertId !== 'string' || !alertId) throw Error('invalid owner alert');
+  return appendWorkerAlert({ owner, runId, project, task, event: 'owner-alert', kind,
+    wake: true, text: clean(text) }, alertId);
+}
 
 // Check lifecycle eligibility in the same transaction as the quota alert append.
 // An existing alert is a successful delivery; suppression has no durable identity.
@@ -423,6 +433,7 @@ const eventIdentity = row => `account=${clean(row.account)} thread=${clean(row.t
 const ownerInterruptLine = row =>
   `worker ${clean(row.name ?? row.thread)} interrupted by owner (${eventIdentity(row)} model=${clean(row.model)})`;
 export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)) => {
+  if (isOwnerAlert(row)) return `owner alert [${row.event === 'owner-alert' ? clean(row.kind) : 'mini2-over-lease'}]: ${clean(row.text)}`;
   if (row.event === 'owner-interrupted') return ownerInterruptLine(row);
   if (row.event === 'message' && ['personal-main-90', 'personal-main-wait'].includes(row.kind)
     && row.text?.startsWith(`[${row.kind}] `)) return clean(row.text, Infinity);
@@ -449,7 +460,7 @@ const readResultInstruction = row =>
 export const hookEventLine = row => row.event === 'owner-interrupted' ? ownerInterruptLine(row)
   : ['queue-stalled','queue-waiting'].includes(row.kind) && row.choiceCommand
   ? `[${row.kind}] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
-  : ['message', 'question', 'answered'].includes(row.event) ? eventLine(row)
+  : talkback(row) ? eventLine(row)
   : row.event === 'truncated' ? `${eventLine({ ...row, outFile: '' }, '')}: read the recorded output and act`
   : row.event === 'failed' ? `worker ${clean(row.name ?? row.thread ?? '-', 120).trim()} failed: ${row.reason === 'incoherent-final' ? 'incoherent-final; ' : ''}${readResultInstruction(row)} (${eventIdentity(row)})`
   : `worker ${eventLine({ ...row, name: String(row.name ?? row.thread ?? '-').slice(0, 120), outFile: '' }, '').replaceAll('\t', ' ').trim()}: ${readResultInstruction(row)}`;

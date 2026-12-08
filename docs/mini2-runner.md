@@ -8,6 +8,45 @@ Every operation resolves `Bytedances-Mac-mini.local` again, preserves the IPv6 z
 
 FileVault is **Off**, and decryption is complete. Mini2's disk is unencrypted: it must never receive signing material, keychains, tokens, keys, sessions or any other secrets. `--allowlist` is mandatory and contains exact regular tracked source paths. The runner rejects private configuration and key-material paths, symlinks, unlisted paths, submodules and untracked inputs. Sensitive words in the basename require a source or structured-document extension, and cookie names and known credential stores are refused. The content scan also rejects likely binary stores under sensitive basenames. The runner checks file contents in the finished bundle history and worktree patch for credential markers before upload, in addition to the existing snapshot checks. Repositories containing excluded files must be materialized into a new, reviewed source-only snapshot; adding an excluded path to the list cannot override the path check. Machine configuration, credentials and local application data are never copied.
 
+## Process budget
+
+The leased core count (an integer, at least one) is the default worker count.
+The runner sets its environment **after** the account's toolchain setup. Call
+Xcode and Ninja through the per-run PATH; absolute executable paths, explicit
+unsupported flags and independent pools are not an OS-wide core limit.
+
+| Tool or runtime | Runner setting | What it does not limit |
+| --- | --- | --- |
+| Xcode | `-jobs N`, preserving a lower caller value; remove `-parallelizeTargets`; Swift `-j1 -num-threads 1` per job | Compiler and linker internal pools, Xcode script phases, launch services. No host-wide Xcode defaults writes. |
+| XCTest on a simulator lease | `-parallel-testing-enabled NO`, `-maximum-concurrent-test-simulator-destinations` from the lease | Background services inside one simulator. |
+| CMake / Make / Ninja | `CMAKE_BUILD_PARALLEL_LEVEL=N`, `MAKEFLAGS=-jN`, `NINJAFLAGS=-jN`, PATH Ninja wrapper clamps real `-j` | Explicit CMake/Make overrides; stock Ninja ignores `NINJAFLAGS`, so direct absolute Ninja needs an explicit cap. |
+| Node / npm / Jest / Vitest | `UV_THREADPOOL_SIZE=N`, `npm_config_jobs=N`, `NODE_TEST_WORKERS=N`, `JEST_WORKERS=N`, `VITEST_MAX_THREADS=N` | libuv is not a JS worker cap; npm config covers consumers that read it; pass `--maxWorkers "$MINI2_JOBS"` to Metro/Jest (or configure the project) and cap custom `worker_threads` pools. |
+| Gradle | Append `-Dorg.gradle.workers.max=N` in `GRADLE_OPTS` | Caller overrides, JVM GC and uncooperative child pools. |
+| Rust / Go / SwiftPM | `RAYON_NUM_THREADS`, `CARGO_BUILD_JOBS`, `GOMAXPROCS`, `SWIFTPM_MAX_CONCURRENT_OPERATIONS` | Toolchain-specific pools; pass SwiftPM `-j "$MINI2_JOBS"` for a direct SwiftPM build. |
+| OpenMP / BLAS / numerical workers | `OMP_NUM_THREADS`, `OMP_THREAD_LIMIT`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS` | Arbitrary threads, Python multiprocessing and Node processes spawned manually. |
+| clang / ld, lipo, codesign, Ruby, Hermes | No universal portable environment cap; inherit caps where they invoke a supported scheduler/runtime. | Clang modules, ThinLTO, and script-created work may need toolchain-specific flags in the project. |
+
+Every launched run records its PID, PGID and session at spawn. Generation
+proof is still required to signal PID-only descendants. An unreadable process
+is unknown, not a build cancellation signal or evidence of absence; an unknown
+owned survivor prevents an unproved return. The CPU trend samples the run PGID
+and generation-attributed descendants (including ones that changed group).
+The runner does not retain argv or paths. An over-lease alert is evidence, not
+a throttle: Darwin background priority is not a CPU share, and stopping the
+process group would delay non-CPU work too, miss external services and can
+hit the command's wall timeout. The fixture-safety `--idle-only` mode requires
+an empty queue, claims without waiting, and yields to a competing mini2 claimant.
+
+Simulator leases serialize the shared CoreSimulator service on this dedicated
+runner account; don't manually boot a simulator while one is held. The default
+limit is one newly booted UDID at ≤4 cores, two otherwise; inventory includes
+Booting/Booted/Shutting Down. The monitor maps booted devices to `launchd_sim`
+via the device path or that simulator's service PID table and follows host
+PPIDs, not the build PGID. Unmapped UDIDs are explicit in the receipt; their CPU
+is not guessed. A count above the lease budget cancels the build and the runner
+shuts down only its observed new UDIDs, never a baseline device or an unproved
+post-run boot. Exit and shutdown readback are required for release.
+
 ## Admission and lifetime
 
 The shared controller serializes config, FIFO admission and one-slot acquisition under a host guard. Both direct and pool routes check the default-off switch, registry capability, manual maintenance, link health, fresh metrics (under 5 minutes), fresh tool facts (under 1 hour), load5 <= 6, available memory >= 16 GiB, normal memory pressure, and >= 20 GiB disk remaining after the requested reservation. Unknown or stale evidence closes admission. The remote supervisor checks memory, load and disk again before execution. Qualification is limited to a mode-0600, two-hour grant for task `mini2-enable` and its named holder; it bypasses only the default-off switch and unqualified registry capability.

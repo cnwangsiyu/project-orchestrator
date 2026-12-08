@@ -211,6 +211,17 @@ class RemoteTests(unittest.TestCase):
                         "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                     ])
 
+            values=invoke(["-scheme", "Fixture", "build", "-parallelizeTargets", "-jobs", "18", "-jobs=2"])
+            self.assertNotIn("-parallelizeTargets", values)
+            self.assertEqual(values.count("-jobs"), 1)
+            self.assertEqual(values[values.index("-jobs") + 1], "2")
+            env["MINI2_MAX_BOOTED_SIMULATORS"] = "1"
+            values=invoke(["-scheme", "Fixture", "test", "-parallel-testing-enabled", "YES",
+                           "-parallel-testing-worker-count", "12"])
+            self.assertEqual(values[values.index("-parallel-testing-enabled") + 1], "NO")
+            self.assertNotIn("-parallel-testing-worker-count", values)
+            self.assertEqual(values[values.index("-maximum-concurrent-test-simulator-destinations") + 1], "1")
+
             for action in ("-runFirstLaunch", "-license"):
                 with self.subTest(action=action):
                     result = subprocess.run(
@@ -673,23 +684,24 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
             self.assertEqual(outside.read_text(),"fixture")
 
 class TransientIdentityTests(unittest.TestCase):
-    def test_transient_unreadable_pid_is_tolerated_only_in_supervision(self):
-        calls = {"n": 0}
+    def test_permanently_unreadable_pid_stays_unknown_without_stopping_supervision(self):
         def fake_identity(pid):
             if pid == 2: raise RuntimeError("process identity unreadable")
+            if pid == 3: raise PermissionError()
+            if pid == 4: return None
             return dict(pid=pid, ppid=1, pgid=pid, uid=501, start=[1, 0], version=pid, originalParentVersion=1)
-        with patch.object(m, "command", lambda *a, **k: "1\n2\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep", lambda s: None):
-            m.unreadable_streak.clear()
+        with patch.object(m, "command", return_value="1\n2\n3\n4\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep"):
             with self.assertRaises(RuntimeError): m.processes()
-            self.assertEqual(set(m.processes(tolerant=True)), {1})
-            self.assertEqual(set(m.processes(tolerant=True)), {1})
-            with self.assertRaises(RuntimeError): m.processes(tolerant=True)
-        m.unreadable_streak.clear()
-        with patch.object(m, "command", lambda *a, **k: "1\n2\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep", lambda s: None):
-            m.processes(tolerant=True)
-        with patch.object(m, "command", lambda *a, **k: "1\n"), patch.object(m, "identity", fake_identity):
-            m.processes(tolerant=True)
-        self.assertEqual(m.unreadable_streak, {})
+            for _ in range(10):
+                unknown = set()
+                self.assertEqual(set(m.processes(tolerant=True, unknown=unknown)), {1})
+                self.assertEqual(unknown, {2, 3})
+
+    def test_settle_with_unknown_never_signals_or_claims_absence(self):
+        with patch.object(m, "stop_recorded_children") as stop:
+            self.assertEqual(m.settle({}, timeout=0, stop_owned=lambda rows: [stop(r) for r in rows],
+                                      scan=lambda: ({}, {}, {71})), ({}, "unknown"))
+            stop.assert_not_called()
 
     def test_retry_recovers_a_briefly_unreadable_pid(self):
         state = {"n": 0}
