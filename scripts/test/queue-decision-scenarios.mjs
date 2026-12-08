@@ -718,9 +718,9 @@ try {
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
     const expectInterrupt=label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
-    // Overlap and late recovery include settlement and rollback waits, plus a
-    // second dispatch or historical follower when the source stops late.
-    const followerTimeoutMs=lateInterrupt||overlap?45000:20000;
+    // This subprocess watchdog also covers routing, startup, and result cleanup
+    // at low scheduling priority. Queue/cutover deadlines are asserted below.
+    const followerTimeoutMs=60000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
@@ -750,6 +750,14 @@ try {
     if(label==='mid-complete-race')config.cancel='completed';
     if(label==='dispatch-filter-rejected')config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
+    if(r.error?.code==='ETIMEDOUT') {
+      let state, dispatch;
+      try {state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));} catch {}
+      try {dispatch=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));} catch {}
+      if(dispatch?.t<episodeNow)dispatch=undefined;
+      console.error(`${label} watchdog: ${JSON.stringify({notice:state?.status, auto:state?.autoOption?.id,
+        options:state?.options?.map(option=>option.id), dispatch:dispatch?.status, error:dispatch?.error?.message})}`);
+    }
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
     assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery||sourceFailed?1:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
