@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -63,9 +64,15 @@ class SamplerTests(unittest.TestCase):
                      memAvailableGiB=60,freeGiB=128,load1=8,load5=8,load15=8,sampleSource="shared")
             file=root/"host-samples/history/box/1970-01-01.ndjson"
             file.parent.mkdir(parents=True)
+            revision=0
             def write(load=8,available=60,ages=(0,150,300)):
+                nonlocal revision
                 file.write_text("".join(json.dumps(dict(row,at=now-age,load5=load,
                                                         memAvailableGiB=available))+"\n" for age in ages))
+                # Rapid equal-size rewrites can share a Linux filesystem mtime.
+                # Each fixture generation must have a distinct cache stamp.
+                revision+=1
+                os.utime(file,(revision,revision))
             write()
             for start in (now-60,None,"unknown",True,0,-1,now+1,float("nan"),float("inf")):
                 leases=[dict(weights=[4,16,0],start=start)]

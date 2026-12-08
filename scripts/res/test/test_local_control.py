@@ -26,6 +26,13 @@ class LocalCapacityTests(unittest.TestCase):
         self.write("sample.json",self.sample)
         self.env={**os.environ,"RES_DIR":str(self.root),"RULES_SHARED":str(self.root),
                   "PYTHONDONTWRITEBYTECODE":"1","RES_TEST_LOCAL_SAMPLE":str(self.root/"sample.json")}
+        if sys.platform == "linux":
+            # Legacy-holder return still uses the Darwin shlock contract. The
+            # res harness already provides this same isolated compatibility fixture.
+            binary=self.root/"bin"; binary.mkdir()
+            shutil.copy2(self.res.parent/"test/fixtures/shlock",binary/"shlock")
+            self.env["PATH"]=str(binary)+os.pathsep+self.env["PATH"]
+            self.env["RES_TEST_ROOT"]=str(self.root)
 
     def write(self,name,value):
         (self.root/name).parent.mkdir(parents=True,exist_ok=True)

@@ -369,6 +369,8 @@ class DynamicFixTests(unittest.TestCase):
             local.acquire(self.root,args)
         with patch.object(local,"guard",side_effect=simultaneous_guard), \
              patch.object(local,"configuration",return_value=(local.DEFAULTS,{})), \
+             patch.object(local,"cpu_window",return_value=dict(cpuIdleFraction=1,cpuWindowAt=self.sample["at"],
+                                                              cpuWindowStart=self.sample["at"]-3)), \
              patch.object(local,"measured",return_value=self.sample), \
              patch.object(local,"reap"),contextlib.redirect_stdout(io.StringIO()):
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
