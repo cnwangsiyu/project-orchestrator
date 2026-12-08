@@ -383,7 +383,17 @@ globalThis.WebSocket = class {
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if (config.complete) setTimeout(completeOriginal,config.completeDelayMs??30);
+        if(config.complete && config.acceptedReplacementFailure) {
+          // Keep the source alive until the follower classifies the rejected
+          // successor; this fixture is not the concurrent-completion case.
+          const decision=queueDecisionFile({account,thread:threadId,turn:'turn'});
+          const timer=setInterval(()=>{
+            let state;try{state=JSON.parse(fs.readFileSync(decision));}catch{}
+            if(!Object.values(state?.choiceResults??{}).some(receipt=>!receipt.applied&&!receipt.pending))return;
+            clearInterval(timer);completeOriginal();
+          },50);
+          timer.unref();
+        } else if (config.complete) setTimeout(completeOriginal,config.completeDelayMs??30);
       }, 15);
     });
   }
