@@ -68,6 +68,7 @@ const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
 const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
+const wdaRunnerOwnership = 'Use a WDA runner registered to the lease project; borrowed or shared runners are not supported';
 
 class DeviceError extends Error {
   constructor(kind, message, details) {
@@ -797,7 +798,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const cardId = approval?.cardId;
     const ownedOpenUrl = action === 'open-url' && !cardId;
     const guardProject = replacement?.row.project ?? context.project;
-    const aliases = profile.appRegistryNameAliases?.[bundle];
+    const aliases = tapRunner ? undefined : profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
     const row = cardId || aliases || allowMissingVersion || ownedOpenUrl || tapRunner ? registryRow(bundle) : null;
@@ -810,10 +811,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const usesRegisteredName = stopTest || aliases?.[row?.name] === name;
     const guardName = replacement?.row.name ?? (usesRegisteredName ? row.name : name);
     checkLease();
+    if (tapRunner && row?.project === context.project && row.name !== name) {
+      fail('OWNER_UNVERIFIED', `--wda-name must match the runner's exact registered display name. ${wdaRunnerOwnership}`);
+    }
     const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
       '--project', guardProject, '--expect-name', guardName], { encoding: 'utf8', timeout: 10_000 });
     const line = registry.stdout?.trim();
-    if (registry.status === 4 && line?.startsWith('OWNED-BY-OTHER')) fail('WRONG_OWNER', line + '; report to both orchestrators');
+    if (registry.status === 4 && line?.startsWith('OWNED-BY-OTHER')) {
+      fail('WRONG_OWNER', line + '; report to both orchestrators' + (tapRunner ? `. ${wdaRunnerOwnership}` : ''));
+    }
+    if (tapRunner && (registry.status !== 0 || line !== 'OWNED-BY-YOU' || row?.project !== context.project
+      || row.name !== name || row.replacement || row.reclaim)) {
+      fail('OWNER_UNVERIFIED', wdaRunnerOwnership);
+    }
     if (replacement?.reclaimFor && (registry.status !== 0 || line !== 'OWNED-BY-YOU')) {
       fail('OWNER_UNVERIFIED', 'reclaim requires the recorded borrower registration');
     }
@@ -830,8 +840,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('OWNER_UNVERIFIED', 'approved app must be registered to the current project and task');
       }
     }
-    if ((iosTap || tapRunner) && (line !== 'OWNED-BY-YOU' || row?.replacement)) {
-      fail('OWNER_UNVERIFIED', 'iOS tap requires a project-owned app and runner without a replacement loan');
+    if (iosTap && (line !== 'OWNED-BY-YOU' || row?.replacement)) {
+      fail('OWNER_UNVERIFIED', 'iOS tap and alerts require a project-owned test app without a replacement loan');
     }
     const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion });
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
@@ -905,7 +915,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const session = opts['wda-session'];
     if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$/.test(session ?? '') || !bundlePattern.test(runner.bundle ?? '')
       || !textLine(runner.name) || runner.bundle === targetBundle) {
-      fail('IOS_TAP_UNAVAILABLE', 'provide the existing owned --wda-session, --wda-bundle and --wda-name');
+      fail('IOS_TAP_UNAVAILABLE', 'provide the lease project runner\'s exact --wda-bundle, --wda-name and live --wda-session');
     }
     return { runner, session };
   }

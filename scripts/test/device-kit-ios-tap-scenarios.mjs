@@ -28,10 +28,10 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   update({ wdaTap: true, wdaBundle: runner, wdaRunnerPid: 201, iosPID: 0 });
   register(id);
   const at = Math.floor(Date.now() / 1000);
-  const registry = appRow => fs.writeFileSync(registryPath, JSON.stringify({
+  const registry = (appRow, runnerRow) => fs.writeFileSync(registryPath, JSON.stringify({
     schema: 1, devices: { [id]: {
       [bundle]: { project, task, name: label, version: '2.0/2', at, ...appRow },
-      [runner]: { project, task: 'runner-task', name: 'Fixture WDA', version: '1.0/1', at },
+      [runner]: { project, task: 'runner-task', name: 'Fixture WDA', version: '1.0/1', at, ...runnerRow },
     } },
   }));
   addCard(cardId, opts);
@@ -61,7 +61,23 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
 
   pass('install', id, ...app, '--artifact', packageDir, '--sha256', testArtifactSha256);
   update({ iosPID: 200 });
-  notTapped('OWNER_UNVERIFIED', ...args); // No registered runner.
+  const badRunner = (reason, ...opts) => {
+    const got = notTapped(reason, ...opts);
+    assert.match(got.stderr, /registered to the lease project; borrowed or shared runners are not supported/);
+    assert.equal(rows().length, 0);
+    return got;
+  };
+  badRunner('OWNER_UNVERIFIED', ...args); // No registered runner.
+  const foreignProject = 'runner-owner';
+  registry({}, { project: foreignProject });
+  assert.match(badRunner('WRONG_OWNER', ...args).stderr, /OWNED-BY-OTHER runner-owner/);
+  const loan = { owner: foreignProject, project, task };
+  registry({}, { project: foreignProject, replacement: { ...loan, phase: 'pending' } });
+  badRunner('WRONG_OWNER', ...args);
+  registry({}, { replacement: { ...loan, phase: 'active' } });
+  badRunner('OWNER_UNVERIFIED', ...args);
+  registry({}, { name: 'Other WDA' });
+  assert.match(badRunner('OWNER_UNVERIFIED', ...args).stderr, /--wda-name must match/);
   registry({ task: 'wrong-task' });
   notTapped('OWNER_UNVERIFIED', ...args);
   registry({ project: 'wrong-project' });
