@@ -42,6 +42,8 @@ export function releaseUnavailable(task, snapshot, c) {
     && (e.scope === 'account' ? e.value === c.accountId : e.scope === 'family' ? e.value === c.family : matchesModel(e.value, c.modelId))))
     return 'excluded by flag';
   if (restricted(snapshot, c)) return 'restricted or awaiting a recovery probe';
+  const headroom = estimateCandidate(task, snapshot, c).headroom;
+  if (headroom?.allowed === false) return 'priority quota used up for this task (QUOTA_HEADROOM)';
   const exhausted = unavailableDayQuota(account, lane, snapshot);
   if (exhausted) return exhausted.until ? `day quota exhausted until ${new Date(exhausted.until).toISOString()}` : 'in the provider low-priority queue';
   const bucket = quotaFor(account, c.modelId), usage = known(bucket?.usage);

@@ -6,6 +6,7 @@ import { company, policyModel, isAstra } from './common.mjs';
 import { modelPreference, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { candidateParts } from './candidates.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
+import { quotaHeadroom } from './quota-headroom.mjs';
 
 export const TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT = 100;
 
@@ -128,6 +129,14 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const workBasis = rows === exact ? 'account/model history' : pooled.length >= ETA.historyMin ? 'category history' : 'category fallback';
   const history = rows.map((r) => ({ ...r, actual: [{ effort: r.effort }] }));
   const workMin = workMinutes(task.category, task.tier, history, candidate.effort), requests = requestsFor(task.category, task.tier);
+  // Missing timing history for a higher effort must not make the same task
+  // appear smaller just to fit the bucket. Keep the lane's known category size.
+  const laneHistory = snapshot.etaHistory.filter(r => r.category === task.category && r.attributed
+    && r.accountId === candidate.accountId && r.modelId === candidate.modelId
+    && !['queue-too-slow', 'cancelled-no-work', 'infra', 'transport', 'transport-failed', 'policy-block'].includes(r.cause));
+  const headroomWorkMin = laneHistory.length >= ETA.historyMin
+    ? Math.max(workMin, workMinutes(task.category, task.tier, laneHistory)) : workMin;
+  const headroom = quotaHeadroom(a, l, snapshot, headroomWorkMin);
   const { startDelayMin, completionMin, stalled, unknown, basis, resetAt, admission, queueEstimateMin,
     load, dq, queued, recentAstraQueue, astraNoLoad, congested } = laneStartEstimate(a, l, now, workMin, requests, capacityReset);
   const uncertainty = [];
@@ -161,9 +170,9 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const expiryEvidence=expiryOpportunity?{modelId:candidate.modelId,bucketId:a.kind==='ttadk'?'ttadk-daily':candidate.modelId,unit:a.kind==='ttadk'?'tokens':'model-bucket',resetsAt:(a.kind==='ttadk'?q:dq).resetsAt,used:(a.kind==='ttadk'?q:dq).used,limit:(a.kind==='ttadk'?q:dq).limit}:null;
   // Compatibility name retained for serialized route evidence. It now means the
   // lane passes the user-owned TRAE admission threshold, not "load below 60%".
-  const freeNow=admission?.allowed === true;
+  const freeNow=admission?.allowed === true && headroom?.allowed !== false;
   const balance=a.kind==='trae'?{model:candidate.modelId,family:candidate.family,bucketFree:l.mode==='bucket-free',reserveOK,remainingShare,ttadkRemainingShare:ttShare,
-    load:load===null?null:{percent:load,source:l.loadSource},queued,freeNow,admission,
+    load:load===null?null:{percent:load,source:l.loadSource},queued,freeNow,admission,headroom,
     astraUnitsEvidence:astraNoLoad?{used:dq.used,limit:dq.limit}:null,
     congestion:admission && !admission.allowed?'high':load!==null||astraNoLoad||queueEstimateMin!==null?'low':'unknown',congestionOK,
     burn:tb?{...tb,beforeReset:projectedOut}:null,
@@ -183,5 +192,5 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     workMin, workBasis, requests, sampleIds: rows.length >= ETA.historyMin ? rows.map((r) => r.attemptId) : [], costs, noPrioritySpend, expiryOpportunity,expiryEvidence,
     uncertainty, patienceMin: a.company&&(unknown||basis==='queue'||startDelayMin>0||l.mode==='low-priority') ? patienceMinutes({ now, nextAvailableAt:nextReset }) : null,
     inputAges: { readyAt: l.readyAt.ageMs, position: l.position.ageMs, drainPerMin: l.drainPerMin.ageMs, progressAt: l.progressAt.ageMs, loadPercent: l.loadPercent.ageMs },
-    balance, capacityReset, deferUntil: capacityReset ? resetAt : null });
+    balance, headroom, capacityReset, deferUntil: capacityReset ? resetAt : null });
 }

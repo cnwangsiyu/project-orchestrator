@@ -2157,7 +2157,9 @@ for (const [sc, args] of ERRORS) {
     const SOL = 'gpt-6.2-sol', FALLBACK_SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', personalAstra = 'gpt-6.2-astra';
     const home = fs.mkdtempSync(path.join(tmp, 'trae-strong-first-'));
     const bucket = (used, limit) => ({ used, limit, remaining: limit - used, depleted: used === limit, resetsAt: now + 6 * h });
-    const daily = { [SOL]: bucket(79, 80), [FALLBACK_SOL]: bucket(1, 80), [ASTRA]: bucket(1, 58) };
+    // This release-order fixture needs task headroom. A 79/80 bucket now skips
+    // long work; quota-headroom-scenarios covers that capacity decision.
+    const daily = { [SOL]: bucket(20, 80), [FALLBACK_SOL]: bucket(1, 80), [ASTRA]: bucket(1, 58) };
     const trae = tr({ home, models: [SOL, FALLBACK_SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
       [SOL]: { percent: 150, t: now }, [FALLBACK_SOL]: { percent:150,t:now }, 'gpt-5.6-terra': { percent: 30, t: now },
     } });

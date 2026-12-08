@@ -10,6 +10,7 @@ import { deriveReview } from './taskspec.mjs';
 import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate, laneTransportDemoted } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
+import { quotaHeadroomText } from './quota-headroom.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
   mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongRetry,
   traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision } from './policy.mjs';
@@ -125,11 +126,24 @@ export function presentRoute(plan, view, context) {
     codexOut:personalAccounts.length>0&&personalAccounts.every(a=>known(a.providerDenied)===true),
     underused:personalBudgets.some(b=>b.underused),frontLoad:personalBudgets.some(b=>b.frontLoad),
     overspending:personalBudgets.some(b=>b.overspending),redeemDue:personalBudgets.some(b=>b.redemption)};
+  const headroomRows = (plan.trace?.candidates ?? []).filter(r => r.estimate.headroom
+    && r.predicates.every(p => p.ok || ['QUOTA_HEADROOM', 'EXCLUDED'].includes(p.reason?.code)));
+  const headroomByLane = new Map();
+  for (const r of headroomRows) {
+    const prior = headroomByLane.get(r.candidate.laneId);
+    if (!prior || r.candidate.id === c?.id || prior.candidate.id !== c?.id
+      && r.estimate.headroom.required < prior.estimate.headroom.required) headroomByLane.set(r.candidate.laneId, r);
+  }
+  const quotaHeadroom = [...headroomByLane.values()].map(r => ({
+    account: r.candidate.accountId, model: r.candidate.modelId, effort: r.candidate.effort, ...r.estimate.headroom,
+  }));
+  for (const h of quotaHeadroom) if (h.verdict === 'QUOTA_HEADROOM' || h.account === c?.accountId && h.model === c?.modelId)
+    why.push(quotaHeadroomText(h.account, h.model, h));
   if(unknownCompany.length) tellUser.push(`company account state unknown or unavailable: ${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')}; check quota.mjs --fresh using an authorized status reader, then replan.`);
   const balanceRows = (plan.trace?.candidates ?? []).filter(r => r.estimate.balance && r.predicates
-    .filter(p => !p.ok).every(p => ['ACTIVE_RESTRICTION','DAY_QUOTA_EXHAUSTED'].includes(p.reason.code)));
+    .filter(p => !p.ok).every(p => ['ACTIVE_RESTRICTION','DAY_QUOTA_EXHAUSTED','QUOTA_HEADROOM'].includes(p.reason.code)));
   const balanceCandidates = [...new Map(balanceRows.map(r => [r.candidate.modelId, {
-    ...r.estimate.balance, reasons: [...r.estimate.balance.reasons, ...r.predicates.filter(p => p.reason?.code === 'DAY_QUOTA_EXHAUSTED').map(p => p.reason.text),
+    ...r.estimate.balance, reasons: [...r.estimate.balance.reasons, ...r.predicates.filter(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)).map(p => p.reason.text),
       ...(r.predicates.some(p => p.reason?.code === 'ACTIVE_RESTRICTION') ? ['model paused'] : [])],
   }])).values()].sort((a,b) => {
     const account = snapshot.accounts.find(a => a.kind === 'trae');
@@ -475,5 +489,5 @@ export function presentRoute(plan, view, context) {
     eta,queuePatienceMin:patience,queueMode:strongDeadline?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
     queueAlt,queueAlternative,pick,queueFallbackPolicy:snapshot.personalFallback?.enabled?snapshot.personalFallback:null,secondOpinion:plan.reviewers[0]?launch(plan.reviewers[0],plan.kind==='launch'):plan.reviewerProposals?.[0]?launch(plan.reviewerProposals[0],false):null,
     needsUserOK:[...new Set(needsUserOK)],tellUser:[...new Set(tellUser)],why,shortWhy,notes,shortNotes,fixedNotes,workerRulesVersion:sourceDigest.version,
-    redeemFirst:card ? { ...card, account:c.accountId, approvalRef:redemption.approvalRef ?? null, message:redemption.reason.text } : null,balance,quota,quotaSummary,plan };
+    redeemFirst:card ? { ...card, account:c.accountId, approvalRef:redemption.approvalRef ?? null, message:redemption.reason.text } : null,balance,quota,quotaSummary,quotaHeadroom,plan };
 }

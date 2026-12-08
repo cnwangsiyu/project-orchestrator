@@ -76,7 +76,7 @@ export const normalizeOwners = (rows, fullIds = rows.flatMap(row=>[row.owner,...
       : {...row,owner:raw,ownerOriginal:raw,ownerResolution:matches.length?'ambiguous':'unmatched',ownerMatches:matches};
   });
 };
-export const readEvents = () => normalizeOwners(parseRows(readText(eventFile())));
+export const readEvents = (file = eventFile()) => normalizeOwners(parseRows(readText(file)));
 const eventOwner = (owner, rows) => {
   if(!shortOwner(owner)) return owner;
   const ids=[...new Set(rows.flatMap(row=>[row.owner,...(row.ownerMatches??[])]).filter(fullOwner))];

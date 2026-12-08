@@ -94,7 +94,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
       })) return null;
     }
   }
-  const capacityCodes = ['DAY_QUOTA_EXHAUSTED', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'];
+  const capacityCodes = ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'];
   const qualifiedMax = rows.filter(row => row.candidate.effort === 'max'
     && company(candidateParts(snapshot, row.candidate).account)
     && row.predicates.every(predicate => predicate.ok || predicate.ruleId === 'pExclusions'
@@ -175,7 +175,7 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
         continue;
       }
       if (failures.length) {
-        if (failures.some(p => !['DAY_QUOTA_EXHAUSTED', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'].includes(p.reason?.code))) return null;
+        if (failures.some(p => !['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'].includes(p.reason?.code))) return null;
         failures.forEach(p => accountReasons.add(p.reason.code));
         continue;
       }
@@ -227,7 +227,7 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
     for (const r of topClass) {
       const a = candidateParts(snapshot,r.candidate).account;
       const failures = r.predicates.filter(p => !p.ok);
-      const capacityCodes = ['TOOL_CHANNEL_FAILED','ACTIVE_RESTRICTION','DAY_QUOTA_EXHAUSTED','PROVIDER_QUOTA_DENIED'];
+      const capacityCodes = ['TOOL_CHANNEL_FAILED','ACTIVE_RESTRICTION','DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM','PROVIDER_QUOTA_DENIED'];
       if (failures.some(p => !capacityCodes.includes(p.reason?.code)
         && !(p.reason?.code === 'EXCLUDED' && excludedAfterInfrastructure(task,r.candidate)))) return null;
       const usage = known(a.quota.find(q => q.bucketId === r.candidate.modelId)?.usage);
@@ -266,11 +266,11 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
       }
       if (allCompanyUnknown) return null;
       const dayLimit = unavailableDayQuota(a, candidateParts(snapshot,r.candidate).lane, snapshot);
-      if (dayLimit && failures.every(p => p.reason?.code === 'DAY_QUOTA_EXHAUSTED')) {
+      if (dayLimit && failures.every(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code))) {
         explanations.push(`${a.id}/${r.candidate.modelId}: daily quota exhausted; ${dayLimit.reason ?? 'provider reset pending'}`);
         continue;
       }
-      if (failures.some(p => ['TOOL_CHANNEL_FAILED', 'ACTIVE_RESTRICTION', 'DAY_QUOTA_EXHAUSTED', 'PROVIDER_QUOTA_DENIED'].includes(p.reason?.code)
+      if (failures.some(p => ['TOOL_CHANNEL_FAILED', 'ACTIVE_RESTRICTION', 'DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM', 'PROVIDER_QUOTA_DENIED'].includes(p.reason?.code)
         || p.reason?.code === 'EXCLUDED' && excludedAfterInfrastructure(task, r.candidate))) {
         explanations.push(`${a.id}/${r.candidate.modelId}: excluded after infrastructure failure, restricted or quota denied`);
         continue;

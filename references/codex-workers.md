@@ -713,3 +713,20 @@ eligible lane with the original constraints and failure count. To record an exte
 accounts and Cursor).
 After verifying that access has been restored, remove the model’s entry and rerun `ttadk-setup` to refresh the catalog.
 A confirmed failed turn can hand off with the affected account and model combination excluded.
+
+TRAE priority exhaustion can pause useful work inside an existing turn: later
+model requests can enter the provider's non-priority queue. The local code does
+not decide the provider's demotion timing. It records the `queue/status`
+notification's `modelQuotaLowPriority` flag, position, turn id and `workStarted`
+(`codex-worker.mjs`), and treats requests in the depleted lane as separate queue
+cycles (`lib/eta.mjs`). A full bucket alone does not prove the turn is stalled;
+fresh queue/progress evidence decides whether the remaining capacity serves.
+The worker's completed edits and tools are not automatically discarded.
+
+Quota-warning notes explain this risk and recommend checking live progress,
+keeping active work, then choosing a checkpointed continuation on the next
+admitted company lane with `--exclude-lane account:model` when a mid-turn queue
+blocks progress. Mid-turn requeues need the owner's choice; cancellation must
+be confirmed before a handoff. The existing automatic cancellation path applies
+only to initial queues with confirmed no work, and preserves explicit waits.
+New priority turns use the pipeline's `QUOTA_HEADROOM` check before admission.

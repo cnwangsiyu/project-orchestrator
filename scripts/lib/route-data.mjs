@@ -23,6 +23,7 @@ import { modelLoad } from './company-load.mjs';
 import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } from './trae-low-priority-probe.mjs';
 import { freshTraeQueueTime, traeQueueValue, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
+import { readPriorityQuotaData } from './priority-quota-data.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
 import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
 import { readHubDrain } from './hub-admission.mjs';
@@ -179,6 +180,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       since: loginIssue(kind, name, saved, now)?.state === issue.state ? saved.since ?? issue.since : issue.since };
   };
   const rows = lines(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
+  const priorityQuotaData = readPriorityQuotaData(shared, quotaHistory, now);
+  const priorityQuotaPolicy = read(path.join(root, 'scripts/resource-policy.json'), {})?.traePriorityHeadroom ?? {};
   // A continuation reports a cumulative thread total. Keep the latest finished
   // sample per account, category and thread instead of counting every follow-up.
   const runUsage = new Map();
@@ -500,7 +503,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const quota = [], daily = normalizeTraeDaily(a.quota?.daily);
     if (kind === 'ttadk') quota.push({ bucketId: 'ttadk-daily', unit: 'tokens', usage: stamp(a.usage,a.usageSeenAt??accountAt), priority: stamp('available') });
     if (kind === 'trae') for (const [m, q] of Object.entries(daily)) quota.push({ bucketId: modelId(m), unit: 'model-bucket',
-      usage: stamp(q, a.quota.sampledAt, 1800000), priority: stamp(q?.depleted ? 'depleted' : 'available', a.quota.sampledAt, 1800000) });
+      usage: stamp(q, a.quota.sampledAt, 1800000), priority: stamp(q?.depleted ? 'depleted' : 'available', a.quota.sampledAt, 1800000),
+      ...priorityQuotaData(name, modelId(m), q, a.quota.sampledAt) });
     let burn = null;
     const prior = quotaHistory.filter((r) => r.t < at && r.t >= now - 7200000 && r.ttadk?.name === name && r.ttadk?.resetsAt === a.usage?.resetsAt).sort((a,b) => a.t-b.t)[0];
     if (prior && a.usage && at - prior.t >= 600000 && a.usage.used >= prior.ttadk.used) burn = { resetsAt: a.usage.resetsAt,
@@ -624,7 +628,12 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     resources: { held:false, ownedReturned:true, registeredResources:readLeases(shared).registered,
       signingRegistry:fs.existsSync(path.join(shared,'user-signing/registry.json'))&&fs.existsSync(path.join(shared,'user-signing/identities.json')) },
     dependencies:[], approvals: array(read(env.ROUTE_APPROVAL_FILE || path.join(shared,'route-approvals.json'),[])),
-    personalFallback, personalPriority, personalAccounts, projectProfiles, reviewHistory:rows.filter((r)=>
+    personalFallback, personalPriority, personalAccounts, projectProfiles,
+    priorityQuotaPolicy: {
+      perTurnPerMin: env.ROUTE_QUOTA_BURN_PER_TURN_MIN?.trim() ? Number(env.ROUTE_QUOTA_BURN_PER_TURN_MIN) : priorityQuotaPolicy.perTurnPerMin,
+      safetyFactor: env.ROUTE_QUOTA_SAFETY_FACTOR?.trim() ? Number(env.ROUTE_QUOTA_SAFETY_FACTOR) : priorityQuotaPolicy.safetyFactor,
+    },
+    reviewHistory:rows.filter((r)=>
       !voidedRoutes.has(r.routeId)&&(r.kind==='route'||!r.kind)&&r.pick&&r.executable!==false&&!r.deferred&&(r.executable===true||!r.needsOK?.length))
       .flatMap(r => [
         ...(!rejectedSeats.has(reviewSeatId(r.routeId, r.role ?? 'primary', r.pick.account, r.pick.model)) ? [r] : []),

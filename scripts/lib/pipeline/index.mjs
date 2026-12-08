@@ -110,21 +110,22 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
       suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});
   }
-  const exhausted = assessment.rows.flatMap(r => r.predicates.filter(p => p.reason?.code === 'DAY_QUOTA_EXHAUSTED'));
+  const exhausted = assessment.rows.flatMap(r => r.predicates.filter(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)));
   if (exhausted.length) {
     const denied = snapshot.accounts.filter(a => company(a) && known(a.providerDenied) === true)
       .map(a => `${a.id} quota denied until ${known(a.denialResetAt) > snapshot.decisionAt ? new Date(known(a.denialResetAt)).toISOString() : 'provider reset (time unknown)'}`);
     const description = [...new Set([...exhausted.map(p => p.reason.text), ...denied])].join('; ');
-    fields.warnings.push(reason('pAvailable', 'DAY_QUOTA_EXHAUSTED', description, []));
+    const capacityCode = exhausted.some(p => p.reason.code === 'QUOTA_HEADROOM') ? 'QUOTA_HEADROOM' : 'DAY_QUOTA_EXHAUSTED';
+    fields.warnings.push(reason('pAvailable', capacityCode, description, []));
     const capacity = assessment.rows.filter(r => {
       const failures = r.predicates.filter(p => !p.ok);
-      return failures.length === 1 && ['DAY_QUOTA_EXHAUSTED','PROVIDER_QUOTA_DENIED'].includes(failures[0].reason.code)
+      return failures.length === 1 && ['DAY_QUOTA_EXHAUSTED','QUOTA_HEADROOM','PROVIDER_QUOTA_DENIED'].includes(failures[0].reason.code)
         && company(candidateParts(snapshot, r.candidate).account);
     });
-    if (!startable && capacity.some(r => r.predicates.some(p => p.reason?.code === 'DAY_QUOTA_EXHAUSTED'))) {
+    if (!startable && capacity.some(r => r.predicates.some(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)))) {
       const resets = capacity.flatMap(r => r.predicates.filter(p => p.reconsiderAt > snapshot.decisionAt).map(p => p.reconsiderAt));
       return makePlan('defer', task, snapshot, { ...fields, deferUntil: resets.length ? Math.min(...resets) : null,
-        trigger: 'capacity-reset', reason: reason('choose', 'DAY_QUOTA_EXHAUSTED', description, []), timerOwner: task.owner });
+        trigger: 'capacity-reset', reason: reason('choose', capacityCode, description, []), timerOwner: task.owner });
     }
   }
   // Show the ready personal choice before scheduling a future company reset.

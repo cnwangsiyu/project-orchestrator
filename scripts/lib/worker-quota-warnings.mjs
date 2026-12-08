@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { rulesShared } from './global-rules.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { readEvents, quotaRunningWorkers, followerAlive, appendWorkerQuotaAlert } from './worker-events.mjs';
+import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 
 const MINUTE = 60000;
 export const quotaWarningFile = () => path.join(rulesShared(), 'worker-quota-warnings.json');
@@ -16,14 +17,14 @@ export const cachedWorkerQuota = () => {
   try { return JSON.parse(fs.readFileSync(process.env.QUOTA_CACHE || path.join(rulesShared(), 'quota.json'), 'utf8')); }
   catch { return null; }
 };
-const modelId = value => String(value ?? '').toLowerCase();
+const modelId = value => Object.keys(normalizeTraeDaily({ [String(value ?? '').toLowerCase()]: {} }))[0];
 export const numericQuotaSampledAt = (account, data) => account.kind === 'ttadk'
   ? account.usageSeenAt ?? account.usage?.sampledAt ?? account.seenAt ?? data?.checkedAt
   : account.quota?.sampledAt ?? data?.checkedAt;
 export function dailyWarningBuckets(data, now = Date.now()) {
   return (data?.codexAccounts ?? []).flatMap(account => {
     const buckets = account.kind === 'ttadk' ? [{ ...account.usage, model: null, sampledAt: numericQuotaSampledAt(account, data) }]
-      : account.kind === 'trae' ? Object.entries(account.quota?.daily ?? {}).map(([model, bucket]) => ({
+      : account.kind === 'trae' ? Object.entries(normalizeTraeDaily(account.quota?.daily)).map(([model, bucket]) => ({
         ...bucket, model: modelId(model), sampledAt: numericQuotaSampledAt(account, data) })) : [];
     return buckets.filter(bucket => Number.isFinite(bucket.used) && bucket.used >= 0
       && Number.isFinite(bucket.limit) && bucket.limit > 0 && Number.isFinite(bucket.resetsAt) && bucket.resetsAt > now
@@ -46,7 +47,11 @@ const alertText = (bucket, threshold, burn, turns) => {
   return `quota-warning: ${bucket.account}${bucket.model ? '/' + bucket.model : ''} crossed ${threshold}% used; `
     + `${bucket.used}/${bucket.limit}; burn=${burn.perMinute == null ? 'unknown (need 30–60m samples)' : `${number(burn.perMinute)}/min over ${number(burn.windowMinutes)}m`}; `
     + `exhaustion=${burn.exhaustionMinutes == null ? 'unknown' : `${number(burn.exhaustionMinutes)}m`}; reset=${new Date(bucket.resetsAt).toISOString()}; `
-    + `running turns: ${turns.map(row => `${row.name ?? row.task ?? '?'} ${row.thread ?? 'launching'}/${row.turn ?? '?'}`).join(', ')}.`;
+    + `running turns: ${turns.map(row => `${row.name ?? row.task ?? '?'} ${row.thread ?? 'launching'}/${row.turn ?? '?'}`).join(', ')}. `
+    + (bucket.kind === 'trae'
+      ? `When priority units run out, subsequent requests can re-enter the provider's non-priority queue; useful work can pause mid-turn. `
+        + `Check live queue/progress, preserve active work, and choose a checkpointed continuation on the next admitted company lane with --exclude-lane ${bucket.account}:${bucket.model}; mid-turn requeues require the owner's choice and confirmed cancellation before handoff.`
+      : 'When the account quota runs out, requests can be denied until reset. Check live progress and replan against the next admitted company lane; preserve active work and confirm cancellation before handoff.');
 };
 export function checkQuotaWarnings({ data = cachedWorkerQuota(), rows = readEvents(), now = Date.now(),
   file = quotaWarningFile(), emit = appendWorkerQuotaAlert, alive = followerAlive } = {}) {
@@ -63,14 +68,16 @@ export function checkQuotaWarnings({ data = cachedWorkerQuota(), rows = readEven
       if (old && old.period > bucket.period) continue;
       const saved = old?.period === bucket.period ? old : { account: bucket.account, model: bucket.model,
         period: bucket.period, resetsAt: bucket.resetsAt, samples: [], notices: {} };
-      const sample = { t: bucket.sampledAt, used: bucket.used, limit: bucket.limit };
+      const matching = running.filter(row => row.account === bucket.account
+        && (bucket.model == null || modelId(row.actualModel ?? row.model) === bucket.model));
+      const sample = { t: bucket.sampledAt, used: bucket.used, limit: bucket.limit,
+        runningTurns: new Set(matching.filter(row => !['queued', 'waiting'].includes(row.status))
+          .map(row => JSON.stringify([row.thread ?? row.runId, row.turn]))).size };
       if (saved.samples.at(-1)?.t > sample.t) continue;
       if (saved.samples.at(-1)?.t !== sample.t) saved.samples.push(sample);
       saved.samples = saved.samples.filter(s => s.t >= sample.t - 60 * MINUTE).slice(-120);
       const burn = quotaBurn(saved.samples, sample);
       Object.assign(saved, { used: bucket.used, limit: bucket.limit, sampledAt: sample.t, burn });
-      const matching = running.filter(row => row.account === bucket.account
-        && (bucket.model == null || modelId(row.actualModel ?? row.model) === bucket.model));
       for (const owner of new Set(matching.map(row => row.owner))) {
         const turns = matching.filter(row => row.owner === owner);
         for (const threshold of [80, 90]) {

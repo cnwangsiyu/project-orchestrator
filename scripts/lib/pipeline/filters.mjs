@@ -6,6 +6,7 @@ import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
   mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, traeStrongDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
+import { quotaHeadroomText } from './quota-headroom.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback, companyRowCanServe } from './personal-fallback.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
@@ -91,6 +92,11 @@ export function pAvailable(t, s, c) {
   if (exhausted && !(a.kind === 'trae' && t.flags['allow-low-priority-queue']))
     return deny('pAvailable', 'DAY_QUOTA_EXHAUSTED', `${a.id}/${m.id} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}${exhausted.reason ? '; ' + exhausted.reason : ''}`, c,
       { reconsiderAt: exhausted.until });
+  const headroom = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
+    ? estimateCandidate(t, s, c).headroom : null;
+  if (headroom && !headroom.allowed)
+    return deny('pAvailable', 'QUOTA_HEADROOM', quotaHeadroomText(a.id, m.id, headroom), c,
+      { reconsiderAt: headroom.resetsAt });
   return pass('pAvailable');
 }
 export function pCapabilities(t, s, c) {

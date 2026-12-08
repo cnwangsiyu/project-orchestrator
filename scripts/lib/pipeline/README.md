@@ -82,3 +82,34 @@ Run `node scripts/test/pipeline-invariants.mjs` for fixed audit cases, real CLI
 checks, 10,000 generated snapshots and 1,000 transition sequences. Development
 budgets are `PIPELINE_SEEDS` and `PIPELINE_SEQUENCES`. The suite is auto-discovered
 by `node scripts/test/run-all.mjs`.
+
+TRAE priority admission also compares task size with remaining model-bucket units.
+`QUOTA_HEADROOM` means priority quota is used up for this task, rather than a
+provider denial or a claim that its counter has reached the limit. This capacity
+failure follows the existing release, company and personal fallback rules. A
+physically depleted bucket still uses the existing measured low-priority queue
+admission; an expiring bucket does not override Sol release preference.
+
+`scripts/resource-policy.json` configures the `traePriorityHeadroom` fields
+`perTurnPerMin` (default 0.30 units/minute) and `safetyFactor` (default 0.8).
+Recent same-account/model numeric
+quota samples within two hours supply a measured rate (the highest positive rate
+over intervals of at least five minutes, ignoring counter decreases and changed
+limits/reset periods). Samples with matching positive concurrent-turn counts
+are divided by that count; older aggregate samples remain a conservative upper
+bound for one turn. The warning sampler records counts for future estimates.
+No credentials, provider requests or live probes are needed for this calculation.
+
+Required headroom is `task minutes × per-turn rate × safety factor`, plus the
+full projected burn of existing live turns on this bucket over the same task
+interval and the age of the quota sample. Existing turns are counted across
+owners, deduplicated by thread/turn, and excluded once finished, reporting, known
+queued/waiting or dead. Missing history uses the default. Timing history from
+another effort on the same lane prevents missing history from reducing the
+reservation. The default safety factor is 0.8, covering at least 80% of the task
+estimate; `ROUTE_QUOTA_SAFETY_FACTOR` can override it (minimum 0.8), and
+`ROUTE_QUOTA_BURN_PER_TURN_MIN` overrides the positive fallback rate. Both values enter
+the immutable snapshot as `priorityQuotaPolicy` for deterministic replays.
+JSON and text output show remaining units, estimated need, running-turn reserve
+and `ADMITTED`/`QUOTA_HEADROOM`. TTADK's account units and personal quota gates
+retain their existing policies.

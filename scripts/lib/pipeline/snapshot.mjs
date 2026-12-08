@@ -1,6 +1,7 @@
 import { personalAccountIds } from '../personal-accounts.mjs';
 import { VERSION, EFFORTS, array, object, idOK, modelSelector, isAstra, stable, modelId, familyOf, compare, unique, nonnegative, finite, clone, freeze, fingerprint, reason } from './common.mjs';
 import { normalizeTraeDaily } from '../trae-quota-aliases.mjs';
+import { quotaHeadroomPolicy } from './quota-headroom.mjs';
 import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback.mjs';
 import { activePersonalPriority } from './personal-priority.mjs';
 import { RUN_USAGE_HISTORY_MS } from './ttadk-reserve.mjs';
@@ -95,7 +96,11 @@ export function createSnapshot(raw, options = {}) {
         ? obs(wrapped ? { ...q.usage, value: reset } : reset, `${field}.resetsAt`, nonnegative, FRESHNESS.quotaMs) : null;
       return { bucketId: q.bucketId, unit: q.unit, authoritative: q.authoritative === true, usage,
         ...(partialReset ? { partialReset } : {}),
-        priority: obs(q.priority, `${field}.priority`, v => ['available', 'depleted', 'bucket-free'].includes(v), FRESHNESS.quotaMs) };
+        priority: obs(q.priority, `${field}.priority`, v => ['available', 'depleted', 'bucket-free'].includes(v), FRESHNESS.quotaMs),
+        ...(q.priorityBurn == null ? {} : { priorityBurn: obs(q.priorityBurn, `${field}.priorityBurn`,
+          v => object(v) && finite(v.perTurnPerMin) && v.perTurnPerMin > 0 && typeof v.basis === 'string', FRESHNESS.telemetryMs) }),
+        ...(q.runningTurns == null ? {} : { runningTurns: obs(q.runningTurns, `${field}.runningTurns`,
+          v => Number.isSafeInteger(v) && v >= 0, FRESHNESS.cacheMs) }) };
     }).sort((a, b) => compare(a.bucketId, b.bucketId));
     // Optional legacy cards/windows cannot erase independently good auth/catalog.
     for (const key of ['resets', 'windows']) if (a[key] !== undefined) {
@@ -179,6 +184,7 @@ export function createSnapshot(raw, options = {}) {
     qualityRelations: rows(raw.qualityRelations ?? [], 'qualityRelations').map((r) => ({ from: r.from, to: r.to, version: r.version, evidenceId: r.evidenceId })),
     accounts, models, lanes, approvals, health, personalAccounts,
     personalFallback: personalFallbackPolicy(raw.personalFallback, decisionAt),
+    priorityQuotaPolicy: quotaHeadroomPolicy(raw.priorityQuotaPolicy),
     ...(personalPriority ? { personalPriority } : {}),
     resources: obs(raw.resources, 'resources', object), dependencies: obs(raw.dependencies, 'dependencies', strings),
     rotationState: Number.isSafeInteger(raw.rotationState) && raw.rotationState >= 0 ? raw.rotationState : 0,

@@ -5,6 +5,7 @@
   "memoryGateGiB": 16,
   "idleHint": { "loadBelow": 6, "cpuIdleAbovePct": 50, "samples": 3, "cooldownMinutes": 60 },
   "ttadkExpiry": { "windowHours": 4, "projectedShareBelow": 0.7 },
+  "traePriorityHeadroom": { "perTurnPerMin": 0.30, "safetyFactor": 0.8 },
   "utilisationApprovalEvidence": "2026-11-13 user approved all four measures in task-util/brief.md",
   "utilisationTuningNote": "Weighted local claims have no fixed lane count. The numeric load/memory fields above interpret legacy samples only. No dynamic admission threshold tuning is approved; enforcement belongs to res, never telemetry.",
   "approvedRanges": null,
