@@ -139,9 +139,12 @@ if (isMain(import.meta.url)) {
   try {
     const [file, ...extra] = process.argv.slice(2);
     if (extra.length) throw Error('usage: node scripts/rules-lint.mjs [digest-file]');
-    const issues = file ? checkRulesDigest(fs.readFileSync(file, 'utf8'), { orchestrators: readOrchestratorModels() })
-      : checkRulesDigestChange({ changedFiles: [digestPath] });
-    for (const finding of issues) console.log(formatRulesFinding(finding));
-    if (issues.length) process.exitCode = 1;
+    if (file === '--help' || file === '-h') console.log('usage: node scripts/rules-lint.mjs [digest-file]');
+    else {
+      const issues = file ? checkRulesDigest(fs.readFileSync(file, 'utf8'), { orchestrators: readOrchestratorModels() })
+        : checkRulesDigestChange({ changedFiles: [digestPath] });
+      for (const finding of issues) console.log(formatRulesFinding(finding));
+      if (issues.length) process.exitCode = 1;
+    }
   } catch (error) { console.error(`rules-lint: ${error.message}`); process.exitCode = 2; }
 }
