@@ -60,7 +60,7 @@ def collect(mode, target, root):
     result = subprocess.run(command, input=(HERE/"host_probe.py").read_bytes(), capture_output=True,
                             timeout=max(0,deadline-time.monotonic()), check=True)
     sample = json.loads(result.stdout)
-    metrics = ("cores load1 load5 load15 totalGiB memAvailableGiB freeGiB pressure compressorGiB "
+    metrics = ("cores load1 load1WindowSeconds load5 load15 totalGiB memAvailableGiB freeGiB pressure compressorGiB "
                "compressedLogicalGiB freeInactiveGiB swapGiB io_some_avg10 io_some_avg60 io_full_avg10").split()
     if not isinstance(sample, dict) or not set(sample) <= set(metrics+["arch"]) or any(
             type(v) not in (float,int) or not 0 <= v < float("inf") for k,v in sample.items() if k != "arch"):

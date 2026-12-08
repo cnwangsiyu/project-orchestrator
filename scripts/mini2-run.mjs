@@ -266,6 +266,7 @@ export async function main(argv) {
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
+      ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
@@ -497,9 +498,37 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
     if (receipt?.neverLaunched !== true) throw Error('unconfirmed pre-launch cleanup');
     return resume(receipt);
   }
+  if (remoteState.state === 'missing') {
+    // A prior successful cleanup may have lost its local return reply before
+    // remote evidence was retired. Absence alone is never a clean receipt.
+    const file=path.join(out,'reconciled.json');
+    if (!fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) {
+      throw recoveryError('no-receipt','remote terminal evidence missing; reservation retained');
+    }
+    const receipt=JSON.parse(fs.readFileSync(file,'utf8'));
+    if (receipt.runId!==runId || receipt.clean!==true || receipt.artifactWaiver) {
+      throw recoveryError('no-receipt','matching cleanup evidence missing; reservation retained');
+    }
+    if (receipt.neverLaunched!==true) {
+      if (summary.receipt?.runId!==runId || !Number.isInteger(summary.receipt.exit) || !Array.isArray(summary.artifacts)) {
+        throw recoveryError('no-receipt','retained terminal evidence missing; reservation retained');
+      }
+      if (summary.receipt.exit===0) {
+        if (!isDeepStrictEqual(summary.artifacts.map(item=>item.path),intent.requestedArtifacts)) throw Error('artifact list mismatch');
+        for (const artifact of summary.artifacts) {
+          const file=path.resolve(out,'artifacts',artifact.path);
+          if (!file.startsWith(path.join(out,'artifacts')+path.sep) || fs.realpathSync(file)!==file ||
+              !fs.lstatSync(file).isFile() || digest(file)!==artifact.sha256) throw Error('artifact retention mismatch');
+        }
+      }
+    }
+    return resume(receipt);
+  }
   if (remoteState.state !== 'terminal') throw recoveryError('no-receipt','remote terminal evidence missing; reservation retained');
   const terminal=remoteState.terminal;
-  if (!manual && terminal.cleanupReady !== true) {
+  const retryTerminal = !manual && terminal.cleanupReady !== true &&
+    terminal.failure === 'process-identity-changed' && Number.isInteger(terminal.exit);
+  if (!manual && terminal.cleanupReady !== true && !retryTerminal) {
     throw recoveryError('cleanup-not-ready','remote terminal cleanup requires manual reconciliation');
   }
   const recordedNames=intent.requestedArtifacts ?? summary.artifacts?.map(item=>item.path);
@@ -545,7 +574,7 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
   write(path.join(out,'summary.json'),retained);
   const cleanup=terminal.cleanupReady === true
     ? await request('finish',{runId,artifactsVerified:true})
-    : await request('reconcile',{runId,artifactsVerified:true,...(!manual?{automatic:true}:{})});
+    : await request('reconcile',{runId,artifactsVerified:true,...(!manual?{automatic:true}:{}),...(retryTerminal?{retryTerminal:true}:{})});
   return resume(cleanup,retained);
 }
 

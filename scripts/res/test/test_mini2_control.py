@@ -51,6 +51,40 @@ class Mini2Tests(unittest.TestCase):
         m.atomic(self.root/"mini2-cleanup-pending.json",{})
         self.assertEqual(m.admission(self.root,self.cfg,self.now),"cleanup-pending")
 
+    def test_decaying_load_requires_empty_pool_and_charges_new_peak(self):
+        sample={**m.read(self.root/"mini2-metrics.json"),"load5":110,"load1":2,"load1WindowSeconds":60,"availableGiB":24,"freeGiB":100,"arch":"arm64"}
+        m.atomic(self.root/"mini2-metrics.json",sample)
+        details={}
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(4,2,8),details=details),"open")
+        self.assertEqual(details["loadBasis"],"load1-idle")
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(4.01,2,8)),"load")
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(1,9,8)),"memory")
+        for short in (None,True,-1,float("nan"),6.01):
+            m.atomic(self.root/"mini2-metrics.json",{**sample,"load1":short})
+            self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(1,1,8)),"load5")
+        m.atomic(self.root/"mini2-metrics.json",sample)
+        self.assertEqual(m.admission(self.root,self.cfg,self.now),"load5","legacy route cannot opt into recovery")
+        hold=self.root/"locks"/(m.SLOT+".d");hold.mkdir(parents=True)
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(1,1,8)),"load5")
+        hold.rmdir()
+        m.atomic(self.root/"mini2-pending"/m.SLOT/"pending.json",{})
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(1,1,8)),"load5","uncertain reservations still close recovery")
+
+    def test_session_sweep_uses_guarded_recovery_and_four_run_bound(self):
+        candidates=[dict(slot=f"mini2-exec-{i}",runId=f"run-{i}",generation="fixture",out="/fixture",by="fixture") for i in range(1,7)]
+        with patch.object(monitor,"pending_reconciles",return_value=candidates) as pending,\
+             patch.object(monitor,"stored_lease",return_value=dict(project="fixture-project",task="fixture-task")),\
+             patch.object(monitor,"recovery_attempt",side_effect=[None,"host-unreachable",None,"cleanup-not-ready"]) as recover,\
+             patch.object(monitor,"record_retry") as retry:
+            result=monitor.reconcile_retained(self.root,session_sweep=True)
+        pending.assert_called_once_with(self.root,due_only=False)
+        self.assertEqual(recover.call_count,4)
+        self.assertEqual(retry.call_count,2)
+        self.assertEqual(result["released"],2)
+        self.assertEqual(result["deferred"],candidates[4:])
+        self.assertEqual(result["failures"][0]["project"],"fixture-project")
+        self.assertEqual(result["failures"][0]["generation"],"fixture")
+
     def test_alarm_hysteresis_maintenance_and_generation(self):
         for i,state in enumerate(("DOWN","DOWN","DOWN","UP","UP","UP")):
             result=m.observe(self.root,dict(link=state,reason="fixture"),self.now+i*300)
@@ -302,6 +336,27 @@ class DynamicMini2Tests(unittest.TestCase):
         m.atomic(file,dict(clean=True,generation=value["lease"]["generation"]))
         result=self.cli("return",value["slot"],"--by","fixture","--receipt",str(file))
         self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_idle_recovery_claim_records_basis_and_closes_when_held(self):
+        m.atomic(self.root/"mini2-metrics.json",{**self.sample,"load1":2,"load1WindowSeconds":60,"load5":110})
+        capacity=json.loads(self.cli("pool-capacity","mini2","--json").stdout)[m.HOST]
+        self.assertEqual(capacity["reason"],"open")
+        self.assertEqual(capacity["claims"],4)
+        value=self.take(cores=4,mem_gib=2)
+        self.assertEqual(value["lease"]["loadBasis"],"load1-idle")
+        self.assertEqual(value["lease"]["weights"][0],4)
+        self.assertEqual(m.admission(self.root,self.cfg,self.now,cost=(1,1,8)),"load5")
+        self.release(value)
+
+    def test_fractional_core_requests_charge_whole_workers(self):
+        for requested,charged in ((0.25,1),(1.25,2),(4.01,5)):
+            self.assertEqual(m.weights(self.args(cores=requested))[0],charged)
+            value=self.take(cores=requested)
+            self.assertEqual(value["lease"]["weights"][0],charged)
+            self.release(value)
+        m.atomic(self.root/"locks"/(m.SLOT+".d")/"lease.json",dict(weights=[0.25,1,8]))
+        self.assertEqual(m.reserved(self.root),(1,1,8))
+        self.assertEqual(m.read(self.root/"locks"/(m.SLOT+".d")/"lease.json")["weights"],[0.25,1,8],"accounting never rewrites old lease evidence")
 
     def test_concurrent_claims_fit_exact_core_boundary(self):
         command=["wait-pool","mini2","--by","fixture","--project","fixture","--task","fixture",

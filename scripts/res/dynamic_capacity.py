@@ -81,3 +81,12 @@ def headroom(load, available, free, reserved, cost, load_limit, memory_floor, di
     if load + cpu + cost[0] > load_limit:
         return "load"
     return "open"
+
+
+def decaying_load1(sample, limit):
+    """Optional one-minute evidence; missing/invalid evidence keeps load5."""
+    if type(sample.get("load1WindowSeconds")) is not int or sample["load1WindowSeconds"] != 60:
+        return False
+    short = numeric_metric(sample.get("load1"))
+    long = numeric_metric(sample.get("load5"))
+    return short is not None and long is not None and short <= limit < long

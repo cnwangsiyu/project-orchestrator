@@ -10,7 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 import time
 
-from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason
+from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason, stored_lease
 from mini2_link import observation
 
 
@@ -51,12 +51,15 @@ def recovery_attempt(command, root, timeout=155):
         except (TypeError,ValueError,KeyError): return "cleanup-unconfirmed"
 
 
-def reconcile_retained(root):
+def reconcile_retained(root, *, session_sweep=False):
     node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
     runner=Path(__file__).resolve().parents[1]/"mini2-run.mjs"
     counts=dict(released=0, retained=0)
     failures=[]
-    for candidate in pending_reconciles(root):
+    candidates = pending_reconciles(root,due_only=not session_sweep)
+    if session_sweep: counts["deferred"] = candidates[4:]
+    for candidate in candidates[:4] if session_sweep else candidates:
+        lease = stored_lease(root,candidate["slot"])
         try: reason=recovery_attempt([str(node),str(runner),"auto-reconcile",json.dumps(candidate)],root)
         except OSError: reason="recovery-runner-unavailable"
         if reason is None:
@@ -64,7 +67,10 @@ def reconcile_retained(root):
         else:
             reason=recovery_reason(reason)
             counts["retained"]+=1
-            failures.append(dict(slot=candidate["slot"],runId=candidate["runId"],reason=reason))
+            failure=dict(slot=candidate["slot"],runId=candidate["runId"],reason=reason)
+            if session_sweep:
+                failure.update(generation=candidate["generation"],project=lease.get("project"),task=lease.get("task"))
+            failures.append(failure)
             record_retry(root,candidate,reason)
     if failures: counts["failures"]=failures
     return counts
@@ -96,11 +102,14 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--link-only", action="store_true")
+    parser.add_argument("--session-sweep", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--install", action="store_true")
     args=parser.parse_args()
     root=root_dir()
-    if args.dry_run:
+    if args.session_sweep:
+        print(json.dumps(reconcile_retained(root,session_sweep=True)))
+    elif args.dry_run:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="mini2-alarm-dry-") as temp:
             scratch=Path(temp)
