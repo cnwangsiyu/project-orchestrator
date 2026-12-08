@@ -684,7 +684,7 @@ try {
     assert.equal(r.status,0,r.stderr+r.stdout);
     assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'interrupted-work-unconfirmed');
     assert.deepEqual(r.calls.filter(c=>c.method==='turn/interrupt').map(c=>c.params.threadId),['fixture']);
-    assert.match(fs.readFileSync(path.join(r.task,'final.md'),'utf8'),/DONE automatic replacement/);
+    assert.match(r.stdout,/final: DONE automatic replacement/);
   }
   const noReplacement=run('patience-requires-route-args',{complete:true},[],{omitRouteArgs:true});
   assert.equal(noReplacement.status,2,noReplacement.stderr+noReplacement.stdout);

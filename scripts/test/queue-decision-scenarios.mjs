@@ -850,4 +850,13 @@ try {
     assert.ok(!fs.readFileSync(rpc,'utf8').includes('turn/interrupt'));
   }
   }
-} finally {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}
+} finally {
+  // Detached choice callers can still be closing task-owned fixture files.
+  for(let attempt=0;;attempt++) {
+    try {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:2,retryDelay:50});break;}
+    catch(error) {
+      if(error.code!=='ENOTEMPTY'||attempt===9)throw error;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+  }
+}
