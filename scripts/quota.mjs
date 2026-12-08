@@ -55,9 +55,9 @@ for (const hub of hubs.filter(h => h.state !== 'up')) try {
   const result = notifyMonitorFailure(`hub/${hub.account}/${hub.state}`, { event: hub.state === 'down' ? 'failed' : 'stalled' });
   if (result.unknown) console.error(`Monitoring notification UNKNOWN: ${result.unknown}`);
 } catch { console.error(`Monitoring event NOT RECORDED: hub/${hub.account}`); }
-let data = readState({ fresh: args.includes('--fresh') });
-if (data.checkedAt < hubCheckedAt && hubs.some(hub => hub.state === 'up' && data.codexAccounts?.some(a => a.name === hub.account && !a.live)))
-  data = readState({ fresh: true });
+const upHubs = new Set(hubs.filter(hub => hub.state === 'up').map(hub => hub.account));
+let data = readState({ fresh: args.includes('--fresh'),
+  recoveredHub: (account, checkedAt) => checkedAt < hubCheckedAt && upHubs.has(account.name) });
 reportCompanyLoginToolProblems((data.codexAccounts ?? []).filter(a => a.companyLoginProblem)
   .map(a => ({ account: a.name, kind: a.kind, problem: a.companyLoginProblem })));
 data = { ...data, codexAccounts: data.codexAccounts?.map(account => {

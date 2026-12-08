@@ -566,7 +566,7 @@ export const outcomeOwns = (project, outcomeName, r) => {
 };
 // Automatic records are provisional; manual fields and explicit corrections take precedence.
 export { OUTCOME_OVERRIDES, dedupeOutcomes } from './pipeline/outcomes.mjs';
-export const readState = ({ fresh = false, profiles, registryError = null, readClaudeUsage = readClaude } = {}) => {
+export const readState = ({ fresh = false, profiles, registryError = null, readClaudeUsage = readClaude, recoveredHub } = {}) => {
   let data = readJson(CACHE, null);
   const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
   const windows = (v) => v == null || (Array.isArray(v) && v.every(object));
@@ -602,6 +602,7 @@ export const readState = ({ fresh = false, profiles, registryError = null, readC
   const failed = data && (data.errors?.claude || data.errors?.codex);
   const hubRecovered = data && (data.codexAccounts ?? []).some(account => {
     if (account.live || recentFailure(account)) return false;
+    if (recoveredHub?.(account, data.checkedAt)) return true;
     try { const supervisor = readHubState(os.homedir(), account.name);
       return supervisor?.mode === 'HEALTHY' && supervisor.t > data.checkedAt; } catch { return false; }
   });
