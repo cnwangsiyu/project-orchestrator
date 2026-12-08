@@ -615,13 +615,6 @@ try {
   const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
   assert.equal(summary.clean,true);
   assert.equal(summary.autoReconciled,true);
-  for (const selector of [runId,JSON.stringify(candidate)]) {
-    const result=spawnSync(process.execPath,[path.resolve('scripts/mini2-run.mjs'),'auto-reconcile',selector],
-      {env:{...process.env,RES_DIR:root},encoding:'utf8'});
-    assert.equal(result.status,1);
-    assert.equal(JSON.parse(result.stdout).reason,'holder-unverified',
-      'both UUID and legacy candidate inputs reach the exact pending-holder lookup');
-  }
   assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
   assert.deepEqual(calls,['inspect','inspect','inspect','clean']);
 } finally { fs.rmSync(recovery,{recursive:true,force:true}); }

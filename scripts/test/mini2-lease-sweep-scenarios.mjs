@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { sweepMini2Leases } from '../lib/mini2-lease-sweep.mjs';
 import { suiteParallelism } from '../lib/suite-placement.mjs';
 import { reconcileRun, cancelAndCollect } from '../mini2-run.mjs';
@@ -38,6 +39,13 @@ try {
   const {directory:out,runId}=claimOutputDirectory(path.join(root,'recovery'));
   const candidate={out,runId,slot:'mini2-exec-1',generation:randomUUID(),by:'fixture'};
   const lease={...candidate};
+  for (const selector of [runId,JSON.stringify(candidate)]) {
+    const result=spawnSync(process.execPath,[path.resolve('scripts/mini2-run.mjs'),'auto-reconcile',selector],
+      {env:{...process.env,RES_DIR:root},encoding:'utf8'});
+    assert.equal(result.status,1);
+    assert.equal(JSON.parse(result.stdout).reason,'holder-unverified',
+      'both UUID and legacy candidate inputs reach the exact pending-holder lookup');
+  }
   fs.writeFileSync(path.join(out,'intent.json'),JSON.stringify({runId,lease,requestedArtifacts:[]}));
   const calls=[],control=[];
   let collectFails=true, failure='process-identity-changed';
