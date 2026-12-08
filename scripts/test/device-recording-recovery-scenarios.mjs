@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { processIdentity, processIdentityActive, sameProcessIdentity } from '../lib/process-identity.mjs';
 import { durableRecordingJson, pendingRecordingReceipt, recordingDirectory, recordingJournal, recoverRecordings, validateRecordingOutput } from '../res/device-recording-recovery.mjs';
 import { recordAndroidScreen } from '../res/device-screenrecord.mjs';
 
@@ -25,8 +28,44 @@ try {
   const active = pending('active'); inventory = [active.receipt.deviceFile];
   assert.deepEqual((await recover()).activeRecordingsSkipped, inventory);
   assert.deepEqual(calls, [], 'recovery removed a current recorder');
+
+  const owner = active.entry.value.owner;
+  const timeoutPs = () => { throw Object.assign(Error('fixture ps timeout'), { code: 'ETIMEDOUT' }); };
+  const originalExec = childProcess.execFileSync, psCalls = [];
+  childProcess.execFileSync = (...args) => { psCalls.push(args); return timeoutPs(); };
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await recover()).activeRecordingsSkipped, inventory);
+    assert.equal(psCalls.length, 1);
+    const [[exe, args, options]] = psCalls;
+    assert.equal(exe, '/bin/ps'); assert.deepEqual(args.slice(0, 2), ['-p', String(owner.pid)]);
+    assert.deepEqual(options.stdio, ['ignore', 'pipe', 'ignore']);
+    assert.equal(options.timeout, 1000);
+    assert.deepEqual(calls, [], 'ps timeout must not tear down an active recording');
+  } finally {
+    childProcess.execFileSync = originalExec;
+    syncBuiltinESMExports();
+  }
+  const killWith = code => (pid, signal) => {
+    assert.equal(pid, owner.pid); assert.equal(signal, 0);
+    throw Object.assign(Error('fixture kill probe'), { code });
+  };
+  assert.equal(processIdentityActive(owner, { exec: timeoutPs, kill: killWith('EPERM') }), true);
+  assert.equal(processIdentityActive(owner, { exec: timeoutPs, kill: killWith('ESRCH') }), false);
+  assert.equal(sameProcessIdentity(owner, pid => processIdentity(pid, { exec: timeoutPs })), false);
+  assert.equal(processIdentityActive(owner, { exec: () => `Z ${owner.started} ${owner.name}` }), false);
   journal.remove(active.entry);
   fs.unlinkSync(active.file);
+
+  const invalid = pending('invalid');
+  for (const mode of [0o644, 0o600]) {
+    fs.chmodSync(invalid.entry.file, mode);
+    if (mode === 0o600) fs.writeFileSync(invalid.entry.file, '{ invalid json');
+    await assert.rejects(recover(), failure => failure.kind === 'RECORDING_RECOVERY_UNVERIFIED'
+      && failure.message === 'invalid recording journal file: ' + invalid.entry.file);
+  }
+  journal.remove(invalid.entry);
+  fs.unlinkSync(invalid.file);
 
   const stale = pending('stale');
   // The PID still exists, but it belongs to a different process lifetime.
@@ -87,6 +126,14 @@ try {
   const localFile = path.join(dir.path, 'local.mp4.receipt.json');
   const local = pendingRecordingReceipt({ device: 's21', deviceFile: deviceFile(), requestedSeconds: 1 });
   durableRecordingJson(localFile, local); inventory = [];
+  const removeRecording = device.removeRecording;
+  device.removeRecording = async () => { throw Error('fixture removal transport failed'); };
+  try {
+    await assert.rejects(recover(), failure => failure.kind === 'RECORDING_RECOVERY_UNVERIFIED'
+      && failure.message.includes(local.deviceFile)
+      && failure.details.recovery.removed[0].removed === 'UNVERIFIED');
+    assert.equal(JSON.parse(fs.readFileSync(localFile)).status, 'PENDING');
+  } finally { device.removeRecording = removeRecording; }
   assert.ok((await recover()).resolvedReceipts.includes(localFile));
   assert.equal(JSON.parse(fs.readFileSync(localFile)).deviceFileRemoved, true);
 
@@ -143,7 +190,8 @@ try {
   assert.equal(keptResult.journalWarning.kind, 'RECORDING_JOURNAL_CLEANUP_UNVERIFIED');
   assert.equal(keptResult.journalWarning.path, leftoverJournal.file);
   journal.update(leftoverJournal, { owner: { ...leftoverJournal.value.owner, started: 'different start time' } });
-  await recover();
+  assert.ok(leftoverJournal.value.stagedDirectory && !fs.existsSync(leftoverJournal.value.stagedDirectory.path));
+  assert.deepEqual((await recover()).missingArtifacts, []);
   assert.ok(fs.existsSync(keptOut));
   assert.equal(journal.entries().length, 0);
 

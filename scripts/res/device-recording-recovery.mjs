@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { processIdentity, sameProcessIdentity } from '../lib/process-identity.mjs';
+import { processIdentity, processIdentityActive } from '../lib/process-identity.mjs';
 
 export const recordingUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 export const recordingDevicePath = new RegExp('^/sdcard/res-screenrecord-' + recordingUuid + '\\.mp4$');
@@ -102,9 +102,11 @@ export function recordingJournal(root, deviceId) {
         const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
         try {
           const stat = fs.fstatSync(fd);
-          if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > 128 * 1024) throw error('invalid recording journal file');
-          const value = JSON.parse(fs.readFileSync(fd, 'utf8'));
-          if (value.schema !== schema || value.device !== deviceId || !recordingDevicePath.test(value.deviceFile)) throw error('invalid recording journal scope');
+          if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > 128 * 1024) throw error('invalid recording journal file: ' + file);
+          const text = fs.readFileSync(fd, 'utf8');
+          let value;
+          try { value = JSON.parse(text); } catch { throw error('invalid recording journal file: ' + file); }
+          if (value?.schema !== schema || value.device !== deviceId || !recordingDevicePath.test(value.deviceFile)) throw error('invalid recording journal scope: ' + file);
           return { file, value, identity: identity(stat) };
         } finally { fs.closeSync(fd); }
       });
@@ -131,22 +133,23 @@ export function recordingJournal(root, deviceId) {
 
 export async function recoverRecordings({ device, deviceId, journal, taskDir, card, project }) {
   const entries = journal.entries();
-  const active = entries.filter(({ value }) => value.status === 'PENDING' && sameProcessIdentity(value.owner));
+  const active = entries.filter(({ value }) => value.status === 'PENDING' && processIdentityActive(value.owner));
   const activeFiles = new Set(active.map(({ value }) => value.deviceFile));
   const stale = entries.filter(entry => !active.includes(entry));
+  const removed = [], receipts = [];
+  const recovery = { removed, resolvedReceipts: receipts, missingArtifacts: [], activeRecordingsSkipped: [...activeFiles] };
+  const verifyRemoval = async (deviceFile, label) => {
+    const item = { deviceFile, removed: 'UNVERIFIED' }; removed.push(item);
+    const failure = reason => Object.assign(error(`${label} removal ${reason}: ${deviceFile}`), { details: { recovery } });
+    try { item.removed = await device.removeRecording(deviceFile); }
+    catch { throw failure('failed'); }
+    if (item.removed !== true) throw failure('could not be verified');
+  };
   const files = await device.recordingLeftovers();
   if (!Array.isArray(files) || files.length > 64 || files.some(file => !recordingDevicePath.test(file))) throw error('unverified device recording inventory');
-  const removed = [];
   for (const deviceFile of new Set([...files, ...stale.map(({ value }) => value.deviceFile)])) {
-    if (activeFiles.has(deviceFile)) continue;
-    const item = { deviceFile, removed: 'UNVERIFIED' }; removed.push(item);
-    try { item.removed = await device.removeRecording(deviceFile); }
-    catch (caught) {
-      throw Object.assign(error('leftover recording removal failed: ' + deviceFile), { details: { recovery: { removed, resolvedReceipts: [] } } });
-    }
-    if (item.removed !== true) throw Object.assign(error('leftover recording removal could not be verified: ' + deviceFile), { details: { recovery: { removed, resolvedReceipts: [] } } });
+    if (!activeFiles.has(deviceFile)) await verifyRemoval(deviceFile, 'leftover recording');
   }
-  const receipts = [];
   // A crash between caller-receipt creation and journal creation cannot start
   // the device recorder, but its local PENDING receipt still needs resolution.
   const local = fs.readdirSync(taskDir).filter(name => name.endsWith('.mp4.receipt.json'));
@@ -161,12 +164,10 @@ export async function recoverRecordings({ device, deviceId, journal, taskDir, ca
     if (read.value.device !== deviceId || !(['PENDING', 'PENDING_CLEANUP'].includes(read.value.status) || read.value.pendingCleanup)
       || activeFiles.has(read.value.deviceFile) || stale.some(entry => entry.value.receiptPath === file)) continue;
     if (!removed.some(item => item.deviceFile === read.value.deviceFile)) {
-      if (await device.removeRecording(read.value.deviceFile) !== true) throw error('local pending recording removal unverified');
-      removed.push({ deviceFile: read.value.deviceFile, removed: true });
+      await verifyRemoval(read.value.deviceFile, 'local pending recording');
     }
     stale.push({ localOnly: true, value: { ...read.value, receiptPath: file, receiptDirectory: directory } });
   }
-  const recovery = { removed, resolvedReceipts: receipts, missingArtifacts: [], activeRecordingsSkipped: [...activeFiles] };
   for (const entry of stale) {
     const { receiptPath, receiptDirectory, deviceFile, outputPath, publishedIdentity, stagedDirectory, stagedFileIdentity } = entry.value;
     const missing = { deviceFile, receiptPath };
@@ -185,8 +186,10 @@ export async function recoverRecordings({ device, deviceId, journal, taskDir, ca
           fs.unlinkSync(outputPath);
         });
       }
-      if (stagedDirectory && !ifPresent(() => cleanupRecordingStage(stagedDirectory, stagedFileIdentity, receiptDirectory))) {
-        missing.stageMissing = true;
+      if (stagedDirectory) {
+        const stageRemoved = ifPresent(() => cleanupRecordingStage(stagedDirectory, stagedFileIdentity, receiptDirectory));
+        // A normal finish removes staging before writing the final receipt.
+        if (unfinished && !stageRemoved) missing.stageMissing = true;
       }
       if (read && unfinished) {
         const finalized = ifPresent(() => durableRecordingJson(receiptPath, { ...read.value, status: 'RECOVERED', retained: false,
