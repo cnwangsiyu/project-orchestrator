@@ -41,13 +41,16 @@ export function normalCompanyCanServe(task, snapshot, row) {
     || row.estimate.balance?.admission?.highPriority === true;
 }
 
+export const grantedAlternativeCanStart = (snapshot, row) => !company(candidateParts(snapshot, row.candidate).account)
+  && row.predicates.every(p => p.ok) && !row.estimate.stalled && !row.estimate.capacityReset
+  && row.estimate.startDelayMin === 0;
+
 // Owner 2026-12-07: a NORMAL dead end may still launch a qualified TRAE queue.
 // Never reinterpret login, provider denial, restrictions, scope or actual floors.
 export function normalQueueFallbackCandidates(task, snapshot, rows) {
   if (!normalCompanyOrder(task) || known(snapshot.resources)?.held === true || task.deviceId || task.flags['device-lease'] || task.flags['shared-lock']) return [];
   if (rows.some(row => normalCompanyCanServe(task, snapshot, row)
-    || !company(candidateParts(snapshot, row.candidate).account) && row.predicates.every(p => p.ok)
-      && !row.estimate.stalled && !row.estimate.capacityReset && row.estimate.startDelayMin === 0)) return [];
+    || grantedAlternativeCanStart(snapshot, row))) return [];
   return rows.filter(row => candidateParts(snapshot, row.candidate).account.kind === 'trae'
     && Number.isFinite(normalCompanyRank(snapshot, row)) && !row.estimate.stalled && !row.estimate.capacityReset
     && row.predicates.every(p => p.ok || p.ruleId === 'pAvailable'

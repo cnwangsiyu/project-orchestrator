@@ -12,6 +12,7 @@ import { evaluateCandidate, pAvailable, pCapabilities, pContent, pTierFloor, pMo
 import { estimateCandidate } from '../lib/pipeline/estimate.mjs';
 import { resWorkerSandbox, resWorkerSandboxVerified } from '../lib/worker-launch.mjs';
 import { orderCandidates } from '../lib/pipeline/choose.mjs';
+import { normalCompanyOrder } from '../lib/pipeline/company-service.mjs';
 import { VERSION, EFFORTS, stable } from '../lib/pipeline/common.mjs';
 import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
 
@@ -757,7 +758,11 @@ for (let seed = 1; seed <= seeds; seed++) {
       if(a.kind==='chatgpt') assert.notEqual(c.modelId,ASTRA,'personal Astra never launches without its own scoped approval');
       if (st.contentLabels.includes('adversarial')) assert.notEqual(c.family, 'gpt');
       if (st.category === 'build-run' || st.requirements.executableAcceptance) assert.notEqual(c.family, 'deepseek');
-      if (st.tier !== 'hard') assert.notEqual(c.modelId, ASTRA);
+      // User 2026-12-07: "算服务不了"; NORMAL may use company Astra when Sol cannot serve.
+      if (st.tier !== 'hard' && c.modelId === ASTRA) {
+        assert.ok(normalCompanyOrder(st));
+        assert.equal(a.kind, 'trae');
+      }
       for (const prior of st.previousAttempts) if (prior.actual.modelId === c.modelId) assert.ok(EFFORTS.indexOf(c.effort) >= EFFORTS.indexOf(prior.actual.effort));
       if (st.previousAttempts.some((a) => a.actual.modelId === ASTRA)) assert.equal(c.modelId, ASTRA);
       for (const cap of st.capabilitiesNeeded) assert.equal(a.capabilities[cap], true);

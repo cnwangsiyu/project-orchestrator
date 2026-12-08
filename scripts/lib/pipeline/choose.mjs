@@ -5,7 +5,7 @@ import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
 import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
-import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './company-service.mjs';
+import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
 // Use the existing company ladder to scope the new grant. A Flash entry in the
@@ -160,13 +160,13 @@ export function orderCandidates(task, snapshot, rows) {
     if (serving.length) {
       const firstRank = Math.min(...serving.map(r => normalCompanyRank(snapshot, r)));
       cohort = serving.filter(r => normalCompanyRank(snapshot, r) === firstRank);
-    } else if (!task.flags['allow-low-priority-queue'] && cohort.some(readyPersonal)) {
+    } else if (!task.flags['allow-low-priority-queue'] && cohort.some(r => grantedAlternativeCanStart(snapshot, r))) {
       cohort = cohort.filter(r => !Number.isFinite(normalCompanyRank(snapshot, r))
         || normalCompanyCanServe(task, snapshot, r));
     } else {
       // No admitted alternative: preserve the best qualified company queue,
       // rather than replacing the old launch with a personal approval block.
-      normalCompanyFallback = !cohort.some(readyPersonal)
+      normalCompanyFallback = !cohort.some(r => grantedAlternativeCanStart(snapshot, r))
         && !cohort.some(r => r.ok && normalCompanyCanServe(task, snapshot, r))
         && cohort.some(r => r.ok && company(parts(r).account));
       const queues = normalCompanyFallback ? cohort.filter(r => r.ok && company(parts(r).account)

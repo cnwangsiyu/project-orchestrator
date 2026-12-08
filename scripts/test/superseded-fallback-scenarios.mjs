@@ -116,8 +116,15 @@ try {
       main.transport = false;
       raw.lanes = raw.lanes.filter(l => l.accountId !== 'trae' || l.modelId !== terra);
       const deferred = run(raw, spec);
-      assert.equal(deferred.kind, 'defer');
-      assert.equal(deferred.deferUntil, category === 'implement-hard' ? reset : ttReset);
+      if (category === 'build-run') {
+        // Owner 2026-12-07: an otherwise qualified NORMAL depleted queue beats an eight-hour reset defer.
+        assert.equal(deferred.kind, 'launch');
+        assert.equal(deferred.primary.candidate.modelId, latest);
+        assert.equal(deferred.primary.candidate.accountId, 'trae');
+      } else {
+        assert.equal(deferred.kind, 'defer');
+        assert.equal(deferred.deferUntil, reset);
+      }
       assert.equal(run(raw, task({ category, project, impact, flags: { ...flags, 'allow-low-priority-queue': true } })).primary.candidate.accountId, 'trae');
     }
     for (const condition of ['unknown', 'expired', 'expired-partial', 'sibling']) {
