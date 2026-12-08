@@ -3,6 +3,7 @@
 No daemon workloads are qualified. Owned descendants and any unknown process
 touching the workspace prevent cleanup and slot return; user activity is counted.
 """
+import calendar
 import ctypes
 from contextlib import contextmanager
 import fcntl
@@ -213,6 +214,23 @@ def stable_identity(pid, attempts=3):
             time.sleep(0.02)
 
 
+def recorded_process_present(row):
+    try: current=stable_identity(row["pid"])
+    except PermissionError:
+        # A reused PID may belong to a protected process. A different birth
+        # second proves the tracked generation is gone; unreadable/same-second
+        # results do not. This is a read-only check, never used for signaling.
+        result=subprocess.run(["/bin/ps","-p",str(row["pid"]),"-o","lstart="],
+                              env={**os.environ,"LC_ALL":"C","TZ":"UTC"},capture_output=True,text=True,timeout=3)
+        if result.returncode == 0:
+            try: born=calendar.timegm(time.strptime(result.stdout.strip(),"%a %b %d %H:%M:%S %Y"))
+            except ValueError: pass
+            else:
+                if born > 0 and born != row["start"][0]: return False
+        raise
+    return bool(current and current["start"] == row["start"])
+
+
 def processes(tolerant=False):
     """Same-uid process table. Strict callers (baseline, settle, reconcile) fail on any pid that stays
     unreadable after short retries. The supervision loop is tolerant: a pid stays unknown only while it is
@@ -312,16 +330,17 @@ def stop_recorded_children(rows, tracked, signals, stopped):
         stopped.append(dict(pid=row["pid"], comm=label, signal=sig.name))
 
 
-def location(run_id):
+def location(run_id, *, create=True):
     if str(uuid.UUID(run_id)) != run_id: raise RuntimeError("invalid run UUID")
-    if ROOT.is_symlink(): raise RuntimeError("symlink runner root")
-    ROOT.mkdir(mode=0o700, exist_ok=True)
-    if ROOT.stat().st_uid != os.getuid(): raise RuntimeError("foreign runner root")
-    runs = ROOT / "runs"
-    if runs.is_symlink(): raise RuntimeError("symlink runs directory")
-    runs.mkdir(mode=0o700, exist_ok=True)
-    run = runs / run_id
-    if run.is_symlink(): raise RuntimeError("symlink run")
+    run = ROOT / "runs" / run_id
+    for folder in (ROOT, run.parent, run):
+        try: info = folder.lstat()
+        except FileNotFoundError:
+            if not create or folder == run: continue
+            folder.mkdir(mode=0o700, exist_ok=True)
+            info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError("unsafe runner directory: " + folder.name)
     return run
 
 
@@ -753,23 +772,37 @@ def prove_no_open_files(run, attempts, retry):
 
 
 def clean(data):
-    print(json.dumps(clean_owned(data)))
+    run = location(data["runId"], create=False)
+    intent = run_file(run, "intent.json")
+    if intent.get("runId") != data["runId"] or ("slot" in data and intent.get("slot") != data["slot"]):
+        raise RuntimeError("remote run identity mismatch")
+    with execution_guard(run,intent.get("dynamic",False)):
+        if data.get("neverLaunchedOnly") and os.path.lexists(run/"launched"):
+            raise RuntimeError("launched run requires terminal evidence")
+        print(json.dumps(clean_owned(data)))
+
+
+def owned_uploads(intent):
+    uploads = intent["uploads"]
+    if not isinstance(uploads,dict) or set(uploads)-{"source.bundle","worktree.patch","snapshot.json","snapshot.tar"}:
+        raise RuntimeError("unknown run upload")
+    return uploads
 
 
 def clean_owned(data, *, reconciled=False, attempts=None):
-    run = location(data["runId"])
+    run = location(data["runId"], create=False)
     if not run.exists(): raise RuntimeError("run evidence missing")
+    uploads = owned_uploads(run_file(run,"intent.json"))
     if (run/"work").is_symlink(): raise RuntimeError("workspace was replaced")
     if not (run/"launched").exists():
         opened = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", str(run), "-Fpn"],
                                 capture_output=True, text=True, timeout=15)
         if opened.returncode != 1 or opened.stdout or opened.stderr: raise RuntimeError("upload still open")
-        intent = json.loads((run/"intent.json").read_text())
         for name in SCRATCH:
             folder=run/name
             if folder.is_symlink(): raise RuntimeError("owned scratch replaced")
             remove_owned_scratch(run,name)
-        for name in intent["uploads"]: (run/name).unlink(missing_ok=True)
+        for name in uploads: (run/name).unlink(missing_ok=True)
         receipt=dict(runId=data["runId"], clean=True, at=time.time(), neverLaunched=True)
         atomic(run/"clean.json",receipt); return receipt
     receipt = json.loads((run/"receipt.json").read_text())
@@ -778,8 +811,7 @@ def clean_owned(data, *, reconciled=False, attempts=None):
     if baseline["boot"] != command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]):
         raise RuntimeError("boot changed; reconciliation required")
     for row in json.loads((run/"tracked.json").read_text()):
-        current=stable_identity(row["pid"])
-        if current and current["start"] == row["start"]:
+        if recorded_process_present(row):
             if attempts is not None:
                 label = describe_survivors([row])[0]["comm"]
                 attempts.append(dict(phase="reconcile" if reconciled else "clean",
@@ -792,8 +824,8 @@ def clean_owned(data, *, reconciled=False, attempts=None):
         file = run/name
         if file.is_symlink(): raise RuntimeError("owned scratch replaced")
         remove_owned_scratch(run,name)
-    for name in json.loads((run/"intent.json").read_text())["uploads"]:
-        (run/name).unlink()
+    for name in uploads:
+        (run/name).unlink(missing_ok=True)
     result=dict(runId=data["runId"], clean=True, at=time.time())
     if reconciled and data.get("automatic") is True: result["autoReconciled"]=True
     if attempts is not None: result["attempts"] = attempts
@@ -933,10 +965,57 @@ def reconcile_owned(data, *, inline=False, attempts=None):
     return clean_owned(data, reconciled=True, attempts=attempts)
 
 
+def run_file(run, name, *, optional=False):
+    try:
+        fd = os.open(run/name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if optional: return None
+        raise
+    with os.fdopen(fd) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError("unsafe run evidence: " + name)
+        return json.load(stream)
+
+
+def inspect_run(run_id, expected, *, probe=True):
+    run = location(run_id, create=False)
+    if not run.exists(): return dict(runId=run_id, state="missing")
+    intent = run_file(run, "intent.json")
+    if intent.get("runId") != run_id or intent.get("slot") != expected:
+        raise RuntimeError("remote run identity mismatch")
+    done = run_file(run, "clean.json", optional=True)
+    if done is not None and (done.get("runId") != run_id or done.get("clean") is not True):
+        raise RuntimeError("invalid cleanup receipt")
+    receipt = run_file(run, "receipt.json", optional=True)
+    if receipt is not None and (receipt.get("runId") != run_id or type(receipt.get("exit")) is not int):
+        raise RuntimeError("invalid terminal receipt")
+    launched = os.path.lexists(run/"launched")
+    scratch = [name for name in (*SCRATCH, *owned_uploads(intent)) if os.path.lexists(run/name)]
+    result = dict(runId=run_id, state="clean" if done else "terminal" if receipt else "launched" if launched else "prepared",
+                  receipt=done, terminal={k:receipt.get(k) for k in ("exit","failure","cleanupReady","cancelled","timedOut","boot")} if receipt else None,
+                  scratch=scratch)
+    if not probe: return result
+    boot = command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
+    process = run_file(run, "process.json", optional=True)
+    current = {}
+    if process and process.get("boot") == boot:
+        for label in ("leader", "supervisor"):
+            row = process.get(label)
+            if row: current[label] = {"pid":row["pid"], "alive":bool((live:=stable_identity(row["pid"])) and same_process(row,live))}
+    probe = open_file_probe(run, time.monotonic()+25)
+    return dict(result, boot=boot, sameBoot=process.get("boot")==boot if process else None, recorded=current, openFiles=probe)
+
+
+def inspect(data):
+    print(json.dumps([inspect_run(item["runId"],item["slot"],probe=data.get("probe",True)) for item in data["runs"]]))
+
+
 if __name__ == "__main__":
     operation, data = sys.argv[1], json.loads(sys.argv[2])
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
+    elif operation == "inspect": inspect(data)
     elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

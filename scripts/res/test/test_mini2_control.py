@@ -79,13 +79,17 @@ class Mini2Tests(unittest.TestCase):
         pending=self.root/"mini2-pending"/m.SLOT/"pending.json"
         hold=self.root/"locks"/(m.SLOT+".d")/"lease.json"
         lease=dict(slot=m.SLOT,by="fixture",out=str(self.root/"output"),runId="fixture-run",generation="fixture-gen",
-                   dispatch="bound",remote_cleanup_required="1",pid=os.getpid(),host=os.uname().nodename)
-        m.atomic(hold,lease); m.atomic(pending,dict(lease=lease))
+                   project="owner-project",task="owner-task",dispatch="bound",remote_cleanup_required="1",pid=os.getpid(),host=os.uname().nodename)
+        m.atomic(hold,lease); m.atomic(pending,dict(lease=lease,at=self.now-60))
         self.assertEqual(m.pending_reconciles(self.root),[])
         with patch.object(m,"local_alive",return_value=False):
             m.atomic(pending,dict(lease={**lease,"generation":"older"}))
             self.assertEqual(m.pending_reconciles(self.root),[])
-            m.atomic(pending,dict(lease=lease))
+            self.assertEqual(m.pending_status(self.root,self.now),[dict(slot=m.SLOT,state="unverified")])
+            m.atomic(pending,dict(lease=lease,at=self.now-60,reason="retry fixture"))
+            rows=m.status(self.root,self.now)["pendingReservations"]
+            self.assertEqual(rows,[dict(slot=m.SLOT,state="stale-cleanup",at=m.iso_timestamp(self.now-60),ageSeconds=60,reason="retry fixture",
+                                      project="owner-project",task="owner-task",by="fixture",runId="fixture-run")])
             with patch.object(monitor,"observation",return_value=dict(link="UP")),\
                  patch.object(subprocess,"run",side_effect=[subprocess.CalledProcessError(1,"fixture"),None]) as run:
                 self.assertNotIn("reconciliation", monitor.once(self.root,link_only=True))
@@ -94,6 +98,17 @@ class Mini2Tests(unittest.TestCase):
                 action,candidate=run.call_args.args[0][-2:]
                 self.assertEqual(action,"auto-reconcile")
                 self.assertEqual(json.loads(candidate),{k:lease[k] for k in ("out","by","slot","runId","generation")})
+
+    def test_monitor_discovers_dead_dispatched_hold_even_without_pending_marker(self):
+        hold=self.root/"locks"/(m.SLOT+".d")/"lease.json"
+        lease=dict(slot=m.SLOT,by="fixture",out=str(self.root/"output"),runId="fixture-run",generation="fixture-gen",
+                   dispatch="bound",remote_cleanup_required="1",pid=os.getpid(),host=os.uname().nodename,weights=[1,2,8])
+        m.atomic(hold,lease)
+        with patch.object(m,"local_alive",return_value=False):
+            self.assertEqual([item["runId"] for item in m.pending_reconciles(self.root)],[lease["runId"]])
+        self.assertFalse(hold.exists())
+        self.assertEqual(m.reservation_leases(self.root),[lease])
+        self.assertEqual(m.read(self.root/"mini2-pending"/m.SLOT/"pending.json")["reason"],"dead-holder-remote-unconfirmed")
 
     def test_extra_probes_cannot_shorten_five_minute_failure_window(self):
         for offset in (0,1,30,299):

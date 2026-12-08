@@ -242,17 +242,40 @@ class RemoteTests(unittest.TestCase):
             m.atomic(run/"receipt.json",dict(cleanupReady=True))
             m.atomic(run/"baseline.json",dict(boot="fixture"))
             m.atomic(run/"tracked.json",[])
-            m.atomic(run/"intent.json",dict(uploads={}))
+            m.atomic(run/"intent.json",dict(runId=run.name,uploads={}))
             def opened(args,**_):
                 path=Path(args[args.index("+D")+1])
                 return subprocess.CompletedProcess(args,0 if path.name=="ModuleCache" else 1,"p42\n" if path.name=="ModuleCache" else "","")
             with patch.object(m,"command",return_value="fixture"),patch.object(subprocess,"run",side_effect=opened):
                 with self.assertRaisesRegex(RuntimeError,"open-file"): m.clean(dict(runId=run.name,artifactsVerified=True))
             self.assertTrue((run/"work").exists())
-            with m.execution_guard(run,True),patch.object(m,"command",return_value="fixture"),patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")) as lsof,contextlib.redirect_stdout(io.StringIO()):
+            with m.execution_guard(run,True),self.assertRaises(BlockingIOError):
+                m.clean(dict(runId=run.name,artifactsVerified=True))
+            with patch.object(m,"command",return_value="fixture"),patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")) as lsof,contextlib.redirect_stdout(io.StringIO()):
                 m.clean(dict(runId=run.name,artifactsVerified=True))
             self.assertEqual(len(lsof.call_args_list),len(m.SCRATCH))
             self.assertFalse(any((run/name).exists() for name in m.SCRATCH))
+
+    def test_protected_reused_pid_needs_readable_different_birth_second(self):
+        row={"pid":42,"start":[1,500]}
+        with patch.object(m,"stable_identity",side_effect=PermissionError),patch.object(subprocess,"run") as ps:
+            ps.return_value=subprocess.CompletedProcess([],0,"Thu Jan  1 00:00:02 1970\n","")
+            self.assertFalse(m.recorded_process_present(row))
+            for status,text in ((0,"Thu Jan  1 00:00:01 1970"),(0,"unreadable"),(1,"")):
+                ps.return_value=subprocess.CompletedProcess([],status,text,"")
+                with self.assertRaises(PermissionError): m.recorded_process_present(row)
+
+    def test_inspect_missing_is_read_only_and_rejects_foreign_slot(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            run_id=str(uuid.uuid4())
+            self.assertEqual(m.inspect_run(run_id,"mini2-exec-1",probe=False),dict(runId=run_id,state="missing"))
+            self.assertFalse(m.ROOT.exists())
+            run=m.location(run_id); run.mkdir(); (run/"work").mkdir()
+            m.atomic(run/"intent.json",dict(runId=run_id,slot="mini2-exec-1",uploads={}))
+            with self.assertRaisesRegex(RuntimeError,"identity mismatch"):
+                m.inspect_run(run_id,"mini2-exec-2",probe=False)
+            self.assertEqual(m.inspect_run(run_id,"mini2-exec-1",probe=False)["scratch"],["work"])
+            self.assertFalse((run/"execution.lock").exists())
 
     def test_finish_retries_open_files_and_reconciles_once_after_exhaustion(self):
         for busy_count, expected_clean in ((1, True), (4, True), (5, False)):

@@ -18,7 +18,7 @@ Clean completion removes the run's source workspace, uploaded bundle and cache w
 
 After the build exits, the runner signals individually attributed descendants and rechecks each recorded process identity before sending TERM or escalating to KILL. Only observed owned survivors extend the post-exit check, up to 60 seconds total. Once requested artifacts are verified, cleanup retries open-file checks with bounded backoff and runs reconciliation inline if cleanup remains unproved. The summary records each check and any holder PIDs and process names. A verified successful build returns 0 once cleanup is proved and the lease is returned. A persistent holder retains the run for later reconciliation.
 
-On healthy monitor ticks, a stale bound lease with run-output evidence is retried only for recorded survivors. All must be absent on the original boot, checked before taking the execution lock and rechecked under it. Observed PID reuse blocks subsequent automatic attempts, and unresolved ownership of a newer same-user process leaves the run for manual reconciliation. The controller verifies retained local artifacts in place, returns only the matching lease, and marks the summary `autoReconciled`; a later manual `reconcile` is a no-op. Older leases without an output binding or baseline capture time still require manual reconciliation.
+If SSH loses the execute reply (exit 255), the runner checks for the remote terminal receipt without replaying the build. On healthy monitor ticks, dead local holders are moved out of active holds and retried even when no new build is queued. Their reservations still count until the exact UUID and lease generation have a clean receipt. The monitor can confirm an existing clean receipt, clean a verifiably never-launched run, or recover a terminal run's build log and exact requested artifacts before guarded cleanup. It does not guess missing successful-run artifact lists or infer cleanup from a missing run directory. For recorded survivors, the original-boot, two-pass process checks still apply; observed PID reuse or unresolved ownership leaves them for manual reconciliation. `res status` shows each stale cleanup reservation's age, owner and run ID; it does not contact mini2.
 
 ## Alarm and power recovery
 
@@ -47,7 +47,12 @@ node scripts/mini2-run.mjs --repo /absolute/source-snapshot --allowlist /absolut
   --need cmake-native --disk-gib 8 --timeout 20 --artifact build/result \
   -- cmake --build build --parallel 4
 
-# Retry cleanup for this exact holder and retained run only.
+# Recover the exact dead holder shown in status, using its stored artifact request.
+node scripts/mini2-run.mjs recover-pending "$slot" "$holder"
+# For older successful runs with no recorded request, add --no-artifacts only
+# after independently verifying that the original invocation requested none.
+
+# Retained legacy output directory/manual process reconciliation.
 node scripts/mini2-run.mjs reconcile --out /absolute/run-evidence --by unique-wrapper
 
 # After an interrupted controller, preserve the build log and artifacts, inspect the

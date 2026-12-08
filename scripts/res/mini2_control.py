@@ -313,9 +313,13 @@ def reap_dead(root):
         else:
             pending = root/"mini2-pending"/hold.name[:-2]
             pending.mkdir(parents=True,exist_ok=True)
-            atomic(pending/"pending.json",dict(lease=lease,reason="dead-holder-remote-unconfirmed",at=time.time()))
-            # Retain identity for receipt-matched reconciliation and prevent ID
-            # reuse; remove its active reservation by moving it out of locks.
+            try: marker=read(pending/"pending.json")
+            except (ValueError,OSError): continue
+            if (pending/"hold").exists() or (marker is not None and marker.get("lease") != lease): continue
+            if marker is None:
+                atomic(pending/"pending.json",dict(lease=lease,reason="dead-holder-remote-unconfirmed",at=time.time()))
+            # Move it out of active holds, but charge its reservation and prevent
+            # ID reuse until a receipt confirms remote cleanup.
             os.replace(hold,pending/"hold")
 
 
@@ -327,24 +331,47 @@ def stored_lease(root,resource):
     return read(root/"locks"/(resource+".d")/"lease.json",None) or read(root/"mini2-pending"/resource/"hold"/"lease.json",{})
 
 
+def pending_candidate(root, slot):
+    if not LEASE_ID.fullmatch(slot or ""): raise ValueError("invalid pending mini2 slot")
+    pending=read(root/"mini2-pending"/slot/"pending.json",{})
+    lease=stored_lease(root,slot)
+    if (pending.get("lease") != lease or lease.get("slot") != slot or lease.get("dispatch") != "bound"
+            or lease.get("remote_cleanup_required") != "1"
+            or any(not isinstance(lease.get(k),str) or not lease[k] for k in ("out","by","runId","generation"))
+            or not Path(lease["out"]).is_absolute() or local_alive(lease)):
+        raise ValueError("no matching dead dispatched mini2 holder")
+    return {k:lease[k] for k in ("out","by","slot","runId","generation")}
+
+
 def pending_reconciles(root):
     """Only a dead local holder with a matching dispatched lease can be retried."""
     with guard(root):
         if config(root)["maintenance"]: return []
+        reap_dead(root)
         candidates=[]
         for file in sorted((root/"mini2-pending").glob("*/pending.json")):
-            slot=file.parent.name
-            if not LEASE_ID.fullmatch(slot): continue
-            try:
-                pending=read(file,{})
-                lease=stored_lease(root,slot)
-                if (pending.get("lease") != lease or lease.get("slot") != slot or lease.get("dispatch") != "bound"
-                        or lease.get("remote_cleanup_required") != "1" or not isinstance(lease.get("out"),str)
-                        or not Path(lease["out"]).is_absolute() or local_alive(lease)):
-                    continue
-                candidates.append({k:lease[k] for k in ("out","by","slot","runId","generation")})
+            try: candidates.append(pending_candidate(root,file.parent.name))
             except (KeyError, ValueError, OSError): continue
         return candidates
+
+
+def pending_status(root, now):
+    rows=[]
+    for file in sorted((root/"mini2-pending").glob("*/pending.json")):
+        slot=file.parent.name
+        if not LEASE_ID.fullmatch(slot): continue
+        row=dict(slot=slot, state="unverified")
+        try:
+            marker=read(file,{})
+            lease=stored_lease(root,slot)
+            if marker.get("lease") != lease or not lease: raise ValueError("mismatched lease")
+            elapsed=age(marker,now)
+            row.update(state="holder-not-proven-dead" if local_alive(lease) else "stale-cleanup",
+                       at=iso_timestamp(marker.get("at")), ageSeconds=int(elapsed) if elapsed is not None else None,
+                       reason=marker.get("reason"), **{k:lease.get(k) for k in ("project","task","by","runId")})
+        except (ValueError, OSError): pass
+        rows.append(row)
+    return rows
 
 
 def resolve(root, resource):
@@ -444,11 +471,12 @@ def status(root, now=None):
                 at = datetime.datetime.strptime(fields[0], "%Y-%m-%d %H:%M").timestamp()
                 takes += now-86400 <= at <= now
     except FileNotFoundError: pass
+    reservations=pending_status(root,now)
     return dict(host=HOST, slot=SLOT, pool="mini2", enabled=cfg["enabled"],
                 maintenance=cfg["maintenance"] or link.get("maintenance", True),
                 link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, 300) else "UNKNOWN",
                 lastSuccess=link.get("lastSuccess") if iso_timestamp(link.get("lastSuccess")) is not None else None, reason="held" if reason == "open" and held and not dynamic else reason,
-                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(list((root/"mini2-pending").glob("*/pending.json"))),
+                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), pendingReservations=reservations,
                 capacity=capacity(root,cfg,metrics,dynamic), takes24h=takes, metricsAge=age(metrics,now),
                 factsAge=age(facts,now), caps=facts.get("caps", []),
                 alert=link.get("alert", "UNCONFIGURED"))
@@ -665,7 +693,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, lambda n, _: sys.exit(128+n))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "stage", "configure", "cancel-unbound", "take", "wait", "wait-pool", "return", "retain-remote", "release-dead", "holder", "bind", "slot-host", "pool-capacity", "devbox-registry"))
+    parser.add_argument("action", choices=("status", "stage", "configure", "cancel-unbound", "take", "wait", "wait-pool", "return", "retain-remote", "release-dead", "holder", "bind", "slot-host", "pool-capacity", "devbox-registry", "pending-candidate", "return-pending"))
     parser.add_argument("resource", nargs="?")
     for arg in ("by", "project", "task", "profile", "need", "qualification", "receipt", "note", "run-id", "generation"):
         parser.add_argument("--"+arg, default="")
@@ -699,7 +727,16 @@ def main():
                                 math.floor(available-detail["memoryFloorGiB"]),
                                 math.floor((detail["freeGiB"]-detail["diskFloorGiB"]-remaining[2])/8)))
             value={HOST:dict(claims=count,gate="headroom" if value["reason"]=="open" else value["reason"],**value)}
-        print(json.dumps(json_safe(value),allow_nan=False) if args.json or args.action=="pool-capacity" else "mini2 "+" ".join(k+"="+str(v) for k,v in value.items()))
+        if args.json or args.action=="pool-capacity":
+            print(json.dumps(json_safe(value),allow_nan=False))
+        else:
+            rows=value.pop("pendingReservations")
+            print("mini2 "+" ".join(k+"="+str(v) for k,v in value.items()))
+            for row in rows:
+                print("  mini2 reservation "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
+    elif args.action == "pending-candidate":
+        with guard(root):
+            print(json.dumps(pending_candidate(root,args.resource)))
     elif args.action in ("stage", "configure"):
         with guard(root):
             cfg=config(root)
@@ -771,6 +808,8 @@ def main():
             lease=read(hold/"lease.json", {})
             if not lease: raise ValueError("mini2 hold missing")
             if lease.get("by") != args.by: raise ValueError("mini2 hold belongs to another wrapper")
+            if args.action == "return-pending":
+                pending_candidate(root,args.resource)
             if args.action == "release-dead":
                 if lease.get("host") != os.uname().nodename or not args.pid or args.pid <= 1 or args.pid != lease.get("pid"):
                     raise ValueError("exact local holder PID required")
