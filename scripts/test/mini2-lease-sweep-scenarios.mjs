@@ -93,6 +93,37 @@ try {
   await assert.rejects(cancelAndCollect(async()=>JSON.stringify({runId:randomUUID(),requested:true}),runId,candidate.slot),/cancel identity mismatch/);
   await assert.rejects(cancelAndCollect(async op=>op==='request_cancel'?JSON.stringify({runId,requested:true}):Promise.reject(Error('no terminal')),
     runId,candidate.slot,{timeoutMs:0,pollMs:1}),/cancel terminal evidence unavailable/);
+  for (const requestedArtifacts of [[],['result.zip']]) {
+    const claimed=claimOutputDirectory(path.join(root,'abort-'+requestedArtifacts.length));
+    const aborted={out:claimed.directory,runId:claimed.runId,slot:'mini2-exec-1',generation:randomUUID(),by:'fixture'};
+    fs.writeFileSync(path.join(aborted.out,'intent.json'),JSON.stringify({runId:aborted.runId,lease:aborted,requestedArtifacts}));
+    const abortedReceipt={runId:aborted.runId,clean:true,abortedWithoutTerminal:true,terminalExit:null};
+    const abortCalls=[],abortReturns=[];
+    let recovered=false;
+    const abortRemote=async(op,data,options)=>{
+      abortCalls.push(op);
+      if(op==='inspect') return JSON.stringify([{runId:aborted.runId,state:recovered?'clean':'launched',
+        receipt:recovered?abortedReceipt:null,sameBoot:true,scratch:recovered?[]:['work'],
+        recorded:{leader:{alive:false},supervisor:{alive:false}},openFiles:{status:'clear'}}]);
+      if(op==='fetch') {fs.writeFileSync(options.outputFile,'retained fixture diagnostic\n');return {};}
+      assert.equal(op,'recover_aborted');
+      assert.deepEqual(data,{runId:aborted.runId,slot:aborted.slot,artifactRequestEmpty:true});
+      recovered=true;return JSON.stringify(abortedReceipt);
+    };
+    const abortControl=async(exe,args)=>{abortReturns.push(args);return {code:0,stdout:'',stderr:''};};
+    const recover=()=>reconcileRun(aborted.out,'fixture',{candidate:aborted,runRemote:abortRemote,runControl:abortControl});
+    if(requestedArtifacts.length) {
+      await assert.rejects(recover(),{recoveryReason:'artifact-request-unknown'});
+      assert.deepEqual(abortCalls,['inspect']);assert.equal(abortReturns.length,0);
+    } else {
+      assert.equal(await recover(),0);
+      assert.deepEqual(abortCalls,['inspect','fetch','recover_aborted','inspect']);
+      assert.equal(abortReturns.length,1);
+      assert.ok(abortReturns[0].includes('return-pending'));
+      const result=JSON.parse(fs.readFileSync(path.join(aborted.out,'summary.json'),'utf8'));
+      assert.equal(result.abortedWithoutTerminal,true);assert.equal(result.terminalExit,null);
+    }
+  }
   console.log('PASS Mini2 sweep retries, project owner routing, daily deduplication, delivery retry, and admitted suite parallelism');
 } finally {
   for(const [name,value] of Object.entries(saved)) {if(value===undefined) delete process.env[name]; else process.env[name]=value;}

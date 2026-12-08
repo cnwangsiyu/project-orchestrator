@@ -1367,6 +1367,66 @@ def inspect_run(run_id, expected, *, probe=True):
     return dict(result, boot=boot, sameBoot=process.get("boot")==boot if process else None, recorded=current, openFiles=probe)
 
 
+def aborted_run_absence(run, run_id):
+    baseline = reconciliation_baseline(run)
+    captured = baseline.get("capturedAtUsec")
+    process = run_file(run, "process.json")
+    if type(captured) is not int or captured <= 0 or process.get("boot") != baseline["boot"]:
+        raise RuntimeError("aborted run baseline missing; retained")
+    records = [process.get(role) for role in ("leader", "supervisor")]
+    if any(not isinstance(row, dict) or type(row.get("pid")) is not int or row["pid"] <= 1 for row in records):
+        raise RuntimeError("aborted process record missing; retained")
+    if (run/"tracked.json").exists():
+        tracked = run_file(run, "tracked.json")
+        if not isinstance(tracked, list): raise RuntimeError("invalid aborted tracking evidence")
+        records += tracked
+    for row in records:
+        if stable_identity(row["pid"]) is not None:
+            raise RuntimeError("aborted PID still present or reused; retained")
+    current = processes()
+    ownership = {version: False for row in baseline["processes"].values()
+                 for version in (row["version"], row["originalParentVersion"])}
+    for row in records: ownership[row["version"]] = True
+    ancestors = set()
+    pid = os.getpid()
+    while pid in current and pid not in ancestors:
+        ancestors.add(pid)
+        ownership[current[pid]["version"]] = False
+        pid = current[pid]["ppid"]
+    remaining = attributed(current, ownership)
+    if any(pid not in ancestors for pid in remaining):
+        raise RuntimeError("aborted descendants still present; retained")
+    if any(pid not in ancestors and row["uid"] == os.getuid() and row["version"] not in ownership
+           and row["start"][0]*1000000 + row["start"][1] > captured for pid, row in current.items()):
+        raise RuntimeError("aborted process ancestry unresolved; retained")
+    return baseline
+
+
+def recover_aborted(data):
+    run = location(data["runId"], create=False)
+    intent = run_file(run, "intent.json")
+    if intent.get("runId") != data["runId"] or intent.get("slot") != data.get("slot") or data.get("artifactRequestEmpty") is not True:
+        raise RuntimeError("aborted recovery requires exact empty artifact request")
+    if (run/"receipt.json").exists() or not (run/"launched").exists():
+        raise RuntimeError("aborted recovery requires a launched run without a terminal receipt")
+    aborted_run_absence(run, data["runId"])
+    with execution_guard(run, intent.get("dynamic", False)):
+        done = run_file(run, "clean.json", optional=True)
+        if done is not None:
+            if done.get("runId") != data["runId"] or done.get("abortedWithoutTerminal") is not True:
+                raise RuntimeError("aborted cleanup receipt mismatch")
+            print(json.dumps(done)); return
+        baseline = aborted_run_absence(run, data["runId"])
+        uploads = owned_uploads(intent)
+        prove_no_open_files(run, None, False, uploads=uploads)
+        for name in SCRATCH: remove_owned_scratch(run, name)
+        for name in uploads: (run/name).unlink(missing_ok=True)
+        receipt = dict(runId=data["runId"], clean=True, at=time.time(), boot=baseline["boot"],
+                       abortedWithoutTerminal=True, terminalExit=None)
+        atomic(run/"clean.json", receipt)
+        print(json.dumps(receipt))
+
+
 def inspect(data):
     print(json.dumps([inspect_run(item["runId"],item["slot"],probe=data.get("probe",True)) for item in data["runs"]]))
 
@@ -1379,6 +1439,6 @@ if __name__ == "__main__":
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel"):
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel", "recover_aborted"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

@@ -516,7 +516,13 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
   catch (error) {
     let receipt;
     try { receipt=JSON.parse(await runRemote('clean',{runId:intent.runId,artifactsVerified:false,neverLaunchedOnly:true})); }
-    catch { throw error; }
+    catch {
+      const [state]=JSON.parse(await runRemote('inspect',{runs:[{runId:intent.runId,slot}],probe:false}));
+      if (state?.state !== 'launched') throw error;
+      const exact=await readPendingCandidate(slot);
+      if (exact.runId!==intent.runId || exact.generation!==intent.lease.generation || exact.by!==by) throw Error('aborted lease identity mismatch');
+      return recoverPendingRun({out,scope,slot,by,intent,summary,manual:true,noArtifacts:false,runRemote,runControl});
+    }
     if (receipt.runId!==intent.runId || receipt.clean!==true || receipt.neverLaunched!==true) throw error;
     return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
   }
@@ -600,6 +606,24 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
     const receipt=await request('clean',{runId,slot,artifactsVerified:false,neverLaunchedOnly:true});
     if (receipt?.neverLaunched !== true) throw Error('unconfirmed pre-launch cleanup');
     return resume(receipt);
+  }
+  if (remoteState.state === 'launched') {
+    if (!Array.isArray(intent.requestedArtifacts) || intent.requestedArtifacts.length ||
+        (summary.artifacts !== undefined && (!Array.isArray(summary.artifacts) || summary.artifacts.length))) {
+      throw recoveryError('artifact-request-unknown','aborted recovery cannot waive requested or unknown artifacts');
+    }
+    const log=path.join(out,'aborted-build.log');
+    try { await runRemote('fetch',{runId,file:'build.log'},{outputFile:log,outputScope:scope,maskScope:scope}); }
+    finally { if (fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
+    const receipt=await request('recover_aborted',{runId,slot,artifactRequestEmpty:true});
+    const [after]=await request('inspect',{runs:[{runId,slot}]});
+    if (after?.state!=='clean' || after.sameBoot!==true || after.scratch?.length!==0 ||
+        after.openFiles?.status!=='clear' || !isDeepStrictEqual(after.receipt,receipt) ||
+        !['leader','supervisor'].every(role=>after.recorded?.[role]?.alive===false) ||
+        receipt.abortedWithoutTerminal!==true || receipt.terminalExit!==null) {
+      throw Error('aborted cleanup readback failed');
+    }
+    return resume(receipt,{...summary,abortedWithoutTerminal:true,terminalExit:null,artifacts:[]});
   }
   if (remoteState.state === 'missing') {
     // A prior successful cleanup may have lost its local return reply before

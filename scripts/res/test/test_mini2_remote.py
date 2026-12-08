@@ -36,6 +36,39 @@ class RemoteTests(unittest.TestCase):
             marker.symlink_to(outside)
             with self.assertRaises(OSError): m.request_cancel(data)
             self.assertEqual(outside.read_text(),"fixture")
+    def test_aborted_recovery_without_terminal_requires_complete_absence(self):
+        for state in ("gone", "live", "reused", "unknown", "reboot", "open", "artifact"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp, patch.object(m,"ROOT",Path(temp)/"runner"):
+                run_id=str(uuid.uuid4())
+                run=m.location(run_id); run.mkdir(parents=True)
+                (run/"work").mkdir(); (run/"work"/"output").write_text("fixture")
+                (run/"launched").touch(); (run/"build.log").write_text("retained diagnostic\n")
+                row=dict(pid=42,ppid=1,pgid=42,uid=os.getuid(),start=[10,0],version=42,originalParentVersion=1)
+                supervisor={**row,"pid":43,"pgid":43,"version":43}
+                m.atomic(run/"intent.json",dict(runId=run_id,slot="mini2-exec-1",dynamic=True,uploads={}))
+                m.atomic(run/"baseline.json",dict(boot="fixture",capturedAtUsec=10000000,processes={}))
+                m.atomic(run/"process.json",dict(boot="fixture",leader=row,supervisor=supervisor))
+                data=dict(runId=run_id,slot="mini2-exec-1",artifactRequestEmpty=state!="artifact")
+                identity={**row,"version":99 if state=="reused" else 42} if state in ("live","reused") else None
+                current={99:{**row,"pid":99,"version":99,"start":[20,0],"originalParentVersion":98}} if state=="unknown" else {}
+                with patch.object(m,"command",return_value="changed" if state=="reboot" else "fixture"),\
+                     patch.object(m,"stable_identity",return_value=identity),patch.object(m,"processes",return_value=current),\
+                     patch.object(m,"prove_no_open_files",side_effect=RuntimeError("open") if state=="open" else None),\
+                     patch.object(m.os,"kill") as kill,contextlib.redirect_stdout(io.StringIO()) as output:
+                    if state=="gone":
+                        m.recover_aborted(data)
+                        receipt=json.loads(output.getvalue())
+                        self.assertTrue(receipt["clean"])
+                        self.assertTrue(receipt["abortedWithoutTerminal"])
+                        self.assertIsNone(receipt["terminalExit"])
+                        self.assertFalse((run/"work").exists())
+                        self.assertTrue((run/"build.log").exists())
+                        self.assertFalse((run/"receipt.json").exists(),"unknown exit is never fabricated")
+                    else:
+                        with self.assertRaises(RuntimeError): m.recover_aborted(data)
+                        self.assertTrue((run/"work").exists())
+                        self.assertFalse((run/"clean.json").exists())
+                    kill.assert_not_called()
 
     def test_read_only_scratch_cleanup_on_prelaunch_normal_and_reconcile_paths(self):
         for launched, reconciled in ((False, False), (True, False), (True, True)):
