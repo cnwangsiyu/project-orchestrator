@@ -222,11 +222,20 @@ else if (tool === 'xcrun') {
       json({ result: { passcodeRequired: false, unlockedSinceBoot: true } });
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
+      const full = args.includes('--include-all-apps');
+      if (full && s.coreAllAppsError) error('CoreDevice full app inventory unavailable');
+      const extra = full ? s.coreAllApps ?? [] : [];
+      if (full && s.coreAllAppsAfterRead) {
+        s.coreAllApps = s.coreAllAppsAfterRead;
+        delete s.coreAllAppsAfterRead;
+        save();
+      }
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
       json({ result: { apps: [
         ...(!s.coreMissing ? [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] : []),
         ...(s.wdaTap ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
           url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' }] : []),
+        ...extra,
       ] } });
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: [

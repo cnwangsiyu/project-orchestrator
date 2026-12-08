@@ -93,6 +93,22 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   update({ iosPID: 200 });
   assert.equal(rows().length, 0);
 
+  for (const build of [
+    { productBundleIdentifier: 'org.example.other.wda' },
+    { bundleId: runner, productBundleIdentifier: 'org.example.other.wda' },
+    {},
+  ]) {
+    const before = rows().length;
+    update({ wdaStatusBuild: build });
+    notTapped('WDA_UNAVAILABLE', ...args);
+    assert.deepEqual(rows().slice(before).map(row => row.args), [['GET', '/status']]);
+  }
+  const beforeForward = rows().length;
+  update({ wdaStatusBuild: undefined, wdaSeparateListener: true });
+  assert.match(notTapped('WDA_UNAVAILABLE', ...args).stderr, /listener is not the owned iproxy process/);
+  assert.equal(rows().length, beforeForward);
+  update({ wdaSeparateListener: false });
+
   for (const [state, kind] of [
     [{ wdaDefault: 'auto', wdaDefaultAlert: 'accept' }, 'IOS_TAP_UNAVAILABLE'],
     [{ wdaAutoSelector: 'any' }, 'IOS_TAP_UNAVAILABLE'],
@@ -129,10 +145,12 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   update({ wdaAlert: null, wdaAlertAt: null, wdaSwitchAt: null });
 
   const start = rows().length;
+  update({ wdaStatusBuild: { bundleId: runner } });
   const result = pass('tap', id, ...args);
   assert.equal(result.tapped, true);
   assert.equal(result.bundle, bundle);
   const requests = rows().slice(start);
+  assert.deepEqual(requests[0].args, ['GET', '/status']);
   const samples = requests.filter(row => row.args[1] === '/element/approved-root/elements');
   assert.equal(samples.length, 2);
   assert.ok(samples[1].at - samples[0].at >= 300);

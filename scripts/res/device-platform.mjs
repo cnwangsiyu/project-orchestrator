@@ -832,6 +832,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
       });
   }
 
+  async function hasUniqueIOSDisplayName(bundle, name) {
+    if (!ios || legacy) return false;
+    const { apps } = await coreInfo('apps', ['--include-all-apps']);
+    if (!Array.isArray(apps) || !apps.every(row => typeof row?.bundleIdentifier === 'string' && row.bundleIdentifier.trim()
+        && typeof row.name === 'string' && row.name.trim())) return false;
+    const matches = apps.filter(row => row.name.normalize().trim() === name.normalize().trim());
+    return matches.length === 1 && matches[0].bundleIdentifier === bundle && matches[0].name === name
+      && apps.filter(row => row.bundleIdentifier === bundle).length === 1;
+  }
+
   async function iosUrlSchemes(bundle) {
     const output = requireResult(await pmd(['apps', 'query', bundle], { retry: true }), 'iOS URL scheme inventory');
     const app = JSON.parse(output)?.[bundle];
@@ -894,7 +904,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
   }
 
   return {
-    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, iosUrlSchemes, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
       let attempts = 0, observed, previousActivity, lastCompleteFocus;

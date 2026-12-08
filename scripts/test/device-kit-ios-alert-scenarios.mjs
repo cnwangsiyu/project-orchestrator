@@ -53,6 +53,23 @@ for (const [scene, full] of [[cases[2][1], 'Allow Full Access'], [cases[2][2], '
   samples.push([scene.title, [full, ...scene.buttons], appName, true, false, ['photos', scene.buttons[0]]]);
   samples.push([scene.title, [full, ...scene.buttons], appName, ['photos', 'photos-full-access'], false, ['photos', full]]);
 }
+for (const [scene, plain, limit, limitEllipsis] of [
+  [cases[2][1], 'Allow', 'Limit Access', 'Select Photos\u2026'],
+  [cases[2][2], '\u5141\u8bb8', '\u9650\u5236\u8bbf\u95ee', '\u9009\u62e9\u7167\u7247\u2026'],
+]) {
+  const twoButtons = [plain, scene.buttons[1]];
+  for (const grant of [true, ['photos']]) {
+    samples.push([scene.title, twoButtons, appName, grant, false, ['photos', null]]);
+    for (const limited of [limit, limitEllipsis]) {
+      samples.push([scene.title, [limited, ...twoButtons], appName, grant, false, ['photos', limited]]);
+    }
+  }
+  samples.push([scene.title, twoButtons, appName, ['photos', 'photos-full-access'], false, ['photos', plain]]);
+}
+const [, openIn] = cases.find(([kind]) => kind === 'open-in');
+const [, paste] = cases.find(([kind]) => kind === 'paste');
+samples.push([openIn.title, openIn.buttons, appName, true, false, ['open-in', null]]);
+samples.push([paste.title, paste.buttons, appName, true, false, ['paste', 'Allow Paste']]);
 samples.push([camera.title, ['Allow', 'Allow', "Don't Allow"], appName, true, false, ['camera', null]]);
 samples.push([camera.title, camera.buttons, appName, true, true, ['camera', "Don't Allow"]]);
 samples.push([camera.title, camera.buttons, appName, true, false, ['Enter Device Passcode'], ['passcode', null]]);
@@ -84,6 +101,8 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   addCard(card, { ...scope, deviceTestAlerts: true });
   addCard('C-no-alert-grant', scope);
   addCard('C-explicit-alerts', { ...scope, deviceTestAlerts: ['contacts'] });
+  addCard('C-open-in', { ...scope, deviceTestAlerts: ['open-in'] });
+  addCard('C-full-photos', { ...scope, deviceTestAlerts: ['photos', 'photos-full-access'] });
   pass('install', id, ...app, '--artifact', packageDir, '--sha256', appPin);
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   registry.devices[id][runner] = { project, task, name: 'Fixture WDA', version: '1.0/1', at: Math.floor(Date.now() / 1000) };
@@ -95,6 +114,11 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...base, ...approval('C-no-alert-grant'), '--accept').alertKind, 'camera');
   assert.equal(evidence('ALERT_PRESENT', 'tap', id, ...tap).alertKind, 'camera');
   assert.equal(evidence('ALERT_PRESENT', 'tap', id, ...base, ...approval('C-no-alert-grant'), '--element-id', 'fixture.record', '--auto-alerts').alertKind, 'camera');
+  update({ wdaSystemAlerts: [{ ...camera, activeApps: [{ bundleId: 'com.apple.springboard', pid: 150 }] }] });
+  assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').reason, 'approved app not frontmost');
+  update({ wdaSystemAlerts: [camera], wdaForegroundPid: 999 });
+  assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').reason, 'approved app not frontmost');
+  update({ wdaForegroundPid: undefined });
   for (const [scene, kind] of [
     [{ ...camera, message: 'Enter Device Passcode' }, 'passcode'],
     [{ ...camera, message: 'Used by "Another App".' }, 'unrecognized'],
@@ -111,7 +135,32 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
     const stopped = blocked('ALERT_PRESENT', 'alert', id, ...args, '--accept');
     assert.doesNotMatch(stopped.stdout + stopped.stderr, /fixture-private/);
   }
+  const photos = en(cases[2][1].title);
+  update({ wdaSystemAlerts: [photos] });
+  assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').alertKind, 'photos');
+  const routing = { ...openIn, message: '' };
+  const explicitOpen = [...base, ...approval('C-open-in'), '--accept'];
+  const other = [{ bundleIdentifier: 'org.example.other.app', name: label }];
+  update({ wdaSystemAlerts: [routing] });
+  const fullInventoryCalls = () => calls().filter(row => row.tool === 'xcrun' && row.args.includes('--include-all-apps'));
+  assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').alertKind, 'open-in');
+  assert.equal(fullInventoryCalls().length, 0);
+  for (const state of [{ coreAllApps: other }, { coreAllAppsError: true }, { coreAllApps: [{ bundleIdentifier: other[0].bundleIdentifier }] },
+    { coreAllAppsAfterRead: other }]) {
+    update(state);
+    const refusal = evidence('ALERT_PRESENT', 'alert', id, ...explicitOpen);
+    assert.equal(refusal.alertKind, 'open-in');
+    assert.match(refusal.reason, /installed-app inventory/);
+    update({ coreAllApps: undefined, coreAllAppsError: undefined, coreAllAppsAfterRead: undefined });
+  }
   assert.equal(clicks().length, 0);
+  const inventoryBefore = fullInventoryCalls().length;
+  assert.equal(pass('alert', id, ...explicitOpen).alerts[0].button, 'Open');
+  assert.equal(fullInventoryCalls().length, inventoryBefore + 2);
+  update({ wdaSystemAlerts: [photos] });
+  assert.equal(pass('alert', id, ...base, ...approval('C-full-photos'), '--accept').alerts[0].button, 'Allow');
+  update({ wdaSystemAlerts: [{ ...paste, message: '' }] });
+  assert.equal(pass('alert', id, ...args, '--accept').alerts[0].button, 'Allow Paste');
   update({ wdaSystemAlerts: [cases[8][1]] });
   assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').alertKind, 'contacts');
   assert.equal(pass('alert', id, ...base, ...approval('C-explicit-alerts'), '--accept').alerts[0].button, 'Allow');
@@ -130,8 +179,16 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
 
   update({ wdaDefaultAlert: 'accept' });
   blocked('IOS_TAP_UNAVAILABLE', 'launch', id, ...args, '--auto-alerts');
+  update({ wdaDefaultAlert: '', wdaStatusBuild: { productBundleIdentifier: 'org.example.other.wda' }, wdaSystemAlerts: [camera] });
+  blocked('WDA_UNAVAILABLE', 'launch', id, ...args, '--auto-alerts');
+  const beforeMismatch = systemClicks().length;
+  blocked('WDA_UNAVAILABLE', 'alert', id, ...args, '--accept');
+  assert.equal(systemClicks().length, beforeMismatch);
+  for (const params of [['--env', 'FIXTURE=1'], ['--arg', 'fixture'], ['--activity', 'FixtureActivity']]) {
+    blocked('PROTECTED_APP', 'launch', id, ...args, '--auto-alerts', ...params);
+  }
   assert.ok(!calls().some(row => row.tool === 'xcrun' && row.args.includes('launch')));
-  update({ wdaDefaultAlert: '' });
+  update({ wdaStatusBuild: undefined });
   update({ wdaSystemAlerts: Array.from({ length: 6 }, () => camera) });
   const before = systemClicks().length;
   const limited = evidence('ALERT_PRESENT', 'launch', id, ...args, '--auto-alerts');

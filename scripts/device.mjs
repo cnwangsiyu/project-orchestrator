@@ -928,13 +928,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     return async (mode, request) => {
       const result = await invoke('python3', ['-B', '-c', alerts + '\n' + source,
-        lease.target, session, JSON.stringify(request), ...profile.wda.viewport.map(String), mode],
+        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
       { timeout: 55_000, operation: mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (result.code !== 0 || result.timedOut) {
         fail(mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
       }
-      try { return JSON.parse(result.stdout); }
+      let view;
+      try { view = JSON.parse(result.stdout); }
       catch { fail('IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
+      if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason);
+      return view;
     };
   }
 
@@ -946,16 +949,26 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const paths = out && Array.from({ length: 5 }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
     const base = { bundle: app.bundle, name: app.name, pid, grant: grant ?? false, dismiss };
+    const verifyOpenIn = async () => {
+      if (!Array.isArray(grant) || !grant.includes('open-in')) return false;
+      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
+      catch (error) {
+        if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+        return false;
+      }
+    };
     const refuse = result => fail('ALERT_PRESENT', 'iOS system alert needs a human', {
       alertKind: result.alertKind ?? result.kind ?? 'unrecognized',
       alertTitle: masked(typeof result.alertTitle === 'string' ? result.alertTitle : '[MASKED]'),
+      ...(result.reason && { reason: result.reason }),
       handled,
     });
     return {
       handled,
       async drain(once = false) {
         for (;;) {
-          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < 5 });
+          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < 5,
+            openInTargetVerified: await verifyOpenIn() });
           if (probe.status === 'CLEAR') return;
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
             && (handled.length >= 5 || handledProofs.has(probe.proof))) refuse(probe);
@@ -977,7 +990,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
           let status = UNKNOWN;
           try {
-            const click = await wda('alert', { ...base, proof: probe.proof });
+            const click = await wda('alert', { ...base, proof: probe.proof,
+              openInTargetVerified: probe.kind === 'open-in' && await verifyOpenIn() });
             if (click.status === 'ALERT_PRESENT') {
               status = 'REFUSED';
               refuse(click);

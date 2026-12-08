@@ -2,6 +2,14 @@ const fs = require('node:fs');
 const http = require('node:http');
 
 module.exports = ({ port, bundle, s }) => {
+  if (s.wdaSeparateListener) {
+    const listener = require('node:child_process').spawn(process.execPath, ['-e', [
+      'process.once("disconnect", () => process.exit(0));',
+      'require("node:net").createServer(socket => socket.destroy()).listen(+process.argv[1], "127.0.0.1");',
+    ].join('\n'), String(port)], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    process.once('SIGTERM', () => listener.kill('SIGTERM'));
+    return;
+  }
   const sessionId = 'FWDA';
   const element = (id) => ({ 'element-6066-11e4-a52e-4f735466cecf': id });
   const fixtureState = process.env.FIXTURE_STATE;
@@ -14,7 +22,7 @@ module.exports = ({ port, bundle, s }) => {
     let data = '';
     for await (const chunk of request) data += chunk;
     const body = data ? JSON.parse(data) : undefined;
-    const route = request.url.startsWith('/session/FWDA') ? request.url.slice('/session/FWDA'.length) : '';
+    const route = request.url.startsWith('/session/FWDA') ? request.url.slice('/session/FWDA'.length) : request.url;
     fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({
       tool: 'wda', args: [request.method, route], body, at: Date.now(),
     }) + '\n');
@@ -23,7 +31,10 @@ module.exports = ({ port, bundle, s }) => {
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
-    if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: 896 };
+    if (route === '/status') {
+      value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
+      return response.end(JSON.stringify({ value, sessionId: null }));
+    } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: 896 };
     else if (route === '/appium/settings') value = {
       defaultActiveApplication: s.wdaDefault ?? bundle,
       autoClickAlertSelector: s.wdaAutoSelector ?? '',
@@ -33,7 +44,7 @@ module.exports = ({ port, bundle, s }) => {
       guard++;
       const foreground = s.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
       value = [{ bundleId: foreground, pid: s.wdaForegroundPid ?? s.iosPID }];
-      if (scene && !scene.appOwned) value = [springboard];
+      if (scene && !scene.appOwned) value = scene.activeApps ?? [springboard, ...value];
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
     } else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {

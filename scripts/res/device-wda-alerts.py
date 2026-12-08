@@ -25,7 +25,7 @@ titles = {
     'paste': (('en', '"{app}" Would Like to Paste'), ('zh', '\u201c{app}\u201d\u60f3\u8981\u7c98\u8d34')),
 }
 
-default_kinds = frozenset(('microphone', 'camera', 'photos', 'tracking', 'open-in', 'paste'))
+default_kinds = frozenset(('microphone', 'camera', 'photos', 'tracking', 'paste'))
 
 never = (
     ('trust-computer', r'trust this computer|\u4fe1\u4efb\u6b64\u7535\u8111'),
@@ -50,7 +50,10 @@ buttons = {
     'deny-paste': {'en': ("Don't Allow Paste", 'Don\u2019t Allow Paste'), 'zh': ('\u4e0d\u5141\u8bb8\u7c98\u8d34',)},
     'no-track': {'en': ('Ask App Not to Track',), 'zh': ('\u8981\u6c42App\u4e0d\u8ddf\u8e2a', '\u8981\u6c42App\u4e0d\u8981\u8ddf\u8e2a')},
     'all-photos': {'en': ('Allow Full Access',), 'zh': ('\u5141\u8bb8\u5b8c\u5168\u8bbf\u95ee',)},
-    'select-photos': {'en': ('Allow', 'Select Photos'), 'zh': ('\u5141\u8bb8', '\u9009\u62e9\u7167\u7247')},
+    'select-photos': {
+        'en': ('Select Photos', 'Select Photos...', 'Select Photos\u2026', 'Limit Access'),
+        'zh': ('\u9009\u62e9\u7167\u7247', '\u9009\u62e9\u7167\u7247...', '\u9009\u62e9\u7167\u7247\u2026', '\u9650\u5236\u8bbf\u95ee'),
+    },
 }
 
 
@@ -88,7 +91,12 @@ def classify_alert(title, labels, app, grant, dismiss, body=()):
         policy = 'deny'
     elif kind == 'photos':
         full = isinstance(grant, list) and 'photos-full-access' in grant
-        policy = 'all-photos' if full and any(b in buttons['all-photos'][locale] for b in labels) else 'select-photos'
+        policy = 'select-photos'
+        if full and any(b in buttons['all-photos'][locale] for b in labels):
+            policy = 'all-photos'
+        elif full and len(labels) == 2 and any(b in buttons['deny'][locale] for b in labels) \
+                and any(b in buttons['allow'][locale] for b in labels):
+            policy = 'allow'
     else:
         policy = 'allow'
     matches = [label for label in labels if label in buttons[policy][locale]]
