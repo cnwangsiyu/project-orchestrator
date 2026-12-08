@@ -37,7 +37,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
     '--reason', 'Fixture owner approved test replacement', '--prepare-replacement', testPin);
   assert.equal(prepared.status, 0, prepared.stderr);
   blocked('TRANSFER_REQUIRED', 'terminate', id, ...named('VideoAgent'), '--replace-approved-by', 'wrong-owner');
-  const stoppedOriginal = pass('terminate', id, ...named('VideoAgent'), '--replace-approved-by', owner);
+  const stoppedOriginal = pass('terminate', id, ...named('VideoAgent'), '--replace-approved-by', owner, ...approval(borrowerCard));
   assert.equal(stoppedOriginal.mode, 'prepared-transfer');
   assert.equal(read().iosPID, 0);
   assert.equal(row().project, owner, 'prepared stop must retain original ownership');

@@ -20,6 +20,7 @@ import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mj
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
+import { lastDeviceAppVersion } from './res/device-app-history.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -27,6 +28,7 @@ const root = path.resolve(process.env.RES_DIR || path.join(os.homedir(), '.claud
 const namePattern = /^[A-Za-z0-9._-]{1,120}$/;
 const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const provenancePattern = /^[a-f0-9]{64}$/;
+const legacyOriginalNote = 'original not recorded (loan predates proof recording)';
 const options = {
   info: [],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
@@ -839,7 +841,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('TRANSFER_REQUIRED', 'loan stop requires the prepared transfer or owner reclaim under its project/task lease');
     }
     if (name !== row.name) fail('ARTIFACT_MISMATCH', 'loan stop must name the currently registered app');
-    if (!prepared) await accountApproval({ ...opts, sha256: reclaim.sha256 }, 'install', true);
+    await accountApproval({ ...opts, sha256: prepared ? loan.sha256 : reclaim.sha256 }, 'install', true);
     const app = await device.installed(bundle, { fresh: true });
     if (!app) fail('APP_MISSING', 'loan stop requires the recorded app to be installed');
     checkLease();
@@ -1853,21 +1855,27 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('TRANSFER_REQUIRED', 'only the recorded original owner can prepare reclaim of an active loan with the borrower release');
       }
       if (!profile.inPlaceOnlyApps?.includes(bundle)) fail('PROTECTED_APP', 'reclaim requires an in-place app slot');
-      const originalVersion = loan.original?.version;
-      if (!/^.+\/\d+$/.test(originalVersion ?? '')) fail('ORIGINAL_UNVERIFIED', 'reclaim needs the recorded original version/build');
-      if (!versionAtLeast(version, originalVersion)) {
+      await accountApproval(opts, 'install', true);
+      const originalNotRecorded = !Object.hasOwn(loan, 'original');
+      const versionFloor = originalNotRecorded
+        ? await lastDeviceAppVersion(root, id, bundle, loan.owner) : loan.original?.version;
+      if (!originalNotRecorded && !/^.+\/\d+$/.test(versionFloor ?? '')) {
+        fail('ORIGINAL_UNVERIFIED', 'reclaim needs the recorded original version/build');
+      }
+      if (versionFloor && !versionAtLeast(version, versionFloor)) {
         fail('SIGNATURE_OR_VERSION', 'owner reclaim build cannot be lower than the recorded original');
       }
-      await accountApproval(opts, 'install', true);
       const reclaim = { project: context.project, task: context.task, borrower: row.project, borrowerTask: row.task,
         name, version, sha256, approvedCard: opts['approved-card'], reason,
+        ...(originalNotRecorded && { originalNote: legacyOriginalNote, originalVersionFloor: versionFloor ?? null }),
         ...(releaseApprovedBy ? { releaseApprovedBy } : { loanWindowEndedAt: new Date(endedAt).toISOString() }),
         preparedAt: new Date().toISOString() };
       checkLease();
       runLocal(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'prepare-reclaim', root,
         id, bundle, JSON.stringify(row), JSON.stringify(reclaim)]);
       logAccountAction('prepare-reclaim', bundle, reclaim.approvedCard,
-        ` owner=${context.project} borrower=${row.project} release=${releaseApprovedBy ?? 'loan-window-ended'} reason=${masked(reason)}`);
+        ` owner=${context.project} borrower=${row.project} release=${releaseApprovedBy ?? 'loan-window-ended'} reason=${masked(reason)}`
+        + (originalNotRecorded ? ` ${legacyOriginalNote}; version-floor=${versionFloor ?? 'none'}` : ''));
       return { device: id, bundle, reclaim };
     },
     'cancel-replacement': async opts => {
@@ -1984,6 +1992,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         receipt.replacement = { previousProject: replacement.row.project, previousName: app.name,
           previousVersion: app.version, project: recipient, task: recipientTask,
           approvedBy: replacement.loan.approvedBy };
+        if (replacement.reclaimFor && !Object.hasOwn(replacement.loan, 'original')) {
+          receipt.replacement.originalNote = legacyOriginalNote;
+          receipt.replacement.originalVersionFloor = replacement.reclaim.originalVersionFloor ?? null;
+        }
       }
       const claim = ['device-app', 'claim', '--device', id, '--bundle', actual.bundle, '--project', recipient,
         '--name', actual.name, '--version', actual.version, '--task', recipientTask, '--by', context.by];

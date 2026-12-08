@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeUrlScheme } from './device-url.mjs';
 import { matchesInstallProof } from './device-install-proof.mjs';
+import { logDeviceAppVersion } from './device-app-history.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
@@ -198,6 +199,10 @@ if (action === 'check') {
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };
     writeState(state);
+    if (!prepareHash) {
+      try { logDeviceAppVersion(root, device, id, caller, version); }
+      catch { console.error('res: app claim saved, but version history could not be recorded'); }
+    }
   });
   if (conflict) {
     console.error(`OWNED-BY-OTHER ${conflict.project} (${conflict.name} ${conflict.version})`);

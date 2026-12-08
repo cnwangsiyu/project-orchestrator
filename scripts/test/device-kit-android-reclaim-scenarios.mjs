@@ -24,7 +24,21 @@ withDeviceFixture(({ res, dir, env, context, project, lease, register, update, r
     '--reason', 'Fixture Android owner approved test loan', '--prepare-replacement', testPin);
   assert.equal(prepare.status, 0, prepare.stderr);
   update({ androidService: 444 });
-  assert.equal(pass('terminate', id, ...named('TikTok'), '--replace-approved-by', owner).mode, 'prepared-transfer');
+  const stop = [...named('TikTok'), '--replace-approved-by', owner];
+  const scoped = { ...androidScopes, testArtifactSha256: testPin };
+  appendCards(card('C-other-project', 'asked', owner, scoped), card('C-other-project', 'answered', owner));
+  addCard('C-no-pin', androidScopes);
+  addCard('C-wrong-pin', { ...scoped, testArtifactSha256: sha256('other artifact') });
+  addCard('C-wrong-device', { ...scoped, devices: ['iphone11'] });
+  addCard('C-wrong-package', { ...scoped, deviceTestPackage: 'com.example.other' });
+  blocked('PROTECTED_APP', 'terminate', id, ...stop);
+  for (const cardId of ['C-other-project', 'C-no-pin', 'C-wrong-pin', 'C-wrong-device', 'C-wrong-package']) {
+    blocked('PROTECTED_APP', 'terminate', id, ...stop, ...approval(cardId));
+    assert.equal(read().androidPID, 330);
+    assert.equal(read().androidService, 444);
+    assert.equal(row().project, owner);
+  }
+  assert.equal(pass('terminate', id, ...stop, ...approval(testCard)).mode, 'prepared-transfer');
   assert.equal(read().androidService, 0);
   assert.equal(row().project, owner);
   pass('install', id, ...named('TikTok Q2'), ...approval(testCard), '--artifact', testAPK, '--sha256', testPin,
