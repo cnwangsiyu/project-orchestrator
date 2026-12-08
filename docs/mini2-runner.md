@@ -18,7 +18,9 @@ Clean completion removes the run's source workspace, uploaded bundle and cache w
 
 After the build exits, the runner signals individually attributed descendants and rechecks each recorded process identity before sending TERM or escalating to KILL. Only observed owned survivors extend the post-exit check, up to 60 seconds total. Once requested artifacts are verified, cleanup retries open-file checks with bounded backoff and runs reconciliation inline if cleanup remains unproved. The summary records each check and any holder PIDs and process names. A verified successful build returns 0 once cleanup is proved and the lease is returned. A persistent holder retains the run for later reconciliation.
 
-If SSH loses the execute reply (exit 255), the runner checks for the remote terminal receipt without replaying the build. On healthy monitor ticks, dead local holders are moved out of active holds and retried even when no new build is queued. Their reservations still count until the exact UUID and lease generation have a clean receipt. The monitor can confirm an existing clean receipt, clean a verifiably never-launched run, or recover a terminal run's build log and exact requested artifacts before guarded cleanup. It does not guess missing successful-run artifact lists or infer cleanup from a missing run directory. For recorded survivors, the original-boot, two-pass process checks still apply; observed PID reuse or unresolved ownership leaves them for manual reconciliation. `res status` shows each stale cleanup reservation's age, owner and run ID; it does not contact mini2.
+If SSH loses the execute reply (exit 255), the runner checks for the remote terminal receipt without replaying the build. On healthy monitor ticks, dead local holders are moved out of active holds and retried even when no new build is queued. Their reservations still count until the exact UUID and lease generation have a clean receipt. The monitor can confirm an existing clean receipt, clean a verifiably never-launched run, or recover a terminal run's build log and exact requested artifacts before guarded cleanup. It leaves launched runs with no receipt or `cleanupReady:false` for manual reconciliation; it does not guess missing artifact lists or infer cleanup from a missing run directory. A failed recovery logs a typed reason and waits 5, 10, 20, 40, then 60 minutes between retries of that exact lease generation. A timeout stops the monitor's recovery process group, including its SSH child. `res status` shows each stale cleanup reservation's age, owner, run ID and latest reason without contacting mini2.
+
+Only the rules owner, from the owner session, may explicitly waive artifact retention for an exact pending run. This requires a documented reason, a dead local holder, a clean terminal receipt on the original boot, and absence of recorded processes and open scratch files. The runner records the approver, reason and timestamp before deleting anything. A separate remote readback must confirm the matching waiver receipt, terminal status and empty scratch before the reservation is released. A failed readback retains the reservation; repeat with the same reason. Do not put private data in a waiver reason.
 
 ## Alarm and power recovery
 
@@ -51,6 +53,9 @@ node scripts/mini2-run.mjs --repo /absolute/source-snapshot --allowlist /absolut
 node scripts/mini2-run.mjs recover-pending "$slot" "$holder"
 # For older successful runs with no recorded request, add --no-artifacts only
 # after independently verifying that the original invocation requested none.
+
+# Rules owner only, with a scoped artifact waiver from the owning project.
+node scripts/mini2-run.mjs recover --run "$uuid" --waive-artifacts --reason "$reason"
 
 # Retained legacy output directory/manual process reconciliation.
 node scripts/mini2-run.mjs reconcile --out /absolute/run-evidence --by unique-wrapper

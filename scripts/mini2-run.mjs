@@ -58,10 +58,15 @@ export function sshArgs(address, command, cableInterface) {
     '-oServerAliveInterval=10', '-oServerAliveCountMax=2', 'bytedance@Bytedances-Mac-mini.local', command];
 }
 
+function recoveryError(reason, message) {
+  return Object.assign(Error(message),{recoveryReason:reason});
+}
+
 export async function remote(operation, data, options = {}) {
   const link = await execute('python3', ['-B', path.join(here, 'res/mini2_link.py'), '--probe'], { timeout: 25000 });
-  const observation = JSON.parse(link.stdout);
-  if (link.code || observation.link !== 'UP') throw Error('mini2 link unavailable: ' + observation.reason);
+  let observation;
+  try { observation=JSON.parse(link.stdout); } catch { /* failed probe may carry no observation */ }
+  if (link.code || observation?.link !== 'UP') throw recoveryError('host-unreachable','mini2 link unavailable');
   const command = '. "$HOME/.mini2-env.sh" && exec /usr/bin/python3 -c ' + quote(remoteSource()) + ' ' + quote(operation) + ' ' + quote(JSON.stringify(data));
   const result = await execute('/usr/bin/ssh', sshArgs(observation.address, command, observation.interface), { timeout: 120000, ...options });
   if (options.errorFile && result.stderr) {
@@ -69,7 +74,11 @@ export async function remote(operation, data, options = {}) {
     fs.appendFileSync(options.errorFile, result.stderr, { mode: 0o600, flag: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW });
     redactLogFile(options.errorFile, { force: true, scope: options.maskScope });
   }
-  if (result.code) throw Object.assign(Error(`mini2 ${operation} failed (exit ${result.code}); inspect named masked operation log`), {exitCode:result.code});
+  if (result.code) {
+    const artifact=result.stderr.match(/^RuntimeError: (artifact-rejected:(?:directory|unsafe-path|missing|nonregular)):/m)?.[1];
+    const reason=artifact || (result.code===255?'host-unreachable':result.code===124?'recovery-timeout':'remote-operation-failed');
+    throw Object.assign(recoveryError(reason,`mini2 ${operation} failed (${reason}, exit ${result.code}); inspect named masked operation log`),{exitCode:result.code});
+  }
   return options.outputFile ? result : result.stdout;
 }
 
@@ -156,6 +165,15 @@ export async function main(argv) {
     const candidate=await readPendingCandidate(expected.slot);
     if (!isDeepStrictEqual(candidate,expected)) throw Error('retained lease identity mismatch');
     return reconcileRun(candidate.out,candidate.by,{candidate});
+  }
+  if (argv[0] === 'recover') {
+    requireWaiverOwner();
+    if (argv.length!==6 || argv[1]!=='--run' || argv[3]!=='--waive-artifacts' || argv[4]!=='--reason') {
+      throw Error('recover --run UUID --waive-artifacts --reason TEXT required');
+    }
+    const waiverReason=checkedWaiverReason(argv[5]);
+    const candidate=await readPendingCandidate('--run-id',argv[2]);
+    return reconcileRun(candidate.out,candidate.by,{candidate,waiverReason});
   }
   if (argv[0] === 'recover-pending') {
     const [,slot,by,...flags]=argv;
@@ -293,12 +311,13 @@ export async function main(argv) {
     return evidence.receipt.exit;
   } catch (error) {
     evidence.error = error.message;
+    evidence.recoveryReason = error.recoveryReason;
     console.error('mini2-run: ' + error.message);
     return 1;
   } finally {
     if (lease && !clean && !evidence.receipt) {
       try {
-        const receipt = prepared ? JSON.parse(await remote('clean', { runId, artifactsVerified: false })) : { runId, clean: true, neverDispatched: true };
+        const receipt = prepared ? JSON.parse(await remote('clean', { runId, artifactsVerified: false, neverLaunchedOnly:true })) : { runId, clean: true, neverDispatched: true };
         if (receipt.runId !== runId || !receipt.clean) throw Error('cleanup mismatch');
         write(path.join(opts.out, 'clean.json'), { ...receipt, generation: lease.generation });
         await ctl(['return', lease.slot, '--by', opts.by, '--receipt', path.join(opts.out, 'clean.json')]);
@@ -307,7 +326,7 @@ export async function main(argv) {
     }
     if (lease && !clean) {
       // Even a missing launch/receipt remains owned. No timeout reclaims it.
-      await ctl(['retain-remote', lease.slot, '--by', opts.by, '--note', `run=${runId} prepared=${prepared}; cleanup unconfirmed`]).catch(() => {});
+      await ctl(['retain-remote', lease.slot, '--by', opts.by, '--note', evidence.recoveryReason || 'cleanup-unconfirmed']).catch(() => {});
     }
     evidence.clean = clean; write(path.join(opts.out, 'summary.json'), evidence);
     clearInterval(watch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
@@ -331,10 +350,26 @@ export async function terminalAfterExecute(launch, operation, runId, evidence, c
   return terminal;
 }
 
-async function readPendingCandidate(slot) {
-  const result=await execute('python3',['-B',control,'pending-candidate',slot]);
-  if (result.code) throw Error('no matching dead dispatched mini2 holder');
+async function readPendingCandidate(...selector) {
+  const result=await execute('python3',['-B',control,'pending-candidate',...selector]);
+  if (result.code) throw recoveryError('holder-unverified','no matching dead dispatched mini2 holder');
   return JSON.parse(result.stdout);
+}
+
+const rulesOwner='9850afbb-edd7-492b-b885-913ccbf40020';
+export function requireWaiverOwner(env=process.env) {
+  // Same owner-session boundary as the resource controller's Dora recovery.
+  if (env.ORCHESTRATOR_OWNER!==rulesOwner || env.CODEX_WORKER_OWNER || env.CODEX_WORKER_NAME || env.CODEX_WORKER_TASK_DIR) {
+    throw Error('mini2 artifact waiver requires the rules owner session, not a worker');
+  }
+  return rulesOwner;
+}
+
+function checkedWaiverReason(reason) {
+  if (typeof reason!=='string' || !reason.trim() || reason.length>500 || /[\x00-\x1f\x7f]/.test(reason)) {
+    throw Error('artifact waiver requires a nonempty single-line reason (maximum 500 characters)');
+  }
+  return reason.trim();
 }
 
 export async function reconcile(argv) {
@@ -342,7 +377,8 @@ export async function reconcile(argv) {
   return reconcileRun(argv[1],argv[3]);
 }
 
-export async function reconcileRun(directory, by, { candidate, manual=false, noArtifacts=false, runRemote=remote, runControl=execute }={}) {
+export async function reconcileRun(directory, by, { candidate, manual=false, noArtifacts=false, waiverReason, runRemote=remote, runControl=execute }={}) {
+  const approver=waiverReason===undefined?null:requireWaiverOwner();
   const out=checkedMaskPath(directory);
   const read = name => {
     const file=path.join(out,name);
@@ -360,33 +396,31 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
   if (candidate && (candidate.slot !== slot || candidate.generation !== intent.lease.generation || candidate.runId !== intent.runId)) {
     throw Error('retained lease identity mismatch');
   }
-  const legacySurvivors=!manual && !Array.isArray(intent.requestedArtifacts) &&
-    summary.receipt?.failure==='new-surviving-processes' && summary.receipt.remaining?.length;
-  if (candidate && !legacySurvivors) return recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,runRemote,runControl});
-  if (summary.clean === true && !candidate) return 0;
-  let terminal=summary.receipt;
-  if (candidate) {
-    if (terminal?.runId !== intent.runId || terminal.failure !== 'new-surviving-processes' || !terminal.remaining?.length) {
-      throw Error('automatic reconciliation requires recorded survivors');
-    }
-  } else {
-    let collected;
-    try { collected=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})); }
-    catch (error) {
-      // No terminal receipt: the run may have failed during preparation, before launch. Remote `clean` removes
-      // only a never-launched run's uploads and refuses a launched one, so nothing collectable is lost.
-      let receipt;
-      try { receipt=JSON.parse(await runRemote('clean',{runId:intent.runId,artifactsVerified:false})); }
-      catch { throw error; }
-      if (receipt.runId!==intent.runId || receipt.clean!==true || receipt.neverLaunched!==true) throw error;
-      return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
-    }
-    terminal=collected.receipt;
-    printNestedSandboxHint(terminal);
-    const log=path.join(out,'build.log');
-    try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
-    finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
+  if (summary.clean === true && !candidate && !approver) return 0;
+  const waiverFile=path.join(out,'artifact-waiver.json');
+  if (approver) {
+    if (!candidate) throw Error('artifact waiver requires the exact pending holder');
+    return recoverWaivedRun({out,scope,slot,by,intent,summary,waiverFile,approver,
+      reason:checkedWaiverReason(waiverReason),runRemote,runControl});
   }
+  if (fs.lstatSync(waiverFile,{throwIfNoEntry:false})) {
+    throw recoveryError('owner-waiver-pending','artifact waiver must be completed by the rules owner');
+  }
+  if (candidate) return recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,runRemote,runControl});
+  let collected;
+  try { collected=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})); }
+  catch (error) {
+    let receipt;
+    try { receipt=JSON.parse(await runRemote('clean',{runId:intent.runId,artifactsVerified:false,neverLaunchedOnly:true})); }
+    catch { throw error; }
+    if (receipt.runId!==intent.runId || receipt.clean!==true || receipt.neverLaunched!==true) throw error;
+    return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
+  }
+  const terminal=collected.receipt;
+  printNestedSandboxHint(terminal);
+  const log=path.join(out,'build.log');
+  try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
+  finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
   if (terminal.exit === 0) {
     if (!Array.isArray(summary.artifacts)) throw Error('artifact retention incomplete: the run exited 0 but artifact collection failed'
       + (summary.error ? ' (' + summary.error + ')' : '') + '; retain the named outputs under out/artifacts with summary.artifacts, then reconcile');
@@ -396,9 +430,50 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
           !fs.lstatSync(file).isFile() || digest(file)!==artifact.sha256) throw Error('artifact retention mismatch');
     }
   }
-  const receipt=JSON.parse(await runRemote('reconcile',{runId:intent.runId,artifactsVerified:true,...(candidate?{automatic:true}:{})}));
-  if(receipt.runId!==intent.runId || receipt.clean!==true) throw Error('cleanup receipt mismatch');
-  return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{},candidate?'return-pending':'return');
+  const receipt=JSON.parse(await runRemote('reconcile',{runId:intent.runId,artifactsVerified:true}));
+  if(receipt.runId!==intent.runId || receipt.clean!==true || receipt.artifactWaiver) throw Error('cleanup receipt mismatch');
+  return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl);
+}
+
+async function recoverWaivedRun({out,scope,slot,by,intent,summary,waiverFile,approver,reason,runRemote,runControl}) {
+  const {runId}=intent;
+  const generation=intent.lease.generation;
+  const query={runs:[{runId,slot}]};
+  const [before]=JSON.parse(await runRemote('inspect',{...query,probe:false}));
+  if (before?.runId!==runId || !['terminal','clean'].includes(before.state) ||
+      !Number.isInteger(before.terminal?.exit) || before.terminal.cleanupReady!==true ||
+      before.terminal.failure!==null || !before.terminal.boot) throw Error('waiver requires a clean terminal run on the original boot');
+  assertMaskTarget(waiverFile,{scope});
+  const fields={runId,slot,generation,approver,reason,boot:before.terminal.boot};
+  const proposed={...fields,at:new Date().toISOString()};
+  const temp=waiverFile+'.'+randomUUID();
+  try {
+    fs.writeFileSync(temp,JSON.stringify(proposed)+'\n',{mode:0o600,flag:'wx'});
+    try { fs.linkSync(temp,waiverFile); }
+    catch (error) { if (error.code!=='EEXIST') throw error; }
+  } finally { fs.rmSync(temp,{force:true}); }
+  const fd=fs.openSync(waiverFile,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  let waiver;
+  try {
+    const info=fs.fstatSync(fd);
+    if (!info.isFile() || info.uid!==process.getuid() || (info.mode & 0o077) || info.size>4096) throw Error('unsafe artifact waiver evidence');
+    waiver=JSON.parse(fs.readFileSync(fd,'utf8'));
+  } finally { fs.closeSync(fd); }
+  if (!Number.isFinite(Date.parse(waiver.at)) || !isDeepStrictEqual(waiver,{...fields,at:waiver.at})) {
+    throw Error('existing artifact waiver does not match this approval');
+  }
+  const cleaned=JSON.parse(await runRemote('waive_cleanup',{runId,slot,boot:fields.boot,waiver}));
+  if (cleaned?.runId!==runId || cleaned.clean!==true || !isDeepStrictEqual(cleaned.artifactWaiver,waiver)) throw Error('waiver cleanup receipt mismatch');
+  // Separate SSH readback after the deleting operation, before charging the lease return.
+  const [after]=JSON.parse(await runRemote('inspect',query));
+  if (after?.runId!==runId || after.state!=='clean' || !isDeepStrictEqual(after.receipt,cleaned) ||
+      after.boot!==fields.boot || after.terminal?.boot!==fields.boot || after.terminal.exit!==before.terminal.exit ||
+      after.sameBoot!==true || after.scratch?.length!==0 || after.openFiles?.status!=='clear' ||
+      !['leader','supervisor'].every(role=>after.recorded?.[role]?.alive===false)) throw Error('independent waiver cleanup readback failed');
+  const evidence={artifactWaiver:waiver,waiverReadback:{at:new Date().toISOString(),boot:after.boot,terminal:after.terminal,scratch:[]}};
+  // Persist the independent proof while the pending hold still exists.
+  write(path.join(out,'summary.json'),{...summary,...evidence});
+  return returnReconciled(out,scope,slot,by,intent,summary,cleaned,runControl,evidence,'return-pending');
 }
 
 async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,runRemote,runControl}) {
@@ -413,6 +488,7 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
       manual?{}:{autoReconciled:true},'return-pending');
   };
   if (remoteState.state === 'clean') {
+    if (remoteState.receipt?.artifactWaiver) throw recoveryError('owner-waiver-pending','waiver receipt requires owner readback');
     if (remoteState.scratch?.length !== 0) throw Error('clean receipt with remaining scratch');
     return resume(remoteState.receipt);
   }
@@ -421,15 +497,16 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
     if (receipt?.neverLaunched !== true) throw Error('unconfirmed pre-launch cleanup');
     return resume(receipt);
   }
-  if (remoteState.state !== 'terminal') throw Error('remote terminal evidence missing; reservation retained');
+  if (remoteState.state !== 'terminal') throw recoveryError('no-receipt','remote terminal evidence missing; reservation retained');
   const terminal=remoteState.terminal;
-  if (!manual && terminal.cleanupReady !== true && terminal.failure !== 'new-surviving-processes') {
-    throw Error('remote terminal cleanup requires manual reconciliation');
+  if (!manual && terminal.cleanupReady !== true) {
+    throw recoveryError('cleanup-not-ready','remote terminal cleanup requires manual reconciliation');
   }
   const recordedNames=intent.requestedArtifacts ?? summary.artifacts?.map(item=>item.path);
-  if (noArtifacts && recordedNames?.length) throw Error('cannot waive recorded artifacts');
+  if (noArtifacts && (recordedNames?.length || summary.recoveryReason?.startsWith('artifact-rejected:') ||
+      (!recordedNames && /^mini2 collect failed\b/.test(summary.error ?? '')))) throw Error('cannot waive recorded artifacts');
   const names=terminal.exit === 0 ? (recordedNames ?? (noArtifacts ? [] : undefined)) : [];
-  if (!Array.isArray(names)) throw Error('original artifact request unknown; reservation retained');
+  if (!Array.isArray(names)) throw recoveryError('artifact-request-unknown','original artifact request unknown; reservation retained');
   const {receipt,artifacts}=await request('collect',{runId,artifacts:names});
   if (receipt?.runId !== runId || receipt.exit !== terminal.exit ||
       !isDeepStrictEqual(receipt.buildSettings,intent.buildSettings) ||
@@ -481,7 +558,7 @@ function printNestedSandboxHint(receipt) {
 async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,extra={},action='return') {
   const file=path.join(out,'reconciled.json');
   assertMaskTarget(file,{scope});
-  write(file,{...receipt,generation:intent.lease.generation});
+  write(file,{...receipt,...(extra.waiverReadback?{waiverReadback:extra.waiverReadback}:{}),generation:intent.lease.generation});
   const result=await runControl('python3',['-B',control,action,slot,'--by',by,'--receipt',file]);
   if (result.code) {
     // The exact generation may already have been returned by another reconcile.
@@ -493,5 +570,10 @@ async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runCont
 }
 
 if (isMain(import.meta.url)) {
-  main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(error => { console.error(error.message); process.exitCode=1; });
+  main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(error => {
+    if (process.argv[2]==='auto-reconcile') {
+      console.log(JSON.stringify({reason:error.recoveryReason || (error.code==='ENOENT'?'local-evidence-missing':'cleanup-unconfirmed')}));
+    } else console.error(error.message);
+    process.exitCode=1;
+  });
 }

@@ -377,9 +377,16 @@ def prepare(data):
 
 
 def receive(data):
-    run = location(data["runId"])
-    intent = json.loads((run / "intent.json").read_text())
-    if data["file"] not in intent["uploads"]: raise RuntimeError("unknown upload")
+    run = location(data["runId"],create=False)
+    intent = run_file(run,"intent.json")
+    with execution_guard(run,intent.get("dynamic",False)):
+        if os.path.lexists(run/"clean.json") or os.path.lexists(run/"launched"):
+            raise RuntimeError("upload refused after launch or cleanup")
+        receive_owned(run,intent,data)
+
+
+def receive_owned(run,intent,data):
+    if data["file"] not in owned_uploads(intent): raise RuntimeError("unknown upload")
     offline = intent.get("snapshot")
     expected_size = None
     if offline:
@@ -539,7 +546,8 @@ def execute_owned(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
     if intent != data: raise RuntimeError("launch intent mismatch")
-    if (run/"launched").exists(): raise RuntimeError("launch replay")
+    if os.path.lexists(run/"launched") or os.path.lexists(run/"clean.json"):
+        raise RuntimeError("launch replay or launch after cleanup")
     snapshot = data.get("snapshot")
     disk = data["diskGiB"]
     if snapshot:
@@ -688,8 +696,11 @@ def collect(data):
         if Path(relative).is_absolute() or not parts or any(p in ("..", ".") for p in parts):
             raise RuntimeError("unsafe artifact path: " + json.dumps(relative))
         file = workspace/relative
-        if file.is_symlink() or not file.is_file() or file.resolve() != file.absolute():
-            raise RuntimeError(("artifact missing: " if not file.exists() and not file.is_symlink() else "artifact is not a regular owned file: ") + json.dumps(relative))
+        if file.is_symlink() or file.resolve() != file.absolute():
+            raise RuntimeError("artifact-rejected:unsafe-path: " + json.dumps(relative))
+        if not file.is_file():
+            kind="directory" if file.is_dir() else "nonregular" if file.exists() else "missing"
+            raise RuntimeError("artifact-rejected:" + kind + ": " + json.dumps(relative))
         with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
             digest = hashlib.sha256()
             while block := stream.read(1024*1024):
@@ -733,15 +744,19 @@ class CleanupUnproved(RuntimeError):
     pass
 
 
-def open_file_probe(run, deadline):
-    for name in SCRATCH:
-        folder = run/name
-        if folder.is_symlink(): raise RuntimeError("owned scratch replaced")
-        if not folder.exists(): continue
+def open_file_probe(run, deadline, uploads=()):
+    for name in (*SCRATCH, *uploads):
+        target = run/name
+        try: info=target.lstat()
+        except FileNotFoundError: continue
+        directory=name in SCRATCH
+        if info.st_uid != os.getuid() or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+            raise RuntimeError("owned scratch or upload replaced")
         remaining = deadline - time.monotonic()
         if remaining <= 0: return dict(status="probe-timeout", holders=[])
         try:
-            opened = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", str(folder), "-Fpc"],
+            operands=["+D",str(target)] if directory else ["--",str(target)]
+            opened = subprocess.run(["/usr/sbin/lsof", "-nP", "-Fpc", *operands],
                                     capture_output=True, text=True, errors="replace", timeout=min(15, remaining))
         except subprocess.TimeoutExpired:
             return dict(status="probe-timeout", holders=[])
@@ -759,12 +774,12 @@ def open_file_probe(run, deadline):
     return dict(status="clear", holders=[])
 
 
-def prove_no_open_files(run, attempts, retry):
+def prove_no_open_files(run, attempts, retry, uploads=()):
     deadline = time.monotonic() + 30
     phase = "clean" if retry else "reconcile"
     for delay in ((0, 0.5, 1, 2) if retry else (0,)):
         if delay: time.sleep(min(delay, max(0, deadline - time.monotonic())))
-        probe = open_file_probe(run, deadline)
+        probe = open_file_probe(run, deadline, uploads)
         if attempts is not None: attempts.append(dict(phase=phase, **probe))
         if probe["status"] == "clear": return
         if time.monotonic() >= deadline: break
@@ -789,15 +804,15 @@ def owned_uploads(intent):
     return uploads
 
 
-def clean_owned(data, *, reconciled=False, attempts=None):
+def clean_owned(data, *, reconciled=False, attempts=None, waiver=None):
     run = location(data["runId"], create=False)
     if not run.exists(): raise RuntimeError("run evidence missing")
     uploads = owned_uploads(run_file(run,"intent.json"))
     if (run/"work").is_symlink(): raise RuntimeError("workspace was replaced")
-    if not (run/"launched").exists():
-        opened = subprocess.run(["/usr/sbin/lsof", "-nP", "+D", str(run), "-Fpn"],
-                                capture_output=True, text=True, timeout=15)
-        if opened.returncode != 1 or opened.stdout or opened.stderr: raise RuntimeError("upload still open")
+    if not os.path.lexists(run/"launched"):
+        # The cleaner itself holds execution.lock; inspect only paths it may delete.
+        if open_file_probe(run,time.monotonic()+30,uploads)["status"] != "clear":
+            raise CleanupUnproved("upload or scratch still open")
         for name in SCRATCH:
             folder=run/name
             if folder.is_symlink(): raise RuntimeError("owned scratch replaced")
@@ -818,8 +833,8 @@ def clean_owned(data, *, reconciled=False, attempts=None):
                                      status="recorded-process", holders=[dict(pid=row["pid"], comm=label)]))
             raise CleanupUnproved("recorded process is present; retained")
     # Scan every writable scratch tree, excluding the guard and evidence files.
-    if data.get("artifactsVerified") is not True: raise RuntimeError("artifact retention not confirmed")
-    prove_no_open_files(run, attempts, retry=attempts is not None and not reconciled)
+    if waiver is None and data.get("artifactsVerified") is not True: raise RuntimeError("artifact retention not confirmed")
+    prove_no_open_files(run, attempts, retry=attempts is not None and not reconciled, uploads=uploads)
     for name in SCRATCH:
         file = run/name
         if file.is_symlink(): raise RuntimeError("owned scratch replaced")
@@ -827,6 +842,7 @@ def clean_owned(data, *, reconciled=False, attempts=None):
     for name in uploads:
         (run/name).unlink(missing_ok=True)
     result=dict(runId=data["runId"], clean=True, at=time.time())
+    if waiver is not None: result["artifactWaiver"]=waiver
     if reconciled and data.get("automatic") is True: result["autoReconciled"]=True
     if attempts is not None: result["attempts"] = attempts
     atomic(run/"clean.json", result)
@@ -912,7 +928,7 @@ def reconcile(data):
         print(json.dumps(reconcile_owned(data)))
 
 
-def reconcile_owned(data, *, inline=False, attempts=None):
+def reconcile_owned(data, *, inline=False, attempts=None, waiver=None):
     run=location(data["runId"])
     baseline=reconciliation_baseline(run)
     automatic=data.get("automatic") is True
@@ -962,7 +978,39 @@ def reconcile_owned(data, *, inline=False, attempts=None):
     # that case is handled separately by clean, never by this reconciliation.
     if not (run/"tracked.json").exists():
         raise RuntimeError("tracked process record missing; retained")
-    return clean_owned(data, reconciled=True, attempts=attempts)
+    return clean_owned(data, reconciled=True, attempts=attempts, waiver=waiver)
+
+
+def waive_cleanup(data):
+    run_id,slot,waiver=data["runId"],data["slot"],data["waiver"]
+    reason=waiver.get("reason")
+    if (set(waiver) != {"runId","slot","generation","approver","reason","boot","at"}
+            or waiver.get("approver") != "9850afbb-edd7-492b-b885-913ccbf40020"
+            or not isinstance(reason,str) or not reason.strip() or len(reason)>500 or re.search(r"[\x00-\x1f\x7f]",reason)
+            or not isinstance(waiver.get("at"),str) or not waiver["at"]
+            or str(uuid.UUID(waiver["generation"])) != waiver["generation"] or waiver.get("boot") != data.get("boot")):
+        raise RuntimeError("invalid artifact waiver evidence")
+    run=location(run_id,create=False)
+    intent=run_file(run,"intent.json")
+    if intent.get("runId") != run_id or intent.get("slot") != slot or waiver.get("runId") != run_id or waiver.get("slot") != slot:
+        raise RuntimeError("remote run identity mismatch")
+    with execution_guard(run,intent.get("dynamic",False)):
+        terminal=run_file(run,"receipt.json")
+        boot=reconciliation_baseline(run)["boot"]
+        if (not os.path.lexists(run/"launched") or terminal.get("runId") != run_id or terminal.get("boot") != boot
+                or data.get("boot") != boot or type(terminal.get("exit")) is not int
+                or terminal.get("cleanupReady") is not True or terminal.get("failure") is not None or terminal.get("remaining") != []):
+            raise RuntimeError("waiver requires a clean terminal run on the original boot")
+        done=run_file(run,"clean.json",optional=True)
+        if done is not None:
+            if done.get("runId") != run_id or done.get("clean") is not True or done.get("artifactWaiver") != waiver:
+                raise RuntimeError("existing cleanup receipt does not match waiver")
+        else:
+            process=run_file(run,"process.json")
+            if process.get("boot") != boot or any(recorded_process_present(process[label]) for label in ("leader","supervisor")):
+                raise RuntimeError("waiver process evidence does not prove exit")
+            done=reconcile_owned({"runId":run_id},waiver=waiver)
+        print(json.dumps(done))
 
 
 def run_file(run, name, *, optional=False):
@@ -1002,8 +1050,8 @@ def inspect_run(run_id, expected, *, probe=True):
     if process and process.get("boot") == boot:
         for label in ("leader", "supervisor"):
             row = process.get(label)
-            if row: current[label] = {"pid":row["pid"], "alive":bool((live:=stable_identity(row["pid"])) and same_process(row,live))}
-    probe = open_file_probe(run, time.monotonic()+25)
+            if row: current[label] = {"pid":row["pid"], "alive":recorded_process_present(row)}
+    probe = open_file_probe(run, time.monotonic()+25, owned_uploads(intent))
     return dict(result, boot=boot, sameBoot=process.get("boot")==boot if process else None, recorded=current, openFiles=probe)
 
 
@@ -1016,6 +1064,6 @@ if __name__ == "__main__":
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile"):
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

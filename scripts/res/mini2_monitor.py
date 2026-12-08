@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 sys.dont_write_bytecode = True
 import time
 
-from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles
+from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason
 from mini2_link import observation
 
 
@@ -33,16 +34,39 @@ def deliver(root):
             atomic(root/"mini2-link.json",state)
 
 
+def recovery_attempt(command, root, timeout=155):
+    # Node's SSH and probe children inherit this new group. Cancel the owned
+    # group, not just its leader, so killing Node cannot strand SSH.
+    with subprocess.Popen(command,env={**os.environ,"RES_DIR":str(root)},start_new_session=True,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) as proc:
+        try: output,_=proc.communicate(timeout=timeout)
+        except BaseException as error:
+            try: os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.communicate()
+            if isinstance(error,subprocess.TimeoutExpired): return "recovery-timeout"
+            raise
+        if proc.returncode == 0: return None
+        try: return recovery_reason(json.loads(output)["reason"])
+        except (TypeError,ValueError,KeyError): return "cleanup-unconfirmed"
+
+
 def reconcile_retained(root):
     node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
     runner=Path(__file__).resolve().parents[1]/"mini2-run.mjs"
     counts=dict(released=0, retained=0)
+    failures=[]
     for candidate in pending_reconciles(root):
-        try:
-            subprocess.run([str(node),str(runner),"auto-reconcile",json.dumps(candidate)],
-                           env={**os.environ,"RES_DIR":str(root)},capture_output=True,timeout=155,check=True)
-        except (OSError,subprocess.SubprocessError): counts["retained"]+=1
-        else: counts["released"]+=1
+        try: reason=recovery_attempt([str(node),str(runner),"auto-reconcile",json.dumps(candidate)],root)
+        except OSError: reason="recovery-runner-unavailable"
+        if reason is None:
+            counts["released"]+=1
+        else:
+            reason=recovery_reason(reason)
+            counts["retained"]+=1
+            failures.append(dict(slot=candidate["slot"],runId=candidate["runId"],reason=reason))
+            record_retry(root,candidate,reason)
+    if failures: counts["failures"]=failures
     return counts
 
 

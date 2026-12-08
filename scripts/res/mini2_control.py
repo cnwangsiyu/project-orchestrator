@@ -343,14 +343,49 @@ def pending_candidate(root, slot):
     return {k:lease[k] for k in ("out","by","slot","runId","generation")}
 
 
-def pending_reconciles(root):
-    """Only a dead local holder with a matching dispatched lease can be retried."""
+def recovery_reason(value):
+    return value if isinstance(value,str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}(?::[a-z][a-z0-9-]{0,23})?",value) else "cleanup-unconfirmed"
+
+
+def retry_file(root, slot):
+    return root/"mini2-retry"/(slot+".json")
+
+
+def retry_state(root, lease):
+    try:
+        state=read(retry_file(root,lease["slot"]),{})
+        if state.get("generation") == lease["generation"] and state.get("runId") == lease["runId"]:
+            return state
+    except (KeyError, ValueError, OSError): pass
+    return {}
+
+
+def record_retry(root, candidate, reason, now=None):
+    now=time.time() if now is None else now
+    with guard(root):
+        try:
+            if pending_candidate(root,candidate["slot"]) != candidate: return
+        except (ValueError,OSError): return
+        state=retry_state(root,candidate)
+        prior=state.get("failures",0)
+        failures=min(5,1+prior) if type(prior) is int and prior>=0 else 1
+        # 5, 10, 20, 40, then 60 minutes; never expire the reservation itself.
+        atomic(retry_file(root,candidate["slot"]),dict(generation=candidate["generation"],runId=candidate["runId"],
+               reason=recovery_reason(reason),failures=failures,at=now,nextAt=now+min(3600,300*2**(failures-1))))
+
+
+def pending_reconciles(root, now=None):
+    """Only a due, matching dispatched lease with a dead local holder can be retried."""
+    now=time.time() if now is None else now
     with guard(root):
         if config(root)["maintenance"]: return []
         reap_dead(root)
         candidates=[]
         for file in sorted((root/"mini2-pending").glob("*/pending.json")):
-            try: candidates.append(pending_candidate(root,file.parent.name))
+            try:
+                candidate=pending_candidate(root,file.parent.name)
+                retry_at=numeric_metric(retry_state(root,candidate).get("nextAt"))
+                if retry_at is None or now>=retry_at: candidates.append(candidate)
             except (KeyError, ValueError, OSError): continue
         return candidates
 
@@ -368,7 +403,8 @@ def pending_status(root, now):
             elapsed=age(marker,now)
             row.update(state="holder-not-proven-dead" if local_alive(lease) else "stale-cleanup",
                        at=iso_timestamp(marker.get("at")), ageSeconds=int(elapsed) if elapsed is not None else None,
-                       reason=marker.get("reason"), **{k:lease.get(k) for k in ("project","task","by","runId")})
+                       reason=recovery_reason(retry_state(root,lease).get("reason",marker.get("reason"))),
+                       **{k:lease.get(k) for k in ("project","task","by","runId")})
         except (ValueError, OSError): pass
         rows.append(row)
     return rows
@@ -736,7 +772,17 @@ def main():
                 print("  mini2 reservation "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
     elif args.action == "pending-candidate":
         with guard(root):
-            print(json.dumps(pending_candidate(root,args.resource)))
+            if args.run_id:
+                if args.resource or str(uuid.UUID(args.run_id)) != args.run_id: raise ValueError("invalid exact run lookup")
+                matches=[]
+                for file in (root/"mini2-pending").glob("*/pending.json"):
+                    try: candidate=pending_candidate(root,file.parent.name)
+                    except (ValueError,OSError): continue
+                    if candidate["runId"] == args.run_id: matches.append(candidate)
+                if len(matches) != 1: raise ValueError("no unique matching dead dispatched mini2 holder")
+                print(json.dumps(matches[0]))
+            else:
+                print(json.dumps(pending_candidate(root,args.resource)))
     elif args.action in ("stage", "configure"):
         with guard(root):
             cfg=config(root)
@@ -840,6 +886,7 @@ def main():
                 shutil.rmtree(hold)
                 completion(root,HOST,args.resource,lease,True)
                 if pending.exists(): pending.rmdir()
+                retry_file(root,args.resource).unlink(missing_ok=True)
                 journal(root,args.action,args.by, "pid="+str(args.pid) if args.action=="release-dead" else "",slot=args.resource)
             print(args.action+" "+args.resource)
 

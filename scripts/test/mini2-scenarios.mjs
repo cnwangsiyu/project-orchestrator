@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
-import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute } from '../mini2-run.mjs';
+import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute, requireWaiverOwner } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkSnapshotBinaryText, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
@@ -590,39 +590,31 @@ try {
   write(path.join(hold,'lease.json'),lease);
   write(path.join(pending,'pending.json'),{lease});
   write(path.join(out,'intent.json'),{runId,lease});
-  const result=path.join(out,'artifacts','result');
-  fs.mkdirSync(path.dirname(result));
-  fs.writeFileSync(result,'artifact');
-  fs.writeFileSync(path.join(out,'build.log'),'retained build log\n');
-  write(path.join(out,'summary.json'),{runId,clean:false,
-    receipt:{runId,exit:0,failure:'new-surviving-processes',remaining:[{pid:42,start:[1,2],version:3,comm:'fixture'}]},
-    artifacts:[{path:'result',sha256:createHash('sha256').update('artifact').digest('hex')}]});
-  let live=true, remoteCalls=0;
+  const calls=[];
+  let state='launched';
   const runRemote=async (op,data)=>{
-    remoteCalls++;
-    assert.equal(op,'reconcile');
-    assert.deepEqual(data,{runId,artifactsVerified:true,automatic:true});
-    if (live) throw Error('recorded survivor still present');
-    return JSON.stringify({runId,clean:true,autoReconciled:true});
+    calls.push(op);
+    if (op==='inspect') return JSON.stringify([{runId,state,terminal:state==='terminal'?
+      {exit:0,cleanupReady:false,failure:'new-surviving-processes'}:null}]);
+    assert.equal(op,'clean');
+    assert.deepEqual(data,{runId,slot,artifactsVerified:false,neverLaunchedOnly:true});
+    return JSON.stringify({runId,clean:true,neverLaunched:true});
   };
   const runControl=(exe,args)=>execute(exe,args,{env:{...process.env,RES_DIR:root}});
   await assert.rejects(reconcileRun(out,by,{candidate:{...candidate,generation:randomUUID()},runRemote,runControl}),/identity mismatch/);
-  fs.writeFileSync(result,'tampered');
-  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),/artifact retention mismatch/);
-  assert.equal(remoteCalls,0);
-  fs.writeFileSync(result,'artifact');
-  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),/survivor still present/);
+  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),{recoveryReason:'no-receipt'});
+  state='terminal';
+  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),{recoveryReason:'cleanup-not-ready'});
   assert.ok(fs.existsSync(hold));
-  live=false;
+  assert.deepEqual(calls,['inspect','inspect']);
+  state='prepared';
   assert.equal(await reconcileRun(out,by,{candidate,runRemote,runControl}),0);
   assert.equal(fs.existsSync(pending),false);
   const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
   assert.equal(summary.clean,true);
   assert.equal(summary.autoReconciled,true);
-  assert.equal(fs.readFileSync(result,'utf8'),'artifact');
-  assert.equal(fs.readFileSync(path.join(out,'build.log'),'utf8'),'retained build log\n');
   assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
-  assert.equal(remoteCalls,2);
+  assert.deepEqual(calls,['inspect','inspect','inspect','clean']);
 } finally { fs.rmSync(recovery,{recursive:true,force:true}); }
 
 // A lost execute reply does not replay the build or conceal the transport error without a receipt.
@@ -655,7 +647,7 @@ try {
   fs.writeFileSync(intent,JSON.stringify({runId,lease:candidate}));
   fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({runId,clean:false,error:'lost execute reply'}));
   const calls=[];
-  let state='missing', content='tampered', replyLost=true;
+  let state='missing', content='tampered', directory=true, replyLost=true;
   const runRemote=async (op,data,options)=>{
     calls.push(op);
     if (op==='inspect') {
@@ -664,6 +656,7 @@ try {
     }
     if (op==='collect') {
       assert.deepEqual(data,{runId,artifacts:[artifact.path]});
+      if (directory) throw Object.assign(Error('not a regular file'),{recoveryReason:'artifact-rejected:directory'});
       return JSON.stringify({receipt,artifacts:[artifact]});
     }
     if (op==='fetch') { fs.writeFileSync(options.outputFile,data.file==='build.log'?'fixture log\n':content); return; }
@@ -688,6 +681,8 @@ try {
   assert.deepEqual(calls,['inspect','inspect']);
   fs.writeFileSync(intent,JSON.stringify({runId,lease:candidate,requestedArtifacts:[artifact.path]}));
   await assert.rejects(run({manual:true,noArtifacts:true}),/cannot waive/);
+  await assert.rejects(run(),{recoveryReason:'artifact-rejected:directory'});
+  directory=false;
   await assert.rejects(run(),/artifact retention mismatch/);
   assert.equal(returned,0);
   assert.ok(!calls.includes('finish'));
@@ -700,6 +695,63 @@ try {
   assert.deepEqual(calls.slice(-2),['finish','inspect']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8')).autoReconciled,true);
 } finally { fs.rmSync(pendingOutput,{recursive:true,force:true}); }
+
+const waiverOutput=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-waiver-output-'));
+const owner='9850afbb-edd7-492b-b885-913ccbf40020';
+const ownerKeys=['ORCHESTRATOR_OWNER','CODEX_WORKER_OWNER','CODEX_WORKER_NAME','CODEX_WORKER_TASK_DIR'];
+const savedOwner=Object.fromEntries(ownerKeys.map(k=>[k,process.env[k]]));
+try {
+  assert.throws(()=>requireWaiverOwner({}),/rules owner session/);
+  assert.throws(()=>requireWaiverOwner({ORCHESTRATOR_OWNER:owner,CODEX_WORKER_NAME:'fixture'}),/not a worker/);
+  for (const field of ownerKeys) delete process.env[field];
+  process.env.ORCHESTRATOR_OWNER=owner;  // Synthetic owner-session fixture, no live state.
+  const {directory:out,runId}=claimOutputDirectory(path.join(waiverOutput,'output'));
+  const slot='mini2-exec-1', by='fixture', generation=randomUUID();
+  const candidate={out,by,runId,slot,generation};
+  fs.writeFileSync(path.join(out,'intent.json'),JSON.stringify({runId,lease:candidate,requestedArtifacts:['old-directory']}));
+  fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({runId,clean:false}));
+  const boot='fixture-boot', reason='Owner confirmed superseded output is not needed';
+  const terminal={exit:0,cleanupReady:true,failure:null,boot};
+  let state='launched', readbackClear=false, cleaned, returned=0;
+  const commands=[];
+  const runRemote=async (op,data)=>{
+    commands.push(op);
+    if (op==='inspect') return JSON.stringify([{runId,state,terminal:state==='launched'?null:terminal,
+      receipt:cleaned,boot,sameBoot:true,scratch:readbackClear?[]:['work'],openFiles:{status:'clear'},
+      recorded:{leader:{alive:false},supervisor:{alive:false}}}]);
+    assert.equal(op,'waive_cleanup');
+    assert.equal(data.boot,boot); assert.equal(data.runId,runId); assert.equal(data.slot,slot);
+    const waiver=JSON.parse(fs.readFileSync(path.join(out,'artifact-waiver.json'),'utf8'));
+    assert.deepEqual(data.waiver,waiver); assert.equal(waiver.reason,reason);
+    assert.equal(waiver.approver,owner); assert.ok(Number.isFinite(Date.parse(waiver.at)));
+    cleaned={runId,clean:true,artifactWaiver:waiver}; state='clean';
+    return JSON.stringify(cleaned);
+  };
+  const runControl=async (_,args)=>{
+    assert.deepEqual(args.slice(2,-1),['return-pending',slot,'--by',by,'--receipt']);
+    const proof=JSON.parse(fs.readFileSync(args.at(-1),'utf8'));
+    assert.equal(proof.generation,generation); assert.deepEqual(proof.artifactWaiver,cleaned.artifactWaiver);
+    assert.deepEqual(proof.waiverReadback.scratch,[]); returned++; return {code:0};
+  };
+  const req=extra=>reconcileRun(out,by,{candidate,runRemote,runControl,...extra});
+  await assert.rejects(req({waiverReason:''}),/nonempty/);
+  await assert.rejects(req({waiverReason:reason}),/clean terminal/);
+  assert.deepEqual(commands,['inspect']);
+  state='terminal';
+  await assert.rejects(req({waiverReason:reason}),/independent waiver cleanup readback failed/);
+  assert.equal(returned,0);
+  await assert.rejects(req(),{recoveryReason:'owner-waiver-pending'});
+  await assert.rejects(req({waiverReason:'different approval'}),/does not match this approval/);
+  readbackClear=true;
+  assert.equal(await req({waiverReason:reason}),0);
+  assert.equal(returned,1);
+  assert.deepEqual(commands.slice(-3),['inspect','waive_cleanup','inspect']);
+} finally {
+  for (const key of ownerKeys) {
+    if (savedOwner[key]===undefined) delete process.env[key]; else process.env[key]=savedOwner[key];
+  }
+  fs.rmSync(waiverOutput,{recursive:true,force:true});
+}
 
 // VAK W1142: a run that failed during preparation (remote `git apply` 128) has no receipt; manual reconcile
 // cleans the never-launched run and returns the lease instead of failing on collect.
@@ -723,7 +775,7 @@ try {
   const runRemote=async (op,data)=>{
     calls.push(op);
     if (op==='collect') throw Error('mini2 collect failed (exit 1); inspect named masked operation log');
-    assert.equal(op,'clean'); assert.deepEqual(data,{runId,artifactsVerified:false});
+    assert.equal(op,'clean'); assert.deepEqual(data,{runId,artifactsVerified:false,neverLaunchedOnly:true});
     if (launched) throw Error('retained: cleanup unproved');
     return JSON.stringify({runId,clean:true,neverLaunched:true});
   };

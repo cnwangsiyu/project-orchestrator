@@ -560,16 +560,71 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
             self.assertFalse((run/"source.bundle").exists())
             self.assertTrue(json.loads((run/"clean.json").read_text())["neverLaunched"])
 
+    @unittest.skipUnless(Path("/usr/sbin/lsof").is_file(),"Darwin lsof required")
+    def test_real_guard_and_lsof_clean_prepared_run_but_not_open_upload(self):
+        for scoped in (False,True):
+            with self.subTest(scoped=scoped),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+                run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir()
+                upload=run/"source.bundle"; upload.write_text("fixture")
+                data=dict(runId=run.name,slot="mini2-exec-1",artifactsVerified=False)
+                m.atomic(run/"intent.json",{**data,"uploads":{"source.bundle":"fixture"}})
+                if scoped: data["neverLaunchedOnly"]=True
+                with upload.open(),self.assertRaisesRegex(m.CleanupUnproved,"still open"):
+                    m.clean(data)
+                self.assertTrue(upload.exists())
+                with contextlib.redirect_stdout(io.StringIO()) as output: m.clean(data)
+                self.assertTrue(json.loads(output.getvalue())["neverLaunched"])
+                self.assertFalse(upload.exists()); self.assertFalse((run/"work").exists())
+                self.assertTrue((run/"execution.lock").exists())
+
     def test_cleanup_fails_closed_on_open_files_or_missing_receipt(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"),patch.object(m,"disk_gate"):
             data=dict(runId=str(uuid.uuid4()),diskGiB=1,uploads={})
             with contextlib.redirect_stdout(io.StringIO()): m.prepare(data)
-            run=m.location(data["runId"])
+            run=m.location(data["runId"]); (run/"work").mkdir()
             with patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],0,"p42\n","")):
                 with self.assertRaises(RuntimeError): m.clean(data)
             (run/"launched").touch()
+            with self.assertRaisesRegex(RuntimeError,"launched run"): m.clean({**data,"neverLaunchedOnly":True})
             with self.assertRaises(FileNotFoundError): m.clean(data)
-            self.assertTrue(run.exists())
+            self.assertTrue((run/"work").exists()); self.assertFalse((run/"clean.json").exists())
+
+    def test_directory_artifact_retains_terminal_run(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp).resolve()/"runner"):
+            run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir(); (run/"work/result").mkdir()
+            m.atomic(run/"receipt.json",dict(runId=run.name,exit=0,cleanupReady=True))
+            with self.assertRaisesRegex(RuntimeError,"artifact-rejected:directory"):
+                m.collect(dict(runId=run.name,artifacts=["result"]))
+            self.assertTrue((run/"work/result").is_dir()); self.assertFalse((run/"clean.json").exists())
+
+    def test_waiver_checks_terminal_boot_and_survivors_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            run=m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir(); (run/"launched").touch()
+            ident=dict(runId=run.name,slot="mini2-exec-1",boot="fixture")
+            m.atomic(run/"intent.json",{**ident,"uploads":{}})
+            m.atomic(run/"baseline.json",dict(boot="fixture"))
+            m.atomic(run/"tracked.json",[]); m.atomic(run/"ownership.json",{})
+            row=dict(pid=42,start=[1,2]); m.atomic(run/"process.json",dict(boot="fixture",leader=row,supervisor=row))
+            waiver={**ident,"generation":str(uuid.uuid4()),"approver":"9850afbb-edd7-492b-b885-913ccbf40020",
+                    "at":"2026-12-07T00:00:00Z","reason":"fixture approval"}
+            data={**ident,"waiver":waiver}
+            receipt=dict(runId=run.name,boot="fixture",exit=0,cleanupReady=True,failure=None,remaining=[])
+            with patch.object(m,"command",return_value="fixture"),patch.object(m,"processes",return_value={}), \
+                 patch.object(m,"recorded_process_present",return_value=False) as alive,contextlib.redirect_stdout(io.StringIO()):
+                for override in (dict(boot="other"),dict(cleanupReady=False),dict(remaining=[row]),dict(runId=str(uuid.uuid4()))):
+                    m.atomic(run/"receipt.json",{**receipt,**override})
+                    with self.assertRaisesRegex(RuntimeError,"clean terminal"): m.waive_cleanup(data)
+                    self.assertTrue((run/"work").exists())
+                m.atomic(run/"receipt.json",receipt)
+                alive.return_value=True
+                with self.assertRaisesRegex(RuntimeError,"does not prove exit"): m.waive_cleanup(data)
+                self.assertTrue((run/"work").exists())
+                alive.return_value=False
+                with patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")):
+                    m.waive_cleanup(data)
+                    m.waive_cleanup(data)  # Lost command reply can be retried with the same audit record.
+                self.assertFalse((run/"work").exists())
+                self.assertEqual(json.loads((run/"clean.json").read_text())["artifactWaiver"],waiver)
 
     def test_artifact_symlinks_are_not_followed(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
