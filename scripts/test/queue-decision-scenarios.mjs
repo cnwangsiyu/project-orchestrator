@@ -231,6 +231,41 @@ try {
   assert.equal(hardSolBest.option.model,SOL);
   fs.rmSync(queueDecisionFile(f.row));
   console.log('PASS hard --best chooses startable company Sol before personal Astra');
+  for (const capacity of ['priority', '15-minute', '16-minute']) {
+    f=fixture(true);
+    const latest='gpt-6.2-sol';
+    addLane(f,'trae',latest,{mode:'low-priority',readyAt:null,queueState:'queued',position:71,drainPerMin:0});
+    addLane(f,'ttadk',latest);
+    const older=f.raw.lanes.find(l=>l.accountId==='trae'&&l.modelId===SOL);
+    const usage=(used)=>({used,limit:100,resetsAt:now+90*min});
+    f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:latest,priority:'depleted',usage:usage(100)},
+      {bucketId:SOL,priority:capacity==='priority'?'available':'depleted',usage:usage(capacity==='priority'?0:100)}];
+    if(capacity==='priority')Object.assign(older,{mode:'priority',readyAt:now,position:0,queueState:'ready'});
+    else Object.assign(older,{lowQueue:{position:capacity==='15-minute'?15:16,drainPerMin:1}});
+    Object.assign(f.row,{model:latest});
+    Object.assign(f.queue,{position:71,workStarted:false});
+    const args=JSON.parse(f.launch.defaults['route-args']);
+    args[0]='implement';
+    f.launch.defaults['route-args']=JSON.stringify(args);
+    fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+    const context=queueRouteContext(f.row,f.launch,now), expected=capacity==='16-minute'?['ttadk',latest]:['trae',SOL];
+    const options=queueOptions(f.row,f.queue,f.launch,now,context);
+    assert.deepEqual([options[0].account,options[0].model],expected);
+    assert.equal(options[0].bestEligible,true);
+    assert.equal(options[0].automaticDefault,true);
+    if (capacity==='priority') {
+      assert.equal(options[0].candidateTrace.predicates.find(p=>p.ruleId==='pPreviousFloor').ok,true);
+      const olderPlan=queueOptionPlan(context,f.row,f.queue,options[0].candidateId,'no-work-sol',null,true);
+      assert.equal(olderPlan.plan.task.flags.actual,undefined,'the queue source is not carried as an actual tuple');
+      const olderOtherAccount=context.snapshot.lanes.find(l=>l.accountId==='ttadk'&&l.modelId===SOL);
+      const olderCandidate=olderPlan.plan.trace.candidates.find(r=>r.candidate.laneId===olderOtherAccount.id&&r.candidate.effort==='high').candidate;
+      const midTurn=queueOptionPlan(context,f.row,{...f.queue,workStarted:true},olderCandidate.id,'mid-turn-sol',null,true);
+      assert.equal(midTurn.plan.trace.candidates.find(r=>r.candidate.id===olderCandidate.id).predicates
+        .find(p=>p.ruleId==='pPreviousFloor').reason.code,'RETRY_BELOW_ACTUAL_FLOOR',
+        'useful work keeps the actual floor outside the existing same-account release fallback');
+    }
+  }
+  console.log('PASS owner best and auto options use NORMAL Sol order for no-work turns');
   f=fixture(true, []);
   const savedArgs=JSON.parse(f.launch.defaults['route-args']);
   savedArgs[0]='implement-hard';

@@ -50,7 +50,7 @@ export const nextRouteArgs = (args, from, depth, policy = false, alternative = n
     next = setRouteFlag(next, key, excluded.length ? [...new Set(excluded)].join(',') : null);
   }
   next = setRouteFlag(next, 'auto-reroute-depth', depth + 1);
-  if (from.model && from.effort && from.account)
+  if (!from.queueSourceFromReceipt && from.model && from.effort && from.account)
     next = setRouteFlag(next, 'actual', `codex:${from.model}:${from.effort}@${from.account}`);
   next = setRouteFlag(next, 'worker', true);
   if (policy) { next = setRouteFlag(next, 'defensive', null); next = setRouteFlag(next, 'adversarial', true); }
@@ -198,7 +198,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && from.waitedMin >= TRAE_QUEUE_SKIP_MIN)
     && (traeStrongSource(sourceKind, from.model) || depth > 0 && ['trae','ttadk'].includes(sourceKind))
     && from.workStarted === false && !routeFlag(args, 'signing');
-  let next = nextRouteArgs(args, from, depth, policy, alternative);
+  const queueSourceFromReceipt = reason === 'queue-too-slow' && from.workStarted === false;
+  let next = nextRouteArgs(args, { ...from, queueSourceFromReceipt }, depth, policy, alternative);
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
   const usageLimit = companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || reason === 'provider-quota-denied';
@@ -218,6 +219,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
+    ...(queueSourceFromReceipt ? { queueSourceFromReceipt } : {}),
     reason, from, ...(strongHandoff ? { decision: traeStrongDecision } : {}), cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
     alternative, status: 'routing', ...(selection?{selectedOption:selection.option,selection:{noticeId:selection.noticeId,option:selection.option,decidedBy:selection.decidedBy,owner:selection.owner},candidateTrace:selection.option?.candidateTrace??null}:{}), recovery: {
       instructions: sizeHandoff ? 'Re-run the recorded route and launch a fresh thread with continuationPrompt. Verify work from the prior thread before redoing side effects.'

@@ -132,7 +132,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   // An option preview must not invent an escalation to make a rejected tuple eligible.
   if (context.task.tier==='normal' && isAstra(c.modelId)) requireFloor=true;
   const account = candidateParts(snapshot,c).account, attemptId=`queue-choice:${decisionId}`;
-  const actual = context.args && routeFlag(context.args, 'actual');
+  const actual = queue.workStarted && context.args && routeFlag(context.args, 'actual');
   const flags={...context.task.flags,...(actual ? {actual} : {}),'exclude-lane':[context.task.flags['exclude-lane'],`${row.account}:${row.model}`].filter(Boolean).join(','),
     ...(userOK?{'user-ok':userOK}:{})};
   const effort = row.effort ?? context.effort;

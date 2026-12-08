@@ -223,12 +223,13 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const scopedReceipt = r => object(r) && r.project === parsed.project
     && (r.taskId ?? r.name) === id && (r.role ?? 'primary') === role
     && (!r.category || r.category === parsed.category) && r.t <= now;
+  const noWorkCancellation = result => ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(result);
   const terminalReceipts = [];
   for (const r of rows.filter(scopedReceipt)) {
-    if (r.kind === 'queue-cancellation' && ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(r.cancellationResult))
+    if (r.kind === 'queue-cancellation' && noWorkCancellation(r.cancellationResult))
       terminalReceipts.push({...r,state:'cancelled-no-work'});
     if (r.kind === 'reroute' && r.from?.threadId && r.from?.turnId
-      && ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(r.cancellationResult ?? r.from.cancellationResult))
+      && noWorkCancellation(r.cancellationResult ?? r.from.cancellationResult))
       terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
   }
   if (ownedDir) {
@@ -260,6 +261,10 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       && row.account === (r.account ?? r.actual?.accountId) && row.t >= (r.t ?? 0));
     if (receipt && ['starting','queued','running','cancel-pending','UNKNOWN'].includes(r.state))
       r = {...r,state:receipt.state,usefulWork:receipt.state === 'cancelled-no-work' ? false : r.usefulWork};
+    if (receipt?.state === 'cancelled-no-work' && r.state === 'cancelled-no-work' && r.usefulWork === false
+      && (receipt.kind === 'queue-cancellation' || receipt.reason === 'queue-too-slow'))
+      r = {...r,failureKind:'infra',rerouteReason:'queue-too-slow',
+        cancellationEvidenceId:receipt.cancellationEvidenceId ?? `queue-cancellation:${r.thread}:${r.turn}`};
     if (transportOutcome(turnOutcome(r)) || transportOutcome(r)) {
       attempts.push({ ...r, id: r.id ?? `transport-${r.thread}-${r.turn}`, taskId: id, role,
         state: 'transport-failed', failureKind: 'transport-failed' });
@@ -344,18 +349,35 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     }
     for (const row of latest.values()) ingestAttempt({...row,id:row.id??`launch-${row.t}`});
   }
-  // Automatic no-work hops explicitly carry their actual tuple, including when
-  // failures=0. Rebind only the matching, task-scoped cancellation receipt.
-  if (flags.actual && parsed.autoRerouteDepth > 0 && ownedDir) {
+  // A no-work queue source has a separate receipt; do not replace or reinterpret
+  // the actual tuples of earlier quality retries. Keep old recovery argv readable.
+  let queueSource;
+  if (parsed.autoRerouteDepth > 0 && ownedDir) {
     const r = metadata(path.join(ownedDir,'reroute.json'));
     // The directly spawned preflight can forecast the post-cancel route. A
     // pending preview is never reusable cancellation evidence by another run.
     const preflight = r?.status==='routing' && typeof r.pendingCancellationId==='string' && r.pendingCancellationId===env.ORCH_QUEUE_PREFLIGHT;
     const evidenceId = preflight ? r.pendingCancellationId : r?.cancellationEvidenceId;
+    const source = r?.from, previous = attempts[0];
+    const separateQueueSource = r?.queueSourceFromReceipt === true && r.reason === 'queue-too-slow'
+      && source?.workStarted === false && source.threadId && source.turnId && source.account && source.model && source.effort
+      && typeof evidenceId === 'string' && evidenceId.startsWith('cancelled-no-work:')
+      && (preflight || noWorkCancellation(source.cancellationResult));
+    const legacyMatch = !r?.queueSourceFromReceipt && flags.actual && attempts.length === 1 && previous?.actual && source
+      && previous.actual.accountId === source.account && previous.actual.modelId === modelId(source.model)
+      && previous.actual.effort === source.effort;
     if (sameTask(r) && r.depth === parsed.autoRerouteDepth && typeof evidenceId==='string' && evidenceId.length>0
-      && r.from && attempts.length===1
-      && attempts[0].actual.accountId===r.from.account && attempts[0].actual.modelId===modelId(r.from.model)
-      && attempts[0].actual.effort===r.from.effort) {
+      && (separateQueueSource || legacyMatch)) {
+      if (separateQueueSource) {
+        const live = attempts.findIndex(a => a.thread === source.threadId && a.turn === source.turnId
+          && a.actual?.accountId === source.account && a.usefulWork !== true
+          && (['starting','queued','running','cancel-pending','UNKNOWN'].includes(a.state)
+            || a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow'));
+        if (live >= 0) attempts.splice(live, 1);
+        queueSource = { id:evidenceId, taskId:id, role, thread:source.threadId, turn:source.turnId, actualStatus:'KNOWN',
+          actual:{accountId:source.account, modelId:modelId(source.model), effort:source.effort} };
+      }
+      const attempt = queueSource ?? previous;
       const denial = r.reason === 'provider-quota-denied' && personalAccounts.includes(r.from.account) ? metadata(denialFile(shared, r.from.account, personalAccounts)) : null;
       const terminalProviderDenial = denial?.account === r.from.account && denial?.code === 'usageLimitExceeded'
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
@@ -364,7 +386,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         && (r.reason === 'thread-too-large' || r.reason === 'cursor-quota-exhausted' && r.from.account === 'cursor'
           || (['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(r.reason) && r.from.turnId
           && profiles[r.from.account]?.kind === 'ttadk'));
-      Object.assign(attempts[0],{
+      Object.assign(attempt,{
         state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:evidenceId,
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
@@ -378,7 +400,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       if(r.from.workStarted && choice?.midTurn && choice.decisionId===r.selection?.noticeId
         && choice.owner===r.selection.owner && choice.candidateId===r.selection.option?.candidateId
         && choice.candidateId===r.route.plan.primary?.candidate.id)
-        savedQueueChoice={...choice,previousAttemptId:attempts[0].id};
+        savedQueueChoice={...choice,previousAttemptId:attempt.id};
     }
   }
   if (flags['failure-kind'] && !flags.actual && attempts.length && parsed.autoRerouteDepth === 0) {
@@ -410,6 +432,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     addActual({model,effort,account:familyOf(model)==='claude'?'claude':a.kind==='trae'?'assumed-company':'assumed-personal'}, {id:'assumed-first-rung',failureKind:parsed.failures?parsed.failureKind:'infra',assumed:true});
     retryAssumption = `No actual launch history found; assumed first category ladder rung ${model}/${effort} for --failures ${parsed.failures}.`;
   }
+  if (queueSource) attempts.push(queueSource);
   // Public per-thread queue metadata explains the live-attempt gate. Launch
   // time is not queue time, and another turn or a stale sample cannot supply it.
   for (const a of attempts.filter(a => ['starting','queued','running','cancel-pending','UNKNOWN'].includes(a.state))) {

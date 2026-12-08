@@ -69,13 +69,28 @@ const run = (label, config = {}, flags = [], options = {}) => {
       [source]: { t: now, state: 'queued', position: 6, drainPerMin: 1 },
     }));
   }
+  if (options.earlySolSwitch) {
+    tr.models = [source, SOL];
+    tt.models = [source];
+    const resetsAt = now + 120 * min;
+    const priority = options.earlySolSwitch === 'priority';
+    const usage = used => ({ used, limit: 80, resetsAt });
+    tr.quota.daily = { [source]: usage(80), [SOL]: usage(priority ? 0 : 80) };
+    tr.load = { [source]: { percent:108, t:now }, [SOL]: { percent:31, t:now } };
+    const t = now - 5 * min; // The first replayed source sample must not prune the sibling's sample as future-dated.
+    fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
+      [source]: { t, state: 'queued', position: 71, drainPerMin: 0 },
+      ...(!priority ? { [SOL]: { t, state: 'queued', position: options.earlySolSwitch, drainPerMin: 1,
+        lowQueue: { t, position: options.earlySolSwitch, drainPerMin: 1 } } } : {}),
+    }));
+  }
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now - (options.expiredCache ? 20 * min : 0), claude: [{ label: 'week', used: 10, resetsAt: now + 120 * 60 * min, windowMins: 10080 }],
     codexAccounts: [...personal, tt, tr, ...(config.everyHop || options.peerReady ? [{...tt,name:'peer',kind:'trae',models:[ASTRA],healthy:true,live:true,reason:null,usage:{used:10,limit:100,resetsAt:now+3600000}}] : [])], errors: {}, history: {} }));
   if (hardStrong) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     [source]: { t: now, state: 'queued', position: 20, drainPerMin: 2 },
   }));
   if (options.defer) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({ [SOL]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
-  if (options.canonical) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
+  if (options.canonical && !options.earlySolSwitch) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     [ASTRA]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
   fs.writeFileSync(log, JSON.stringify({ t: now, project: 'reroute', name: label, category: 'analysis',
     pick: { vendor: 'codex', model: SOL, effort: 'high', account: options.personalSource ? sourceAccount : 'trae' } }) + '\n');
@@ -144,8 +159,8 @@ const run = (label, config = {}, flags = [], options = {}) => {
     '--auto-reroute-depth', String(options.depth ?? 0), ...(!options.noRouteArgs?['--queue-patience-min', String(options.patience ?? 5)]:[]),
     ...(options.stallMin === undefined ? [] : ['--stall-min', String(options.stallMin)]),
     ...(options.altStart === undefined ? [] : ['--queue-alt-start-min', String(options.altStart)]),
-    ...(options.canonical ? ['--queue-alternative', JSON.stringify({ model: SOL, account: 'ttadk', basis: 'reset',
-      startDelayMin: 5, routeArgs: [...routeArgs, '--exclude-lane', `trae:${SOL}`] })] : []),
+    ...(options.canonical ? ['--queue-alternative', JSON.stringify({ model: source, account: 'ttadk', basis: 'reset',
+      startDelayMin: 5, routeArgs: [...routeArgs, '--exclude-lane', `trae:${source}`] })] : []),
     '--log', path.join(task, 'worker.jsonl'), '--out', path.join(task, 'final.md'),
     ...(options.requireModel ? ['--require-model'] : []),
     ...(options.workerBackground ? ['--background'] : []),
@@ -276,6 +291,20 @@ try {
   const retry = JSON.parse(fs.readFileSync(path.join(hopped.task, 'reroute.json'))).route;
   const cursorRows = retry.plan.trace.candidates.filter(r => r.candidate.accountId === 'cursor');
   assert.ok(cursorRows.length && cursorRows.every(r => r.predicates.some(p => p.reason?.code === 'CAPABILITY_GIT_WRITE')));
+  for (const capacity of ['priority', 15, 16]) {
+    const latest='gpt-6.2-sol';
+    const switched=run(`early-sol-switch-${capacity}`,{queueAgeMin:5,samples:[[0,71],[5*min,71]]},
+      [],{source:latest,earlySolSwitch:capacity,canonical:true,ttReady:true,category:'implement'});
+    assert.equal(switched.status,0,switched.stderr+switched.stdout);
+    const {from,to,cancellationResult}=switched.rows.find(row=>row.kind==='reroute');
+    assert.equal(from.workStarted,false);
+    assert.equal(cancellationResult,'confirmed-interrupted-no-work');
+    const recovery=JSON.parse(fs.readFileSync(path.join(switched.task,'reroute.json')));
+    const older = recovery.candidateTrace.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === SOL && r.candidate.effort === 'high');
+    assert.deepEqual([to.account,to.model],capacity===16?['ttadk',latest]:['trae',SOL],
+      `6.1 capacity: ${capacity}; start: ${older?.estimate.startDelayMin}; ${older?.predicates.filter(p => !p.ok).map(p => p.reason?.code)}`);
+    assert.equal(routeFlag(recovery.routeArgs,'actual'),null,'the queue source is not a prior quality tuple');
+  }
   const strongOptions = { strong: true, source: 'gpt-6.2-sol' };
   const strong = run('strong-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], strongOptions);
   assert.equal(strong.status, 0, strong.stderr + strong.stdout);

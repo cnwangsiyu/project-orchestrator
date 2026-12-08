@@ -106,6 +106,46 @@ try {
       pick(`${latest} units with absent/long/stale start goes to TTADK`, { latest, ttadk: true, telemetry }, OLD, 'ttadk');
     }
   }
+  pick('depleted 6.2 with zero drain skips to priority 6.1 at initial routing',
+    { older: 80, ttadk: true, telemetry: { [SOL]: { ...queue(5), drainPerMin: 0 } } }, OLD);
+  const actual = `codex:${SOL}:high@trae`;
+  const priorFailed = fixture({ older: 80, ttadk: true, flags: ['--failures', '1', '--actual', actual] });
+  const priorFloor = result => result.plan.trace.candidates.find(r =>
+    r.candidate.accountId === 'trae' && r.candidate.modelId === OLD && r.candidate.effort === 'high')
+    .predicates.find(p => p.ruleId === 'pPreviousFloor');
+  assert.equal(priorFloor(priorFailed).reason.code, 'RETRY_BELOW_ACTUAL_FLOOR');
+  const evidenceId = 'cancelled-no-work:fixture';
+  const receipt = { name: 'fixture', project: 'UNKNOWN', category: 'implement', depth: 1, status: 'routing',
+    reason: 'queue-too-slow', queueSourceFromReceipt: true, pendingCancellationId: evidenceId,
+    from: { account: 'trae', model: SOL, effort: 'high', threadId: 'source', turnId: 'turn', workStarted: false, waitedMin: 5 } };
+  const receiptFile = path.join(tmp, 'reroute.json');
+  fs.writeFileSync(receiptFile, JSON.stringify(receipt));
+  const switchFlags = ['--task-dir', tmp, '--auto-reroute-depth', '1', '--exclude-lane', `trae:${SOL}`];
+  assert.equal(priorFloor(fixture({ older: 80, ttadk: true, flags: switchFlags })).reason.code, 'PREVIOUS_ATTEMPT_UNKNOWN',
+    'a pending preview is not evidence for an ordinary route');
+  fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, status: 'following', cancellationEvidenceId: evidenceId,
+    from: { ...receipt.from, cancellationResult: 'confirmed-interrupted-no-work' } }));
+  pick('confirmed early no-work recovery has no 6.2 floor', { older: 80, ttadk: true, telemetry: {}, flags: switchFlags }, OLD);
+  const failedThenQueued = fixture({ older: 80, ttadk: true, flags: [...switchFlags, '--failures', '1', '--actual', actual] });
+  assert.equal(priorFloor(failedThenQueued).reason.code, 'RETRY_BELOW_ACTUAL_FLOOR',
+    'a queued turn on the same tuple cannot erase an earlier real quality failure');
+  assert.equal(failedThenQueued.task.previousAttempts.length, 2);
+  fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, queueSourceFromReceipt: undefined, status: 'following',
+    cancellationEvidenceId: evidenceId, from: { ...receipt.from, cancellationResult: 'confirmed-interrupted-no-work' } }));
+  pick('legacy early no-work recovery argv does not impose the 6.2 floor',
+    { older: 80, ttadk: true, telemetry: {}, flags: [...switchFlags, '--actual', actual] }, OLD);
+  const hardFlags = ['--task-dir', tmp, '--auto-reroute-depth', '1', '--exclude-lane', `trae:${ASTRA}`];
+  fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, category: 'implement-hard', status: 'following',
+    cancellationEvidenceId: evidenceId, from: { ...receipt.from, model: ASTRA, cancellationResult: 'confirmed-interrupted-no-work' } }));
+  for (const minutes of [0, 15, 16, null]) {
+    const result = fixture({ category: 'implement-hard', flags: hardFlags, latest: minutes === 0 ? 80 : 0,
+      telemetry: minutes ? { [SOL]: queue(minutes) } : {}, grant: false });
+    const sol = result.plan.trace.candidates.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === SOL && r.candidate.effort === 'xhigh');
+    assert.equal(sol.predicates.find(p => p.ruleId === 'pPreviousFloor').ok, true, 'no unused Astra quality floor');
+    const availability = sol.predicates.find(p => p.ruleId === 'pAvailable');
+    if (minutes === 0 || minutes === 15) assert.equal(availability.ok, true, `HARD Sol start: ${minutes}`);
+    else assert.equal(availability.reason.code, 'QUEUE_SUCCESSOR_NOT_STARTABLE', `HARD Sol start: ${minutes}`);
+  }
   // A queue switch evaluates exactly the same NORMAL capacity and Astra guard.
   for (const result of [tonight, fixture({ legacy: 1 }), fixture({ legacy: 1, astra: 1 })]) {
     const row = { owner: 'fixture-owner', account: 'trae', model: SOL, effort: 'high', thread: 'fixture', turn: 'turn', runId: 'run' };

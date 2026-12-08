@@ -4,11 +4,11 @@ import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAI
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
-  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, traeStrongDecision } from './policy.mjs';
+  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { quotaHeadroomText } from './quota-headroom.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
-import { normalCompanyCanServe } from './company-service.mjs';
+import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
 import { unavailableDayQuota, previousReleaseFallback, independentReleasePool } from './release-fallback.mjs';
@@ -18,6 +18,8 @@ const pass = (id) => result(id);
 const deny = (id, code, text, c, extra) => result(id, code, text, [c.id], extra);
 const effortIndex = (e) => EFFORTS.indexOf(e);
 const sameSet = (a, b) => stable([...a].sort()) === stable([...b].sort());
+const noWorkQueueHandoff = a => a.rerouteReason === 'queue-too-slow' && a.failureKind === 'infra'
+  && a.state === 'cancelled-no-work' && a.usefulWork === false && a.cancellationEvidenceId;
 export function approvalScope(t, c, action) {
   return { taskId: t.taskId, constraintHash: t.constraintHash, roles: [t.role], action, accounts: [c.accountId], models: [c.modelId],
     efforts: [c.effort], artifactHash: t.artifactRevision, origins: t.allowedOrigins, apps: t.allowedApps, allowPersonalWithCompany: false };
@@ -86,6 +88,16 @@ export function pAvailable(t, s, c, context = {}) {
     const gate = approvalGate(t, c, 'reset-redemption', code, text);
     return deny('pAvailable', code, text, c, { gate: { ...gate, scope: { ...gate.scope, cardId: card.cardId },
       ...(approval ? { state: 'wait', approvalRef: approval.id } : {}) } });
+  }
+  // Do not replace a queued HARD Astra turn with an unservable company Sol.
+  // This is a startability check, not a quality floor from the unused Astra.
+  if (t.tier === 'hard' && company(a) && ['sol', 'gpt-5.6-sol'].includes(policyModel(m.id))
+    && t.previousAttempts.some(prior => prior.taskId === t.taskId && (prior.role ?? 'primary') === t.role
+      && noWorkQueueHandoff(prior) && isAstra(prior.actual?.modelId))) {
+    const estimate = estimateCandidate(t, s, c);
+    if (known(a.providerDenied) === true || !Number.isFinite(estimate.startDelayMin)
+      || !companyRowCanServe(s, { candidate:c, estimate, predicates:[] }))
+      return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE', 'A HARD Astra queue can switch to company Sol only with a confirmed start within 15 minutes.', c);
   }
   if (known(a.providerDenied) === true) return deny('pAvailable', 'PROVIDER_QUOTA_DENIED', 'Provider explicitly denied quota capacity.', c,
     { reconsiderAt: known(a.denialResetAt) > s.decisionAt ? known(a.denialResetAt) : null });
@@ -216,10 +228,8 @@ export function pPreviousFloor(t, s, c, context = {}) {
     && c.family === 'gpt' && !['sol', 'astra'].includes(policyModel(c.modelId)))
     return deny('pPreviousFloor', 'RETRY_LIGHT_REQUIRES_SOL', 'A failed light quality rung requires the Sol retry or a stronger model.', c);
   for (const a of relevant) {
-    // A confirmed no-work handoff at the queue deadline is capacity evidence, not a
-    // quality attempt. Re-run the ordinary ladder with the source lane excluded.
-    if (a.rerouteDecision === traeStrongDecision && a.state === 'cancelled-no-work'
-      && a.usefulWork === false && a.cancellationEvidenceId) continue;
+    // A confirmed no-work queue handoff is capacity evidence, not a quality attempt.
+    if (noWorkQueueHandoff(a)) continue;
     // Category-qualified company recovery may step back from a personal model
     // that was merely executed/completed, while genuine quality rejection and
     // every company actual tuple still retain their established floor.
