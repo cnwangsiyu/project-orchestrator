@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { object, nonnegative } from './pipeline/common.mjs';
+import { loginFact } from './company-login.mjs';
 const read=file=>{try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}};
 const windows=v=>Array.isArray(v)&&v.every(w=>object(w)&&nonnegative(w.used));
 const good=a=>object(a)&&typeof a.name==='string'&&Array.isArray(a.models)&&a.models.every(m=>typeof m==='string')
@@ -55,7 +56,12 @@ export function saveRoutingObservations(file,data) {
   try {
     fs.mkdirSync(lock);held=true;
     const next=mergeRoutingObservations(data,read(target));
-    const clean={checkedAt:next.checkedAt,codexAccounts:next.codexAccounts.filter(good).map(a=>Object.fromEntries(keys.filter(k=>Object.hasOwn(a,k)).map(k=>[k,a[k]])))};
+    const clean={checkedAt:next.checkedAt,codexAccounts:next.codexAccounts.filter(good).map(a=>{
+      const account=Object.fromEntries(keys.filter(k=>Object.hasOwn(a,k)).map(k=>[k,a[k]]));
+      const login=loginFact(a.companyLogin);
+      if(login) account.companyLogin=login;
+      return account;
+    })};
     if(windows(next.claude)) {clean.claude=next.claude;clean.claudeSeenAt=next.claudeSeenAt??next.checkedAt;}
     writeJson(target,clean);
   } catch { /* retain the existing last-good file */ }

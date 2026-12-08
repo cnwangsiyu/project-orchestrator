@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { nodeCliEnv } from './lib/node-cli-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -190,7 +191,7 @@ try {
   // A fast child can report readiness before the parent reads its PID identity.
   const active = ensureTracker(rulesVersion ? { rulesVersion } : {});
   child = spawn(command, cliPaths ? canonicalLaunchArgv(commandArgs, opts.cwd) : commandArgs, { cwd: opts.cwd, detached: process.platform !== 'win32',
-    env, stdio: ['ignore', 'pipe', 'pipe'] });
+    env: nodeCliEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data',chunk=>{
     if(logFd!==undefined) fs.writeSync(logFd,chunk); else process.stdout.write(chunk);
     stdoutPending=(stdoutPending+chunk.toString()).slice(-65536);

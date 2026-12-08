@@ -106,7 +106,8 @@ try {
   for(const part of [...proxyState.accounts,...proxyState.lanes]) if((part.accountId??part.id)==='ttadk') part.capabilities.search.value=true;
   fs.writeFileSync(env.CODEX_ACCOUNTS,JSON.stringify({ttadk:{kind:'ttadk',home:proxyHome}}));
   const proxyCommand=cli(['lookup','--exclude-account','trae'],proxyState).pick.command;
-  const inner=execFileSync('/bin/sh',['-c',`printf '%s' ${proxyCommand.match(/-- sh -c (.*)$/)[1]}`],{encoding:'utf8'});
+  assert.ok(proxyCommand.startsWith('PATH=') && proxyCommand.includes(path.dirname(process.execPath)));
+  const inner=execFileSync('/bin/sh',['-c',`printf '%s' ${proxyCommand.match(/-- \/bin\/sh -c (.*)$/)[1]}`],{encoding:'utf8'});
   assert.match(inner,/proxy.*&& CODEX_HOME=.* codex exec/,'the selected home applies to exec after proxy setup');
   fs.rmSync(env.CODEX_ACCOUNTS);
   const hub=cli(['implement','--impact','service']);assert.equal(hub.pick.workerArgs[hub.pick.workerArgs.indexOf('--cwd')+1],'<workspace>');

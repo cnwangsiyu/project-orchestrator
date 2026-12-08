@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { readRegularFile } from './shared-file.mjs';
+import { NODE_CLI_BIN_DIR, nodeCliEnv } from './node-cli-env.mjs';
 
 const probes = Object.freeze({
   ttadk: { args: ['auth', 'status', '-f', 'json'], fix: '! ttadk auth login sso' },
@@ -8,19 +9,26 @@ const probes = Object.freeze({
   cursor: { args: ['status'], fix: '! "${RULES_SHARED:-${ORCH_ROOT:-$HOME/.claude/orchestrator}/_shared}/cursor-worker/bin/run-cursor" login' },
 });
 export const LOGIN_ALERT_OWNER = '9850afbb-edd7-492b-b885-913ccbf40020';
-export const isCompanyLoginWake = row => row.owner === LOGIN_ALERT_OWNER && row.event === 'message'
-  && row.kind === 'risk' && row.wake === true && typeof row.alertId === 'string' && row.alertId.startsWith('company-login:');
+export const isCompanyStatusWake = row => row.owner === LOGIN_ALERT_OWNER && row.event === 'message'
+  && row.kind === 'risk' && row.wake === true && typeof row.alertId === 'string'
+  && /^(?:company-login|company-cli):/.test(row.alertId);
 export const companyLoginKind = kind => Object.hasOwn(probes, kind);
 export const loginAccountId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(value);
 const time = value => Number.isFinite(value) && value >= 0 && value <= 8.64e15 ? value : null;
 export const loginStateFile = shared => path.join(shared, 'company-login-alerts.json');
+const problemText = Object.freeze({
+  'cli-not-runnable': 'CLI not runnable (cli-not-runnable)',
+  'status-timeout': 'login status unknown (timeout; status-timeout)',
+  'status-unknown': 'login status unknown (unrecognized response; status-unknown)',
+});
+export const loginToolProblem = value => Object.hasOwn(problemText, value) ? value : null;
+export const loginToolProblemText = problem => problemText[problem];
 
 // Unknown is not signed out: missing binaries, transport errors and unfamiliar status formats give no evidence.
 export function parseCompanyLogin(kind, { status, stdout = '', stderr = '', error } = {}, checkedAt = Date.now()) {
   if (!companyLoginKind(kind) || error || ![0, 1].includes(status)) return null;
   let state, expiresAt = null;
   if (kind === 'ttadk') {
-    if (status !== 0) return null;
     try {
       const { providers } = JSON.parse(stdout);
       if (!Array.isArray(providers) || providers.some(row => typeof row?.provider !== 'string')) return null;
@@ -40,10 +48,22 @@ export function parseCompanyLogin(kind, { status, stdout = '', stderr = '', erro
 }
 
 export function probeCompanyLogin(kind, bin, { run = spawnSync, now = Date.now, timeout = 6000 } = {}) {
-  if (!companyLoginKind(kind) || typeof bin !== 'string' || !path.isAbsolute(bin)) return null;
+  if (!companyLoginKind(kind) || typeof bin !== 'string' || !path.isAbsolute(bin))
+    return { login: null, problem: 'cli-not-runnable' };
   const checkedAt = now();
-  return parseCompanyLogin(kind, run(bin, [...probes[kind].args],
-    { encoding: 'utf8', timeout, maxBuffer: 65536, stdio: ['ignore', 'pipe', 'pipe'] }), checkedAt);
+  const result = run(bin, [...probes[kind].args], { encoding: 'utf8', timeout, maxBuffer: 65536,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: nodeCliEnv(kind === 'cursor' ? { ...process.env, ORCHESTRATOR_NODE_BIN_DIR: NODE_CLI_BIN_DIR } : process.env) });
+  if (result.error?.code === 'ETIMEDOUT') return { login: null, problem: 'status-timeout' };
+  const login = parseCompanyLogin(kind, result, checkedAt);
+  if (login) return { login, problem: null };
+  let validJson = false;
+  if (kind === 'ttadk') try { JSON.parse(result.stdout); validJson = true; } catch {}
+  const unrunnable = ['ENOENT', 'EACCES', 'ENOEXEC', 'EPERM'].includes(result.error?.code)
+    || [126, 127].includes(result.status)
+    || /\benv:\s+node:\s+(?:No such file or directory|not found)\b/i.test(result.stderr ?? '')
+    || (Number.isInteger(result.status) && result.status !== 0 && !validJson);
+  return { login: null, problem: unrunnable ? 'cli-not-runnable' : 'status-unknown' };
 }
 
 export function loginFact(value) {

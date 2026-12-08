@@ -17,9 +17,11 @@ import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
 import { traeContextWindow } from '../trae-context.mjs';
-import { loginIssue, loginIssueText } from '../company-login.mjs';
+import { loginIssue, loginIssueText, loginToolProblemText } from '../company-login.mjs';
+import { NODE_CLI_BIN_DIR, SYSTEM_CLI_PATH } from '../node-cli-env.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
+const providerPath = `PATH=${shellQuote(NODE_CLI_BIN_DIR)}:"\${PATH:-${SYSTEM_CLI_PATH}}"`;
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
   ? [b.queued && 'queue observed', b.reasons.find(r => /^(start cannot be confirmed|recent Astra queue|daily bucket depleted)/.test(r)),
     b.load ? `${b.model} load ${b.load.percent}%` : 'no fresh model load reading'].filter(Boolean).join(', ') : null;
@@ -233,7 +235,7 @@ export function presentRoute(plan, view, context) {
     const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
       company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,
       ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
-    const audit=command(['node',`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
+    const audit=command([process.execPath,`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
       '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
     if(vendor==='claude') {
       const review = /^(?:review(?:-high)?|second-opinion)$/.test(task.category);
@@ -242,7 +244,7 @@ export function presentRoute(plan, view, context) {
       const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
-      out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command(['node',`${root}/scripts/launch-claude-worker.mjs`,metadata,
+      out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
         'claude','--bg','--remote-control',...(browserScope ? ['--chrome'] : []),'--permission-mode','bypassPermissions','-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
       return out;
     }
@@ -265,7 +267,7 @@ export function presentRoute(plan, view, context) {
     out.workerArgs=args;
     if (a.kind === 'cursor') {
       out.launcher = 'cursor-cli';
-      out.command = command(['node', `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
+      out.command = command([process.execPath, `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
       return out;
     }
     const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
@@ -275,17 +277,17 @@ export function presentRoute(plan, view, context) {
       const sandboxArgs=readOnlyNetwork?['-c',`default_permissions="${profile}"`,'-c',`permissions.${profile}.extends=":read-only"`,
         '-c',`permissions.${profile}.network.enabled=${task.flags.network==='on'}`]:['-s',task.sandbox];
       const accountEnv=profiles[an]?.home?`CODEX_HOME=${shellQuote(profiles[an].home)} `:'';
-      const inner=(a.kind==='ttadk'&&known(a.capabilities.search)?`${command(['node',`${root}/scripts/codex-worker.mjs`,'--account',an,'proxy'])} >/dev/null && `:'')+accountEnv+command([bin,'exec','--skip-git-repo-check','-C',cwd,...sandboxArgs,'-m',launchModel,'-c',`model_reasoning_effort="${c.effort}"`,
+      const inner=(a.kind==='ttadk'&&known(a.capabilities.search)?`${command([process.execPath,`${root}/scripts/codex-worker.mjs`,'--account',an,'proxy'])} >/dev/null && `:'')+accountEnv+command([bin,'exec','--skip-git-repo-check','-C',cwd,...sandboxArgs,'-m',launchModel,'-c',`model_reasoning_effort="${c.effort}"`,
         ...(window === undefined ? [] : ['-c', `model_context_window=${window}`]),
         ...(task.flags.network&&task.sandbox==='workspace-write'?['-c',`sandbox_workspace_write.network_access=${task.flags.network==='on'}`]:[]),
           '-c', `shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE=${JSON.stringify(sharedCliEnv.BYTEDCLI_NO_AUTO_UPGRADE)}`,
         ])+' -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
       out.launcher=a.kind==='trae'?'traecli-exec':'codex-exec';
-      out.command=command(['sh',`${root}/scripts/run-tracked.sh`,'--name',name,'--account',an,'--model',c.modelId,'--effort',c.effort,'--cwd',cwd,
+      out.command=providerPath+' '+command(['/bin/sh',`${root}/scripts/run-tracked.sh`,'--name',name,'--account',an,'--model',c.modelId,'--effort',c.effort,'--cwd',cwd,
         '--project',task.project,'--task',f.task??name,'--task-dir',taskDir,'--route-id',plan.routeId,'--role',s.role,
         ...(primary?['--route-args',JSON.stringify(routeArgs),'--prompt',prompt,'--sandbox',launchSandbox]:[]),
-        '--out',paths.out,'--log',paths.log,'--inject-rules','on',...(owner?['--owner',owner]:[]),'--','sh','-c',`${audit} && ${inner}`]);
-    } else out.command=command(['node',`${root}/scripts/codex-worker.mjs`,...args,prompt]);
+        '--out',paths.out,'--log',paths.log,'--inject-rules','on',...(owner?['--owner',owner]:[]),'--','/bin/sh','-c',`${audit} && ${inner}`]);
+    } else out.command=command([process.execPath,`${root}/scripts/codex-worker.mjs`,...args,prompt]);
     return out;
   };
   if(c) {
@@ -422,8 +424,12 @@ export function presentRoute(plan, view, context) {
   why.push(...new Set(plan.rejected.filter(r=>['BROWSER_RUNTIME_UNAVAILABLE','hub-draining'].includes(r.reason?.code)).map(r=>r.reason.text)));
   if(!why.length) why.push(...(plan.reasons??[plan.reason]).filter(Boolean).map((r)=>r.text));
   const seats = [seat, ...plan.reviewers, ...(plan.reviewerProposals ?? [])];
+  const loginProbeProblems = context.loginProbeProblems ?? [];
+  for (const { account, problem } of loginProbeProblems)
+    why.push(`company lane ${account}: ${loginToolProblemText(problem)}; report the tool problem to the rules owner`);
   if (seats.some(row => row && !company(candidateParts(snapshot, row.candidate).account))) {
     for (const a of snapshot.accounts) {
+      if (loginProbeProblems.some(problem => problem.account === a.id)) continue;
       const issue = loginIssue(a.kind, a.id, a.companyLogin, snapshot.decisionAt);
       if (issue) why.push(loginIssueText(issue, true));
     }

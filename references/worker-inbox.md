@@ -331,8 +331,14 @@ running worker. The duty board's quota section keeps a red line with the manual
 re-login command until recovery. Personal picks and proposals include the login
 reason in the route output and ledger; approval requirements do not change.
 Only status and timestamps leave the probes. An inconclusive probe is not treated
-as sign-out or recovery. Personal accounts and the separate Kerberos keeper are
-not part of this company-lane monitor.
+as sign-out or recovery, and it does not overwrite or renew the shared last-good
+login observation. A non-runnable CLI, timeout, or unrecognized status instead
+reports a separate tool problem to the rules owner, with no sign-in instruction.
+Provider subprocesses put the currently running Node binary's directory first
+on PATH, including under launchd and when the calling shell has no Node on PATH.
+Existing Cursor installations need the updated `run-cursor-worker.sh` wrapper
+to pass that directory through their isolated environment. Personal accounts
+and the separate Kerberos keeper are not part of this company-lane monitor.
 
 ### Owner installation on macOS
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { isMain } from './lib/is-main.mjs';
 import { monitorCompanyLogins } from './lib/company-login-monitor.mjs';
+import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -37,7 +38,7 @@ function restartSafeFlight(inFlight) {
 const idle = (agent, state) => agent.kind === 'background' && agent.status === 'idle' && terminal(agent.state)
   && terminal(state.state) && restartSafeFlight(state.inFlight);
 
-const runClaude = async args => (await promisify(execFile)('claude', args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 })).stdout;
+const runClaude = async args => (await promisify(execFile)(nodeCliCommand('claude'), args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, env: nodeCliEnv() })).stdout;
 const listAgents = async run => {
   const result = JSON.parse(await run(['agents', '--json']));
   if (!Array.isArray(result) || result.some(row => !row || typeof row !== 'object')) throw Error('invalid agent list');

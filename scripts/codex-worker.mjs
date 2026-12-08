@@ -4,6 +4,8 @@ import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } 
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
 import { runCursor } from './lib/cursor-worker.mjs';
+import { loginToolProblemText, probeCompanyLogin } from './lib/company-login.mjs';
+import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
 import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
@@ -980,7 +982,7 @@ ${END}
   // Install them; `plugin add` keeps the entries above as they are.
   const installed = [], failed = [];
   for (const id of [...bundled.map((p) => `${p}@chatgpt-bundled`), ...(hasRuntime ? docPlugins.map((p) => `${p}@openai-primary-runtime`) : [])]) {
-    try { execFileSync('codex', ['plugin', 'add', id], { env: { ...process.env, CODEX_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000 }); installed.push(id); }
+    try { execFileSync(nodeCliCommand('codex'), ['plugin', 'add', id], { env: nodeCliEnv({ ...process.env, CODEX_HOME: home }), stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000 }); installed.push(id); }
     catch (e) { failed.push(`${id} (${String(e.stderr || e.message).trim().split('\n')[0]})`); }
   }
   // Remember on the account profile that this home can take browser work (route.mjs reads it).
@@ -996,14 +998,14 @@ ${END}
 if (cmd === 'ttadk-setup') {
   const name = typeof opts.name === 'string' ? opts.name : 'ttadk';
   let ttadkBin = '';
-  try { ttadkBin = execFileSync('/bin/zsh', ['-lc', 'command -v ttadk'], { encoding: 'utf8' }).trim(); } catch {}
+  try { ttadkBin = execFileSync('/bin/sh', ['-c', 'command -v ttadk'], { encoding: 'utf8', env: nodeCliEnv() }).trim(); } catch {}
+  if (!ttadkBin) try { ttadkBin = execFileSync('/bin/zsh', ['-lc', 'command -v ttadk'], { encoding: 'utf8' }).trim(); } catch {}
   if (!ttadkBin) die('ttadk not found: npm install -g @byted/ttadk@latest --registry=https://bnpm.byted.org', 1);
-  let st = null;
-  try { st = JSON.parse(execFileSync(ttadkBin, ['auth', 'status', '-f', 'json'], { encoding: 'utf8', timeout: 30000 })); } catch {}
-  const sso = (st?.providers ?? []).find((x) => x.provider === 'sso');
-  if (sso?.status !== 'active') die('TTADK SSO is not logged in: ask the user to run `! ttadk auth login sso`', 1);
+  const sso = probeCompanyLogin('ttadk', ttadkBin, { timeout: 30000 });
+  if (sso.problem) die(`TTADK: ${loginToolProblemText(sso.problem)}; report the tool problem to the rules owner`, 1);
+  if (sso.login.state !== 'active') die('TTADK SSO is not logged in: ask the user to run `! ttadk auth login sso`', 1);
   let models = [];
-  try { models = ((j) => (Array.isArray(j) ? j : j.models ?? []))(JSON.parse(execFileSync(ttadkBin, ['models', '-f', 'json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }))).filter((m) => (m.availableAgents ?? []).includes('codex')).map((m) => m.id); } catch {}
+  try { models = ((j) => (Array.isArray(j) ? j : j.models ?? []))(JSON.parse(execFileSync(ttadkBin, ['models', '-f', 'json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() }))).filter((m) => (m.availableAgents ?? []).includes('codex')).map((m) => m.id); } catch {}
   const reg = readAccounts();
   reg.main ??= { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' };
   const home = path.resolve(typeof opts.home === 'string' ? opts.home : reg[name]?.home ?? path.join(os.homedir(), `.codex-${name}`));
@@ -1079,8 +1081,8 @@ if (cmd === 'probe') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-probe-'));
   let out = '', ok = false;
   try {
-    out = execFileSync(PROF.bin ?? 'traecli', ['exec', '--skip-git-repo-check', '-C', dir, '-s', 'read-only', '-m', opts.model, '-c', 'model_reasoning_effort="low"', '--json', 'Reply with the single word OK.'],
-      { encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'] });
+    out = execFileSync(nodeCliCommand(PROF.bin ?? 'traecli'), ['exec', '--skip-git-repo-check', '-C', dir, '-s', 'read-only', '-m', opts.model, '-c', 'model_reasoning_effort="low"', '--json', 'Reply with the single word OK.'],
+      { encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'], env: nodeCliEnv() });
     ok = /"type":"turn\.completed"/.test(out) && !/"type":"(turn\.failed|error)"/.test(out);
   } catch (e) { out = String(e.stdout ?? '') + String(e.stderr ?? e.message); }
   fs.rmSync(dir, { recursive: true, force: true });
@@ -1113,13 +1115,14 @@ if (cmd === 'trae-setup') {
   if (opts['headless-playwright'] && opts['no-headless-playwright']) die('choose --headless-playwright or --no-headless-playwright');
   const name = typeof opts.name === 'string' ? opts.name : 'trae';
   let bin = '';
-  try { bin = execFileSync('/bin/zsh', ['-lc', 'command -v traex || ls ~/.local/bin/traex'], { encoding: 'utf8' }).trim().split('\n')[0]; } catch {}
+  try { bin = execFileSync('/bin/sh', ['-c', 'command -v traex'], { encoding: 'utf8', env: nodeCliEnv() }).trim(); } catch {}
+  if (!bin) try { bin = execFileSync('/bin/zsh', ['-lc', 'command -v traex || ls ~/.local/bin/traex'], { encoding: 'utf8' }).trim().split('\n')[0]; } catch {}
   if (!bin) die('TRAE CLI not found: sh -c "$(curl -fsSL https://code.byted.org/api/tos-proxy/download/traex_install.sh)"', 1);
-  let status = '';
-  try { status = execFileSync('/bin/sh', ['-c', '"$0" login status 2>&1', bin], { encoding: 'utf8', timeout: 30000 }); } catch (e) { status = String(e.stdout ?? ''); } // it prints to stderr
-  if (!/logged in/i.test(status) || /not logged in/i.test(status)) die('TRAE CLI is not logged in: run `traecli login --git-code` (or ask the user to run `! traecli login --sso`)', 1);
+  const status = probeCompanyLogin('trae', bin, { timeout: 30000 });
+  if (status.problem) die(`TRAE: ${loginToolProblemText(status.problem)}; report the tool problem to the rules owner`, 1);
+  if (status.login.state !== 'active') die('TRAE CLI is not logged in: ask the user to run `! traecli login --sso`', 1);
   let ids = [];
-  try { ids = execFileSync(bin, ['models'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').map((l) => l.trim()).filter((l) => /^[A-Za-z0-9][\w.-]*$/.test(l)); } catch {}
+  try { ids = execFileSync(bin, ['models'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() }).split('\n').map((l) => l.trim()).filter((l) => /^[A-Za-z0-9][\w.-]*$/.test(l)); } catch {}
   if (!newestRelease(ids, 'sol')) die(`TRAE CLI lists no current Sol (models: ${ids.join(', ') || 'none'})`, 1);
   const home = path.join(os.homedir(), '.trae'), cfg = path.join(home, 'traecli.toml');
   let toml = fs.existsSync(cfg) ? fs.readFileSync(cfg, 'utf8') : '';
@@ -1143,13 +1146,13 @@ if (cmd === 'trae-setup') {
   const bundled = path.join(os.homedir(), '.codex', '.tmp', 'bundled-marketplaces', 'openai-bundled', 'plugins');
   const want = [...['documents', 'pdf', 'spreadsheets', 'presentations', 'template-creator'].map((p) => path.join(runtime, p)), path.join(bundled, 'visualize')];
   let have = '';
-  try { have = execFileSync(bin, ['plugin', 'list'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] }); } catch {}
+  try { have = execFileSync(bin, ['plugin', 'list'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], env: nodeCliEnv() }); } catch {}
   const plugins = [], missing = [];
   for (const dir of want) {
     const pn = path.basename(dir);
     if (!fs.existsSync(dir)) { missing.push(`${pn} (not unpacked: open the ChatGPT app once)`); continue; }
     if (new RegExp(`^\\s*id: ${pn}@`, 'm').test(have)) { plugins.push(pn); continue; }
-    try { execFileSync(bin, ['plugin', 'install', '--type', 'local', '--yes', dir], { encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] }); plugins.push(pn); }
+    try { execFileSync(bin, ['plugin', 'install', '--type', 'local', '--yes', dir], { encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'], env: nodeCliEnv() }); plugins.push(pn); }
     catch (e) { missing.push(`${pn} (${String(e.stderr || e.message).trim().split('\n')[0]})`); }
   }
   const reg = readAccounts();
@@ -1362,7 +1365,8 @@ if (cmd === 'hub') {
   // home in ~/.trae, so CODEX_HOME is not passed on.
   const trae = PROF?.kind === 'trae';
   const env = { ...process.env, ...sharedCliEnv }; if (trae) delete env.CODEX_HOME;
-  spawn(trae ? PROF.bin : 'codex', ['app-server', '--listen', hub], { detached: true, stdio: ['ignore', out, out], cwd: os.homedir(), env }).unref();
+  spawn(nodeCliCommand(trae ? PROF.bin : 'codex', env, os.homedir()), ['app-server', '--listen', hub],
+    { detached: true, stdio: ['ignore', out, out], cwd: os.homedir(), env: nodeCliEnv(env) }).unref();
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 500));
     if (await ready()) { console.log(`hub started at ${hub} (log: ${logPath})${await searchNote()}`); process.exit(0); }

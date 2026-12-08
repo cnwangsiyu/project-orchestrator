@@ -13,7 +13,8 @@ import { BALANCE, readTraeModels, freshLoad, readQueueState, companySnapshot, re
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { withLock, writeJson as atomicJson } from './shared-file.mjs';
 import { readHubState } from './hub-state.mjs';
-import { probeCompanyLogin } from './company-login.mjs';
+import { loginToolProblemText, probeCompanyLogin } from './company-login.mjs';
+import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { PERSONAL_LAUNCH_HEADROOM, PERSONAL_DEADLINE_TIE_H, personalLaunchChoice } from './personal-launch.mjs';
 import { activePersonalPriority, personalPriorityGuard, windowIncludes } from './pipeline/personal-priority.mjs';
@@ -57,7 +58,7 @@ const parseReset = (s) => {
 };
 
 const readClaude = () => {
-  const out = execFileSync('claude', ['-p', '/usage'], { encoding: 'utf8', timeout: 90000, cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'ignore'] });
+  const out = execFileSync(nodeCliCommand('claude', process.env, os.tmpdir()), ['-p', '/usage'], { encoding: 'utf8', timeout: 90000, cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() });
   const windows = [];
   for (const line of out.split('\n')) {
     const m = line.match(/^\s*Current (.+?):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+))?$/);
@@ -102,7 +103,7 @@ export const readProfiles = () => {
 export const codexCatalog = ({ reg = readProfiles(), env = process.env } = {}) => {
   const home = reg.main?.home ?? MAIN_PROFILE.home;
   try {
-    const raw = execFileSync('codex', ['debug', 'models'], { encoding: 'utf8', timeout: 60000, maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, CODEX_HOME: home } });
+    const raw = execFileSync(nodeCliCommand('codex', env), ['debug', 'models'], { encoding: 'utf8', timeout: 60000, maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv({ ...env, CODEX_HOME: home }) });
     const j = JSON.parse(raw.slice(raw.indexOf('{')));
     return { home, codex: (j.models ?? j).filter((m) => m.visibility !== 'hide').map((m) => ({ slug: m.slug, desc: m.description, ctx: m.context_window, efforts: (m.supported_reasoning_levels ?? []).map((x) => x.effort ?? x) })) };
   } catch (e) { return { home, codex: [], codexError: String(e.message).split('\n')[0] }; }
@@ -214,7 +215,7 @@ const quotaViaChild = (token, header) => {
 // A short-lived token from the CLI itself, never from the credential store directly; stdout is parsed and dropped.
 const ttadkToken = (bin, kind) => {
   try {
-    const j = JSON.parse(execFileSync(bin, ['auth', 'token', kind, '-f', 'json'], { encoding: 'utf8', timeout: 30000, maxBuffer: 1 << 20, stdio: ['ignore', 'pipe', 'ignore'] }));
+    const j = JSON.parse(execFileSync(bin, ['auth', 'token', kind, '-f', 'json'], { encoding: 'utf8', timeout: 30000, maxBuffer: 1 << 20, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() }));
     return typeof j.token === 'string' && j.token.trim() ? j.token.trim() : null;
   } catch { return null; }
 };
@@ -256,16 +257,18 @@ const readTtadk = (name, prof, { routing = false } = {}) => {
     search: !!prof.searchPort, searchLive: false,
     // Best-effort daily token quota from LLMBox (see the approved exception above); display-only, never routing.
     usage: null, usageError: null, companyLogin: null };
-  const bin = prof.ttadkBin && fs.existsSync(prof.ttadkBin) ? prof.ttadkBin : null;
-  if (!bin) { out.reason = 'ttadk CLI not found (npm install -g @byted/ttadk@latest --registry=https://bnpm.byted.org, then codex-worker ttadk-setup)'; return out; }
-  out.companyLogin = probeCompanyLogin('ttadk', bin, { timeout: 30000 });
-  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = 'TTADK SSO status unavailable'; return out; }
+  const bin = prof.ttadkBin;
+  ({ login: out.companyLogin, problem: out.companyLoginProblem } = probeCompanyLogin('ttadk', bin, { timeout: 30000 }));
+  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = loginToolProblemText(out.companyLoginProblem); return out; }
   out.ssoExpiresAt = out.companyLogin.expiresAt;
-  if (out.companyLogin.state !== 'active') { out.reason = 'TTADK SSO not logged in or expired (the user runs `! ttadk auth login sso`)'; return out; }
+  if (out.companyLogin.state !== 'active') {
+    out.reason = `TTADK SSO ${out.companyLogin.state === 'expired' ? 'login expired' : 'not logged in'} (the user runs \`! ttadk auth login sso\`)`;
+    return out;
+  }
   // The dashboard's own number, read best-effort; a failure is recorded and changes nothing else.
   try { if (!routing) { const q = readTtadkUsage(bin); out.usage = q.usage; out.usageError = q.usageError; } } catch { out.usageError = 'quota read failed'; }
   try {
-    const mj = JSON.parse(execFileSync(bin, ['models', '-f', 'json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] }));
+    const mj = JSON.parse(execFileSync(bin, ['models', '-f', 'json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() }));
     const ms = Array.isArray(mj) ? mj : mj?.models;
     if(!Array.isArray(ms)||ms.some(m=>!m||typeof m.id!=='string')) throw Error('incomplete TTADK catalog');
     out.models = ms.filter((m) => (m.availableAgents ?? []).includes('codex') && m.realtimeHealth?.tier !== 'unhealthy').map((m) => m.id);
@@ -339,11 +342,13 @@ const readTrae = (name, prof, { routing = false } = {}) => {
     windows: [], resets: null, healthy: false, reason: null, live: false, active: 0, email: null, search: true, searchLive: true,
     // Per-model daily buckets guide route.mjs model choice; they never pause the account or cap concurrency.
     quota: null, quotaError: null, load: {}, companyLogin: null };
-  const bin = prof.bin && fs.existsSync(prof.bin) ? prof.bin : null;
-  if (!bin) { out.reason = 'TRAE CLI not found (install it, then codex-worker trae-setup)'; return out; }
-  out.companyLogin = probeCompanyLogin('trae', bin, { timeout: 30000 });
-  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = 'TRAE CLI login status unavailable'; return out; }
-  if (out.companyLogin.state !== 'active') { out.reason = 'TRAE CLI not logged in (the user runs `! traecli login --sso`)'; return out; }
+  const bin = prof.bin;
+  ({ login: out.companyLogin, problem: out.companyLoginProblem } = probeCompanyLogin('trae', bin, { timeout: 30000 }));
+  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = loginToolProblemText(out.companyLoginProblem); return out; }
+  if (out.companyLogin.state !== 'active') {
+    out.reason = `TRAE CLI ${out.companyLogin.state === 'expired' ? 'login expired' : 'not logged in'} (the user runs \`! traecli login --sso\`)`;
+    return out;
+  }
   if (!routing) liftAuthPause(prof.home); // routing observations cannot clear restrictions
   // Its own daily buckets and weekly pool, read best-effort; a failure is recorded and changes nothing else.
   try {
@@ -434,7 +439,7 @@ const readCodexAll = (reg, errors) => {
     if (prof.kind === 'ttadk' || prof.kind === 'trae') {
       try {
         const t = prof.kind === 'ttadk' ? readTtadk(name, prof) : readTrae(name, prof);
-        if (!t.stateUnknown) updates[name] = { models: t.models, seenAt: now,
+        if (!t.stateUnknown && !t.statusReadFailed) updates[name] = { models: t.models, seenAt: now,
           ...(prof.kind === 'ttadk' ? { email: t.email } : { modelIds: t.modelIds }) };
         accounts.push({ ...t, seenAt: now });
       } catch (e) {
@@ -561,7 +566,7 @@ export const outcomeOwns = (project, outcomeName, r) => {
 };
 // Automatic records are provisional; manual fields and explicit corrections take precedence.
 export { OUTCOME_OVERRIDES, dedupeOutcomes } from './pipeline/outcomes.mjs';
-export const readState = ({ fresh = false, profiles, registryError = null } = {}) => {
+export const readState = ({ fresh = false, profiles, registryError = null, readClaudeUsage = readClaude } = {}) => {
   let data = readJson(CACHE, null);
   const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
   const windows = (v) => v == null || (Array.isArray(v) && v.every(object));
@@ -579,17 +584,18 @@ export const readState = ({ fresh = false, profiles, registryError = null } = {}
   const registered = registryError ? data?.companyAccounts ?? companyProfiles(Object.fromEntries((data?.codexAccounts ?? [])
     .filter((a) => a.kind === 'ttadk' || a.kind === 'trae').map((a) => [a.name, a]))) : companyProfiles(profiles);
   const missingBefore = companyUnknown(data, registered).length > 0;
+  const staleCompany = registered.some(({ name }) => data && now - (data.codexAccounts.find(a => a.name === name)?.seenAt ?? data.checkedAt) > TTL_MS);
   const failed = data && (data.errors?.claude || data.errors?.codex);
   const hubRecovered = data && (data.codexAccounts ?? []).some(account => {
     if (account.live) return false;
     try { const supervisor = readHubState(os.homedir(), account.name);
       return supervisor?.mode === 'HEALTHY' && supervisor.t > data.checkedAt; } catch { return false; }
   });
-  if (fresh || hubRecovered || !data || registryError || missingBefore || now - data.checkedAt > TTL_MS || (failed && now - data.checkedAt > 2 * 60000)) {
+  if (fresh || hubRecovered || !data || registryError || missingBefore || staleCompany || now - data.checkedAt > TTL_MS || (failed && now - data.checkedAt > 2 * 60000)) {
     const prev = data;
     const refresh = () => {
       const next = { checkedAt: now, claude: null, codexAccounts: [], errors: {}, history: prev?.history ?? {}, companyAccounts: registered };
-      try { next.claude = readClaude(); } catch (e) { next.errors.claude = String(e.message).split('\n')[0]; }
+      try { next.claude = readClaudeUsage(); } catch (e) { next.errors.claude = String(e.message).split('\n')[0]; }
       try {
         if (registryError) throw Error(registryError);
         next.codexAccounts = readCodexAll(profiles, next.errors);
@@ -621,7 +627,22 @@ export const readState = ({ fresh = false, profiles, registryError = null } = {}
     push('claude', weekly(data.claude));
     for (const a of data.codexAccounts ?? []) if (a.live) push(`codex:${a.name}`, weekly(a.windows));
     // Atomic rename prevents partial reads; a persistence/lock failure cannot invalidate the live readings.
-    try { withLock(CACHE, () => writeJson(CACHE, data)); } catch (e) { data.errors.cacheWrite = String(e.message).split('\n')[0]; }
+    try {
+      withLock(CACHE, () => {
+        const latest = readJson(CACHE, null);
+        const codexAccounts = data.codexAccounts.flatMap(account => {
+          if (!account.companyLoginProblem) return [account];
+          // An observer's local CLI failure is for that observer, not a new shared account sample.
+          for (const cache of [latest, prev]) {
+            const prior = Array.isArray(cache?.codexAccounts) && cache.codexAccounts.find(a =>
+              a.name === account.name && a.kind === account.kind && !a.statusReadFailed && !a.stateUnknown);
+            if (prior) return [{ ...prior, seenAt: prior.seenAt ?? cache.checkedAt }];
+          }
+          return [];
+        });
+        writeJson(CACHE, { ...data, codexAccounts });
+      });
+    } catch (e) { data.errors.cacheWrite = String(e.message).split('\n')[0]; }
     // Append a compact snapshot for the nightly review: weekly usage, resets and cards per vendor/account.
     if (process.env.QUOTA_LOG !== '0') {
       const wk = (ws) => { const w = weekly(ws); return w ? { used: w.used, resetsAt: w.resetsAt } : null; };
@@ -866,6 +887,7 @@ export const leanLines = (st, data) => {
     }
     else if (T.quotaOut && X.trae?.usable) out.push(`TTADK paused — ${T.reason}: nothing to fix; its work goes to TRAE meanwhile (see below)`);
     else if (T.quotaOut) out.push(`TTADK paused — ${T.reason}: nothing to fix; ask the user once whether TTADK's work goes on now on personal quota (then --urgent until the reset) or waits for the reset (route.mjs gates it on that OK; high stakes ask too)`);
+    else if (T.companyLoginProblem) out.push(`TTADK unavailable — ${T.reason}: report the tool problem to the rules owner; no user login action`);
     else if (X.trae?.usable) out.push(`TTADK unavailable — ${T.reason}: tell the user now so they can fix it; meanwhile its work goes to TRAE`);
     else out.push(`TTADK unavailable — ${T.reason}: tell the user now so they can fix it; route.mjs asks the user before its work goes to personal quota (--urgent only once the user said go on; high stakes ask too); never hold work without asking`);
     if (T.healthy && !T.live) out.push(`TTADK hub down — probe codex-worker.mjs --account ${T.name} list --limit 1; only if unreachable, start with codex-worker.mjs --account ${T.name} hub; tell the global-rules owner (codex exec runs don't need it)`);
@@ -878,7 +900,7 @@ export const leanLines = (st, data) => {
   if (TR) {
     if (TR.usable && !T?.usable) out.push(`TRAE available: with TTADK ${T ? 'out' : 'absent'}, work TTADK would take runs on TRAE CLI (account ${TR.name}, Sol and eligible alternatives; route.mjs applies daily-quota and model-fit rules, with Seed-Evolving for image-read) before personal quota; web browser work is available only with the Playwright Extension token, while desktop apps and image generation stay off TRAE`);
     else if (TR.usable) out.push(`TRAE CLI (account ${TR.name}) shares eligible work with TTADK under the quality-first, free-lane and congestion rules, and remains its fallback before personal quota`);
-    else out.push(`TRAE CLI unavailable — ${TR.reason}`);
+    else out.push(`TRAE CLI unavailable — ${TR.reason}${TR.companyLoginProblem ? ': report the tool problem to the rules owner; no user login action' : ''}`);
     for (const [pool, r] of Object.entries(TR.poolPauses ?? {})) out.push(`TRAE ${pool} models ${r.pausedUntil > Date.now() ? `paused until ${fmt(r.pausedUntil)}, then probed` : 'being probed for recovery'} (${String(r.reason).slice(0, 120)}): route.mjs uses the next model family meanwhile`);
     // A model TRAE no longer resolves stays out for 6 h; its family-mates keep routing (2026-11-13: TRAE dropped Gemini).
     for (const [model, r] of Object.entries(TR.modelPauses ?? {})) out.push(r.kind === 'model-access'

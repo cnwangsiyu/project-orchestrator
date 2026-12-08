@@ -6,6 +6,7 @@ import { readHubState, writeHubState, writeHubLog } from './hub-state.mjs';
 import { readLiveHubCode, writeHubRuntime } from './hub-revision.mjs';
 import { lowPriorityProbeScheduler } from './trae-low-priority-probe.mjs';
 import { traeQuota } from './state.mjs';
+import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 
 const runFile = promisify(execFile);
 
@@ -47,7 +48,7 @@ export const runHubForeground = async ({ account, profile, hub, script, entry = 
     wake = () => { clearTimeout(timer); resolve(); };
   });
   const launch = (bin, args, env = process.env) => {
-    const child = spawn(bin, args, { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(nodeCliCommand(bin, env, home), args, { cwd: home, env: nodeCliEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
     children.add(child);
     child.stdout.on('data', (part) => { try { writeHubLog(home, name, part); } catch { failed = true; failureReason = 'LOG_FAILED'; wake?.(); } });
     child.stderr.on('data', (part) => { try { writeHubLog(home, name, part, true); } catch { failed = true; failureReason = 'LOG_FAILED'; wake?.(); } });

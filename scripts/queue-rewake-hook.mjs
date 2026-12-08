@@ -10,7 +10,7 @@ import { orchestrator } from './lib/hook-context.mjs';
 import { readSeen } from './lib/rules-delivery.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 import { nudgeContinuation, waitForContinuation } from './lib/continuation.mjs';
-import { isCompanyLoginWake, LOGIN_ALERT_OWNER } from './lib/company-login.mjs';
+import { isCompanyStatusWake, LOGIN_ALERT_OWNER } from './lib/company-login.mjs';
 
 import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
 
@@ -51,7 +51,7 @@ async function listen(input) {
     return inbox(tail.rows(), owner, readAck(owner));
   };
   const watchLogin = owner === LOGIN_ALERT_OWNER;
-  const isWakeNotice = row => (watchLogin && isCompanyLoginWake(row))
+  const isWakeNotice = row => (watchLogin && isCompanyStatusWake(row))
     || (['queue-stalled', 'queue-choice-failed'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
   const hasNotice = state => state.pending.some(isWakeNotice);
   const initial = await snapshot();

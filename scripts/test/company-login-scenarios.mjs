@@ -38,6 +38,8 @@ const cli = (script, args, extraEnv = {}, input) => spawnSync(process.execPath, 
 try {
   assert.equal(parseCompanyLogin('trae', { status: 1, stderr: 'network timeout' }, now), null);
   assert.equal(parseCompanyLogin('ttadk', { status: 0, stdout: JSON.stringify({ providers: [{}] }) }, now), null);
+  assert.equal(probeCompanyLogin('ttadk', '/fixture/bin/ttadk', { run: () => ({ error: { code: 'ETIMEDOUT' } }) }).problem, 'status-timeout');
+  assert.equal(probeCompanyLogin('ttadk', '/fixture/bin/ttadk', { run: () => ({ status: 1, stdout: 'not JSON' }) }).problem, 'cli-not-runnable');
   assert.equal(tick({ env: { COMPANY_LOGIN_WARNING_HOURS: '10' } }), 0);
   assert.equal(tick(), 1, 'default twelve-hour early warning');
   assert.equal(tick(), 0);
@@ -52,8 +54,14 @@ try {
   const expected = `company lane ttadk: login expired since ${expiredAt}; fix: ! ttadk auth login sso`;
   assert.deepEqual(companyLoginBanner(temp, now), [expected]);
   now += 24 * hour;
-  raw.ttadk = { status: 1, stderr: canary };
-  assert.equal(tick(), 1, 'the next UTC day still warns, even if this probe was inconclusive');
+  assert.equal(tick(), 1, 'the next UTC day still warns when expiry remains confirmed');
+  raw.ttadk = { status: 127, stderr: `env: node: No such file or directory\n${canary}` };
+  assert.equal(tick(), 0, 'a broken status command emits no login alert');
+  assert.equal(tick(), 0);
+  const toolAlerts = messages().filter(row => row.name === 'company-cli');
+  assert.equal(toolAlerts.length, 1);
+  assert.match(toolAlerts[0].text, /CLI not runnable \(cli-not-runnable\)/);
+  assert.doesNotMatch(toolAlerts[0].text, /ttadk auth login sso/);
   assert.deepEqual(companyLoginBanner(temp, now), [expected]);
 
   const board = await collect({ data: path.join(temp, 'board-fixture'), shared: temp, home: temp, now, prune: false,
@@ -75,7 +83,7 @@ try {
     command: async () => '[]', quotaSource: async () => ({ items: [], hubs: [] }) });
   assert.deepEqual(recoveredBoard.companyLogins, []);
   const older = now - 3000;
-  assert.equal(tick({ probe: kind => kind === 'ttadk' ? { state: 'expired', checkedAt: older } : null }), 0);
+  assert.equal(tick({ probe: kind => kind === 'ttadk' ? { login: { state: 'expired', checkedAt: older } } : null }), 0);
   raw.ttadk = ttadk('expired');
   assert.throws(() => tick({ emit: () => { throw Error('fixture delivery interrupted'); } }), /fixture delivery interrupted/);
   let interruptedId;
@@ -135,6 +143,53 @@ try {
   assert.equal(healthRun.status, 0, healthRun.stderr);
   assert.match(companyLoginBanner(scheduled, Date.now())[0], /company lane trae: not logged in/);
   assert.ok(fs.existsSync(path.join(scheduled, 'worker-events.jsonl')));
+
+  const fakeTtadk = path.join(bin, 'ttadk'), brokenTtadk = path.join(bin, 'ttadk-broken');
+  fs.writeFileSync(fakeTtadk, `#!/usr/bin/env node
+const args = process.argv.slice(2).join(' ');
+if (args === 'auth status -f json') console.log(JSON.stringify({
+  providers: [{ provider: 'sso', status: 'active', expiresAt: new Date(Date.now() + 14 * 86400000).toISOString() }]
+}));
+else if (args === 'models -f json') console.log(JSON.stringify([{ id: 'gpt-6.2-sol', availableAgents: ['codex'] }]));
+else process.exitCode = 1;
+`, { mode: 0o700 });
+  fs.writeFileSync(brokenTtadk, "#!/bin/sh\nprintf 'env: node: No such file or directory\\n' >&2\nexit 127\n", { mode: 0o700 });
+  const cache = path.join(scheduled, 'quota.json');
+  const quota = (ttadkBin, fresh) => {
+    const profile = { kind: 'ttadk', ttadkBin, hub: 'ws://127.0.0.1:1', home: scheduled };
+    fs.writeFileSync(accounts, JSON.stringify({ ttadk: profile }));
+    const source = `import { readState, analyze, leanLines } from ${JSON.stringify(new URL('../lib/state.mjs', import.meta.url).href)};
+      const data = readState({ fresh: ${fresh}, readClaudeUsage: () => [{ label: 'week', used: 5, windowMins: 10080 }] });
+      const st = analyze(data);
+      const row = data.codexAccounts[0];
+      console.log(JSON.stringify({ healthy: row.healthy, login: row.companyLogin, reason: row.reason, problem: row.companyLoginProblem,
+        lean: leanLines(st) }));`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], { encoding: 'utf8', timeout: 15000,
+      env: { ...process.env, PATH: '', HOME: scheduled, RULES_SHARED: scheduled, CODEX_ACCOUNTS: accounts, QUOTA_CACHE: cache, QUOTA_LOG: '0' } });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const healthy = quota(fakeTtadk, true);
+  assert.equal(healthy.healthy, true, healthy.reason);
+  assert.equal(healthy.login.state, 'active');
+  const lastGood = JSON.parse(fs.readFileSync(cache)).codexAccounts[0];
+  const broken = quota(brokenTtadk, true);
+  assert.equal(broken.problem, 'cli-not-runnable');
+  assert.match(broken.reason, /CLI not runnable/);
+  assert.doesNotMatch(broken.lean.join('\n'), /ttadk auth login sso/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cache)).codexAccounts[0], lastGood, 'failed probe preserves the shared sample and timestamp');
+  assert.equal(quota(fakeTtadk, false).healthy, true, 'another session can still read the last good sample');
+
+  const cursorDir = path.join(scheduled, 'cursor-test'), cursorBin = path.join(cursorDir, 'bin'),
+    agentDir = path.join(cursorDir, 'versions', '2026.12.02-8b70b6c');
+  fs.mkdirSync(cursorBin, { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  const wrapper = path.join(cursorBin, 'run-cursor');
+  fs.copyFileSync(path.join(root, 'scripts/run-cursor-worker.sh'), wrapper);
+  fs.chmodSync(wrapper, 0o700);
+  fs.writeFileSync(path.join(cursorDir, 'state-path'), scheduled + '\n');
+  fs.writeFileSync(path.join(agentDir, 'cursor-agent'), '#!/usr/bin/env node\nconsole.log("Logged in");\n', { mode: 0o700 });
+  assert.equal(probeCompanyLogin('cursor', wrapper).login?.state, 'active', 'Cursor retains Node when scrubbing its environment');
   console.log('PASS company login warning, expiry, daily dedupe, recovery, unattended wake, board and route ledger');
 } finally {
   if (originalShared === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = originalShared;

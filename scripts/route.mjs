@@ -7,6 +7,7 @@ import { parseTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipe
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
 import { CURSOR_CATEGORIES, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
+import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 import { withLock } from './lib/shared-file.mjs';
 import { acquireDispatchRoute, taskContext } from './lib/route-data.mjs';
 import { loadDigest } from './lib/global-rules.mjs';
@@ -65,6 +66,7 @@ try {
     const launchPaths = Object.fromEntries([plan.primary ?? plan.primaryProposal, ...plan.reviewers, ...(plan.reviewerProposals ?? [])]
       .filter(s => s?.task.flags['task-dir']).map(s => [s.role, taskLaunchPaths(s.task.taskDir, s.role, s.task.needsRes)]));
     const view = renderPlan(plan, {...context, launchPaths, owner, digest: loadDigest()});
+    if (!task.flags.dry) reportCompanyLoginToolProblems(context.loginProbeProblems, { now: context.now });
     const approvalHints = approvalMismatchHints(plan, context.snapshot, root, process.env.ORCHESTRATOR_OWNER);
     const out = approvalHints.length ? { ...view, approvalMismatchHints: approvalHints,
       needsUserOK: [...view.needsUserOK, ...approvalHints.map(mismatchHintText)] } : view;

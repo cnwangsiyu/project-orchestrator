@@ -22,6 +22,7 @@ import { readQuotaWarnings, checkQuotaWarnings } from './lib/worker-quota-warnin
 import { readQuotaRefreshState } from './lib/worker-quota-refresh.mjs';
 import { readEventHistory } from './lib/worker-events.mjs';
 import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
+import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 
 const args = process.argv.slice(2);
 let profiles = {}; try { profiles = readProfiles(); } catch {}
@@ -57,6 +58,8 @@ for (const hub of hubs.filter(h => h.state !== 'up')) try {
 let data = readState({ fresh: args.includes('--fresh') });
 if (data.checkedAt < hubCheckedAt && hubs.some(hub => hub.state === 'up' && data.codexAccounts?.some(a => a.name === hub.account && !a.live)))
   data = readState({ fresh: true });
+reportCompanyLoginToolProblems((data.codexAccounts ?? []).filter(a => a.companyLoginProblem)
+  .map(a => ({ account: a.name, kind: a.kind, problem: a.companyLoginProblem })));
 data = { ...data, codexAccounts: data.codexAccounts?.map(account => {
   const hub = hubs.find(h => h.account === account.name);
   return { ...account, usageLive: account.live, hubState: hub?.state ?? (account.live ? 'up' : 'down'),
@@ -94,9 +97,11 @@ if (args.includes('--json')) {
     codexPick: codex.pick?.a.name ?? null, redeem: codex.redeem ? { account: codex.redeem.a.name, card: codex.redeem.cp.card?.id ?? null } : null,
     codexOut: codex.out, underused: codex.underused, frontLoad: codex.frontLoad, overspending: codex.overspending, lean,
     personalPriorityNotices: [],
-    ttadk: codex.ttadk ? { name: codex.ttadk.name, healthy: codex.ttadk.healthy, reason: codex.ttadk.reason, quotaOut: codex.ttadk.quotaOut,
+    ttadk: codex.ttadk ? { name: codex.ttadk.name, healthy: codex.ttadk.healthy, reason: codex.ttadk.reason,
+      loginState: codex.ttadk.companyLogin?.state ?? null, loginProblem: codex.ttadk.companyLoginProblem ?? null, quotaOut: codex.ttadk.quotaOut,
       usage: codex.ttadk.usage, usageError: codex.ttadk.usageError, burn: codex.ttadk.burn } : null,
-    trae: codex.trae ? { name: codex.trae.name, healthy: codex.trae.healthy, quota: codex.trae.quota,
+    trae: codex.trae ? { name: codex.trae.name, healthy: codex.trae.healthy, reason: codex.trae.reason,
+      loginState: codex.trae.companyLogin?.state ?? null, loginProblem: codex.trae.companyLoginProblem ?? null, quota: codex.trae.quota,
       quotaError: codex.trae.quotaError, load: codex.trae.load, queue: codex.trae.queue } : null,
   }));
   process.exit(0);

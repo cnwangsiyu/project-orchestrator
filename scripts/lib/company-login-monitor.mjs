@@ -4,7 +4,8 @@ import { cursorProfile } from './cursor-lane.mjs';
 import { rulesShared } from './global-rules.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { appendWorkerAlert } from './worker-events.mjs';
-import { LOGIN_ALERT_OWNER, loginAccountId, loginFact, loginIssue, loginIssueText, loginStateFile,
+import { LOGIN_ALERT_OWNER, companyLoginKind, loginAccountId, loginFact, loginIssue, loginIssueText, loginStateFile,
+  loginToolProblem, loginToolProblemText,
   probeCompanyLogin, readCompanyLogins } from './company-login.mjs';
 
 const HOUR = 3600000;
@@ -13,6 +14,18 @@ const warningHours = env => {
   const value = raw ? Number(raw) : NaN;
   return Number.isFinite(value) && value >= 0 ? value : 12;
 };
+
+export function reportCompanyLoginToolProblems(problems, { now = Date.now(), emit = appendWorkerAlert } = {}) {
+  const day = new Date(now).toISOString().slice(0, 10);
+  for (const { account, kind, problem } of problems) {
+    if (!companyLoginKind(kind) || !loginAccountId(account) || !loginToolProblem(problem)) continue;
+    const alertId = `company-cli:${kind}:${account}:${problem}:${day}`;
+    try {
+      emit({ runId: alertId, owner: LOGIN_ALERT_OWNER, event: 'message', account, name: 'company-cli',
+        kind: 'risk', wake: true, text: `company lane ${account}: ${loginToolProblemText(problem)}; check the CLI probe. No login action is indicated.` }, alertId);
+    } catch { /* A diagnostics write must not change route admission or confirmed login status. */ }
+  }
+}
 
 export function monitorCompanyLogins({ shared = rulesShared(), env = process.env, clock = Date.now,
   registry, cursor = cursorProfile, probe = probeCompanyLogin, emit = appendWorkerAlert } = {}) {
@@ -29,20 +42,27 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
   } catch {
     profiles.set('cursor', { kind: 'cursor' }); // Retain the last definitive status on a configuration/probe error.
   }
-  const samples = new Map([...profiles].map(([name, { kind, bin }]) => {
-    try { return [name, bin ? loginFact(probe(kind, bin)) : null]; }
-    catch { return [name, null]; }
+  const problems = [], samples = new Map([...profiles].map(([name, { kind, bin }]) => {
+    let result;
+    try { result = probe(kind, bin); }
+    catch { result = { problem: 'status-unknown' }; }
+    if (result?.problem) problems.push({ account: name, kind, problem: result.problem });
+    return [name, loginFact(result?.login)];
   }));
   const now = clock(), day = new Date(now).toISOString().slice(0, 10), file = loginStateFile(shared);
   const warnMs = warningHours(env) * HOUR;
 
+  reportCompanyLoginToolProblems(problems, { now, emit });
   return withLock(file, () => {
     const previous = readCompanyLogins(shared), accounts = Object.create(null), pending = [];
     for (const [name, { kind }] of profiles) {
       const old = Object.hasOwn(previous, name) && previous[name]?.kind === kind ? previous[name] : null;
       const prior = loginFact(old), sample = samples.get(name);
-      const fact = sample && sample.checkedAt <= now && (!prior || sample.checkedAt >= prior.checkedAt) ? sample : prior;
-      if (!fact) continue;
+      if (!sample || sample.checkedAt > now || (prior && sample.checkedAt < prior.checkedAt)) {
+        if (prior) accounts[name] = old;
+        continue;
+      }
+      const fact = sample;
       const issue = loginIssue(kind, name, fact, now, warnMs);
       const same = issue && old?.issue === issue.state && /^[0-9a-f-]{36}$/.test(old.incident ?? '')
         && (issue.state !== 'expiring' || fact.expiresAt === prior?.expiresAt);

@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { denialFile, activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
 import { cursorAvailability, cursorProfile, CURSOR_EFFORTS, CURSOR_MODELS } from './cursor-lane.mjs';
-import { loginFact, loginIssue, readCompanyLogins } from './company-login.mjs';
+import { loginFact, loginIssue, loginToolProblem, readCompanyLogins } from './company-login.mjs';
 import { createSnapshot } from './pipeline/snapshot.mjs';
 import { policyModel, isAstra, modelId, familyOf, object, array, nonnegative, VERSION } from './pipeline/common.mjs';
 import { dedupeOutcomes } from './pipeline/outcomes.mjs';
@@ -105,6 +105,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   // --dry previews the real decision, so it reads state exactly like a real route (owner 2026-11-15: a preview that
   // skips the refresh showed a stale blocked Claude lane that the real route would not). It only skips logging/rotation.
   const live = env.ROUTE_NOW === undefined && !env.ROUTE_SNAPSHOT_FILE;
+  const loginProbeProblems = [...(prior?.loginProbeProblems ?? [])];
   let monitorLogins = {};
   if (live) try { monitorLogins = readCompanyLogins(shared); } catch {}
   if (live && !prior) saveRoutingObservations(cachePath,data);
@@ -116,6 +117,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
       try {
         const observed = readAccount(a.name, p);
+        const problem = loginToolProblem(observed?.companyLoginProblem);
+        if (problem) loginProbeProblems.push({ account: a.name, kind: p.kind, problem });
         // An independent hub/catalog error need not invalidate a successful login status check.
         if (loginFact(observed?.companyLogin)) a.companyLogin = observed.companyLogin;
         if(!object(observed)||observed.stateUnknown||observed.statusReadFailed) throw Error('account status read incomplete');
@@ -445,7 +448,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       task = createTaskSpec({...task,previousAttempts:inferred,floor:{...task.floor,historyStatus:inferred.length?'KNOWN':'UNKNOWN'}});
       retryAssumption = `No actual launch history found; assumed ${inferred.length} failed browser channel(s) from the cached initial route for --failures ${parsed.failures}.`;
     }
-    return {task,snapshot,data,profiles,routeLog,now,root,retryAssumption,cacheAgeMs,refreshRequired:live&&!!flags.fresh,
+    return {task,snapshot,data,profiles,routeLog,now,root,retryAssumption,cacheAgeMs,loginProbeProblems,refreshRequired:live&&!!flags.fresh,
       trustedCwd: (flags['trusted-cwd'] ?? projectConfig.root ?? projectConfig.projectRoot)
         ? canonicalPath(flags['trusted-cwd'] ?? projectConfig.root ?? projectConfig.projectRoot) : null,
       slowTests: Array.isArray(projectConfig.slowTests) ? projectConfig.slowTests : []};
@@ -513,10 +516,12 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ? { account: name, cardId: card.id, expiresAt: card.expiresAt } : null;
     }
     if (kind === 'chatgpt' && name === personalPriority?.account) budget.weekly = weeklyProjection(windows, history, now);
-    const companyLogin = loginFor(kind, name, a.companyLogin);
+    const localLoginProblem = loginProbeProblems.find(problem => problem.account === name)?.problem;
+    const companyLogin = localLoginProblem ? null : loginFor(kind, name, a.companyLogin);
     normalized.push({ id: name, kind, catalog: declared(catalog), ...(companyLogin ? { companyLogin } : {}),
-      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? a.healthy || quotaDenied : a.live === true)),
-      transport: stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? a.healthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
+      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown||localLoginProblem)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? a.healthy || quotaDenied : a.live === true)),
+      transport: localLoginProblem === 'cli-not-runnable' ? globalStamp(false, now)
+        : stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? a.healthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
       providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
