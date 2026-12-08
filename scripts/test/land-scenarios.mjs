@@ -49,7 +49,11 @@ const behavior=fs.readFileSync(base+'/behavior','utf8');
 if (behavior==='fail') process.exit(2);
 if (behavior==='move' && first) execFileSync('git',['-C',base+'/advance','push','origin','HEAD:refs/heads/main']);
 const names=args[args.indexOf('--files')+1].split(',');
-fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:true,place:behavior==='local'?'local':'devbox'}))}));
+const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
+if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
+const failed=behavior==='pre-existing' || (['caused','baseline-unavailable'].includes(behavior) && candidate);
+fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:!failed,exit:failed?1:0,error:null,place:behavior==='local'?'local':'devbox'}))}));
+if (failed) process.exit(1);
 `);
   const previous = commit(live, 'baseline');
   g(live, 'push', 'origin', 'HEAD:refs/heads/main');
@@ -130,6 +134,21 @@ try {
     assert.equal(failing.remoteHead(), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
   }
+  for (const [behavior, classification] of [['pre-existing', 'pre-existing'], ['caused', 'caused by this change'], ['baseline-unavailable', 'UNCONFIRMED']]) {
+    const failing = fixture(`R-explain-${behavior}`, behavior);
+    const bad = await failing.invoke();
+    assert.match(bad.lines, /GATE FAIL/);
+    assert.match(bad.lines, new RegExp(`pipeline-invariants.mjs: ${classification}`), bad.lines);
+    assert.equal(log(failing.dir, 'gate-log').match(/gate/g).length, 2, 'rerun only the failed suite on clean base');
+    assert.equal(failing.remoteHead(), failing.previous, 'a baseline failure never permits landing');
+    assert.equal(g(failing.live, 'rev-parse', 'HEAD'), failing.previous);
+    assert.equal(log(failing.dir, 'board-log'), '');
+  }
+  const quietFailure = fixture('R-no-explain', 'pre-existing');
+  const quiet = await quietFailure.invoke({ 'no-explain-failures': true });
+  assert.match(quiet.lines, /GATE FAIL/);
+  assert.doesNotMatch(quiet.lines, /BASELINE RUN/);
+  assert.equal(log(quietFailure.dir, 'gate-log').match(/gate/g).length, 1);
   for (const mode of ['separate', 'overlap']) {
     const moving = fixture(`R-${mode}`, 'move');
     const newBase = moving.move(mode);

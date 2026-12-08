@@ -178,6 +178,10 @@ fs.writeFileSync(calls, '');
 const formerLocal = ['devbox-run-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'worker-inbox-fix-scenarios.mjs', 'worker-inbox-scenarios.mjs'];
 assert.deepEqual(formerLocal.map(suiteTarget), Array(4).fill('devbox'));
 assert.equal(suiteTarget('mini2-scenarios.mjs'), 'mini2');
+for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
+  'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs', 'device-kit-permission-scenarios.mjs']) {
+  assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
+}
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),

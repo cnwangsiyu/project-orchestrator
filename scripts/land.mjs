@@ -16,7 +16,9 @@ import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.m
 
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
+       [--explain-failures | --no-explain-failures]
 Runs the kit landing flow against origin/main; the default gate is --changed.
+Failed suites are compared with the clean merge base by default.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
 const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
@@ -118,6 +120,42 @@ function auditAssertions(integration, base, tip) {
   for (const line of lines) console.log(line);
 }
 
+function explainGateFailures(root, run, base, tip, rows, env, round) {
+  const failed = [...new Set(rows.filter(row => row.pass === false).map(row => row.file))];
+  if (!failed.length) return;
+  const mergeBase = git(root, 'merge-base', base, tip);
+  const clean = path.join(run, `baseline-${round}`);
+  const report = path.join(run, `baseline-suites-${round}.json`);
+  try {
+    git(root, 'worktree', 'add', '--quiet', '--detach', clean, mergeBase);
+    const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry',
+      '--files', failed.join(','), '--shards', '1', '--parallel', '1', '--report', report];
+    result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
+    const checked = spawnSync(process.execPath, argv, { cwd: clean, env, timeout: 4 * 60 * 60 * 1000,
+      killSignal: 'SIGTERM', stdio: 'inherit' });
+    const baseline = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : [];
+    for (const file of failed) {
+      const matches = Array.isArray(baseline) ? baseline.filter(row => row.file === file) : [];
+      const row = matches.length === 1 ? matches[0] : null;
+      const transportConfirmed = !checked.error && !checked.signal && checked.status !== null
+        && (checked.status === 0 || Array.isArray(baseline) && baseline.some(row => row.pass === false));
+      const candidate = rows.find(row => row.file === file);
+      const confirmed = transportConfirmed && candidate?.error !== 'REMOTE_UNAVAILABLE'
+        && row && ['devbox', 'mini2'].includes(row.place) && Number.isInteger(row.exit)
+        && !row.error && typeof row.pass === 'boolean' && (row.pass === (row.exit === 0));
+      const classification = confirmed ? row.pass ? 'caused by this change' : 'pre-existing' : 'UNCONFIRMED';
+      result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
+    }
+    if (checked.error || checked.signal) result('BASELINE', 'INFO', 'comparison did not finish normally');
+    if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
+      throw Error(`baseline suite changed its checkout; retained: ${clean}`);
+    }
+    git(root, 'worktree', 'remove', clean);
+  } catch (error) {
+    result('BASELINE', 'INFO', `UNCONFIRMED: ${error.message}; inspect ${clean}`);
+  }
+}
+
 function runGate(root, live, run, base, tip, opts, round) {
   const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
@@ -137,8 +175,15 @@ function runGate(root, live, run, base, tip, opts, round) {
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
   const r = spawnSync(process.execPath, argv, { cwd: root, env, timeout: 4 * 60 * 60 * 1000, killSignal: 'SIGTERM', stdio: 'inherit' });
-  if (r.status !== 0) throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
-  const rows = JSON.parse(fs.readFileSync(report, 'utf8')).results;
+  const rows = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : null;
+  if (r.status !== 0) {
+    if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
+      explainGateFailures(root, run, base, tip, rows, env, round);
+    } else if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false) {
+      result('BASELINE', 'INFO', 'UNCONFIRMED: gate returned no suite receipt');
+    }
+    throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
+  }
   const outstanding = new Set(expected);
   if (!Array.isArray(rows) || rows.some(row => row.pass !== true || !['devbox', 'mini2'].includes(row.place) || !outstanding.delete(row.file)) || outstanding.size) {
     throw Error(`incomplete or non-remote suite receipt: ${report}`);
@@ -395,11 +440,12 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
 async function main(argv) {
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }
   const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project'],
-    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run'] });
+    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures'] });
   if (pos.length || !opts.task || [opts.suites, opts.changed, opts.all].filter(Boolean).length > 1 ||
       (opts.commit && !/^[a-f\d]{4,64}$/i.test(opts.commit)) ||
       (opts.suites !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts.suites)) ||
-      (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs']))) throw Error(usage);
+      (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
+      (opts['explain-failures'] && opts['no-explain-failures'])) throw Error(usage);
   await land(opts);
 }
 if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => {
