@@ -787,6 +787,7 @@ def observation_main(root, action, id, by=''):
                           'yield-requested': 'yes' if waiters else 'no', 'waiters': len(waiters),
                           'oldest-waiter': {'holder': oldest.get('holder'), 'since': oldest.get('since')}}))
         return
+    radio_devices = []
     print('%-16s %-9s %-9s %-12s %-34s %s' % ('ID', 'KIND', 'POLICY', 'LINK', 'HOLDER', 'SINCE \u2192 UNTIL / PURPOSE'))
     for name, row in rows.items():
         if id and name != id or not id and local_status_row(name, rows): continue
@@ -810,6 +811,7 @@ def observation_main(root, action, id, by=''):
                 if short: print('res: short-lived holder PID; use scripts/heavy-build.sh <command...>; lock, build and return must share one long-lived process', file=__import__('sys').stderr)
             detail = value.get('since', '?') + ' \u2192 ' + (value.get('until') or '?') + ' \u00b7 ' + value.get('for', '?')
             if value.get('remote_cleanup_required'): detail += ' \u00b7 remote cleanup required'
+        if row[2] != '-' and row[1] != 'never': radio_devices.append(name)
         link = device_link(root, name, row) if id else '-'
         if not id and row[2] != '-':
             link = os.environ['RES_STATUS_IOS' if is_ios_device(name, row[2]) else 'RES_STATUS_ADB']
@@ -829,6 +831,16 @@ def observation_main(root, action, id, by=''):
             if match and match[1] not in known:
                 extra.append('  ' + match[1] + ' ' + (match[2] if match.lastindex == 2 else 'devicectl'))
         if extra: print('\nConnected but not registered (add with: res add <id> --device <id> --for "<what it is>"):\n' + '\n'.join(sorted(set(extra))))
+
+    if radio_devices and os.environ.get('RES_SELF_COMMAND'):
+        import subprocess, sys
+        helper = os.path.join(os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])), 'device-radio.mjs')
+        if os.path.isfile(helper):
+            sys.stdout.flush()
+            try:
+                subprocess.run(['node', helper, 'status', root, *radio_devices], check=True, timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                print('res: radio baseline journal unavailable; radio state UNVERIFIED', file=sys.stderr)
 
 
 def observation_cli(root, action, *args):
@@ -4649,6 +4661,16 @@ cmd_holder() {
   observe_resource holder "$id" "$by"
 }
 
+# Only display recorded radio state; never probe or change radios during leasing.
+show_radio_baseline() {
+  local helper
+  helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-radio.mjs"
+  [ -f "$helper" ] || return 0  # Standalone legacy res copies do not ship the device kit.
+  node "$helper" "$1" "$RES_DIR" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" || {
+    printf 'res: radio baseline journal unavailable; radio state UNVERIFIED\n' >&2
+  }
+}
+
 cmd_status() {
   [ "$#" -le 1 ] || die 'status accepts at most one resource id'
   [ -f "$REG" ] || die "no registry at $REG"
@@ -4855,11 +4877,15 @@ print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) els
       device_log=" · $(printf '%s\n' "$device_evidence" | awk -F'\t' '{printf "%s%s=%s", (NR>1 ? " " : ""), $1, $2}')" || device_log=' · device_clients=unknown'
     fi
     log take "$id" "$BY ($PROJECT${TASK:+/$TASK})" "$PURPOSE${UNTIL:+ · until $UNTIL}$device_log"
-    echo "took $id"; show_notes "$id"
+    echo "took $id"
+    if [ "$dev" != - ]; then show_radio_baseline take "$id"; fi
+    show_notes "$id"
   # A concurrent same-name wrapper may win after the transaction's precheck.
   # Single-resource take/wait may reuse a hold; build/lane acquisition must own mkdir.
   elif [ "${TAKE_FRESH_ONLY:-0}" != 1 ] && [ "$(field "$id" by)" = "$BY" ]; then
-    echo "already held: $id by $(holder_details "$id")"; show_notes "$id"
+    echo "already held: $id by $(holder_details "$id")"
+    if [ "$dev" != - ]; then show_radio_baseline take "$id"; fi
+    show_notes "$id"
   else
     echo "res: '$id' is held by $(holder_details "$id") ($(field "$id" project)), until $(field "$id" until | sed 's/^$/?/') — $(field "$id" for)" >&2
     echo "res: message that session (SendMessage; for a codex:<thread> holder, its project's orchestrator) and wait; do not use the resource meanwhile" >&2
@@ -4914,6 +4940,9 @@ cmd_return() {
       build_detail="build_mode=$mode peak_concurrent=$peak duration_seconds=$duration"
     fi
     log return "$id" "$BY" "$NOTE${build_detail:+${NOTE:+ · }$build_detail}"
+  fi
+  if [ "$REG_DEVICE" != - ] && [ "$REG_POLICY" != never ]; then
+    show_radio_baseline return "$id" "$BY" "$(field "$id" project)" "$(field "$id" task)" "$(field "$id" start)" "$holder"
   fi
   rm -rf "$LOCKS/$id.d"
   [ "$owned_guard" -eq 0 ] || build_guard_end
@@ -5102,7 +5131,13 @@ overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())
     observe_resource device-lease "$@" ;;
   device)
     shift
-    exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
+    case "${1:-}" in
+      take|return|status)
+        verb="$1"; shift
+        registry_record "${1:-}" && [ "$REG_DEVICE" != - ] || die 'expected a registered device'
+        "cmd_$verb" "$@" ;;
+      *) exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
+    esac ;;
   device-app) shift; cmd_device_app "$@" ;;
   log) shift; cmd_log "$@" ;;
   -h|--help|help|'') usage ;;

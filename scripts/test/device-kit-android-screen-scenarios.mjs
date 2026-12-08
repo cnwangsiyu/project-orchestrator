@@ -34,11 +34,15 @@ withDeviceFixture(({
   assert.equal(pass('volume', 's21', '--set', '5').value, 5);
   const baseline = path.join(dir, 'baseline.json');
   const handback = path.join(dir, 'handback.json');
+  update({ cellular: true });
   pass('safe-state', 's21', '--snapshot', baseline);
-  update({ airplane: true, wifi: false, bluetooth: false, volume: 2 });
-  const restored = pass('safe-state', 's21', '--restore', baseline, '--receipt', handback);
-  assert.deepEqual(restored.fields, { airplane: false, wifi: true, bluetooth: true, volume: 5, screen: 'on' });
+  update({ airplane: true, wifi: false, bluetooth: false, cellular: false, volume: 2 });
+  const restored = pass('safe-state', 's21', '--restore', baseline, '--reason', 'Restore fixture radios', '--receipt', handback);
+  assert.deepEqual(restored.fields, { airplane: false, wifi: true, bluetooth: true, cellular: true, volume: 5, screen: 'on' });
   assert.equal(JSON.parse(fs.readFileSync(handback)).comparison.bluetooth.status, 'VERIFIED');
+  assert.deepEqual(pass('info', 's21').radio.pending, []);
+  const radioNotes = fs.readFileSync(path.join(dir, 'notes', 's21.radio.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(radioNotes.find(note => note.event === 'radio-change-result').changed, ['airplane', 'wifi', 'bluetooth', 'cellular']);
   pass('screenshot', 's21', '--out', path.join(dir, 'android.png'));
   blocked('EVIDENCE_PATH', 'screenshot', 's21', '--out', path.join(dir, 'android.png'));
   blocked('USAGE', 'uninstall', 's21');

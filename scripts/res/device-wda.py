@@ -68,11 +68,19 @@ class Settings:
     def read_radios(self):
         rows = self.root()
         aircraft = setting(rows, 'airplaneMode').get('value')
-        wifi = setting(rows, 'wifi').get('label')
-        bluetooth = setting(rows, 'bluetooth').get('label')
-        return {'airplane': {'0': False, '1': True}.get(aircraft),
-                'wifi': {'Wi-Fi, Off': False, 'Wi-Fi, On': True}.get(wifi),
-                'bluetooth': {'Bluetooth, Off': False, 'Bluetooth, On': True}.get(bluetooth)}
+        radios = {'airplane': {'0': False, '1': True}.get(aircraft)}
+        for field, label in (('wifi', 'Wi-Fi'), ('bluetooth', 'Bluetooth')):
+            try:
+                summary = setting(rows, field).get('label')
+                value = {label + ', Off': False, label + ', On': True}.get(summary)
+                if value is None:
+                    # A connected network or accessory can replace the On label.
+                    # Read the actual switch without returning the network name.
+                    value = self.switch_value(self.detail_switch(self.root(), field))
+                radios[field] = value
+            except (ReadbackError, OSError, ValueError, KeyError):
+                radios[field] = None
+        return radios
 
     def read_volume(self):
         self.press_home()
@@ -85,6 +93,27 @@ class Settings:
         finally:
             self.press_home()
 
+    @staticmethod
+    def switch(rows, relevant=lambda row: True):
+        return unique([row for row in rows if row.get('type') == 'XCUIElementTypeSwitch'
+                       and row.get('visible') == 'true' and float(row.get('width', 999)) < 80
+                       and relevant(row)])
+
+    @staticmethod
+    def switch_value(switch):
+        actual = switch.get('value')
+        if actual not in ('0', '1'):
+            raise ReadbackError('toggle value unverified')
+        return actual == '1'
+
+    def detail_switch(self, rows, field):
+        self.tap(setting(rows, field))
+        rows = self.source()
+        label = {'wifi': 'Wi-Fi', 'bluetooth': 'Bluetooth'}[field]
+        unique([r for r in rows if r.get('type') == 'XCUIElementTypeNavigationBar' and label in
+                (r.get('name'), r.get('label'))])
+        return self.switch(rows)
+
     def set_radio(self, field, target):
         rows = self.root()
         if field == 'airplane':
@@ -95,23 +124,11 @@ class Settings:
                 rx, ry = float(row['x']), float(row['y'])
                 return (x <= rx and y <= ry and rx + float(row['width']) <= x + width
                         and ry + float(row['height']) <= y + height)
+
+            switch = self.switch(rows, relevant)
         else:
-            self.tap(setting(rows, field))
-            rows = self.source()
-            label = {'wifi': 'Wi-Fi', 'bluetooth': 'Bluetooth'}[field]
-            unique([r for r in rows if r.get('type') == 'XCUIElementTypeNavigationBar' and label in
-                    (r.get('name'), r.get('label'))])
-
-            def relevant(row):
-                return True
-
-        switch = unique([row for row in rows if row.get('type') == 'XCUIElementTypeSwitch'
-                         and row.get('visible') == 'true' and float(row.get('width', 999)) < 80
-                         and relevant(row)])
-        actual = switch.get('value')
-        if actual not in ('0', '1'):
-            raise ReadbackError('toggle value unverified')
-        if (actual == '1') != target:
+            switch = self.detail_switch(rows, field)
+        if self.switch_value(switch) is not target:
             self.tap(switch)
             time.sleep(1.5)
         if self.read_radios()[field] is not target:

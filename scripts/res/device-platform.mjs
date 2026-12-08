@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { normalizeUrlScheme } from './device-url.mjs';
 
 export const UNKNOWN = 'UNVERIFIED';
-export const fields = ['airplane', 'wifi', 'bluetooth', 'volume', 'screen'];
+export const fields = ['airplane', 'wifi', 'bluetooth', 'cellular', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const androidPackageName = owner => owner?.match(/^(android|systemui|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)(?::[A-Za-z0-9_.$-]+)?$/)?.[1];
 const androidDisplayHeader = /^Display(?:\s*:\s*mDisplayId\s*[:=]\s*|\s+#?)(\d+)\b/;
@@ -540,11 +540,16 @@ with tempfile.TemporaryDirectory() as scratch:
     subprocess.run(['codesign', '-d', '--extract-certificates=' + str(certificate), str(signed)], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     signer = hashlib.sha256((temp / 'certificate0').read_bytes()).hexdigest()
-    extra = {}
+    result = subprocess.run(['codesign', '-d', '--xml', '--entitlements', '-', str(signed)],
+                            capture_output=True, check=True)
+    entitlements = plistlib.loads(result.stdout) if result.stdout else {}
+    signer_details = subprocess.run(['codesign', '-dv', '--verbose=4', str(signed)],
+                                    capture_output=True, check=True).stderr
+    developer = entitlements.get('get-task-allow') is True or bool(re.search(
+        rb'^Authority=(?:Apple Development|iPhone Developer)(?::|$)', signer_details, re.M))
+    extra = dict(developerSigned=developer)
     if identity:
-        entitlements = plistlib.loads(subprocess.check_output(
-            ['codesign', '-d', '--xml', '--entitlements', '-', str(signed)], stderr=subprocess.DEVNULL))
-        extra = dict(team=entitlements['com.apple.developer.team-identifier'],
+        extra.update(team=entitlements['com.apple.developer.team-identifier'],
                      applicationId=entitlements['application-identifier'])
     print(json.dumps(dict(bundle=data['CFBundleIdentifier'], name=data.get('CFBundleDisplayName') or data['CFBundleName'],
                          version=str(data['CFBundleShortVersionString']) + '/' + str(data['CFBundleVersion']),
@@ -787,7 +792,8 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     const matches = apps.filter(app => app.bundleIdentifier === bundle);
     if (matches.length > 1) throw Error('ambiguous installed app');
     const app = matches[0];
-    return app ? appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url, allowMissingVersion) : null;
+    return app ? { ...appMetadata(bundle, app.name, app.version, app.bundleVersion, app.url, allowMissingVersion),
+      ...(typeof app.isDeveloperApp === 'boolean' && { developerSigned: app.isDeveloperApp }) } : null;
   }
 
   async function pids(bundle, app, includeServices = false) {
@@ -1050,6 +1056,9 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
       return {
         team: row.Entitlements?.['com.apple.developer.team-identifier'] ?? row.TeamIdentifier,
         applicationId: row.Entitlements?.['application-identifier'] ?? row.ApplicationIdentifier,
+        developerSigned: row.Entitlements?.['get-task-allow'] === true
+          || /^(?:Apple Development|iPhone Developer)(?::|$)/.test(row.SignerIdentity ?? '') ? true
+          : row.Entitlements?.['get-task-allow'] === false ? false : undefined,
       };
     },
     artifact: async (file, identity = false) => ios
@@ -1100,6 +1109,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
           return value === '2' ? true : value === '3' ? false : binary(value);
         }),
         bluetooth: await safely(async () => binary(await read('bluetooth_on'))),
+        cellular: await safely(async () => binary(await read('mobile_data'))),
         volume: await safely(async () => (await volume()).value),
         screen: await safely(async () => (await screen()).screen),
       };
@@ -1110,6 +1120,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
         airplane: ['cmd', 'connectivity', 'airplane-mode'],
         wifi: ['svc', 'wifi'],
         bluetooth: ['svc', 'bluetooth'],
+        cellular: ['svc', 'data'],
       };
       return shell([...commands[field], value ? 'enable' : 'disable'], `set Android ${field}`, { operation: true });
     },

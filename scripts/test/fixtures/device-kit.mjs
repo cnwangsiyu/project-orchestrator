@@ -120,6 +120,7 @@ if (tool === 'node') {
   }
   process.exit(result.status ?? 1);
 }
+else if (tool === 'idevice_id') out('FAKEIOS8\nFAKEIOS11');
 else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
 else if (tool === 'iproxy') {
   const http = require('node:http');
@@ -138,7 +139,7 @@ else if (tool === 'iproxy') {
     }
     return wrap([node('XCUIElementTypeCell', 'com.apple.settings.airplaneMode', 20, 100, 374, 50, Number(s.airplane)),
       node('XCUIElementTypeSwitch', 'Airplane Mode', 320, 110, 50, 30, Number(s.airplane)),
-      node('XCUIElementTypeCell', 'com.apple.settings.wifi', 20, 160, 374, 50, '', 'Wi-Fi, ' + (s.wifi ? 'On' : 'Off')),
+      node('XCUIElementTypeCell', 'com.apple.settings.wifi', 20, 160, 374, 50, '', 'Wi-Fi, ' + (s.wifi ? s.connectedWifiLabel ?? 'On' : 'Off')),
       node('XCUIElementTypeCell', 'com.apple.settings.bluetooth', 20, 220, 374, 50, '', 'Bluetooth, ' + (s.bluetooth ? 'On' : 'Off'))]);
   };
   http.createServer(async (request, response) => {
@@ -175,7 +176,7 @@ else if (tool === 'iproxy') {
     const data = fs.readFileSync(path.join(args.at(-1), 'Info.plist'), 'utf8');
     const team = s.candidateTeam ?? 'ABCDEFGHIJ';
     out(data.replace(/<dict>[\s\S]*<\/dict>/,
-      '<dict><key>application-identifier</key><string>' + (s.candidatePrefix ?? 'ABCDEFGHIJ') + '.' + bundle +
+      '<dict>' + (s.candidateDeveloperSigned ? '<key>get-task-allow</key><true/>' : '') + '<key>application-identifier</key><string>' + (s.candidatePrefix ?? 'ABCDEFGHIJ') + '.' + bundle +
       '</string><key>com.apple.developer.team-identifier</key><string>' + team + '</string></dict>'));
   }
 } else if (tool === 'aapt2') {
@@ -235,6 +236,7 @@ else if (tool === 'xcrun') {
   else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
     CFBundleVersion: (s.coreVersion ?? '1.0/1').split('/')[1], CFBundleURLTypes: s.iosURLTypes, Entitlements: {
       'com.apple.developer.team-identifier': 'ABCDEFGHIJ', 'application-identifier': 'ABCDEFGHIJ.' + bundle,
+      'get-task-allow': s.iosDeveloperSigned,
     } } });
   else if (args[1] === 'install') {
     s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed');
@@ -483,21 +485,22 @@ else if (tool === 'xcrun') {
   else if (words[1] === 'media.audio_flinger') out('Type Id Active Client Session Port Id S Flags\n  7 yes 330 81 active-track\n  F1 S 8 yes 999 82 unrelated-track');
   else if (words[1] === 'battery') out('  temperature: ' + s.temperature);
   else if (words[0] === 'settings') {
-    const map = { airplane_mode_on: 'airplane', wifi_on: 'wifi', bluetooth_on: 'bluetooth' };
+    const map = { airplane_mode_on: 'airplane', wifi_on: 'wifi', bluetooth_on: 'bluetooth', mobile_data: 'cellular' };
     out(Number(s[map[words[3]]]));
   } else if (words[1] === 'media_session') {
     if (words.includes('--set')) { s.volume = Number(words.at(-1)); save(); }
     out('volume is ' + s.volume + ' in range [0..15]');
   } else if (words[1] === 'connectivity') {
     s.airplane = words[3] === 'enable'; s.wifi = !s.airplane; save();
-  } else if (words[0] === 'svc') { s[words[1]] = words[2] === 'enable'; save(); }
+  } else if (words[0] === 'svc') { s[words[1] === 'data' ? 'cellular' : words[1]] = words[2] === 'enable'; save(); }
   else error('unexpected adb command');
 } else error('unexpected fixture binary');
 `, { mode: 0o700 });
-    for (const tool of ['xcrun', 'adb', 'pymobiledevice3', 'ideviceinfo', 'sips', 'aapt2', 'apksigner', 'codesign', 'iproxy']) {
+    for (const tool of ['xcrun', 'adb', 'pymobiledevice3', 'ideviceinfo', 'idevice_id', 'sips', 'aapt2', 'apksigner', 'codesign', 'iproxy']) {
       fs.symlinkSync('fixture', path.join(bin, tool));
     }
 
+    env.RES_ADB = path.join(bin, 'adb');
     env.ANDROID_SDK_ROOT = path.join(dir, 'sdk');
     const tools = path.join(env.ANDROID_SDK_ROOT, 'build-tools', '34.0.0');
     fs.mkdirSync(tools, { recursive: true });

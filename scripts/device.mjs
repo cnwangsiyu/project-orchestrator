@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
+import { radioBaseline, radioEvidence, radioFields, radioJournal, radioMismatch, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
@@ -46,7 +47,7 @@ const options = {
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
-  'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name'],
+  'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'reason'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
   volume: ['set', 'observe', 'app-receipt'],
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
@@ -129,6 +130,7 @@ function leaseReader(id, context, profile) {
     if (generation && generation !== current) fail('LEASE_CHANGED', 'lease generation changed during device operation');
     generation = current;
     return { ...observed, generation: createHash('sha256').update(current).digest('hex'),
+      startedAtMs: Math.max(observed.start * 1000, Number(hold.birthtimeNs / 1_000_000n)),
       deadline: Math.min((observed.start + 7200) * 1000, Number.isFinite(deadline) ? deadline : Infinity) };
   };
 }
@@ -501,6 +503,34 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const cache = installedCache(id, lease, checkLease, ios);
   const device = platform(profile, lease.target, invoke, ios ? undefined : cache);
   const timestamp = () => ({ executedAt: executedAt ?? firstDispatch ?? new Date().toISOString() });
+  const expectedRadios = radioBaseline(profile);
+  const radios = radioJournal(root, id, { owner: context.by, project: context.project, task: context.task,
+    leaseStart: lease.start, leaseGeneration: lease.generation });
+
+  async function trustPreflight(app) {
+    if (!ios || app.developerSigned === false || !Object.keys(expectedRadios).length) return;
+    const cached = app.bundle && cache.get(app.bundle, iosInstallIdentity(app));
+    const knownDeveloper = app.developerSigned ?? cached?.developerSigned;
+    if (knownDeveloper === false) return;
+    let latest;
+    try { latest = radios.state().latest; }
+    catch { /* Unavailable journal is not proof that the phone is offline. */ }
+    const fields = latest?.leaseGeneration === lease.generation ? latest.fields : undefined;
+    const offline = trustNetworkBlock(fields);
+    const remedy = 'Turn Airplane Mode OFF, connect to a working network, and record a fresh radio readback before retrying.';
+    if (offline) {
+      let developer = knownDeveloper;
+      if (developer === undefined) {
+        try { developer = (await device.signingIdentity(app)).developerSigned; }
+        catch (error) { if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error; }
+      }
+      if (developer === true) fail('IOS_TRUST_NEEDS_NETWORK', `${id}: ${offline}; iOS developer trust needs a network. ${remedy}`,
+        { radios: fields, observedAt: latest.observedAt, fieldObservedAt: latest.fieldObservedAt, remedy });
+      if (developer === undefined) console.error(`res device: ${id}: ${offline}; signing class unverified. ${remedy}`);
+    } else if (fields?.airplane !== false || !(fields.networkReachable === true || fields.wifiConnected === true || fields.cellular === true)) {
+      console.error(`res device: ${id}: radio/network readiness unverified; check Airplane Mode is OFF and a working network is available for iOS developer trust.`);
+    }
+  }
 
   async function accountApproval(opts, action, packageOperation, replacement) {
     const cardId = opts['approved-card'];
@@ -1003,6 +1033,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }));
     const args = opts.arg ?? [];
     if (!device.ios) return launchAndroid(opts, app, env, args);
+    await trustPreflight(app);
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     let result;
     if (core) {
@@ -1072,43 +1103,50 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return result;
   }
 
-  function observed(file) {
+  function observed(file, radio = false) {
     if (!file) return {};
     const evidence = readJson(file);
-    const age = Date.now() - Date.parse(evidence.observedAt);
+    const at = Date.parse(evidence.observedAt);
+    const age = Date.now() - at;
     if (evidence.device !== id || evidence.task !== context.task || evidence.project !== context.project
-      || evidence.leaseStart !== lease.start || !(age >= 0 && age <= 60_000)
+      || evidence.leaseStart !== lease.start || (evidence.leaseGeneration && evidence.leaseGeneration !== lease.generation)
+      || at < lease.startedAtMs || !(age >= 0 && age <= 60_000)
       || !['approved-wda', 'test-app'].includes(evidence.source) || !evidence.fields) {
       fail('OBSERVATION_UNVERIFIED', 'runner readback must name this device, task, lease and a fresh calibrated source');
     }
-    return evidence.fields;
+    if (radio && Object.keys(radioEvidence(evidence.fields)).length && at < radios.state().validAfter) {
+      fail('OBSERVATION_UNVERIFIED', 'radio readback predates a newer observation or tool-driven change');
+    }
+    return evidence;
   }
 
   async function safe(opts) {
     for (const file of [opts.snapshot, opts.receipt].filter(Boolean)) outputAvailable(file);
     if (opts.snapshot && (opts.restore || opts.preset)) fail('USAGE', '--snapshot is exclusive with --restore or --preset');
     if (opts.restore && opts.preset) fail('USAGE', 'select either --restore or --preset');
-    const readback = async () => {
-      let raw;
-      if (device.ios) {
-        const state = await device.screen().catch(() => ({}));
-        raw = { ...state, ...observed(opts.observe) };
-      } else raw = await device.settings();
-      return Object.fromEntries(fields.map(field => [field, stateValue(field, raw[field])]));
-    };
+    const observation = observed(opts.observe, true);
+    const readback = async () => device.ios
+      ? { ...(await device.screen().catch(() => ({}))), ...observation.fields }
+      : device.settings();
+    const stateFields = raw => Object.fromEntries(fields.map(field => [field, stateValue(field, raw[field])]));
     let target = {};
     if (opts.restore) {
       const baseline = readJson(opts.restore);
-      if (baseline.device !== id || baseline.leaseStart !== lease.start || baseline.project !== context.project
-        || baseline.task !== context.task || !baseline.fields) fail('BASELINE_UNVERIFIED', 'snapshot must belong to the current device lease');
-      target = Object.fromEntries(fields.filter(field => field !== 'screen').map(field => [field, stateValue(field, baseline.fields[field])]));
+      if (baseline.device !== id || baseline.leaseStart !== lease.start || baseline.leaseGeneration !== lease.generation
+        || baseline.project !== context.project || baseline.task !== context.task || !baseline.fields) {
+        fail('BASELINE_UNVERIFIED', 'snapshot must belong to the current device lease generation');
+      }
+      target = Object.fromEntries(fields.filter(field => field !== 'screen'
+        && (field !== 'cellular' || typeof baseline.fields.cellular === 'boolean'))
+        .map(field => [field, stateValue(field, baseline.fields[field])]));
+      Object.assign(target, expectedRadios);
     }
     if (opts.preset) {
       if (!Object.hasOwn(profile.presets ?? {}, opts.preset)) fail('USAGE', 'unknown device safe-state preset');
       target = profile.presets[opts.preset];
     }
     const wda = opts['wda-session'] || opts['wda-name'] || opts['wda-bundle'];
-    let wdaResult;
+    let readWda;
     if (wda) {
       if (!profile.wda || !namePattern.test(opts['wda-session'] ?? '') || opts.observe) {
         fail('WDA_UNAVAILABLE', 'use a calibrated profile and an existing owned WDA session without --observe');
@@ -1117,22 +1155,53 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const app = await owned(identity, 'safe-state');
       if (!(await device.pids(identity.bundle, app)).length) fail('WDA_UNAVAILABLE', 'owned WDA has no live process');
       const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
-      try {
-        const result = await native('python3', ['-B', '-c', source, lease.target, opts['wda-session'],
-          JSON.stringify(target), ...profile.wda.viewport.map(String)], { timeout: 80_000, operation: true });
-        wdaResult = JSON.parse(requireResult(result, 'calibrated WDA'));
-      } catch (error) {
-        wdaResult = { before: {}, fields: {}, changed: [], issue: error.message };
-      }
+      readWda = async (desired = {}, operation = false) => JSON.parse(requireResult(await native('python3', ['-B', '-c', source,
+        lease.target, opts['wda-session'], JSON.stringify(desired), ...profile.wda.viewport.map(String)],
+      { timeout: 80_000, operation }), 'calibrated WDA'));
     }
-    const original = wdaResult ? Object.fromEntries(fields.map(field => [field, stateValue(field, wdaResult.before[field])]))
-      : await readback();
-    let final = original, issue;
-    const changed = wdaResult?.changed ?? [];
-    if (wdaResult) {
-      const screen = await device.screen().catch(() => ({}));
-      final = Object.fromEntries(fields.map(field => [field, stateValue(field, { ...screen, ...wdaResult.fields }[field])]));
-      if (wdaResult.issue) issue = new DeviceError('RESTORE_UNVERIFIED', wdaResult.issue);
+    const source = wda ? 'approved-wda' : observation.source ?? (ios ? 'no calibrated radio readback' : 'adb-settings');
+    let raw, issue;
+    if (readWda) {
+      try {
+        raw = { ...(await device.screen().catch(() => ({}))), ...(await readWda()).fields };
+      } catch (error) {
+        if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+        raw = {};
+        issue = new DeviceError('RESTORE_UNVERIFIED', 'calibrated WDA readback unavailable');
+      }
+    } else raw = await readback();
+    const original = stateFields(raw);
+    let final = original;
+    const changed = [];
+    const capable = device.ios ? (readWda ? ['airplane', 'wifi', 'bluetooth'] : []) : radioFields;
+    const changes = capable.filter(field => typeof target[field] === 'boolean' && target[field] !== original[field]);
+    let change;
+    if (!issue && changes.length) {
+      if (!opts.reason?.trim() || opts.reason.length > 500) fail('USAGE', 'radio changes require --reason (1–500 characters)');
+      checkLease();
+      radios.state(); // Fail before dispatch if the existing journal cannot be read.
+      change = randomUUID();
+      // An airplane-mode change can also affect Wi-Fi, Bluetooth or cellular.
+      const plannedRestore = Object.fromEntries(radioFields.filter(field => changes.includes(field)
+        || changes.includes('airplane') && (typeof original[field] === 'boolean' || Object.hasOwn(expectedRadios, field)))
+        .map(field => [field, expectedRadios[field]
+          ?? (opts.restore && typeof target[field] === 'boolean' ? target[field] : original[field])]));
+      radios.append({ event: 'radio-change-intent', change, reason: masked(opts.reason), plannedRestore,
+        before: Object.fromEntries(Object.keys(plannedRestore).map(field => [field, original[field]])),
+        target: Object.fromEntries(changes.map(field => [field, target[field]])) });
+    }
+    if (readWda && change) {
+      try {
+        const result = await readWda(Object.fromEntries(capable.filter(field => typeof target[field] === 'boolean')
+          .map(field => [field, target[field]])), true);
+        changed.push(...result.changed);
+        raw = { screen: raw.screen, ...result.fields };
+        if (result.issue) issue = new DeviceError('RESTORE_UNVERIFIED', result.issue);
+      } catch (error) {
+        raw = {};
+        issue = error;
+      }
+      final = stateFields(raw);
     }
     if (!device.ios) {
       for (const [field, value] of Object.entries(target)) {
@@ -1140,16 +1209,29 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         try {
           await device.set(field, value);
           changed.push(field);
-          // Airplane mode may also affect Wi-Fi and Bluetooth.
-          final = await readback();
+          raw = await readback();
+          final = stateFields(raw);
           if (final[field] !== value) fail('RESTORE_UNVERIFIED', `${field} did not match after setting`);
         } catch (error) {
-          final = await readback().catch(() => Object.fromEntries(fields.map(field => [field, UNKNOWN])));
+          raw = await readback().catch(() => ({}));
+          final = stateFields(raw);
           issue = error;
           break;
         }
       }
     }
+    const observedAt = observation.observedAt ?? new Date().toISOString();
+    if (change) radios.append({ event: 'radio-change-result', change, changed: radioFields.filter(field => changed.includes(field)
+      || typeof original[field] === 'boolean' && typeof final[field] === 'boolean' && original[field] !== final[field]),
+      ...(issue && { readback: 'partial or unverified' }) });
+    if ((!device.ios || readWda || opts.observe) && (!issue || !/^(?:LEASE|CANCELLED)/.test(issue.kind ?? ''))) {
+      checkLease();
+      radios.observe(raw, source, observedAt);
+    }
+    const warning = radioMismatch(expectedRadios, final, { requireVerified: !!opts.restore,
+      unavailable: radioFields.filter(field => !capable.includes(field)) });
+    if (warning && (opts.snapshot || opts.restore)) radios.append({ event: 'radio-baseline-mismatch',
+      phase: opts.snapshot ? 'snapshot' : 'restore', observedAt, warning });
     const comparison = Object.fromEntries(fields.map(field => [field, {
       before: original[field], actual: final[field],
       ...(Object.hasOwn(target, field) && { expected: target[field] }),
@@ -1157,13 +1239,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         : Object.hasOwn(target, field) && target[field] !== final[field] ? 'MISMATCH' : 'VERIFIED',
     }]));
     const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
-      leaseStart: lease.start, observedAt: new Date().toISOString(), lease: 'held', fields: final, changed, comparison };
+      leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison,
+      ...(warning && { warnings: [warning] }), ...(opts.restore && {
+        radioRestoreExpected: expectedRadios, ...(!warning && { restoredTo: expectedRadios }),
+        radioRestoreTarget: 'declared baseline where present; otherwise lease snapshot' }) };
     if (opts.snapshot) writeNew(opts.snapshot, json(receipt));
     if (opts.receipt) writeNew(opts.receipt, json(receipt));
     if (opts.preset === 'webview-silent' && typeof final.volume === 'number' && final.volume !== 0
       && !issue && ['airplane', 'wifi', 'bluetooth'].every(field => final[field] === target[field])) {
       human(`请在 ${id} 的控制中心把媒体音量调到 0%，保持其余无线设置，然后回复以便复核。`, receipt);
     }
+    if (issue && /^(?:LEASE|CANCELLED)/.test(issue.kind ?? '')) fail(issue.kind, issue.message, receipt);
+    if (opts.restore && warning) fail(warning.kind, warning.message, receipt);
     if (issue) fail(issue.kind ?? 'RESTORE_UNVERIFIED', issue.message, receipt);
     if (Object.entries(target).some(([field, value]) => value === UNKNOWN || final[field] !== value)) {
       fail('RESTORE_UNVERIFIED', device.ios
@@ -1180,7 +1267,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const actions = {
-    info: async () => ({ device: id, profile, leaseStart: lease.start, observed: await device.connected() }),
+    info: async () => ({ device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(),
+      radio: radioView(radios, expectedRadios) }),
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
       try {
@@ -1191,9 +1279,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
         if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
+        const evidence = observed(opts.observe, device.ios);
+        if (device.ios && Object.keys(radioEvidence(evidence.fields)).length) {
+          checkLease();
+          radios.observe(evidence.fields, evidence.source, evidence.observedAt);
+        }
         if (opts.bundle || opts.name) {
           const app = wakeApp ?? await owned(opts, 'preflight');
           view.ownership = { verified: true, bundle: app.bundle, version: app.version };
+          if (!opts.wake) await trustPreflight(app);
         }
         view.screen = await device.screen();
         view.volume = profile.volume;
@@ -1202,18 +1296,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (view.thermal.ready !== true) fail('THERMAL_GATE', 'thermal gate exceeded or unverified');
         }
         if (opts.wake) view.screen = await wake(opts, false, wakeApp);
-        if (opts.observe) {
-          const observation = observed(opts.observe);
-          if (opts.bundle && observation.foregroundBundle === opts.bundle && observation.foregroundActive === true) {
-            view.foreground = opts.bundle;
-          }
+        if (opts.bundle && evidence.fields?.foregroundBundle === opts.bundle && evidence.fields.foregroundActive === true) {
+          view.foreground = opts.bundle;
         }
         if (view.screen.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`);
         view.ready = view.screen.locked === false || view.foreground === opts.bundle && !!opts.bundle ? true : UNKNOWN;
         if (view.ready !== true) fail('UNLOCK_UNVERIFIED', 'finish the wake step and verify foreground before running dependent steps');
         return view;
       } catch (error) {
-        fail(error.kind ?? 'PREFLIGHT_FAILED', error.message, { ...view, ready: false });
+        fail(error.kind ?? 'PREFLIGHT_FAILED', error.message, { ...view, ...error.details, ready: false });
       }
     },
     'screen-state': async opts => ({ ...(await device.screen()), ...(opts.out && { capture: await shot(opts.out) }) }),
@@ -1678,6 +1769,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('SIGNATURE_OR_VERSION', 'installed and candidate iOS team or application-identifier prefix differ');
         }
       }
+      await trustPreflight(candidate);
       if (checkLease().deadline - Date.now() < 270_000) {
         fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus cleanup time');
       }
@@ -1736,7 +1828,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         runLocal(res, claim);
       }
       const identity = device.ios && iosInstallIdentity(actual);
-      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256 });
+      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, developerSigned: candidate.developerSigned });
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     },
@@ -1794,7 +1886,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const state = readJson(opts['state-receipt']);
       const age = Date.now() - Date.parse(state.observedAt);
       if (state.device !== id || state.host !== profile.host || state.project !== context.project
-        || state.task !== context.task || state.leaseStart !== lease.start || !(age >= 0 && age <= 120_000)) {
+        || state.task !== context.task || state.leaseStart !== lease.start || state.leaseGeneration !== lease.generation
+        || !(age >= 0 && age <= 120_000)) {
         fail('BASELINE_UNVERIFIED', 'hand-back needs a fresh safe-state receipt from this lease');
       }
       let cleanup = UNKNOWN, issue;
@@ -1803,6 +1896,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         catch (error) { issue = error; }
       }
       checkLease();
+      let radioWarnings;
+      try { radioWarnings = radioView(radios, expectedRadios).warnings; }
+      catch { radioWarnings = [{ kind: 'RADIO_JOURNAL_UNVERIFIED', message: 'radio journal unavailable at return' }]; }
       runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt']);
       let final = UNKNOWN;
       try {
@@ -1811,7 +1907,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         else if (observed.state === 'held' && observed.mine === 'no') final = 'returned; another holder acquired the device';
       } catch { /* Preserve unverified lease readback in the receipt. */ }
       const receipt = { ...state, ...timestamp(), stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
-        lease: final, cleanup, ...(issue && { cleanupError: issue.message }) };
+        lease: final, cleanup, ...(radioWarnings && { radioWarnings }), ...(issue && { cleanupError: issue.message }) };
       writeNew(opts.receipt, json(receipt));
       if (issue || final === UNKNOWN) fail('HANDBACK_UNVERIFIED', 'lease returned; cleanup or lease readback unverified', receipt);
       return receipt;
@@ -1824,7 +1920,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         human(`如本轮测试确需修改音量，请在 ${id} 用控制中心将媒体音量调到 ${percent}%，然后回复以便读回确认。`,
           { status: 'REMOTE_VOLUME_WRITE_UNSUPPORTED' });
       }
-      const field = stateValue('volume', observed(opts.observe).volume);
+      const field = stateValue('volume', observed(opts.observe).fields?.volume);
       if (field !== UNKNOWN) return { value: field, unit: 'percent', source: 'runner readback' };
       if (opts['app-receipt']) {
         const file = opts['app-receipt'];
