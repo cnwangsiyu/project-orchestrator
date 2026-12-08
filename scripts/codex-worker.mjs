@@ -88,13 +88,14 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
 import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
 import { writeJson, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { acquireQueueDispatch } from './lib/queue-dispatch.mjs';
+import { settleLargeThread } from './lib/large-thread-settle.mjs';
 import { completedQueueItems } from './lib/queue-cutover.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
@@ -411,11 +412,13 @@ const die = (msg, code = 2) => {
   if (tracker && !tracker.metadata().reason) tracker.set({ reason: msg });
   process.stderr.write(`codex-worker: ${msg}\n`); process.exit(code);
 };
-const largeThreadMessage = (thread, reason) => {
+const largeThreadMessage = (thread, reason, settlement) => {
   const args = parseRouteArgs(opts['route-args']);
   const command = freshThreadRoute(args, path.dirname(fileURLToPath(import.meta.url)));
-  const line = `large-thread: ${thread ?? '<not created>'}: ${reason}; start a fresh thread with a handoff brief. Route with the same arguments and --failure-kind infra:\n${command}${args ? '' : '\nNo saved --route-args: add the original route arguments to this command.'}\nUse --force-large only to bypass this guard.`;
-  tracker?.result('needs-user', { thread: thread ?? null, settled: true, mayRun: false, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
+  const line = `large-thread: ${thread ?? '<not created>'}: ${reason}; ` + (settlement.ok
+    ? `start a fresh thread with a handoff brief. Route with the same arguments and --failure-kind infra:\n${command}${args ? '' : '\nNo saved --route-args: add the original route arguments to this command.'}\nUse --force-large only to bypass this guard.`
+    : `old turn or wrapper is not settled (${settlement.reason}). Do not relaunch until it is reconciled.`);
+  tracker?.result('needs-user', { thread: thread ?? null, settled: settlement.ok, mayRun: !settlement.ok, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
   return line;
 };
 const originalBrief = args => {
@@ -432,14 +435,7 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
     || (opts.role ?? 'primary') !== 'primary' || routeFlag(args, 'signing')) return 9;
   const depth = Number(opts['auto-reroute-depth'] ?? routeFlag(args, 'auto-reroute-depth') ?? 0);
   if (!Number.isInteger(depth) || depth < 0) die('--auto-reroute-depth takes a whole number >= 0');
-  const source = account ?? 'main', runId = tracker?.metadata().runId;
-  const sourceBusy = [...workerRunStates(readEvents()).values()].some(({ row }) => row.runId !== runId
-    && row.account === source && row.thread === thread && !row.settled && !row.reporting
-    && (row.mayRun || row.event === 'running' && followerAlive(row)));
-  if (sourceBusy) {
-    console.log('reroute-skipped: another follower may still be running on the source thread');
-    return 9;
-  }
+  const source = account ?? 'main';
   const brief = originalBrief(args);
   await beforeRoute?.();
   const from = { vendor: 'codex', account: source, model: (opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
@@ -453,12 +449,26 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
       tracker?.end(0);
     } });
 };
+const settleOversized = async (thread, terminalTurn) => {
+  const source=account??'main';
+  try {
+    const settlement=await settleLargeThread({account:source,thread,hub:process.env.CODEX_HUB||'ws://127.0.0.1:47321',
+      owner:tracker?.owner??opts.owner,self:tracker?.metadata(),terminalTurn,
+      priorSettlement:thread?savedLaunch(source,thread)?.requestBufferSettlement:null});
+    if(!settlement.ok)return settlement;
+    const args=parseRouteArgs(opts['route-args'])??[];
+    const held=heldTaskResources(args,opts.name);
+    if(held)return {ok:false,reason:held};
+    if(thread)recordRequestBufferSettlement(source,thread,settlement);
+    return settlement;
+  } catch { return {ok:false,reason:'terminal state or wrapper cleanup could not be verified'}; }
+};
 const guardedLargeThread = async reason => {
-  const hint = largeThreadMessage(opts.thread, reason);
-  let code = 7;
-  try { code = await largeThreadHandoff(opts.thread); }
-  catch (e) { console.error('reroute-failed: ' + e.message); }
-  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  const settlement=await settleOversized(opts.thread);
+  let code = 9;
+  if(settlement.ok) try { code = await largeThreadHandoff(opts.thread,{turn:settlement.turn}); }
+  catch (e) { console.error('reroute-failed: ' + e.message);code=7; }
+  if (!outcomeSkip) console.error('codex-worker: ' + largeThreadMessage(opts.thread,reason,settlement));
   process.exit(code);
 };
 if (cmd === 'turn' && opts.thread) {
@@ -1629,10 +1639,10 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
   // Buffer rejection must not issue a recovery read of the oversized thread.
   redactionStatusOnly = true;
   const at = thread ? markRequestBufferExceeded(account ?? 'main', thread, opts) : Date.now();
-  const hint = largeThreadMessage(thread, `provider request buffer exceeded on ${new Date(at).toISOString()}`);
+  const settlement=await settleOversized(thread,evidence.terminalTurn);
   let prepared = false, code = 9;
   try {
-    if (thread) code = await largeThreadHandoff(thread, { ...evidence, beforeRoute: async () => {
+    if (thread && settlement.ok) code = await largeThreadHandoff(thread, { ...evidence, turn:settlement.turn, beforeRoute: async () => {
       prepared = true;
       printFinal(evidence.final);
       await redactEndedTurn(thread);
@@ -1642,7 +1652,7 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
     console.error('reroute-failed: ' + e.message);
     code = 7;
   }
-  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  if (!outcomeSkip) console.error('codex-worker: ' + largeThreadMessage(thread,`provider request buffer exceeded on ${new Date(at).toISOString()}`,settlement));
   if (!prepared) printFinal(evidence.final);
   return finish(code);
 };
@@ -2007,7 +2017,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     // Do not wait for another hub read while retry/reroute timers are still armed.
     outcomeTurn = turn; outcomeFinal = final ?? lastMessage(turn.items) ?? '';
     return rejectRequestBuffer(threadId, { turn: turn.id, workStarted: workStarted || turnHasWork(turn),
-      final: outcomeFinal, allow: !observation.unconfirmed && !rawPolicyBlock });
+      final: outcomeFinal, terminalTurn: observation.unconfirmed?null:turn, allow: !observation.unconfirmed && !rawPolicyBlock });
   }
   const policyBlock = rawPolicyBlock;
   if (policyBlock) {

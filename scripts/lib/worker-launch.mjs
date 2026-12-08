@@ -243,6 +243,14 @@ export const markRequestBufferExceeded = (account, thread, opts = {}, now = Date
     return at;
   });
 };
+export function recordRequestBufferSettlement(account,thread,settlement) {
+  const file=launchFile(account,thread);
+  withLock(file,()=>{
+    const record=readLaunch(file);
+    if(record?.requestBufferExceededAt!=null && record.t===settlement.launchAt)
+      writeJson(file,{...record,requestBufferSettlement:{turn:settlement.turn,launchAt:settlement.launchAt}});
+  });
+}
 export const recordLaunchModel = (account, thread, turn, evidence) => {
   const file = launchFile(account, thread);
   withLock(file, () => {
