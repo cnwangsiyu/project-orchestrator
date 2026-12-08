@@ -38,8 +38,23 @@ const cli = (script, args, extraEnv = {}, input) => spawnSync(process.execPath, 
 try {
   assert.equal(parseCompanyLogin('trae', { status: 1, stderr: 'network timeout' }, now), null);
   assert.equal(parseCompanyLogin('ttadk', { status: 0, stdout: JSON.stringify({ providers: [{}] }) }, now), null);
+  const previousTz = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  try {
+    assert.equal(parseCompanyLogin('ttadk', ttadk('active', expiredAt.slice(0, -1)), now).expiresAt, Date.parse(expiredAt));
+    assert.equal(parseCompanyLogin('ttadk', ttadk('active', '2026-12-07 15:00:00'), now).expiresAt, Date.parse('2026-12-07T15:00:00Z'));
+    assert.equal(parseCompanyLogin('ttadk', ttadk('active', '2026-12-07T15:00:00-08:00'), now).expiresAt, Date.parse(expiredAt));
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ; else process.env.TZ = previousTz;
+  }
   assert.equal(probeCompanyLogin('ttadk', '/fixture/bin/ttadk', { run: () => ({ error: { code: 'ETIMEDOUT' } }) }).problem, 'status-timeout');
-  assert.equal(probeCompanyLogin('ttadk', '/fixture/bin/ttadk', { run: () => ({ status: 1, stdout: 'not JSON' }) }).problem, 'cli-not-runnable');
+  for (const kind of ['ttadk', 'trae', 'cursor']) {
+    assert.equal(probeCompanyLogin(kind, '/fixture/bin/cli', { run: (_file, _args, opts) => {
+      assert.equal(opts.timeout, 30000, 'monitor and quota use the same timeout');
+      return { status: 1, stderr: 'network error' };
+    } }).problem, 'status-unknown');
+  }
+  assert.equal(parseCompanyLogin('ttadk', { status: 1, stderr: 'Please run `ttadk auth login sso`.' }, now).state, 'signed-out');
   assert.equal(tick({ env: { COMPANY_LOGIN_WARNING_HOURS: '10' } }), 0);
   assert.equal(tick(), 1, 'default twelve-hour early warning');
   assert.equal(tick(), 0);
@@ -52,9 +67,18 @@ try {
   assert.equal(inbox(readEvents(), 'another-owner').pending.length, 0);
   assert.equal(inbox(readEvents(), LOGIN_ALERT_OWNER).pending.length, 2);
   const expected = `company lane ttadk: login expired since ${expiredAt}; fix: ! ttadk auth login sso`;
-  assert.deepEqual(companyLoginBanner(temp, now), [expected]);
-  now += 24 * hour;
-  assert.equal(tick(), 1, 'the next UTC day still warns when expiry remains confirmed');
+  const red = companyLoginBanner(temp, now)[0];
+  assert.equal(red.severity, 'outage');
+  assert.match(red.text, /^公司通道 ttadk：登录已过期（自 .*）；最近确认：.*；修复：! ttadk auth login sso$/);
+  now += 2 * hour;
+  assert.equal(tick(), 0, 'UTC midnight is still the same Pacific day');
+  now += 8 * hour;
+  assert.equal(tick(), 0, 'Pacific midnight alone does not wake the owner');
+  now += 7 * hour;
+  assert.equal(tick(), 1, 'the first confirmed Pacific morning check repeats the notice');
+  assert.equal(tick(), 0, 'no second notice that morning');
+  const confirmedAt = JSON.parse(fs.readFileSync(loginStateFile(temp))).accounts.ttadk.checkedAt;
+  now += hour;
   raw.ttadk = { status: 127, stderr: `env: node: No such file or directory\n${canary}` };
   assert.equal(tick(), 0, 'a broken status command emits no login alert');
   assert.equal(tick(), 0);
@@ -62,13 +86,17 @@ try {
   assert.equal(toolAlerts.length, 1);
   assert.match(toolAlerts[0].text, /CLI not runnable \(cli-not-runnable\)/);
   assert.doesNotMatch(toolAlerts[0].text, /ttadk auth login sso/);
-  assert.deepEqual(companyLoginBanner(temp, now), [expected]);
+  assert.equal(JSON.parse(fs.readFileSync(loginStateFile(temp))).accounts.ttadk.checkedAt, confirmedAt);
+  const unknown = companyLoginBanner(temp, now)[0];
+  assert.equal(unknown.severity, 'unknown');
+  assert.match(unknown.text, /^公司通道 ttadk：上次确认 .*：登录已过期；当前状态未知（.* 检查失败）$/);
+  assert.doesNotMatch(unknown.text, /修复|! ttadk/);
 
   const board = await collect({ data: path.join(temp, 'board-fixture'), shared: temp, home: temp, now, prune: false,
     command: async () => { throw Error('fixture has no live quota or resource commands'); },
     quotaSource: async () => { throw Error('fixture quota unavailable'); } });
-  assert.deepEqual(board.companyLogins, [expected]);
-  assert.match(fs.readFileSync(path.join(root, 'scripts/board/page.html'), 'utf8'), /notice login-notice/);
+  assert.deepEqual(board.companyLogins, [unknown]);
+  assert.match(fs.readFileSync(path.join(root, 'scripts/board/page.html'), 'utf8'), /row\.severity === 'outage' \? 'notice login-notice' : 'notice'/);
 
   const wake = cli('queue-rewake-hook.mjs', [], {}, JSON.stringify({ hook_event_name: 'Stop', session_id: LOGIN_ALERT_OWNER }));
   assert.equal(wake.status, 2, wake.stderr);
@@ -83,7 +111,7 @@ try {
     command: async () => '[]', quotaSource: async () => ({ items: [], hubs: [] }) });
   assert.deepEqual(recoveredBoard.companyLogins, []);
   const older = now - 3000;
-  assert.equal(tick({ probe: kind => kind === 'ttadk' ? { login: { state: 'expired', checkedAt: older } } : null }), 0);
+  assert.equal(tick({ probe: (kind, bin) => kind === 'ttadk' ? { login: { state: 'expired', checkedAt: older } } : sample(kind, bin) }), 0);
   raw.ttadk = ttadk('expired');
   assert.throws(() => tick({ emit: () => { throw Error('fixture delivery interrupted'); } }), /fixture delivery interrupted/);
   let interruptedId;
@@ -93,7 +121,9 @@ try {
   assert.equal(tick(), 0);
   raw.trae = { status: 1, stderr: `Not currently logged in. ${canary}` };
   raw.cursor = { status: 1, stdout: 'Authentication status: unauthenticated' };
-  assert.equal(tick(), 2);
+  raw.ttadk = { status: 1, stderr: `Not logged in. ${canary}` };
+  assert.equal(tick(), 3);
+  assert.match(messages().filter(row => row.account === 'ttadk').at(-1).text, /not logged in.*! ttadk auth login sso/);
   assert.match(messages().find(row => row.account === 'trae').text, /! traecli login --sso/);
   assert.match(messages().find(row => row.account === 'cursor').text, /cursor-worker\/bin\/run-cursor" login/);
 
@@ -134,26 +164,38 @@ try {
 
   const scheduled = path.join(temp, 'scheduled'), bin = path.join(scheduled, 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, 'claude'), "#!/bin/sh\n[ \"$*\" = 'agents --json' ] || exit 8\nprintf '[]\\n'\n", { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv.slice(2).join(' ') === 'agents --json') console.log('[]');
+else if (process.argv.slice(2).join(' ') === '-p /usage') {
+  if (process.env.FIXTURE_CLAUDE_COUNT) fs.appendFileSync(process.env.FIXTURE_CLAUDE_COUNT, 'x');
+  console.log('Current week: 5% used');
+} else process.exitCode = 8;
+`, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, 'traecli'), "#!/bin/sh\n[ \"$*\" = 'login status' ] || exit 8\nprintf 'Not logged in\\n' >&2\nexit 1\n", { mode: 0o700 });
   const accounts = path.join(scheduled, 'codex-accounts.json');
   fs.writeFileSync(accounts, JSON.stringify({ trae: { kind: 'trae', bin: path.join(bin, 'traecli') } }));
   const healthRun = cli('session-health.mjs', [], { HOME: scheduled, CLAUDE_CONFIG_DIR: scheduled,
     RULES_SHARED: scheduled, CODEX_ACCOUNTS: accounts, PATH: `${bin}:/usr/bin:/bin` });
   assert.equal(healthRun.status, 0, healthRun.stderr);
-  assert.match(companyLoginBanner(scheduled, Date.now())[0], /company lane trae: not logged in/);
+  assert.match(companyLoginBanner(scheduled, Date.now())[0].text, /公司通道 trae：未登录/);
   assert.ok(fs.existsSync(path.join(scheduled, 'worker-events.jsonl')));
 
   const fakeTtadk = path.join(bin, 'ttadk'), brokenTtadk = path.join(bin, 'ttadk-broken');
   fs.writeFileSync(fakeTtadk, `#!/usr/bin/env node
 const args = process.argv.slice(2).join(' ');
+if (process.env.FIXTURE_HEALTHY_COUNT) require('node:fs').appendFileSync(process.env.FIXTURE_HEALTHY_COUNT, 'x');
 if (args === 'auth status -f json') console.log(JSON.stringify({
   providers: [{ provider: 'sso', status: 'active', expiresAt: new Date(Date.now() + 14 * 86400000).toISOString() }]
 }));
 else if (args === 'models -f json') console.log(JSON.stringify([{ id: 'gpt-6.2-sol', availableAgents: ['codex'] }]));
 else process.exitCode = 1;
 `, { mode: 0o700 });
-  fs.writeFileSync(brokenTtadk, "#!/bin/sh\nprintf 'env: node: No such file or directory\\n' >&2\nexit 127\n", { mode: 0o700 });
+  fs.writeFileSync(brokenTtadk, `#!/bin/sh
+[ -z "${'$'}{FIXTURE_FAILED_COUNT:-}" ] || printf x >> "$FIXTURE_FAILED_COUNT"
+printf 'env: node: No such file or directory\\n' >&2
+exit 127
+`, { mode: 0o700 });
   const cache = path.join(scheduled, 'quota.json');
   const quota = (ttadkBin, fresh) => {
     const profile = { kind: 'ttadk', ttadkBin, hub: 'ws://127.0.0.1:1', home: scheduled };
@@ -180,6 +222,46 @@ else process.exitCode = 1;
   assert.deepEqual(JSON.parse(fs.readFileSync(cache)).codexAccounts[0], lastGood, 'failed probe preserves the shared sample and timestamp');
   assert.equal(quota(fakeTtadk, false).healthy, true, 'another session can still read the last good sample');
 
+  const counts = Object.fromEntries(['CLAUDE', 'FAILED', 'HEALTHY'].map(label => [label, path.join(scheduled, `count-${label}`)]));
+  const count = label => fs.existsSync(counts[label]) ? fs.statSync(counts[label]).size : 0;
+  const retry = () => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { readState } from ${JSON.stringify(new URL('../lib/state.mjs', import.meta.url).href)};
+    for (let i = 0; i < 3; i++) {
+      const data = readState();
+      const lane = data.codexAccounts.find(a => a.name === 'ttadk');
+      console.log(JSON.stringify([data.checkedAt, lane.companyLoginProblem ?? null, lane.companyLogin?.state ?? null]));
+    }
+  `], { encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: scheduled,
+    RULES_SHARED: scheduled, CODEX_ACCOUNTS: accounts, QUOTA_CACHE: cache, QUOTA_LOG: '0',
+    ...Object.fromEntries(Object.entries(counts).map(([k, v]) => [`FIXTURE_${k}_COUNT`, v])) } });
+  const profile = ttadkBin => ({ kind: 'ttadk', ttadkBin, hub: 'ws://127.0.0.1:1', home: scheduled });
+  fs.writeFileSync(accounts, JSON.stringify({ ttadk: profile(brokenTtadk), 'ttadk-other': profile(fakeTtadk) }));
+  fs.rmSync(cache);
+  const cold = retry();
+  assert.equal(cold.status, 0, cold.stderr);
+  assert.equal(count('FAILED'), 1, 'three calls with no last good sample run only one failed probe');
+  assert.equal(count('CLAUDE'), 1, 'three calls run Claude usage only on initial cache fill');
+  assert.deepEqual(cold.stdout.trim().split('\n').map(line => JSON.parse(line)[1]), Array(3).fill('cli-not-runnable'));
+  const sharedQuota = JSON.parse(fs.readFileSync(cache));
+  assert.equal(sharedQuota.codexAccounts.some(a => a.name === 'ttadk'), false);
+  assert.equal(sharedQuota.companyLoginFailures.ttadk.problem, 'cli-not-runnable');
+  assert.ok(sharedQuota.companyLoginFailures.ttadk.at > sharedQuota.checkedAt - 15000);
+  const stale = { ...lastGood, seenAt: Date.now() - 11 * 60000 };
+  sharedQuota.codexAccounts.push(stale);
+  sharedQuota.companyLoginFailures.ttadk.at = stale.seenAt;
+  fs.writeFileSync(cache, JSON.stringify(sharedQuota));
+  const healthyCalls = count('HEALTHY');
+  const warm = retry();
+  assert.equal(warm.status, 0, warm.stderr);
+  assert.equal(count('FAILED'), 2, 'the stale account retries once when the failed check leaves the TTL');
+  assert.equal(count('CLAUDE'), 1, 'a lane-only retry does not run Claude usage');
+  assert.equal(count('HEALTHY'), healthyCalls, 'a lane-only retry does not touch unrelated provider and hub reads');
+  assert.deepEqual(warm.stdout.trim().split('\n').map(JSON.parse), [
+    [sharedQuota.checkedAt, 'cli-not-runnable', null], [sharedQuota.checkedAt, null, 'active'], [sharedQuota.checkedAt, null, 'active']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cache)).codexAccounts.find(a => a.name === 'ttadk'), stale);
+  assert.equal(quota(fakeTtadk, true).login.state, 'active');
+  assert.equal(JSON.parse(fs.readFileSync(cache)).companyLoginFailures.ttadk, undefined, 'success clears failure backoff');
+
   const cursorDir = path.join(scheduled, 'cursor-test'), cursorBin = path.join(cursorDir, 'bin'),
     agentDir = path.join(cursorDir, 'versions', '2026.12.02-8b70b6c');
   fs.mkdirSync(cursorBin, { recursive: true });
@@ -188,8 +270,11 @@ else process.exitCode = 1;
   fs.copyFileSync(path.join(root, 'scripts/run-cursor-worker.sh'), wrapper);
   fs.chmodSync(wrapper, 0o700);
   fs.writeFileSync(path.join(cursorDir, 'state-path'), scheduled + '\n');
-  fs.writeFileSync(path.join(agentDir, 'cursor-agent'), '#!/usr/bin/env node\nconsole.log("Logged in");\n', { mode: 0o700 });
-  assert.equal(probeCompanyLogin('cursor', wrapper).login?.state, 'active', 'Cursor retains Node when scrubbing its environment');
+  fs.symlinkSync(process.execPath, path.join(agentDir, 'node'));
+  fs.writeFileSync(path.join(agentDir, 'cursor-agent'), `#!/bin/sh
+exec "${'$'}{0%/*}/node" -e 'if (process.env.PATH === "/usr/bin:/bin:/usr/sbin:/sbin") console.log("Logged in"); else process.exit(9)'
+`, { mode: 0o700 });
+  assert.equal(probeCompanyLogin('cursor', wrapper).login?.state, 'active', 'Cursor uses the bundled runtime without widening worker PATH');
   console.log('PASS company login warning, expiry, daily dedupe, recovery, unattended wake, board and route ledger');
 } finally {
   if (originalShared === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = originalShared;

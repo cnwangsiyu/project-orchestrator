@@ -124,7 +124,7 @@ try {
 
   fault = 'recover'; companyChecks = 0;
   const recovered = readState({ fresh: true });
-  assert.equal(companyChecks, 4, 'a newly failed fresh reading is retried once');
+  assert.equal(companyChecks, 3, 'only the newly failed lane is retried');
   assert.equal(analyze(recovered).codex.ttadk.usable, true);
   assert.deepEqual(analyze(recovered).codex.companyUnknown, []);
 

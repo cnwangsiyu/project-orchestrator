@@ -13,8 +13,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-usage-test-'));
 const home = path.join(tmp, 'home'), cwd = path.join(tmp, 'repo'), bin = path.join(tmp, 'bin');
 const projects = path.join(home, '.claude', 'projects', 'fixture'), now = Date.now(), h = 3600000;
 for (const dir of [projects, bin]) fs.mkdirSync(dir, { recursive: true });
-fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nprintf \'%s\\n\' "$ORCH_TEST_AGENTS"\n', { mode: 0o755 });
-const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`,
+fs.writeFileSync(path.join(bin, 'claude'), '#!/usr/bin/env node\nconsole.log(process.env.ORCH_TEST_AGENTS);\n', { mode: 0o755 });
+const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
   ORCH_TEST_AGENTS: JSON.stringify([{ id: 'fixture', sessionId: 'fixture', name: 'Usage fixture \u4e3b\u5bf9\u8bdd' }]) };
 let id = 0;
 const call = (name, input = {}, extra = {}) => ({ type: 'assistant', timestamp: new Date(now - h).toISOString(), cwd,

@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
+import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { policyModel } from './lib/pipeline/common.mjs';
 import { CACHE, SHARED, ROUTE_LOG, QUOTA_LOG, readState, analyze, leanLines, fmt, outcomeOwns, isReviewDecision, dedupeOutcomes, codexCatalog, readProfiles, compareHarness, harnessDrift, modelView, effectiveFirst, OUTCOME_OVERRIDES } from './lib/state.mjs';
 import { loadDigest, isRouteDecision, rulesShared } from './lib/global-rules.mjs';
@@ -412,10 +413,11 @@ const CATALOG = path.join(SHARED, 'model-catalog.json');
 const { home: _catalogHome, ...codexNow } = codexCatalog();
 const catalogNow = { codex: [], claude: [], ...codexNow };
 try {
-  const help = execFileSync('claude', ['--help'], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] });
+  const claude = nodeCliCommand('claude'), env = nodeCliEnv();
+  const help = execFileSync(claude, ['--help'], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'], env });
   const modelHelp = (help.match(/--model <model>[\s\S]*?(?=\n\s+-[-\w])/) ?? [''])[0]; // just the --model option's text
   catalogNow.claude = [...new Set((modelHelp.match(/'([a-z0-9.\[\]-]+)'/g) ?? []).map((x) => x.slice(1, -1)))];
-  catalogNow.claudeVersion = execFileSync('claude', ['--version'], { encoding: 'utf8', timeout: 30000 }).trim();
+  catalogNow.claudeVersion = execFileSync(claude, ['--version'], { encoding: 'utf8', timeout: 30000, env }).trim();
 } catch (e) { catalogNow.claudeError = String(e.message).split('\n')[0]; }
 let prevCat = null; try { prevCat = JSON.parse(fs.readFileSync(CATALOG, 'utf8')); } catch {}
 const slugs = (c) => new Set((c?.codex ?? []).map((m) => m.slug));

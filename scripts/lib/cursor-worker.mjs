@@ -9,7 +9,6 @@ import { replaceRegularFile } from './shared-file.mjs';
 import { validWorkerIdentifier } from './worker-events.mjs';
 import { POLICY_BLOCK_RE } from './policy-block.mjs';
 import { isModelNotFound, MODEL_NOT_FOUND } from './model-availability.mjs';
-import { NODE_CLI_BIN_DIR, nodeCliEnv } from './node-cli-env.mjs';
 
 function providerFailure(diagnostic) {
   if (POLICY_BLOCK_RE.test(diagnostic)) return 'policy';
@@ -50,8 +49,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, s
   let failure, exit;
   try {
     if (!fs.fstatSync(log).isFile() || fs.fstatSync(log).nlink !== 1) throw Error('Cursor log must be a single-link regular file');
-    child = spawn(bin, args, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: nodeCliEnv({ ...process.env, ORCHESTRATOR_NODE_BIN_DIR: NODE_CLI_BIN_DIR }) });
+    child = spawn(bin, args, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const closed = new Promise(resolve => {
       child.once('error', error => { parseError = error; });
       child.once('close', resolve);

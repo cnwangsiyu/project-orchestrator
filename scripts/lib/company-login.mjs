@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { readRegularFile } from './shared-file.mjs';
-import { NODE_CLI_BIN_DIR, nodeCliEnv } from './node-cli-env.mjs';
+import { nodeCliEnv } from './node-cli-env.mjs';
 
 const probes = Object.freeze({
   ttadk: { args: ['auth', 'status', '-f', 'json'], fix: '! ttadk auth login sso' },
@@ -23,6 +23,16 @@ const problemText = Object.freeze({
 });
 export const loginToolProblem = value => Object.hasOwn(problemText, value) ? value : null;
 export const loginToolProblemText = problem => problemText[problem];
+const signedOut = /\bnot (?:currently )?(?:logged in|signed in|authenticated)\b|\b(?:unauthenticated|login required|no active session)\b/i;
+const expired = /\b(?:login|sso|session|authentication) (?:has )?expired\b/i;
+const statusText = (stdout, stderr) => `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;]*m/g, '');
+const expiryTime = value => {
+  if (typeof value !== 'string') return null;
+  // Treat a zone-less provider timestamp as UTC, not as the probing host's local time.
+  const ts = value.trim();
+  if (/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?$/.test(ts)) return time(Date.parse(ts.replace(' ', 'T') + 'Z'));
+  return /(?:^\d{4}-\d\d-\d\d$|Z$|[+-]\d\d:?\d\d$)/i.test(ts) ? time(Date.parse(ts)) : null;
+};
 
 // Unknown is not signed out: missing binaries, transport errors and unfamiliar status formats give no evidence.
 export function parseCompanyLogin(kind, { status, stdout = '', stderr = '', error } = {}, checkedAt = Date.now()) {
@@ -33,36 +43,38 @@ export function parseCompanyLogin(kind, { status, stdout = '', stderr = '', erro
       const { providers } = JSON.parse(stdout);
       if (!Array.isArray(providers) || providers.some(row => typeof row?.provider !== 'string')) return null;
       const sso = providers.find(row => row.provider === 'sso');
-      expiresAt = typeof sso?.expiresAt === 'string' ? time(Date.parse(sso.expiresAt)) : null;
+      expiresAt = expiryTime(sso?.expiresAt);
       if (sso?.status === 'expired' || (expiresAt !== null && expiresAt <= checkedAt)) state = 'expired';
       else if (sso?.status === 'active') state = 'active';
       else if (!sso || ['inactive', 'missing', 'not_logged_in', 'not logged in'].includes(sso.status)) state = 'signed-out';
-    } catch { return null; }
+    } catch {
+      if (status !== 1) return null;
+      const output = statusText(stdout, stderr);
+      if (expired.test(output)) state = 'expired';
+      else if (signedOut.test(output) || /\brun\s+[`'"]?ttadk\s+auth\s+login\b/i.test(output)) state = 'signed-out';
+    }
   } else {
-    const output = `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;]*m/g, '');
-    if (/\b(?:login|sso|session|authentication) (?:has )?expired\b/i.test(output)) state = 'expired';
-    else if (/\bnot (?:currently )?(?:logged in|signed in|authenticated)\b|\b(?:unauthenticated|login required|no active session)\b/i.test(output)) state = 'signed-out';
+    const output = statusText(stdout, stderr);
+    if (expired.test(output)) state = 'expired';
+    else if (signedOut.test(output)) state = 'signed-out';
     else if (status === 0 && /\b(?:logged in|signed in|authenticated)\b/i.test(output)) state = 'active';
   }
   return state ? { state, expiresAt, checkedAt } : null;
 }
 
-export function probeCompanyLogin(kind, bin, { run = spawnSync, now = Date.now, timeout = 6000 } = {}) {
+export function probeCompanyLogin(kind, bin, { run = spawnSync, now = Date.now, timeout = 30000 } = {}) {
   if (!companyLoginKind(kind) || typeof bin !== 'string' || !path.isAbsolute(bin))
     return { login: null, problem: 'cli-not-runnable' };
   const checkedAt = now();
   const result = run(bin, [...probes[kind].args], { encoding: 'utf8', timeout, maxBuffer: 65536,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: nodeCliEnv(kind === 'cursor' ? { ...process.env, ORCHESTRATOR_NODE_BIN_DIR: NODE_CLI_BIN_DIR } : process.env) });
+    env: kind === 'cursor' ? process.env : nodeCliEnv() });
   if (result.error?.code === 'ETIMEDOUT') return { login: null, problem: 'status-timeout' };
   const login = parseCompanyLogin(kind, result, checkedAt);
   if (login) return { login, problem: null };
-  let validJson = false;
-  if (kind === 'ttadk') try { JSON.parse(result.stdout); validJson = true; } catch {}
   const unrunnable = ['ENOENT', 'EACCES', 'ENOEXEC', 'EPERM'].includes(result.error?.code)
     || [126, 127].includes(result.status)
-    || /\benv:\s+node:\s+(?:No such file or directory|not found)\b/i.test(result.stderr ?? '')
-    || (Number.isInteger(result.status) && result.status !== 0 && !validJson);
+    || /\benv:\s+node:\s+(?:No such file or directory|not found)\b/i.test(result.stderr ?? '');
   return { login: null, problem: unrunnable ? 'cli-not-runnable' : 'status-unknown' };
 }
 
@@ -106,7 +118,19 @@ export function readCompanyLogins(shared) {
 
 export function companyLoginBanner(shared, now) {
   return Object.entries(readCompanyLogins(shared)).flatMap(([account, row]) => {
+    if (!companyLoginKind(row?.kind) || !loginAccountId(account)) return [];
+    const format = new Intl.DateTimeFormat('zh-CN', { timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'short' });
+    const date = ms => `${format.format(ms)}（美西时间）`;
+    const prefix = `公司通道 ${account}：`;
+    const fact = loginFact(row);
+    const states = { active: '已登录', expired: '登录已过期', 'signed-out': '未登录' };
+    if (loginToolProblem(row.problem) && time(row.failedAt) !== null && row.failedAt <= now && (!fact || row.failedAt >= fact.checkedAt)) {
+      const last = fact ? `上次确认 ${date(fact.checkedAt)}：${states[fact.state]}` : '尚无已确认的登录状态';
+      return [{ severity: 'unknown', text: `${prefix}${last}；当前状态未知（${date(row.failedAt)} 检查失败）` }];
+    }
     const issue = loginIssue(row?.kind, account, row, now);
-    return issue ? [loginIssueText(issue)] : [];
+    if (!issue) return [];
+    const detail = issue.state === 'expired' ? `登录已过期（自 ${date(issue.since)}）` : '未登录';
+    return [{ severity: 'outage', text: `${prefix}${detail}；最近确认：${date(fact.checkedAt)}；修复：${probes[row.kind].fix}` }];
   });
 }

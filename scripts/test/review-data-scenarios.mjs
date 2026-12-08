@@ -14,7 +14,11 @@ const home = path.join(tmp, 'home'), bin = path.join(tmp, 'bin'), sessions = pat
 const routeLog = path.join(tmp, 'routes.jsonl'), quotaLog = path.join(tmp, 'quota.jsonl'), cache = path.join(tmp, 'cache.json');
 const now = Date.now(), h = 3600000, reset = now + h, start = reset - 24 * h;
 for (const dir of [home, bin, sessions]) fs.mkdirSync(dir, { recursive: true });
-fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nprintf "fixture\\n"\n', { mode: 0o755 });
+fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+if (process.argv[2] === '--help') console.log("  --model 'fixture-model'");
+else if (process.argv[2] === '--version') console.log('fixture-version');
+else process.exitCode = 8;
+`, { mode: 0o755 });
 fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', { mode: 0o755 });
 fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [], errors: {}, history: {} }));
 fs.writeFileSync(path.join(tmp, 'profiles.json'), '{}');
@@ -55,13 +59,15 @@ session('sol56.jsonl', 'GPT-5.6-Sol', 20_000_000); // $80 at the public $4/M inp
 session('sol62.jsonl', 'GPT-6.2-Sol', 10_000_000);
 session('astra.jsonl', 'GPT-6.2-Astra', 5_800_000); // $58 at the public $10/M input price.
 
-const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, ROUTE_LOG_FILE: routeLog,
+const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`, ROUTE_LOG_FILE: routeLog,
   QUOTA_LOG_FILE: quotaLog, QUOTA_CACHE: cache, CODEX_ACCOUNTS: path.join(tmp, 'profiles.json'),
   TRAE_SESSIONS_DIR: sessions, RESOURCE_LOG_FILE: path.join(tmp, 'no-resources.jsonl'), RULES_LEDGER_ROOT: path.join(tmp, 'no-ledgers'),
   ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0' };
 
 try {
   const json = JSON.parse(execFileSync(process.execPath, [review, '--hours', '168', '--json'], { env, encoding: 'utf8' }));
+  assert.deepEqual(json.catalog.claudeAliases, ['fixture-model']);
+  assert.equal(json.catalog.claudeVersion, 'fixture-version');
   const p = json.reviews.rolling24h.byProject.p;
   assert.deepEqual([p.dispatches, p.reviews, p.reviewSharePct], [6, 4, 66.7]);
   assert.deepEqual([p.secondReviewers, p.secondReviewerSharePct, p.reReviews, p.reReviewSharePct], [2, 50, 1, 25]);

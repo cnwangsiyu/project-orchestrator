@@ -460,7 +460,8 @@ function render() {
   update($('machines'), [machines, selected], ([m]) => m.length ? renderMachines(m) : [el('small', 'empty', '暂无机器数据')]);
   update($('devices'), [devices, selected], ([d]) => d.length ? renderDevices(d) : [el('small', 'empty', '暂无设备数据')]);
   update($('quota'), quota, renderQuota);
-  update($('companyLogins'), snapshot.companyLogins ?? [], (rows) => rows.map(text => el('p', 'notice login-notice', text)));
+  update($('companyLogins'), snapshot.companyLogins ?? [], (rows) => rows.map(row =>
+    el('p', row.severity === 'outage' ? 'notice login-notice' : 'notice', row.text)));
   update($('events'), [events, selected], ([rows]) => renderEvents(rows));
   notices('cardsNotice', ['cards'], cardMalformed ? `待确认事项：忽略了 ${cardMalformed} 行格式错误的记录` : '');
   notices('tasksNotice', ['workers', 'notes', 'routes', ...Object.keys(projects).filter((p) => selected === 'all' || selected === p).map((p) => `tasks:${p}`)]);

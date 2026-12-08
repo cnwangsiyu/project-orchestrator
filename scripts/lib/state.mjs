@@ -13,7 +13,7 @@ import { BALANCE, readTraeModels, freshLoad, readQueueState, companySnapshot, re
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { withLock, writeJson as atomicJson } from './shared-file.mjs';
 import { readHubState } from './hub-state.mjs';
-import { loginToolProblemText, probeCompanyLogin } from './company-login.mjs';
+import { loginToolProblem, loginToolProblemText, probeCompanyLogin } from './company-login.mjs';
 import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { PERSONAL_LAUNCH_HEADROOM, PERSONAL_DEADLINE_TIE_H, personalLaunchChoice } from './personal-launch.mjs';
@@ -441,11 +441,11 @@ const readCodexAll = (reg, errors) => {
         const t = prof.kind === 'ttadk' ? readTtadk(name, prof) : readTrae(name, prof);
         if (!t.stateUnknown && !t.statusReadFailed) updates[name] = { models: t.models, seenAt: now,
           ...(prof.kind === 'ttadk' ? { email: t.email } : { modelIds: t.modelIds }) };
-        accounts.push({ ...t, seenAt: now });
+        accounts.push({ ...t, seenAt: Date.now() });
       } catch (e) {
         const error = `account read failed (${e.code ?? 'query error'})`;
         errors[`codex:${name}`] = error;
-        accounts.push(unknownCompany(name, prof, error));
+        accounts.push({ ...unknownCompany(name, prof, error), seenAt: Date.now() });
       }
       continue;
     }
@@ -583,76 +583,119 @@ export const readState = ({ fresh = false, profiles, registryError = null, readC
   if (!profiles) try { profiles = readProfiles(); } catch (e) { profiles = {}; registryError = e.message; }
   const registered = registryError ? data?.companyAccounts ?? companyProfiles(Object.fromEntries((data?.codexAccounts ?? [])
     .filter((a) => a.kind === 'ttadk' || a.kind === 'trae').map((a) => [a.name, a]))) : companyProfiles(profiles);
-  const missingBefore = companyUnknown(data, registered).length > 0;
-  const staleCompany = registered.some(({ name }) => data && now - (data.codexAccounts.find(a => a.name === name)?.seenAt ?? data.checkedAt) > TTL_MS);
+  const profileOrder = new Map(Object.keys(profiles).map((name, index) => [name, index]));
+  const ordered = rows => rows.sort((a, b) => (profileOrder.get(a.name) ?? Infinity) - (profileOrder.get(b.name) ?? Infinity));
+  const at = Date.now();
+  const reading = (cache, p) => cache?.codexAccounts.find(a => a.name === p.name && a.kind === p.kind);
+  const seenAt = (cache, row) => row?.seenAt ?? cache?.checkedAt;
+  const failure = (cache, p) => {
+    const row = Object.hasOwn(cache?.companyLoginFailures ?? {}, p.name) && cache.companyLoginFailures[p.name];
+    return row?.kind === p.kind && loginToolProblem(row.problem) && Number.isFinite(row.at) && row.at <= Date.now() ? row : null;
+  };
+  const recentFailure = p => {
+    const check = failure(data, p);
+    return check && at - check.at < TTL_MS;
+  };
+  const missingBefore = new Set(companyUnknown(data, registered).map(p => p.name));
+  const due = registered.filter(p => !recentFailure(p) && (missingBefore.has(p.name)
+    || at - seenAt(data, reading(data, p)) >= TTL_MS || failure(data, p)));
   const failed = data && (data.errors?.claude || data.errors?.codex);
   const hubRecovered = data && (data.codexAccounts ?? []).some(account => {
-    if (account.live) return false;
+    if (account.live || recentFailure(account)) return false;
     try { const supervisor = readHubState(os.homedir(), account.name);
       return supervisor?.mode === 'HEALTHY' && supervisor.t > data.checkedAt; } catch { return false; }
   });
-  if (fresh || hubRecovered || !data || registryError || missingBefore || staleCompany || now - data.checkedAt > TTL_MS || (failed && now - data.checkedAt > 2 * 60000)) {
+  const full = fresh || hubRecovered || !data || registryError || at - data.checkedAt >= TTL_MS || (failed && at - data.checkedAt > 2 * 60000);
+  if (full || due.length) {
     const prev = data;
-    const refresh = () => {
-      const next = { checkedAt: now, claude: null, codexAccounts: [], errors: {}, history: prev?.history ?? {}, companyAccounts: registered };
+    const companyNames = new Set(registered.map(p => p.name));
+    const selected = full ? Object.entries(profiles).filter(([name, p]) =>
+      fresh || !companyNames.has(name) || !recentFailure({ name, kind: p.kind })) : due.map(p => [p.name, profiles[p.name]]);
+    const next = full
+      ? { checkedAt: at, claude: null, codexAccounts: [], errors: {}, history: prev?.history ?? {}, companyAccounts: registered }
+      : { ...prev, errors: { ...prev.errors }, companyAccounts: registered };
+    if (full) {
       try { next.claude = readClaudeUsage(); } catch (e) { next.errors.claude = String(e.message).split('\n')[0]; }
-      try {
-        if (registryError) throw Error(registryError);
-        next.codexAccounts = readCodexAll(profiles, next.errors);
-      } catch (e) {
-        next.errors.codex = String(e.message).split('\n')[0];
-        next.codexAccounts = (prev?.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae')
-          .map((a) => ({ ...rollForward(a), live: false }));
+    }
+    let readings = [];
+    try {
+      if (registryError) throw Error(registryError);
+      readings = readCodexAll(Object.fromEntries(selected), next.errors);
+      // Retain the immediate retry for newly missing provider data, not a known status probe failure.
+      const retry = readings.filter(a => a.stateUnknown && !a.companyLoginProblem && !missingBefore.has(a.name));
+      if (retry.length) {
+        const rechecked = readCodexAll(Object.fromEntries(retry.map(a => [a.name, profiles[a.name]])), next.errors);
+        readings = readings.map(a => rechecked.find(r => r.name === a.name) ?? a);
       }
-      for (const p of companyUnknown(next, registered)) {
-        if (next.codexAccounts.some((a) => a.name === p.name && a.kind === p.kind && a.stateUnknown)) continue;
-        next.codexAccounts = next.codexAccounts.filter((a) => a.name !== p.name);
-        next.codexAccounts.push(unknownCompany(p.name, profiles[p.name] ?? p, next.errors.codex ?? 'account reading missing'));
-      }
-      if (registryError) next.errors.registry = registryError;
-      if (cacheError) next.errors.cacheRead = cacheError;
-      return next;
-    };
-    data = refresh();
-    // A missing cached reading already triggered its one fresh retry. Retry a newly failed fresh reading once too.
-    if (!missingBefore && companyUnknown(data, registered).length) data = refresh();
+    } catch (e) {
+      next.errors.codex = String(e.message).split('\n')[0];
+      if (full) next.codexAccounts = (prev?.codexAccounts ?? []).filter(a => !['ttadk', 'trae'].includes(a.kind))
+        .map(a => ({ ...rollForward(a), live: false }));
+    }
+    if (registryError) next.errors.registry = registryError;
+    if (cacheError) next.errors.cacheRead = cacheError;
     const capturedAt = Date.now();
-    data.checkedAt = capturedAt;
+    if (full) next.checkedAt = capturedAt;
+    const merge = (base, observed) => {
+      const replaced = new Set(observed.map(a => a.name));
+      return [...base.filter(a => !replaced.has(a.name)), ...observed];
+    };
+    const retained = full && !registryError ? registered.filter(p => !readings.some(a => a.name === p.name))
+      .flatMap(p => reading(prev, p) ?? []) : [];
+    next.codexAccounts = merge(next.codexAccounts, [...retained, ...readings]);
+    data = next;
     const push = (key, w) => {
       if (!w) return;
       const h = (data.history[key] ?? []).filter((x) => now - x.t < 48 * 3600000);
       h.push({ t: capturedAt, used: w.used, resetsAt: w.resetsAt });
       data.history[key] = h;
     };
-    push('claude', weekly(data.claude));
-    for (const a of data.codexAccounts ?? []) if (a.live) push(`codex:${a.name}`, weekly(a.windows));
+    if (full) push('claude', weekly(data.claude));
+    for (const a of readings) if (a.live) push(`codex:${a.name}`, weekly(a.windows));
     // Atomic rename prevents partial reads; a persistence/lock failure cannot invalidate the live readings.
     try {
       withLock(CACHE, () => {
-        const latest = readJson(CACHE, null);
-        const codexAccounts = data.codexAccounts.flatMap(account => {
-          if (!account.companyLoginProblem) return [account];
-          // An observer's local CLI failure is for that observer, not a new shared account sample.
-          for (const cache of [latest, prev]) {
-            const prior = Array.isArray(cache?.codexAccounts) && cache.codexAccounts.find(a =>
-              a.name === account.name && a.kind === account.kind && !a.statusReadFailed && !a.stateUnknown);
-            if (prior) return [{ ...prior, seenAt: prior.seenAt ?? cache.checkedAt }];
+        const file = readJson(CACHE, null);
+        const latest = validCache(file) ? file : prev;
+        const base = full ? next : latest ?? next;
+        const companyLoginFailures = Object.create(null);
+        const companyRows = [];
+        for (const p of registered) {
+          const current = reading(latest, p);
+          const observed = readings.find(a => a.name === p.name && a.kind === p.kind);
+          const priorProblem = failure(latest, p);
+          const problem = loginToolProblem(observed?.companyLoginProblem);
+          const isNew = observed && (!current || observed.seenAt >= seenAt(latest, current));
+          // Keep a failed login observation separate from the shared account sample and its age.
+          if (problem && isNew && observed.seenAt >= (priorProblem?.at ?? 0)) {
+            companyLoginFailures[p.name] = { kind: p.kind, problem, at: observed.seenAt };
+          } else if (priorProblem && (!isNew || problem || observed.seenAt < priorProblem.at)) {
+            companyLoginFailures[p.name] = priorProblem;
           }
-          return [];
-        });
-        writeJson(CACHE, { ...data, codexAccounts });
+          const best = registryError ? unknownCompany(p.name, p, registryError)
+            : observed && !problem && isNew ? observed : current;
+          if (best) companyRows.push({ ...best, seenAt: best.seenAt ?? latest?.checkedAt ?? capturedAt });
+        }
+        const codexAccounts = ordered([...base.codexAccounts.filter(a => !['ttadk', 'trae'].includes(a.kind)), ...companyRows]);
+        writeJson(CACHE, { ...base, codexAccounts, companyLoginFailures, companyAccounts: registered });
       });
     } catch (e) { data.errors.cacheWrite = String(e.message).split('\n')[0]; }
     // Append a compact snapshot for the nightly review: weekly usage, resets and cards per vendor/account.
-    if (process.env.QUOTA_LOG !== '0') {
+    if (full && process.env.QUOTA_LOG !== '0') {
       const wk = (ws) => { const w = weekly(ws); return w ? { used: w.used, resetsAt: w.resetsAt } : null; };
       const snap = { t: capturedAt, captureStartedAt: now, ...companySnapshot(data.codexAccounts, capturedAt), claude: wk(data.claude), codex: (data.codexAccounts ?? []).filter((a) => a.live).map((a) => ({ name: a.name, ...wk(a.windows), cards: (a.resets?.credits ?? []).map((c) => ({ id: c.id, expiresAt: c.expiresAt })), cardCount: a.resets?.count ?? null })) };
       try { fs.appendFileSync(QUOTA_LOG, JSON.stringify(snap) + '\n'); } catch {}
     }
   }
+  // A lane with no confirmed sample remains visible, but its cached failure only controls retry cadence.
+  const absent = registered.filter(p => !reading(data, p)).map(p => {
+    const problem = failure(data, p)?.problem;
+    const row = unknownCompany(p.name, profiles[p.name] ?? p, data.errors?.codex ?? 'account reading missing');
+    return problem ? { ...row, companyLoginProblem: problem, reason: loginToolProblemText(problem) } : row;
+  });
   const errors = { ...data.errors };
   if (registryError) errors.registry = registryError; else delete errors.registry;
-  return { ...data, companyAccounts: registered, errors };
+  return { ...data, codexAccounts: ordered([...data.codexAccounts, ...absent]), companyAccounts: registered, errors };
 };
 
 // ---- window math ----

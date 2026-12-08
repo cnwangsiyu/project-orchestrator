@@ -9,6 +9,12 @@ import { LOGIN_ALERT_OWNER, companyLoginKind, loginAccountId, loginFact, loginIs
   probeCompanyLogin, readCompanyLogins } from './company-login.mjs';
 
 const HOUR = 3600000;
+const ownerClock = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+const localTime = now => {
+  const { year, month, day, hour } = Object.fromEntries(ownerClock.formatToParts(now).map(p => [p.type, p.value]));
+  return { day: `${year}-${month}-${day}`, morning: Number(hour) >= 8 };
+};
 const warningHours = env => {
   const raw = env.COMPANY_LOGIN_WARNING_HOURS?.trim();
   const value = raw ? Number(raw) : NaN;
@@ -16,7 +22,7 @@ const warningHours = env => {
 };
 
 export function reportCompanyLoginToolProblems(problems, { now = Date.now(), emit = appendWorkerAlert } = {}) {
-  const day = new Date(now).toISOString().slice(0, 10);
+  const { day } = localTime(now);
   for (const { account, kind, problem } of problems) {
     if (!companyLoginKind(kind) || !loginAccountId(account) || !loginToolProblem(problem)) continue;
     const alertId = `company-cli:${kind}:${account}:${problem}:${day}`;
@@ -43,13 +49,15 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
     profiles.set('cursor', { kind: 'cursor' }); // Retain the last definitive status on a configuration/probe error.
   }
   const problems = [], samples = new Map([...profiles].map(([name, { kind, bin }]) => {
+    const startedAt = clock();
     let result;
     try { result = probe(kind, bin); }
     catch { result = { problem: 'status-unknown' }; }
-    if (result?.problem) problems.push({ account: name, kind, problem: result.problem });
-    return [name, loginFact(result?.login)];
+    const fact = loginFact(result?.login), problem = loginToolProblem(result?.problem) ?? 'status-unknown';
+    if (!fact) problems.push({ account: name, kind, problem });
+    return [name, { fact, problem, startedAt }];
   }));
-  const now = clock(), day = new Date(now).toISOString().slice(0, 10), file = loginStateFile(shared);
+  const now = clock(), { day, morning } = localTime(now), file = loginStateFile(shared);
   const warnMs = warningHours(env) * HOUR;
 
   reportCompanyLoginToolProblems(problems, { now, emit });
@@ -57,12 +65,16 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
     const previous = readCompanyLogins(shared), accounts = Object.create(null), pending = [];
     for (const [name, { kind }] of profiles) {
       const old = Object.hasOwn(previous, name) && previous[name]?.kind === kind ? previous[name] : null;
-      const prior = loginFact(old), sample = samples.get(name);
-      if (!sample || sample.checkedAt > now || (prior && sample.checkedAt < prior.checkedAt)) {
-        if (prior) accounts[name] = old;
+      const prior = loginFact(old), { fact, problem, startedAt } = samples.get(name);
+      const lastAttempt = Math.max(prior?.checkedAt ?? 0, old?.failedAt ?? 0);
+      if ((fact?.checkedAt ?? startedAt) < lastAttempt || (fact?.checkedAt ?? startedAt) > now) {
+        if (old) accounts[name] = old;
         continue;
       }
-      const fact = sample;
+      if (!fact) {
+        accounts[name] = { ...old, kind, problem, failedAt: startedAt };
+        continue;
+      }
       const issue = loginIssue(kind, name, fact, now, warnMs);
       const same = issue && old?.issue === issue.state && /^[0-9a-f-]{36}$/.test(old.incident ?? '')
         && (issue.state !== 'expiring' || fact.expiresAt === prior?.expiresAt);
@@ -71,7 +83,7 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
       Object.assign(row, { issue: issue.state, since: same ? loginIssue(kind, name, old, now, warnMs)?.since ?? issue.since : issue.since,
         incident: same ? old.incident : randomUUID(),
         notifiedDay: same && /^\d{4}-\d\d-\d\d$/.test(old.notifiedDay ?? '') ? old.notifiedDay : null });
-      if (row.notifiedDay === day || (issue.state === 'expiring' && row.notifiedDay)) continue;
+      if (row.notifiedDay && (row.notifiedDay >= day || issue.state === 'expiring' || !morning)) continue;
       const alertId = `company-login:${row.incident}:${issue.state === 'expiring' ? 'early' : day}`;
       pending.push({ row, alertId, notice: { runId: row.incident, owner: LOGIN_ALERT_OWNER, event: 'message',
         account: name, name: 'company-login', kind: 'risk', wake: true,

@@ -321,23 +321,26 @@ Stop. The scan also records respawn attempts and outcomes in
 
 The same five-minute LaunchAgent checks sign-in status for configured TTADK, TRAE
 and Cursor lanes without running a model or attempting a login. Confirmed expiry or
-sign-out enqueues a risk notice for the rules owner, then repeats once per UTC day
-while the issue remains. A provider-reported deadline also warns once when it is
+sign-out enqueues a risk notice for the rules owner, then repeats on the first
+confirmed check at or after 08:00 Pacific on subsequent days. A provider-reported deadline also warns once when it is
 less than 12 hours away. Set `COMPANY_LOGIN_WARNING_HOURS` in the monitor's
 environment to change the threshold (0 disables advance warnings).
 
 The existing asynchronous Stop listener can wake the rules owner even with no
-running worker. The duty board's quota section keeps a red line with the manual
-re-login command until recovery. Personal picks and proposals include the login
+running worker. The duty board's quota section shows a red line with the manual
+re-login command and last-confirmed time. If the monitor stops being able to check
+the lane, the board shows its current status as unknown. Personal picks and proposals include the login
 reason in the route output and ledger; approval requirements do not change.
 Only status and timestamps leave the probes. An inconclusive probe is not treated
 as sign-out or recovery, and it does not overwrite or renew the shared last-good
-login observation. A non-runnable CLI, timeout, or unrecognized status instead
+login observation. Quota records the separate failure timestamp and retries the
+lane after the normal ten-minute cache life without refreshing unrelated current
+readings. A non-runnable CLI, timeout, or unrecognized status instead
 reports a separate tool problem to the rules owner, with no sign-in instruction.
-Provider subprocesses put the currently running Node binary's directory first
-on PATH, including under launchd and when the calling shell has no Node on PATH.
-Existing Cursor installations need the updated `run-cursor-worker.sh` wrapper
-to pass that directory through their isolated environment. Personal accounts
+Node-backed provider subprocesses put the currently running Node binary's directory
+first on PATH, including under launchd and when the calling shell has no Node on PATH.
+Cursor uses its bundled runtime and retains its isolated PATH. Zone-less login
+expiry timestamps are treated as UTC. Personal accounts
 and the separate Kerberos keeper are not part of this company-lane monitor.
 
 ### Owner installation on macOS

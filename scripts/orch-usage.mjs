@@ -17,6 +17,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (k) => { const i = argv.indexOf(`--${k}`); return i < 0 ? null : argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true; };
@@ -181,7 +182,7 @@ for (const p of fs.existsSync(orchDir) ? fs.readdirSync(orchDir) : []) {
   } catch {}
 }
 let agents = [];
-try { agents = JSON.parse(execFileSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'] })); } catch {}
+try { agents = JSON.parse(execFileSync(nodeCliCommand('claude'), ['agents', '--json'], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() })); } catch {}
 const want = opt('session');
 const orchs = agents.filter((a) => a.sessionId && (want ? a.id === want || a.name === want || a.sessionId === want : ledgerNames.has(a.name) || /主对话$/.test(a.name ?? '')));
 const projects = path.join(os.homedir(), '.claude', 'projects');
