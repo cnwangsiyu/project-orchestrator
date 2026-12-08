@@ -1,6 +1,6 @@
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
-import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap } from './queue-cutover.mjs';
+import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt } from './queue-cutover.mjs';
 import { processIdentity } from './process-identity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,8 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { rulesLog } from './global-rules.mjs';
+import { rulesLog, rulesShared } from './global-rules.mjs';
+import { shellQuote } from './pipeline/presentation.mjs';
 import { readLeases } from './resource-data.mjs';
 import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
@@ -252,9 +253,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     persist();
     const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000, ...(previewId?{env:{...process.env,ORCH_QUEUE_PREFLIGHT:previewId}}:{}) });
     if (routed && routed.code !== 0) throw Object.assign(Error(`route exited ${routed.code}`), { exitCode: routed.code });
-    route = selection ? selection.selectRoute() : JSON.parse(routed.stdout);
+    route = selection ? await selection.selectRoute() : JSON.parse(routed.stdout);
     if (!route || typeof route !== 'object' || Array.isArray(route) || typeof route.category !== 'string'
       || !Object.hasOwn(route, 'pick') || !Array.isArray(route.needsUserOK)) throw Error('route returned an invalid result');
+    if(opts.queueRecoveryPick && (!route.pick || ['vendor','account','model','effort'].some(field=>route.pick[field]!==opts.queueRecoveryPick[field])))
+      throw Error('the saved replacement lane is no longer dispatchable; late recovery cannot substitute another lane');
     state.route = route; state.status = 'routed';
     state.selectedOption=selection?.option ?? route.pick;
     state.candidateTrace=route.candidateAudit ?? route.plan?.trace?.candidates ?? state.candidateTrace;
@@ -382,7 +385,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     };
     verifySuccessor.assertCurrent=()=>checkSuccessor.assertCurrent?.();
     let result = await cutover(verifySuccessor, () => {
-      transaction.interruptingAt=Date.now();trackCutover('interrupting');
+      transaction.interruptingAt=Date.now();transaction.sourceInterruptOutstanding=true;trackCutover('interrupting');
     });
     if(result==='interruption-unconfirmed') {
       state.status='source-unconfirmed';state.sourceInterruptionUnconfirmed=true;
@@ -393,15 +396,16 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       do {
         await delay(wait);
         status=await resolveQueueOverlap(transaction,{readTurn:opts.readQueueCutoverTurn,
-          stopTurn:opts.stopQueueCutoverTurn,onStopSuccessor:()=>trackCutover('source-unconfirmed')});
+          stopTurn:opts.stopQueueCutoverTurn,onStopSuccessor:()=>trackCutover('source-unconfirmed'),onInterruptSource:()=>trackCutover('source-unconfirmed')});
         wait=Math.min(wait*2,5000);
       } while (!status);
-      if(transaction.owner)try {reportQueueOverlap(transaction,status);}
+      if(transaction.owner && status!=='late-interrupt')try {reportQueueOverlap(transaction,status);}
       catch (e) { console.error(`queue handoff audit: ${e.message}`); }
-      if(status==='rolled-back')throw Error('queue overlap resolved by retaining the source and stopping the replacement');
+      if(status==='rolled-back'||status==='late-interrupt')throw Error('queue overlap stopped the replacement; source interrupt remains under observation');
       result='confirmed-after-reconciliation';
     }
     record.cancellationResult = from.cancellationResult = result;
+    transaction.sourceInterruptOutstanding=false;
     if(result==='confirmed-failed')from.workStarted=true;
     if (['confirmed-interrupted-no-work','confirmed-failed-no-work','confirmed-interrupted'].includes(result)) state.cancellationEvidenceId=state.pendingCancellationId;
     delete state.pendingCancellationId;state.sourceInterruptionUnconfirmed=false;
@@ -413,20 +417,72 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       try { await recordCutover(); } catch (e) { console.error(`queue handoff audit: ${e.message}`); }
     }
   };
-  const failedLaunch = e => {
+  const failedLaunch = async e => {
     state.status='launch-failed';state.exitCode=e.exitCode??REROUTE_EXIT.stopped;
     state.error={stage:'dispatch',message:e.message,rollbackConfirmed:e.rollbackConfirmed===true,rollbackUnconfirmed:e.rollbackUnconfirmed===true};
     if(e.successor && !transaction.successor) transaction.successor=e.successor;
     if(transaction.successor || transaction.starting){
-      trackCutover(e.rollbackUnconfirmed?'blocked':'rolled-back');
+      trackCutover(e.rollbackUnconfirmed?'blocked':transaction.sourceInterruptOutstanding?'rolled-back-following':'rolled-back');
       if(e.rollbackUnconfirmed && transaction.owner)alertQueueCutover({...transaction,successor:transaction.successor??transaction.starting},'successor rollback is unconfirmed; source retained');
     }
     persist();
     opts.onQueueReplacementFailed?.(e.rollbackConfirmed===true);
+    if(transaction.sourceInterruptOutstanding && e.rollbackConfirmed===true) {
+      // A timed-out interrupt is still armed. Keep the exact source followed
+      // until its result proves whether to retain it or recover this same hop.
+      state.status='rolled-back-following';trackCutover('rolled-back-following');persist();
+      let source, wait=200;
+      do {
+        source=await (opts.readQueueCutoverTurn??readQueueCutoverTurn)(transaction.source).catch(()=>null);
+        if(['completed','failed','interrupted','cancelled'].includes(source?.status))break;
+        await delay(wait);wait=Math.min(wait*2,5000);
+      } while(true);
+      if(!['interrupted','cancelled'].includes(source.status)) {
+        transaction.sourceInterruptOutstanding=false;trackCutover('rolled-back');
+        e.sourceTurn=source;throw e;
+      }
+      // Rollback is not sufficient on its own: prove both old turns terminal
+      // immediately before revalidating and dispatching the replacement.
+      const stopped=await (opts.readQueueCutoverTurn??readQueueCutoverTurn)(transaction.successor).catch(()=>null);
+      if(!['completed','failed','interrupted','cancelled'].includes(stopped?.status)) {
+        trackCutover('blocked');alertQueueCutover(transaction,'late interrupt landed but successor rollback readback is unavailable');
+        throw Object.assign(e,{rollbackUnconfirmed:true,sourceTurn:source});
+      }
+      transaction.recoveryStatus='redispatching';trackCutover('late-interrupt-recovering');
+      reportQueueLateInterrupt(transaction,'The follower is revalidating the same checked replacement plan and recovering the same hop.');
+      const recoveryCutover=async verify=>{
+        await verify();
+        const current=await (opts.readQueueCutoverTurn??readQueueCutoverTurn)(transaction.source);
+        if(!['interrupted','cancelled'].includes(current?.status))throw Error('late recovery source terminal state changed');
+        verify.assertCurrent?.();
+        opts.onQueueLateInterrupt?.();
+        return 'confirmed-late-interrupt';
+      };
+      const recoverySelection=selection?{...selection,selectRoute:opts.revalidateQueueRoute??selection.selectRoute,commitSource:recoveryCutover}:undefined;
+      let code;
+      try {
+        code=await rerouteWorker({args,depth,sourceKind,reason,policy,from:{...from},prompt,opts:{...opts,
+          queueRecoveryPick:pick,queueSelection:recoverySelection,queueCommitSource:recoveryCutover,
+          onQueueCutoverCreated:id=>{transaction.recoveredBy=id;trackCutover('late-interrupt-recovering');opts.onQueueCutoverCreated?.(id);}},onHandoff});
+      } catch(error) {
+        code=error.exitCode??REROUTE_EXIT.stopped;
+        transaction.recoveryError=error.message;
+      }
+      transaction.recoveryStatus=[7,8,9,10].includes(code)?'blocked':'finished';
+      trackCutover(transaction.recoveryStatus==='blocked'?'late-interrupt-blocked':'recovered');
+      if(transaction.recoveryStatus==='blocked') {
+        reportQueueLateInterrupt(transaction,`Automatic re-dispatch is unavailable (exit ${code}); use the exact relaunch command below after checking eligibility.`);
+        throw Object.assign(Error('late source interrupt landed but the checked replacement could not be re-dispatched'),{exitCode:code,sourceTurn:source});
+      }
+      return {code,recovered:true};
+    }
     throw e;
   };
   if (!cutover) await handoff();
-  if(transaction) selection?.onCutoverCreated?.(transaction.id);
+  if(transaction) {
+    opts.onQueueCutoverCreated?.(transaction.id);
+    selection?.onCutoverCreated?.(transaction.id);
+  }
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID()};
     const workspace = route.plan.task.cwd ?? opts.cwd;
@@ -435,6 +491,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
     const workspacePrompt = claudeWorkspacePreamble(workspace, review);
     const cwd=taskDir;
+    if(transaction)transaction.relaunchCommand=[...routeCommand,'--json'].map(shellQuote).join(' ')+'\n'
+      +`cd ${shellQuote(cwd)} && `+['env',`RULES_SHARED=${rulesShared()}`,process.execPath,path.join(scripts,'launch-claude-worker.mjs'),
+        JSON.stringify({...metadata,thread:randomUUID()}),...claudeArgs.slice(1),`${workspacePrompt}\n\n${handover}`].map(shellQuote).join(' ');
     state.recovery.claudeArgs=[...claudeArgs, `${workspacePrompt}\n\n${message}`];state.recovery.cwd=cwd;persist();
     const audit=await runNode(path.join(scripts,'launch-audit.mjs'),['--name',opts.name,'--project',metadata.project,
       '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef]);
@@ -451,7 +510,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
           console.error(message);alertQueueCutover(transaction,'Claude stop could not be confirmed');
           e=Object.assign(Error(message),{exitCode:8,rollbackUnconfirmed:true});
         }
-        return failedLaunch(e);
+        const recovered=await failedLaunch(e);return recovered.code;
       }
     }
     state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();
@@ -476,10 +535,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   // the preamble from the immediate predecessor rather than nesting handoffs.
   const input = preamble ? ['--reroute-preamble', preamble, message] : [handover];
   const workerScript = path.join(scripts, 'codex-worker.mjs');
+  if(transaction)transaction.relaunchCommand=[...routeCommand,'--json'].map(shellQuote).join(' ')+'\n'
+    +['env',`RULES_SHARED=${rulesShared()}`,process.execPath,workerScript,...childArgs,...input].map(shellQuote).join(' ');
   if (cutover) opts.onQueueReplacementStarting?.();
   const result = cutover
     ? await startQueueSuccessor(workerScript,[...childArgs,...input],commit,{owner:transaction.owner,id:transaction.id,source:transaction.source,successorAccount:to.account}, starting=>{transaction.starting=starting;trackCutover('starting');}).catch(failedLaunch)
     : await runNode(workerScript,[...childArgs,...input],{onSpawn:selection?.onApplied,onMessage});
+  if(result.recovered)return result.code;
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.

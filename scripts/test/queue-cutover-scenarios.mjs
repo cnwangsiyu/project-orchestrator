@@ -5,13 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { reconcileQueueCutover, writeQueueCutover, readQueueCutover } from '../lib/queue-cutover.mjs';
+import { reconcileQueueCutover, resolveQueueOverlap, writeQueueCutover, readQueueCutover } from '../lib/queue-cutover.mjs';
 import { queueDecisionFile } from '../lib/worker-queue.mjs';
 import { saveLaunch, savedLaunch, claimWorkerHandoff, releaseWorkerHandoff } from '../lib/worker-launch.mjs';
 
 const source={account:'trae',thread:'source',turn:'original-turn'};
 const successor={account:'ttadk',thread:'replacement',turn:'replacement-turn'};
-const record={source,successor};
+const record={source,successor,status:'accepted'};
 const idle={status:'inProgress',items:[{type:'userMessage'}]}, working={status:'inProgress',items:[{type:'commandExecution'}]};
 for (const [original,replacement,expected,stop] of [
   [idle,working,'committed',source],
@@ -19,20 +19,50 @@ for (const [original,replacement,expected,stop] of [
   [{status:'completed'},idle,'rolled-back',successor],
   [{status:'interrupted'},idle,'committed',null],
   [idle,{status:'failed'},'rolled-back',null],
-  [working,working,null,null],
+  [working,working,'rolled-back',successor],
   [null,idle,null,null],
   [{status:'inProgress'},idle,null,null],
 ]) {
   const stopped=[];
-  const result=await reconcileQueueCutover(record,{
+  const result=await reconcileQueueCutover({...record},{
     readTurn:async target=>target===source?original:replacement,
-    stopTurn:async target=>{stopped.push(target);return true;},
+    stopTurn:async target=>{stopped.push(target);return {status:'interrupted'};},
   });
   assert.equal(result,expected);
   assert.deepEqual(stopped,stop?[stop]:[]);
 }
-assert.equal(await reconcileQueueCutover(record,{readTurn:async()=>idle,stopTurn:async()=>false}),null);
-console.log('PASS lost controller reconciliation only interrupts a verified no-work turn');
+assert.equal(await reconcileQueueCutover({...record},{readTurn:async()=>idle,stopTurn:async()=>false}),null);
+for (const refuses of [false,true]) {
+  const stopped=[];
+  assert.equal(await reconcileQueueCutover({...record},{
+    readTurn:async target=>target===source?working:{...working,items:[{type:'fileChange',status:'completed'}]},
+    stopTurn:async target=>{stopped.push(target);return refuses&&target===source?null:{status:'interrupted'};},
+  }),refuses?'rolled-back':'committed');
+  assert.deepEqual(stopped,refuses?[source,successor]:[source]);
+}
+console.log('PASS lost controller reconciliation uses the deterministic overlap rule');
+
+for (const landsDuringStop of [false,true]) {
+  let original=working,replacement={...working,items:[{type:'fileChange',status:'completed'}]};
+  const attempt={...record},stopped=[];
+  const result=await resolveQueueOverlap(attempt,{
+    readTurn:async target=>target===source?original:replacement,
+    stopTurn:async target=>{
+      stopped.push(target);
+      if(target===source)return null; // The provider still owns the timed-out interrupt.
+      replacement={status:'interrupted',items:[]};
+      if(landsDuringStop)original={status:'interrupted',items:[]};
+      return replacement;
+    },
+  });
+  assert.equal(result,landsDuringStop?'late-interrupt':'rolled-back');
+  assert.equal(attempt.sourceInterruptOutstanding,true);
+  assert.deepEqual(stopped,[source,successor]);
+  original={status:'interrupted',items:[]};
+  assert.equal(await resolveQueueOverlap(attempt,{readTurn:async target=>target===source?original:replacement}),'late-interrupt',
+    'a source interrupt landing after successor rollback must not commit the stopped successor');
+}
+console.log('PASS overlap rollback detects source interrupts landing during or after successor stop');
 
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-claude-rollback-'));
 try {
@@ -72,10 +102,11 @@ try {
   for (const account of [source.account,successor.account]) fs.mkdirSync(path.join(recovery,account));
   fs.writeFileSync(profiles,JSON.stringify(Object.fromEntries([source,successor].map(target=>[target.account,
     {kind:target.account,home:path.join(recovery,target.account),hub:'ws://127.0.0.1:1'}]))));
-  const run=(original,replacement,next=successor)=>{
+  const run=(original,replacement,next=successor,cutoverProps={},refuseThread=null)=>{
+    env.REROUTE_FIXTURE=JSON.stringify({cutoverStore:store,rpc,cutoverRefuseThread:refuseThread});
     fs.writeFileSync(store,JSON.stringify({[source.thread]:{id:source.turn,...original},[next.thread]:{id:next.turn,...replacement}}));
     fs.rmSync(rpc,{force:true});
-    writeQueueCutover({owner,id,name:'fixture-recovery',project:'fixture',pid:99999999,noticeId,status:'accepted',source,successor:next});
+    writeQueueCutover({owner,id,name:'fixture-recovery',project:'fixture',pid:99999999,noticeId,status:'accepted',source,successor:next,...cutoverProps});
     const decision=queueDecisionFile(source);fs.mkdirSync(path.dirname(decision),{recursive:true});
     fs.writeFileSync(decision,JSON.stringify({row:{...source,owner,name:'fixture-recovery'},noticeId,status:'choosing',choicePid:99999999,
       choice:{id:randomUUID(),owner,decidedBy:'auto',option:{id:'replacement',type:'switch'}},since:Date.now()-900000}));
@@ -83,7 +114,7 @@ try {
       new URL('../codex-worker.mjs',import.meta.url).pathname,'mine','--owner',owner],{env,encoding:'utf8',timeout:10000});
     assert.equal(result.status,0,result.stderr);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
-    return {receipt:readQueueCutover(owner,id),notice:JSON.parse(fs.readFileSync(decision)),calls};
+    return {receipt:readQueueCutover(owner,id),notice:JSON.parse(fs.readFileSync(decision)),calls,turns:JSON.parse(fs.readFileSync(store))};
   };
   let result=run(idle,working);
   assert.equal(result.receipt.status,'committed');assert.equal(result.notice.status,'selected');
@@ -103,9 +134,29 @@ try {
   assert.ok(delivered.some(row=>row.kind==='queue-cutover-recovery'&&row.text.includes('DONE original recovery result')),
     'completed original result is delivered after follower loss');
   result=run(working,working);
-  assert.equal(result.calls.filter(call=>call.method==='turn/interrupt').length,0);
+   assert.equal(result.receipt.status,'rolled-back');
+   assert.deepEqual(result.calls.filter(call=>call.method==='turn/interrupt').map(call=>call.params),[{threadId:successor.thread,turnId:successor.turn}]);
   const alerts=fs.readFileSync(path.join(recovery,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
-  assert.ok(alerts.some(row=>row.kind==='queue-cutover-blocked'&&row.text.includes(source.thread)&&row.text.includes(successor.thread)));
+   assert.ok(alerts.some(row=>row.kind==='queue-cutover-resolved'&&row.text.includes(source.thread)&&row.text.includes(successor.thread)));
+   result=run(working,{...working,items:[{type:'fileChange',status:'completed'}]});
+   assert.equal(result.receipt.status,'committed');
+   assert.deepEqual(result.calls.filter(call=>call.method==='turn/interrupt').map(call=>call.params),[{threadId:source.thread,turnId:source.turn}]);
+   assert.equal(Object.values(result.turns).filter(turn=>turn.status==='inProgress').length,1);
+   result=run(working,{...working,items:[{type:'fileChange',status:'completed'}]},successor,{},source.thread);
+   assert.equal(result.receipt.status,'rolled-back-following');
+   assert.equal(result.notice.status,'choosing','outstanding interrupt keeps the owner receipt pending');
+   assert.equal(Object.values(result.turns).filter(turn=>turn.status==='inProgress').length,1);
+   assert.deepEqual(result.calls.filter(call=>call.method==='turn/interrupt').map(call=>call.params),[source,successor].map(t=>({threadId:t.thread,turnId:t.turn})));
+   result=run({status:'interrupted',items:[]},{status:'interrupted',items:[]},successor,
+     {status:'rolled-back-following',sourceInterruptOutstanding:true,relaunchCommand:'node fixture-relaunch.mjs'});
+   assert.equal(result.receipt.status,'late-interrupt-blocked');assert.equal(result.notice.status,'blocked');
+   assert.equal(Object.values(result.notice.choiceResults).at(-1).exitCode,7);
+   assert.ok(fs.readFileSync(path.join(recovery,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse)
+     .some(row=>row.kind==='queue-late-interrupt'&&row.text.includes('node fixture-relaunch.mjs')));
+   result=run({status:'completed',items:[{type:'agentMessage',text:'DONE original after rollback'}]},{status:'interrupted',items:[]},successor,
+     {status:'rolled-back-following',sourceInterruptOutstanding:true});
+   assert.equal(result.receipt.status,'rolled-back');assert.equal(result.notice.status,'ended');
+   assert.equal(result.receipt.delivery.source,'completed');
   const claude={account:'claude',thread:randomUUID()};
   const agents=path.join(recovery,'claude-agents.json');
   fs.writeFileSync(agents,JSON.stringify([{kind:'background',sessionId:claude.thread,id:'abc01234',state:'working',status:'busy'}]));

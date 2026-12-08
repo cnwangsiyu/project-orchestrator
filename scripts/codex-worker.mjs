@@ -174,7 +174,9 @@ if (argv[0] === 'queue-choice') {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
-      option, successorThread:result.successorThread, reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
+      option, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
+      resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
+      reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
     process.exitCode = exitCode;
   };
   try {
@@ -2393,7 +2395,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
           waitedMin:(now-state.since)/60000,predictedStartMin:sourceQueue.drainPerMin>0&&sourceQueue.position>0?sourceQueue.position/sourceQueue.drainPerMin:null,
           threadId,turnId,workStarted:midTurn,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
-        opts:{...opts,...overlapOptions,owner:ownerRow.owner,queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
+        opts:{...opts,...overlapOptions,owner:ownerRow.owner,
+          revalidateQueueRoute:()=>queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,sourceQueue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor),
+          onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;terminalTurn=null;},
+          queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
           selectRoute:()=>route,midTurn,commitSource:interrupt,onCutoverCreated:id=>linkQueueChoiceCutover(ownerRow,state.choice.id,id),onApplied:successorThread=>{
             settleQueueChoice(ownerRow,'selected',Date.now(),option,null,{choiceId:state.choice.id,successorThread});
             if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
@@ -2410,7 +2415,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     } catch(e) {
       if (cancelSent && !cancellationConfirmed) recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,
         firstWorkAt:firstWorkObservedAt,waitMinutes:(Date.now()-state.since)/60000,cancellationResult:terminalTurn?.status ?? 'unconfirmed'});
-      terminalTurn ??= deferredCompletion?.turn;
+      terminalTurn ??= e.sourceTurn ?? deferredCompletion?.turn;
       if(terminalTurn&&!reporting) {
         handingOff=false;reporting=true;queueSince=observedQueueSince=null;
         settleQueueChoice(ownerRow,'ended',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
@@ -2568,7 +2573,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const code=await rerouteWorker({args:ROUTE_ARGS,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
           from:{vendor:'codex',account:account??'main',model:opts.model,effort:opts.effort,threadId,turnId,position:pos,
             waitedMin,predictedStartMin:predicted,workStarted:false,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
-          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueCommitSource:interrupt,onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},
+          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueCommitSource:interrupt,
+            onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;},
+            onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},
           onHandoff:async(result)=>{
             if(result==='confirmed-after-reconciliation')cancellationConfirmed=true;
             outcomeSkip=true;tracker?.result('re-routed',{reason:'queue-too-slow',mayRun:!cancellationConfirmed});
@@ -2584,6 +2591,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:legacyFailures===0,text:`Queue handoff needs attention (exit ${code}); source ${account}/${threadId}/${turnId} is still running and its follower keeps observing it.`},`legacy-gate:${account}:${threadId}:${turnId}`);
         }
       } catch (e) {
+        if(e.sourceTurn)deferredCompletion??={turn:e.sourceTurn};
         if(cancellationSent&&!cancellationConfirmed) {
           recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
           console.error(`queue-cancel-unconfirmed: ${e.message}; check the original turn`);
@@ -2599,7 +2607,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       }
       handingOff=false;exitCode=null;legacyFailures++;legacyRetryAt=Math.max(legacyRetryAt,Date.now()+queueRetryDelayMs(legacyFailures));
       try{recordQueueHandoffRetry(account,threadId,turnId,legacyFailures,Number.isFinite(legacyRetryAt)?legacyRetryAt:null);}catch(error){console.error(`queue retry state: ${error.message}`);}
-      if(legacyFailures===1)appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,text:`Failed queue handoff; source ${account}/${threadId}/${turnId} is still running and remains followed. Retry uses 2/4/8/16/30-minute backoff.`},`legacy-failure:${account}:${threadId}:${turnId}`);
+      if(legacyFailures===1) {
+        const retained=deferredCompletion?.turn??await readSourceTurn().catch(()=>null);
+        const state=retained?.status??'unconfirmed';
+        appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,
+          text:`Failed queue handoff; source ${account}/${threadId}/${turnId} state: ${state}. ${state==='inProgress'?'Its follower keeps observing it; retry uses 2/4/8/16/30-minute backoff.':state==='unconfirmed'?'The follower is observing it; terminal state is unconfirmed.':'The follower will deliver its terminal result.'}`},`legacy-failure:${account}:${threadId}:${turnId}`);
+      }
       if(deferredCompletion?.turn && !reporting) {
         reporting=streamCompletion.reporting=true;
         await report(threadId,deferredCompletion.turn,final,usage,{evidence:evidence.snapshot(),live:true,completedEvent:true});

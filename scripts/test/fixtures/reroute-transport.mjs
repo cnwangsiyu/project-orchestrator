@@ -8,7 +8,7 @@ import { savedLaunch } from '../../lib/worker-launch.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
-if(config.failOnlyAfterCutover||config.overlap)process.on('message',message=>{
+if(config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)process.on('message',message=>{
   if(message?.kind==='queue-source-committed') {
     cutoverAcknowledged=true;
     if(emitAfterCutover)setImmediate(emitAfterCutover);
@@ -43,7 +43,11 @@ const model = flag('model')?.toLowerCase(), account = flag('account');
 const terminalHandoff = ['size', 'quota', 'model-denial', 'model-not-found'].includes(config.mode);
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
-const threadId = !source && (terminalHandoff || config.distinctLaneThread || process.env.WORKER_QUEUE_SUCCESSOR) ? process.env.WORKER_QUEUE_SUCCESSOR&&!terminalHandoff?'fresh-successor-'+account:'fresh-successor' : 'fixture';
+let threadId = !source && (terminalHandoff || config.distinctLaneThread || process.env.WORKER_QUEUE_SUCCESSOR) ? process.env.WORKER_QUEUE_SUCCESSOR&&!terminalHandoff?'fresh-successor-'+account:'fresh-successor' : 'fixture';
+if(!source&&config.lateInterruptRecovery) {
+  let starts=[];try{starts=fs.readFileSync(config.rpc,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.method==='thread/start'&&row.account===account);}catch{}
+  if(starts.length)threadId+='-recovery-'+(starts.length+1);
+}
 const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 const fixtureTurnFile=config.rpc+'.turns.json';
 const readFixtureTurn=thread=>{try{return JSON.parse(fs.readFileSync(fixtureTurnFile))[thread];}catch{return null;}};
@@ -65,7 +69,15 @@ globalThis.WebSocket = class {
       if(sourceInterrupt&&['work-then-interrupt','overlap'].includes(config.cancel)) {
         if(this.sourceInterrupts===1) {
           const work=()=>{this.working=true;this.onmessage?.({data:JSON.stringify({method:'item/started',params:{threadId,turnId:'turn',item:{id:'race-tool',type:'commandExecution',status:'inProgress'}}})});};
-          if(config.cancel==='work-then-interrupt') {work();setTimeout(()=>{this.interrupted=true;},config.sourceWorkInterruptDelayMs);}
+          if(config.cancel==='work-then-interrupt') {work();setTimeout(()=>{
+            this.interrupted=true;
+            if(config.lateInterruptRecovery)saveFixtureTurn(threadId,{...readFixtureTurn(threadId),id:'turn',status:'interrupted'});
+            if(config.rejectRecoveryLane) {
+              const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
+              snapshot.lanes.filter(lane=>lane.accountId!==account).forEach(lane=>{lane.selectable=false;});
+              fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
+            }
+          },config.sourceWorkInterruptDelayMs);}
           else setTimeout(work,4400);
         } else if(config.overlap==='productive-source-stops'&&this.working) this.interrupted=true;
       } else if (sourceInterrupt && config.cancel==='unconfirmed' && this.sourceInterrupts===1) { /* ack without readback */ }
@@ -81,7 +93,7 @@ globalThis.WebSocket = class {
       if (config.cutoverStore && ['thread/read','turn/interrupt'].includes(m.method)) {
         const turns=JSON.parse(fs.readFileSync(config.cutoverStore));
         if (m.method==='turn/interrupt') {
-          turns[m.params.threadId].status='interrupted';
+          if(m.params.threadId!==config.cutoverRefuseThread)turns[m.params.threadId].status='interrupted';
           fs.writeFileSync(config.cutoverStore,JSON.stringify(turns));
         }
         const result=m.method==='thread/read' ? {thread:{id:m.params.threadId,turns:[turns[m.params.threadId]]}} : {};
@@ -174,7 +186,7 @@ globalThis.WebSocket = class {
             saveFixtureTurn(threadId,{id:'turn',status:'inProgress',items:[item]});
             notify('item/started',{item});
           }
-          if((config.failOnlyAfterCutover||config.overlap)&&fixtureQueueSuccessor) {
+          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)&&fixtureQueueSuccessor) {
             emitAfterCutover=emit;if(cutoverAcknowledged)setImmediate(emit);
           } else emit();
           return;

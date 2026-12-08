@@ -686,6 +686,18 @@ try {
     assert.deepEqual(r.calls.filter(c=>c.method==='turn/interrupt').map(c=>c.params.threadId),['fixture']);
     assert.match(r.stdout,/final: DONE automatic replacement/);
   }
+  const late=run('strong-work-then-interrupt-4600',{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:4600,lateInterruptRecovery:true,
+    queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+  assert.equal(late.status,0,late.stderr+late.stdout);
+  assert.equal(late.rows.find(row=>row.kind==='reroute')?.cancellationResult,'confirmed-late-interrupt');
+  assert.equal(recovery(late).depth,1,'re-dispatch is the same hop');
+  const lateTurns=JSON.parse(fs.readFileSync(JSON.parse(late.env.REROUTE_FIXTURE).rpc+'.turns.json'));
+  assert.equal(Object.values(lateTurns).filter(turn=>turn.status==='completed').length,1);
+  assert.equal(Object.values(lateTurns).filter(turn=>turn.status==='inProgress').length,0);
+  assert.equal(late.calls.filter(c=>c.method==='turn/start').length,3);
+  assert.equal(late.calls.filter(c=>c.method==='turn/interrupt'&&c.params.threadId==='fixture').length,1);
+  assert.match(late.stdout,/final: DONE automatic replacement/);
+  assert.ok(events(late).some(row=>row.kind==='queue-late-interrupt'&&row.wake&&row.text.includes('fixture/turn')&&row.text.includes('fresh-successor')));
   const noReplacement=run('patience-requires-route-args',{complete:true},[],{omitRouteArgs:true});
   assert.equal(noReplacement.status,2,noReplacement.stderr+noReplacement.stdout);
   assert.match(noReplacement.stderr,/--queue-patience-min requires --route-args/);
