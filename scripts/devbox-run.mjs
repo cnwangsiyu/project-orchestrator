@@ -2991,7 +2991,7 @@ async function shard(opts) {
   const localBy = `${opts.task}-s${opts.shard}-${process.pid}`;
   let assigned = opts.assignedLease;
   let by = assigned?.by || localBy;
-  let holdPid = assigned ? opts.parentPid : process.pid;
+  let holdPid = assigned ? (assigned.pid ?? opts.parentPid) : process.pid;
   const recordRun = (row, data) => {
     const hold = readHold(row);
     if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)) throw Error('slot ownership changed before remote preparation');
@@ -4339,7 +4339,7 @@ async function main(args) {
       const hold = row && readHold(row)?.fields;
       if (!hold || hold.by !== opts.parentBy || hold.pid !== String(process.ppid) || hold.host !== os.hostname()
           || hold.project !== opts.project || hold.task !== opts.task) throw Error('parent slot is not held by this wrapper for this task');
-      opts.parentClaim = { slot: row.slot, host: row.host };
+      opts.parentClaim = { slot: row.slot, host: row.host, pid: process.ppid };
     }
     opts.snapshot = await snapshot(opts, temp, state);
     await prepareSeeds(opts,temp,state);
@@ -4456,7 +4456,7 @@ async function main(args) {
       if (opts.parentSlot) extra.assignedLease = { ...opts.parentClaim, by: opts.parentBy };
       if (prewarm) Object.assign(extra, { prewarmSlots: prewarm.plans[index].slots,
         queueTimeout: Math.max(0, opts.queueTimeout - prewarm.waitedMs / 60000) });
-      child.send({ ...opts, ...extra, runId, units: plan.groups[index], shard: index + 1, parentPid: opts.parentSlot ? process.ppid : process.pid });
+      child.send({ ...opts, ...extra, runId, units: plan.groups[index], shard: index + 1, parentPid: process.pid });
       if (state.cancel) signalChild('SIGTERM');
     })));
     let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;

@@ -220,8 +220,11 @@ if [ "$modern" -eq 1 ]; then
   args=(wait-build --timeout "$timeout")
   if [ "$placement" = auto ]; then
     args=(claim-any --timeout "$timeout" --wrapper --profile "${HEAVY_BUILD_PROFILE:-heavy}" --build-runners "$runners")
-    if [ "$runners" = mini2 ]; then args+=(--os darwin); fi
-    if [ -n "${HEAVY_BUILD_DISK_GIB:-}" ]; then args+=(--disk-gib "$HEAVY_BUILD_DISK_GIB"); fi
+    if [ "$runners" = mini2 ]; then
+      args+=(--os darwin --disk-gib "${HEAVY_BUILD_DISK_GIB:-16}")
+    elif [ -n "${HEAVY_BUILD_DISK_GIB:-}" ]; then
+      args+=(--disk-gib "$HEAVY_BUILD_DISK_GIB")
+    fi
   elif [[ "$capability" = *dynamic-local* ]]; then
     args+=(--wrapper)
     [ -z "${HEAVY_BUILD_PROFILE:-}" ] || args+=(--profile "$HEAVY_BUILD_PROFILE")

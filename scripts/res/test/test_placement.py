@@ -163,6 +163,8 @@ class PlacementTests(unittest.TestCase):
         rows = self.place("--build-runners","devbox,mini2","--need","cmake-native")["candidates"]
         self.assertEqual([(r["machine"],r["reason"]) for r in rows],
                          [("devbox:"+host,"open"),("mini2","open"),("main","open")])
+        self.assertNotIn("--disk-gib", rows[0]["command"])
+        self.assertIn("--disk-gib 16", rows[1]["command"])
         node = self.root/"node"
         node.write_text('''#!/bin/sh
 set -eu

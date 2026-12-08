@@ -113,6 +113,10 @@ def darwin(root, args, machine):
 
 
 def mini_args(args):
+    # The mini2 package runner verifies the transferred lease's disk weight.
+    # Keep its existing wrapper default without changing the devbox reservation.
+    if args.build_runners and args.disk_gib is None:
+        args = argparse.Namespace(**{**vars(args), "disk_gib": 16})
     if args.profile != "medium": return args
     values = vars(args).copy()
     values.update(profile="heavy", cores=args.cores or 2, mem_gib=args.mem_gib or 4,

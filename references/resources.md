@@ -190,7 +190,7 @@ workflow.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
 maximum 120). `HEAVY_BUILD_DISK_GIB` overrides the claim disk weight;
-use it to reserve space for the snapshot and build outputs. The mini2 runner binds the wrapper's existing lease, snapshots the
+mini2 package builds default to 16 GiB for the snapshot and build outputs. The mini2 runner binds the wrapper's existing lease, snapshots the
 specified inputs, and verifies the returned artifact hash before receipt-matched
 cleanup. Keep signing, provisioning and attached-device steps on main.
 
