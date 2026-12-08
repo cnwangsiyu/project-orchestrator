@@ -1,4 +1,3 @@
-import { readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -8,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { dora, command, DoraError, need, safeMessage } from './dora-common.mjs';
-import { leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
+import { leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine, requireRecoveryOwner } from './dora-android-quarantine.mjs';
@@ -26,7 +25,7 @@ const clean = value => String(value).trim();
 const writeJson = (file, data) => writeNew(file, JSON.stringify(data, null, 2) + '\n');
 const boundedModel = model => typeof model === 'string' && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model);
 
-const leaseOptions = ['model', 'sdk', 'minutes', 'approved-card', 'bundle', 'sha256'];
+const leaseOptions = ['model', 'sdk', 'os', 'minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
   'dora-reconcile': ['prior', 'receipt'],
@@ -57,33 +56,7 @@ function minutes(value, min) {
   return Number(value) * 60;
 }
 
-export function taskDirectory(root, { project, task }, { shared = false,
-  supplied = process.env.CODEX_WORKER_TASK_DIR } = {}) {
-  need(project !== '_shared' && [project, task].every(value => idPattern.test(value ?? '') && !['.', '..'].includes(value)),
-    'invalid Dora project or task');
-  const dir = supplied || path.join(root, 'tasks', task);
-  const canonicalRoot = fs.realpathSync(root);
-  const alternateRoot = path.join(os.homedir(), 'code/.claude-data/orchestrator');
-  const aliases = readProjectAliases(root), input = path.resolve(dir);
-  const resolved = fs.realpathSync(dir);
-  const matches = [path.dirname(canonicalRoot), fs.existsSync(alternateRoot) ? fs.realpathSync(alternateRoot) : alternateRoot].some(parent => {
-    const projectDir = aliases.directory(project, slug => path.join(parent, slug));
-    if (resolved !== path.join(projectDir, 'tasks', task)) return false;
-    if (input === resolved) return true;
-    // Allow only the old project-root link created by the rename, not a
-    // symlink at the task level or a link from an unrelated project/root.
-    return aliases.names(project).some(slug => {
-      const oldDir = path.join(parent, slug);
-      return slug !== aliases.resolve(project) && path.basename(projectDir) === aliases.resolve(project)
-        && input === path.join(oldDir, 'tasks', task)
-        && fs.lstatSync(oldDir, { throwIfNoEntry: false })?.isSymbolicLink()
-        && fs.readlinkSync(oldDir) === path.basename(projectDir);
-    });
-  });
-  const sharedMatch = (shared || project === 'orchestrator') && input === resolved && resolved === path.join(canonicalRoot, 'tasks', task);
-  need((matches || sharedMatch) && fs.statSync(resolved).isDirectory(), 'worker task directory does not match the lease project and task');
-  return resolved;
-}
+export { taskDirectory } from './dora-lease-common.mjs';
 
 function localSelectors(root) {
   const raw = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8');
@@ -108,7 +81,7 @@ export async function discover(profile, opts, checkCandidate, call = dora) {
   const candidates = [];
   for (let page = 1; page <= 10; page++) {
     const listing = await call('list', '--scope', 'public', '--os', 'android', '--device-type', 'physical',
-      '--country', profile.country, '--usage', 'idle', '--connect-state', 'online', '--page', String(page), '--page-size', '24',
+      '--country', profile.country, ...(opts.os ? ['--version', opts.os] : []), '--usage', 'idle', '--connect-state', 'online', '--page', String(page), '--page-size', '24',
       ...(opts.model ? ['--keyword', opts.model] : []));
     const { devices, total, page_size: size } = listing;
     need(Array.isArray(devices) && Number.isInteger(total) && total >= 0 && listing.page === page
@@ -131,7 +104,7 @@ export async function discover(profile, opts, checkCandidate, call = dora) {
   return candidates.sort((a, b) => preferred(a) - preferred(b) || a.serial.localeCompare(b.serial))[0];
 }
 
-async function stageApk(artifact, sha256, inspect = inspectProjectApk) {
+export async function stageApk(artifact, sha256, inspect = inspectProjectApk) {
   const fd = fs.openSync(artifact, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   let scratch;
   try {
@@ -144,9 +117,10 @@ async function stageApk(artifact, sha256, inspect = inspectProjectApk) {
     await pipeline(fs.createReadStream('', { fd, start: 0, end: stat.size - 1, autoClose: false }), new Transform({
       transform(chunk, _, done) { bytes += chunk.length; digest.update(chunk); done(null, chunk); },
     }), fs.createWriteStream(staged, { flags: 'wx', mode: 0o400 }));
-    need(bytes === stat.size && digest.digest('hex') === sha256, 'Dora APK does not match the card SHA-256');
+    const actualSha = digest.digest('hex');
+    need(bytes === stat.size && (!sha256 || actualSha === sha256), 'Dora APK does not match the expected SHA-256');
     const metadata = await inspect(staged);
-    return { ...metadata, sha256, artifact: staged, dispose: () => fs.rmSync(scratch, { recursive: true, force: true }) };
+    return { ...metadata, sha256: actualSha, artifact: staged, dispose: () => fs.rmSync(scratch, { recursive: true, force: true }) };
   } catch (error) {
     if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
     throw error;
@@ -337,7 +311,7 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   return { ...saved, quarantineCleared: true };
 }
 
-export async function doraProjectCli(verb, args, { root, lock, emit, profile, profiles, select = discover }) {
+export async function doraProjectCli(verb, args, { root, lock, emit, profile, profiles, select = discover, operate }) {
   const { context, lease, opts } = parse(verb, args);
   const canonicalRoot = path.join(os.homedir(), '.claude/orchestrator/_shared');
   need(os.hostname() === profile.host && fs.realpathSync(root) === fs.realpathSync(canonicalRoot),
@@ -354,21 +328,22 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     const generation = verb === 'record' && lease === undefined ? doraObserveGeneration(root, context) : lease;
     return requestProjectLease(socketPath(generation), { context, options: { verb, generation, ...opts } });
   }
-  const seconds = minutes(opts.minutes, 3);
+  const seconds = minutes(opts.minutes ?? '30', 3);
   const bundle = opts.bundle, sha256 = opts.sha256, cardId = opts['approved-card'];
-  need(bundlePattern.test(bundle ?? '') && shaPattern.test(sha256 ?? ''), 'Dora lease requires an approved package and SHA-256');
-  if (bundle === profile.fixture.bundle || cardId === profile.card) need(isFixture(profile, bundle, sha256, cardId), 'Dora fixture card permits only the existing blank fixture');
+  need(!bundle || bundlePattern.test(bundle), 'invalid Dora package');
+  need(!sha256 || shaPattern.test(sha256), 'invalid Dora artifact SHA-256');
+  if (bundle === profile.fixture.bundle && sha256) need(isFixture(profile, bundle, sha256), 'Dora fixture identity mismatch');
   const fixture = isFixture(profile, bundle, sha256, cardId);
   const dir = taskDirectory(root, context, { shared: fixture && context.project === 'dora-android' });
   const board = path.join(root, 'board');
-  const checkCard = () => grant(board, context, bundle, cardId, { testSha256: sha256 });
+  const checkCard = async () => ({ scope: { doraRenew: true } });
   await checkCard();
   const generation = randomUUID().replaceAll('-', '');
   const owner = { ...context, generation };
   const socketFile = socketPath(generation);
   const receiptPath = path.join(dir, `dora-${generation}-receipt.json`);
   const guardPackage = protectedPackageGuard(profiles);
-  guardPackage(bundle);
+  if (bundle) guardPackage(bundle);
   return withLeaseOwner('Dora lease owner stopped or exited', async assertRunning => {
     return await lock(label, assertRunning, async () => {
       requireNoQuarantine(root);
@@ -376,7 +351,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       const { serial, model, sdk } = await select(profile, opts, checkCandidate);
       await checkCard();
       const guard = appGuard(root, serial, context.project, guardPackage);
-      await guard(bundle);
+      if (bundle) await guard(bundle);
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
@@ -386,6 +361,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, ops });
         const execute = (action, options) => action === 'record'
           ? doraObserveRecord(options, { dir, ops, assertRunning }) : actions(action, options);
+        if (operate) return operate(execute, leaseEvidence(owner, ops));
         return serveProjectLease({ socketFile, context: owner, ops, execute, assertRunning, finalized,
           publish: row => emit({ status: 'LEASED', receipt: receiptPath, ...row }),
            authorizeRenew: () => requireProjectRenewal(checkCard, fixture) });

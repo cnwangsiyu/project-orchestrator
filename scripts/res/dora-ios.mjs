@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
+import { maskLogText } from '../lib/nightly-audit.mjs';
 import { readDoraGrant } from './dora-lease-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
@@ -153,6 +154,74 @@ export function privateBdc(profile) {
     async foreground(bundle, timeout, record) {
       const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
       return foregroundIs(output.toString().trim(), bundle, record);
+    },
+    async logs(app, seconds, timeout) {
+      need(typeof app.executable === 'string' && /^[A-Za-z0-9_. -]{1,240}$/.test(app.executable), 'IPA executable name is unavailable for filtered logs');
+      const file = path.join(scratch, randomUUID() + '.log');
+      try {
+        try {
+          await run(['get-sys-log', '--process', app.executable, '--logfile', file,
+            '--bundleId', app.bundle, ...flags(timeout)], seconds * 1000, false);
+        } catch (error) { if (error.code !== 'TIMEOUT') throw error; }
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        need(stat?.isFile() && stat.size <= 24 * 1024 * 1024, 'BDC did not produce bounded app-filtered logs');
+        return maskLogText(fs.readFileSync(file, 'utf8')).text;
+      } finally { fs.rmSync(file, { force: true }); }
+    },
+    async alert(bundle, timeout) {
+      const observed = payload(await run(['get-sysalert-text', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      const text = typeof observed === 'string' ? observed : observed?.text ?? observed?.title ?? '';
+      need(typeof text === 'string' && text.length <= 4096, 'BDC alert text is unverified');
+      if (!text || /^(?:null|none|no alert)$/i.test(text)) return { text: '', buttons: [] };
+      const tree = payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      const buttons = [];
+      const visit = (node, alert = false) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(child => visit(child, alert)); return; }
+        const type = node.type ?? node.elementType ?? '';
+        alert ||= /Alert|Dialog/i.test(type);
+        if (alert && /Button/i.test(type)) buttons.push(node.label ?? node.name ?? node.text);
+        for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child, alert);
+      };
+      visit(tree);
+      need(buttons.length > 0 && buttons.every(label => typeof label === 'string'), 'BDC alert buttons are unverified');
+      return { text, buttons };
+    },
+    async acceptAlert(bundle, button, timeout) {
+      await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async point(bundle, opts, timeout) {
+      if (opts.x !== undefined || opts.y !== undefined) {
+        need([opts.x, opts.y].every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid tap coordinates');
+        return [opts.x, opts.y];
+      }
+      const selectors = ['id', 'text', 'desc'].filter(kind => opts['element-' + kind]);
+      need(selectors.length === 1, 'tap requires x/y or one element selector');
+      const tree = payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      const found = [], kind = selectors[0], value = opts['element-' + kind];
+      const visit = node => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(visit); return; }
+        const label = kind === 'id' ? node.identifier : kind === 'desc' ? node.label : node.text ?? node.label ?? node.name;
+        if (label === value && node.enabled !== false) {
+          const rect = node.rect ?? node.frame;
+          if (rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0)
+            found.push([String(Math.round(rect.x + rect.width / 2)), String(Math.round(rect.y + rect.height / 2))]);
+        }
+        for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child);
+      };
+      visit(tree);
+      need(found.length === 1, 'BDC selector did not identify one visible element');
+      return found[0];
+    },
+    async tap(bundle, point, timeout) {
+      await run(['tap', ...point, '--absolute_coordinate', '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async type(bundle, value, timeout) {
+      await run(['type-text', value, '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async swipe(bundle, points, duration, timeout) {
+      await run(['drag', ...points, '--absolute_coordinate', '--duration', String(duration), '--bundleId', bundle, ...flags(timeout)], timeout);
     },
     async uninstall(bundle, timeout) {
       await run(['uninstall', '--bundleId', bundle, ...flags(timeout)], timeout);

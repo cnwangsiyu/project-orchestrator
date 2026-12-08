@@ -15,7 +15,7 @@ import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
 import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
-import { doraUsage, doraProjectUsage } from './res/dora-usage.mjs';
+import { doraUsage, doraProjectUsage, doraRunTestUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
@@ -2510,11 +2510,19 @@ async function main() {
     console.log(doraIosUsage);
     console.log(leaseUsage);
     console.log(doraProjectUsage);
+    console.log(doraRunTestUsage);
     return;
   }
   if (verb === 'artifact-digest') {
     if (!id || args.length || id.startsWith('--')) fail('USAGE', 'artifact-digest requires exactly one local artifact path');
     console.log(await artifactDigest(path.resolve(id), (exe, args, options) => capture(...deviceInvocation(exe, args), options)));
+    return;
+  }
+  if (verb === 'run-test' && ['dora-android', 'dora-ios'].includes(id)) {
+    const { doraRunTest } = await import('./res/dora-run-test.mjs');
+    const result = await doraRunTest(id, args, { root, lock, emit, profile: leaseProfiles[id], profiles });
+    emit(result);
+    if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
   if (routesDoraIos(verb, id)) {

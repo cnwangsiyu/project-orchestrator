@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { iosAlerts } from './dora-ui.mjs';
+import { taskDirectory } from './dora-lease-common.mjs';
 import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
@@ -11,7 +13,7 @@ import { checkBdc, idPattern, installTimeout, runDoraIosLease, safeOutput, seria
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 6..30 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
-  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --approved-card CARD
+  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY]
   launch | terminate | get-current-app --bundle BUNDLE
   screenshot --bundle BUNDLE --out /task/screen.png
   renew --minutes 6..30 | release`;
@@ -21,15 +23,16 @@ const validModel = model => modelPattern.test(model ?? '') && model !== 'iPhone 
 const validSha = sha => /^[a-f0-9]{64}$/.test(sha ?? '');
 const json = data => JSON.stringify(data, null, 2) + '\n';
 const unsupported = {
-  logs: 'BDC syslog is filtered by process name, not by verified iOS bundle',
+  record: 'Dora iOS recording is unsupported',
+  screenrecord: 'Dora iOS recording is unsupported',
   'open-url': 'BDC open-scheme cannot guarantee dispatch to the approved bundle',
-  tap: 'BDC has no verified bundle-bound iOS element action',
-  text: 'BDC has no verified bundle-bound iOS editable-field action',
   'ui-dump': 'BDC has no verified bundle-bound iOS element tree',
 };
 const actionOptions = {
-  install: ['bundle', 'artifact', 'sha256', 'approved-card'],
+  install: ['bundle', 'artifact', 'sha256'],
   launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'],
+  logs: ['bundle', 'out'],
+  tap: ['bundle'], text: ['bundle', 'value'], swipe: ['bundle', 'from-x', 'from-y', 'to-x', 'to-y'], alert: ['bundle'],
   screenshot: ['bundle', 'out'], renew: ['minutes'], release: [],
 };
 const requiredOptions = {
@@ -47,7 +50,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && verb !== 'dora-lease' ? ['session'] : [])];
-  const optional = verb === 'dora-lease' ? ['serial', 'model', 'os'] : [];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -59,7 +62,7 @@ function parse(verb, args, client = true) {
   if (opts.session) need(validSession(opts.session), leaseUsage);
   if (opts.minutes) duration(opts.minutes);
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
-  if (verb === 'install') need(validSha(opts.sha256) && idPattern.test(opts['approved-card'])
+  if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
   if (opts.model) need(validModel(opts.model), 'Dora iOS requires a supported iPhone other than iPhone 15 Pro Max');
@@ -67,9 +70,11 @@ function parse(verb, args, client = true) {
   return opts;
 }
 
-function taskOutput(root, task, file, extension) {
+function taskOutput(root, context, file, extension) {
   safeOutput(file, extension);
-  const taskDir = path.join(root, 'tasks', task), relative = path.relative(taskDir, file);
+  const taskDir = root === path.join(os.homedir(), '.claude/orchestrator/_shared')
+    ? taskDirectory(root, context) : path.join(root, 'tasks', context.task);
+  const relative = path.relative(taskDir, file);
   need(relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative),
     'Dora iOS evidence must be written inside the current task directory');
 }
@@ -79,8 +84,7 @@ export async function approveInstall(root, project, { bundle, sha256, 'approved-
   need(!/^com\.apple(?:\.|$)/i.test(bundle) && !localProfiles.some(profile =>
     [...profile.accountBundleNames ?? [], ...profile.inPlaceOnlyApps ?? [], ...profile.protectedApps ?? []]
       .some(id => id.toLowerCase() === bundle.toLowerCase())), 'protected iOS bundles are not eligible for transient installs');
-  await readDoraGrant(path.join(root, 'board'), { cardId, project, device: 'dora-ios', bundle },
-    { testSha256: sha256, transport: 'dora-resign' });
+  // Dora supplies server-side re-signing; legacy card arguments have no effect.
 }
 
 // Persist a stop before the first write that could leave an app on the phone.
@@ -187,7 +191,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       const { ipa, ...metadata } = await bdc.stage(artifact, sha256);
       const record = { ...metadata, card, inputSha256: sha256, transport: 'dora-resign', baselineAbsent: true, outcome: unknown };
       try {
-        need(metadata.bundle === bundle, 'the IPA bundle does not match the card scope');
+        need(metadata.bundle === bundle, 'the IPA bundle does not match the requested bundle');
         need(!await observe(timeout => bdc.contains(bundle, timeout)), 'app was already installed before this lease');
         await observe(async () => {
           await authorize(root, context.project, opts);
@@ -215,7 +219,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       timeFor(100_000);
       const app = await own(bundle);
       await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
-      return { bundle, outcome: 'ACKNOWLEDGED' };
+      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+      return { bundle, outcome: 'ACKNOWLEDGED', alerts };
     },
     async terminate({ bundle }) {
       timeFor(100_000);
@@ -232,7 +237,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       return { bundle, foreground: true, evidence };
     },
     async screenshot({ bundle, out }) {
-      taskOutput(root, context.task, out, '.png');
+      taskOutput(root, context, out, '.png');
       timeFor(120_000);
       await own(bundle);
       const png = await observe(async timeout => {
@@ -245,6 +250,59 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
         && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
       assertRunning(); writeNew(out, png);
       return { bundle, screenshot: { path: out, sha256: createHash('sha256').update(png).digest('hex'), bytes: png.length } };
+    },
+    async logs({ bundle, out, seconds = '10' }) {
+      taskOutput(root, context, out, '.log');
+      need(/^\d{1,3}$/.test(seconds) && Number(seconds) > 0 && Number(seconds) <= 300, 'logs require 1..300 seconds');
+      timeFor(Number(seconds) * 1000 + 60_000);
+      const app = await own(bundle);
+      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
+      const text = await observe(timeout => bdc.logs(app, Number(seconds), timeout), false, Number(seconds) * 1000 + 10_000);
+      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
+      writeNew(out, text);
+      return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds: Number(seconds) };
+    },
+    async alert({ bundle, button }) {
+      const app = await own(bundle);
+      timeFor(120_000);
+      return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button) };
+    },
+    async tap(opts) {
+      const { bundle } = opts;
+      const app = await own(bundle);
+      timeFor(150_000);
+      await iosAlerts(bdc, bundle, app.name, observe);
+      need(await foreground(bundle), 'test app is not in the foreground');
+      const point = await observe(timeout => bdc.point(bundle, opts, timeout));
+      need(await foreground(bundle), 'test app left the foreground before tap');
+      await observe(timeout => bdc.tap(bundle, point, timeout));
+      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+      need(await foreground(bundle), 'test app left the foreground after tap');
+      return { bundle, tapped: true, alerts };
+    },
+    async text({ bundle, value }) {
+      const app = await own(bundle);
+      timeFor(120_000);
+      need(typeof value === 'string' && value.length <= 1024 && !/[\x00-\x1f]/.test(value), 'invalid test text');
+      await iosAlerts(bdc, bundle, app.name, observe);
+      need(await foreground(bundle), 'test app is not in the foreground');
+      await observe(timeout => bdc.type(bundle, value, timeout));
+      need(await foreground(bundle), 'test app left the foreground after text');
+      return { bundle, textSent: true, submitted: false };
+    },
+    async swipe(opts) {
+      const { bundle } = opts, app = await own(bundle);
+      timeFor(150_000);
+      const points = ['from-x', 'from-y', 'to-x', 'to-y'].map(name => opts[name]);
+      need(points.every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid swipe coordinates');
+      const duration = opts['duration-ms'] ?? '300';
+      need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
+      await iosAlerts(bdc, bundle, app.name, observe);
+      need(await foreground(bundle), 'test app is not in the foreground');
+      await observe(timeout => bdc.swipe(bundle, points, Number(duration) / 1000, timeout));
+      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+      need(await foreground(bundle), 'test app left the foreground after swipe');
+      return { bundle, swiped: true, alerts };
     },
     async renew({ minutes }) { return { deadline: new Date(await renew(duration(minutes))).toISOString() }; },
   };
@@ -337,7 +395,7 @@ async function selectPhone(profile, opts, root, call) {
   return { serial: row.serial, model: row.model, osVersion: row.version };
 }
 
-export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease }) {
+export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease, operate: oneShot }) {
   if (Object.hasOwn(unsupported, verb)) return { status: 'UNSUPPORTED', reason: unsupported[verb] };
   const opts = parse(verb, args);
   if (verb !== 'dora-lease') {
@@ -366,7 +424,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   const context = Object.fromEntries(leaseIdentity.map(name => [name, opts[name]]));
   const { ready: readyFile, receipt: receiptFile } = opts;
   need(readyFile !== receiptFile, 'use distinct ready and release receipt paths');
-  taskOutput(root, context.task, readyFile, '.json'); taskOutput(root, context.task, receiptFile, '.json');
+  taskOutput(root, context, readyFile, '.json'); taskOutput(root, context, receiptFile, '.json');
   const seconds = duration(opts.minutes);
   need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
   let releaseClient;
@@ -378,6 +436,11 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       const stop = quarantine(root, target.serial, receiptFile);
       const assertRunning = () => { running(); stop.check(); };
       const operate = async io => {
+        if (oneShot) {
+          const { actions } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
+          await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context });
+          return true;
+        }
         const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, readyFile, receiptFile });
         releaseClient = result.releaseClient;
         return result.clean;

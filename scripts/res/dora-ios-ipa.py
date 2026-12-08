@@ -61,7 +61,7 @@ def stage(source, destination, pin):
         if not binary.file_size or binary.is_dir() or stat.S_ISLNK(binary.external_attr >> 16):
             raise ValueError('invalid app executable')
         result = dict(bundle=plist['CFBundleIdentifier'], name=plist.get('CFBundleDisplayName') or plist['CFBundleName'],
-                      version=plist['CFBundleShortVersionString'], build=plist['CFBundleVersion'])
+                      version=plist['CFBundleShortVersionString'], build=plist['CFBundleVersion'], executable=executable)
         if any(not isinstance(value, str) or not 0 < len(value) <= 255 or not value.isprintable() for value in result.values()):
             raise ValueError('invalid app metadata')
         return result
