@@ -317,10 +317,13 @@ remain routing telemetry, not local spending/concurrency caps. Reports must name
   continuation header, follows that child, and returns its result to the original caller. Each hop prints
   `rerouted: <from> (queued P, waited M min) → <to>` and logs a `kind:'reroute'` plus the child's launch.
   A fresh successor (including a thread-size handoff) gets a masked preamble built from local task artifacts and
-  predecessor notes: task paths and file sizes, small `task.md` contents (up to 8 KiB), standing constraints,
-  a short final-message excerpt, and reported commit SHAs that may exist only in local worktrees. The follower
-  prints `reroute-handoff: added successor preamble` and links the confirmed new thread to the task board.
-  A same-thread continuation does not get a new preamble or board link.
+  predecessor notes: paths and sizes, standing constraints, and reported commit SHAs that may exist only
+  in local worktrees. Same-account successors can also receive quoted `task.md` contents (up to 8 KiB) and
+  a short, current final-message excerpt unless either block triggers the content detector. Cross-account
+  successors get the paths, not the excerpts. Only text after the unquoted owner-message boundary is the
+  owner's new instruction; `reroute.json` stores that message without the preamble. The follower prints
+  `reroute-handoff: added successor preamble` and links the confirmed new thread to the task board.
+  A same-thread continuation does not get a preamble or a new board link.
   Unavailable TRAE models at thread/turn start and first-request vendor restrictions (983) use the same guards.
   Never hop after tools, reasoning, output or ready state; never hop background tasks; at most two automatic hops.
   A held resource or unknown resource-bound metadata stops the handoff: the owning wrapper returns its holds

@@ -101,7 +101,8 @@ try {
       const recovery = JSON.parse(fs.readFileSync(path.join(dir, 'reroute.json')));
       assert.equal(recovery.route.pick.company, target === 'trae');
       assert.equal(recovery.route.plan.task.qualityFailures, 0);
-      assert.match(recovery.recovery.continuationPrompt, /preserve its completed and uncommitted work/);
+      assert.match(recovery.recovery.instructions, /preserve its completed and uncommitted work/i);
+      assert.doesNotMatch(recovery.recovery.continuationPrompt, /Fresh-thread handoff|END OF HANDOFF/);
       assert.ok(recovery.routeArgs.includes(source));
     } else assert.equal(result.status, 1);
   });

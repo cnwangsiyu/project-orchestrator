@@ -10,7 +10,7 @@ const policy=JSON.parse(fs.readFileSync(path.join(root,'references/personal-fall
 const bin=path.join(tmp,'bin');fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin,'claude'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$QUEUE_CLAUDE_ARGS"\nexit 0\n',{mode:0o755});
 const fixtureEnv={PATH:[bin,path.dirname(process.execPath),'/usr/bin','/bin','/usr/sbin','/sbin'].join(path.delimiter),
-  HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',QUEUE_CLAUDE_ARGS:path.join(tmp,'claude-args.log'),
+  HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',ORCH_ROOT:path.join(tmp,'boards'),QUEUE_CLAUDE_ARGS:path.join(tmp,'claude-args.log'),
   ROUTE_APPROVAL_FILE:path.join(tmp,'route-approvals.json'),RULES_SHARED:tmp,RES_DIR:tmp,CODEX_ACCOUNTS:path.join(tmp,'accounts.json'),
   QUOTA_CACHE:path.join(tmp,'quota.json'),ROUTE_SNAPSHOT_FILE:path.join(tmp,'snapshot.json'),ROUTE_LOG_FILE:path.join(tmp,'routes.jsonl'),
   PERSONAL_FALLBACK_FILE:path.join(tmp,'policy.json'),ROUTE_NOW:String(now),TRAE_PROBE:'0',QUOTA_LOG:'0'};
@@ -23,6 +23,7 @@ const {queueStallLabel}=await import('../lib/queue-stall-watch.mjs');
 const {saveQueue}=await import('../lib/worker-queue.mjs');
 const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fallback.mjs');
 const {readEvents,eventLine,hookEventLine}=await import('../lib/worker-events.mjs');
+const {linkTask,readBoard}=await import('../lib/task-board.mjs');
 fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));fs.writeFileSync(process.env.QUOTA_CACHE,'{}');
 function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false) {
   const caps={search:true,vision:true},accounts=[['trae','trae',[SOL,TERRA]],['ttadk','ttadk',[SOL]],['main','chatgpt',models],...(bothPersonal ? [['b','chatgpt',models]] : []),['claude','claude',['opus','fable']]];
@@ -454,6 +455,10 @@ try {
     fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady);
     fs.writeFileSync(process.env.ROUTE_LOG_FILE,'');
     const log=path.join(tmp,`${label}.log`),rpc=path.join(tmp,`${label}.rpc.jsonl`),out=path.join(tmp,`${label}.md`);
+    if (label==='claude-approved') {
+      linkTask('fixture','claude-link-fixture','fixture','trae');
+      fs.writeFileSync(path.join(tmp,'task.md'),'Do not inline this task prose across providers.\nLocal commit only; no push.\n');
+    }
     const transport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
@@ -567,7 +572,14 @@ try {
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='claude-approved') {
       assert.equal(decision.status,'selected');
-      assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');
+      const launch=fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8');
+      assert.ok(launch.includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');
+      assert.match(launch,/Original task instructions: .*task\.md.*contents not included/);
+      assert.doesNotMatch(launch,/Do not inline this task prose across providers/);
+      const thread=launch.match(/--session-id\n([^\n]+)\n/)[1];
+      assert.deepEqual(readBoard('fixture').tasks.find(task=>task.id==='claude-link-fixture').links,
+        [{thread:'fixture',account:'trae'},{thread,account:'claude'}]);
+      fs.unlinkSync(path.join(tmp,'task.md'));
     }
     if(cancelCase)assert.equal(calls.filter(c=>c.method==='thread/start').length,1,'unconfirmed cancellation cannot launch a replacement');
     if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);

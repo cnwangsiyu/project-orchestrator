@@ -137,7 +137,9 @@ export const saveLaunch = (account, thread, opts, owner, evidence = {}) => {
   withLock(file, () => {
     const record = readLaunch(file);
     // --force-large permits a turn without clearing the provider's size evidence.
-    writeJson(file, { account, thread, t: Date.now(), defaults, effort: opts.effort ?? record?.effort ?? null, ...evidence,
+    const now = Date.now();
+    writeJson(file, { account, thread, t: now, launchedAt: record?.launchedAt ?? record?.t ?? now,
+      defaults, effort: opts.effort ?? record?.effort ?? null, ...evidence,
       ...(record?.requestBufferExceededAt != null ? { requestBufferExceededAt: record.requestBufferExceededAt } : {}),
       ...(record?.retirement ? { retirement: record.retirement } : {}),
       ...(record?.ownerInterrupts ? { ownerInterrupts: record.ownerInterrupts } : {}),

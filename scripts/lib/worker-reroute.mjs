@@ -1,5 +1,5 @@
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
-import { claudeWorkspacePreamble } from './worker-launch.mjs';
+import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -14,7 +14,6 @@ import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { checkedMaskPath } from './masking-scope.mjs';
 import { resLaunchOutputDir } from './launch-paths.mjs';
 import { MODEL_NOT_FOUND } from './model-availability.mjs';
-import { maskSuccessorMessage, successorPreamble } from './worker-handoff.mjs';
 import { validWorkerIdentifier, workerContext } from './worker-events.mjs';
 import { linkTask, readBoard, resolveProject } from './task-board.mjs';
 
@@ -109,7 +108,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
   if (typeof opts.owner === 'string') args = setRouteFlag(args, 'owner', opts.owner);
   let predecessor;
+  let predecessorLaunch;
   if (from.threadId) try { predecessor = workerContext(from.account, from.threadId, true); } catch {}
+  if (from.threadId) try { predecessorLaunch = savedLaunch(from.account, from.threadId); } catch {}
   if (!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') {
     if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
     else if (typeof predecessor?.taskDir === 'string') args = setRouteFlag(args, 'task-dir', predecessor.taskDir);
@@ -139,6 +140,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const [, routeScript, ...routeArgs] = routeCommand;
   const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
   const terminalDenial = usageLimit && reason !== 'cursor-quota-before-work' || modelDenial;
+  const { maskSuccessorMessage, successorPreamble } = await import('./worker-handoff.mjs');
   const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
   const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
@@ -149,7 +151,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
-      cwd: opts.cwd ?? routeFlag(args, 'cwd'),
+      continuationPrompt: message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
   if (selection?.midTurn) {
     state.cancellationEvidenceId = `interrupted-mid-turn:${selection.noticeId}`;
@@ -169,11 +171,6 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     console.log('reroute-skipped: a handoff was already claimed or the source turn changed; reconcile the prior attempt before replacement');
     return REROUTE_EXIT.stopped;
   }
-  const preamble = fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
-    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'),
-    out: opts.out, from, reason, laneSummary }) : null;
-  const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
-  state.recovery.continuationPrompt = handover;
   let route;
   try {
     persist();
@@ -237,6 +234,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
+  const preamble = fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
+    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary,
+    sameProvider: pick.vendor === 'codex' && to.account === from.account,
+    launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
+  const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
   if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} confirmed no-work cancellation after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
   else if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
@@ -270,15 +272,15 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     const workspace = route.plan.task.cwd ?? opts.cwd;
     const review = /^(?:review(?:-high)?|second-opinion)$/.test(route.category);
     const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
-      '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort,
-      `${claudeWorkspacePreamble(workspace, review)}\n\n${handover}`];
+      '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
+    const workspacePrompt = claudeWorkspacePreamble(workspace, review);
     const cwd=taskDir;
-    state.recovery.claudeArgs=claudeArgs;state.recovery.cwd=cwd;persist();
+    state.recovery.claudeArgs=[...claudeArgs, `${workspacePrompt}\n\n${message}`];state.recovery.cwd=cwd;persist();
     const audit=await runNode(path.join(scripts,'launch-audit.mjs'),['--name',opts.name,'--project',metadata.project,
       '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef]);
     if(audit.code!==0){state.status='launch-failed';state.exitCode=audit.code;persist();return audit.code;}
     announcePreamble();
-    const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),claudeArgs,{cwd,onMessage});
+    const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),[...claudeArgs, `${workspacePrompt}\n\n${handover}`],{cwd,onMessage});
     state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();if(launched.code===0)selection.onApplied?.();return launched.code;
   }
   const childArgs = [...pick.workerArgs];
