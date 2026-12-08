@@ -718,7 +718,7 @@ export function platform(profile, target, invoke, cache) {
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
 
-  async function installed(bundle, { fresh = false, allowMissingVersion = false } = {}) {
+  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false } = {}) {
     if (fresh) cache?.drop(bundle);
     if (!ios) {
       const probe = async () => {
@@ -785,7 +785,8 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
-      const output = requireResult(await pmd(['apps', 'list', '--type', 'User'], { retry: true }), 'iOS app inventory');
+      const output = requireResult(await pmd(['apps', 'list', '--type', 'User'],
+        reconcile ? { timeout: 12_000 } : { retry: true }), 'iOS app inventory');
       const apps = JSON.parse(output);
       if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw Error('unknown DVT app inventory shape');
       const app = apps[bundle];
@@ -829,6 +830,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         if (!Number.isInteger(row.processIdentifier) || row.processIdentifier < 1) throw Error('unverified CoreDevice PID');
         return row.processIdentifier;
       });
+  }
+
+  async function hasUniqueIOSDisplayName(bundle, name) {
+    if (!ios || legacy) return false;
+    const { apps } = await coreInfo('apps', ['--include-all-apps']);
+    if (!Array.isArray(apps) || !apps.every(row => typeof row?.bundleIdentifier === 'string' && row.bundleIdentifier.trim()
+        && typeof row.name === 'string' && row.name.trim())) return false;
+    const matches = apps.filter(row => row.name.normalize().trim() === name.normalize().trim());
+    return matches.length === 1 && matches[0].bundleIdentifier === bundle && matches[0].name === name
+      && apps.filter(row => row.bundleIdentifier === bundle).length === 1;
   }
 
   async function iosUrlSchemes(bundle) {
@@ -893,7 +904,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
   }
 
   return {
-    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, iosUrlSchemes, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
       let attempts = 0, observed, previousActivity, lastCompleteFocus;

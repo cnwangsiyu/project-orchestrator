@@ -1,6 +1,9 @@
-"""Narrow, USB-bound adapter for an already owned iPhone 11 WDA session."""
+"""Narrow, USB-bound adapter for an already owned, calibrated WDA session."""
+from contextlib import contextmanager
+import hashlib
 import http.client
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -12,29 +15,69 @@ class ReadbackError(Exception):
     pass
 
 
-class Settings:
-    def __init__(self, port, session, width, height):
+class WdaUnavailable(ReadbackError):
+    pass
+
+
+class TapRefused(ReadbackError):
+    def __init__(self, status, **details):
+        self.result = dict(status=status, **details)
+
+
+no_alert = object()
+
+
+class BoundWda:
+    strict_session = False
+
+    def __init__(self, proxy, port, session, width, height):
+        self.proxy = proxy
         self.port = port
+        self.session_id = session
         self.session = '/session/' + session
         self.width = width
         self.height = height
 
-    def call(self, route, data=None, system=False):
+    def call(self, route, data=None, *, no_alert_ok=False):
+        return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
+
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
         try:
-            conn.request('GET' if data is None else 'POST', ('' if system else self.session) + route,
+            conn.connect()
+            if self.proxy.poll() is not None:
+                raise ReadbackError('owned USB WDA forward exited')
+            conn.request('GET' if data is None else 'POST', route,
                          json.dumps(data) if data is not None else None, {'Content-Type': 'application/json'})
             response = conn.getresponse()
             raw = response.read(4 * 1024 * 1024 + 1)
-            if response.status != 200 or len(raw) > 4 * 1024 * 1024:
+            if len(raw) > 4 * 1024 * 1024:
                 raise ReadbackError('WDA response unavailable')
-            value = json.loads(raw)['value']
-            if isinstance(value, dict) and value.get('error'):
+            payload = json.loads(raw)
+            if bound and payload.get('sessionId') != self.session_id:
+                raise ReadbackError('WDA session changed')
+            value = payload['value']
+            error = value.get('error') if isinstance(value, dict) else None
+            if no_alert_ok and response.status == 404 and error == 'no such alert':
+                return no_alert
+            if response.status != 200 or error:
                 raise ReadbackError('WDA rejected action')
             return value
         finally:
             conn.close()
 
+    def verify_runner(self, bundle):
+        try:
+            build = self.request('/status')['build']
+            identifiers = [build[field] for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
+                           if field in build] if isinstance(build, dict) else []
+        except (ReadbackError, ValueError, KeyError, TypeError):
+            raise WdaUnavailable('WDA runner identity unavailable') from None
+        if not identifiers or any(identifier != bundle for identifier in identifiers):
+            raise WdaUnavailable('WDA status does not match the registered runner bundle')
+
+
+class Settings(BoundWda):
     def source(self):
         nodes = [e.attrib for e in ET.fromstring(self.call('/source')).iter()]
         if any(n.get('type') == 'XCUIElementTypeAlert' and n.get('visible') == 'true' for n in nodes):
@@ -145,26 +188,64 @@ def setting(rows, name):
     return unique([row for row in rows if row.get('name') == 'com.apple.settings.' + name])
 
 
-def run(target, session, desired, width, height):
+def owns_listener(proxy, port):
+    # Inspect every listener on this port, not only sockets attributed to iproxy.
+    try:
+        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', f'-iTCP:{port}', '-sTCP:LISTEN', '-t', '+w'],
+                                capture_output=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        raise WdaUnavailable('WDA USB listener ownership unavailable') from None
+    rows = result.stdout.splitlines()
+    if result.returncode == 1 and not rows and not result.stderr:
+        return False
+    if result.returncode != 0 or result.stderr or not rows:
+        raise WdaUnavailable('WDA USB listener ownership unavailable')
+    if set(rows) != {str(proxy.pid).encode('ascii')}:
+        raise WdaUnavailable('WDA USB listener is not the owned iproxy process')
+    return proxy.poll() is None
+
+
+@contextmanager
+def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None):
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
     proxy = subprocess.Popen(['iproxy', '-u', target, '-l', '-s', '127.0.0.1', f'{port}:8100'],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        client = Settings(port, session, width, height)
+        client = client_type(proxy, port, session, width, height)
+        bound = False
         for _ in range(12):
             if proxy.poll() is not None:
                 raise ReadbackError('owned USB WDA forward failed')
+            if not bound:
+                bound = owns_listener(proxy, port)
+                if not bound:
+                    time.sleep(0.2)
+                    continue
             try:
-                match = client.call('/window/size')
+                if runner is not None:
+                    client.verify_runner(runner)
+                match = client.call('/window/size' if calibrate else '/appium/settings')
                 break
             except (OSError, http.client.HTTPException):
                 time.sleep(0.2)
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
-        if (match.get('width'), match.get('height')) != (width, height) or proxy.poll() is not None:
+        if (calibrate and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
             raise ReadbackError('WDA display differs from calibrated profile')
+        yield client
+    finally:
+        proxy.terminate()
+        try:
+            proxy.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proxy.kill()
+            proxy.wait()
+
+
+def run(target, session, desired, width, height):
+    with usb_wda(Settings, target, session, width, height) as client:
         before = client.read_radios()
         final = dict(before)
         changed = []
@@ -188,17 +269,220 @@ def run(target, session, desired, width, height):
         except (ReadbackError, OSError, ValueError, KeyError):
             final['volume'] = None
         print(json.dumps(dict(fields=final, before=before, changed=changed, issue=issue)))
-    finally:
-        proxy.terminate()
+
+
+def literal(value):
+    """Quote arbitrary text as an XPath string literal, not a selector."""
+    if "'" not in value:
+        return "'" + value + "'"
+    return 'concat(' + ', "\'", '.join("'" + part + "'" for part in value.split("'")) + ')'
+
+
+def element_id(row):
+    if not isinstance(row, dict):
+        raise ReadbackError('invalid WDA element')
+    ids = [row[field] for field in ('element-6066-11e4-a52e-4f735466cecf', 'ELEMENT') if field in row]
+    if not ids or not all(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,120}', value)
+                          and value == ids[0] for value in ids):
+        raise ReadbackError('invalid WDA element handle')
+    return ids[0]
+
+
+def alert_summary(lines, app):
+    title, *body = lines or ['']
+    kind, _ = classify_alert(title, (), app, False, False, body)
+    return dict(alertKind=kind, alertTitle=title[:256] if kind in titles else '[MASKED]')
+
+
+class TestTap(BoundWda):
+    strict_session = True
+
+    def binding(self, bundle):
+        conf = self.call('/appium/settings')
+        if (conf.get('defaultActiveApplication') != bundle
+                or conf.get('autoClickAlertSelector') != ''
+                or conf.get('defaultAlertAction') != ''):
+            raise TapRefused('IOS_TAP_UNAVAILABLE')
+
+    def guard(self, bundle, pid, name):
+        self.binding(bundle)
+        on_screen = self.call('/wda/apps/list')
+        locked = self.call('/wda/locked')
+        alert = self.call('/alert/text', no_alert_ok=True)
+        if alert is not no_alert:
+            raise TapRefused('ALERT_PRESENT', **alert_summary(alert.splitlines() if isinstance(alert, str) else [], name))
+        if (not isinstance(on_screen, list) or len(on_screen) != 1
+                or on_screen[0].get('bundleId') != bundle or on_screen[0].get('pid') != pid
+                or locked is not False):
+            raise TapRefused('FOREGROUND_MISMATCH')
+
+    def sample(self, kind, value):
+        apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
+        if not isinstance(apps, list) or len(apps) != 1:
+            raise TapRefused('UI_TARGET_UNRESOLVED')
+        root = element_id(apps[0])
+        attr = 'name' if kind == 'id' else 'label'
+        expr = ".//*[@{} = {} and @visible = 'true' and @enabled = 'true' and not(self::XCUIElementTypeApplication)]"
+        matches = self.call('/element/' + root + '/elements', {'using': 'xpath', 'value': expr.format(attr, literal(value))})
+        if not isinstance(matches, list) or len(matches) != 1:
+            raise TapRefused('UI_TARGET_UNRESOLVED')
+        handle = element_id(matches[0])
+        route = '/element/' + handle
+        if (self.call(route + '/attribute/' + attr) != value
+                # WDA exposes the label as the name when the identifier is absent.
+                or kind == 'id' and self.call(route + '/attribute/label') == value
+                or self.call(route + '/attribute/hittable') is not True):
+            raise TapRefused('UI_TARGET_UNRESOLVED')
+        rect = self.call(route + '/rect')
+        x, y, w, h = (rect[name] for name in ('x', 'y', 'width', 'height'))
+        if not (w > 0 and h > 0 and 0 <= x < x + w <= self.width and 0 <= y < y + h <= self.height):
+            raise TapRefused('UI_TARGET_UNRESOLVED')
+        return root, handle, rect
+
+
+wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def run_tap(target, session, request, width, height):
+    if request.get('checkBinding') is True:
         try:
-            proxy.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proxy.kill()
-            proxy.wait()
+            with usb_wda(TestTap, target, session, width, height, calibrate=False, runner=request['runnerBundle']) as client:
+                client.binding(request['bundle'])
+                return dict(status='PASS')
+        except WdaUnavailable as exc:
+            return dict(status='WDA_UNAVAILABLE', reason=str(exc))
+        except (TapRefused,) + wda_errors:
+            return dict(status='IOS_TAP_UNAVAILABLE')
+    bundle, pid, name, kind, value = (request[field] for field in ('bundle', 'pid', 'name', 'kind', 'value'))
+    status = 'IOS_TAP_UNAVAILABLE'
+    tapped = False
+    try:
+        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle']) as client:
+            client.guard(bundle, pid, name)
+            if request.get('readOnly') is True:
+                return dict(status='PASS')
+            first = client.sample(kind, value)
+            time.sleep(0.3)
+            client.guard(bundle, pid, name)
+            second = client.sample(kind, value)
+            if first != second:
+                raise TapRefused('UI_TARGET_CHANGED')
+            client.guard(bundle, pid, name)
+            status = 'TAP_UNVERIFIED'
+            client.call('/element/' + second[1] + '/click', {})
+            tapped = True
+            client.guard(bundle, pid, name)
+        return dict(status='PASS')
+    except TapRefused as exc:
+        return dict(exc.result, tapped=tapped)
+    except WdaUnavailable as exc:
+        return dict(status='WDA_UNAVAILABLE', reason=str(exc), tapped=tapped)
+    except wda_errors:
+        return dict(status=status, tapped=tapped)
+
+
+class SystemAlert(TestTap):
+    def sample_alert(self, req):
+        self.binding(req['bundle'])
+        alert = self.call('/alert/text', no_alert_ok=True)
+        if alert is no_alert:
+            return None
+        lines = alert.splitlines() if isinstance(alert, str) else []
+        try:
+            return self.verified_alert(req, lines)
+        except TapRefused:
+            raise
+        except wda_errors + (ET.ParseError,):
+            raise TapRefused('ALERT_PRESENT', **alert_summary(lines, req['name'])) from None
+
+    def verified_alert(self, req, lines):
+        bundle, pid, name = req['bundle'], req['pid'], req['name']
+        summary = alert_summary(lines, name)
+        def refuse(kind='unverified-owner', **details):
+            raise TapRefused('ALERT_PRESENT', alertKind=kind, alertTitle=summary['alertTitle'], **details)
+
+        apps = self.call('/wda/apps/list')
+        springboard = 'com.apple.springboard'
+        if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
+            refuse()
+        if not any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps):
+            refuse(summary['alertKind'], reason='approved app not frontmost')
+        if (len(apps) != 2
+                or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
+                or self.call('/wda/locked') is not False):
+            refuse()
+        # Use the session's actual source, not an app-local dialog or a title
+        # inferred from the global alert endpoint alone.
+        root = ET.fromstring(self.call('/source'))
+        root_apps = [node for node in root.iter('XCUIElementTypeApplication')]
+        if len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard):
+            refuse()
+        alerts = [node for node in root_apps[0].iter('XCUIElementTypeAlert') if node.get('visible') == 'true']
+        if len(alerts) != 1:
+            refuse()
+        visible = [node for node in alerts[0].iter() if node.get('visible') == 'true']
+        labels = [node.get('label') for node in visible if node.tag == 'XCUIElementTypeButton']
+        button_children = {child for node in visible if node.tag == 'XCUIElementTypeButton' for child in node.iter()}
+        text = [line for node in visible if node.tag == 'XCUIElementTypeStaticText' and node not in button_children
+                for line in (node.get('label') or node.get('value') or '').splitlines()]
+        if not lines or not lines[0] or text != lines or text.count(lines[0]) != 1:
+            refuse(summary['alertKind'])
+        title, *body = lines
+        kind, button = classify_alert(title, labels, name, req['grant'], req['dismiss'], body)
+        if not button or any(node.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+                                         'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for node in alerts[0].iter()):
+            refuse(kind)
+        if kind == 'open-in' and req.get('openInTargetVerified') is not True:
+            refuse(kind, reason='open-in destination not verified by installed-app inventory')
+        app_name = literal(root_apps[0].get('name'))
+        expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
+                f'//XCUIElementTypeAlert[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
+                f'//XCUIElementTypeButton[@label={literal(button)} and @visible="true" and @enabled="true"]')
+        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
+        if not isinstance(matches, list) or len(matches) != 1:
+            refuse(kind)
+        handle = element_id(matches[0])
+        if self.call('/element/' + handle + '/attribute/hittable') is not True:
+            refuse(kind)
+        proof = hashlib.sha256(json.dumps([apps, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
+        return dict(proof=proof, handle=handle, kind=kind, button=button, alertTitle=title[:256])
+
+
+def run_alert(target, session, request, width, height):
+    status = 'IOS_TAP_UNAVAILABLE'
+    try:
+        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle']) as client:
+            first = client.sample_alert(request)
+            if first is None:
+                return dict(status='CLEAR')
+            time.sleep(0.3)
+            second = client.sample_alert(request)
+            if first != second or request.get('proof', first['proof']) != first['proof']:
+                raise TapRefused('ALERT_PRESENT', alertKind=first['kind'], alertTitle=first['alertTitle'])
+            receipt = {name: first[name] for name in ('proof', 'kind', 'button')}
+            if not request.get('proof'):
+                if request.get('screenshot'):
+                    receipt['png'] = client.call('/screenshot')
+                return dict(status='READY', alertTitle=first['alertTitle'], **receipt)
+            status = 'ALERT_UNVERIFIED'
+            client.call('/element/' + first['handle'] + '/click', {})
+            return dict(status='HANDLED', **receipt)
+    except TapRefused as exc:
+        return exc.result
+    except WdaUnavailable as exc:
+        return dict(status='WDA_UNAVAILABLE', reason=str(exc))
+    except wda_errors + (ET.ParseError,):
+        return dict(status=status)
 
 
 if __name__ == '__main__':
     try:
-        run(sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
+        args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+        if sys.argv[6:] == ['tap']:
+            print(json.dumps(run_tap(*args)))
+        elif sys.argv[6:] == ['alert']:
+            print(json.dumps(run_alert(*args)))
+        else:
+            run(*args)
     except (ReadbackError, OSError, ValueError, KeyError):
         sys.exit('bound WDA readback unavailable')

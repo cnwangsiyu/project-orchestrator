@@ -54,12 +54,14 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   newLease();
   update({ iosPID: 200 }); // System relaunch; no kit launch in this lease.
   const testApp = [...named('TikTok'), ...approval(borrowerCard)];
+  const beforeCrossLease = calls().length;
   blocked('PROTECTED_APP', 'launch', id, ...testApp);
   blocked('PROTECTED_APP', 'wake', id, ...testApp, '--out', path.join(dir, 'wake.png'));
   blocked('PROTECTED_APP', 'open-url', id, ...testApp, '--url', readOnlyUrl);
   blocked('PROTECTED_APP', 'logs', id, ...testApp, '--seconds', '1', '--out', path.join(dir, 'syslog.txt'));
-  pass('screenshot', id, ...named('TikTok'), ...approval(borrowerCard), '--out', path.join(dir, 'new-lease.png'));
-  assert.equal(pass('terminate', id, ...named('TikTok'), ...approval(borrowerCard)).stopped, true);
+  assert.ok(!calls().slice(beforeCrossLease).some(row => row.tool === 'xcrun' && row.args.includes('launch')));
+  pass('screenshot', id, ...testApp, '--out', path.join(dir, 'new-lease.png'));
+  assert.equal(pass('terminate', id, ...testApp).stopped, true);
   for (const [change, restore, kind] of [
     [{ coreAppURL: 'file:///different/Fixture.app/' }, { coreAppURL: null }, 'PROTECTED_APP'],
     [{ coreVersion: '0.1.0/324' }, { coreVersion: '0.1.0/323' }, 'APP_GUARD_REFUSED'],

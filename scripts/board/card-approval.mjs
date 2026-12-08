@@ -5,6 +5,8 @@ const scopeChange = 'scope change needs a new user card or the rules owner';
 const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const shaPattern = /^[a-f0-9]{64}$/;
+const alertKinds = new Set(['microphone', 'camera', 'photos', 'photos-full-access', 'local-network', 'notifications',
+  'bluetooth', 'motion', 'speech-recognition', 'contacts', 'calendar', 'tracking', 'open-in', 'paste']);
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const matches = pattern => value => typeof value === 'string' && pattern.test(value);
 const list = value => Array.isArray(value) ? value : [value];
@@ -26,6 +28,9 @@ function scopeFields(row) {
     ['uiTargets', ['deviceTestUiTargets'], value => Array.isArray(value) && value.every(parseUiSelector)],
     ['textValues', ['deviceTestText'], value => Array.isArray(value) && value.every(item => textLine(item) && [...item].length <= 64)],
     ['textField', ['deviceTestTextField'], value => parseUiSelector(value)?.[0] === 'id'],
+    ['alerts', ['deviceTestAlerts'], value => typeof value === 'boolean' || Array.isArray(value)
+      && value.length && value.every(kind => alertKinds.has(kind))
+      && (!value.includes('photos-full-access') || value.includes('photos'))],
     ['submit', ['deviceTestSubmit'], value => typeof value === 'boolean'],
     ['doraRenew', ['deviceTestDoraRenew'], value => typeof value === 'boolean'],
     ['screenRecord', ['deviceTestScreenRecord'], value => typeof value === 'boolean'],
@@ -38,7 +43,7 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = ['bundle', 'transport', 'textField', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
+    scope[field] = ['bundle', 'transport', 'textField', 'alerts', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
   }
   return scope;
 }
@@ -80,7 +85,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
     requiresInstalledSha,
     evaluate(request = {}) {
       const matchesTransport = scope => scope.transport === request.transport;
-      const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore } = request;
+      const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore, requireTestPin } = request;
       const matchesUrl = scope => url === undefined || scope.urls?.includes(url);
       const matchesKey = scope => key === undefined || scope.keys?.includes(key);
       const matchesSelector = scope => selector === undefined || scope.uiTargets?.includes(selector);
@@ -92,7 +97,8 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
       const matchesText = scope => text === undefined || scope.textValues?.includes(text);
       const hasSha = (shas, sha) => shaPattern.test(sha ?? '') && shas?.includes(sha);
       const matchesShas = (scope, pinned) =>
-        (!Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, testSha256))
+        (!requireTestPin || scope.testShas?.length > 0)
+        && (!Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, testSha256))
         && (!Object.hasOwn(request, 'restoreSha256') || hasSha(scope.restoreShas, restoreSha256))
         && (!Object.hasOwn(request, 'installedSha256') || !pinned || hasSha(scope.testShas, installedSha256)
           || allowInstalledRestore && hasSha(scope.restoreShas, installedSha256));
@@ -120,6 +126,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
       if (!withField.length) return { error: 'text requires a field selector explicitly listed on the approval card' };
       if (!permitted.length) return { error: 'submit must be explicitly enabled on the approval card' };
       if (!recording.length) return { error: 'screenrecord requires deviceTestScreenRecord:true, an artifact SHA pin and seconds within the card cap (hard maximum 180)' };
+      if (requireTestPin && !recording.some(scope => scope.testShas?.length)) {
+        return { error: 'iOS tap and alert handling require a test artifact SHA-256 pin in the same card scope' };
+      }
       return { error: 'artifact SHA-256 is not approved or could not be verified for this device and package' };
     },
     refusal(request) { return this.evaluate(request).error ?? null; },

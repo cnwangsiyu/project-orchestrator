@@ -20,6 +20,7 @@ export function withDeviceFixture(run) {
   const env = { HOME: dir, PATH: [bin, runtime, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
+    FIXTURE_WDA_HELPER: fileURLToPath(new URL('./device-kit-wda.cjs', import.meta.url)),
     FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
@@ -136,6 +137,12 @@ else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '1
 else if (tool === 'iproxy') {
   const http = require('node:http');
   const port = Number(args.at(-1).split(':')[0]);
+  if (s.wdaTap) {
+    if (args.slice(0, -1).join(' ') !== '-u FAKEIOS11 -l -s 127.0.0.1' || !args.at(-1).endsWith(':8100')) {
+      error('incorrect WDA USB binding');
+    }
+    return require(process.env.FIXTURE_WDA_HELPER)({ port, bundle, s });
+  }
   let page = 'root';
   const node = (type, name, x, y, width, height, value, label) =>
     '<x type="' + type + '" name="' + name + '" x="' + x + '" y="' + y + '" width="' + width +
@@ -184,7 +191,9 @@ else if (tool === 'iproxy') {
   const extract = args.find((arg) => arg.startsWith('--extract-certificates='));
   if (extract) fs.writeFileSync(extract.slice('--extract-certificates='.length) + '0', 'fake-cert');
   if (args.includes('--entitlements')) {
-    const data = fs.readFileSync(path.join(args.at(-1), 'Info.plist'), 'utf8');
+    const target = args.at(-1);
+    const data = fs.statSync(target).isDirectory() ? fs.readFileSync(path.join(target, 'Info.plist'), 'utf8')
+      : '<?xml version="1.0"?><plist version="1.0"><dict></dict></plist>';
     const team = s.candidateTeam ?? 'ABCDEFGHIJ';
     out(data.replace(/<dict>[\s\S]*<\/dict>/,
       '<dict>' + (s.candidateDeveloperSigned ? '<key>get-task-allow</key><true/>' : '') + '<key>application-identifier</key><string>' + (s.candidatePrefix ?? 'ABCDEFGHIJ') + '.' + bundle +
@@ -213,10 +222,27 @@ else if (tool === 'xcrun') {
       json({ result: { passcodeRequired: false, unlockedSinceBoot: true } });
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
+      const full = args.includes('--include-all-apps');
+      if (full && s.coreAllAppsError) error('CoreDevice full app inventory unavailable');
+      const extra = full ? s.coreAllApps ?? [] : [];
+      if (full && s.coreAllAppsAfterRead) {
+        s.coreAllApps = s.coreAllAppsAfterRead;
+        delete s.coreAllAppsAfterRead;
+        save();
+      }
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
-      json({ result: { apps: [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] } });
+      json({ result: { apps: [
+        ...(!s.coreMissing ? [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] : []),
+        ...(s.wdaTap ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
+          url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' }] : []),
+        ...extra,
+      ] } });
     } else if (args[3] === 'processes') {
-      json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
+      json({ result: { runningProcesses: [
+        ...(s.iosPID ? [{ processIdentifier: s.iosPID, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
+        ...(s.wdaTap && s.wdaRunnerPid ? [{ processIdentifier: s.wdaRunnerPid,
+          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
+      ] } });
     } else if (args[3] === 'terminate') {
       s.iosPID = 0;
       save();
@@ -241,6 +267,8 @@ else if (tool === 'xcrun') {
   }
 } else if (tool === 'pymobiledevice3') {
   if (args[1] === 'list') {
+    if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
+    if (s.legacyInventoryAfterTimeout === 'absent') { json({}); process.exit(0); }
     const [short, build] = s.legacyVersion.split('/');
     json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } });
@@ -252,7 +280,26 @@ else if (tool === 'xcrun') {
       'get-task-allow': s.iosDeveloperSigned,
     } } });
   else if (args[1] === 'install') {
-    s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed');
+    const finish = () => { s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed'); };
+    if (!s.legacyInstallFlow) finish();
+    else {
+      const events = s.legacyInstallFlow;
+      let index = 0;
+      const next = () => {
+        if (index === events.length) {
+          if (s.legacyInstallHangs) {
+            if (s.legacyTimeoutVersion) s.legacyVersion = s.legacyTimeoutVersion;
+            s.legacyInventoryAfterTimeout = s.legacyTimeoutInventory;
+            save();
+            setInterval(() => {}, 1000);
+          } else finish();
+          return;
+        }
+        const [wait, message] = events[index++];
+        setTimeout(() => { process.stderr.write(message); next(); }, wait);
+      };
+      next();
+    }
   } else if (args[2] === 'launch') {
     s.legacyPID = 120; save(); console.error('legacy stderr receipt');
   } else if (args[2] === 'process-id-for-bundle-id') out(s.legacyPID);
