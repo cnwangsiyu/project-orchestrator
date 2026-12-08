@@ -1,13 +1,23 @@
 import { projectDataRoot, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { rulesShared } from './global-rules.mjs';
+import { settings as toolGuardSettings } from './tool-guard-state.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { canonicalPath } from './launch-paths.mjs';
 
-export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1' });
+const shimDir = fileURLToPath(new URL('../hooks/shims', import.meta.url));
+export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1',
+  PATH: [shimDir, ...(process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter).filter(entry => entry !== shimDir)].join(path.delimiter) });
+// macOS path_helper moves /usr/bin before the shims in login shells. Preserve
+// the launcher's initialized PATH for worker tools, not for interactive users.
+export function workerShellConfig() {
+  try { return process.platform === 'darwin' && toolGuardSettings().H3 ? { allow_login_shell: false } : {}; }
+  catch { return {}; }
+}
 const resStateRoot = () => canonicalPath(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
 export const containsPath = (root, file) => file === root || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 

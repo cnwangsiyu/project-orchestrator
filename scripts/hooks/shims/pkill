@@ -1,0 +1,14 @@
+#!/bin/sh
+# Both names use the same dispatcher. On allow (including an internal error),
+# continue the original PATH search, excluding this wrapper.
+name=${0##*/}
+node "${0%/*}/../tool-guard.mjs" --shim "$name"
+[ "$?" != 126 ] || exit 126
+oldifs=$IFS; IFS=:; set -f
+for dir in $PATH; do
+  candidate=${dir:-.}/$name
+  if [ -x "$candidate" ] && [ ! "$candidate" -ef "$0" ]; then
+    IFS=$oldifs; exec "$candidate" "$@"
+  fi
+done
+exit 127

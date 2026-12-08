@@ -88,7 +88,7 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, workerShellConfig, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
@@ -899,7 +899,7 @@ if (opts['needs-res']) {
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
 const contextWindow = traeContextWindow(PROF?.kind, opts.model, opts.context);
 const workerConfig = (config, env) => ({
-  ...config,
+  ...config, ...workerShellConfig(),
   ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
   shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },

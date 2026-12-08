@@ -332,7 +332,7 @@ export function presentRoute(plan, view, context) {
         ...(window === undefined ? [] : ['-c', `model_context_window=${window}`]),
         ...(task.flags.network&&task.sandbox==='workspace-write'?['-c',`sandbox_workspace_write.network_access=${task.flags.network==='on'}`]:[]),
           '-c', `shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE=${JSON.stringify(sharedCliEnv.BYTEDCLI_NO_AUTO_UPGRADE)}`,
-        ])+' -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
+        ])+' -c "$ORCHESTRATOR_WORKER_PATH_CONFIG" ${ORCHESTRATOR_WORKER_LOGIN_CONFIG:+-c "$ORCHESTRATOR_WORKER_LOGIN_CONFIG"} -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
       out.launcher=a.kind==='trae'?'traecli-exec':'codex-exec';
       out.command=providerPath+' '+command(['/bin/sh',`${root}/scripts/run-tracked.sh`,'--name',name,'--account',an,'--model',c.modelId,'--effort',c.effort,'--cwd',cwd,
         '--project',task.project,'--task',f.task??name,'--task-dir',taskDir,'--route-id',plan.routeId,'--role',s.role,

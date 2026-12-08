@@ -3,7 +3,7 @@ import { nodeCliEnv } from './lib/node-cli-env.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { sharedCliEnv } from './lib/worker-launch.mjs';
+import { sharedCliEnv, workerShellConfig } from './lib/worker-launch.mjs';
 import { spawn } from 'node:child_process';
 import { lifecycle, signalExit, resolveOwner, setEventObserver } from './lib/worker-events.mjs';
 import { redactWorkerTurn, hubThreadIdle } from './lib/worker-redaction.mjs';
@@ -186,7 +186,9 @@ try {
   if (opts['inject-rules'] === 'on') {
     const digest = loadDigest();
     rulesVersion = digest.version;
-    env = { ...env, ORCHESTRATOR_WORKER_RULES_CONFIG: `developer_instructions=${JSON.stringify(workerInstructions(digest))}` };
+    env = { ...env, ORCHESTRATOR_WORKER_PATH_CONFIG: `shell_environment_policy.set.PATH=${JSON.stringify(sharedCliEnv.PATH)}`,
+      ORCHESTRATOR_WORKER_LOGIN_CONFIG: workerShellConfig().allow_login_shell === false ? 'allow_login_shell=false' : '',
+      ORCHESTRATOR_WORKER_RULES_CONFIG: `developer_instructions=${JSON.stringify(workerInstructions(digest))}` };
   }
   // A fast child can report readiness before the parent reads its PID identity.
   const active = ensureTracker(rulesVersion ? { rulesVersion } : {});

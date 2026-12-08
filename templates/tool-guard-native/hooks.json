@@ -1,0 +1,5 @@
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "/Users/bytedance/.nvm/versions/node/v22.17.0/bin/node \"$HOME/.agents/skills/project-orchestrator/scripts/hooks/tool-guard.mjs\" --native", "timeout": 2 }] }]
+  }
+}
