@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeUrlScheme } from './device-url.mjs';
+import { matchesInstallProof } from './device-install-proof.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
@@ -77,9 +78,30 @@ if (action === 'check') {
   const old = record(readState(), deviceId(device), bundle(id));
   const loan = old?.replacement;
   const current = loan?.phase === 'pending' ? loan : old;
-  if (!loan || current.project !== leaseProject || current.task !== leaseTask) {
+  if (!loan || !(current.project === leaseProject && current.task === leaseTask
+    || old.reclaim?.project === leaseProject && old.reclaim.task === leaseTask && loan.owner === leaseProject)) {
     fail('replacement does not belong to the lease project/task');
   }
+} else if (action === 'bind-install-proof' || action === 'prepare-reclaim') {
+  const [deviceValue, idValue, expectedValue, detailValue] = args;
+  if (args.length !== 4) fail('device-app proof/reclaim arguments invalid');
+  const device = deviceId(deviceValue), id = bundle(idValue);
+  const expected = JSON.parse(expectedValue), detail = JSON.parse(detailValue);
+  withLock(() => {
+    const state = readState(), old = record(state, device, id);
+    if (!old || JSON.stringify(old) !== JSON.stringify(expected)) fail('device-app registry changed before proof/reclaim binding');
+    if (action === 'bind-install-proof') {
+      if (detail.project !== old.project || detail.task !== old.task || detail.identity?.bundle !== id
+        || detail.identity.name !== old.name || detail.identity.version !== old.version
+        || !matchesInstallProof(detail, detail.identity)) fail('invalid install proof');
+      old.installProof = detail;
+    } else {
+      if (old.replacement?.phase !== 'active' || old.replacement.owner !== detail.project
+        || old.project !== detail.borrower || old.task !== detail.borrowerTask || old.reclaim) fail('invalid owner reclaim');
+      old.reclaim = detail;
+    }
+    writeState(state);
+  });
 } else if (action === 'prepare-self') {
   const [deviceValue, idValue, expectedValue, loanValue] = args;
   if (args.length !== 4) fail('device-app preparation arguments invalid');
@@ -143,16 +165,22 @@ if (action === 'check') {
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason };
     } else if (finishValue) {
-      const { expected, previousName } = JSON.parse(finishValue);
+      const { expected, previousName, reclaiming, approvedCard, sha256, original } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(expected)) {
         fail('replacement registry changed before readback could be committed');
       }
       const loan = old.replacement;
-      if (loan.phase === 'pending' && loan.project === caller && loan.task === task
+      if (reclaiming) {
+        if (loan.phase !== 'active' || loan.owner !== caller || old.reclaim?.project !== caller || old.reclaim.task !== task
+          || old.reclaim.name !== name || old.reclaim.version !== version || old.reclaim.sha256 !== sha256
+          || old.reclaim.approvedCard !== approvedCard) fail('owner reclaim readback does not match preparation');
+      } else if (loan.phase === 'pending' && loan.project === caller && loan.task === task
         && loan.name === name && loan.version === version) {
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason,
-          ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }) };
+          ...(original && { original: loan.original ?? original }), ...(sha256 && { sha256 }),
+          ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }),
+          ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }) };
       } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name
         && (!loan.approvedCard || loan.original.version === version))) {
         fail('replacement readback does not match the recorded transfer');
@@ -164,6 +192,8 @@ if (action === 'check') {
     state.devices[device] ??= {};
     state.devices[device][id] = prepareHash ? { ...old, replacement }
       : { project: caller, name, version, task, at: Math.floor(Date.now() / 1000),
+        ...(!finishValue && !transfer && old?.project === caller && old.task === task && old.name === name
+          && old.version === version && old.installProof && { installProof: old.installProof }),
         ...(urlSchemes.length && { urlSchemes }),
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };

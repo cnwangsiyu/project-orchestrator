@@ -1015,6 +1015,7 @@ res note <id> --by <session> --note "<pitfall and workaround>"
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
 res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>] | --prepare-replacement <sha256> --approved-card <card>]
+res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> --approved-card <card> --reason <release reason> (--release-approved-by <borrower> | --loan-window-ended-at <past ISO time>)
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
 Devices show their live link (usbmux / devicectl / adb). take refuses a device that is not connected
@@ -4985,7 +4986,7 @@ cmd_note() {
 
 cmd_device_app() {
   local action="${1:-}"; shift || true
-  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card=
+  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= ended=
   local -a schemes=()
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
@@ -5002,6 +5003,9 @@ cmd_device_app() {
       --transfer-approved-by) transfer="$2" ;;
       --reason) reason="$2" ;;
       --prepare-replacement) prepare="$2" ;;
+      --prepare-reclaim) reclaim="$2" ;;
+      --release-approved-by) release="$2" ;;
+      --loan-window-ended-at) ended="$2" ;;
       --finish-replacement) finish="$2" ;;
       --approved-card) [ -n "$2" ] || die 'device-app claim needs a card ID'; card="$2" ;;
       --url-scheme) [ "$action" = claim ] || die '--url-scheme requires device-app claim'; schemes+=("$2") ;;
@@ -5009,6 +5013,10 @@ cmd_device_app() {
     esac
     shift 2
   done
+  if [ -n "$reclaim$release$ended" ]; then
+    [ "$action" = claim ] && [ -n "$reclaim" ] && [ -n "$card" ] && [ -n "$reason" ] && [ -z "$transfer$prepare$finish" ] && [ ${#schemes[@]} -eq 0 ] ||
+      die 'owner reclaim needs claim, --prepare-reclaim, --approved-card, --reason and release/window evidence'
+  fi
   registry_record "$device_id" || die "unknown resource '$device_id'"
   [ "$REG_KIND" = device ] || die "'$device_id' is not a shared device"
   local helper
@@ -5029,6 +5037,14 @@ cmd_device_app() {
       [ -z "$expect_name" ] || die 'device-app claim does not accept --expect-name'
       [ -d "$LOCKS/$device_id.d" ] || die "device-app claim requires holding '$device_id'"
       [ "$(field "$device_id" by)" = "$holder" ] || die "device-app claim requires '$holder' to hold '$device_id'"
+      if [ -n "$reclaim" ]; then
+        local -a reclaim_evidence=()
+        [ -z "$release" ] || reclaim_evidence+=(--release-approved-by "$release")
+        [ -z "$ended" ] || reclaim_evidence+=(--loan-window-ended-at "$ended")
+        exec node "$(dirname "$helper")/../device.mjs" prepare-reclaim "$device_id" \
+          --by "$holder" --project "$app_project" --task "$app_task" --bundle "$bundle_id" \
+          --name "$app_name" --version "$app_version" --sha256 "$reclaim" --approved-card "$card" --reason "$reason" "${reclaim_evidence[@]}"
+      fi
       if [ ${#schemes[@]} -gt 0 ]; then
         [ -z "$card$transfer$reason$prepare$finish" ] || die '--url-scheme requires an ordinary claim'
         observe_resource device-lease "$device_id" "$holder" >/dev/null || die '--url-scheme requires an active local device lease'

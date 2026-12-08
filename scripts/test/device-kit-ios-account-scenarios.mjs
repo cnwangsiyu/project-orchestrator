@@ -77,7 +77,8 @@ withDeviceFixture(({
   fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
   const plistPin = plist => sha256(JSON.stringify([['Info.plist', 'file', sha256(plist)]]));
   const iosPin = plistPin(accountPlist);
-  const originalPlist = accountPlist.replace(accountName, 'VideoAgent');
+  const originalPlist = accountPlist.replace(accountName, 'VideoAgent')
+    .replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
   const iosInstallCard = 'C-fixture-ios-install';
   addCard(iosInstallCard, { ...iosScope, restoreArtifactSha256: plistPin(originalPlist) }, { testArtifactSha256: iosPin });
   const iosInstallApproved = [...account, ...approval(iosInstallCard)];

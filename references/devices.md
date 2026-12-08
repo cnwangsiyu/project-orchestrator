@@ -78,7 +78,7 @@ Under worker rule .24, use the signed-in app only as the approved target and fol
 
 For a transfer across projects, while the recipient holds the device lease, record the current owner's approval with `res device-app claim --transfer-approved-by OWNER --reason REASON --prepare-replacement SHA256`. The claim takes the recipient's project and task and the intended new name and version in `version/build` form. The registry retains the installed app's owner, name and version during preparation.
 
-Use `res device install --replace-approved-by OWNER` with the pinned artifact and its exact display name. Use `--restore-for OWNER` with the original owner's separately pinned artifact and its display name while holding the borrower project/task lease. Both operations require the installed app to be stopped. On iOS the signed team and application-identifier prefix must match. On Android the signer set must match and the version code must permit an in-place update. For iOS and Android, the answered `--approved-card` must cover the exact project, device, package and SHA-256 of a protected install or replacement: use `testArtifactSha256` for the candidate and `restoreArtifactSha256` for the original (each accepts a full digest or an array; `testApkSha256` and `restoreApkSha256` are accepted aliases). A hash-pinned test checks the installed APK or, on iOS, the verified kit install and matching app location in the same lease.
+Use `res device install --replace-approved-by OWNER` with the pinned artifact and its exact display name. Use `--restore-for OWNER` with the original owner's separately pinned artifact and its display name while holding the borrower project/task lease. Both operations require the installed app to be stopped. On iOS the signed team and application-identifier prefix must match. On Android the signer set must match and the version code must permit an in-place update. For iOS and Android, the answered `--approved-card` must cover the exact project, device, package and SHA-256 of a protected install or replacement: use `testArtifactSha256` for the candidate and `restoreArtifactSha256` for the original (each accepts a full digest or an array; `testApkSha256` and `restoreApkSha256` are accepted aliases). A hash-pinned test checks the installed APK or, on iOS, the verified kit install and matching app location, with persisted proof revalidated in later leases as described below.
 
 For a protected Android account app already registered to the current project and task, use `res device-app claim --device ID --bundle BUNDLE --by HOLDER --project PROJECT --task TASK --name TEST_NAME --version VERSION/CODE --prepare-replacement TEST_SHA256 --approved-card CARD`. Preparation records the pending card and test APK pin, and reads the original's name, version and SHA-256 from the installed single APK. It does not install or stop the app. Have the byte-identical original APK ready; compare its SHA-256 with `replacement.original.sha256` from preparation before proceeding. A split installation is refused. The test APK must retain the original version code so both directions can use `install -r`.
 
@@ -87,6 +87,34 @@ After stopping the original app, run `res device install ID --by HOLDER --projec
 If replacement installs the pinned test APK but post-install verification or registry completion fails, stop dependent test steps. Registry lock contention is retried with backoff without reissuing the install. The owner may use the same card to terminate the recorded test app and restore the exact original even if the loan still shows `pending`; the kit must freshly verify the test APK's name, version and SHA-256 first. If the exact original APK is installed instead, use `res device cancel-replacement ID --by HOLDER --project PROJECT --task TASK --bundle BUNDLE --approved-card CARD` to remove the pending loan without modifying the device. Do not continue if neither APK can be verified.
 
 The claim changes only after installed bundle, version and display name readback. A successful restore returns the claim to the original project and task. Use a new `--receipt` path per install to preserve both identities and the recorded approver. If an install or readback fails, stop dependent actions and have the owner reconcile the observed install and registry before further operations.
+
+### Persisted proof and guarded loan stops
+
+A card-approved iOS kit install records `installProof` in the app registry and receipt: artifact digest, card, project/task, time, bundle/name/version, live install URL, signing team and application identifier, plus container and cdhash when the installed query supplies them. In a later lease under the registered project/task, the kit re-reads that public identity and accepts the recorded digest only on an exact match and with the answered in-scope card. This permits a guarded stop or app-scoped screenshot after a system relaunch. A changed build, location, container, signing identity or cdhash is refused. Without proof, pinned iOS operations still refuse. Android continues to read and verify the installed APK SHA-256.
+
+Once a cross-project transfer is prepared, its borrower may stop the exact registered original app using only this stop command, under the borrower project/task lease:
+
+```sh
+res device terminate ID --by BORROWER_HOLDER --project BORROWER --task BORROWER_TASK --bundle BUNDLE --name ORIGINAL_NAME --replace-approved-by OWNER
+```
+
+The kit checks the prepared transfer, recorded approver, installed name/version and unchanged registry before dispatch. It logs owner, borrower and approver, reads back that the app stopped, and retains original ownership. This grants no other operation on the owner's app.
+
+### Original owner reclaim with a newer build
+
+The original owner takes the device lease under **its own project/task** after the borrower releases the slot or the agreed loan window ends. Preparation records that basis and a reason without changing the active loan or current registration. The owner's answered card pins the exact owner artifact for the device/package; it is independent of the borrower's test card.
+
+```sh
+res device-app claim --device ID --bundle BUNDLE --by OWNER_HOLDER --project OWNER --task OWNER_TASK --name OWNER_NAME --version OWNER_VERSION/BUILD --prepare-reclaim OWNER_SHA256 --approved-card OWNER_CARD --release-approved-by BORROWER --reason "Borrower released the app slot to its original owner"
+res device terminate ID --by OWNER_HOLDER --project OWNER --task OWNER_TASK --bundle BUNDLE --name BORROWER_TEST_NAME --reclaim-for OWNER --approved-card OWNER_CARD
+res device install ID --by OWNER_HOLDER --project OWNER --task OWNER_TASK --bundle BUNDLE --name OWNER_NAME --artifact /absolute/owner.app --sha256 OWNER_SHA256 --reclaim-for OWNER --approved-card OWNER_CARD --receipt /absolute/owner-reclaim.json
+```
+
+For an ended window, replace `--release-approved-by BORROWER` with `--loan-window-ended-at 2026-12-08T00:00:00Z` and a reason naming the agreed window. This is the original owner's recorded attestation of that window ending, and the timestamp must be in the past; it does not assert borrower consent. Both release options together are refused.
+
+For the iphone11 case, use `OWNER=video-agent`, `BUNDLE=com.ss.iphone.ugc.TrillInhouse1`, `OWNER_NAME=VideoAgent`, owner version `0.1.0/325` and the kit digest of the owner's `.app`. The recorded original `0.1.0/322` remains the floor. Use `.apk` and its file SHA-256 on Android. The owner reclaim stop is logged with both projects and the recorded release basis; when install proof exists it must match, and an older loan without proof can use this explicit owner stop after the installed app matches the registry and its public signing identity is verified.
+
+The owner build must retain the signed team and application-identifier prefix on iOS, or the signer set on Android. Its version and build must not be lower than the recorded original; Android also refuses a downgrade from the current installed versionCode. Reclaim installs in place, requires the running test app to be stopped, and closes the loan only after installed identity and registry readback succeed. The resulting claim belongs to the owner project and the owner's current task. `--restore-for OWNER` remains the separate path for the exact recorded original and original task; it does not install a newer owner build.
 
 ## iPhone 8
 

@@ -101,14 +101,17 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
 
     // An insecure keyguard dismissal follows the same upgrade path.
     setupAndroid();
-    const keyguard = configure('keyguard', 3000);
+    const keyguard = configure('keyguard');
     const keyguardLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'keyguard.log'));
     await waitFile(keyguard.start);
     update({ awake: true, locked: true, androidSecure: false });
     const keyguardBefore = calls().length;
     const lockedShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'keyguard.png'));
+    assert.equal(JSON.parse(lockedShot.stdout).status, 'DEVICE_BUSY', lockedShot.stderr);
     assert.equal(JSON.parse(lockedShot.stdout).details.reason, 'readiness-needs-exclusive');
     assert.ok(!calls().slice(keyguardBefore).some(isMutation));
+    // Keep the holder live through the refusal even under slow CLI startup.
+    fs.writeFileSync(keyguard.release, '');
     pass(await keyguardLogs);
     pass(await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'keyguard.png')));
     assert.ok(calls().slice(keyguardBefore).some(row => row.tool === 'adb' && row.args.some(arg => /'wm' 'dismiss-keyguard'/.test(arg))));
