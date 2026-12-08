@@ -6,11 +6,17 @@ import path from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
 import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
-import { RES_TEST_BUDGET_MS } from '../res/test/run.mjs';
+import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
+import { suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
 import { suiteTarget, mini2SuiteSource, suiteParallelism } from '../lib/suite-placement.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(path.dirname(base));
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,...] [--report FILE] [--shards N] [--parallel N]';
+if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
+const noLocalRetry = args.includes('--no-local-retry');
+const registry = suiteRegistry(root, RES_SUITE_TIMEOUTS);
+if (args.length === 1 && args[0] === '--list-suites') { console.log(registry.map(s => s.name).join('\n')); process.exit(0); }
 const noClaim = args.includes('--no-claim');
 const filesAt = args.indexOf('--files'), selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
@@ -28,7 +34,7 @@ if (filesAt >= 0 && (!selected?.length || selected.some(name => !name))) throw E
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--files', '--report', '--on', '--shards', '--parallel'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt].some(at => at >= 0 && index === at + 1))) throw Error('usage: run-all.mjs [--list-failing] [--stop-on-failure] [--no-claim] [--on local|devbox] [--files NAME,...] [--report FILE] [--shards N] [--parallel N]');
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -44,12 +50,8 @@ const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1',
 // suites must be able to exercise their own RULES_SHARED defaults.
 for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['CODEX_THREAD_ID', 'TRAECLI_THREAD_ID', 'CODEX_HOME', 'CODEX_HUB', 'RULES_DIGEST',
   'CODEX_ACCOUNTS', 'QUOTA_CACHE', 'ROUTE_LOG_FILE', 'QUOTA_LOG_FILE', 'RESOURCE_LOG_FILE', 'RULES_LEDGER_ROOT', 'TRAE_SESSIONS_DIR'].includes(key)) delete env[key];
-// Helper/fixture CLI modules are not suites (some intentionally require args).
-let suites = fs.readdirSync(base).filter(f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs').sort().map((f) => ({ name: f, exe: process.execPath, args: [path.join('scripts', 'test', f)] }));
-// pipeline-invariants.mjs is intentionally auto-discovered with the other suites.
-// Fail visibly if a partial checkout accidentally omits the pure pipeline tests.
-if (!suites.some((s) => s.name === 'pipeline-invariants.mjs')) throw Error('pipeline invariant suite is missing');
-suites.push({ name: 'cleanup-python', exe: 'python3', args: ['-B', '-m', 'unittest', 'discover', '-s', 'scripts/resource-cleanup', '-p', 'test*.py', '-v'] });
+let suites = registry.filter(suite => !suite.targeted || selected?.includes(suite.name));
+if (!suites.some(suite => suite.name === 'pipeline-invariants.mjs')) throw Error('pipeline invariant suite is missing');
 const resName = 'res-scenarios.mjs';
 const resParts = {
   'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
@@ -123,7 +125,7 @@ function devboxLayout(count) {
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const remoteCommand = (place, names, parallel) => {
-  const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--files', names.join(',')];
+  const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--no-local-retry', '--files', names.join(',')];
   if (listFailing) remoteArgs.push('--list-failing');
   if (parallel > 1) remoteArgs.push('--parallel', String(parallel));
   return `SUITE_REMOTE_CHILD=1 SUITE_LOCATION=${place} SUITE_RESULT_STDOUT=1 SUITE_NO_CLAIM_REASON=${quote(place + ' lease owns remote resources')} ${['node', ...remoteArgs].map(quote).join(' ')}`;
@@ -246,7 +248,7 @@ const capacity = () => {
   try { return { result, row: Object.values(JSON.parse(result.stdout))[0] ?? null }; }
   catch { return { result, row: null }; }
 };
-const shardFailures = remoteResults.filter(result => !result.pass);
+const shardFailures = noLocalRetry ? [] : remoteResults.filter(result => !result.pass);
 // A Darwin-only remainder is a small check, not a full Linux fixture batch.
 // Keep a 2 GiB reservation and the same admission/memory guard on main fallback.
 const claimProfile = chosenOn === 'devbox' && [...suites, ...shardFailures].every(suite => suiteTarget(suite.name ?? suite.file) === 'mini2') ? 'light' : 'medium';
@@ -281,16 +283,16 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
   }
 }
 const runSuite = async (suite, cwd = root) => {
-  const timeout = suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
+  const timeout = suite.timeout ?? (suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
     : suite.name === 'devbox-run-scenarios.mjs' ? 3600000
     // These suites start a fixture follower per case; concurrent runs can take over five minutes.
-    : ['queue-decision-scenarios.mjs','reroute-scenarios.mjs'].includes(suite.name) ? 600000 : 300000;
+    : ['queue-decision-scenarios.mjs','reroute-scenarios.mjs'].includes(suite.name) ? 600000 : 300000);
   const started = performance.now();
   const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
   const options = { cwd, env: { ...fixtureEnv(directory), ...suite.overrides }, encoding: 'utf8', timeout, maxBuffer: 16 * 2 ** 20 };
   const r = concurrent ? await execute(suite.exe, suite.args, options) : spawnSync(suite.exe, suite.args, options);
   const output = `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ? '\n' + r.error.message : ''}`;
-  const log = path.join(directory, `${suite.name}.log`);
+  const log = path.join(directory, `${suite.name.replaceAll('/', '-')}.log`);
   fs.writeFileSync(log, output, { mode: 0o600 });
   redactLogFile(log, { force: true });
   return { file: suite.name, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,

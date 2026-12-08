@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const SUITE_TIMEOUTS = {
+export const RES_SUITE_TIMEOUTS = {
   'query-sandbox.mjs': 60000,
   'status.mjs': 600000,
   't88/test-res.sh': 600000,
@@ -33,11 +33,11 @@ const SUITE_TIMEOUTS = {
   'build.mjs': 1200000,
 };
 // The outer runner must allow every bounded child plus fixture setup/logging overhead.
-export const RES_TEST_BUDGET_MS = Object.values(SUITE_TIMEOUTS).reduce((sum, timeout) => sum + timeout, 0) + 300000;
+export const RES_TEST_BUDGET_MS = Object.values(RES_SUITE_TIMEOUTS).reduce((sum, timeout) => sum + timeout, 0) + 300000;
 
 export function runResSuites() {
   const selected = process.env.RES_TEST_SUITE;
-  if (selected && !Object.hasOwn(SUITE_TIMEOUTS, selected)) throw Error(`unknown res suite: ${selected}`);
+  if (selected && !Object.hasOwn(RES_SUITE_TIMEOUTS, selected)) throw Error(`unknown res suite: ${selected}`);
   const base = path.dirname(fileURLToPath(import.meta.url));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'res-tests-'));
   const home = path.join(tmp, 'home');
@@ -64,7 +64,7 @@ export function runResSuites() {
     RES_TEST_AWK: process.env.RES_TEST_AWK || (os.platform() === 'linux' && fs.existsSync('/usr/bin/mawk') ? '/usr/bin/mawk' : '/usr/bin/awk') };
   let assertions = 0;
   console.log(`Res PID table: ${process.env.RES_TEST_NATIVE_PS === '1' ? 'native ps' : 'scratch fixture (host ps not required)'}`);
-  for (const [suite, timeout] of Object.entries(SUITE_TIMEOUTS)) {
+  for (const [suite, timeout] of Object.entries(RES_SUITE_TIMEOUTS)) {
     if (selected && selected !== suite) continue;
     if ((process.env.RES_TEST_EXCLUDE_SUITES || '').split(',').includes(suite)) continue;
     const node = suite.endsWith('.mjs');

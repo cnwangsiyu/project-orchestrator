@@ -46,6 +46,15 @@ async function lock(file) {
 async function unlock(file, owner) {
   if ((await json(file)).token === owner.token) await fs.unlink(file).catch(() => {});
 }
+// A published but unverified landing must not be auto-installed (including
+// after the owner deliberately rolls the live checkout back).
+export const landingHoldFile = (shared, checkout) => files(shared, checkout).state.replace(/\.json$/, '.landing.json');
+export async function acquireCheckoutUpdateLock(shared, checkout) {
+  const file = files(shared, checkout).lock;
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const owner = await lock(file);
+  return owner ? () => unlock(file, owner) : null;
+}
 function git(checkout, args, end, mutation = false) {
   const remaining = end - Date.now();
   if (remaining <= 0) return Promise.reject(Error('local budget exhausted'));
@@ -190,6 +199,10 @@ async function updatePass({ budgetMs = 5000, status = false } = {}) {
     let handedOff = false;
     try {
       let state = await json(f.state);
+      if (await fs.lstat(landingHoldFile(shared, checkout)).then(() => true, error => error.code === 'ENOENT' ? false : Promise.reject(error))) {
+        results.push({ checkout, result: 'skipped: landing smoke pending or failed; use scripts/land.mjs' });
+        continue;
+      }
       const info = await target(checkout, end);
       if (info.reason) state = await record(shared, checkout, state, info.reason);
       else {
