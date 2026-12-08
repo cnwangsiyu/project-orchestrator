@@ -27,7 +27,7 @@ export const trackedWorkers = (rows, owner) => {
 };
 
 // Probe only a configured hub, with a deadline; never start it or read turn items.
-export const runningWorker = async (row, { timeoutMs = 850, claudeWorkers, probe = hubRPC } = {}) => {
+export const runningWorker = async (row, { timeoutMs = 850, claudeWorkers, probe = hubRPC, terminalThreadWins = false } = {}) => {
   if (row.followerCommand === 'claude') {
     try { return (await claudeWorkers()).has(row.thread)
       ? { running: true, turn: row.turn } : { running: false, reason: 'Claude session finished or idle' }; }
@@ -40,8 +40,12 @@ export const runningWorker = async (row, { timeoutMs = 850, claudeWorkers, probe
     if (!hub) throw Error('hub unavailable');
     const result = await probe(hub, 'thread/read', { threadId: row.thread, includeTurns: true }, timeoutMs);
     const thread = result?.thread;
-    const turn = [thread?.activeTurn, thread?.currentTurn].find(turn => turn?.status === 'inProgress')
-      ?? thread?.turns?.at(-1);
+    const active = [thread?.activeTurn, thread?.currentTurn].find(turn => turn?.id && turn.status === 'inProgress');
+    // An explicit idle/terminal thread state can outlive stale historical turn
+    // items. A live active/current turn still wins over the summary.
+    if(!active && terminalThreadWins && ['idle','notLoaded','completed','failed','cancelled','interrupted'].includes(thread?.status?.type))
+      return {running:false,reason:`hub confirms thread ${thread.status.type}`};
+    const turn = active ?? thread?.turns?.at(-1);
     if (turn?.id && turn.status === 'inProgress') return { running: true, turn: turn.id };
     if (turn?.id && turn.id !== row.turn && followerAlive(row) && !terminalWorker(row))
       return { running: null, reason: 'live follower turn differs from hub history' };
