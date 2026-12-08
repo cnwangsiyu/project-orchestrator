@@ -67,6 +67,12 @@ withDeviceFixture(({
   expectBlocked('EVIDENCE_PATH', commandWithEnv(standaloneUiEnv, 'tap', 's21', ...uiApproved,
     '--task-dir', outsideAlias, '--element-text', 'Add sound'));
   blocked('EVIDENCE_PATH', 'tap', 's21', ...uiApproved, '--task-dir', wrongTask, '--element-text', 'Add sound');
+  const accountDump = path.join(uiDir, 'card-required.xml');
+  blocked('PROTECTED_APP', 'ui-dump', 's21', ...androidAccount, '--out', accountDump);
+  assert.ok(!fs.existsSync(accountDump));
+  blocked('PROTECTED_APP', 'dumpsys', 's21', ...androidAccount, '--service', 'package', '--out', path.join(dir, 'card-required.txt'));
+  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, '--key', 'BACK');
+  blocked('PROTECTED_APP', 'dismiss-debug-dialog', 's21', ...androidAccount);
   blocked('PROTECTED_APP', 'tap', 's21', ...uiApproved, '--element-text', 'Not on card');
   blocked('PROTECTED_APP', 'text', 's21', ...uiApproved, '--value', searchText + ' ', '--submit');
   assert.match(blocked('PROTECTED_APP', 'text', 's21', ...androidAccount, ...approval('C-fixture-ui-no-submit'),
@@ -142,5 +148,90 @@ withDeviceFixture(({
   if (priorUiHome === undefined) delete env.HOME; else env.HOME = priorUiHome;
   if (priorUiTaskDir === undefined) delete env.CODEX_WORKER_TASK_DIR; else env.CODEX_WORKER_TASK_DIR = priorUiTaskDir;
 
-  console.log('device-kit android-ui scenarios passed');
 });
+
+withDeviceFixture(({ dir, env, task, project, bundle, app, setupAndroid, update, calls, pass, blocked, register, isUiDump, isInput }) => {
+  setupAndroid();
+  const uiDir = path.join(dir, '.claude/orchestrator', project, 'tasks', task);
+  fs.mkdirSync(uiDir, { recursive: true });
+  const out = path.join(uiDir, 'owned-ui.xml');
+  const dump = ['ui-dump', 's21', '--bundle', bundle, '--task-dir', uiDir, '--out', out];
+
+  register('s21', 'other-project', '2.0/2');
+  const before = calls().length;
+  blocked('WRONG_OWNER', ...dump);
+  register('s21', project, '2.0/2', 'earlier-task', { replacement: { phase: 'pending' } });
+  blocked('OWNER_UNVERIFIED', ...dump);
+  assert.ok(!calls().slice(before).some(isUiDump));
+  assert.ok(!fs.existsSync(out));
+  register('s21', project, '2.0/2', 'earlier-task');
+
+  const ownedNode = `<node package="${bundle}" text="Fixture screen" content-desc="Panel details"` +
+    ' bounds="[0,0][400,700]">';
+  const field = `<node package="${bundle}" class="android.widget.EditText" resource-id="${bundle}:id/query"` +
+    ' focused="true" enabled="true" password="false" text="Fixture value" bounds="[10,50][180,90]"/>';
+  const foreignNode = '<node package="com.example.unrelated" text="foreign content" content-desc="foreign description">';
+  const foreignChild = field.replace('focused="true"', 'focused="false"').replace('Fixture value', 'hidden subtree');
+  const uiXml = `<hierarchy>${ownedNode}${field}${foreignNode}${foreignChild}</node></node></hierarchy>`;
+  update({ uiXml });
+  assert.equal(pass(...dump).foreground, true);
+  const xml = fs.readFileSync(out, 'utf8');
+  assert.match(xml, /text="Fixture screen" content-desc="Panel details"/);
+  assert.match(xml, /text="Fixture value"/);
+  assert.doesNotMatch(xml, /foreign|hidden subtree|\[REDACTED\]/);
+
+  const failedOut = path.join(uiDir, 'foreign.xml');
+  const probe = [...dump.slice(0, -1), failedOut];
+  const expectForeign = () => {
+    const result = blocked('FOREIGN_FOCUS', ...probe);
+    assert.match(result.stderr, /focused Android package is com\.example\.unrelated/);
+    assert.equal(JSON.parse(result.stdout).details.focusedPackage, 'com.example.unrelated');
+    assert.ok(!fs.existsSync(failedOut));
+  };
+  update({ background: true });
+  const beforeForeign = calls().filter(isUiDump).length;
+  expectForeign();
+  assert.equal(calls().filter(isUiDump).length, beforeForeign, 'refuse foreign focus before requesting a hierarchy');
+  update({ background: false, loseFocusOnUiDump: true });
+  expectForeign();
+  assert.equal(calls().filter(isUiDump).length, beforeForeign + 1);
+  update({ background: false, loseFocusOnUiDump: false, uiXml: `<hierarchy>${foreignNode}</node></hierarchy>` });
+  blocked('FOREGROUND_MISMATCH', ...probe);
+  assert.ok(!fs.existsSync(failedOut));
+
+  update({ uiXml });
+  const typed = pass('text', 's21', ...app, '--value', 'sample input', '--submit');
+  assert.equal(typed.submitted, true);
+  assert.deepEqual(calls().filter(isInput).slice(-2).map(call => call.args.at(-1)),
+    ["'input' 'text' 'sample input'", "'input' 'keyevent' 'KEYCODE_ENTER'"]);
+  const inputCount = calls().filter(isInput).length;
+  blocked('USAGE', 'keyevent', 's21', ...app, '--key', 'ENTER');
+  assert.equal(calls().filter(isInput).length, inputCount);
+  assert.equal(pass('keyevent', 's21', '--bundle', bundle, '--key', 'BACK').foreground, true);
+  assert.equal(pass('keyevent', 's21', ...app, '--key', 'HOME').foreground, false);
+  update({ background: false });
+  assert.equal(pass('keyevent', 's21', ...app, '--key', 'POWER').screen, 'off-or-dozing');
+
+  const diagnostic = path.join(dir, 'owned-meminfo.txt');
+  blocked('USAGE', 'dumpsys', 's21', ...app, '--service', 'settings', '--out', diagnostic);
+  assert.ok(!fs.existsSync(diagnostic));
+  assert.equal(pass('dumpsys', 's21', ...app, '--service', 'meminfo', '--out', diagnostic).service, 'meminfo');
+  assert.match(fs.readFileSync(diagnostic, 'utf8'), /fixture scoped meminfo/);
+
+  update({ uiXml: null, awake: true, locked: false, dialog: 'confirm-after-tap' });
+  const dismissal = pass('dismiss-debug-dialog', 's21', ...app, '--out', path.join(dir, 'owned-dismissed'));
+  assert.equal(dismissal.dismissed, true);
+  assert.equal(dismissal.confirmed, true);
+  assert.deepEqual(calls().filter(isInput).slice(-2).map(call => call.args.at(-1)),
+    ["'input' 'tap' '100' '250'", "'input' 'tap' '150' '170'"]);
+  const dismissLog = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
+  assert.match(dismissLog, /action=dismiss-debug-dialog-tap.*lease-owned button=IGNORE_FOREVER/);
+  assert.match(dismissLog, /action=dismiss-debug-dialog-tap.*lease-owned button=CONFIRM/);
+
+  env.FIXTURE_BUNDLE = 'com.airwatch.androidagent';
+  register('s21', project, '2.0/2');
+  blocked('PROTECTED_APP', 'ui-dump', 's21', '--bundle', env.FIXTURE_BUNDLE, '--task-dir', uiDir, '--out', failedOut);
+  assert.ok(!fs.existsSync(failedOut));
+});
+
+console.log('device-kit android-ui scenarios passed');

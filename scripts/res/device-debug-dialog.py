@@ -231,6 +231,21 @@ def private_field(node):
 
 
 def approved_ui(root, package, mode, selection):
+    # Require the active hierarchy itself to belong to the verified window.
+    if len(root) != 1 or root[0].get('package') != package:
+        return {'ownedRoot': False}
+    if mode == 'ui-owned-dump':
+        # Preserve app attributes, including text, but do not traverse a foreign subtree.
+        pending = [root[0]]
+        while pending:
+            node = pending.pop()
+            for child in list(node):
+                if child.get('package') == package:
+                    pending.append(child)
+                else:
+                    node.remove(child)
+        return {'ownedRoot': True, 'dump': ET.tostring(root, encoding='unicode')}
+
     parents = {child: node for node in root.iter() for child in node}
 
     def lineage(node):
@@ -307,9 +322,6 @@ def approved_ui(root, package, mode, selection):
             append(result, node)
         return ET.tostring(result, encoding='unicode')
 
-    # Require the active hierarchy itself to belong to the verified window.
-    if len(root) != 1 or root[0].get('package') != package:
-        return {'ownedRoot': False}
     nodes = list(root.iter('node'))
     usable = [node for node in nodes if owned(node) and visible(node) and enabled(node)]
     if mode == 'ui-dump':
@@ -381,7 +393,7 @@ if __name__ == '__main__':
         root = read_dump()
         package = sys.argv[1]
         mode = sys.argv[2]
-        if mode in ('ui-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
+        if mode in ('ui-dump', 'ui-owned-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
             print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
         elif mode == 'post-install':
             print(post_install_marker(root, package))

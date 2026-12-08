@@ -73,9 +73,10 @@ const options = {
   'hand-back': ['state-receipt', 'bundle', 'name', 'receipt'],
   run: ['plan'],
 };
-const androidAccountOnly = new Set(['dumpsys', 'keyevent', 'dismiss-debug-dialog', 'ui-dump', 'tap', 'text']);
+const androidOwnedDiagnostics = ['dumpsys', 'keyevent', 'dismiss-debug-dialog', 'ui-dump'];
+const androidScopedActions = new Set([...androidOwnedDiagnostics, 'tap', 'text']);
 const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
-const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
+const androidCardActions = new Set([...androidScopedActions, 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
@@ -793,7 +794,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
     const protectedApp = accountHost || separatelyProtected;
     const leaseUi = interactive && accountHost && !opts['approved-card'];
-    const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi);
+    const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi)
+      || !device.ios && !protectedApp && androidOwnedDiagnostics.includes(action);
     if (accountHost && interactive && (opts.activity || opts.arg || opts.env)) fail('PROTECTED_APP', 'account apps do not accept custom launch options');
     const iosTap = device.ios && ['tap', 'alert'].includes(action);
     if ((iosTap || device.ios && action === 'text') && (protectedApp && !leaseUi || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
@@ -810,7 +812,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       approval = await accountApproval(opts, action, false);
     } else if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
       approval = await accountApproval(opts, action, false);
-    } else if (!ownUi && !device.ios && (androidAccountOnly.has(action) || androidAccountAction && opts['approved-card'])) {
+    } else if (!ownUi && !device.ios && (androidScopedActions.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
     } else if (packageOperation && (protectedApp || replacement?.reclaimFor && protectedIdentity(bundle, replacement.row.name, replacement.row.project))) {
       if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
@@ -912,7 +914,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp && !cardId || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
-    if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'iOS tap and alerts require the exact registered display name');
+    if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
     if (action === 'prepare-replacement' && app.sha256 && !app.split) approval.check({ restoreSha256: app.sha256 });
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
@@ -1236,11 +1238,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return null;
   }
 
-  async function approvedUiFocus(bundle, sameWindow) {
+  async function approvedUiFocus(bundle, sameWindow, reportForeign = false) {
     const issue = androidScreenIssue(await readAndroidScreen());
     if (issue) throw issue;
     const { foreground, focus } = await device.launchForeground(bundle, { wait: false });
     const current = focus.mCurrentFocus, resumed = focus.topResumedActivity;
+    if (reportForeign && current?.packageName && current.packageName !== bundle) {
+      fail('FOREIGN_FOCUS', `focused Android package is ${current.packageName}, not ${bundle}`,
+        { focusedPackage: current.packageName });
+    }
     if (foreground !== true || current?.user !== 0 || current.packageName !== bundle || !current.window?.id
       || resumed?.ambiguous || (resumed?.packageName && resumed.packageName !== bundle)
       || (sameWindow && sameWindow !== current.window.id)) {
@@ -1250,9 +1256,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function approvedUiRead(bundle, mode, selection, sameWindow) {
-    const window = await approvedUiFocus(bundle, sameWindow);
+    const reportForeign = mode === 'ui-owned-dump';
+    const window = await approvedUiFocus(bundle, sameWindow, reportForeign);
     const view = await device.approvedUi(bundle, mode, selection);
-    await approvedUiFocus(bundle, window);
+    await approvedUiFocus(bundle, window, reportForeign);
     if (!view.ownedRoot) fail('FOREGROUND_MISMATCH', 'the Android UI hierarchy does not belong to the approved app');
     return { window, ...view };
   }
@@ -2127,6 +2134,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const confirmationBefore = base + '-confirmation-before.xml', confirmationAfter = base + '-confirmation-after.xml';
       for (const file of [...Object.values(evidence), confirmationBefore, confirmationAfter]) taskOutputAvailable(file);
       await owned(opts, 'dismiss-debug-dialog');
+      const card = protectedIdentity(opts.bundle, opts.name) ? opts['approved-card'] : undefined;
       let ignoreForeverTapped = false, confirmed = false;
       const dump = async () => {
         try { return await device.debugDialog(opts.bundle); }
@@ -2154,8 +2162,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       };
       const tap = async (center, button) => {
         await device.shell(['input', 'tap', ...center], 'Android debug-dialog ' + button, { operation: true });
-        fs.appendFileSync(path.join(root, 'log.tsv'), [runLocal('date', ['+%Y-%m-%d %H:%M']), 'device-action', id, context.by,
-          `action=dismiss-debug-dialog-tap project=${context.project} task=${context.task} bundle=${opts.bundle} approved-card=${opts['approved-card']} button=${button} executed-at=${executedAt}`].join('\t') + '\n', { mode: 0o600 });
+        logAccountAction('dismiss-debug-dialog-tap', opts.bundle, card, ` button=${button} executed-at=${executedAt}`, false);
       };
       const before = await dump();
       if (!await dialogFocus(before, { allowOwnedRoot: before.confirmationPresent })) {
@@ -2225,11 +2232,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         evidence: paths, capture: image };
     },
     'ui-dump': async opts => {
-      if (device.ios) fail('USAGE', 'ui-dump is available only for approved Android tests');
+      if (device.ios) fail('USAGE', 'ui-dump is Android-only');
       const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
-      const { labels } = await approvedUiGrant(opts, 'ui-dump');
-      const view = await approvedUiRead(opts.bundle, 'ui-dump', { labels });
-      logAccountAction('ui-dump', opts.bundle, opts['approved-card']);
+      const { labels, approved } = await approvedUiGrant(opts, 'ui-dump');
+      const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels });
+      logAccountAction('ui-dump', opts.bundle, approved ? opts['approved-card'] : undefined);
       writeNew(out, view.dump + '\n');
       return { bundle: opts.bundle, out, foreground: true };
     },
@@ -2348,8 +2355,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...boundsReceipt(first.target, after.target), ...(afterSubmit && { afterSubmit }) };
     },
     keyevent: async opts => {
-      if (device.ios) fail('USAGE', 'keyevent is available only for approved Android tests');
+      if (device.ios) fail('USAGE', 'keyevent is Android-only');
       const app = await owned(opts, 'keyevent');
+      if (!androidKeys.has(opts.key)) fail('USAGE', 'keyevent requires HOME, POWER or BACK');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
       if (opts.key === 'BACK') {
         const issue = androidScreenIssue(await readAndroidScreen());

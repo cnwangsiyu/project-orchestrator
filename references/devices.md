@@ -38,6 +38,19 @@ res device logs "$device" --bundle "$bundle" --seconds 5 --out /absolute/new-tes
 
 Use `--element-text`, `--element-desc`, or `--x N --y N` instead of `--element-id`. Install already-signed `.app`/`.ipa` on iOS or a single `.apk` on Android. Input requires the exact foreground app and an unambiguous target; type only into a focused non-private editable field. Registry ownership can be from an earlier task or lease. No UI card, selector list or prior kit install is required.
 
+On Android, use these commands under the lease for a registered app owned by your project that is not protected or an account app. No `--approved-card` is needed:
+
+```sh
+res device ui-dump s21 --bundle "$bundle" --task-dir "$task_dir" --out "$task_dir/owned-ui.xml"
+res device tap s21 --bundle "$bundle" --element-id "$bundle:id/start_test"
+res device tap s21 --bundle "$bundle" --element-text 'Start test'
+res device tap s21 --bundle "$bundle" --element-desc 'Start test button'
+res device text s21 --bundle "$bundle" --value 'sample input'
+res device keyevent s21 --bundle "$bundle" --key BACK
+```
+
+The dump includes text and descriptions from the app's focused window, not from other packages. `FOREIGN_FOCUS` names the other focused package and writes no XML. Keep the dump in the matching task directory. Standalone keys are `HOME`, `POWER` and `BACK`; use `text --submit` to send Enter after typing. `dumpsys` (allowed services only) and `dismiss-debug-dialog` also work without a card for the same owned app. The account-app diagnostic rules below are unchanged.
+
 `--thermal` enables the performance gate. S21 uses battery temperature ≤29.5°C. iOS uses the worst observed xctrace thermal interval in the sample window and requires state <2. Unknown readings fail the thermal gate. On iOS 16, the lock query may yield `UNVERIFIED` even after a successful wake. Use `preflight --wake --out FILE` to attempt the owned app wake in the readiness view. A fresh calibrated `--observe` with `foregroundActive: true` and its exact `foregroundBundle` can satisfy legacy readiness. The kit separates link state, lock state, black pixels, own process and app ownership.
 
 Use `res device run ID --plan PATH` for a JSON array of argument arrays, such as:
