@@ -128,11 +128,14 @@ python3 scripts/place-registry.py apply --registry ~/.claude/orchestrator/_share
 python3 scripts/place-registry.py rollback --registry ~/.claude/orchestrator/_shared/resources.tsv
 ```
 
-Apply merges `cmake-native`, both qualified Xcode compile capabilities, `ios-sign`,
+Apply merges `cmake-native`, `node`, both qualified Xcode compile capabilities, `ios-sign`,
 `device:iphone8`, `device:iphone11`, `device:s21` and `user-keychain` into the
 main build row. Device leases and signing approvals still apply. Rollback uses
 the exact sibling `resources.pre-place.tsv` and refuses intervening edits.
 Mini2 retains its separately qualified capability list.
+If the main registry already has a pre-placement backup, add `node` to the
+existing `caps=` list on the `heavy-build` row rather than rerunning the initial
+migration or replacing its backup.
 
 ## Automatic unsigned build placement
 

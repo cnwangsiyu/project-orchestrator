@@ -7,7 +7,7 @@ import re
 import shutil
 import tempfile
 
-CAPS = {"cmake-native", "xcode-ios-sim-compile", "xcode-ios-device-compile-unsigned",
+CAPS = {"cmake-native", "node", "xcode-ios-sim-compile", "xcode-ios-device-compile-unsigned",
         "ios-sign", "device:iphone8", "device:iphone11", "device:s21", "user-keychain"}
 
 

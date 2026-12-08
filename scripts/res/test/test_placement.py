@@ -153,6 +153,22 @@ class PlacementTests(unittest.TestCase):
         self.assertTrue(migrated.endswith(b"\r\nother row\r\n"))
         self.assertEqual(migrated,migrate(migrated))
 
+    def test_main_node_after_registry_migration(self):
+        import runpy
+        migrate = runpy.run_path(str(self.source/"place-registry.py"))["migrated"]
+        registry = self.root/"resources.tsv"
+
+        def main_candidate(cap):
+            result = self.place("--pin", "main", "--need", cap)
+            main = next(row for row in result["candidates"] if row["machine"] == "main")
+            return result["chosen"], main["eligible"], main["reason"]
+
+        self.assertEqual(main_candidate("node"), (None, False, "missing-cap:node"))
+        registry.write_bytes(migrate(registry.read_bytes()))
+        self.assertEqual(main_candidate("node"), ("main", True, "open"))
+        self.assertEqual(main_candidate("unknown-fixture-cap"),
+                         (None, False, "missing-cap:unknown-fixture-cap"))
+
     def test_independent_controller_failure(self):
         cap = self.configure()
         with (self.root/"resources.tsv").open("a") as f:
