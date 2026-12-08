@@ -36,10 +36,17 @@ await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, conte
   blocked('UNSUPPORTED', 'record', 'iphone8', '--out', where('unsupported.mp4'));
   blocked('UNSUPPORTED', 'record', 'iphone11', '--audio', '--out', where('unsupported.mp4'));
 
+  fs.writeFileSync(where('late-recording-start'), '');
   const video = pass('record', 's21', '--seconds', '1', '--out', where('android-video.mp4'));
+  fs.unlinkSync(where('late-recording-start'));
   checkArtifact(video);
   assert.equal(video.paddedStaticVideo, true);
   assert.equal(video.durationSeconds, 1);
+  fs.writeFileSync(where('missing-time-limit'), '');
+  const short = where('unverified-window.mp4');
+  blocked('RECORDING_INVALID', 'record', 's21', '--seconds', '1', '--out', short);
+  assert.ok(!fs.existsSync(short));
+  fs.unlinkSync(where('missing-time-limit'));
   const audio = pass('record', 's21', '--audio', '--seconds', '1', '--out', where('android-audio.mp4'));
   checkArtifact(audio);
   assert.equal(audio.audio, true);
@@ -109,7 +116,9 @@ await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, conte
     const iosPerf = pass('perf', device, '--bundle', bundle, '--seconds', '1', '--out', where(`${device}-perf.json`));
     checkArtifact(iosPerf);
     assert.deepEqual(iosPerf.summary, { avgFps: 60, p95Fps: 60, jankPct: null, peakRssBytes: 1200, avgCpuPct: 5 });
-    assert.ok(read(iosPerf.path).samples.some(row => row.energyScore === 22.9));
+    const energy = read(iosPerf.path).samples.filter(row => row.source === 'ios-dvt-energy');
+    assert.ok(energy.length > 1);
+    assert.ok(energy.every(row => row.energyScore === (device === 'iphone8' ? null : 22.9)));
     assert.ok(read(iosPerf.path).samples.some(row => row.gpuPct === 18));
   }
 

@@ -86,24 +86,26 @@ async function iosRecording(raw, seconds, { target, iosTool, checkLease, fds }, 
 
 async function androidRecording(raw, seconds, audio, { target, adbTool, checkLease, fds }, signal) {
   const launched = Date.now();
-  let started, log = '';
+  let started, reachedLimit = false, log = '';
   const result = await startStream('scrcpy', ['--serial', target, '--no-window', '--no-control',
-    ...(audio ? ['--no-audio-playback', '--audio-source=output', '--audio-codec=opus'] : ['--no-audio']),
+    ...(audio ? ['--no-audio-playback', '--require-audio', '--audio-source=output', '--audio-codec=opus'] : ['--no-audio']),
     ...(seconds ? [`--time-limit=${seconds}`] : []), `--record=${raw}`], {
     env: { ADB: adbTool() }, signal, fds, checkLease, timeout: seconds && (seconds + 20) * 1000,
     onData: chunk => {
-      if (started) return;
       log = (log + chunk).slice(-8192);
-      if (/Recording started/i.test(log)) started = Date.now();
+      if (!started && /(?:^|\n)INFO: Recording started\b/.test(log)) started = Date.now();
+      reachedLimit ||= /(?:^|\n)INFO: Time limit reached\r?(?:\n|$)/.test(log);
     },
   }).done;
   streamOutput(result, 'scrcpy recorder');
-  const elapsed = ((result.stoppedAt ?? Date.now()) - (started ?? launched)) / 1000;
-  const expected = result.stoppedAt ? elapsed : seconds;
-  if (!result.stoppedAt && elapsed + durationTolerance(seconds) < seconds) {
-    fail('RECORDING_INVALID', 'scrcpy exited before the requested capture window');
+  const ended = result.stoppedAt ?? Date.now();
+  const recorderElapsedSeconds = (ended - launched) / 1000;
+  const expected = result.stoppedAt ? (ended - (started ?? launched)) / 1000 : seconds;
+  // The first frame and its log message can arrive after scrcpy starts its timer.
+  if (!result.stoppedAt && (!reachedLimit || recorderElapsedSeconds + durationTolerance(seconds) < seconds)) {
+    fail('RECORDING_INVALID', 'scrcpy did not verify the requested capture window');
   }
-  return { expected, stoppedBySignal: !!result.stoppedAt, mayPad: !audio && !!started };
+  return { expected, recorderElapsedSeconds, stoppedBySignal: !!result.stoppedAt, mayPad: !audio && !!started };
 }
 
 async function doraRecording(raw, seconds, { target, checkLease }, signal) {
@@ -153,7 +155,8 @@ export async function record(opts, context) {
     fs.rmSync(dir, { recursive: true });
     return { status: 'PASS', action: 'record', device: id, backend: android ? 'scrcpy' : dora ? 'dora-screen-export' : 'wda-mjpeg',
       ...(opts.bundle && { bundle: opts.bundle }), ...result, path: out, ...media, requestedSeconds: seconds, captureSeconds: expected,
-      stoppedBySignal: capture.stoppedBySignal, paddedStaticVideo: !!pad, elapsedSeconds: (Date.now() - started) / 1000 };
+      stoppedBySignal: capture.stoppedBySignal, paddedStaticVideo: !!pad,
+      ...(android && { recorderElapsedSeconds: capture.recorderElapsedSeconds }), elapsedSeconds: (Date.now() - started) / 1000 };
   } catch (error) {
     const rawArtifact = await artifact(raw).catch(() => undefined);
     if (!rawArtifact && !fs.readdirSync(dir).length) fs.rmdirSync(dir);

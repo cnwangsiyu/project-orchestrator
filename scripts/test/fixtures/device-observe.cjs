@@ -87,7 +87,10 @@ async function run() {
     let row;
     if (args[2] === 'graphics') row = { CoreAnimationFramesPerSecond: 60, 'Device Utilization %': 18 };
     if (args[2] === 'sysmon') { assert.ok(args.includes('pid=88')); row = { memResidentSize: 1200, cpuUsage: 5 }; }
-    if (args[2] === 'energy') { assert.equal(args[3], '88'); row = { 88: { 'energy.cost': 22.9 } }; }
+    if (args[2] === 'energy') {
+      assert.equal(args[3], '88');
+      row = { 88: { 'energy.cost': value('--udid') === 'FAKEIOS8' ? -10 : 22.9 } };
+    }
     assert.ok(row);
     json(row); setInterval(() => json(row), 200);
     process.on('SIGINT', () => process.exit(0));
@@ -111,16 +114,24 @@ async function run() {
     assert.ok(args.includes('--no-control') && args.includes('--no-window'));
     assert.equal(process.env.ADB, path.join(root, 'bin', 'adb'));
     const audio = args.includes('--audio-source=output');
-    if (audio) assert.ok(args.includes('--audio-codec=opus') && args.includes('--no-audio-playback'));
+    if (audio) assert.ok(args.includes('--audio-codec=opus') && args.includes('--no-audio-playback') && args.includes('--require-audio'));
     const out = args.find(arg => arg.startsWith('--record=')).split('=')[1];
     const seconds = Number(args.find(arg => arg.startsWith('--time-limit='))?.split('=')[1]);
     const start = Date.now();
     const save = duration => fs.writeFileSync(out, JSON.stringify({ duration, audio: audio && !fs.existsSync(state('audio-lost')), video: true }));
     process.on('SIGINT', () => { save((Date.now() - start) / 1000); process.exit(0); });
-    console.log('INFO: Recording started to synthetic output');
-    fs.writeFileSync(state('scrcpy-ready'), String(process.pid));
+    const ready = () => {
+      console.log('INFO: Recording started to synthetic output');
+      fs.writeFileSync(state('scrcpy-ready'), String(process.pid));
+    };
+    if (fs.existsSync(state('late-recording-start'))) setTimeout(ready, 900);
+    else ready();
     const timer = setInterval(() => {}, 1000);
-    if (seconds && seconds < 20) setTimeout(() => { clearInterval(timer); save(audio ? seconds : 0.15); }, seconds * 1000);
+    if (seconds && seconds < 20) setTimeout(() => {
+      clearInterval(timer);
+      if (!fs.existsSync(state('missing-time-limit'))) console.log('INFO: Time limit reached');
+      save(audio ? seconds : 0.15);
+    }, seconds * 1000);
     return;
   } else if (tool === 'ffprobe') {
     const bytes = fs.readFileSync(args.at(-1));

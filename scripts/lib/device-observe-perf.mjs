@@ -81,7 +81,7 @@ async function androidPerf(bundle, seconds, adb, signal) {
   return samples;
 }
 
-function iosCollector(args, source, normalize, config) {
+function iosCollector(args, source, normalize, config, { acceptUnavailable = false } = {}) {
   let pending = '', latest, started, rows = [];
   const stream = startStream(config.iosTool(), ['developer', 'dvt', ...args, '--udid', config.target, ...config.tunnel], {
     ...config, env: { PYTHONUNBUFFERED: '1', NO_COLOR: '1' },
@@ -95,7 +95,7 @@ function iosCollector(args, source, normalize, config) {
         let data;
         try { data = JSON.parse(line); } catch { continue; }
         const row = normalize(data);
-        if (Object.values(row).some(Number.isFinite)) {
+        if (row && (acceptUnavailable || Object.values(row).some(Number.isFinite))) {
           latest = { ...row, source };
           if (started !== undefined) rows.push({ atMs: Math.round(performance.now() - started), ...latest });
         }
@@ -133,7 +133,11 @@ async function iosPerf(bundle, seconds, context, signal) {
     if (pid) {
       streams.push(iosCollector(['sysmon', 'process', 'monitor', 'process', '--filter', `pid=${pid}`, '--key', 'cpuUsage', '--key', 'memResidentSize'],
         'ios-dvt-sysmon', row => ({ cpuPct: finite(row.cpuUsage), rssBytes: finite(row.memResidentSize) }), config));
-      streams.push(iosCollector(['energy', String(pid)], 'ios-dvt-energy', row => ({ energyScore: finite(row[pid]?.['energy.cost']) }), config));
+      streams.push(iosCollector(['energy', String(pid)], 'ios-dvt-energy', row => {
+        const cost = row?.[pid]?.['energy.cost'];
+        // Legacy DVT returns a negative cost when app energy is unavailable, even while samples arrive.
+        return Number.isFinite(cost) ? { energyScore: finite(cost) } : null;
+      }, config, { acceptUnavailable: true }));
     }
     const startup = performance.now() + 18_000;
     while (!streams.every(item => item.ready())) {
