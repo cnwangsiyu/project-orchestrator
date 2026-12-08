@@ -73,7 +73,7 @@ try {
   fs.writeFileSync(fakeRes, `#!${process.execPath}\nconst a=process.argv.slice(2);\nif(a[0]==='wait-build'&&a[1]==='--help'){console.log('wait-build --lane');process.exit(0)}\nif(a[0]==='wait-build'){console.log('build-lane=heavy-lane-1');process.exit(0)}\nif(a[0]==='return-build')process.exit(0);\nprocess.exit(9);\n`, { mode: 0o755 });
   const captured = path.join(temp, 'captured-build.log');
   const command = `process.stdout.write('NEXUS_MAGIC_WORD=FAKE_CAPTURED_NEXUS_123\\n');process.stdout.write('storePassword "FAKE_CAPTURED_PASSWORD_456"\\n');process.stdout.write('TOKEN_NAME = FAKE_CAPTURED_XCODE_789\\n');process.exit(17)`;
-  const run = spawnSync('/bin/bash', [wrapper, process.execPath, '-e', command], {
+  const run = spawnSync('/bin/bash', [wrapper, '--needs', 'private-inputs', process.execPath, '-e', command], {
     encoding: 'utf8',
     env: { ...process.env, RES_COMMAND: fakeRes, HEAVY_BUILD_BY: 'fixture', HEAVY_BUILD_PROJECT: 'fixture',
       HEAVY_BUILD_TASK: 'BC-111', HEAVY_BUILD_TIMEOUT: '1', HEAVY_BUILD_LOG: captured },

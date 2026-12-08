@@ -1,6 +1,7 @@
 # Main-mini local compute claims
 
-Use `scripts/heavy-build.sh` for a full local package. One watched long-lived
+Portable packages use `scripts/heavy-build.sh` with a remote recipe. Main-only
+packages pass `--needs signing|device|private-inputs|simulator-gui`. One watched long-lived
 wrapper owns the atomic build/lane pair, runs the workload and returns its own
 pair on every exit. Use `res wait-lane` for other heavy local work, and pass the
 long-lived holder PID. Remote pipelines and CI do not take local claims.

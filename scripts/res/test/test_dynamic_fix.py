@@ -592,7 +592,7 @@ class DynamicFixTests(unittest.TestCase):
     def test_wrapper_binds_before_dispatch_without_usage_sampling(self):
         self.activate("local")
         env={**self.env,"RES_COMMAND":str(SOURCE/"res/res"),"HEAVY_BUILD_BY":"wrapped","HEAVY_BUILD_PROJECT":"wrapped","HEAVY_BUILD_TASK":"fixture","HEAVY_BUILD_PROFILE":"light","HEAVY_BUILD_TIMEOUT":"0"}
-        process=subprocess.Popen(["/bin/bash",str(SOURCE/"heavy-build.sh"),"--",sys.executable,"-B","-c","import time; time.sleep(2)"],env=env,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        process=subprocess.Popen(["/bin/bash",str(SOURCE/"heavy-build.sh"),"--needs","private-inputs","--",sys.executable,"-B","-c","import time; time.sleep(2)"],env=env,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             deadline=time.time()+5; lease={}
             while time.time()<deadline:

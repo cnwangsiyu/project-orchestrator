@@ -361,7 +361,8 @@ def acquire(root,args):
                             (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
                         for file,older in bypass: atomic(file,{**older,"bypasses":older["bypasses"]+1})
                         atomic(root/"local-metrics.json",sample)
-                        log(root,"take",owner,journal_holder(lease),"profile="+profile)
+                        reason = re.fullmatch(r"full-package build (needs=(?:signing|device|private-inputs|simulator-gui))", args.purpose)
+                        log(root,"take",owner,journal_holder(lease),"profile="+profile+(" "+reason[1] if reason else ""))
                         ticket.unlink(missing_ok=True)
                     except BaseException:
                         for hold in reversed(created): shutil.rmtree(hold)

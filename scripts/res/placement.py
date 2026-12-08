@@ -42,7 +42,9 @@ def devbox_rows(candidates, rank):
 
 
 def constraint(args, machine, fields):
-    if args.darwin_build and machine.startswith("devbox:"): return "runner"
+    runner = machine.split(":")[0]
+    if args.build_runners and runner != "main" and runner not in args.build_runners.split(","): return "runner"
+    if args.darwin_build and runner == "devbox": return "runner"
     if args.pin and args.pin != machine.split(":")[0]: return "pin"
     if args.must_local_reason and machine != "main": return "must-local"
     for name in ("os", "arch"):
@@ -122,7 +124,7 @@ def costs(args):
     flags = []
     for name in ("cores", "mem_gib", "disk_gib"):
         value = getattr(args, name)
-        if value is not None: flags.extend(["--" + name.replace("_", "-"), format(value, "f").rstrip("0").rstrip(".")])
+        if value is not None: flags.extend(["--" + name.replace("_", "-"), (format(value, "f").rstrip("0").rstrip(".") or "0")])
     return flags
 
 
@@ -163,6 +165,10 @@ def calculate(root, args):
         if machine == "main" and args.lane: cmd += ["--lane", args.lane]
         if args.need: cmd += ["--need", args.need]
         row["argv"] = cmd
+    if args.build_runners:
+        # A portable recipe prefers devbox, then mini2, then main. Do not
+        # queue on a preferred host when a compatible fallback can admit now.
+        return sorted(boxes + list(reversed(macs)), key=lambda r: (r["reason"] != "open", not r["eligible"]))
     # Merge the ordered devbox stream with the two Darwin hosts; sorting all hosts
     # by CPU again would discard the devbox tier/affinity decision.
     def order(row):
@@ -186,6 +192,7 @@ def parser():
     for name in ("need", "os", "arch", "project", "must-local-reason"):
         p.add_argument("--" + name, default="")
     p.add_argument("--profile", choices=("heavy", "medium", "light"), default="heavy")
+    p.add_argument("--build-runners", choices=("devbox", "mini2", "devbox,mini2"), help="runners configured for a portable build")
     p.add_argument("--darwin-build", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--lane", default="")
     p.add_argument("--pin", choices=("main", "mini2", "devbox"))
@@ -281,6 +288,8 @@ def claim(root, args):
 
 def main():
     args = parser().parse_args()
+    if args.build_runners and (args.pin or args.must_local_reason or args.lane):
+        raise ValueError("portable builds cannot pin a host or lane; use heavy-build.sh --needs REASON -- COMMAND for main-only builds")
     if args.lane and (args.pin != "main" or not re.fullmatch(r"heavy-lane-[1-9][0-9]*",args.lane)):
         raise ValueError("--lane requires --pin main and a heavy-lane ID")
     if args.need and not re.fullmatch(r"[\w.:-]+(?:,[\w.:-]+)*", args.need): raise ValueError("invalid --need")

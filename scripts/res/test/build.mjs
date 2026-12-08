@@ -179,7 +179,7 @@ async function stop(child, signal = 'SIGTERM', group = true) {
 }
 const wrapperEnv = { RES_COMMAND: res, HEAVY_BUILD_BY: 'wrapped', HEAVY_BUILD_PROJECT: 'scratch',
   HEAVY_BUILD_TASK: 'T87', HEAVY_BUILD_TIMEOUT: '0.2', HEAVY_BUILD_LANE: '' };
-const wrapped = (command = ['/bin/sh', '-c', 'exit 7'], extra = {}) => start('/bin/bash', [wrapper, ...command], { ...wrapperEnv, ...extra });
+const wrapped = (command = ['/bin/sh', '-c', 'exit 7'], extra = {}) => start('/bin/bash', [wrapper, '--needs', 'private-inputs', ...command], { ...wrapperEnv, ...extra });
 
 try {
   // Pinned incident: lane 2 belongs to another task; no build hold during backoff.
@@ -453,7 +453,7 @@ try {
     { HEAVY_BUILD_LANE: 'heavy-lane-2', HEAVY_BUILD_TIMEOUT: recoveryTimeout });
   await until(() => watchedWait.text.includes('retry in 1s'), 'watched acquisition did not retry', watchedWait);
   await stop(waitingWorker); eq((await watchedWait.done).code, 143); eq(held(), ['heavy-lane-2']); release('heavy-lane-2');
-  eq(run([wrapper, '--watch-pid', String(dead), '/bin/true'], wrapperEnv, '/bin/bash').code, 143); eq(held(), []);
+  eq(run([wrapper, '--needs', 'private-inputs', '--watch-pid', String(dead), '/bin/true'], wrapperEnv, '/bin/bash').code, 143); eq(held(), []);
   // Wrapper signals during the delayed PID validation unwind the already acquired pair.
   for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
     const interrupted = wrapped(['/bin/sleep', '30']);
