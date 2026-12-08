@@ -17,6 +17,7 @@ import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
 import { traeContextWindow } from '../trae-context.mjs';
+import { loginIssue, loginIssueText } from '../company-login.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
@@ -420,6 +421,13 @@ export function presentRoute(plan, view, context) {
   if(plan.kind==='blocked') why.unshift(...plan.reasons.map(r=>r.text));
   why.push(...new Set(plan.rejected.filter(r=>['BROWSER_RUNTIME_UNAVAILABLE','hub-draining'].includes(r.reason?.code)).map(r=>r.reason.text)));
   if(!why.length) why.push(...(plan.reasons??[plan.reason]).filter(Boolean).map((r)=>r.text));
+  const seats = [seat, ...plan.reviewers, ...(plan.reviewerProposals ?? [])];
+  if (seats.some(row => row && !company(candidateParts(snapshot, row.candidate).account))) {
+    for (const a of snapshot.accounts) {
+      const issue = loginIssue(a.kind, a.id, a.companyLogin, snapshot.decisionAt);
+      if (issue) why.push(loginIssueText(issue, true));
+    }
+  }
   if(companyDevice(snapshot)&&plan.reason?.code !== 'DAY_QUOTA_EXHAUSTED'&&!['personal-main-capacity','attempt-reconciliation','hub-draining'].includes(plan.trigger)&&(plan.kind==='defer' || (plan.kind==='blocked' && plan.gates.some(g=>g.kind==='personal-quota')))) {
     const reset=plan.deferUntil??Math.min(...snapshot.accounts.filter(company).map(a=>known(a.denialResetAt)).filter(at=>at>snapshot.decisionAt));
     const question=`No company lane can start now. Use personal quota now, or wait until ${Number.isFinite(reset)?new Date(reset).toISOString():'company lane progress'}?`;

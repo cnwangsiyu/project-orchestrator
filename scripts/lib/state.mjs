@@ -13,6 +13,7 @@ import { BALANCE, readTraeModels, freshLoad, readQueueState, companySnapshot, re
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { withLock, writeJson as atomicJson } from './shared-file.mjs';
 import { readHubState } from './hub-state.mjs';
+import { probeCompanyLogin } from './company-login.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { PERSONAL_LAUNCH_HEADROOM, PERSONAL_DEADLINE_TIE_H, personalLaunchChoice } from './personal-launch.mjs';
 import { activePersonalPriority, personalPriorityGuard, windowIncludes } from './pipeline/personal-priority.mjs';
@@ -254,17 +255,13 @@ const readTtadk = (name, prof, { routing = false } = {}) => {
     // the proxy answers now.
     search: !!prof.searchPort, searchLive: false,
     // Best-effort daily token quota from LLMBox (see the approved exception above); display-only, never routing.
-    usage: null, usageError: null };
+    usage: null, usageError: null, companyLogin: null };
   const bin = prof.ttadkBin && fs.existsSync(prof.ttadkBin) ? prof.ttadkBin : null;
   if (!bin) { out.reason = 'ttadk CLI not found (npm install -g @byted/ttadk@latest --registry=https://bnpm.byted.org, then codex-worker ttadk-setup)'; return out; }
-  try {
-    const st = JSON.parse(execFileSync(bin, ['auth', 'status', '-f', 'json'], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] }));
-    if(!Array.isArray(st?.providers)||st.providers.some(p=>!p||typeof p.provider!=='string')) throw Error('incomplete TTADK auth status');
-    const sso = (st.providers ?? []).find((x) => x.provider === 'sso');
-    out.email = st.account ?? out.email;
-    out.ssoExpiresAt = sso?.expiresAt ? Date.parse(sso.expiresAt) : null;
-    if (sso?.status !== 'active' || (out.ssoExpiresAt && out.ssoExpiresAt <= now)) { out.reason = 'TTADK SSO not logged in or expired (the user runs `! ttadk auth login sso`)'; return out; }
-  } catch (e) { out.statusReadFailed=true; out.reason = `ttadk auth status failed: ${String(e.message).split('\n')[0]}`; return out; }
+  out.companyLogin = probeCompanyLogin('ttadk', bin, { timeout: 30000 });
+  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = 'TTADK SSO status unavailable'; return out; }
+  out.ssoExpiresAt = out.companyLogin.expiresAt;
+  if (out.companyLogin.state !== 'active') { out.reason = 'TTADK SSO not logged in or expired (the user runs `! ttadk auth login sso`)'; return out; }
   // The dashboard's own number, read best-effort; a failure is recorded and changes nothing else.
   try { if (!routing) { const q = readTtadkUsage(bin); out.usage = q.usage; out.usageError = q.usageError; } } catch { out.usageError = 'quota read failed'; }
   try {
@@ -341,12 +338,12 @@ const readTrae = (name, prof, { routing = false } = {}) => {
   const out = { name, kind: 'trae', home: prof.home, hub: prof.hub, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, models: prof.models ?? Object.keys(prof.modelIds ?? {}), modelIds: prof.modelIds ?? {},
     windows: [], resets: null, healthy: false, reason: null, live: false, active: 0, email: null, search: true, searchLive: true,
     // Per-model daily buckets guide route.mjs model choice; they never pause the account or cap concurrency.
-    quota: null, quotaError: null, load: {} };
+    quota: null, quotaError: null, load: {}, companyLogin: null };
   const bin = prof.bin && fs.existsSync(prof.bin) ? prof.bin : null;
   if (!bin) { out.reason = 'TRAE CLI not found (install it, then codex-worker trae-setup)'; return out; }
-  let status = '';
-  try { status = execFileSync('/bin/sh', ['-c', '"$0" login status 2>&1', bin], { encoding: 'utf8', timeout: 30000 }); } catch (e) { status = String(e.stdout ?? ''); if(!/logged in/i.test(status)||/not logged in/i.test(status)) out.statusReadFailed=true; } // it prints to stderr
-  if (!/logged in/i.test(status) || /not logged in/i.test(status)) { out.reason = 'TRAE CLI not logged in (run `traecli login --git-code`, or the user runs `! traecli login --sso`)'; return out; }
+  out.companyLogin = probeCompanyLogin('trae', bin, { timeout: 30000 });
+  if (!out.companyLogin) { out.statusReadFailed = true; out.reason = 'TRAE CLI login status unavailable'; return out; }
+  if (out.companyLogin.state !== 'active') { out.reason = 'TRAE CLI not logged in (the user runs `! traecli login --sso`)'; return out; }
   if (!routing) liftAuthPause(prof.home); // routing observations cannot clear restrictions
   // Its own daily buckets and weekly pool, read best-effort; a failure is recorded and changes nothing else.
   try {

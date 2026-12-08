@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { defaultBoardData, readCardLog, summarizeCards } from './card-log.mjs';
 import { activeModelCooldowns, MODEL_NOT_FOUND } from '../lib/model-availability.mjs';
 import { readQuotaSnapshots } from './quota-history.mjs';
+import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
@@ -458,6 +459,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     },
     workers: (signal) => quota(signal, '--running', '--json').then(parseWorkers),
     quota: (signal) => quotaSource(signal, now),
+    companyLogins: () => companyLoginBanner(shared, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
       .map((row) => row.policy === 'open' ? { ...row, label: deviceNames[row.id] } : { label: '不可用', state: 'unavailable' }),
     audit: async (signal) => {

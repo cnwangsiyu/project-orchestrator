@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { denialFile, activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
 import { cursorAvailability, cursorProfile, CURSOR_EFFORTS, CURSOR_MODELS } from './cursor-lane.mjs';
+import { loginFact, loginIssue, readCompanyLogins } from './company-login.mjs';
 import { createSnapshot } from './pipeline/snapshot.mjs';
 import { policyModel, isAstra, modelId, familyOf, object, array, nonnegative, VERSION } from './pipeline/common.mjs';
 import { dedupeOutcomes } from './pipeline/outcomes.mjs';
@@ -104,6 +105,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   // --dry previews the real decision, so it reads state exactly like a real route (owner 2026-11-15: a preview that
   // skips the refresh showed a stale blocked Claude lane that the real route would not). It only skips logging/rotation.
   const live = env.ROUTE_NOW === undefined && !env.ROUTE_SNAPSHOT_FILE;
+  let monitorLogins = {};
+  if (live) try { monitorLogins = readCompanyLogins(shared); } catch {}
   if (live && !prior) saveRoutingObservations(cachePath,data);
   if (live && !prior && !registryInvalid) for (const a of accounts) {
     const p = profiles[a.name], at = a.seenAt ?? data.checkedAt;
@@ -113,6 +116,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
       try {
         const observed = readAccount(a.name, p);
+        // An independent hub/catalog error need not invalidate a successful login status check.
+        if (loginFact(observed?.companyLogin)) a.companyLogin = observed.companyLogin;
         if(!object(observed)||observed.stateUnknown||observed.statusReadFailed) throw Error('account status read incomplete');
         Object.assign(a, observed, { seenAt: Date.now(), stateUnknown:observed.stateUnknown===true, transport: observed.live === true, statusSource: 'authenticated-status', observationStale:false });
         if (observed.quota === null && object(cached?.codexAccounts?.find(r=>r.name===a.name)?.quota))
@@ -159,6 +164,17 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   data.codexAccounts=accounts;
   if (live && !prior) saveRoutingObservations(cachePath,data);
   if (live) now=Math.max(now,Date.now()); // refreshed samples precede the live decision
+  const loginFor = (kind, name, observed) => {
+    const current = loginFact(observed);
+    const saved = Object.hasOwn(monitorLogins, name) && monitorLogins[name]?.kind === kind ? monitorLogins[name] : null;
+    const monitored = loginFact(saved);
+    const latest = current && (!monitored || current.checkedAt > monitored.checkedAt) ? current : monitored;
+    if (!latest) return null;
+    const issue = loginIssue(kind, name, latest, now);
+    if (!issue) return null;
+    return { state: issue.state, checkedAt: latest.checkedAt, expiresAt: issue.expiresAt,
+      since: loginIssue(kind, name, saved, now)?.state === issue.state ? saved.since ?? issue.since : issue.since };
+  };
   const rows = lines(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
   // A continuation reports a cumulative thread total. Keep the latest finished
   // sample per account, category and thread instead of counting every follow-up.
@@ -497,7 +513,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ? { account: name, cardId: card.id, expiresAt: card.expiresAt } : null;
     }
     if (kind === 'chatgpt' && name === personalPriority?.account) budget.weekly = weeklyProjection(windows, history, now);
-    normalized.push({ id: name, kind, catalog: declared(catalog), auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? a.healthy || quotaDenied : a.live === true)),
+    const companyLogin = loginFor(kind, name, a.companyLogin);
+    normalized.push({ id: name, kind, catalog: declared(catalog), ...(companyLogin ? { companyLogin } : {}),
+      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? a.healthy || quotaDenied : a.live === true)),
       transport: stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? a.healthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
@@ -567,7 +585,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         const capacity = cursorAvailability(cursor, now);
         const catalog = Object.values(CURSOR_MODELS);
         const capabilities = { search: true, 'git-write': false };
+        const companyLogin = loginFor('cursor', 'cursor');
         normalized.push({ id: 'cursor', kind: 'cursor', catalog, auth: true, transport: !capacity.full, health: true,
+          ...(companyLogin ? { companyLogin } : {}),
           capabilities, providerDenied: capacity.cooldownUntil > now, denialResetAt: capacity.cooldownUntil });
         for (const model of catalog) {
           if (!models.has(model)) models.set(model, { id: model, efforts: CURSOR_EFFORTS, capabilities: { search: true } });

@@ -312,7 +312,7 @@ function derive(blocks, now) {
   const continuation = get('continuation');
   const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
     modelCooldowns: get('modelCooldowns') }, now);
-  return { tasks, machines, devices, quota, cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
+  return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
     continuation, ...health, releases, events };
 }
 

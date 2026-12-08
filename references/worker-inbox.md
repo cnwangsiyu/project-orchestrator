@@ -317,6 +317,23 @@ worker names. A respawn remains pending on the board until a subsequent turn rea
 Stop. The scan also records respawn attempts and outcomes in
 `_shared/session-health/actions.jsonl` and outcomes in `_shared/rules-owner-ledger.md`.
 
+### Company login alerts
+
+The same five-minute LaunchAgent checks sign-in status for configured TTADK, TRAE
+and Cursor lanes without running a model or attempting a login. Confirmed expiry or
+sign-out enqueues a risk notice for the rules owner, then repeats once per UTC day
+while the issue remains. A provider-reported deadline also warns once when it is
+less than 12 hours away. Set `COMPANY_LOGIN_WARNING_HOURS` in the monitor's
+environment to change the threshold (0 disables advance warnings).
+
+The existing asynchronous Stop listener can wake the rules owner even with no
+running worker. The duty board's quota section keeps a red line with the manual
+re-login command until recovery. Personal picks and proposals include the login
+reason in the route output and ledger; approval requirements do not change.
+Only status and timestamps leave the probes. An inconclusive probe is not treated
+as sign-out or recovery. Personal accounts and the separate Kerberos keeper are
+not part of this company-lane monitor.
+
 ### Owner installation on macOS
 
 Run from the installed skill with the same Node 22 binary used for the hub LaunchAgents.

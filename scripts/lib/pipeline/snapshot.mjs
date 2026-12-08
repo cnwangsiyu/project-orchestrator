@@ -5,6 +5,7 @@ import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback
 import { activePersonalPriority } from './personal-priority.mjs';
 import { RUN_USAGE_HISTORY_MS } from './ttadk-reserve.mjs';
 import { TRAE_QUEUE_FRESH_MS } from '../trae-queue-evidence.mjs';
+import { loginIssue } from '../company-login.mjs';
 
 export const FRESHNESS = freeze({ cacheMs: 600000, telemetryMs: 1800000, quotaMs: 1800000 });
 // A frozen object alone is not proof that the normalization boundary ran.
@@ -103,8 +104,11 @@ export function createSnapshot(raw, options = {}) {
         : Array.isArray(a.windows) && a.windows.every((w) => object(w) && nonnegative(w.used) && nonnegative(w.resetsAt));
       if (!good) diag(`${prefix}.${key}`, 'OPTIONAL_QUOTA_UNKNOWN');
     }
+    const issue = loginIssue(a.kind, id, a.companyLogin, decisionAt);
     return { id, kind: ['ttadk', 'trae', 'cursor', 'chatgpt', 'claude'].includes(a.kind) ? a.kind : 'UNKNOWN',
-      company: ['ttadk', 'trae', 'cursor'].includes(a.kind), auth: obs(a.auth, `${prefix}.auth`, bool), transport: obs(a.transport, `${prefix}.transport`, bool),
+      ...(issue ? { companyLogin: { state: issue.state, expiresAt: issue.expiresAt,
+        since: issue.since, checkedAt: a.companyLogin.checkedAt } } : {}),
+      company: ['ttadk', 'trae', 'cursor'].includes(a.kind), auth: obs(issue ? false : a.auth, `${prefix}.auth`, bool), transport: obs(a.transport, `${prefix}.transport`, bool),
       health: obs(a.health ?? (Array.isArray(raw.health) && raw.health.every((h) => object(h) && idOK(h.accountId) && typeof h.restricted === 'boolean') ? true : undefined), `${prefix}.health`, bool), catalog,
       capabilities: caps(a.capabilities, `${prefix}.capabilities`), quota,
       ...(object(a.hubDrain) ? { hubDrain: { expiresAt: nonnegative(a.hubDrain.expiresAt)

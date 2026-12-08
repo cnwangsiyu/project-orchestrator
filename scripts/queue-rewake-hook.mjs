@@ -10,6 +10,7 @@ import { orchestrator } from './lib/hook-context.mjs';
 import { readSeen } from './lib/rules-delivery.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 import { nudgeContinuation, waitForContinuation } from './lib/continuation.mjs';
+import { isCompanyLoginWake, LOGIN_ALERT_OWNER } from './lib/company-login.mjs';
 
 import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
 
@@ -49,9 +50,12 @@ async function listen(input) {
     await tail.read();
     return inbox(tail.rows(), owner, readAck(owner));
   };
-  const hasNotice = state => state.pending.some(row => ['queue-stalled', 'queue-choice-failed'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
+  const watchLogin = owner === LOGIN_ALERT_OWNER;
+  const isWakeNotice = row => (watchLogin && isCompanyLoginWake(row))
+    || (['queue-stalled', 'queue-choice-failed'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
+  const hasNotice = state => state.pending.some(isWakeNotice);
   const initial = await snapshot();
-  if (!check && !hasNotice(initial) && !initial.running.some(row => !row.stale)) return;
+  if (!check && !watchLogin && !hasNotice(initial) && !initial.running.some(row => !row.stale)) return;
   const lastRecovery = readWakeRequest(owner);
   const recoveryAt = Date.parse(lastRecovery?.at);
   // A fresh Stop can arm while the old generation is still sleeping.
@@ -68,7 +72,7 @@ async function listen(input) {
           // Deliver the pending prefix together, preserving the shared inbox cursor.
           let woke = false;
           await deliverAsync(owner, async rows => {
-            if (!rows.some(row => ['queue-stalled', 'queue-choice-failed'].includes(row.kind) && row.wake)) return;
+            if (!rows.some(isWakeNotice)) return;
             await writeReason(rows.map(hookEventLine).join('\n'));
             woke = true;
           }, Infinity, { rows: tail.rows() });
@@ -76,7 +80,7 @@ async function listen(input) {
           return 2000;
         }, 2000);
         const running = state.running.some(row => !row.stale);
-        if (!check && !running) return Infinity;
+        if (!check && !watchLogin && !running) return Infinity;
         return running ? 2000 : 30_000;
       },
     });
