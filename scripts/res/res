@@ -279,25 +279,6 @@ def read_json(file, default):
     try: return json.loads(regular_config(file, maximum=1048576))
     except (OSError, ValueError): return default
 
-def overdue_limits(root, today):
-    marker = re.compile(r'#\s*review-by=([0-9]{4}-[0-9]{2}-[0-9]{2})\s+reason=(.+)')
-    for name, entry, maximum in (
-        ('machine.conf', r'([A-Z][A-Z0-9_]*(?:\.[A-Za-z0-9_.-]+)?)\s*=', 65536),
-        ('resources.tsv', r'([A-Za-z0-9_.-]+)\t(?:device|remote|slot|checkout)\t(?:open|ask-user|never)\t[^\t]+\t', 1048576),
-    ):
-        try: lines = regular_config(os.path.join(root, name), maximum).splitlines()
-        except (OSError, ValueError): continue
-        for comment, setting in zip(lines, lines[1:]):
-            annotation = marker.fullmatch(comment.strip())
-            if not annotation: continue
-            item = re.match(entry, setting.lstrip() if name == 'machine.conf' else setting)
-            if not item: continue
-            try: review = datetime.date.fromisoformat(annotation[1])
-            except ValueError: continue
-            if review < today:
-                print('OVERDUE-LIMIT %s:%s review-by=%s reason=%s' % (name, item[1], review, annotation[2]))
-
-
 def journal(root, event, resource, holder, detail):
     with open(os.path.join(root, 'log.tsv'), 'a') as stream:
         stream.write(datetime.datetime.now().strftime('%Y-%m-%d %H:%M') + '\t' + event + '\t' + resource + '\t' + holder + '\t' + detail + '\n')
@@ -990,6 +971,7 @@ fi
 usage() {
   cat <<'EOF'
 res status [<id>]                     show every resource (or one) and who holds it
+res cap set|list|lift                 manage dated temporary compute limits (res cap --help)
 res holder <id> [--by <session>]       JSON lease/queued-request snapshot; no device probes
 res audit [--json]                   read-only host facts, slots and 24-hour allocation (no SSH)
 res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [--until <when>] [--offline] [--pid <pid>] [--disk-gib <GiB>]
@@ -5147,11 +5129,11 @@ case "${1:-}" in
       if local_registry_dynamic; then
         local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
       fi
-      "$RES_PYTHON" -B -c "$RES_MACHINE_SOURCE
-import sys
-overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())" "$RES_DIR"
+      cap_helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/caps.py"
+      if [ -f "$cap_helper" ]; then "$RES_PYTHON" -B "$cap_helper" "$RES_DIR" status; fi
     fi
     if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
+  cap) shift; exec "$RES_PYTHON" -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/caps.py" "$RES_DIR" "$@" ;;
   place-hint) shift; python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from placement import local_hint, mini; local_hint(mini.root_dir(), *sys.argv[2:])' "$(dirname "$(realpath "$RES_SELF_COMMAND")")" "$@" ;;
   place|claim-any) exec python3 -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/placement.py" "$@" ;;
   place-devboxes)
