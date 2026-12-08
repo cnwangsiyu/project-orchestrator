@@ -12,6 +12,8 @@ import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-dev
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine, requireRecoveryOwner } from './dora-android-quarantine.mjs';
 
+import { doraObserveGeneration, doraObserveOptions, doraObserveRecord } from '../lib/device-observe-dora.mjs';
+
 const handlePattern = /^[a-f0-9]{32}$/;
 const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
 const registeredResource = /^(?:device|phone|tablet)$/;
@@ -31,6 +33,7 @@ const allowedOptions = {
   'dora-release': [],
   'dora-renew': ['minutes'],
   ...actionOptions,
+  ...doraObserveOptions,
 };
 
 function parse(verb, args) {
@@ -334,7 +337,10 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       lock(label, assertRunning, () => reconcileAndroid({ root, dir, context, prior: opts.prior,
         receipt: opts.receipt, profile, profiles, assertRunning }), { label: verb }));
   }
-  if (verb !== 'dora-lease') return requestProjectLease(socketPath(lease), { context, options: { verb, generation: lease, ...opts } });
+  if (verb !== 'dora-lease') {
+    const generation = verb === 'record' && lease === undefined ? doraObserveGeneration(root, context) : lease;
+    return requestProjectLease(socketPath(generation), { context, options: { verb, generation, ...opts } });
+  }
   const seconds = minutes(opts.minutes, 3);
   const bundle = opts.bundle, sha256 = opts.sha256, cardId = opts['approved-card'];
   need(bundlePattern.test(bundle ?? '') && shaPattern.test(sha256 ?? ''), 'Dora lease requires an approved package and SHA-256');
@@ -364,7 +370,9 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       const session = { checkCandidate, guard, recordInstall: pending.record, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
-        const execute = projectActions({ profile, context: owner, board, dir, stage: stageApk, ops });
+        const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, ops });
+        const execute = (action, options) => action === 'record'
+          ? doraObserveRecord(options, { dir, ops, assertRunning }) : actions(action, options);
         return serveProjectLease({ socketFile, context: owner, ops, execute, assertRunning, finalized,
           publish: row => emit({ status: 'LEASED', receipt: receiptPath, ...row }),
            authorizeRenew: () => requireProjectRenewal(checkCard, fixture) });
