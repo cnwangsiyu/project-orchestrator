@@ -53,7 +53,7 @@ for (const flags of [{ stakes: 'high' }, { stakes: 'low' }, { background: true }
 const separateDirs = route(required({ cwd: '/fixture/review repo', 'task-dir': '/fixture/review task',
   'trusted-cwd': '/fixture/legacy trusted root' }));
 checkClaude(separateDirs);
-assert.match(separateDirs.pick.command, /cd '\/fixture\/review task' && node/);
+assert.ok(separateDirs.pick.command.includes(`cd '/fixture/review task' && ${process.execPath} `));
 assert.match(separateDirs.pick.command, /The repository under review is \/fixture\/review repo.*git -C or absolute paths.*own worktree for tests/);
 const exclusive = fixture();
 exclusive.personalPriority = { account: 'main', mode: 'exclusive', from: new Date(now - 1000).toISOString(), until: null,

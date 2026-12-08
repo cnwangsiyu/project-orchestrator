@@ -11,7 +11,7 @@ import {readHubDiagnostics,writeHubState} from '../lib/hub-state.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'company-read-'));
 const profiles = path.join(tmp, 'accounts.json'), cache = path.join(tmp, 'quota.json');
-const exec = childProcess.execFileSync, rename = fs.renameSync, exists = fs.existsSync;
+const exec = childProcess.execFileSync, spawn = childProcess.spawnSync, rename = fs.renameSync, exists = fs.existsSync;
 const SOL = 'gpt-6.1-sol';
 const ttadkBin = path.join(tmp, 'ttadk-cli'), traeBin = path.join(tmp, 'trae-cli');
 fs.writeFileSync(ttadkBin, 'fixture'); fs.writeFileSync(traeBin, 'fixture');
@@ -28,7 +28,7 @@ const counts = {};
 const stub = (bin, args) => {
   if (fault !== 'registry-lock') assert.ok(!exists(`${profiles}.lock`), 'slow CLI reads must not hold the registry lock');
   const key = `${bin}:${args[0]}`; counts[key] = (counts[key] ?? 0) + 1;
-  if (bin === 'claude') return 'Current week (all models): 10% used\n';
+  if (path.basename(bin) === 'claude') return 'Current week (all models): 10% used\n';
   if (bin === '/bin/sh') return 'Logged in\n';
   if (bin === 'lsof') return '';
   if (args[0] === 'auth' && args[1] === 'status') return JSON.stringify({ providers: [{ provider: 'sso', status: 'active' }] });
@@ -64,7 +64,13 @@ const checkCompany = (p) => {
   }
   return exists(p);
 };
-fs.existsSync = checkCompany;
+const spawnCompany = (bin, args, options) => {
+  if (bin !== ttadkBin && bin !== traeBin) return spawn(bin, args, options);
+  checkCompany(bin); // Preserve the exceptional-read coverage independently of normal CLI status errors.
+  try { return { status: 0, stdout: bin === traeBin ? 'Logged in\n' : childProcess.execFileSync(bin, args), stderr: '' }; }
+  catch (error) { return { status: null, stdout: '', stderr: '', error }; }
+};
+childProcess.spawnSync = spawnCompany;
 syncBuiltinESMExports();
 try {
   const healthHome=path.join(tmp,'health-reader');fs.mkdirSync(healthHome);
@@ -187,13 +193,15 @@ try {
   fs.writeFileSync(preload, `
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const profiles = ${JSON.stringify(profiles)}, ttadkBin = ${JSON.stringify(ttadkBin)}, traeBin = ${JSON.stringify(traeBin)};
-const SOL = ${JSON.stringify(SOL)}, exists = fs.existsSync, counts = {};
+const SOL = ${JSON.stringify(SOL)}, exists = fs.existsSync, spawn = childProcess.spawnSync, counts = {};
 let fault = process.env.COMPANY_READ_FAULT || '', companyChecks = 0;
 childProcess.execFileSync = ${stub.toString()};
-fs.existsSync = ${checkCompany.toString()};
+const checkCompany = ${checkCompany.toString()};
+childProcess.spawnSync = ${spawnCompany.toString()};
 const stat=fs.statSync;
 fs.statSync=(file,...args)=>file==='/Applications/ChatGPT.app'?{isDirectory:()=>true}:stat(file,...args);
 const childExec=childProcess.execFileSync;
@@ -314,6 +322,7 @@ syncBuiltinESMExports();
   console.log('ok   real 10-second registry-lock contention cannot cache absent company accounts');
   console.log('\nall pass');
 } finally {
-  childProcess.execFileSync = exec; fs.renameSync = rename; fs.existsSync = exists; syncBuiltinESMExports();
+  childProcess.execFileSync = exec; childProcess.spawnSync = spawn;
+  fs.renameSync = rename; fs.existsSync = exists; syncBuiltinESMExports();
   fs.rmSync(tmp, { recursive: true, force: true });
 }

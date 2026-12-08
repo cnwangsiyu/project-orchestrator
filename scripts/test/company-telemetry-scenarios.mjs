@@ -23,7 +23,7 @@ const catalog = { models: [{ id: 'GPT-6.1-Sol', _meta: { trae: { load: { percent
   { id: 'GPT-6.2-Sol', _meta: { trae: { load: { percent: 110 } } } },
   { id: 'GPT-6-Astra', _meta: { trae: { load: { percent: 330 } } } },
   { id: 'GPT-6.1-Terra', _meta: { trae: { load: { percent: null } } } }] };
-const exec = childProcess.execFileSync;
+const exec = childProcess.execFileSync, spawn = childProcess.spawnSync;
 try {
   const parsed = parseTraeModels(catalog, now);
   assert.equal(parsed.load[SOL].percent, 35);
@@ -99,8 +99,10 @@ try {
   fs.writeFileSync(profiles, JSON.stringify({ trae: { kind: 'trae', home: tmp, hub: 'ws://127.0.0.1:1', bin: process.execPath, models: [SOL] } }));
   Object.assign(process.env, { CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache, QUOTA_LOG_FILE: log, QUOTA_LOG: '1', TRAE_PROBE: '0' });
   let catalogs = 0;
+  childProcess.spawnSync = (bin, args, options) => bin === process.execPath && args.join(' ') === 'login status'
+    ? { status: 0, stdout: 'Logged in\n', stderr: '' } : spawn(bin, args, options);
   childProcess.execFileSync = (bin, args) => {
-    if (bin === 'claude') return 'Current week (all models): 10% used\n';
+    if (path.basename(bin) === 'claude') return 'Current week (all models): 10% used\n';
     if (bin === '/bin/sh') return 'Logged in\n';
     if (bin === 'lsof') return '';
     if (args[0] === 'models') { catalogs++; return JSON.stringify(catalog); }
@@ -134,7 +136,7 @@ try {
   assert.equal(readQuotaHistory(log).length, 1);
   readState({ fresh: true });
   assert.equal(readQuotaHistory(log).length, 2);
-  childProcess.execFileSync = exec; syncBuiltinESMExports();
+  childProcess.execFileSync = exec; childProcess.spawnSync = spawn; syncBuiltinESMExports();
   const env = { ...process.env, QUOTA_LOG: '0', TRAE_PROBE: '0' };
   const shown = exec(process.execPath, [path.join(root, 'quota.mjs')], { env, encoding: 'utf8' });
   assert.match(shown, /gpt-6.1-sol load 35%/);

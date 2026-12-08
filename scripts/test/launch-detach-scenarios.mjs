@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ackFile, readEvents } from '../lib/worker-events.mjs';
 import { refreshBoard } from '../lib/task-board.mjs';
 import { shellQuote } from '../lib/pipeline/presentation.mjs';
@@ -160,12 +160,15 @@ try {
   const snapshot = path.join(root, 'snapshot.json');
   const raw = fs.readFileSync(new URL('./fixtures/free-trae-fresh-ttadk-2026-11-15.json', import.meta.url), 'utf8');
   fs.writeFileSync(snapshot, raw);
-  const bin = path.join(root, 'router-fixture-bin');
-  fs.mkdirSync(bin);
   // The fixture substitutes only the worker launcher. Routing and its audit
   // outputs use the real CLI with an immutable synthetic selection snapshot.
-  fs.writeFileSync(path.join(bin, 'node'), `#!/bin/sh\ncase "$1" in\n  */codex-worker.mjs) exec ${quote([process.execPath, fakeWorker, routed])} ;;\nesac\nexec ${shellQuote(process.execPath)} "$@"\n`, { mode: 0o755 });
-  const routeEnv = { ...env, PATH: `${bin}:${env.PATH}`, ROUTE_SNAPSHOT_FILE: snapshot,
+  const preload = path.join(root, 'launch-fixture.mjs');
+  fs.writeFileSync(preload, `if (process.argv[1] === ${JSON.stringify(path.join(scripts, 'codex-worker.mjs'))}) {
+  process.argv.splice(1, Infinity, ${JSON.stringify(fakeWorker)}, ${JSON.stringify(routed)});
+  await import(${JSON.stringify(pathToFileURL(fakeWorker).href)});
+  process.exit(0);
+}\n`);
+  const routeEnv = { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, ROUTE_SNAPSHOT_FILE: snapshot,
     ROUTE_NOW: String(JSON.parse(raw).decisionAt), ROUTE_LOG: '1', ROUTE_LOG_FILE: path.join(root, 'route-log.jsonl') };
   const routeArgs = ['implement', '--project', 'fixture', '--name', 'from-route', '--impact', 'throwaway', '--cwd', routed, '--task-dir', routed];
   const direct = await run(launch, ['--route', ...routeArgs], { env: routeEnv, timeout: 35_000 });
