@@ -52,7 +52,7 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
     && (account.kind !== 'trae' || estimate.balance?.admission?.allowed === true);
 }
 
-function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
+function laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom = null) {
   const queueValue = a.kind === 'trae' ? o => traeQueueValue(o, now) : known;
   const ready = queueValue(l.readyAt), position = queueValue(l.position), drainPerMin = queueValue(l.drainPerMin);
   const state = queueValue(l.queueState);
@@ -61,14 +61,15 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const directReady = position === 0 && state === 'ready', directClear = progressing || directReady;
   // Direct progress wins over coarse congested-sibling/account load evidence.
   const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
-  const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
+  const depleted = a.kind === 'trae' && (dayExhaustion(a,l,now) || headroom?.allowed === false);
+  const quotaMode = depleted ? 'low-priority' : l.mode;
   const dq=known(a.quota.find(q=>q.bucketId===l.modelId)?.usage);
   const liveLowQueue = a.kind === 'trae' && queueValue(l.lowQueue)?.position > 0;
   // An exact-model low-priority queue can be newer than the cached quota mode.
-  const highPriority = !liveLowQueue && availablePriorityQuota(l.mode, dq, now);
+  const highPriority = !liveLowQueue && availablePriorityQuota(quotaMode, dq, now);
   const probe = a.kind === 'trae' && !highPriority && lowPriorityProbe(l, now);
   const observedLowQueue = probe ? probe.state === 'queued' : liveLowQueue;
-  const effectiveMode = liveLowQueue || observedLowQueue ? 'low-priority' : l.mode;
+  const effectiveMode = liveLowQueue || observedLowQueue ? 'low-priority' : quotaMode;
   const congested = !highPriority && !probe && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const queued=probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state);
   const recent = a.kind === 'trae' && isAstra(l.modelId) && !probe ? queueValue(l.recentQueue) : null;
@@ -77,7 +78,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
     && recent.sources.every(source => /^unreadable recent-turn /.test(source));
   // Astra's catalog commonly omits load. Fresh unused units and a healthy hub,
   // with no lane/family/recent-turn queue signal, supply its alternative evidence.
-  const astraNoLoad=!!(a.kind==='trae'&&isAstra(l.modelId)&&load===null
+  const astraNoLoad=!!(a.kind==='trae'&&!depleted&&isAstra(l.modelId)&&load===null
     &&known(a.auth)===true&&known(a.transport)===true&&known(a.health)===true
     &&(l.hubHealthy?known(l.hubHealthy)===true:known(a.health)===true)
     &&dq&&dq.resetsAt>now&&dq.used<dq.limit&&dq.depleted!==true
@@ -86,7 +87,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const resetAt = known(a.denialResetAt);
   let raw = capacityReset ? ttadkEta({ account: { usable: false, quotaOut: { resetsAt: resetAt } }, now, workMin })
     : laneEta({ workMin, requests, position, drainPerMin, state: directlyQueued && drainPerMin > 0 ? 'queued' : state,
-      bucketDepleted: l.mode === 'low-priority'&&!astraNoLoad, congested: congested && !directReady, progressing,
+      bucketDepleted: effectiveMode === 'low-priority'&&!astraNoLoad, congested: congested && !directReady, progressing,
       unknown: ready === null && !directClear && !(position !== null && drainPerMin > 0) && !astraNoLoad, startDelayMin: ready === null ? 0 : Math.max(0, (ready - now) / 60000) });
   // Startup for a new depleted turn is distinct from throughput of running turns.
   const low = (depleted || observedLowQueue || probe) && lowPriorityStart(l, now, probe);
@@ -113,7 +114,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const completionMin = stalled ? null : (raw?.completionMin ?? workMin)
     + (admission ? (startDelayMin ?? 0) - (raw?.startDelayMin ?? 0) : 0);
   return { startDelayMin, completionMin, stalled, unknown, basis, resetAt, admission, queueEstimateMin,
-    load, dq, queued, recentAstraQueue, astraNoLoad, congested };
+    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode: effectiveMode };
 }
 
 export const traeAdmissionForLane = (account, lane, now) => laneStartEstimate(account, lane, now, 1, 1, false).admission;
@@ -138,15 +139,15 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     ? Math.max(workMin, workMinutes(task.category, task.tier, laneHistory)) : workMin;
   const headroom = quotaHeadroom(a, l, snapshot, headroomWorkMin);
   const { startDelayMin, completionMin, stalled, unknown, basis, resetAt, admission, queueEstimateMin,
-    load, dq, queued, recentAstraQueue, astraNoLoad, congested } = laneStartEstimate(a, l, now, workMin, requests, capacityReset);
+    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode } = laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom);
   const uncertainty = [];
   if (stalled) uncertainty.push(reason('estimate', 'ETA_STALLED', 'Fresh queue telemetry reports zero drain or waiting without progress; no finite start/completion estimate.', [candidate.id]));
   if (unknown) uncertainty.push(reason('estimate', 'ETA_UNKNOWN', 'Optimistic fallback; start delay is unmeasured and queue patience is bounded.', [candidate.id]));
   if (rows.length < ETA.historyMin) uncertainty.push(reason('estimate', 'WORK_HEURISTIC', 'Work time uses the versioned tier/category fallback.', [candidate.id]));
   if (workBasis === 'category history')
     uncertainty.push(reason('estimate', 'WORK_COHORT_FALLBACK', 'Work time uses pooled category/effort history, not enough attributed account/model outcomes.', rows.map((r) => r.attemptId)));
-  const noPrioritySpend = a.kind === 'trae' && ['bucket-free', 'low-priority'].includes(l.mode) ? true
-    : a.kind === 'trae' && l.mode === 'priority' ? false : null;
+  const noPrioritySpend = a.kind === 'trae' && ['bucket-free', 'low-priority'].includes(quotaMode) ? true
+    : a.kind === 'trae' && quotaMode === 'priority' ? false : null;
   const costs = l.costs.map((c) => ({ ...c, prioritySpend: noPrioritySpend === true ? false : c.prioritySpend }));
   const q = a.quota.map((q) => known(q.usage)).find((q) => q && q.resetsAt > now), burn = known(a.burn);
   const ttExpiryOpportunity = a.kind === 'ttadk' && q && burn && q.resetsAt === burn.resetsAt
@@ -170,7 +171,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
   const expiryEvidence=expiryOpportunity?{modelId:candidate.modelId,bucketId:a.kind==='ttadk'?'ttadk-daily':candidate.modelId,unit:a.kind==='ttadk'?'tokens':'model-bucket',resetsAt:(a.kind==='ttadk'?q:dq).resetsAt,used:(a.kind==='ttadk'?q:dq).used,limit:(a.kind==='ttadk'?q:dq).limit}:null;
   // Compatibility name retained for serialized route evidence. It now means the
   // lane passes the user-owned TRAE admission threshold, not "load below 60%".
-  const freeNow=admission?.allowed === true && headroom?.allowed !== false;
+  const freeNow=admission?.allowed === true;
   const balance=a.kind==='trae'?{model:candidate.modelId,family:candidate.family,bucketFree:l.mode==='bucket-free',reserveOK,remainingShare,ttadkRemainingShare:ttShare,
     load:load===null?null:{percent:load,source:l.loadSource},queued,freeNow,admission,headroom,
     astraUnitsEvidence:astraNoLoad?{used:dq.used,limit:dq.limit}:null,
@@ -190,7 +191,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     routingStartDelayMin: admission?.allowed ? 0 : startDelayMin,
     routingCompletionMin: admission?.allowed && finite(completionMin) ? completionMin - (startDelayMin ?? 0) : completionMin,
     workMin, workBasis, requests, sampleIds: rows.length >= ETA.historyMin ? rows.map((r) => r.attemptId) : [], costs, noPrioritySpend, expiryOpportunity,expiryEvidence,
-    uncertainty, patienceMin: a.company&&(unknown||basis==='queue'||startDelayMin>0||l.mode==='low-priority') ? patienceMinutes({ now, nextAvailableAt:nextReset }) : null,
+    uncertainty, patienceMin: a.company&&(unknown||basis==='queue'||startDelayMin>0||quotaMode==='low-priority') ? patienceMinutes({ now, nextAvailableAt:nextReset }) : null,
     inputAges: { readyAt: l.readyAt.ageMs, position: l.position.ageMs, drainPerMin: l.drainPerMin.ageMs, progressAt: l.progressAt.ageMs, loadPercent: l.loadPercent.ageMs },
-    balance, headroom, capacityReset, deferUntil: capacityReset ? resetAt : null });
+    balance, headroom, quotaMode, capacityReset, deferUntil: capacityReset ? resetAt : null });
 }

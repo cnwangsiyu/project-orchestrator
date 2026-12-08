@@ -87,6 +87,7 @@ try {
         astraApprovalRef:out.pick?.astraApprovalRef??null,
         reviewClass:plan.task.reviewClass,reviewReason:plan.task.reviewReason,reviewScope:plan.task.reviewScope,reviewOverride:task.flags['review-override']??null,reviewRequired:task.flags['review-required']??null,profileOverride:task.flags['profile-override']??null,
         company:out.pick?.company?out.pick.account:null,owner:owner??null,quota:out.quotaSummary,balance:out.balance,
+        workEstimateMin: plan.primary?.estimate.workMin ?? null,
         candidates:candidateAudit(plan,context.snapshot)};
       try { fs.mkdirSync(path.dirname(context.routeLog),{recursive:true}); fs.appendFileSync(context.routeLog,JSON.stringify(rec)+'\n'); recorded = true; }
       catch(e) { console.error(`route log write failed: ${e.code??e.message}`); }

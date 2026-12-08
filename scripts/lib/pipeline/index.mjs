@@ -8,7 +8,7 @@ import { companyWouldDowngrade, orderCandidates, orderDispatch, prefersPersonalC
 import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
-import { isAstra, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
+import { isAstra, EFFORTS, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
 import { mandatoryClaudeReview } from './policy.mjs';
 
 function assess(task, snapshot, context = {}) {
@@ -79,7 +79,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   }
   const depleted = row => {
     const { account, lane } = candidateParts(snapshot, row.candidate);
-    return unavailableDayQuota(account, lane, snapshot);
+    return unavailableDayQuota(account, lane, snapshot, { estimate: row.estimate });
   };
   const rankedNow = orderDispatch(task, snapshot, complete);
   const optedQueue = task.flags['allow-low-priority-queue'] && rankedNow.winner && depleted(rankedNow.winner);
@@ -110,7 +110,12 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
       suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});
   }
-  const exhausted = assessment.rows.flatMap(r => r.predicates.filter(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)));
+  const capacityRepresentatives = new Map();
+  for (const row of assessment.rows.toSorted((a, b) => EFFORTS.indexOf(a.candidate.effort) - EFFORTS.indexOf(b.candidate.effort))) {
+    if (!row.predicates.every(p => p.ok || ['pAvailable', 'pScopedApproval'].includes(p.ruleId))) continue;
+    if (!capacityRepresentatives.has(row.candidate.laneId)) capacityRepresentatives.set(row.candidate.laneId, row);
+  }
+  const exhausted = [...capacityRepresentatives.values()].flatMap(r => r.predicates.filter(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)));
   if (exhausted.length) {
     const denied = snapshot.accounts.filter(a => company(a) && known(a.providerDenied) === true)
       .map(a => `${a.id} quota denied until ${known(a.denialResetAt) > snapshot.decisionAt ? new Date(known(a.denialResetAt)).toISOString() : 'provider reset (time unknown)'}`);

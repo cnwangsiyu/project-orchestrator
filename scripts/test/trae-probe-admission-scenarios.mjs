@@ -18,11 +18,11 @@ const SOL = 'gpt-6.2-sol', FLASH = 'deepseek-v4.1-flash', TERRA = 'gpt-5.6-terra
 const write = (file,data) => fs.writeFileSync(file,JSON.stringify(data));
 
 async function route({ readyAt, staleProbe = false, queued = false, freshWaiter = false, model = SOL,
-  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false } = {}) {
+  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0 } = {}) {
   const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
   const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
     PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
-  const daily = { [SOL]:{used:80,limit:80,remaining:0,depleted:true,resetsAt} };
+  const daily = { [SOL]:{used:80-remaining,limit:80,remaining,depleted:remaining===0,resetsAt} };
   const profiles = {trae:{kind:'trae',home,hub,modelIds:{[SOL]:SOL}}};
   write(env.CODEX_ACCOUNTS,profiles);
   write(env.PERSONAL_FALLBACK_FILE,{enabled:false});
@@ -92,6 +92,11 @@ const expectSol = r => {
 };
 
 try {
+  const short = await route({ remaining: 1, only: [SOL], ttReady: true });
+  expectSol(short);
+  assert.equal(short.probed, 1, 'short priority headroom uses the same probe path as an empty bucket');
+  assert.equal(short.estimate.headroom.allowed, false);
+  assert.equal(short.estimate.quotaMode, 'low-priority');
   for (const fallback of [FLASH,TERRA]) {
     const only = [SOL,fallback];
     const ready = await route({readyAt:now,only});

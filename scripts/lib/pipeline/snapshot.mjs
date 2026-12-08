@@ -98,7 +98,12 @@ export function createSnapshot(raw, options = {}) {
         ...(partialReset ? { partialReset } : {}),
         priority: obs(q.priority, `${field}.priority`, v => ['available', 'depleted', 'bucket-free'].includes(v), FRESHNESS.quotaMs),
         ...(q.priorityBurn == null ? {} : { priorityBurn: obs(q.priorityBurn, `${field}.priorityBurn`,
-          v => object(v) && finite(v.perTurnPerMin) && v.perTurnPerMin > 0 && typeof v.basis === 'string', FRESHNESS.telemetryMs) }),
+          v => object(v) && (finite(v.perTurnPerMin) && v.perTurnPerMin > 0
+            || v.perTurnPerMin === null && finite(v.aggregatePerMin) && v.aggregatePerMin > 0)
+            && typeof v.basis === 'string', FRESHNESS.telemetryMs) }),
+        ...(q.runningWork == null ? {} : { runningWork: obs(q.runningWork, `${field}.runningWork`,
+          v => Array.isArray(v) && v.every(w => object(w) && typeof w.id === 'string'
+            && nonnegative(w.estimateMin) && nonnegative(w.elapsedMin) && nonnegative(w.remainingMin)), FRESHNESS.cacheMs) }),
         ...(q.runningTurns == null ? {} : { runningTurns: obs(q.runningTurns, `${field}.runningTurns`,
           v => Number.isSafeInteger(v) && v >= 0, FRESHNESS.cacheMs) }) };
     }).sort((a, b) => compare(a.bucketId, b.bucketId));

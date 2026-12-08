@@ -70,8 +70,10 @@ export function checkQuotaWarnings({ data = cachedWorkerQuota(), rows = readEven
         period: bucket.period, resetsAt: bucket.resetsAt, samples: [], notices: {} };
       const matching = running.filter(row => row.account === bucket.account
         && (bucket.model == null || modelId(row.actualModel ?? row.model) === bucket.model));
+      const atSample = quotaRunningWorkers(rows.filter(row => row.t == null ? bucket.sampledAt === now : row.t <= bucket.sampledAt), () => true)
+        .filter(row => row.account === bucket.account && (bucket.model == null || modelId(row.actualModel ?? row.model) === bucket.model));
       const sample = { t: bucket.sampledAt, used: bucket.used, limit: bucket.limit,
-        runningTurns: new Set(matching.filter(row => !['queued', 'waiting'].includes(row.status))
+        runningTurns: new Set(atSample.filter(row => !['queued', 'waiting'].includes(row.status))
           .map(row => JSON.stringify([row.thread ?? row.runId, row.turn]))).size };
       if (saved.samples.at(-1)?.t > sample.t) continue;
       if (saved.samples.at(-1)?.t !== sample.t) saved.samples.push(sample);

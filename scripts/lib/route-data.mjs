@@ -180,7 +180,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       since: loginIssue(kind, name, saved, now)?.state === issue.state ? saved.since ?? issue.since : issue.since };
   };
   const rows = lines(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
-  const priorityQuotaData = readPriorityQuotaData(shared, quotaHistory, now);
+  const priorityQuotaData = readPriorityQuotaData(shared, quotaHistory, now, { routeRows: rows });
   const priorityQuotaPolicy = read(path.join(root, 'scripts/resource-policy.json'), {})?.traePriorityHeadroom ?? {};
   // A continuation reports a cumulative thread total. Keep the latest finished
   // sample per account, category and thread instead of counting every follow-up.
@@ -564,11 +564,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
           && modelId(row.modelId ?? row.model ?? threadModels?.[thread]) === m ? Math.max(latest ?? 0,t) : latest;
       },null) : null;
       const astraRecent = kind === 'trae' && isAstra(m) ? recentAstraQueue(m,queueStatus,threadModels,telemetry,h,now) : null;
-      const probe = kind === 'trae' && home && mode !== 'priority'
+      const probe = kind === 'trae' && home
         ? readLowPriorityProbe(home,m,q?.resetsAt,now) : null;
       // Older workers recorded a no-position ready sample only on work/progress,
       // with no first-work timing when the provider never emitted queue/status.
-      const legacyStart = mode === 'low-priority' && direct?.state === 'ready' && direct.position == null
+      const legacyStart = kind === 'trae' && mode !== 'bucket-free' && direct?.state === 'ready' && direct.position == null
         && !direct.startTracked && direct.lowStart == null && freshTraeQueueTime(direct.t,now)
         && freshTraeQueueTime(direct.lastProgressAt,now);
       const lowStart = legacyStart ? { ...stamp(0,direct.lastProgressAt,queueMs), source:'per-model-ready-progress' }
@@ -667,7 +667,8 @@ export async function acquireDispatchRoute(parsed, options = {}) {
       if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
       const account = snapshot.accounts.find(a => a.id === lane.accountId);
       if (account.hubDrain) continue;
-      const resetsAt = dayExhaustion(account,lane,now)?.until;
+      const short = baseline.trace?.candidates.find(r => r.candidate.laneId === lane.id && r.estimate.headroom?.allowed === false);
+      const resetsAt = dayExhaustion(account,lane,now)?.until ?? short?.estimate.headroom.resetsAt;
       if (!(resetsAt > now)) continue;
       const evidence = key => traeQueueValue(lane[key],now);
       if (evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')

@@ -137,8 +137,13 @@ export function presentRoute(plan, view, context) {
   const quotaHeadroom = [...headroomByLane.values()].map(r => ({
     account: r.candidate.accountId, model: r.candidate.modelId, effort: r.candidate.effort, ...r.estimate.headroom,
   }));
-  for (const h of quotaHeadroom) if (h.verdict === 'QUOTA_HEADROOM' || h.account === c?.accountId && h.model === c?.modelId)
-    why.push(quotaHeadroomText(h.account, h.model, h));
+  const capacityDefer = plan.kind === 'defer' && plan.trigger === 'capacity-reset';
+  for (const h of quotaHeadroom) if (!capacityDefer && (h.verdict === 'QUOTA_HEADROOM' || h.account === c?.accountId && h.model === c?.modelId)) {
+    const row = [...headroomByLane.values()].find(r => r.candidate.accountId === h.account && r.candidate.modelId === h.model);
+    why.push(quotaHeadroomText(h.account, h.model, h) + (h.allowed ? '' : f['allow-low-priority-queue']
+      ? '; low-priority queue explicitly allowed' : row?.estimate.balance?.admission?.allowed
+        ? '; fresh low-priority evidence admits this lane' : '; low-priority admission unavailable'));
+  }
   if(unknownCompany.length) tellUser.push(`company account state unknown or unavailable: ${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')}; check quota.mjs --fresh using an authorized status reader, then replan.`);
   const balanceRows = (plan.trace?.candidates ?? []).filter(r => r.estimate.balance && r.predicates
     .filter(p => !p.ok).every(p => ['ACTIVE_RESTRICTION','DAY_QUOTA_EXHAUSTED','QUOTA_HEADROOM'].includes(p.reason.code)));
@@ -188,7 +193,10 @@ export function presentRoute(plan, view, context) {
   }
   if(t.previousAttempts.some(a=>a.source==='explicit-actual'&&a.actual?.accountStatus==='UNKNOWN'))
     why.push('Prior actual account is unknown; retaining the supplied model/effort floor.');
-  for(const warning of plan.warnings??[]) { why.push(warning.text);tellUser.push(warning.text); }
+  for(const warning of plan.warnings??[]) {
+    if (capacityDefer && ['DAY_QUOTA_EXHAUSTED','QUOTA_HEADROOM'].includes(warning.code)) continue;
+    why.push(warning.text);tellUser.push(warning.text);
+  }
   for(const gate of plan.gates.filter((g)=>g.state==='needsOK')) {
     if(gate.kind==='personal-quota') needsUserOK.push(`personal quota: ${gate.scope?.accounts.join(',')??'reviewer'} needs the user's scoped OK${unknownCompany.length?`; company account state unknown or unavailable (${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')})`:''}`);
     if(gate.kind==='max-effort') needsUserOK.push('max effort');
@@ -358,7 +366,7 @@ export function presentRoute(plan, view, context) {
     const lane = candidateParts(snapshot,c).lane;
     const exhausted = dayExhaustion(account,lane,snapshot.decisionAt);
     if (exhausted && account.kind === 'trae') {
-      const start = unavailableDayQuota(account,lane,snapshot)
+      const start = unavailableDayQuota(account,lane,snapshot, { estimate: seat.estimate })
         ? 'Owner allowed the low-priority queue.' : 'Fresh queue telemetry shows a start within the configured wait.';
       why.push(`${c.accountId}/${c.modelId} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}. ${start}`);
     }

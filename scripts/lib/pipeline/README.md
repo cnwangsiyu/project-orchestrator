@@ -83,33 +83,37 @@ checks, 10,000 generated snapshots and 1,000 transition sequences. Development
 budgets are `PIPELINE_SEEDS` and `PIPELINE_SEQUENCES`. The suite is auto-discovered
 by `node scripts/test/run-all.mjs`.
 
-TRAE priority admission also compares task size with remaining model-bucket units.
-`QUOTA_HEADROOM` means priority quota is used up for this task, rather than a
-provider denial or a claim that its counter has reached the limit. This capacity
-failure follows the existing release, company and personal fallback rules. A
-physically depleted bucket still uses the existing measured low-priority queue
-admission; an expiring bucket does not override Sol release preference.
+TRAE priority admission compares task size with remaining model-bucket units.
+`scripts/resource-policy.json` owns `traePriorityHeadroom.perTurnPerMin` (default
+0.30 units/minute) and `safetyFactor` (default 0.8, minimum 0.8). Optional
+`ROUTE_QUOTA_BURN_PER_TURN_MIN` and `ROUTE_QUOTA_SAFETY_FACTOR` overrides enter the
+immutable `priorityQuotaPolicy` snapshot, so a replay uses the same settings.
 
-`scripts/resource-policy.json` configures the `traePriorityHeadroom` fields
-`perTurnPerMin` (default 0.30 units/minute) and `safetyFactor` (default 0.8).
-Recent same-account/model numeric
-quota samples within two hours supply a measured rate (the highest positive rate
-over intervals of at least five minutes, ignoring counter decreases and changed
-limits/reset periods). Samples with matching positive concurrent-turn counts
-are divided by that count; older aggregate samples remain a conservative upper
-bound for one turn. The warning sampler records counts for future estimates.
-No credentials, provider requests or live probes are needed for this calculation.
+Burn history keeps aggregate bucket rates distinct from per-turn rates. Quota-log
+samples use the account's `trae.sampledAt`, aligning with warning samples rather
+than the later log write. Counts refer to the sample time, reconstructed from
+public worker lifecycle events when needed. Positive known counts provide worker
+minutes over each interval; otherwise the rate remains aggregate. The estimator
+uses a median of longer 30–60-minute windows when available, falling back to
+5–60-minute windows. A short peak is not every worker's burn rate.
 
-Required headroom is `task minutes × per-turn rate × safety factor`, plus the
-full projected burn of existing live turns on this bucket over the same task
-interval and the age of the quota sample. Existing turns are counted across
-owners, deduplicated by thread/turn, and excluded once finished, reporting, known
-queued/waiting or dead. Missing history uses the default. Timing history from
-another effort on the same lane prevents missing history from reducing the
-reservation. The default safety factor is 0.8, covering at least 80% of the task
-estimate; `ROUTE_QUOTA_SAFETY_FACTOR` can override it (minimum 0.8), and
-`ROUTE_QUOTA_BURN_PER_TURN_MIN` overrides the positive fallback rate. Both values enter
-the immutable snapshot as `priorityQuotaPolicy` for deterministic replays.
-JSON and text output show remaining units, estimated need, running-turn reserve
-and `ADMITTED`/`QUOTA_HEADROOM`. TTADK's account units and personal quota gates
-retain their existing policies.
+The new task uses an attributable per-turn rate or the configured default.
+Existing live turns reserve only their own remaining estimate (estimate minus
+elapsed, floor zero, capped at 90 minutes), using recorded route/work estimates or
+the existing account/model/category timing fallbacks. Unknown ordinary turns use
+the 30-minute category fallback, rather than the new task's duration. An aggregate
+rate is reserved once across those remaining turn-minutes, never multiplied as a
+per-turn rate. All work is prorated to time before the bucket reset; post-reset
+work is not charged to the expiring bucket. Counter age is accounted separately.
+JSON includes the estimates, remaining turn-minutes, rate basis and required units.
+
+`QUOTA_HEADROOM` is per-task depletion. It falls through to the same low-priority
+admission as a physically empty bucket: fresh exact-model queue/start/probe facts,
+the 15-minute threshold, or `--allow-low-priority-queue`. The planner's `quotaMode`
+records that capacity class; it does not force a provider mode or redeem quota.
+A short priority bucket is eligible for the same probe and cached evidence paths.
+Only when this fallback cannot serve does pAvailable reject it with QUOTA_HEADROOM
+and the low-priority reason. Release, company and personal capacity decisions use
+that same result. Text distinguishes low-priority admission from remaining units;
+reset deferrals show one relevant effort per lane rather than repeating all stages.
+TTADK's account-unit capacity and personal approval policies remain independent.

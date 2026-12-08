@@ -88,15 +88,14 @@ export function pAvailable(t, s, c) {
   }
   if (known(a.providerDenied) === true) return deny('pAvailable', 'PROVIDER_QUOTA_DENIED', 'Provider explicitly denied quota capacity.', c,
     { reconsiderAt: known(a.denialResetAt) > s.decisionAt ? known(a.denialResetAt) : null });
-  const exhausted = unavailableDayQuota(a, l, s);
+  const estimate = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
+    ? estimateCandidate(t, s, c) : null;
+  const exhausted = unavailableDayQuota(a, l, s, { estimate });
   if (exhausted && !(a.kind === 'trae' && t.flags['allow-low-priority-queue']))
-    return deny('pAvailable', 'DAY_QUOTA_EXHAUSTED', `${a.id}/${m.id} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}${exhausted.reason ? '; ' + exhausted.reason : ''}`, c,
+    return deny('pAvailable', exhausted.code ?? 'DAY_QUOTA_EXHAUSTED', exhausted.headroom
+      ? `${quotaHeadroomText(a.id, m.id, exhausted.headroom)}; low-priority admission: ${exhausted.reason}`
+      : `${a.id}/${m.id} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}${exhausted.reason ? '; ' + exhausted.reason : ''}`, c,
       { reconsiderAt: exhausted.until });
-  const headroom = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
-    ? estimateCandidate(t, s, c).headroom : null;
-  if (headroom && !headroom.allowed)
-    return deny('pAvailable', 'QUOTA_HEADROOM', quotaHeadroomText(a.id, m.id, headroom), c,
-      { reconsiderAt: headroom.resetsAt });
   return pass('pAvailable');
 }
 export function pCapabilities(t, s, c) {

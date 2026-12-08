@@ -104,7 +104,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
   if (!max.length) return null;
   const unavailable = row => {
     const { account, lane } = candidateParts(snapshot, row.candidate);
-    if (unavailableDayQuota(account, lane, snapshot) || row.predicates.some(predicate => !predicate.ok && capacityCodes.includes(predicate.reason?.code))) return true;
+    if (unavailableDayQuota(account, lane, snapshot, { estimate: row.estimate }) || row.predicates.some(predicate => !predicate.ok && capacityCodes.includes(predicate.reason?.code))) return true;
     const queueValue = account.kind === 'trae' ? o => traeQueueValue(o,snapshot.decisionAt) : known;
     if (queueValue(lane.position) === 0 && queueValue(lane.queueState) === 'ready') return false;
     const position = queueValue(lane.position), drain = queueValue(lane.drainPerMin);
@@ -231,7 +231,7 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
       if (failures.some(p => !capacityCodes.includes(p.reason?.code)
         && !(p.reason?.code === 'EXCLUDED' && excludedAfterInfrastructure(task,r.candidate)))) return null;
       const usage = known(a.quota.find(q => q.bucketId === r.candidate.modelId)?.usage);
-      const exhausted = a.fallbackUnavailable || unavailableDayQuota(a, candidateParts(snapshot,r.candidate).lane, snapshot) || usage && usage.resetsAt > snapshot.decisionAt
+      const exhausted = a.fallbackUnavailable || unavailableDayQuota(a, candidateParts(snapshot,r.candidate).lane, snapshot, { estimate: r.estimate }) || usage && usage.resetsAt > snapshot.decisionAt
         && (usage.depleted === true || usage.used >= usage.limit);
       const denied = failures.length || restrictedFor(r.candidate);
       if (exhausted || denied) reasons.push(`${a.id}/${r.candidate.modelId} ${exhausted?'exhausted':'restricted/unavailable'}`);
@@ -265,7 +265,11 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
         continue;
       }
       if (allCompanyUnknown) return null;
-      const dayLimit = unavailableDayQuota(a, candidateParts(snapshot,r.candidate).lane, snapshot);
+      const dayLimit = unavailableDayQuota(a, candidateParts(snapshot,r.candidate).lane, snapshot, { estimate: r.estimate });
+      if (dayLimit?.headroom && failures.every(p => p.reason?.code === 'QUOTA_HEADROOM')) {
+        explanations.push(`${a.id}/${r.candidate.modelId}: priority headroom insufficient; low-priority admission: ${dayLimit.reason}`);
+        continue;
+      }
       if (dayLimit && failures.every(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code))) {
         explanations.push(`${a.id}/${r.candidate.modelId}: daily quota exhausted; ${dayLimit.reason ?? 'provider reset pending'}`);
         continue;

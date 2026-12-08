@@ -59,7 +59,7 @@ export function orderCandidates(task, snapshot, rows) {
   if (task.flags['allow-low-priority-queue']) {
     const immediate = cohort.filter(r => {
       const { account, lane } = candidateParts(snapshot, r.candidate);
-      return r.ok && !r.estimate.stalled && !unavailableDayQuota(account, lane, snapshot);
+      return r.ok && !r.estimate.stalled && !unavailableDayQuota(account, lane, snapshot, { estimate: r.estimate });
     });
     if (immediate.length) cohort = immediate;
   }
@@ -189,7 +189,7 @@ export function orderCandidates(task, snapshot, rows) {
     && (r.estimate.confidence !== 'UNKNOWN' || parts(r).account.kind === 'trae' && ready(r))
     && (parts(r).account.kind !== 'trae' || ready(r)));
   const finishRanked = timed.length > 0 && !adversarial(task) && (!task.flags['allow-low-priority-queue']
-    || timed.some(r => !unavailableDayQuota(parts(r).account,parts(r).lane,snapshot)));
+    || timed.some(r => !unavailableDayQuota(parts(r).account,parts(r).lane,snapshot, { estimate: r.estimate })));
   let finishComparison = null;
   if (finishRanked) {
     const { anchor, rows: leaders } = finishLeaders(timed);
@@ -385,8 +385,8 @@ export function orderDispatch(task, snapshot, rows) {
     const hardSol = task.tier === 'hard' && c.modelId === 'gpt-6.2-sol' && solRung;
     if (account.kind !== 'trae' || !(equivalent || solFallback || hardSol || selectedPolicyModel)
       || known(account.health) !== true || known(account.transport) !== true) return false;
-    if (selectedPolicyModel && lane.mode === 'low-priority') return r.estimate.balance?.admission?.allowed === true;
-    if (lane.mode !== 'priority') return false;
+    if (selectedPolicyModel && (r.estimate.quotaMode ?? lane.mode) === 'low-priority') return r.estimate.balance?.admission?.allowed === true;
+    if ((r.estimate.quotaMode ?? lane.mode) !== 'priority') return false;
     const usage = known(account.quota.find(q => q.bucketId === c.modelId)?.usage);
     return usage && usage.resetsAt > snapshot.decisionAt && usage.used < usage.limit
       && !usage.depleted && (usage.remaining == null || usage.remaining > 0)
