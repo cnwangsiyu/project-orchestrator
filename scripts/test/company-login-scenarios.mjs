@@ -140,6 +140,9 @@ try {
     assert.match(text, /! traecli login --sso/);
     assert.match(text, /cursor-worker\/bin\/run-cursor" login/);
   }), true);
+  raw.ttadk = ttadk('expired', nextExpiry);
+  assert.equal(tick(), 0);
+  assert.equal(await deliver('delivery-a', () => assert.fail('the same expiry reappeared after a signed-out sample')), false);
 
   const model = 'gpt-6.1-sol';
   const fixture = path.join(temp, 'snapshot.json'), log = path.join(temp, 'routes.jsonl');

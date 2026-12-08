@@ -15,12 +15,14 @@ export async function deliverCompanyLoginOutages(owner, emit, { shared = rulesSh
   if (!release) return false;
   try {
     let seen;
-    try { seen = JSON.parse(readRegularFile(file)); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; seen = {}; }
-    const pending = outages.filter(({ account, event }) => !Object.hasOwn(seen, account) || seen[account] !== event);
+    try { seen = new Set(JSON.parse(readRegularFile(file))); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; seen = new Set(); }
+    const eventKey = ({ account, event }) => `${account}:${event}`;
+    const pending = outages.filter(row => !seen.has(eventKey(row)));
     if (!pending.length) return false;
     await emit(pending.map(row => loginIssueText(row)).join('\n'));
-    writeJson(file, { ...seen, ...Object.fromEntries(pending.map(({ account, event }) => [account, event])) });
+    for (const row of pending) seen.add(eventKey(row));
+    try { writeJson(file, [...seen]); } catch { /* Output succeeded; retry its receipt on a later hook. */ }
     return true;
   } finally { release(); }
 }
