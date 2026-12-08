@@ -70,6 +70,7 @@ assert.equal(checked.status, 0, checked.stderr || checked.error?.message);
 withDeviceFixture(({ lease, update, register, bundle, label, project, task, app, pass, blocked,
   packageDir, appPin, approval, addCard, registryPath, calls, dir }) => {
   const id = 'iphone11', runner = 'org.example.fixture.wda', card = 'C-fixture-alert';
+  const url = 'file:///private/var/containers/Bundle/Application/fixture/Fixture.app/';
   const base = [...app, '--wda-bundle', runner, '--wda-name', 'Fixture WDA', '--wda-session', 'FWDA'];
   const args = [...base, ...approval(card)];
   const tap = [...args, '--element-id', 'fixture.record'];
@@ -79,7 +80,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   const evidence = (kind, ...args) => JSON.parse(blocked(kind, ...args).stdout).details;
   lease(id);
   register(id);
-  update({ wdaTap: true, wdaRunnerPid: 201, wdaBundle: runner });
+  update({ wdaTap: true, wdaRunnerPid: 201, wdaBundle: runner, coreAppURL: url });
   addCard(card, { ...scope, deviceTestAlerts: true });
   addCard('C-no-alert-grant', scope);
   addCard('C-explicit-alerts', { ...scope, deviceTestAlerts: ['contacts'] });
@@ -138,5 +139,23 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(systemClicks().length, before + 5);
   assert.ok(!calls().some(row => row.tool === 'wda' && row.args[0] === 'POST'
     && /\/alert\/(?:accept|dismiss)|\/wda\/tap/.test(row.args[1])));
+
+  // Seed the exact public identity an earlier card-approved install would have recorded.
+  const crossLease = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+  crossLease.devices[id][bundle].installProof = {
+    schema: 1, sha256: appPin, cardId: card, project, task, observedAt: new Date().toISOString(),
+    identity: { bundle, name: label, version: '2.0/2', url, team: 'ABCDEFGHIJ', applicationId: 'ABCDEFGHIJ.' + bundle },
+  };
+  fs.writeFileSync(registryPath, JSON.stringify(crossLease));
+  lease(id, { start: Math.floor(Date.now() / 1000) - 100 });
+  update({ iosPID: 200, wdaSystemAlerts: [camera] });
+  const beforeCrossLease = calls().length;
+  blocked('PROTECTED_APP', 'tap', id, ...tap);
+  blocked('PROTECTED_APP', 'tap', id, ...tap, '--auto-alerts');
+  blocked('PROTECTED_APP', 'alert', id, ...args, '--accept');
+  blocked('PROTECTED_APP', 'alert', id, ...args, '--dismiss');
+  blocked('PROTECTED_APP', 'launch', id, ...args, '--auto-alerts');
+  assert.ok(!calls().slice(beforeCrossLease).some(row => row.tool === 'wda'
+    || row.tool === 'xcrun' && row.args.includes('launch')));
 });
 console.log('device-kit ios-alert scenarios passed');
