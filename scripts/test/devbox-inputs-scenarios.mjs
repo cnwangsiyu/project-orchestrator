@@ -33,17 +33,37 @@ try {
   assert.equal(uploadSeconds({ ...coldArchive, seedBytes: 40e6 },{at:1000,MBps:2},1001),40,'estimate uses the wire archive, not the inner file size');
   assert.equal(placement([{slot:'cold',host:'one'}],[{...coldArchive,seedBytes:40e6}],{},{},{now:1001,uploadRates:{one:{at:1,MBps:10}}})[0].unmeasuredUpload,true);
   let time = 0;
-  const watch = watchSeedUpload(100e6, () => 60000 - time, () => time);
-  watch.observe({phase:'receive-extract',bytesReceived:0});
-  time = 9000; assert.equal(watch.check(),null,'a partial sample window cannot refuse');
-  time = 10000; watch.observe({phase:'receive-extract',bytesReceived:30e6});
-  assert.equal(watch.check(),null,'healthy initial transfer fits');
-  time = 20000; watch.observe({phase:'receive-extract',bytesReceived:31e6});
-  assert.deepEqual(watch.check(),{archiveBytes:100e6,MBps:0.1,estimateSec:690,remainingSec:40,remainingBytes:69e6},'use recent receiver rate rather than a fast start');
-  time = 34000; assert.equal(watch.check(),null,'transport cannot be called stalled based on report jitter');
-  time = 35000; assert.deepEqual(watch.check(),{archiveBytes:100e6,MBps:0,estimateSec:null,remainingSec:25,remainingBytes:69e6},'detect a full window with no receipt progress');
-  watch.observe({phase:'verify',bytesReceived:100e6});
-  time = 40000; assert.equal(watch.check(),null,'do not treat verification as a stalled upload');
+  const monitor = (budget, plannedMBps = 5) => {
+    time = 0;
+    const watch = watchSeedUpload(1e9, () => budget - time, { now:() => time, plannedMBps });
+    const receive = (at, bytesReceived, phase = 'receive-extract') => {
+      time = at; watch.observe({ phase, bytesReceived }); return watch.check();
+    };
+    receive(0,0);
+    return { watch, receive };
+  };
+  const roomy = monitor(3655000);
+  assert.equal(roomy.receive(40000,200e6),null);
+  time = 55000; assert.equal(roomy.watch.check(),null,'15s without a report is not fatal with 3600s remaining');
+  time = 101000; assert.equal(roomy.watch.check(),null,'even a longer stall still fits when it has not consumed the slack');
+  assert.equal(roomy.receive(105000,700e6),null,'a healthy link can recover after a stall');
+  const noisy = monitor(270000);
+  assert.ok(uploadSeconds(coldArchive,{at:1000,MBps:5},1001)<270,'the guarded preflight admits this transfer');
+  assert.equal(noisy.receive(10000,30e6),null,'do not refuse on the noisy 3 MB/s first window');
+  assert.equal(noisy.receive(20000,90e6),null,'wait for a meaningful share of the wire bytes');
+  assert.equal(noisy.receive(30000,160e6),null,'cumulative rate recovers');
+  const slow = monitor(240000, 10);
+  assert.equal(slow.receive(10000,65e6),null);
+  assert.equal(slow.receive(19000,105e6),null,'even enough bytes need a minimum observation time');
+  assert.deepEqual(slow.receive(25000,125e6),{archiveBytes:1e9,MBps:5,estimateSec:233.75,remainingSec:215,remainingBytes:875e6},
+    'a sustained rate that cannot fit is refused with the preflight margin');
+  assert.equal(slow.receive(26000,1e9,'verify'),null,'verification is not part of the receiver rate');
+  const stalled = monitor(155000, 10);
+  assert.equal(stalled.receive(20000,200e6),null);
+  time = 39000; assert.equal(stalled.watch.check(),null,'a quiet receiver still has slack');
+  time = 55000;
+  assert.deepEqual(stalled.watch.check(),{archiveBytes:1e9,MBps:10,estimateSec:115,remainingSec:100,remainingBytes:800e6},
+    'the stall itself consumed the remaining slack');
   const [input] = manifest([`name=sdk,hash=${hash},rebuildable=yes,cost=27m,size=20`]);
   assert.throws(()=>manifest([`name=sdk,name=other,hash=${hash},rebuildable=yes,cost=1s,size=1`]));
   assert.equal(input.costSec,1620); assert.equal(duration('43s'),43);

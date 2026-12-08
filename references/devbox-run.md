@@ -108,6 +108,8 @@ publish its exit; the remote deadline itself is exact.
 Summaries, shards and attempts expose `outcome`: `success`, `command-failed`,
 `command-timeout`, `queue-transfer-timeout`, `cancelled`, `preparation-failed`
 or `runner-failed` (a later runner operation failed after a successful command).
+Prewarm summaries can also report `already-cached` (exit 0) or `nothing-seeded`
+(exit 75).
 Timeouts also record `expiredBudget: "command"` or `"queue-transfer"` on shards
 and attempts. Queue/transfer expiry prints “queue/transfer limit reached;
 command did not get its budget” and is a preparation limit, with exit 125.
@@ -697,10 +699,13 @@ within the selected host; omitting `--host` keeps all eligible CN boxes.
 Prewarm uses only nonblocking `res take`, never `wait` or `wait-pool`. A held
 heavy or light slot makes the box busy; quarantined boxes are also skipped.
 It rechecks holder and quarantine state after taking its own slot and returns
-it without starting a command if another holder appeared. By default busy boxes
-are skipped immediately. With `--wait-idle MIN` (greater than 0, up to 120), if no
-host that needs work is idle, prewarm polls for one without holding a lease. The
-wait is capped by and deducted from `--queue-timeout`.
+it without starting a command if another holder appeared. By default prewarm
+never waits for a busy box to become idle. Input prewarm checks the cache on each
+host in parallel, with a 10-second per-host deadline for the lock, root lookup,
+and hash verification. A timed-out check is recorded in `prewarm.hosts[].cacheCheck`
+and does not count as a cache hit. With `--wait-idle MIN` (greater than 0, up to
+120), if no host that needs work is idle, prewarm polls for one without holding a
+lease. The wait is capped by and deducted from `--queue-timeout`.
 
 `summary.json` records `prewarm.seededHostCount`, `prewarm.seededHosts`,
 `prewarm.alreadyCachedHosts`, `prewarm.warmedHosts` (completed commands), and
@@ -708,9 +713,10 @@ wait is capped by and deducted from `--queue-timeout`.
 successful input prewarm unless all eligible hosts have all requested inputs:
 in that case a live verification reports `already-cached` without uploading.
 Otherwise a no-work prewarm exits 75 with `nothing-seeded`, even if no shards
-were started. A command-only prewarm must complete its command on at least one
-host to succeed. Prewarm does not move a failed attempt to another box, rerun it,
-or accept unit sharding.
+were started. No open slot matching the requested capabilities is a hard error,
+not `nothing-seeded`. A command-only prewarm must complete its command on at
+least one host to succeed. Prewarm does not move a failed attempt to another box,
+rerun it, or accept unit sharding.
 New arrivals can still start after the idle check; niceness limits interference.
 This command is intended for a nightly-review caller. The runner does not
 install or schedule a nightly job.
@@ -1395,14 +1401,18 @@ can be admitted immediately, but the runner does not spend the rest of the budge
 queuing when only unmeasured alternatives remain. Suitable cached or measured
 hosts can still be waited for within budget. A failed bounded probe can be retried
 once per host; exhaustion also exits 75.
-For a cache miss of at least 32 MiB without a sample from the last 15 minutes,
-the admitted runner first measures a 16 MiB upload, bounded by 45 seconds and the
-remaining input budget. Its scratch data is cleaned before proceeding. Probe
-progress and host reselection never renew the overall queue/input deadline. If
-the receiver's progress shows the remaining bytes cannot fit, only that upload
-is stopped early. Measured refusals report archive size, measured rate, estimated
-seconds and remaining budget: prewarm the archive or size `--queue-timeout` for the
-full archive at the measured rate plus other preparation time.
+For a file or directory seed with a packed archive of at least 32 MiB, a cache
+miss without a rate sample from the last 15 minutes triggers a 16 MiB upload
+probe after admission. The probe is bounded by 45 seconds and the remaining
+input budget; its scratch data is cleaned before proceeding. Probe progress and
+host reselection never renew the overall queue/input deadline. During the
+upload, the runner uses the cumulative receiver rate and the same estimate
+margin as preflight, after at least 20 seconds and 10% of the wire bytes. A pause
+alone is not a refusal unless it eats the remaining slack. A budget refusal does
+not override a hard failure on another slot. Measured refusals report archive
+size, measured rate, estimated seconds and remaining budget: prewarm the archive
+or size `--queue-timeout` for the full archive at the measured rate plus other
+preparation time.
 
 To inspect a link and local disk explicitly, use
 `node scripts/devbox-run.mjs probe-upload --host <registered-host> --out <new-task-directory> --reason '<why this host>' [--mib 16..64]`.

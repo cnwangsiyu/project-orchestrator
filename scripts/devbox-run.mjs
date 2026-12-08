@@ -409,7 +409,7 @@ function ownChild(child) {
     && child.signalCode === null && child.kill(sig);
 }
 
-export function execute(file, args, { input, inputFile, outputFile, outputScope, appendOutput = false, onBytes, onStderrLine, onStdoutLine, onOutput, timeout = 60000, state, abortSignal, cancellable = true, rawCapture = !onOutput && !outputFile, interceptStderr, interceptStdout, env = process.env, strictOutput = true, deferOutputEnd = false } = {}) {
+export function execute(file, args, { input, inputFile, outputFile, outputScope, appendOutput = false, onBytes, onStderrLine, onStdoutLine, onOutput, timeout = 60000, killGrace = 30000, state, abortSignal, cancellable = true, rawCapture = !onOutput && !outputFile, interceptStderr, interceptStdout, env = process.env, strictOutput = true, deferOutputEnd = false } = {}) {
   if (outputFile) assertMaskTarget(outputFile, { scope: outputScope });
   return new Promise(resolve => {
     const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'], env });
@@ -432,7 +432,7 @@ export function execute(file, args, { input, inputFile, outputFile, outputScope,
     const signalChild = ownChild(child);
     if (state && cancellable) state.children.add(signalChild);
     let killTimer;
-    const stop = () => { signalChild('SIGTERM'); killTimer ??= setTimeout(() => signalChild('SIGKILL'), 30000); };
+    const stop = () => { signalChild('SIGTERM'); killTimer ??= setTimeout(() => signalChild('SIGKILL'), killGrace); };
     sink?.on('error', error => { sinkFailed = true; spawnError = `output file ${error.code || 'write failure'}`; child.stdout.resume(); stop(); });
     sink?.on('drain', () => child.stdout.resume());
     resetTimeout(timeout);
@@ -1502,11 +1502,13 @@ async function sshCall(row, operation, data, opts = {}) {
     : remoteCommand(operation, treeScript(operation, remoteScripts[operation], pythonHeader, data), data);
   let muxRetried = false;
   for (let retry = 0; ; retry++) {
+    const timeout = opts.deadline === undefined ? opts.timeout : Math.min(opts.timeout ?? Infinity, opts.deadline - Date.now());
+    if (opts.deadline !== undefined && timeout <= 0) return { code:124, timedOut:true, stdout:'', stderr:'SSH deadline expired' };
     let started = false;
     const marker = `DEVBOX_STARTED_${randomUUID()}`;
     const command = base.replace('\n', `\nprintf '%s\\n' ${quote(marker)} >&2\n`);
     const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['upload-probe', 'seed', 'artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
-      ...opts, interceptStderr: line => { if (line === marker) { started = true; return true; } return false; },
+      ...opts, timeout, interceptStderr: line => { if (line === marker) { started = true; return true; } return false; },
     });
     opts.state?.currentAttemptTiming?.addBytes(result.stdinBytes || 0, result.stdoutBytes || 0);
     if (opts.state?.sshControlDir) (opts.state.sshTargets ||= new Map()).set(row.target, row);
@@ -2214,10 +2216,11 @@ export async function makeBundle(snapshot, known, state) {
 }
 
 // Local short critical sections merge shared JSON without losing another shard's host/key.
-export async function withStateLock(file, operation, maxAttempts = 1500, state) {
+export async function withStateLock(file, operation, maxAttempts = 1500, state, deadline) {
   const lock = `${file}.lock`, owner = path.join(lock, 'owner');
   for (let attempt = 0; ; attempt++) {
     if (state?.cancel) throw Object.assign(Error('cancelled while waiting for state lock'), { code: state.cancel });
+    if (deadline !== undefined && Date.now() >= deadline) throw Object.assign(Error(`state lock deadline expired: ${lock}`), { code:124 });
     try { fs.mkdirSync(lock); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -2230,7 +2233,7 @@ export async function withStateLock(file, operation, maxAttempts = 1500, state) 
       else dead = age > 30000;
       if (dead) { try { fs.rmSync(lock, { recursive: true, force: true }); } catch { /* another waiter removed it */ } continue; }
       if (attempt >= maxAttempts) throw Error(`state lock busy: ${lock} held by pid ${holder ?? 'unknown'} for ${Math.round(age / 1000)}s`);
-      await pause(50);
+      await pause(Math.min(50, (deadline ?? Infinity) - Date.now()));
     }
   }
   try { fs.writeFileSync(owner, String(process.pid)); } catch { /* best effort */ }
@@ -2240,11 +2243,11 @@ export async function withStateLock(file, operation, maxAttempts = 1500, state) 
   } finally { fs.rmSync(lock, { recursive: true, force: true }); }
 }
 
-async function mergeState(file, key, value, state) {
+async function mergeState(file, key, value, state, deadline) {
   return withStateLock(file, () => {
     let data = {}; try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     data[key] = value; writeJSON(file, data);
-  }, undefined, state);
+  }, undefined, state, deadline);
 }
 
 function dynamicMetricHosts() {
@@ -2324,7 +2327,7 @@ function discoveredRoot(root) {
   return typeof root === 'string' && root.startsWith('/') && root.endsWith('/devbox-run') && !root.includes('\0') && !root.split('/').includes('..');
 }
 
-async function resolveHostRoot(row, state, { deadline } = {}) {
+async function resolveHostRoot(row, state, { deadline, killGrace } = {}) {
   const cacheFile = path.join(cacheDir(), 'devbox-hosts.json');
   return withStateLock(path.join(cacheDir(), `devbox-probe-${row.host}`), async () => {
   let cache = {}; try { cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -2337,25 +2340,25 @@ async function resolveHostRoot(row, state, { deadline } = {}) {
     const timeout = Math.min(usable ? 10000 : 60000, deadline === undefined ? Infinity : deadline - Date.now());
     if (timeout <= 0) {
       if (usable) return row.registeredRoot || entry.root;
-      throw Error('root probe deadline expired');
+      throw Object.assign(Error('root probe deadline expired'), { code:124 });
     }
     try {
-      const probed = JSON.parse(checked(await ssh(row, 'probe', { user: row.user, root: row.registeredRoot ?? undefined }, { state, timeout, noRetry: usable || deadline !== undefined }), 'root probe').trim());
+      const probed = JSON.parse(checked(await ssh(row, 'probe', { user: row.user, root: row.registeredRoot ?? undefined }, { state, timeout, deadline, killGrace, noRetry: usable || deadline !== undefined }), 'root probe').trim());
       if (probed.user !== row.user || !Number.isInteger(probed.cores) || probed.cores < 1
           || !Number.isFinite(Date.parse(probed.probedAt))
           || (row.registeredRoot ? probed.root !== row.registeredRoot : !discoveredRoot(probed.root))) throw Error('invalid host probe facts');
       entry = probed;
-      await mergeState(cacheFile, row.host, entry, state);
+      await mergeState(cacheFile, row.host, entry, state, deadline);
     } catch (error) {
       if (!usable || state.cancel || /permission denied|gssapi|authentication failed/i.test(error.message)) throw error;
       // Keep last-known hardware/root without renewing the observation age.
       entry = { ...entry, retryProbeAfter: Date.now() + 60000 };
-      await mergeState(cacheFile, row.host, entry, state);
+      await mergeState(cacheFile, row.host, entry, state, deadline);
       console.error(`devbox-run: stale host probe ${row.host}; refresh unavailable, retaining last-known facts`);
     }
   }
   return row.registeredRoot || entry.root;
-  }, deadline === undefined ? undefined : Math.max(1, Math.floor((deadline - Date.now()) / 50)), state);
+  }, deadline === undefined ? undefined : Infinity, state, deadline);
 }
 
 async function prepareSeeds(opts, temp, state) {
@@ -2426,12 +2429,13 @@ async function recordUploadRate(host, sample, state) {
 function requireInputHost(plan) {
   const scores=Object.values(plan.slots);
   if (scores.some(value=>value.eligible)) return;
-  const reasons=scores.flatMap(value=>value.hardReasons);
-  const refusals = new Map();
-  for (const score of scores) if (score.uploadBudget && !refusals.has(score.host))
-    refusals.set(score.host, `${score.hardReasons.join('; ')}; ${score.uploadBudget.map(describeUploadBudget).join('; ')}`);
-  if (refusals.size) throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', refusals);
-  throw Error('no eligible host: '+reasons.join('; '));
+  if (scores.length && scores.every(score => score.uploadBudget)) {
+    const refusals = new Map();
+    for (const score of scores) if (!refusals.has(score.host))
+      refusals.set(score.host, `${score.hardReasons.join('; ')}; ${score.uploadBudget.map(describeUploadBudget).join('; ')}`);
+    throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', refusals);
+  }
+  throw Error('no eligible host: '+scores.flatMap(score=>score.hardReasons).join('; '));
 }
 
 function uploadBudgetError(reason, refusals) {
@@ -2442,13 +2446,14 @@ function uploadBudgetError(reason, refusals) {
 const verifiedInput = (entry, input, now, ttlSec) => entry && (!input.path || entry.path === input.path)
   && Number.isFinite(entry.verifiedAt) && 0 <= now - entry.verifiedAt && now - entry.verifiedAt < ttlSec;
 
-async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare, lockAttempts=24000, readOnly=false }={}) {
+async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare, readOnly=false, deadline }={}) {
   const settings = opts.inputSettings || inputSettings(sharedDir());
   const file = indexFile(cacheDir(),row.host); fs.mkdirSync(path.dirname(file),{recursive:true});
   // Verification holds the lock across SSH hashing; other shards wait for it (up to 20 min) and then reuse the fresh index.
   return withStateLock(file, async () => {
     const index = readIndex(cacheDir(),row.host), now=Date.now()/1000;
-    const root = prepare?.data.root || await hostRoot(row,state,{deadline:Date.now()+timeout});
+    const sshOptions = deadline === undefined ? {state,timeout} : {state,deadline,noRetry:true,killGrace:1000};
+    const root = prepare?.data.root || await hostRoot(row,state,{deadline:deadline ?? Date.now()+timeout,killGrace:sshOptions.killGrace});
     const probes=[];
     for (const input of inputs) {
       const key=inputKey(input)+(input.warm?'+'+row.slot:'');
@@ -2459,7 +2464,7 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
         let affinities={}; try { affinities=JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-affinity.json'),'utf8')); } catch(error) {if(error.code!=='ENOENT')throw error;}
         const previous=affinities[opts.affinity] || (opts.warmCost !== undefined ? affinities[opts.legacyAffinity] : undefined);
         if(previous?.host!==row.host || previous?.slot!==row.slot || !Number.isFinite(Date.parse(previous.time)) || Date.parse(previous.time)>Date.now()+1000) continue;
-        const legacyPath=JSON.parse(checked(await ssh(row,'warm-path',{root,project:opts.project,key:opts.snapshot.storeKey,slot:row.slot},{state,timeout}),'warm workspace verification'));
+        const legacyPath=JSON.parse(checked(await ssh(row,'warm-path',{root,project:opts.project,key:opts.snapshot.storeKey,slot:row.slot},sshOptions),'warm workspace verification'));
         if(!legacyPath) continue;
         entry={path:legacyPath,legacyAffinityAt:Date.parse(previous.time)/1000};
       }
@@ -2470,7 +2475,7 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
       const result=await ssh(row,prepare ? 'inputs-ready' : 'inputs',{root,inputs:probes,affinity:opts.affinity,
         ...(prepare ? { control: prepare.data.control, paths, defaultPaths: Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root,input)])) } : {}),
         ...(readOnly ? { readOnly:true } : {}),
-        legacyAffinity:opts.warmCost !== undefined ? opts.legacyAffinity : undefined},{state,timeout});
+        legacyAffinity:opts.warmCost !== undefined ? opts.legacyAffinity : undefined},sshOptions);
       const response=JSON.parse(checked(result,'input verification'));
       const records=prepare ? response.records : response;
       if (prepare) prepare.result=response;
@@ -2484,7 +2489,7 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
       writeJSON(file,index);
     }
     return index;
-  }, lockAttempts, state);
+  }, 24000, state, deadline);
 }
 async function inputPlan(opts,rows,state) {
   const settings=opts.inputSettings || inputSettings(sharedDir()), indices={}, holds={}, durations={};
@@ -2563,10 +2568,11 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
     if(estimate && estimate.estimateSec >= remainingSec)
       throw refuse('seed upload estimate exceeds remaining input budget', { ...estimate, remainingSec });
     const started=performance.now();
+    let verified;
     try {
     if (input.seedFile) {
       const timeout = remaining(), archiveBytes = input.seedBytes;
-      const abort = new AbortController(), watch = watchSeedUpload(archiveBytes,remaining);
+      const abort = new AbortController(), watch = watchSeedUpload(archiveBytes,remaining,{plannedMBps:estimate?.MBps});
       let receiver, overBudget, result;
       const timer = setInterval(() => {
         if (state.cancel || overBudget) return;
@@ -2583,16 +2589,25 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
         });
       } finally { clearInterval(timer); }
       const durationSec = (performance.now()-started)/1000;
+      if (overBudget && result.code && !state.cancel && remaining() > 0) {
+        // Killing SSH can race the receiver's atomic publish. Only a live hash
+        // readback (not sender bytes or the last progress line) proves success.
+        try {
+          const index = await verifyInputs(row,[input],opts,state,{force:true,deadline:Date.now()+remaining()});
+          if (index.inputs[inputKey(input)]?.path === target) verified = index;
+        } catch { /* Unconfirmed; keep the budget refusal. */ }
+      }
+      if (!result.code || verified) overBudget = null;
       const transfer = { name:input.name, archiveBytes, streamedBytes:result.stdinBytes || 0, durationSec,
         averageMBps:(result.stdinBytes || 0)/1e6/Math.max(durationSec,0.001), timeoutSec:timeout/1000,
-        exit:overBudget ? 75 : result.code, ...(receiver ? { receiver } : {}),
-        ...(overBudget ? { budgetRefusal:overBudget } : {}) };
+        exit:overBudget ? 75 : verified ? 0 : result.code, ...(receiver ? { receiver } : {}),
+        ...(overBudget ? { budgetRefusal:overBudget } : {}), ...(verified ? { publishRecovered:true } : {}) };
       (attempt.seedTransfers ||= []).push(transfer);
-      if(!transfer.exit && transfer.streamedBytes>=1024*1024 && durationSec>=1) await recordUploadRate(row.host,{at:Date.now()/1000,MBps:transfer.averageMBps,bytes:transfer.streamedBytes,seconds:durationSec},state);
+      if(!result.code && transfer.streamedBytes>=1024*1024 && durationSec>=1) await recordUploadRate(row.host,{at:Date.now()/1000,MBps:transfer.averageMBps,bytes:transfer.streamedBytes,seconds:durationSec},state);
       emit(`[shard ${opts.shard}] input seed transfer ${JSON.stringify(transfer)}\n`);
       if (overBudget) throw refuse('seed upload stopped: estimated remaining transfer exceeds budget',
-        { ...overBudget, name:input.name, plannedMBps:overBudget.MBps || estimate?.MBps || 0 });
-      checked(result,'input seed');
+        { ...overBudget, name:input.name });
+      if (transfer.exit) checked(result,'input seed');
     }
     else {
       const job=`mkdir -p ${quote(path.posix.dirname(target))} && DEVBOX_INPUT_PATH=${quote(target)} bash -c ${quote(input.seedCommand)}`;
@@ -2608,7 +2623,7 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
       recordRun();
       checked(await ssh(row,'inspect',{...data,reuseAllowed:false},{state,timeout:remaining()}),'post-seed preparation');
     }
-    const verified=await verifyInputs(row,[input],opts,state,{force:true,timeout:remaining()});
+    verified ||= await verifyInputs(row,[input],opts,state,{force:true,timeout:remaining()});
     if (!verified.inputs[inputKey(input)]) throw Error(`seed hash/size mismatch for ${input.name}`);
     const seed={name:input.name,key:inputKey(input),durationSec:(performance.now()-started)/1000,path:target};
     attempt.seeds.push(seed); emit(`[shard ${opts.shard}] seeded ${input.name}; hash verified\n`);
@@ -2726,6 +2741,7 @@ async function planPrewarm(opts, state) {
     if (!rows.length)
       throw Error(`ineligible prewarm host ${opts.host}: no open slot satisfies required capabilities and exclusions`);
   }
+  if (!rows.length) throw Error('no open slot provides all required capabilities');
   if (rows.some(row => !row.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
   const dir = sharedDir(), blocked = quarantinedHosts(dir), hasInputs = opts.inputs.length > 0;
   const cacheOnly = hasInputs && opts.command.trim() === 'true';
@@ -2736,9 +2752,9 @@ async function planPrewarm(opts, state) {
     if (state.cancel || blocked.has(host)) return;
     const isCached = index => opts.inputs.every(input => verifiedInput(index.inputs[inputKey(input)], input, Date.now()/1000, settings.ttlSec));
     try {
-      const index = await verifyInputs(row, opts.inputs, opts, state, { force:true, readOnly:true, timeout:15000, lockAttempts:100 });
+      const index = await verifyInputs(row, opts.inputs, opts, state, { force:true, readOnly:true, deadline:Date.now()+10000 });
       if (isCached(index)) cached.add(host);
-    } catch (error) { checks.set(host, error.message); }
+    } catch (error) { checks.set(host, error.code === 124 ? 'cache verification timed out' : `cache verification failed: ${error.message}`); }
   }));
   const idle = host => !quarantinedHosts(dir).has(host) && !heldSlots(dir, host).length;
   const waitingSince = performance.now(), waitMs = Math.min(opts.waitIdle || 0, opts.queueTimeout) * 60000;
@@ -2763,14 +2779,15 @@ async function planPrewarm(opts, state) {
   const blockedAfter = quarantinedHosts(dir);
   const planned = new Set(plans.map(plan => plan.host));
   const hosts = byHost.map(([host]) => {
-    if (planned.has(host)) return { host, outcome:'planned' };
-    if (blockedAfter.has(host)) return { host, outcome:'quarantined', reason:'host is quarantined' };
+    const cacheCheck = checks.get(host), record = { host, ...(cacheCheck ? {cacheCheck} : {}) };
+    if (planned.has(host)) return { ...record, outcome:'planned' };
+    if (blockedAfter.has(host)) return { ...record, outcome:'quarantined', reason:'host is quarantined' };
     if (cached.has(host)) return { host, outcome:'already-cached', reason:'all requested inputs already cached and verified'
       + (cacheOnly ? '' : '; host was not idle for the command') };
     const timeout = waitMs > 0 && waitedMs >= waitMs - 1 && !ready.length;
-    return { host, outcome:timeout ? 'wait-idle-timeout' : 'busy',
+    return { ...record, outcome:timeout ? 'wait-idle-timeout' : 'busy',
       reason:(timeout ? 'host did not become idle within the --wait-idle/queue budget' : 'host was not idle')
-        + (checks.has(host) ? `; cache verification failed: ${checks.get(host)}` : '') };
+        + (cacheCheck ? `; ${cacheCheck}` : '') };
   });
   return { plans, hosts, hasInputs, cacheOnly, waitedMs };
 }
@@ -2786,16 +2803,16 @@ function prewarmOutcome(prewarm, shards, exit) {
       return record;
     }
     const { host } = record;
-    if (shard?.skipped) return { host, outcome:'skipped', reason:attempt?.prewarmSkipReason || 'slot became unavailable' };
-    if (!shard || shard.exit) return { host, outcome:'failed', reason:attempt?.error || attempt?.returnError || attempt?.message || shard?.error || 'no shard result' };
+    if (shard?.skipped) return { ...record, outcome:'skipped', reason:attempt?.prewarmSkipReason || 'slot became unavailable' };
+    if (!shard || shard.exit) return { ...record, outcome:'failed', reason:attempt?.error || attempt?.returnError || attempt?.message || shard?.error || 'no shard result' };
     if (!prewarm.cacheOnly) warmedHosts.push(host);
-    if (seededHosts.includes(host)) return { host, outcome:'seeded', reason:'new inputs seeded and verified' };
-    if (!prewarm.hasInputs) return { host, outcome:'warmed', reason:'prewarm command completed' };
+    if (seededHosts.includes(host)) return { ...record, outcome:'seeded', reason:'new inputs seeded and verified' };
+    if (!prewarm.hasInputs) return { ...record, outcome:'warmed', reason:'prewarm command completed' };
     if (!attempt?.unseededInputs?.length) {
       alreadyCachedHosts.push(host);
-      return { host, outcome:'already-cached', reason:'all requested inputs already cached and verified' };
+      return { ...record, outcome:'already-cached', reason:'all requested inputs already cached and verified' };
     }
-    return { host, outcome:'inputs-missing', reason:'no inputs seeded: ' + attempt.unseededInputs.map(input => input.name).join(', ') };
+    return { ...record, outcome:'inputs-missing', reason:'no inputs seeded: ' + attempt.unseededInputs.map(input => input.name).join(', ') };
   });
   const eligible = hosts.filter(host => host.outcome !== 'quarantined');
   const receipt = { seededHostCount:seededHosts.length, seededHosts, alreadyCachedHosts, warmedHosts, idleWaitSec:prewarm.waitedMs/1000, hosts };
@@ -3393,9 +3410,9 @@ async function shard(opts) {
       } catch (error) {
         attempt.exit = state.cancel || error.code || 1; attempt.error = error.message;
         if (error.bundleDiagnostics) attempt.bundleDiagnostics = error.bundleDiagnostics;
+        if (error.uploadBudgetRefusal) attempt.uploadBudgetRefusal=true;
         if (error.infraFailure) attempt.infraFailure = true;
         else if (error.inputTransferDeadline) attempt.inputTransferDeadline=true;
-        if (error.uploadBudgetRefusal) attempt.uploadBudgetRefusal=true;
         else if (/permission denied|gssapi|authentication failed/i.test(error.message)) attempt.authenticationBlocked = true;
         emit(`[shard ${opts.shard}] ${error.message}\n`);
       } finally {
@@ -3637,8 +3654,12 @@ async function shard(opts) {
     }
     const last = attempts.at(-1);
     const flaky = Boolean(firstFailure && last?.exit === 0);
-    let exit = state.cancel || (flaky && !opts.allowFlaky ? firstFailure : last?.exit ?? 1);
-    const outcome = state.cancel ? commandOutcome(exit, budgets.expiredBudget, undefined, Boolean(last?.commandExit !== undefined)) : commandOutcome(exit, last?.expiredBudget, undefined, Boolean(last?.commandExit !== undefined));
+    // A measured refusal on an alternate must not hide a hard failure
+    // on a host already tried (for example a disk guard).
+    const result = last?.exit === 75 && last.uploadBudgetRefusal && !last.cleanupUnconfirmed && !last.returnError
+      ? attempts.findLast(attempt => attempt.diskGuard || failedSlots.has(attempt.slot)) || last : last;
+    let exit = state.cancel || (flaky && !opts.allowFlaky ? firstFailure : result?.exit ?? 1);
+    const outcome = state.cancel ? commandOutcome(exit, budgets.expiredBudget, undefined, Boolean(last?.commandExit !== undefined)) : commandOutcome(exit, result?.expiredBudget, undefined, Boolean(result?.commandExit !== undefined));
     if (!state.cancel && exit !== 0 && last?.outcome === 'success') outcome.outcome = 'runner-failed';
     try { writeJSON(stateFile, { shard: opts.shard, updatedAt: new Date().toISOString(), status: 'complete', slot: last?.slot || null, exit, outcome: outcome.outcome, resEvents }); }
     catch { state.stop(74); exit = state.cancel; }

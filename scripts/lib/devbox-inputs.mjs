@@ -72,31 +72,31 @@ export function describeUploadBudget({ name, archiveBytes, MBps, estimateSec, re
   return `input ${name}: archive ${archiveBytes} bytes${remainingBytes === undefined ? '' : ` (${remainingBytes} bytes remaining)`}, measured ${Number(MBps.toPrecision(3))} MB/s, estimated ${seconds}, remaining budget ${Math.floor(remainingSec)}s; prewarm the archive or size --queue-timeout for the full archive at a sustained measured rate${suggested} plus other preparation`;
 }
 
-export function watchSeedUpload(archiveBytes, remaining, now = () => performance.now()) {
-  let receiving = false, baseline, latest, lastAdvance;
+export function watchSeedUpload(archiveBytes, remaining, { now = () => performance.now(), plannedMBps } = {}) {
+  let receiving = false, started, latest, checked;
   return {
     observe(progress) {
       receiving = progress.phase === 'receive-extract';
       if (!receiving) return;
       const at = now(), bytesReceived = progress.bytesReceived;
-      if (!latest || bytesReceived > latest.bytesReceived) lastAdvance = at;
-      if (!latest || bytesReceived >= latest.bytesReceived) latest = { at, bytesReceived };
-      baseline ??= latest;
+      started ??= at;
+      if (!latest || bytesReceived > latest.bytesReceived) latest = { at, bytesReceived };
     },
     check() {
       if (!receiving || !latest || latest.bytesReceived >= archiveBytes) return null;
-      let MBps = 0;
-      // Reports are about five seconds apart. Measure between reports rather
-      // than against the polling clock, and tolerate jitter before calling a stall.
-      if (now() - lastAdvance < 15000) {
-        const elapsedSec = (latest.at - baseline.at) / 1000;
-        if (elapsedSec < 10 || latest.bytesReceived <= baseline.bytesReceived) return null;
-        MBps = (latest.bytesReceived - baseline.bytesReceived) / 1e6 / elapsedSec;
-        baseline = latest;
-      }
-      const remainingBytes = archiveBytes - latest.bytesReceived;
-      const estimateSec = transferSeconds(remainingBytes, MBps), remainingSec = remaining() / 1000;
-      return estimateSec >= remainingSec ? { archiveBytes, MBps, estimateSec: Number.isFinite(estimateSec) ? estimateSec : null, remainingSec, remainingBytes } : null;
+      const elapsedSec = (latest.at - started) / 1000;
+      const observedMBps = elapsedSec >= 20 && latest.bytesReceived >= archiveBytes * 0.1
+        ? latest.bytesReceived / 1e6 / elapsedSec : null;
+      const remainingBytes = archiveBytes - latest.bytesReceived, remainingSec = remaining() / 1000;
+      const quietSec = (now() - latest.at) / 1000;
+      // Rate decisions use a new cumulative sample, not the polling clock. In
+      // a stall, keep the last credible rate and wait until the pause eats its slack.
+      const stalled = quietSec >= Math.max(15, Math.min(60, (remainingSec + quietSec) / 4));
+      const MBps = stalled ? observedMBps ?? plannedMBps : observedMBps;
+      if (!MBps || !stalled && (latest === checked || quietSec >= 5)) return null;
+      if (!stalled) checked = latest;
+      const estimateSec = budgetSeconds(remainingBytes, MBps);
+      return estimateSec >= remainingSec ? { archiveBytes, MBps, estimateSec, remainingSec, remainingBytes } : null;
     },
   };
 }

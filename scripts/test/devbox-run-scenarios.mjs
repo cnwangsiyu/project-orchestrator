@@ -191,12 +191,20 @@ if(op==='seed'&&c.seedStall){
  await sleep(60000);return;
 }
 if(op==='seed'&&c.slowSeed){
- let bytesReceived=0;
- const report=()=>console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
- report();
- for(let i=0;i<12;i++){await sleep(4000);bytesReceived+=process.stdin.read(65536)?.length||0;report();}
+ // Drain the local pipe but script the receiver's observed throughput.
+ process.stdin.resume();
+ if(c.seedPublishOnAbort)process.once('SIGTERM',()=>{
+  fs.mkdirSync(path.dirname(d.path),{recursive:true});
+  fs.copyFileSync(path.join(c.dir,'source','large.bin'),d.path);
+  event('seed-publish-race',{host});process.exit(143);
+ });
+ for(let i=0;i<12;i++){
+  console.error('DEVBOX_INPUT_SEED='+JSON.stringify({phase:'receive-extract',bytesReceived:i*800000,readSec:0,extractSec:0,verifySec:0,publishSec:0}));
+  await sleep(4100);
+ }
  process.exit(1);
 }
+if(op==='inputs'&&d.readOnly&&c.prewarmHashStall===host)await sleep(60000);
 if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
@@ -652,6 +660,7 @@ async function prewarmScenarios() {
   assert.ok(repeated.events().filter(event => event.host).every(event => event.host === '192.0.2.2'));
   returned(repeated);
   for (const [flags, message] of [
+    [['--need', 'unregistered-capability'], /no open slot provides all required capabilities/],
     [['--host', ''], /unknown prewarm host/],
     [['--host', '192.0.2.99'], /unknown prewarm host 192\.0\.2\.99/],
     [['--host', '192.0.2.3'], /ineligible prewarm host 192\.0\.2\.3/],
@@ -661,8 +670,8 @@ async function prewarmScenarios() {
     [['--host', '192.0.2.1', '--exclude-slot', 'devbox-cn-1,devbox-cn-light'], /ineligible prewarm host 192\.0\.2\.1/],
   ]) {
     const rejected = fixture(), failed = await run(rejected, ['prewarm', ...flags]);
-    assert.notEqual(failed.code, 0); assert.match(failed.stderr, message);
-    assert.deepEqual(rejected.events(), [], 'invalid requested host must not contact or acquire another host');
+    assert.equal(failed.code, 1); assert.match(failed.stderr, message);
+    assert.deepEqual(rejected.events(), [], 'invalid prewarm placement must not contact or acquire a host');
     returned(rejected);
   }
   const regular = fixture(), regularRun = await run(regular, ['--host', '192.0.2.1', '--host', '192.0.2.2']); ok(regularRun);
@@ -709,7 +718,7 @@ async function prewarmScenarios() {
   assert.ok(!health.events().some(event => ['probe', 'run', 'take'].includes(event.op)));
   fs.writeFileSync(healthFile, JSON.stringify({ '192.0.2.1': { manual: true }, '192.0.2.2': { quarantinedUntil: 1 } }));
   const expired = await run(health, ['prewarm']); ok(expired); assert.equal(expired.summary.shards.length, 1); returned(health);
-  const inputs = fixture({inputPlacement:true});
+  const inputs = fixture({inputPlacement:true,prewarmHashStall:'192.0.2.2'});
   const {hash} = await fingerprint(path.join(inputs.repo,'source.txt'));
   const archive = `name=package,hash=${'a'.repeat(64)},archiveHash=${hash},rebuildable=yes,cost=1s,size=0.01,seed=source.txt`;
   const flags = ['prewarm','--input',archive];
@@ -724,6 +733,10 @@ async function prewarmScenarios() {
     const cold = await run(inputs,flags,'true'); nothing(cold);
     assert.equal(cold.summary.shardPlan.count,0);
     assert.ok(cold.summary.prewarm.hosts.every(host => host.outcome === 'busy'));
+    assert.equal(cold.summary.prewarm.hosts[1].cacheCheck,'cache verification timed out');
+    assert.match(cold.summary.message,/192\.0\.2\.2: host was not idle; cache verification timed out/);
+    delete inputs.config.prewarmHashStall;
+    fs.writeFileSync(inputs.env.DEVBOX_FIXTURE,JSON.stringify(inputs.config));
     const bounded = await run(inputs,[...flags,'--wait-idle','0.1','--queue-timeout','0.025'],'true'); nothing(bounded);
     assert.ok(bounded.summary.prewarm.hosts.every(host => host.outcome === 'wait-idle-timeout'));
     assert.ok(bounded.summary.prewarm.idleWaitSec >= 1.4 && bounded.summary.prewarm.idleWaitSec < 4);
@@ -1539,10 +1552,13 @@ async function uploadBudgetScenarios() {
   } finally { fs.rmSync(held,{recursive:true}); }
   returned(busy);
 
-  const slowed = make({slowSeed:true});
-  fs.writeFileSync(rateFile(slowed),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:100}}));
-  const aborted = await run(slowed,['--input',input,'--queue-timeout','0.6',
-    '--exclude-host','192.0.2.2','--exclude-reason','fixture measures the chosen connection'],'true');
+  const slowed = make({slowSeed:true}), raced = make({slowSeed:true,seedPublishOnAbort:true});
+  for (const target of [slowed,raced]) {
+    fs.writeFileSync(rateFile(target),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:100}}));
+  }
+  const flags = ['--input',input,'--queue-timeout','0.8',
+    '--exclude-host','192.0.2.2','--exclude-reason','fixture measures the chosen connection'];
+  const [aborted, recovered] = await Promise.all([run(slowed,flags,'true'),run(raced,flags,'true')]);
   assert.equal(aborted.code,75,aborted.stdout+aborted.stderr);
   const attempt = aborted.summary.shards[0].attempts[0], transfer = attempt.seedTransfers[0];
   assert.equal(transfer.exit,75);
@@ -1552,7 +1568,36 @@ async function uploadBudgetScenarios() {
   assert.match(attempt.error,/archive \d+ bytes \(\d+ bytes remaining\), measured [\d.]+ MB\/s, estimated \d+s, remaining budget \d+s; prewarm the archive or size --queue-timeout/);
   assert.ok(slowed.events().every(event=>event.op!=='run'));
   returned(slowed);
-  console.log('PASS slow cold probe refuses before seed, only a nonwaiting cold alternate claim, and receiver slowdown cancels seed early');
+  ok(recovered);
+  assert.ok(raced.events().some(event=>event.op==='seed-publish-race'));
+  const recoveredAttempt = recovered.summary.shards[0].attempts[0];
+  assert.equal(recoveredAttempt.seedTransfers[0].exit,0);
+  assert.equal(recoveredAttempt.seedTransfers[0].budgetRefusal,undefined);
+  assert.equal(recoveredAttempt.seedTransfers[0].publishRecovered,true);
+  assert.equal(recoveredAttempt.seeds.length,1,'live hash readback confirms the archive published as SSH was aborted');
+  returned(raced);
+
+  const disk = make({diskFailHost:'192.0.2.1'});
+  fs.writeFileSync(rateFile(disk),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:100},'192.0.2.2':{at:Date.now()/1000,MBps:0.2}}));
+  const mixed = await run(disk,['--input',input,'--queue-timeout','1'],'true');
+  assert.equal(mixed.code,72,mixed.stdout+mixed.stderr);
+  assert.equal(mixed.summary.shards[0].attempts[0].diskGuard,true);
+  assert.equal(mixed.summary.shards[0].attempts[1].uploadBudgetRefusal,true);
+  returned(disk);
+
+  const pinned = make();
+  const pinnedPath = path.join(pinned.dir,'remote','192.0.2.1','data00','alice','devbox-run','inputs','pin',hash);
+  fs.mkdirSync(path.dirname(pinnedPath),{recursive:true});
+  fs.copyFileSync(path.join(pinned.repo,'large.bin'),pinnedPath);
+  fs.writeFileSync(rateFile(pinned),JSON.stringify({'192.0.2.1':{at:Date.now()/1000,MBps:0.2}}));
+  const missing = await run(pinned,['--input',input,'--input',`name=pin,hash=${hash},rebuildable=no,cost=1s,size=0.1`,'--queue-timeout','1'],'true');
+  assert.equal(missing.code,1,missing.stdout+missing.stderr);
+  assert.match(missing.summary.shards[0].attempts[0].error,/missing non-rebuildable input pin/);
+  const scores = Object.values(missing.summary.shards[0].attempts[0].inputPlan.slots);
+  assert.ok(scores.some(score=>score.uploadBudget) && scores.some(score=>!score.uploadBudget&&!score.eligible));
+  assert.ok(!pinned.events().some(event=>event.op==='take'));
+  returned(pinned);
+  console.log('PASS cold probe, nonwaiting alternate, sustained receiver slowdown, publish race and hard failure precedence');
 }
 
 async function seedPolicyScenarios() {
@@ -1662,7 +1707,22 @@ async function hygieneScenarios() {
   console.log('PASS dirty nested submodules preserve patches, name previous job and clean checkout succeeds');
 }
 
+async function preparationInfraCleanup() {
+  const f = fixture({muxMessage:'mm_send_fd: send fds failed\nPermission denied (gssapi-with-mic)\n',muxFailures:4});
+  const result = await run(f);
+  assert.equal(result.code,255,result.stdout+result.stderr);
+  const attempt = result.summary.shards[0].attempts.at(-1);
+  assert.equal(attempt.infraFailure,true);
+  assert.match(attempt.error,/Permission denied \(gssapi-with-mic\)/);
+  assert.ok(f.events().some(event=>event.op==='group-gone'),'infrastructure failure must attempt remote cleanup');
+  assert.equal(attempt.cleanupUnconfirmed,undefined);
+  assert.equal(attempt.cleanupPending,undefined);
+  assert.equal(attempt.returned,true);
+  returned(f);
+}
+
 async function cleanupPendingScenarios() {
+  await preparationInfraCleanup();
   const f=fixture({badCleanup:true});
   const old=await run(f); assert.equal(old.code,70);
   const attempt=old.summary.shards[0].attempts[0];
