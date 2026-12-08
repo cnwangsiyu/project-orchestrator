@@ -25,7 +25,7 @@ try {
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-08.2');
+  assert.equal(digest.version, '2026-12-08.4');
   assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
   // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
   assert.match(digest.text, /serving TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*priority TRAE 5\.6-Sol.*priority TRAE Astra/);

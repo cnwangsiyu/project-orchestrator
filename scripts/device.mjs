@@ -130,15 +130,18 @@ function runLocal(exe, args, { forwardStderr, ...config } = {}) {
   return result.stdout.trim();
 }
 
-function leaseReader(id, context, profile) {
+function leaseReader(id, context, profile, { cleanup = false } = {}) {
   if (!['main-mini', 'mini2'].includes(profile.host) || profile.policy === 'never') fail('DEVICE_FORBIDDEN', `${id} is forbidden`);
   if (profile.forbiddenProjects?.some(project => projectView().same(project, context.project))) fail('DEVICE_FORBIDDEN', `${id} is unavailable to this project`);
   let generation;
-  return () => {
+  return ({ inFlight = false } = {}) => {
     let observed;
     try { observed = JSON.parse(runLocal(res, ['device-lease', id, context.by])); }
     catch (error) { fail('LEASE_REQUIRED', error.message.replace(/^res: /, '')); }
     if (!projectView().same(observed.project, context.project) || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
+    if (observed.preempted && !cleanup && !inFlight) {
+      fail('PREEMPTED', `queued normal-priority holder ${observed.preemptWaiter}; restore the declared baseline and res return ${id}`);
+    }
     if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
     const relative = observed.until?.match(/^\+(\d+)([mh])$/);
     const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
@@ -250,7 +253,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     const timer = setTimeout(() => expire('total'), timeout);
     if (progress) armIdle();
     const watcher = checkLease && setInterval(() => {
-      try { checkLease(); } catch (caught) { error ??= caught; kill(); }
+      try { checkLease({ inFlight: true }); } catch (caught) { error ??= caught; kill(); }
     }, 2000);
     const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
     process.on('SIGINT', interrupt);
@@ -2567,7 +2570,11 @@ async function main() {
   const context = { by, project: resolve(project), task };
   const host = os.hostname();
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
-  const checkLease = leaseReader(id, context, profile);
+  // Do not begin new work after a preempt notice. The existing exact-restore
+  // paths and verified hand-back are still available to the yielding holder.
+  const cleanup = verb === 'hand-back' || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
+    || verb === 'install' && Boolean(opts['restore-for']);
+  const checkLease = leaseReader(id, context, profile, { cleanup });
   const lease = checkLease();
   if (!profile.transport) fail('DEVICE_UNQUALIFIED', `${id} has no qualified device backend`);
   if (controllerHost === 'mini2') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
@@ -2633,5 +2640,5 @@ async function main() {
 main().catch(error => {
   console.error(error.message.startsWith('needs human:') ? error.message : `res device: ${error.message}`);
   emit({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
-  process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : 1;
+  process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : error.kind === 'PREEMPTED' ? 75 : 1;
 });
