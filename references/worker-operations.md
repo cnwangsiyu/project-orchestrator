@@ -200,9 +200,16 @@ user decisions the worker must not miss, then absolute paths with an explicit re
 order. A bare path list may be skipped by light workers. Reports include Durable lessons; retain
 only supported facts under the applicable memory policy. Do not edit generated memory files.
 
-Standard full-suite brief sentence: `Run node scripts/test/run-all.mjs; it schedules the supported
-CN-devbox/local split and prints one combined result. Use --on local only when the brief requires
-the whole suite on this machine; never add --no-claim without recording SUITE_NO_CLAIM_REASON.`
+Use `node scripts/new-brief.mjs --kind kit-change|device|review|research --task ID` for the standard
+brief. `scripts/launch` warns about missing boundaries; pass `--strict-brief` to refuse launch until
+the brief passes. The lint is a checklist, not authorization. These one-line sentences are the
+source for the generator:
+
+- <!-- brief:kit-suite --> Run `node scripts/test/run-all.mjs` for kit fixtures; use `--files NAME,...` for named suites. It schedules supported devbox/mini2 placement; use `--on local` only when the brief requires local execution, and never add `--no-claim` without recording the reason.
+- <!-- brief:pid-stops --> PID-only stops: stop only the exact PIDs of your own processes; never stop by name, pattern, or process group.
+- <!-- brief:git-commit --> Local commits only on the task branch; no push and no attribution or tool trailers.
+- <!-- brief:git-readonly --> Do not commit; no push.
+- <!-- brief:device-lease --> Take and return the device through `res` with a lease of at most 2 hours; yield when another project queues, restoring and reading back the declared baseline before return.
 
 A task keeps brief.md/report.md; report starts with <=20-line Summary: outcome, changes/commits,
 verification, user decisions and risks. Final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED`,

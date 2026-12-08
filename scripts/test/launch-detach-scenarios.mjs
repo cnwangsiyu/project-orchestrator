@@ -81,6 +81,25 @@ try {
   const refreshWatcher = setInterval(heartbeat, 5000);
   refreshWatcher.unref();
 
+  const badBrief = fixture('bad-brief');
+  fs.writeFileSync(path.join(badBrief, 'brief.md'), 'Run node scripts/test/route-scenarios.mjs. No push.');
+  await assert.rejects(cli('--strict-brief', badBrief), error => {
+    assert.match(error.stderr, /WARN .*brief\.md: suite entry:/);
+    assert.match(error.stderr, /PID-only/);
+    return /brief lint failed/.test(error.stderr);
+  });
+  assert.equal(fs.existsSync(path.join(badBrief, '.launches')), false);
+  const advisory = await cli(badBrief);
+  assert.match(advisory.stderr, /WARN .*brief\.md: suite entry:/);
+  assert.match(advisory.stdout, /THREAD/);
+  finish(badBrief);
+  const goodBrief = fixture('good-brief');
+  fs.writeFileSync(path.join(goodBrief, 'brief.md'), 'Run node scripts/test/run-all.mjs. PID-only stops. Local commits only; no push.');
+  const strict = await cli('--strict-brief', goodBrief);
+  assert.doesNotMatch(strict.stderr, /WARN/);
+  assert.match(strict.stdout, /THREAD/);
+  finish(goodBrief);
+
   const a = fixture('one');
   const b = fixture('two');
   const broken = fixture('broken', 'exit 17');
