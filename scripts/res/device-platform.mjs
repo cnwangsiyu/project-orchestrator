@@ -666,6 +666,27 @@ export function androidProcessIds(output, bundle) {
     .map(([pid]) => pid);
 }
 
+export const androidRecordingLeftoversScript = `
+for file in /sdcard/res-screenrecord-????????-????-????-????-????????????.mp4; do
+  printf '%s\\n' "$file" | grep -Eq '^/sdcard/res-screenrecord-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.mp4$' || continue
+  [ -e "$file" ] || [ -L "$file" ] || continue
+  printf '%s\\n' "$file" || exit 1
+done`;
+
+export const androidRemoveRecordingScript = `
+file=$1; stop="\${file:?}.stop"; finish="\${file:?}.finish"
+# Give a surviving kit supervisor a chance to stop its own PID before removal.
+if [ -e "$file" ] || [ -L "$file" ]; then
+  for control in "$stop" "$finish"; do
+    if [ ! -e "$control" ] && [ ! -L "$control" ]; then (set -C; : > "$control") || exit 1; fi
+  done
+  sleep 4
+fi
+rm -f -- "\${file:?}" "\${stop:?}" "\${finish:?}" || exit 1
+[ ! -e "$file" ] && [ ! -L "$file" ] && [ ! -e "$stop" ] && [ ! -L "$stop" ] && [ ! -e "$finish" ] && [ ! -L "$finish" ] || exit 1
+printf 'REMOVED\\n'
+`;
+
 export function platform(profile, target, invoke, cache) {
   const ios = profile.platform === 'ios';
   const legacy = profile.transport === 'dvt';
@@ -1054,29 +1075,12 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     },
     recordingLeftovers: async () => {
       if (ios) throw Error('Android recording recovery only');
-      const output = await shell(['sh', '-c', `
-for file in /sdcard/res-screenrecord-????????-????-????-????-????????????.mp4; do
-  printf '%s\\n' "$file" | grep -Eq '^/sdcard/res-screenrecord-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.mp4$' || continue
-  [ -e "$file" ] || [ -L "$file" ] || continue
-  printf '%s\\n' "$file" || exit 1
-done`, 'res-screenrecord-leftovers'], 'recording leftovers', { timeout: 2500 });
+      const output = await shell(['sh', '-c', androidRecordingLeftoversScript, 'res-screenrecord-leftovers'], 'recording leftovers', { timeout: 2500 });
       return output.trim() ? output.trim().split(/\r?\n/) : [];
     },
     removeRecording: async file => {
       if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording recovery path');
-      const output = await shell(['sh', '-c', `
-file=$1; stop="\${file:?}.stop"; finish="\${file:?}.finish"
-# Give a surviving kit supervisor a chance to stop its own PID before removal.
-if [ -e "$file" ] || [ -L "$file" ]; then
-  for control in "$stop" "$finish"; do
-    if [ ! -e "$control" ] && [ ! -L "$control" ]; then (set -C; : > "$control") || exit 1; fi
-  done
-  sleep 4
-fi
-rm -f -- "\${file:?}" "\${stop:?}" "\${finish:?}" || exit 1
-[ ! -e "$file" ] && [ ! -L "$file" ] && [ ! -e "$stop" ] && [ ! -L "$stop" ] && [ ! -e "$finish" ] && [ ! -L "$finish" ] || exit 1
-printf 'REMOVED\\n'
-`, 'res-screenrecord-recover', file], 'recording leftover removal', { timeout: 8000 });
+      const output = await shell(['sh', '-c', androidRemoveRecordingScript, 'res-screenrecord-recover', file], 'recording leftover removal', { timeout: 8000 });
       return output.trim() === 'REMOVED';
     },
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),

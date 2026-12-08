@@ -95,7 +95,8 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
   const discard = () => {
     if (!receipt.retained) return;
     // Never follow a replaced parent or remove someone else's replacement file.
-    if (recordingDirectory(path.dirname(out)).path !== directory.path) throw Error('published recording directory changed');
+    const parent = recordingDirectory(path.dirname(out));
+    if (parent.dev !== directory.dev || parent.ino !== directory.ino) throw Error('published recording directory changed');
     const current = fs.lstatSync(out, { throwIfNoEntry: false });
     if (current?.ino === retainedIdentity.ino && current.dev === retainedIdentity.dev) fs.unlinkSync(out);
     receipt.retained = false; delete receipt.out;
@@ -107,12 +108,14 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
       receipt.recovery = await recoverRecordings({ device, deviceId, journal, taskDir, card, project });
       await checkAppRunning();
       await observe('start');
+      if (issue) throw issue;
       if (Date.now() + (seconds + 25) * 1000 >= lease.deadline) fail('LEASE_EXPIRED', 'lease must cover recording and cleanup after recovery');
       directory = recordingDirectory(path.dirname(out));
       validateRecordingOutput(out, taskDir, directory);
       receiptIdentity = durableRecordingJson(receiptPath, pendingRecordingReceipt(receipt));
       pending = journal.add(pendingRecordingReceipt(receipt), receiptPath, directory, receiptIdentity, lease);
     });
+    if (issue) throw issue;
     staging = fs.mkdtempSync(path.join(path.dirname(out), '.res-screenrecord-'));
     fs.chmodSync(staging, 0o700);
     stageIdentity = recordingDirectory(staging);
@@ -120,6 +123,7 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     fd = fs.openSync(stagedFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
     stageFileIdentity = fs.fstatSync(fd);
     journal.update(pending, { stagedDirectory: stageIdentity, stagedFileIdentity: stageFileIdentity });
+    if (issue) throw issue;
     receipt.startedAt = new Date().toISOString();
     started = true;
     recording = device.screenrecord(deviceFile, seconds, seconds + 20, {
@@ -184,6 +188,7 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
       catch (error) { issue ??= error; }
     }
     if (recording) await recording;
+    if (!started) receipt.deviceFileRemoved = true; // The new device path was never used.
     if (fd !== undefined) fs.closeSync(fd);
     if (recording && (receipt.deviceFileRemoved !== true || result?.timedOut || result?.code !== 0 || recordingError)) {
       if (receipt.deviceFileRemoved !== true) {
@@ -205,22 +210,30 @@ export async function recordAndroidScreen({ device, bundle, seconds, out, card, 
     }
     receipt.status = issue?.kind ?? (issue ? 'FAILED' : 'PASS');
     receipt.pendingCleanup = !!pending && (receipt.deviceFileRemoved !== true || receipt.localStageRemoved === 'UNVERIFIED' || receipt.localFileRemoved === 'UNVERIFIED');
+    let finalReceiptWritten = false;
     try {
       if (receiptIdentity) {
-        if (recordingDirectory(path.dirname(receiptPath)).path !== directory.path) throw Error('receipt directory changed');
+        const parent = recordingDirectory(path.dirname(receiptPath));
+        if (parent.dev !== directory.dev || parent.ino !== directory.ino) throw Error('receipt directory changed');
         receiptIdentity = durableRecordingJson(receiptPath, receipt, receiptIdentity);
       } else writeNew(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
+      finalReceiptWritten = true;
+    } catch {
+      try { discard(); } catch { receipt.localFileRemoved = 'UNVERIFIED'; }
+      issue = Object.assign(Error('final recording receipt could not be written'), { kind: 'RECORDING_RECEIPT_FAILED' });
+      receipt.status = issue.kind;
+      receipt.pendingCleanup = !!pending;
+    }
+    try {
       if (pending) {
         if (!receipt.pendingCleanup) journal.remove(pending);
         else journal.update(pending, { ...receipt, status: 'PENDING_CLEANUP', receiptIdentity });
       }
     } catch (error) {
-      try { discard(); } catch (cleanupError) { receipt.localFileRemoved = 'UNVERIFIED'; }
-      issue = Object.assign(Error('final recording receipt could not be written'), { kind: 'RECORDING_RECEIPT_FAILED' });
-      receipt.status = issue.kind;
-      if (pending) {
-        try { journal.update(pending, { status: 'PENDING_CLEANUP', retained: false }); } catch { /* Keep the original durable pending journal. */ }
-      }
+      // The durable final receipt governs retention. A failed journal removal
+      // must not discard its approved output; the next recovery can retire it.
+      if (finalReceiptWritten) receipt.journalWarning = { kind: 'RECORDING_JOURNAL_CLEANUP_UNVERIFIED',
+        path: pending.file, message: error.message };
     } finally {
       process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', terminate);
     }

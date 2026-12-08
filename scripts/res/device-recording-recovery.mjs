@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { processIdentity, sameProcessIdentity } from '../lib/process-identity.mjs';
 
 export const recordingUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 export const recordingDevicePath = new RegExp('^/sdcard/res-screenrecord-' + recordingUuid + '\\.mp4$');
@@ -8,6 +9,10 @@ const schema = 'res-screenrecord-v1';
 const identity = stat => ({ dev: stat.dev, ino: stat.ino });
 const same = (a, b) => a?.dev === b?.dev && a?.ino === b?.ino;
 const error = message => Object.assign(Error(message), { kind: 'RECORDING_RECOVERY_UNVERIFIED' });
+const ifPresent = operation => {
+  try { return operation(); }
+  catch (caught) { if (caught.code !== 'ENOENT') throw caught; }
+};
 const syncDirectory = dir => {
   const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -37,15 +42,16 @@ export function validateRecordingOutput(out, taskDir, directory) {
 
 export function cleanupRecordingStage(directory, fileIdentity, parent) {
   if (!same(recordingDirectory(path.dirname(directory.path)), parent)) throw error('staging parent directory changed');
-  if (!fs.lstatSync(directory.path, { throwIfNoEntry: false })) return;
+  if (!fs.lstatSync(directory.path, { throwIfNoEntry: false })) return false;
   if (!same(recordingDirectory(directory.path), directory)) throw error('staging directory changed');
   const file = path.join(directory.path, 'capture.mp4'), stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat) {
     if (!stat.isFile() || !same(stat, fileIdentity)) throw error('staging file changed');
-    fs.unlinkSync(file);
+    ifPresent(() => fs.unlinkSync(file));
   }
   if (fs.readdirSync(directory.path).length) throw error('unexpected files in recording staging directory');
   fs.rmdirSync(directory.path);
+  return true;
 }
 
 function readReceipt(file, directory) {
@@ -66,8 +72,8 @@ export function durableRecordingJson(file, value, expected) {
     const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
     try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   } else {
-    const current = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!current?.isFile() || !same(current, expected)) throw error('pending receipt was replaced');
+    const current = fs.lstatSync(file);
+    if (!current.isFile() || !same(current, expected)) throw error('pending receipt was replaced');
     const temp = path.join(dir, '.res-recording-receipt-' + randomUUID());
     try {
       durableRecordingJson(temp, value);
@@ -78,11 +84,6 @@ export function durableRecordingJson(file, value, expected) {
   syncDirectory(dir);
   return identity(fs.lstatSync(file));
 }
-
-const alive = pid => {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
-};
 
 export function recordingJournal(root, deviceId) {
   if (!/^[A-Za-z0-9._-]{1,120}$/.test(deviceId)) throw error('invalid journal device');
@@ -111,7 +112,9 @@ export function recordingJournal(root, deviceId) {
     add(receipt, receiptPath, receiptDirectory, receiptIdentity, lease) {
       const uuid = receipt.deviceFile.slice('/sdcard/res-screenrecord-'.length, -4);
       const file = path.join(directory, deviceId + '-' + uuid + '.json');
-      const value = { ...receipt, receiptPath, receiptDirectory, receiptIdentity, ownerPid: process.pid,
+      const owner = processIdentity(process.pid);
+      if (!owner) throw error('could not read recording journal owner process identity: ' + file);
+      const value = { ...receipt, receiptPath, receiptDirectory, receiptIdentity, owner,
         leaseGeneration: lease.generation, deadline: Date.now() + (receipt.requestedSeconds + 25) * 1000 };
       return { file, value, identity: durableRecordingJson(file, value) };
     },
@@ -128,7 +131,7 @@ export function recordingJournal(root, deviceId) {
 
 export async function recoverRecordings({ device, deviceId, journal, taskDir, card, project }) {
   const entries = journal.entries();
-  const active = entries.filter(({ value }) => value.status === 'PENDING' && alive(value.ownerPid));
+  const active = entries.filter(({ value }) => value.status === 'PENDING' && sameProcessIdentity(value.owner));
   const activeFiles = new Set(active.map(({ value }) => value.deviceFile));
   const stale = entries.filter(entry => !active.includes(entry));
   const files = await device.recordingLeftovers();
@@ -163,30 +166,41 @@ export async function recoverRecordings({ device, deviceId, journal, taskDir, ca
     }
     stale.push({ localOnly: true, value: { ...read.value, receiptPath: file, receiptDirectory: directory } });
   }
+  const recovery = { removed, resolvedReceipts: receipts, missingArtifacts: [], activeRecordingsSkipped: [...activeFiles] };
   for (const entry of stale) {
-    const { receiptPath, receiptDirectory, deviceFile } = entry.value;
-    const read = readReceipt(receiptPath, receiptDirectory);
-    if (read.value.device !== deviceId || read.value.deviceFile !== deviceFile) throw error('pending receipt device mismatch');
-    const unfinished = ['PENDING', 'PENDING_CLEANUP'].includes(read.value.status) || read.value.pendingCleanup;
-    if (unfinished && entry.value.publishedIdentity && entry.value.outputPath) {
-      if (!same(recordingDirectory(path.dirname(entry.value.outputPath)), receiptDirectory)) throw error('pending recording output directory changed');
-      const stat = fs.lstatSync(entry.value.outputPath, { throwIfNoEntry: false });
-      if (stat) {
-        if (!stat.isFile() || !same(stat, entry.value.publishedIdentity)) throw error('pending recording output was replaced');
-        fs.unlinkSync(entry.value.outputPath);
+    const { receiptPath, receiptDirectory, deviceFile, outputPath, publishedIdentity, stagedDirectory, stagedFileIdentity } = entry.value;
+    const missing = { deviceFile, receiptPath };
+    try {
+      const read = ifPresent(() => readReceipt(receiptPath, receiptDirectory));
+      if (!read) missing.receiptMissing = true;
+      else if (read.value.device !== deviceId || read.value.deviceFile !== deviceFile) throw error('pending receipt device mismatch');
+      // Without a final receipt, the journal is not proof of an approved publication.
+      const unfinished = !read || ['PENDING', 'PENDING_CLEANUP'].includes(read.value.status) || read.value.pendingCleanup
+        || (entry.value.status === 'PENDING_CLEANUP' && read.value.status !== 'RECOVERED');
+      if (unfinished && publishedIdentity && outputPath) {
+        ifPresent(() => {
+          if (!same(recordingDirectory(path.dirname(outputPath)), receiptDirectory)) throw error('pending recording output directory changed');
+          const stat = fs.lstatSync(outputPath);
+          if (!stat.isFile() || !same(stat, publishedIdentity)) throw error('pending recording output was replaced');
+          fs.unlinkSync(outputPath);
+        });
       }
+      if (stagedDirectory && !ifPresent(() => cleanupRecordingStage(stagedDirectory, stagedFileIdentity, receiptDirectory))) {
+        missing.stageMissing = true;
+      }
+      if (read && unfinished) {
+        const finalized = ifPresent(() => durableRecordingJson(receiptPath, { ...read.value, status: 'RECOVERED', retained: false,
+          pendingCleanup: false, deviceFileRemoved: true, recoveredAt: new Date().toISOString(), recoveredBy: { project, card } }, read.identity));
+        if (finalized) receipts.push(receiptPath);
+        else missing.receiptMissing = true;
+      }
+      if (missing.receiptMissing || missing.stageMissing) recovery.missingArtifacts.push(missing);
+      if (!entry.localOnly) journal.remove(entry);
+    } catch (caught) {
+      throw Object.assign(error(`could not resolve recording recovery at ${entry.file ?? receiptPath}: ${caught.message}`), { details: { recovery } });
     }
-    if (entry.value.stagedDirectory) {
-      cleanupRecordingStage(entry.value.stagedDirectory, entry.value.stagedFileIdentity, receiptDirectory);
-    }
-    if (unfinished) {
-      durableRecordingJson(receiptPath, { ...read.value, status: 'RECOVERED', retained: false,
-        pendingCleanup: false, deviceFileRemoved: true, recoveredAt: new Date().toISOString(), recoveredBy: { project, card } }, read.identity);
-      receipts.push(receiptPath);
-    }
-    if (!entry.localOnly) journal.remove(entry);
   }
-  return { removed, resolvedReceipts: receipts, activeRecordingsSkipped: [...activeFiles] };
+  return recovery;
 }
 
 export const pendingRecordingReceipt = receipt => ({ schema, ...receipt, status: 'PENDING' });

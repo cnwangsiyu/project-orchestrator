@@ -6,8 +6,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidRecordingScript } from '../res/device-screenrecord.mjs';
+import { androidRecordingLeftoversScript, androidRemoveRecordingScript, platform } from '../res/device-platform.mjs';
 
-assert.equal(spawnSync('sh', ['-n'], { input: androidRecordingScript }).status, 0);
+for (const script of [androidRecordingScript, androidRecordingLeftoversScript, androidRemoveRecordingScript]) {
+  const checked = spawnSync('sh', ['-n'], { input: script, encoding: 'utf8' });
+  assert.equal(checked.status, 0, checked.stderr);
+}
 // Exercise the actual supervisor on Linux, using only a scratch device path
 // and a fake screenrecord process. /proc birth-time checks are real here.
 if (process.platform === 'linux') {
@@ -74,9 +78,34 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     for (const suffix of ['', '.stop', '.finish']) assert.ok(!fs.existsSync(disconnected.file + suffix));
     const rejected = spawnSync('sh', ['-c', script, 'res-screenrecord', path.join(dir, 'other.mp4'), '1', '2']);
     assert.equal(rejected.status, 2);
+
+    // Execute the actual inventory and removal commands, as quoted for adb,
+    // with only the device directory remapped to this test's scratch directory.
+    const device = platform({ platform: 'android' }, 'fixture', (exe, args, { timeout }) => {
+      assert.equal(exe, 'adb'); assert.deepEqual(args.slice(0, 3), ['-s', 'fixture', 'shell']);
+      const ran = spawnSync('sh', ['-c', args[3].replaceAll('/sdcard/', dir + '/')], { encoding: 'utf8', timeout });
+      if (ran.error) throw ran.error;
+      return { code: ran.status, stdout: ran.stdout.replaceAll(dir + '/', '/sdcard/'), stderr: ran.stderr };
+    });
+    assert.deepEqual(await device.recordingLeftovers(), []);
+    const old = path.basename(abandoned.file), devicePath = '/sdcard/' + old;
+    const sentinel = path.join(dir, 'res-screenrecord-gggggggg-gggg-gggg-gggg-gggggggggggg.mp4');
+    fs.writeFileSync(sentinel, 'not owned');
+    fs.writeFileSync(abandoned.file, 'orphaned MP4');
+    fs.symlinkSync(sentinel, abandoned.file + '.stop');
+    assert.deepEqual(await device.recordingLeftovers(), [devicePath]);
+    assert.equal(await device.removeRecording(devicePath), true);
+    assert.deepEqual(await device.recordingLeftovers(), []);
+    for (const suffix of ['', '.stop', '.finish']) assert.equal(fs.lstatSync(abandoned.file + suffix, { throwIfNoEntry: false }), undefined);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'not owned');
+    fs.writeFileSync(abandoned.file + '.finish', 'orphaned control');
+    assert.equal(await device.removeRecording(devicePath), true);
+    assert.ok(!fs.existsSync(abandoned.file + '.finish'));
   } finally {
     for (const child of live) child.kill('SIGTERM');
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  console.log('device screenrecord platform scenarios passed (Linux: ran supervisor, recordingLeftovers and removeRecording scripts)');
+} else {
+  console.log(`device screenrecord platform syntax checks only (${process.platform === 'darwin' ? 'macOS' : process.platform}); script execution requires Linux`);
 }
-console.log('device screenrecord platform scenarios passed');

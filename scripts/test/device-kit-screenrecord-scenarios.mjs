@@ -127,16 +127,20 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     });
     return child;
   };
-  const waitStart = async file => {
+  const waitStart = async (file, child) => {
     const deadline = Date.now() + 10000;
-    while (!fs.existsSync(file)) { assert.ok(Date.now() < deadline); await delay(50); }
+    while (!fs.existsSync(file)) {
+      if (child.exitCode !== null || child.signalCode !== null) assert.fail('recorder exited before start: ' + JSON.stringify(await child.finished));
+      assert.ok(Date.now() < deadline, `recorder did not start: ${path.basename(file)}`);
+      await delay(50);
+    }
   };
   try {
     const startFile = path.join(dir, 'record-start');
     update({ recordStartFile: startFile, recordHold: true });
     const concurrentFile = next();
     const active = run('screenrecord', 's21', ...args(concurrentFile, card, '30'));
-    await waitStart(startFile);
+    await waitStart(startFile, active);
     const pending = JSON.parse(fs.readFileSync(concurrentFile + '.receipt.json'));
     assert.equal(pending.status, 'PENDING');
     assert.equal(pending.device, 's21');
@@ -167,7 +171,7 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     const stableStart = path.join(dir, 'stable-loss-start');
     update({ recordStartFile: stableStart, background: false });
     const stableFile = next(), stable = run('screenrecord', 's21', ...args(stableFile, card, '10'));
-    await waitStart(stableStart);
+    await waitStart(stableStart, stable);
     const transition = env.FIXTURE_STATE + '.transition';
     fs.writeFileSync(transition, JSON.stringify({ ...read(), background: true }));
     fs.renameSync(transition, env.FIXTURE_STATE);
@@ -182,7 +186,7 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     const cancelStart = path.join(dir, 'cancel-start');
     update({ recordStartFile: cancelStart, background: false });
     const cancelFile = next(), cancelled = run('screenrecord', 's21', ...args(cancelFile, card, '10'));
-    await waitStart(cancelStart);
+    await waitStart(cancelStart, cancelled);
     cancelled.kill('SIGINT'); await delay(50); cancelled.kill('SIGINT');
     const interrupted = await cancelled.finished;
     assert.notEqual(interrupted.status, 0); assert.equal(JSON.parse(interrupted.stdout).status, 'CANCELLED');
@@ -192,7 +196,7 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     const fatalStart = path.join(dir, 'fatal-start');
     update({ recordStartFile: fatalStart, background: false });
     const fatalFile = next(), fatal = run('screenrecord', 's21', ...args(fatalFile, card, '10'));
-    await waitStart(fatalStart);
+    await waitStart(fatalStart, fatal);
     const fatalPending = JSON.parse(fs.readFileSync(fatalFile + '.receipt.json'));
     fatal.kill('SIGKILL'); await fatal.finished;
     assert.equal(JSON.parse(fs.readFileSync(fatalFile + '.receipt.json')).status, 'PENDING');
@@ -202,17 +206,23 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     assert.ok(recovered.recovery.resolvedReceipts.some(file => file.endsWith(path.basename(fatalFile) + '.receipt.json')));
     assert.equal(JSON.parse(fs.readFileSync(fatalFile + '.receipt.json')).status, 'RECOVERED');
 
-    const receiptFailedFile = next(), receiptBackup = path.join(dir, 'pending-receipt-backup.json');
-    update({ recordReceiptFailure: true, recordReceiptPath: receiptFailedFile + '.receipt.json', recordReceiptBackup: receiptBackup });
-    blocked('RECORDING_RECEIPT_FAILED', 'screenrecord', 's21', ...args(receiptFailedFile));
-    assert.ok(!fs.existsSync(receiptFailedFile));
-    fs.copyFileSync(receiptBackup, receiptFailedFile + '.receipt.json');
-    update({ recordReceiptFailure: false, recordHold: true });
+    const receiptFailedFile = next(), missingReceipt = receiptFailedFile + '.receipt.json';
+    update({ recordReceiptFailure: true, recordReceiptPath: missingReceipt });
+    const receiptFailure = JSON.parse(blocked('RECORDING_RECEIPT_FAILED', 'screenrecord', 's21', ...args(receiptFailedFile)).stdout).details;
+    assert.ok(!fs.existsSync(receiptFailedFile) && !fs.existsSync(missingReceipt));
+    update({ recordReceiptFailure: false });
+    const afterMissingReceipt = pass('screenrecord', 's21', ...args());
+    assert.deepEqual(afterMissingReceipt.recovery.missingArtifacts, [{
+      deviceFile: receiptFailure.deviceFile, receiptPath: receiptFailure.receipt, receiptMissing: true, stageMissing: true,
+    }]);
+    assert.ok(!fs.existsSync(missingReceipt));
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'locks', 'screenrecord-pending')), []);
+    update({ recordHold: true });
 
     const changedStart = path.join(dir, 'changed-start');
     update({ recordStartFile: changedStart });
     const changeFile = next(), changing = run('screenrecord', 's21', ...args(changeFile, card, '10'));
-    await waitStart(changedStart);
+    await waitStart(changedStart, changing);
     lease('s21', { project: 'foreign-project', start: short() });
     const before = recordCalls().length;
     blocked('LEASE_REQUIRED', 'screenrecord', 's21', ...args());

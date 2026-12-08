@@ -278,10 +278,7 @@ else if (tool === 'xcrun') {
   else if (action === 'exec-out' && args[3] === 'cat') {
     if (!/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(args[4])) error('unexpected recording pull');
     if (s.recordPullFailure) error('fixture recording pull failed');
-    if (s.recordReceiptFailure) {
-      fs.copyFileSync(s.recordReceiptPath, s.recordReceiptBackup);
-      fs.unlinkSync(s.recordReceiptPath);
-    }
+    if (s.recordReceiptFailure) fs.unlinkSync(s.recordReceiptPath);
     if (s.recordOversize) {
       const bytes = Buffer.alloc(1024 * 1024);
       let left = 201;
