@@ -125,6 +125,7 @@ try {
   check('TTADK setup filters a recorded denial from the refreshed catalog and default',()=>{
     const f=fixture('setup-no-sol','ttadk'),preload=path.join(f.dir,'setup-preload.mjs');
     fs.writeFileSync(preload,`import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';cp.execFileSync=(bin,args)=>{if(bin==='/bin/zsh')return '/fixture/ttadk\\n';if(bin==='/fixture/ttadk'&&args[0]==='auth')return JSON.stringify({providers:[{provider:'sso',status:'active'}]});if(bin==='/fixture/ttadk'&&args[0]==='models')return JSON.stringify([{id:'gpt-5.6-terra',availableAgents:['codex']}]);throw Error('fixture forbids external subprocess: '+bin);};syncBuiltinESMExports();`);
+    fs.appendFileSync(preload, `\ncp.spawnSync=(bin,args)=>{if(bin==='/fixture/ttadk'&&args.slice(0,2).join(' ')==='auth status')return {status:0,stdout:JSON.stringify({providers:[{provider:'sso',status:'active'}]}),stderr:''};throw Error('fixture forbids external subprocess: '+bin);};syncBuiltinESMExports();\n`);
     fs.writeFileSync(path.join(f.accountHome, 'model-unavailable.json'),
       JSON.stringify({ models: { 'gpt-6.1-sol': { reason: 'expired', seenAt: 1 } } }));
     const r=spawnSync(process.execPath,['--import',preload,path.join(scripts,'codex-worker.mjs'),'ttadk-setup','--name','gateway','--home',f.accountHome,'--port','49901'],{env:f.env,encoding:'utf8',timeout:5000});

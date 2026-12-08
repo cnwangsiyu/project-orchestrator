@@ -137,7 +137,8 @@ try {
   fs.mkdirSync(path.dirname(setupConfig), { recursive: true });
   const preload = path.join(tmp, 'setup-preload.mjs');
   fs.writeFileSync(preload, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
-cp.execFileSync=(bin,args)=>{if(bin==='/bin/zsh')return '/fixture/traex\\n';if(bin==='/bin/sh')return 'Logged in\\n';if(bin==='/fixture/traex'&&args[0]==='models')return 'GPT-6.1-Sol\\n';if(bin==='/fixture/traex'&&args[0]==='plugin'&&args[1]==='list')return '';throw Error('fixture forbids external subprocess: '+bin);};syncBuiltinESMExports();`);
+cp.execFileSync=(bin,args)=>{if(bin==='/bin/sh'&&args[1]==='command -v traex')return '/fixture/traex\\n';if(bin==='/fixture/traex'&&args[0]==='models')return 'GPT-6.1-Sol\\n';if(bin==='/fixture/traex'&&args[0]==='plugin'&&args[1]==='list')return '';throw Error('fixture forbids external subprocess: '+bin);};
+cp.spawnSync=(bin,args)=>{if(bin==='/fixture/traex'&&args.join(' ')==='login status')return {status:0,stdout:'Logged in\\n',stderr:''};throw Error('fixture forbids external subprocess: '+bin);};syncBuiltinESMExports();`);
   const setup = (flags = []) => {
     const r = spawnSync(process.execPath, ['--import', preload, worker, 'trae-setup', ...flags], {
       env: { ...baseEnv, HOME: setupHome, CODEX_ACCOUNTS: path.join(tmp, 'setup-accounts.json') }, encoding: 'utf8', timeout: 5000,

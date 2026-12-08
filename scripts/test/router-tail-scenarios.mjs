@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
 import {parseTaskSpec,routePure,renderPlan} from '../lib/pipeline/index.mjs';
+import {shellQuote} from '../lib/pipeline/presentation.mjs';
 import {acquireRoute} from '../lib/route-data.mjs';
 import {appendEvent,readEvents,inbox,readAck,deliver,deliverAsync,readInboxAsync,eventLine,answerQuestion,auditWorkerEvents,hasWatcher,compactWorkerEvents} from '../lib/worker-events.mjs';
 
@@ -77,7 +78,8 @@ try {
   for(const args of [['build-run'],['browser','--failures','1'],['analysis','--failures','1']])assert.match(cli(args).allNotes.join('\n'),/full checked checklist.*non-secret variables.*expected artifacts/);
   assert.match(cli(['build-run']).allNotes.join('\n'),/in-place install for apps that can hold login sessions.*APK\/IPA-only backup/);
   const claude=cli(['claude-tools','--cwd','/fixture/work tree','--task-dir','/fixture/task dir','--trusted-cwd','/fixture/trusted root']);
-  assert.match(claude.pick.command,/cd '\/fixture\/task dir' && node .*\/launch-claude-worker\.mjs .*claude --bg/);
+  assert.ok(claude.pick.command.includes(`cd '/fixture/task dir' && ${shellQuote(process.execPath)} `));
+  assert.match(claude.pick.command,/\/launch-claude-worker\.mjs .*claude --bg/);
   assert.match(claude.pick.command,/The task workspace is \/fixture\/work tree/);
   console.log('PASS BC-13/18/19/22/48 checklist, trusted launch, origins, release tier and backup notes');
 
