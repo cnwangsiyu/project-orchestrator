@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { suiteTarget } from '../lib/suite-placement.mjs';
+import { selectChangedSuites } from '../lib/suite-selection.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 const runner = path.join(root, 'scripts/test/run-all.mjs');
@@ -231,6 +232,32 @@ for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ fi
 result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1' });
 assert.notEqual(result.status, 0);
 assert.match(result.stderr, /mini2 suite transport failed after passing results/);
+const selection = path.join(tmp, 'selection');
+const source = (file, text) => {
+  const target = path.join(selection, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, text);
+};
+source('scripts/test/indirect-scenarios.mjs', `import '../lib/outer.mjs';`);
+source('scripts/lib/outer.mjs', `export * from './inner.mjs';`);
+source('scripts/test/external-scenarios.mjs', `const command = 'scripts/other-driver.py';`);
+const names = ['indirect-scenarios.mjs', 'external-scenarios.mjs', 'res-scenarios.mjs', 'mini2-scenarios.mjs', 'cleanup-python'];
+assert.deepEqual(selectChangedSuites(selection, names, ['scripts/lib/inner.mjs', 'scripts/other-driver.py',
+  'scripts/res/test/test_local_control.py']), names.slice(0, 4));
+assert.deepEqual(selectChangedSuites(selection, names, ['references/external.md']), ['external-scenarios.mjs']);
+assert.deepEqual(selectChangedSuites(selection, names, ['README.md']), []);
+assert.match(run(['--changed', '--files', 'resource-scenarios.mjs']).stderr, /mutually exclusive/);
+assert.match(run(['--base', 'main']).stderr, /requires --changed/);
+assert.match(run(['--on', 'local']).stderr, /must be offloaded/);
+const remoteFailure = formerLocal.join(',');
+fs.writeFileSync(calls, '');
+result = run(['--on', 'devbox', '--files', remoteFailure, '--list-failing'], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_FAILURES: remoteFailure,
+});
+assert.equal(result.status, 1, result.stderr);
+assert.equal((result.stdout.match(/^FAIL \[devbox\]/gm) ?? []).length, formerLocal.length);
+assert.equal(fs.readFileSync(calls, 'utf8'), '', 'broad remote failures never retry on the main mini');
+console.log('PASS changed-suite selection and strict remote bulk execution');
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');
 console.log('PASS former local suites placed on devbox/mini2, pinned source projection, no main claim, light fallback and fail-closed memory guard');

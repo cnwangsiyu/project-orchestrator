@@ -205,7 +205,7 @@ brief. `scripts/launch` warns about missing boundaries; pass `--strict-brief` to
 the brief passes. The lint is a checklist, not authorization. These one-line sentences are the
 source for the generator:
 
-- <!-- brief:kit-suite --> Run `node scripts/test/run-all.mjs` for kit fixtures; use `--files NAME,...` for named suites. It schedules supported devbox/mini2 placement; use `--on local` only when the brief requires local execution, and never add `--no-claim` without recording the reason.
+- <!-- brief:kit-suite --> Run `node scripts/test/run-all.mjs --changed` (base `origin/main`) for kit fixtures, or `--files NAME,...` for an exact list. Run at most three focused suites locally; larger selections and full sweeps go to leased CN devboxes and mini2. Commit before offloading; never use `--no-claim` without recording the reason.
 - <!-- brief:pid-stops --> PID-only stops: stop only the exact PIDs of your own processes; never stop by name, pattern, or process group.
 - <!-- brief:git-commit --> Local commits only on the task branch; no push and no attribution or tool trailers.
 - <!-- brief:git-readonly --> Do not commit; no push.

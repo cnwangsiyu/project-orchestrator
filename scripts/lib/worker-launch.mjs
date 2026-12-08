@@ -101,9 +101,11 @@ export function resWorkerSandboxVerified(response, config) {
   return null;
 }
 
-export const claudeWorkspacePreamble = (workspace, review = false) => review
+export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
+
+export const claudeWorkspacePreamble = (workspace, review = false) => [(review
   ? `The repository under review is ${workspace}. Read it with git -C or absolute paths. Make your own worktree for tests.`
-  : `The task workspace is ${workspace}. Use git -C or absolute paths to access it.`;
+  : `The task workspace is ${workspace}. Use git -C or absolute paths to access it.`), kitSuitePreamble].join('\n');
 
 const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'brief', 'log', 'out', 'stall-min',
   'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort', 'context',

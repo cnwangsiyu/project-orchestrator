@@ -10,7 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 import time
 
-from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason, stored_lease
+from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason, stored_lease, MONITOR_INTERVAL
 from mini2_link import observation
 
 
@@ -122,7 +122,7 @@ def main():
         target.parent.mkdir(parents=True,exist_ok=True)
         payload=dict(Label="com.bytedance.orchestrator.mini2-link",
                      ProgramArguments=[sys.executable,"-B",str(Path(__file__).resolve()),"--once"],
-                     EnvironmentVariables={"RES_DIR":str(root)}, StartInterval=300, RunAtLoad=True,
+                     EnvironmentVariables={"RES_DIR":str(root)}, StartInterval=MONITOR_INTERVAL, RunAtLoad=True,
                      StandardOutPath=str(root/"mini2-monitor.log"), StandardErrorPath=str(root/"mini2-monitor-error.log"))
         with target.open("xb") as stream: plistlib.dump(payload,stream)
         subprocess.run(["/bin/launchctl","bootstrap","gui/"+str(os.getuid()),str(target)],check=True)
