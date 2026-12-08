@@ -398,7 +398,8 @@ function renderContinuation(rows) {
     const counts = `待启动 ${row.readyNotStarted} · 结果待处理 ${row.resultsUnprocessed} · 待发卡 ${row.waitingUserUncarded} · 提醒 ${row.nudgedWithoutProgress} 次未推进`;
     return el('p', '', label, ' · ', counts);
   });
-  return list ? [el('b', '', '待处置的工作结果（最早在前）'), list, ...summaries] : summaries;
+  return list ? [el('b', '', '待处置的工作结果（最早在前）'), list,
+    el('small', '', '用 codex-worker mine --owner <session-id> 查询处置编号。'), ...summaries] : summaries;
 }
 
 function renderEvents(events) {

@@ -28,16 +28,27 @@ const timeout = async () => {
 };
 const deadline = setTimeout(timeout, 220);
 try {
-  const input = await readHookInput(process.stdin, async owner => {
+  let inputStamp;
+  const input = await readHookInput(process.stdin, owner => {
     if (!validOwner(owner) || !validRulesSession(owner)) return;
     // Activity is evidence that the hook received input, never an identity decision.
-    // Record it before history I/O; canonical heartbeats and delivery still require verified identity below.
-    await writeHookHeartbeat(owner, 'Input', startedAt);
+    // Start it before history I/O, without making notification wait on the stamp.
+    inputStamp = writeHookHeartbeat(owner, 'Input', startedAt);
   });
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
-    || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);
+    || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) {
+    await inputStamp;
+    process.exit(0);
+  }
   const archived = await readHookSession(input.session_id);
-  if (!archived || !await orchestrator(input, archived)) process.exit(0);
+  if (!archived || !await orchestrator(input, archived)) {
+    await inputStamp;
+    process.exit(0);
+  }
+  const stampSuccess = async () => {
+    await inputStamp;
+    await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+  };
   // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
   let rulesAvailable = false, rulesTimer;
   const seen = await Promise.race([
@@ -53,7 +64,7 @@ try {
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
     await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
-    await writeHookHeartbeat(owner, input.hook_event_name, startedAt);
+    await stampSuccess();
     process.exit(0);
   }
   if (start && process.env.CLAUDE_ENV_FILE) {
@@ -161,7 +172,7 @@ try {
   };
   if (useRules) await withRulesDelivery(input, seen, {}, deliveryAction);
   else await deliveryAction(null);
-  if (!deliveryFailed) await writeHookHeartbeat(owner, input.hook_event_name, startedAt);
+  if (!deliveryFailed) await stampSuccess();
 } catch {} finally {
   // Let a completed hook exit naturally, while keeping the deadline armed if
   // an abandoned heartbeat filesystem request is still holding the event loop.

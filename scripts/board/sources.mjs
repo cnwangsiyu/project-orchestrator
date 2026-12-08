@@ -452,7 +452,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const workerItems = await readWorkerItems({ shared, signal });
       for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
-      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now)}; owner ${item.owner}` }));
+      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now, { showId: false })}; owner ${item.owner}` }));
       const rows = await Promise.all([...ids].map(async project => {
         const items = workerItems.filter(item => aliases.same(item.project, project));
         const results = items.length ? { workerItems: summarize(items) } : {};

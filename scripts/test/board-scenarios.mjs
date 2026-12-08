@@ -304,8 +304,8 @@ try {
   const aged = now - 3 * 3600_000;
   const itemOwner = 'board-owner-fixture';
   process.env.RULES_SHARED = shared;
-  const newer = recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'newer', name: 'newer', project, t: now - 1000 });
-  const oldest = recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'oldest', name: 'oldest', project, t: aged });
+  recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'newer', name: 'newer', project, t: now - 1000 });
+  recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'oldest', name: 'oldest', project, t: aged });
   const first = await collect(options);
   assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
@@ -359,8 +359,8 @@ try {
   ]);
   assert.deepEqual(first.continuation.find(row => row.project === project), {
     project, readyNotStarted: 1, resultsUnprocessed: 2, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
-    workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); item ${oldest}; owner ${itemOwner}` },
-      { at: now - 1000, label: `newer — finished (account=fixture, thread=-); item ${newer}; owner ${itemOwner}` }],
+    workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); owner ${itemOwner}` },
+      { at: now - 1000, label: `newer — finished (account=fixture, thread=-); owner ${itemOwner}` }],
   });
   assert.equal(first.cardMalformed, 1);
   const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));

@@ -20,7 +20,8 @@ const worker = path.join(scripts, 'codex-worker.mjs'), hook = path.join(scripts,
 const fixture = path.join(scripts, 'test/fixtures/worker-events-transport.mjs');
 // Functional checks do not race the host's ps/IO scheduling; the idle and stalled-IO probes below use the real budget.
 const functionalClock = path.join(tmp, 'hook-functional-clock.mjs');
-fs.writeFileSync(functionalClock, `const timeout = globalThis.setTimeout;
+fs.writeFileSync(functionalClock, `const timeout = globalThis.setTimeout, wall = Date.now, origin = wall();
+Date.now = () => origin + Math.floor((wall() - origin) / 8);
 globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);
 `);
 const children = new Set();
@@ -37,10 +38,12 @@ const until = async (test, label) => {
 };
 const record = (owner, event, name, extra = {}) => appendEvent({ owner, runId: name, event, name, thread: null, account: 'fixture', model: 'fixture',
   exit: event === 'running' ? null : 0, outFile: path.join(tmp, 'final.md'), logFile: null, launcher: { sessionId: owner, jobId: null, cwd: tmp }, ...extra });
-const hookRun = (input, extra = {}) => {
+const hookRun = (input, extra = {}, expectedContinuation = null) => {
   const time = performance.now();
   const r = spawnSync(process.execPath, ['--import', functionalClock, hook], { env: { ...env, ...extra }, input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', timeout: 15000 });
-  assert.equal(r.status, 0, r.stderr); assert.equal(r.stderr, '');
+  assert.equal(r.status, expectedContinuation ? 2 : 0, r.stderr);
+  if (expectedContinuation) assert.match(r.stderr, expectedContinuation);
+  else assert.equal(r.stderr, '');
   return { output: r.stdout ? JSON.parse(r.stdout) : null, ms: performance.now() - time };
 };
 const input = (owner, extra = {}) => ({ session_id: owner, hook_event_name: 'Stop', session_title: 'Fixture 主对话', cwd: tmp, stop_hook_active: false, ...extra });
@@ -195,7 +198,7 @@ try {
     const owner = `reported-${status}`;
     const row = record(owner, 'finished', 'already-reported', { thread: `${owner}-thread`, followerCommand: 'turn', pid: 2147483647,
       launcher: { sessionId: owner, env: { CLAUDE_CODE_TASK_ID: 'reported-task' } } });
-    assert.equal(hookRun(input(owner, { background_tasks: [{ id: 'reported-task', command: 'bash /x/launch.sh', status }] })).output, null);
+    assert.equal(hookRun(input(owner, { background_tasks: [{ id: 'reported-task', command: 'bash /x/launch.sh', status }] }), {}, /Undisposed.*\n- already-reported/).output, null);
     assert.equal(inbox(readEvents(), owner, readAck(owner)).pending.length, 0, 'reported completion is durably acknowledged');
     assert.ok(readAck(owner).delivered[row.id]);
   }
@@ -205,7 +208,8 @@ try {
       outFile: '/x/task-continued/report.md', logFile: '/x/task-continued/worker.jsonl' });
     assert.equal(hookRun(input(owner, { background_tasks: [task] })).output, null);
     record(owner, 'finished', 'continued-result', { ...live, event: 'finished', pid: 2147483647, exit: 0 });
-    const result = hookRun(input(owner, { background_tasks: [{ ...task, id: current ? 'current-task' : 'previous-task', status: 'completed' }] })).output;
+    const result = hookRun(input(owner, { background_tasks: [{ ...task, id: current ? 'current-task' : 'previous-task', status: 'completed' }] }),
+      {}, current ? /Undisposed.*\n- continued-result/ : null).output;
     if (current) assert.equal(result, null, 'a verified live registration matches completion even without a launcher task-id env');
     else assert.match(result.reason, /continued-result.*read/, 'an older completed task with the same command cannot acknowledge the new turn');
   }
@@ -218,7 +222,7 @@ try {
   // A continuation Stop saw the clean exit while the task was still listed, without delivering or acknowledging again.
   assert.equal(hookRun(input(goneOwner, { stop_hook_active: true, background_tasks: [goneTask] })).output, null);
   assert.equal(inbox(readEvents(), goneOwner, readAck(goneOwner)).pending.length, 1);
-  assert.equal(hookRun(input(goneOwner, { background_tasks: [] })).output, null);
+  assert.equal(hookRun(input(goneOwner, { background_tasks: [] }), {}, /Undisposed.*\n- gone-worker/).output, null);
   assert.ok(readAck(goneOwner).delivered[finish.id]);
   const freshOwner = 'fresh-exit-owner';
   const fresh = record(freshOwner, 'running', 'fresh-exit-worker', { thread: 'fresh-thread', followerCommand: 'start', pid: process.pid,
@@ -233,7 +237,8 @@ try {
   record(mixedOwner, 'finished', 'unknown-result');
   const mixedOutput = hookRun(input(mixedOwner, { background_tasks: [{ id: 'mixed-task', status: 'completed' }] })).output;
   assert.match(mixedOutput.reason, /unknown-result.*read/);
-  assert.doesNotMatch(mixedOutput.reason, /reported-result/);
+  assert.match(mixedOutput.reason, /- reported-result .*finished/, 'acknowledged result remains undisposed');
+  assert.doesNotMatch(mixedOutput.reason, /worker reported-result.*read/, 'do not redeliver the acknowledged event');
   assert.equal(inbox(readEvents(), mixedOwner, readAck(mixedOwner)).pending.length, 0, 'mixed batches commit both reported and newly delivered results');
   const malformedOwner = 'malformed-stop-state';
   const malformed = record(malformedOwner, 'finished', 'malformed-state-result', { thread: 'malformed-thread', followerCommand: 'turn', pid: 2147483647 });

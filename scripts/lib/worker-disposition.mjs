@@ -67,8 +67,8 @@ export function disposeWorkerItem(owner, id, { as, sha, reason } = {}) {
   }, { ownerPid: true });
 }
 
-export function workerItemLine(row, now = Date.now()) {
+export function workerItemLine(row, now = Date.now(), { showId = true } = {}) {
   const age = now - row.at > AGED_RESULT_MS ? ' (>2h)' : '';
   const result = row.resultFile ? `; report ${JSON.stringify(oneLine(row.resultFile, 500))}` : '';
-  return `${oneLine(row.name, 120)} — ${row.event === 'incomplete-report' ? 'INCOMPLETE-REPORT' : row.event}${age}${row.problem ? `: ${oneLine(row.problem, 120)}` : ''} (account=${row.account}, thread=${row.thread ?? '-'}${row.questionId ? `, question=${row.questionId}` : ''})${result}; item ${row.id}`;
+  return `${oneLine(row.name, 120)} — ${row.event === 'incomplete-report' ? 'INCOMPLETE-REPORT' : row.event}${age}${row.problem ? `: ${oneLine(row.problem, 120)}` : ''} (account=${row.account}, thread=${row.thread ?? '-'}${row.questionId ? `, question=${row.questionId}` : ''})${result}${showId ? `; item ${row.id}` : ''}`;
 }
