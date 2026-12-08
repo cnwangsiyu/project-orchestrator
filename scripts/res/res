@@ -3083,7 +3083,7 @@ try:
         global config_current_values, config_unknown_warned, config_invalid_warned, status_machine_config
         host_pattern = r'[A-Za-z0-9][A-Za-z0-9.-]*'
         defaults = machine_helpers['DEVBOX_DEFAULTS']
-        if action in ('return','retain-remote','release-dead'): return {},False,5
+        if action in ('return','retain-remote','release-dead','release-dead-unretained'): return {},False,5
         config = machine_helpers['machine_config'](root, readonly=action=='place-devboxes' or bool(os.environ.get('RES_QUERY_SCRATCH')))
         status_machine_config = config
         values = config['devbox']; unknown = set(config['unknown'])
@@ -3113,6 +3113,9 @@ try:
         if re.fullmatch(r'devbox-cn-light(?:-[0-9]+)?', id): return 'LIGHT'
     def floating(id):
         return id in dynamic_ids or id in rows and 'dynamic-only' in rows[id][3].split()
+    def release_queue(id):
+        pool = 'devbox-cn-light' if id not in dynamic_ids and slot_type(id) == 'LIGHT' else 'devbox-cn'
+        return os.path.join(root, 'pool-waiters', pool)
     def stale_dead(directory, retained=False):
         hold = info(directory)
         old_pid, start = hold.get('pid', ''), hold.get('start', '')
@@ -3128,7 +3131,7 @@ try:
         try:
             confirmation = json.loads(regular_text(os.path.join(root, 'devbox-stale-confirmations', id + '.json')))
             digest = hashlib.sha256(regular_text(os.path.join(directory, 'info')).encode()).hexdigest()
-            targets = set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*@(?:[0-9]{1,3}\.){3}[0-9]{1,3}', rows[id][3]))
+            targets = set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*', rows[id][3]))
             if (targets != {confirmation.get('target')} or confirmation.get('slot') != id or confirmation.get('digest') != digest or confirmation.get('clean') is not True
                     or type(confirmation.get('at')) not in (int, float) or not 0 <= time.time() - confirmation['at'] <= 60): return None
         except (OSError, ValueError, TypeError): return None
@@ -3638,7 +3641,9 @@ try:
         warn_short_pid = False
         for id, (kind, policy, device, description) in rows.items():
             if not request and observation_namespace['local_status_row'](id, rows): continue
-            if request and id != request and not (host_rows and request in ('devbox-cn','devbox-cn-light') and (id in dynamic_ids or id.startswith('devbox-host-'))): continue
+            pool_row = (host_rows and request in ('devbox-cn','devbox-cn-light') and (id in dynamic_ids or id.startswith('devbox-host-'))
+                        or request == 'devbox-cn' and id in remote and slot_type(id))
+            if request and id != request and not pool_row: continue
             if id == 'heavy-build':
                 build_values = [info(os.path.join(locks, name + '.d')) for name in ('heavy-build', 'heavy-build-2', 'heavy-build-3')]
                 value = next((item for item in build_values if item), {})
@@ -3755,8 +3760,7 @@ try:
         refresh_waiter()
     elif action == 'retain-remote':
         if request not in remote or not slot_type(request): raise ValueError('expected a registered devbox slot')
-        if request in dynamic_ids: queue = os.path.join(root, 'pool-waiters', 'devbox-cn')
-        elif slot_type(request) == 'LIGHT': queue = os.path.join(root, 'pool-waiters', 'devbox-cn-light')
+        queue = release_queue(request)
         with admission():
             directory = os.path.join(locks, request + '.d')
             hold = info(directory)
@@ -3766,15 +3770,17 @@ try:
             publish(directory, hold)
             log('retain-remote', request, by, 'remote cleanup unconfirmed')
         committed = True; sys.exit(0)
-    elif action == 'release-dead':
-        if request in dynamic_ids: queue = os.path.join(root, 'pool-waiters', 'devbox-cn')
+    elif action in ('release-dead', 'release-dead-unretained'):
         if request not in remote or not slot_type(request): raise ValueError('expected a registered devbox slot')
+        queue = release_queue(request)
         with admission():
             directory = os.path.join(locks, request + '.d')
             candidate = confirmed_dead(request, directory)
             if not candidate or candidate[0].get('by') != by or candidate[0].get('pid') != str(pid):
                 raise ValueError('dead holder/age/remote confirmation no longer matches; retaining slot')
             hold, age = candidate
+            if action == 'release-dead-unretained' and (hold.get('remote_cleanup_required') or os.path.lexists(pending_file(request))):
+                raise ValueError('remote cleanup was retained or is pending; retaining slot')
             forget_reservation(request, hold)
             shutil.rmtree(directory)
             finish_claim(request,hold)
@@ -3783,8 +3789,7 @@ try:
         committed = True; sys.exit(0)
     elif action == 'return':
         if request not in rows: raise ValueError("unknown resource '%s'" % request)
-        if request in dynamic_ids: queue = os.path.join(root, 'pool-waiters', 'devbox-cn')
-        elif slot_type(request) == 'LIGHT': queue = os.path.join(root, 'pool-waiters', 'devbox-cn-light')
+        if request in remote and slot_type(request): queue = release_queue(request)
         with admission():
             directory = os.path.join(locks, request + '.d'); hold = info(directory)
             if not os.path.isdir(directory): print(request + ' was not held'); committed = True; sys.exit(0)
@@ -5163,7 +5168,7 @@ overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())
       pool_report audit "${1:-}"
       if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi
     fi ;;
-  release-dead|retain-remote)
+  release-dead|release-dead-unretained|retain-remote)
     action="$1"
     id="${2:-}"; shift 2
     ALLOW_PID=1 parse "$@"; validate_pid

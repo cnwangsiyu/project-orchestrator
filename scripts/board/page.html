@@ -320,12 +320,16 @@ function renderMachines(machines) {
     for (const holder of m.holders) {
       const text = holderText(holder);
       const weight = holder.profile ? ` · ${holder.profile} ${holder.cores} 核 / ${holder.memGiB} GiB` : '';
-      const label = m.name === '主 mini' ? `${text} · ${holder.label}${weight}` : text;
+      const dead = m.faults.includes('dead-holder') && holder.state === 'stale'
+        ? ` · holder gone${holder.holderGoneSince ? ` since ${time(holder.holderGoneSince)} (first observed)` : ''}${holder.remoteCleanupRequired ? ' · remote cleanup unconfirmed' : ''}` : '';
+      const label = m.name === '主 mini' ? `${text} · ${holder.label}${weight}` : text + dead;
       const prev = owners.get(label);
       owners.set(label, { count: (prev?.count ?? 0) + 1, match: selected !== 'all' && holder.project === selected });
     }
     const list = [...owners].flatMap(([name, row], i) => [i ? '、' : '', el('span', row.match ? 'match' : '', `${name}${row.count > 1 ? ` × ${row.count}` : ''}`)]);
     const faultLabels = { 'metrics-missing': '机器样本文件缺失', 'metrics-invalid': '机器样本无法读取',
+      'dead-holder': '租约持有进程已退出',
+      'sample-failed': `sample failed at ${time(m.sampleFailedAt)}`,
       'metrics-old-with-lease': '有租约，机器样本已超过 6 小时', 'link-down': '链路未就绪', 'res-failed': '资源状态读取失败',
       'sampler-auth': '需要登录（Kerberos 票据过期）' };
     return el('div', 'host', el('div', 'h', `${m.name}${m.cores ? ` · ${m.cores} 核` : ''}${m.memGiB ? ` / ${m.memGiB} GiB` : ''}`, el('span', '', status)),

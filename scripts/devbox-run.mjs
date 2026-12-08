@@ -142,7 +142,7 @@ const devboxHostRow = /^devbox-host-([A-Za-z0-9][A-Za-z0-9_.-]*)$/;
 const foreignPlatform = description => [...description.matchAll(/(?:^|\s)os=([^\s]+)/gi)]
   .some(([, platform]) => platform.toLowerCase() !== 'linux');
 
-function registryRows(dir) {
+function registryRows(dir, { includeLegacyRoots = false } = {}) {
   const text = fs.readFileSync(path.join(dir, 'resources.tsv'), 'utf8');
   const entries = text.trim().split('\n').map(line => {
     const [slot, kind, policy, , ...description] = line.split('\t');
@@ -184,7 +184,9 @@ function registryRows(dir) {
     const addresses = [...description.matchAll(/\b([A-Za-z_][A-Za-z0-9_.-]*)@((?:\d{1,3}\.){3}\d{1,3})\b/g)];
     const unique = [...new Set(addresses.map(m => `${m[1]}@${m[2]}`))];
     const caps = /\bcaps=([A-Za-z0-9_,.-]+)/.exec(description)?.[1].split(',') || [];
-    return [{ slot, kind, policy, caps, ...(unique.length === 1 ? { user: addresses[0][1], host: addresses[0][2], target: unique[0] } : {}) }];
+    const registeredRoot = includeLegacyRoots && /(?:^|\s)root=([^\s]+)/.exec(description)?.[1];
+    return [{ slot, kind, policy, caps, ...(registeredRoot ? { registeredRoot } : {}),
+      ...(unique.length === 1 ? { user: addresses[0][1], host: addresses[0][2], target: unique[0] } : {}) }];
   });
 }
 
@@ -209,6 +211,10 @@ export function readRegistry(dir, pool) {
   // weighted pools. Only standalone legacy slots belong to a single pool.
   return registryRows(dir).filter(row => row.kind === 'remote' && (row.policy === 'open' || row.dynamic && row.resolverOnly) && (row.dynamic || pattern.test(row.slot)));
 }
+
+export const devboxLeaseRows = () => registryRows(sharedDir(), { includeLegacyRoots: true }).filter(row => row.kind === 'remote' && row.target
+  && (row.policy === 'open' || row.dynamic && row.resolverOnly)
+  && (row.dynamic || legacyPoolSlot('devbox-cn').test(row.slot) || legacyPoolSlot('devbox-cn-light').test(row.slot)));
 
 export function resolveSlot(dir, slot) {
   const result = spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), ['slot-host', slot], {
@@ -884,7 +890,14 @@ export const remoteScripts = {
   seed: pythonHeader + seedPython,
   metrics: pythonHeader + `load5=float(pathlib.Path('/proc/loadavg').read_text().split()[1])
 mem=next(int(line.split()[1])/1048576 for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
-disk=os.statvfs(d['root'])
+root=d.get('root')
+if root is None:
+    # Periodic sampling does not provision a workspace or run a separate root probe.
+    data=pathlib.Path('/data00')
+    candidates=[data/'home'/d['user']/'devbox-run',data/d['user']/'devbox-run',pathlib.Path.home()/'devbox-run']
+    root=next((candidate for candidate in candidates if candidate.is_dir()),None)
+    if root is None: raise RuntimeError('no existing workspace root')
+disk=os.statvfs(root)
 io={'io_some_avg10':None,'io_some_avg60':None,'io_full_avg10':None}
 try:
     for line in pathlib.Path('/proc/pressure/io').read_text().splitlines():
@@ -1653,16 +1666,16 @@ async function recoverRunResult(row, data, state, offset, emit, privateBlockOpen
   } finally { tail.end(); }
 }
 
-function readHold(row) {
+export function readHold(row) {
   try {
     const text = fs.readFileSync(path.join(lockPath(sharedDir(), row.slot), 'info'), 'utf8');
     return { text, fields: Object.fromEntries(text.trimEnd().split('\n').filter(line => line.includes('\t')).map(line => line.split('\t'))) };
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
-function oldDeadHold(hold) {
+export function oldDeadHold(hold, now = Date.now(), minAge = 900) {
   if (!hold || hold.fields.host !== os.hostname() || !/^[1-9]\d*$/.test(hold.fields.pid || '')
       || !/^[1-9]\d*$/.test(hold.fields.start || '') || !hold.fields.by
-      || Date.now() / 1000 - Number(hold.fields.start) <= 900) return false;
+      || now / 1000 - Number(hold.fields.start) <= minAge) return false;
   try { process.kill(Number(hold.fields.pid), 0); return false; }
   catch (error) { return error.code === 'ESRCH'; }
 }
@@ -1680,21 +1693,24 @@ function heavyStaleEnabled() {
     } finally { fs.closeSync(fd); }
   } catch { return false; }
 }
-export async function confirmDeadSlot(row, state) {
+export async function confirmDeadSlot(row, state, unretainedHold) {
   const hold = readHold(row);
   if (!oldDeadHold(hold)) return null;
-  const root = await hostRoot(row, state, { deadline: Date.now() + 15000 });
+  if (unretainedHold && (hold.text !== unretainedHold.text || hold.fields.remote_cleanup_required
+      || fs.existsSync(path.join(sharedDir(), 'devbox-cleanup-pending', row.slot + '.json')))) return null;
+  const killGrace = unretainedHold ? 1000 : undefined;
+  const root = await hostRoot(row, state, { deadline: Date.now() + 15000, killGrace });
   let record;
   try { record = JSON.parse(fs.readFileSync(path.join(sharedDir(), 'devbox-run-holds', row.slot + '.json'), 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (record && (record.slot !== row.slot || !sameHolder(record.holder, hold.fields))) record = null;
   if (record?.control) {
     if (!record.control.startsWith(root + '/runs/') || !/^[0-9a-f-]{36}$/.test(path.posix.basename(record.control))) throw Error('invalid held run identity');
-    const pending = await ssh(row,'cleanup-pending',{root,control:record.control},{state,timeout:8000,noRetry:true});
+    const pending = await ssh(row,'cleanup-pending',{root,control:record.control},{state,timeout:8000,noRetry:true,killGrace});
     if (pending.code || JSON.parse(pending.stdout).clean !== true) return null;
   } else if (hold.fields.remote_cleanup_required) return null;
   const evidence = await ssh(row, 'dead-slot', { root, slot: row.slot, workspace: record?.workspace },
-    { state, timeout: 8000, noRetry: true });
+    { state, timeout: 8000, noRetry: true, killGrace });
   if (evidence.code !== 0) {
     if (/permission denied|gssapi|authentication failed/i.test(evidence.stderr)) throw Error('BLOCKED: SSH authentication error during dead-slot confirmation');
     return null;
@@ -1713,8 +1729,18 @@ export async function releaseDeadSlot(slot) {
   if (!row?.target) throw Error('release-dead requires an open registered devbox slot with user@ip');
   const confirmed = await confirmDeadSlot(row);
   if (!confirmed) throw Error('BLOCKED: local holder death/age or remote cleanup unconfirmed; retaining ' + slot);
-  checked(await executeRes(['release-dead', slot, '--by', confirmed.fields.by, '--pid', confirmed.fields.pid]), 'dead slot return');
+  await returnConfirmedDead(slot, confirmed);
   console.log(`returned ${slot}: local PID ${confirmed.fields.pid} dead, hold >15 minutes, remote worktrees=${confirmed.worktrees} processes=0, recorded group gone when available`);
+}
+
+export async function returnConfirmedDead(slot, confirmed, unretained = false) {
+  const args = [unretained ? 'release-dead-unretained' : 'release-dead', slot,
+    '--by', confirmed.fields.by, '--pid', confirmed.fields.pid];
+  const result = unretained
+    ? await execute(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), args, {
+      env: { ...process.env, RES_DIR: sharedDir() }, strictOutput: false, timeout: 10000, killGrace: 1000 })
+    : await executeRes(args);
+  checked(result, 'dead slot return');
 }
 
 function writeJSON(file, value) {
@@ -2265,57 +2291,67 @@ function dynamicMetricHosts() {
   } catch { return new Set(); }
 }
 
-async function refreshHostMetrics(rows, state, { force = false, timeout = 15000 } = {}) {
+export async function refreshHostMetrics(rows, state, { force = false, timeout = 15000, periodic = false } = {}) {
   if (state.cancel || timeout <= 0) return;
-  const enabled = dynamicMetricHosts();
-  const hosts = new Map(rows.filter(row => row.dynamic || enabled.has(row.host)).map(row => [row.host, row]));
-  const samples = sharedHostSamples(sharedDir(), "linux", [...hosts.keys()]);
+  const enabled = periodic ? new Set() : dynamicMetricHosts();
+  const hosts = new Map(rows.filter(row => periodic || row.dynamic || enabled.has(row.host)).map(row => [row.host, row]));
+  const samples = periodic ? {} : sharedHostSamples(sharedDir(), "linux", [...hosts.keys()]);
   await Promise.all([...hosts].map(async ([host, row]) => {
     const file = path.join(sharedDir(), 'devbox-metrics', `${host}.json`);
     const requestedAt = Date.now() / 1000;
     const valid = value => Number.isInteger(value?.cores) && value.cores > 0
       && [value.load5, value.memAvailableGiB, value.freeGiB].every(item => Number.isFinite(item) && item >= 0);
-    const fresh = () => {
+    const currentSample = () => {
       try {
         const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-        return valid(value) && Number.isFinite(value.at) && value.at <= Date.now() / 1000
-          && value.at >= requestedAt - (force ? 0 : 60);
-      } catch { return false; }
+        return valid(value) && Number.isFinite(value.at) && value.at <= Date.now() / 1000 ? value : null;
+      } catch { return null; }
     };
+    const fresh = () => (currentSample()?.at ?? -Infinity) >= requestedAt - (periodic ? 3600 : force ? 0 : 60);
     try {
-      if (samples[host] || fresh()) {
+      if ((!periodic && samples[host]) || fresh()) {
         // Fresh admission metrics don't renew the independent hardware probe.
-        if (row.dynamic) await hostRoot(row, state, { deadline: requestedAt * 1000 + timeout });
+        if (row.dynamic && !periodic) await hostRoot(row, state, { deadline: requestedAt * 1000 + timeout });
         return;
       }
       fs.mkdirSync(path.dirname(file), { recursive: true });
       await withStateLock(file, async () => {
         const deadline = requestedAt * 1000 + timeout;
-        if (state.cancel || deadline <= Date.now() || (!row.dynamic && fresh())) return;
-        const root = await hostRoot(row, state, { deadline });
-        const at = Date.now() / 1000;
-        if (state.cancel || deadline <= Date.now() || fresh()) return;
-        const result = await ssh(row, 'metrics', { root }, { state, timeout: deadline - Date.now() });
-        if (result.code) return;
-        const { cores, load5, memAvailableGiB, freeGiB, ...readings } = JSON.parse(result.stdout);
-        const sample = { at, cores, load5, memAvailableGiB, freeGiB };
-        for (const name of ['io_some_avg10', 'io_some_avg60', 'io_full_avg10']) {
-          const reading = readings[name];
-          sample[name] = Number.isFinite(reading) && reading >= 0 && reading <= 100 ? reading : null;
+        if (state.cancel || deadline <= Date.now() || ((periodic || !row.dynamic) && fresh())) return;
+        try {
+          const root = periodic ? validateRegisteredRoot(row.registeredRoot) : await hostRoot(row, state, { deadline });
+          if (state.cancel || deadline <= Date.now() || fresh()) return;
+          const at = Date.now() / 1000;
+          const result = await ssh(row, 'metrics', periodic ? { root, user: row.user } : { root },
+            { state, timeout: deadline - Date.now(), ...(periodic ? { noRetry: true, killGrace: 1000 } : {}) });
+          const { cores, load5, memAvailableGiB, freeGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
+          const sample = { at, cores, load5, memAvailableGiB, freeGiB };
+          for (const name of ['io_some_avg10', 'io_some_avg60', 'io_full_avg10']) {
+            const reading = readings[name];
+            sample[name] = Number.isFinite(reading) && reading >= 0 && reading <= 100 ? reading : null;
+          }
+          if (!valid(sample)) throw Error('invalid host sample');
+          writeJSON(file, sample);
+        } catch (error) {
+          if (!periodic) throw error;
+          writeJSON(file, { ...currentSample(), sampleFailedAt: Date.now() / 1000 });
         }
-        if (valid(sample)) writeJSON(file, sample);
       }, Math.floor(timeout / 50), state);
     } catch {
+      if (periodic) console.error(`devbox lease sweep: could not update sample cache for ${host}`);
       // Admission handles an unavailable sample using the registered static slots.
     }
   }));
 }
 
-export async function hostRoot(row, state, options = {}) {
-  // The catalog's effective root may just be from the same stale probe cache.
-  // A registered root pins the workspace and probe filesystem, not the facts.
-  const registeredRoot = row.registeredRoot;
+function validateRegisteredRoot(registeredRoot) {
   if (registeredRoot != null && (typeof registeredRoot !== 'string' || !/^\/[A-Za-z0-9_./-]+$/.test(registeredRoot) || path.posix.normalize(registeredRoot) !== registeredRoot || registeredRoot === '/' || registeredRoot.split('/').some(part => ['.', '..', '.ssh', '.claude'].includes(part)))) throw Error('invalid registered runner root');
+  return registeredRoot;
+}
+
+export async function hostRoot(row, state, options = {}) {
+  // A registered root pins the workspace and probe filesystem, not the facts.
+  const registeredRoot = validateRegisteredRoot(row.registeredRoot);
   const cached = state?.hostRoots?.get(row.host);
   if (cached?.user === row.user && cached.registeredRoot === registeredRoot && cached.until > Date.now()) return cached.root;
   const operation = () => resolveHostRoot(row, state, options);

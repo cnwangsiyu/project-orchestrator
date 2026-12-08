@@ -177,7 +177,8 @@ function lease(id, row) {
   const until = relative && since ? iso(Date.parse(since) + Number(relative[1]) * 60_000) : iso(row.until);
   return { id, held, holder: held ? string(row.holder) : '', project: held ? string(row.project) : '',
     task: held ? string(row.task) : '', since: held ? since : null, until: held ? until : null,
-    state: ['pending', 'stale'].includes(row.state) ? row.state : held ? 'held' : 'free' };
+    state: ['pending', 'stale'].includes(row.state) ? row.state : held ? 'held' : 'free',
+    ...(held && row.remoteCleanupRequired === true ? { remoteCleanupRequired: true } : {}) };
 }
 
 export function parseStatus(text) {
@@ -199,7 +200,8 @@ export function parseStatus(text) {
     else if (!detail.startsWith('FREE')) {
       const hold = /^(?:(STALE\S*(?: \([^)]*\))?|PENDING)\s+)?(.*?)\s+\(([^\s/)]+)(?:\/([^\s)]+))?\)\s+(.+?)\s+→\s+(.+?)(?:\s+·\s+|$)/.exec(detail);
       item = hold ? { state: hold[1]?.startsWith('STALE') ? 'stale' : hold[1] ? 'pending' : 'held',
-        holder: hold[2], project: hold[3], task: hold[4], since: hold[5], until: hold[6] } : { state: 'held' };
+        holder: hold[2], project: hold[3], task: hold[4], since: hold[5], until: hold[6],
+        remoteCleanupRequired: / · remote cleanup required(?: · |$)/.test(detail) } : { state: 'held' };
     }
     const claim = / · profile=(heavy|medium|light) cores=([\d.]+) mem_gib=([\d.]+)(?:\s|$)/.exec(detail);
     result.push({ ...lease(id, item), kind, policy, link: cleanLink(link),
@@ -252,7 +254,12 @@ function sharedSample(value) {
 }
 
 async function readMetric(file, signal) {
-  try { return { state: 'ok', ...metricSample(await jsonFile(file, signal)) }; }
+  try {
+    const value = await jsonFile(file, signal);
+    const sampleFailedAt = iso(value?.sampleFailedAt);
+    if (sampleFailedAt && value.at === undefined) return { state: 'failed', sampleFailedAt };
+    return { state: 'ok', ...metricSample(value), ...(sampleFailedAt ? { sampleFailedAt } : {}) };
+  }
   catch (error) {
     if (signal.aborted) throw error;
     if (error.code === 'ENOENT') return { state: 'missing' };
@@ -498,10 +505,15 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       return rows;
     },
     devboxLeases: async (signal) => {
-      const [raw, registry, name] = await Promise.all([res(signal, 'status', 'devbox-cn'), getRegistry(), names()]);
-      const hosts = new Map(registry.filter((row) => row.policy === 'open' && row.kind === 'remote').map((row) => [row.slot, row.host]));
-      const holds = parseStatus(raw).filter((row) => row.held && hosts.has(row.id)).map(({ id, ...row }) => ({
-        ...row, id: key(id), host: name.remote(hosts.get(id)), label: '租约' }));
+      const observed = jsonFile(path.join(shared, 'session-health', 'devbox-dead-holders.json'), signal, { optional: true });
+      const [raw, registry, name, sweep] = await Promise.all([res(signal, 'status', 'devbox-cn'), getRegistry(), names(), observed]);
+      const hosts = new Map(registry.filter((row) => row.kind === 'remote' && /^devbox-cn-/.test(row.slot)).map((row) => [row.slot, row.host]));
+      const holds = parseStatus(raw).filter((row) => row.held && hosts.has(row.id)).map(({ id, ...row }) => {
+        const evidence = sweep?.holders?.[id];
+        const holderGoneSince = row.state === 'stale' && evidence?.holder === row.holder && iso(evidence.since) === row.since
+          ? iso(evidence.observedAt) : null;
+        return { ...row, id: key(id), holderGoneSince, host: name.remote(hosts.get(id)), label: '租约' };
+      });
       // Text status supplies measured load, not the audit's projected spare
       // cores (which already subtract reservations and an additional claim).
       const load = {};

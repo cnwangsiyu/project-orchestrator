@@ -271,13 +271,16 @@ function derive(blocks, now) {
     if (schedulerMetric?.state === 'missing') faults.push('metrics-missing');
     if (schedulerMetric?.state === 'invalid') faults.push('metrics-invalid');
     if (sharedMetric?.errorClass === 'auth') faults.push('sampler-auth');
-    if (metricOk && held > 0 && now - Date.parse(metric.sampledAt) > 6 * HOUR) faults.push('metrics-old-with-lease');
+    if (devbox.holds.some((row) => row.host === name && row.state === 'stale')) faults.push('dead-holder');
+    else if (metricOk && held > 0 && now - Date.parse(metric.sampledAt) > 6 * HOUR) faults.push('metrics-old-with-lease');
+    if (schedulerMetric?.sampleFailedAt && !useShared) faults.push('sample-failed');
     if (Object.values(capacity).some((row) => row.link === 'down')) faults.push('link-down');
     if ((schedulerMetric && blocks.hostMetrics?.stale) || related.some((id) => blocks[id]?.stale)) faults.push('res-failed');
     return { name, cores: metricOk ? metric.cores : sample?.cores ?? fact?.cores, memGiB: sample?.memGiB,
       load5: metricOk ? metric.load5 : metric ? null : sample?.load5 ?? devbox.load[name],
       sampledAt: metricOk ? metric.sampledAt : null, sampleSource: useShared ? 'shared' : metricOk ? 'scheduler' : null,
       sampleOnDemand: Boolean(metric), sampleState: metric?.state ?? null, samplerError: sharedMetric?.errorClass ?? null,
+      sampleFailedAt: schedulerMetric?.sampleFailedAt ?? null,
       availableGiB: metricOk ? metric.availableGiB : metric ? null : sample?.availableGiB,
       freeGiB: metricOk ? metric.freeGiB : metric ? null : sample?.freeGiB ?? fact?.freeGiB, pressure: sample?.pressure,
       spareCores: fact?.spareCores, link: Object.values(capacity).find((row) => row.link)?.link ?? sample?.link,

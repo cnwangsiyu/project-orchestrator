@@ -486,6 +486,25 @@ try {
   remote = heldRemote; auditHeld = 2;
   const oldHeldMetric = await collect({ ...options, now: now + 40_000 });
   assert.ok(oldHeldMetric.machines.find((m) => m.name === '开发机 9').faults.includes('metrics-old-with-lease'));
+  const sweepFile = path.join(shared, 'session-health', 'devbox-dead-holders.json');
+  await fs.mkdir(path.dirname(sweepFile), { recursive: true });
+  const observedAt = new Date(now - 120_000).toISOString();
+  await fs.writeFile(sweepFile, JSON.stringify({ holders: {
+    'devbox-cn-66': { holder: 'W746-check', since: '2026-11-23 12:00', observedAt },
+  } }));
+  remote = heldRemote.replace('- W746-check', '- STALE W746-check').replace(' · test\n', ' · test · remote cleanup required\n');
+  await fs.writeFile(metricFile, JSON.stringify({ ...freshMetric(now - 7 * 3600_000), sampleFailedAt: now - 60_000 }));
+  const sweepResult = await collect({ ...options, now: now + 45_000 });
+  const sweptHost = sweepResult.machines.find((m) => m.name === '开发机 9');
+  assert.deepEqual(sweptHost.faults, ['dead-holder', 'sample-failed']);
+  assert.equal(sweptHost.sampledAt, new Date(now - 7 * 3600_000).toISOString());
+  assert.equal(sweptHost.sampleFailedAt, new Date(now - 60_000).toISOString());
+  assert.equal(sweptHost.holders[0].state, 'stale');
+  assert.equal(sweptHost.holders[0].holderGoneSince, observedAt);
+  assert.equal(sweptHost.holders[0].remoteCleanupRequired, true);
+  assert.equal(sweptHost.holders[1].holderGoneSince, null);
+  remote = heldRemote;
+  await fs.rm(sweepFile);
   await fs.writeFile(metricFile, JSON.stringify(freshMetric()));
   devboxLink = 'DOWN';
   const linkDown = await collect({ ...options, now: now + 50_000 });
