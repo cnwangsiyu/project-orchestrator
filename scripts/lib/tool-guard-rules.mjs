@@ -204,8 +204,13 @@ export function evaluate(input, config = defaults) {
       }
       if (on('H1') && isMainMini(input.host) && cwd && (isNode || /\.mjs$/.test(bin))) {
         const w = words[executable];
-        const loop = loops.findLast(l => l.variable && ["$" + l.variable, '${' + l.variable + '}'].includes(w?.value) && w.dynamic);
-        const values = loop ? loop.values : (isNode && opts.includes('--test') ? words.slice(executable) : [w]);
+        // Resolve only literal/simple for-lists. Never glob the filesystem or run
+        // substitutions to infer a loop's target (including scripts/test/$name.mjs).
+        const loop = loops.findLast(l => l.variable && w?.dynamic && /\$\{?\w+/.test(w.value) &&
+          [...w.value.matchAll(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g)].some(m => (m[1] || m[2]) === l.variable));
+        const values = loop ? loop.values.map(item => ({ ...w, glob: w.glob || item.glob,
+          value: w.value.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (m,a,b) => (a || b) === loop.variable ? item.value : m) }))
+          : (isNode && opts.includes('--test') ? words.slice(executable) : [w]);
         for (const value of values) {
           const suite = inspectSuite(value, cwd, local);
           if (suite) hits.push({ ...suite, bulk: suite.bulk || loops.length > 0, override: local.KIT_LOCAL_SUITE === '1' });

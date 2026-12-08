@@ -27,6 +27,8 @@ try {
   bash(suites, 'block', 'H1'); bash('node --test scripts/test/*.mjs', 'block', 'H1');
   bash('node --test scripts/test', 'block', 'H1'); bash('find scripts/test -name "*.mjs" -exec node {} \\;', 'block', 'H1');
   bash('for f in scripts/test/*.mjs; do node "$f"; done', 'block', 'H1');
+  bash('for n in a b; do node "scripts/test/$n.mjs"; done', 'block', 'H1');
+  bash('for n in a b; do echo "scripts/test/$n.mjs"; done', 'allow');
   bash('for n in 1 2; do node scripts/res/test/run.mjs; done', 'block', 'H1');
   bash('node scripts/test/a.mjs', 'hint', 'H1'); bash('node scripts/res/test/run.mjs', 'hint', 'H1');
   bash('node scripts/test/run-all.mjs --files a.mjs,b.mjs', 'allow');
