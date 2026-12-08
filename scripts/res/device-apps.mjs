@@ -121,7 +121,7 @@ if (action === 'check') {
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason, ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
     } else if (finishValue) {
-      const { expected, previousName, reclaiming, approvedCard, sha256, original } = JSON.parse(finishValue);
+      const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
         fail('replacement registry changed before readback could be committed');
       }
@@ -135,6 +135,8 @@ if (action === 'check') {
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason,
           ...(loan.loanWindowEndsAt && { loanWindowEndsAt: loan.loanWindowEndsAt }),
+          ...(sha256 === loan.sha256 && Array.isArray(apkSigners) && apkSigners.length
+            && apkSigners.every(signer => /^[a-f0-9]{64}$/.test(signer)) && { apkSigners }),
           ...(original && { original: loan.original ?? original }), ...(sha256 && { sha256 }),
           ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }),
           ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }) };

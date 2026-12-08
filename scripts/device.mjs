@@ -51,6 +51,7 @@ const options = {
   'prepare-reclaim': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'owner-attests-release', 'loan-window-ended-at', 'reason'],
   'cancel-reclaim': ['bundle'],
   'cancel-replacement': ['bundle', 'approved-card'],
+  'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'fresh-container', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
@@ -333,7 +334,7 @@ const emit = value => process.stdout.write(json(value));
 const iosInstallIdentity = app => app?.url && JSON.stringify([app.url, app.name, app.version]);
 function installedCache(id, lease, checkLease, ios) {
   const file = path.join(root, 'locks', `.device-kit-${id}-installed.json`);
-  let entries = new Map();
+  let entries = new Map(), apks = new Map();
   try {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
@@ -341,6 +342,14 @@ function installedCache(id, lease, checkLease, ios) {
       if (stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o077) && stat.size <= 128 * 1024) {
         const saved = JSON.parse(fs.readFileSync(fd, 'utf8'));
         if (saved.lease === lease.generation) entries = new Map(saved.entries);
+        // Only generation bindings expire at lease boundaries. Metadata keyed
+        // by the APK digest is reusable after a new live SHA check.
+        if (!ios && Array.isArray(saved.apks)) apks = new Map(saved.apks);
+        else if (!ios && Array.isArray(saved.entries)) {
+          for (const [, entry] of saved.entries) {
+            if (provenancePattern.test(entry?.app?.sha256 ?? '')) apks.set(entry.app.sha256, entry.app);
+          }
+        }
       }
     } finally { fs.closeSync(fd); }
   } catch { /* No usable cache. */ }
@@ -348,27 +357,40 @@ function installedCache(id, lease, checkLease, ios) {
     checkLease();
     const temp = file + '.' + randomUUID();
     try {
-      writeNew(temp, json({ lease: lease.generation, entries: [...entries] }));
+      writeNew(temp, json({ lease: lease.generation, entries: [...entries], ...(!ios && { apks: [...apks] }) }));
       fs.renameSync(temp, file);
     } catch {
       if (required) fail('INSTALL_UNVERIFIED', 'could not invalidate prior install provenance');
     } finally { try { fs.rmSync(temp, { force: true }); } catch { /* Best effort. */ } }
   };
+  const validApk = app => /^\d+$/.test(app.code) && app.version.endsWith('/' + app.code)
+    && Array.isArray(app.signers) && app.signers.length && app.signers.every(value => provenancePattern.test(value));
+  const valid = (bundle, app) => app?.bundle === bundle && textLine(app.name)
+    && textLine(app.version) && provenancePattern.test(app.sha256);
+  const remember = app => {
+    apks.delete(app.sha256);
+    apks.set(app.sha256, app);
+    if (apks.size > 64) apks.delete(apks.keys().next().value);
+  };
   return {
     get(bundle, fingerprint) {
       const entry = entries.get(bundle);
       const app = entry?.app;
-      if (entry?.fingerprint === fingerprint && app?.bundle === bundle && textLine(app.name)
-        && textLine(app.version) && provenancePattern.test(app.sha256)
-        && (ios ? iosInstallIdentity(app) === fingerprint : /^\d+$/.test(app.code)
-          && Array.isArray(app.signers) && app.signers.length && app.signers.every(value => provenancePattern.test(value)))) return app;
+      if (entry?.fingerprint === fingerprint && valid(bundle, app)
+        && (ios ? iosInstallIdentity(app) === fingerprint : validApk(app))) return app;
     },
+    getBySha(bundle, digest) {
+      const app = apks.get(digest);
+      if (valid(bundle, app) && app.sha256 === digest && validApk(app)) return app;
+    },
+    remember(app) { remember(app); save(); },
     put(bundle, fingerprint, app) {
       entries.set(bundle, { fingerprint, app });
       if (entries.size > 64) entries.delete(entries.keys().next().value);
+      if (!ios) remember(app);
       save();
     },
-    drop(bundle) { if (entries.delete(bundle)) save(ios); },
+    drop(bundle, required = ios) { if (entries.delete(bundle)) save(required); },
   };
 }
 const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
@@ -675,11 +697,47 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   function pendingSelf(row) {
+    return row?.replacement?.phase === 'pending' ? sameProjectLoan(row) : null;
+  }
+
+  function sameProjectLoan(row) {
     const loan = row?.replacement;
-    return !device.ios && loan?.phase === 'pending' && loan.approvedCard && loan.original
+    return !device.ios && loan && ['pending', 'active'].includes(loan.phase) && loan.approvedCard && loan.original
       && row.project === context.project && row.task === context.task
       && loan.owner === context.project && loan.approvedBy === context.project
-      && loan.project === context.project && loan.task === context.task ? loan : null;
+      && (loan.phase === 'active' || loan.project === context.project) && loan.task === context.task ? loan : null;
+  }
+
+  function registeredApks(bundle, row) {
+    const loan = row?.replacement;
+    if (!loan) return [];
+    const test = loan.phase === 'active' ? { name: row.name, version: row.version, sha256: loan.sha256, signers: loan.apkSigners } : loan;
+    return [loan.original, test].filter(app => textLine(app?.name) && /\/\d+$/.test(app?.version ?? '')
+      && provenancePattern.test(app.sha256 ?? '')).map(app => ({ bundle, name: app.name, version: app.version,
+        code: app.version.split('/').at(-1), sha256: app.sha256, signers: app.signers ?? [] }));
+  }
+
+  function replacementRetry(bundle, loan) {
+    return ['res', 'device', 'cancel-replacement', id, '--bundle', bundle, '--by', context.by,
+      '--project', context.project, '--task', context.task, '--approved-card', loan.approvedCard].join(' ');
+  }
+
+  async function replacementIdentity(bundle, row) {
+    const loan = row.replacement;
+    let observed;
+    try { observed = await device.androidInstalledIdentity(bundle); }
+    catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      observed = { source: 'unverified', readbackError: error.kind ?? 'INVENTORY_UNVERIFIED' };
+    }
+    const { present, split, source, readbackError, sha256, deviceSha256, inspection } = observed;
+    const matches = !split && sha256 ? (loan?.original?.sha256 === sha256 ? 'original'
+      : loan?.sha256 === sha256 ? 'test' : row.reclaim?.sha256 === sha256 ? 'reclaim' : null) : null;
+    return { device: id, bundle, loanPhase: loan?.phase ?? null,
+      state: !loan ? 'NO_REPLACEMENT' : matches ? `${matches.toUpperCase()}_INSTALLED` : 'IDENTITY_UNVERIFIED',
+      deviceSha256: deviceSha256 ?? null, sha256: sha256 ?? null, matches, present: present ?? null,
+      ...(source && { source }), ...(split !== undefined && { split }), ...(readbackError && { readbackError }),
+      ...(inspection && { inspection }) };
   }
 
   function reclaimArtifactObserved(app, bundle, reclaim) {
@@ -799,7 +857,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if ((iosTap || device.ios && action === 'text') && (protectedApp && !leaseUi || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
       fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
     }
-    const packageOperation = ['install', 'prepare-replacement', 'cancel-replacement'].includes(action);
+    const packageOperation = ['install', 'prepare-replacement'].includes(action);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
@@ -864,7 +922,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if ((ownUi || leaseUi) && (line !== 'OWNED-BY-YOU' || row?.reclaim || row?.replacement?.phase === 'pending')) {
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
-    const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion });
+    const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
+      knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -2407,7 +2466,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (BigInt(app.code) !== BigInt(version.split('/').at(-1))) {
         fail('SIGNATURE_OR_VERSION', 'replacement must preserve versionCode so the original can be restored with install -r');
       }
-      const original = { name: app.name, version: app.version, sha256: app.sha256 };
+      if (app.sha256 === sha256) fail('ARTIFACT_MISMATCH', 'test APK must differ from the recorded original');
+      const original = { name: app.name, version: app.version, sha256: app.sha256, signers: app.signers };
       const loan = { phase: 'pending', owner: context.project, project: context.project, task: context.task,
         name, version, sha256, approvedBy: context.project, approvedCard: opts['approved-card'], original };
       checkLease();
@@ -2472,7 +2532,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || reclaim?.project !== context.project || reclaim.task !== context.task) {
         fail('TRANSFER_REQUIRED', 'cancel requires the original owner and the task that prepared the reclaim to hold the lease');
       }
-      const app = await device.installed(bundle, { fresh: true });
+      const app = await device.installed(bundle, { fresh: true, knownApks: registeredApks(bundle, expected), requireSigners: false });
       if (reclaimArtifactObserved(app, bundle, reclaim)) {
         fail('CANCEL_UNVERIFIED', 'the installed app matches the prepared reclaim; to finish, retry res device install with the same owner artifact, --sha256, --reclaim-for and --approved-card once the app is stopped');
       }
@@ -2491,30 +2551,72 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       logAccountAction('cancel-reclaim', bundle, reclaim.approvedCard, ` owner=${context.project} borrower=${expected.project}`);
       return { device: id, bundle, cancelled: true };
     },
+    'replacement-status': async ({ bundle }) => {
+      if (!bundlePattern.test(bundle ?? '')) fail('USAGE', 'replacement status requires an exact bundle');
+      if (device.ios) fail('DEVICE_UNSUPPORTED', 'replacement status requires Android APK readback');
+      const { bundle: _, ...row } = registryRow(bundle) ?? {};
+      const loan = row.replacement;
+      const inTask = claim => claim?.project === context.project && claim.task === context.task;
+      if (!inTask(row) && !inTask(loan) && !inTask(row.reclaim) && !(loan?.owner === context.project && loan.task === context.task)) {
+        fail('OWNER_UNVERIFIED', 'replacement status requires a claim, loan, or reclaim matching the current lease project and task');
+      }
+      const result = await replacementIdentity(bundle, row);
+      const freshRow = registryRow(bundle);
+      if (JSON.stringify(freshRow) !== JSON.stringify({ bundle, ...row })) fail('TRANSFER_REQUIRED', 'replacement registry changed during readback');
+      return { ...result, ...(sameProjectLoan(row) && result.state === 'IDENTITY_UNVERIFIED' && { retryCommand: replacementRetry(bundle, loan) }) };
+    },
     'cancel-replacement': async opts => {
       const { bundle } = opts;
       if (!bundlePattern.test(bundle ?? '')) fail('USAGE', 'cancellation requires an exact bundle');
       const { bundle: _bundle, ...row } = registryRow(bundle) ?? {};
-      const loan = pendingSelf(row);
-      if (!loan) fail('TRANSFER_REQUIRED', 'no same-project pending replacement for this app and task');
+      const loan = sameProjectLoan(row);
+      if (!loan) fail('TRANSFER_REQUIRED', 'no same-project replacement for this app and task');
       if (opts['approved-card'] !== loan.approvedCard) {
         fail('PROTECTED_APP', 'cancellation requires the same --approved-card recorded at preparation');
       }
-      const app = await owned({ ...opts, name: row.name }, 'cancel-replacement');
-      if (app.split || app.sha256 !== loan.original.sha256
-        || app.name !== loan.original.name || app.version !== loan.original.version) {
-        fail('ARTIFACT_MISMATCH', 'cancellation requires the exact recorded original APK to be installed');
+      if (!profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
+        fail('PROTECTED_APP', 'cancellation requires an Android in-place account app');
+      }
+      const approval = await accountApproval(opts, 'cancel-replacement', true);
+      const observed = await replacementIdentity(bundle, row);
+      const retryCommand = replacementRetry(bundle, loan);
+      if (!observed.matches || observed.matches === 'reclaim') {
+        await updateDeviceApp(bundle, row, current => { current.replacement.identityUnverified = true; });
+        const identityUnverifiedRecorded = registryRow(bundle)?.replacement?.identityUnverified === true;
+        fail('IDENTITY_UNVERIFIED', `installed APK matches neither recorded artifact; retry: ${retryCommand}`,
+          { ...observed, state: 'IDENTITY_UNVERIFIED', identityUnverifiedRecorded, retryCommand });
+      }
+      const isTest = observed.matches === 'test';
+      const active = loan.phase === 'active';
+      const sha256 = isTest ? loan.sha256 : loan.original.sha256;
+      const { name, version } = isTest ? (active ? row : loan) : loan.original;
+      approval.check(isTest ? { testSha256: sha256 } : { restoreSha256: sha256 });
+      if (!isTest && loan.phase === 'pending') {
+        await finishReplacement(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'cancel-self', root,
+          id, bundle, JSON.stringify(row)], observed);
+        const { replacement: _loan, ...expected } = row;
+        if (JSON.stringify(registryRow(bundle)) !== JSON.stringify({ bundle, ...expected })) {
+          fail('CANCEL_UNVERIFIED', 'replacement cancellation registry readback failed', observed);
+        }
+      } else if (!isTest || loan.phase === 'pending') {
+        await finishReplacement(res, ['device-app', 'claim', '--device', id, '--bundle', bundle, '--project', context.project,
+          '--name', name, '--version', version, '--task', context.task, '--by', context.by,
+          '--finish-replacement', JSON.stringify({ expected: row, previousName: loan.original.name, original: loan.original,
+            approvedCard: loan.approvedCard, sha256, apkSigners: cache.getBySha(bundle, sha256)?.signers })], observed);
+      } else if (loan.identityUnverified) {
+        await updateDeviceApp(bundle, row, current => { delete current.replacement.identityUnverified; });
       }
       checkLease();
-      runLocal(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'cancel-self', root,
-        id, bundle, JSON.stringify(row)]);
-      const { replacement: _loan, ...expected } = row;
-      const { bundle: _currentBundle, ...current } = registryRow(bundle) ?? {};
-      if (JSON.stringify(current) !== JSON.stringify(expected)) {
-        fail('CANCEL_UNVERIFIED', 'replacement cancellation registry readback failed');
+      const current = registryRow(bundle);
+      if (current?.project !== context.project || current.task !== context.task
+        || (active || isTest) && (current.name !== name || current.version !== version)
+        || (isTest ? current.replacement?.phase !== 'active' || current.replacement.sha256 !== sha256 || current.replacement.identityUnverified
+          : current.replacement !== undefined)) {
+        fail('CANCEL_UNVERIFIED', 'replacement settlement registry readback failed', observed);
       }
-      logAccountAction('cancel-replacement', bundle, loan.approvedCard, ` sha256=${app.sha256}`);
-      return { device: id, bundle, cancelled: true, original: loan.original };
+      logAccountAction(isTest ? 'settle-test-installed' : 'cancel-replacement', bundle, loan.approvedCard, ` sha256=${sha256}`);
+      return { ...observed, state: isTest ? 'TEST_INSTALLED' : 'CANCELLED', loanPhase: current.replacement?.phase ?? null,
+        cancelled: !isTest, original: loan.original };
     },
     install: async opts => {
       if (!opts.artifact || !path.isAbsolute(opts.artifact) || opts.sha256 !== undefined && !provenancePattern.test(opts.sha256)) {
@@ -2532,6 +2634,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const sha256 = await device.hash(opts.artifact);
       if (!opts.sha256 && !opts['approved-card'] && !protectedIdentity(opts.bundle, opts.name)) opts.sha256 = sha256;
       const replacement = replacementFor(opts);
+      const withInspectionReceipt = async (phase, inspect) => {
+        try { return await inspect(); }
+        catch (error) {
+          if (device.ios || error.kind !== 'TIMEOUT') throw error;
+          const self = sameProjectLoan(replacement?.row);
+          const receipt = { status: 'TIMEOUT', device: id, bundle: opts.bundle, ...timestamp(),
+            phase, expectedSha256: opts.sha256, artifactVerified: false, registryUpdated: false,
+            ...(self && { state: 'IDENTITY_UNVERIFIED', retryCommand: replacementRetry(opts.bundle, self) }),
+            ...error.details };
+          if (opts.receipt) writeNew(opts.receipt, json(receipt));
+          fail('TIMEOUT', `${error.message}; later steps cancelled${self ? `; retry: ${receipt.retryCommand}` : ''}`, receipt);
+        }
+      };
       const registration = registryRow(opts.bundle);
       if (opts['fresh-container'] && registration && protectedIdentity(opts.bundle, registration.name, registration.project)) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container cannot remove a protected account registration');
@@ -2539,8 +2654,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // An owned claim can precede the first install, or outlive a physical removal.
       // Only fresh inventory proving absence permits replacing its name/build.
       const stale = !replacement && registration?.project === context.project && !registration.replacement && !registration.reclaim
-        && !(await device.installed(opts.bundle, { fresh: true })) ? registration : null;
-      const app = await owned(opts, 'install', replacement, undefined, stale);
+        && !(await withInspectionReceipt('before-install', () => device.installed(opts.bundle, { fresh: true }))) ? registration : null;
+      const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, undefined, stale));
       const previous = opts['fresh-container'] && app && registration;
       if (opts['fresh-container'] && !stale && !(replacement?.reclaim?.removedBorrower && !app) && (!app || !previous
         || (replacement ? !replacement.reclaimFor || replacement.reclaimFor !== context.project : previous.project !== context.project)
@@ -2618,7 +2733,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (finishInstalledReclaim) {
         logAccountAction('finish-installed-reclaim', opts.bundle, opts['approved-card'], ` sha256=${sha256}`);
       } else {
-        if (device.ios) cache.drop(opts.bundle);
+        cache.drop(opts.bundle, true);
+        if (!device.ios) cache.remember({ ...candidate, sha256 });
         if (opts['approved-card']) {
           const mode = replacement ? ` replacement=${replacement.reclaimFor ? 'reclaim' : replacement.restoreFor ? 'restore' : 'replace'}` : '';
           logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
@@ -2639,7 +2755,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
         }
       }
-      const actual = await device.installed(opts.bundle, { fresh: true });
+      const actual = await withInspectionReceipt('after-install', () => device.installed(opts.bundle, { fresh: true, includeInspection: true,
+        knownApks: device.ios ? [] : [{ ...candidate, sha256 }] }));
       if (!actual || actual.bundle !== candidate.bundle || actual.name !== candidate.name || actual.version !== candidate.version
         || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256 || original && actual.split)) {
         fail('INSTALL_UNVERIFIED', 'installed app does not match the pinned artifact; later steps cancelled');
@@ -2651,6 +2768,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
         ...(stale && { replacedStaleRow: { project: stale.project, name: stale.name, version: stale.version } }), signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
+        ...(!device.ios && { inspection: actual.inspection }),
         ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }) };
       const recipient = replacement?.reclaimFor ?? replacement?.restoreFor ?? context.project;
       const recipientTask = replacement?.restoreFor ? replacement.loan.task : context.task;
@@ -2673,8 +2791,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } else {
           await finishReplacement(res, [...claim, '--finish-replacement', JSON.stringify({
             expected: replacement.row, previousName: receipt.replacement.previousName, reclaiming: !!replacement.reclaimFor,
-            approvedCard: opts['approved-card'], sha256,
-            original: replacement.loan.original ?? { name: app?.name ?? replacement.row.name, version: app?.version ?? replacement.row.version, ...(!device.ios && { sha256: app?.sha256 }) },
+            approvedCard: opts['approved-card'], sha256, ...(!device.ios && { apkSigners: candidate.signers }),
+            original: replacement.loan.original ?? { name: app?.name ?? replacement.row.name, version: app?.version ?? replacement.row.version, ...(!device.ios && { sha256: app?.sha256, signers: app?.signers }) },
           })], receipt);
         }
         const row = registryRow(actual.bundle);

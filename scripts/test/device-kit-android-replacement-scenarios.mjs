@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 withDeviceFixture(({
   res, rulesOwner, dir, bin, env, context, app, bundle, by, project, task, read, update, calls, pass,
-  blocked, blockedAfterForegroundWait, register, sha256, approval, readOnlyUrl, cards, card, appendCards,
+  blocked, blockedAfterForegroundWait, register, sha256, approval, readOnlyUrl, cards, card, appendCards, commandWithEnv, expectBlocked,
   addCard, isAndroidForeground, isUiDump, apk, digest, registryPath, setupAndroidAccount
 }) => {
   const { accountName, androidAccount, accountCard, androidScopes, androidInstallCard, androidApproved } = setupAndroidAccount();
@@ -91,7 +92,7 @@ withDeviceFixture(({
   assert.equal(selfClaim().replacement, undefined);
   const selfPrepared = prepareSelf('2.0/2', ...approval(selfCard));
   assert.equal(selfPrepared.status, 0, selfPrepared.stderr);
-  const original = { name: accountName, version: '2.0/2', sha256: digest() };
+  const original = { name: accountName, version: '2.0/2', sha256: digest(), signers: ['ab'.repeat(32)] };
   assert.deepEqual(selfClaim().replacement, {
     phase: 'pending', owner: project, project, task, name: androidSwapName, version: '2.0/2',
     sha256: androidLoanSHA, approvedBy: project, approvedCard: selfCard, original,
@@ -106,7 +107,24 @@ withDeviceFixture(({
   blocked('ARTIFACT_MISMATCH', 'install', 's21', ...selfInstall, ...approval(selfCard));
   update({ androidAPK: 'version-two' });
   assert.equal(androidWrites().length, preSelfWrites);
-  assert.equal(pass('install', 's21', ...selfInstall, ...approval(selfCard)).approvedCard, selfCard);
+  // A large registered APK must not run the slow host inspection at all.
+  const beforeLarge = calls().length;
+  update({ androidApkSize: 545_819_527, pullDelay: 10_000, installedToolDelay: 10_000 });
+  const large = pass('install', 's21', ...selfInstall, ...approval(selfCard));
+  assert.equal(large.approvedCard, selfCard);
+  assert.equal(large.inspection.source, 'device-sha256');
+  assert.equal(large.inspection.timeoutMs, 270_000);
+  assert.ok(!calls().slice(beforeLarge).some(row => row.tool === 'adb' && row.args[2] === 'pull'
+    || ['aapt2', 'apksigner'].includes(row.tool) && path.basename(row.args.at(-1)) === 'base.apk'));
+  const registeredBeforeStatus = fs.readFileSync(registryPath, 'utf8');
+  assert.equal(pass('replacement-status', 's21', ...selfCancel).deviceSha256, androidLoanSHA);
+  update({ androidHashUnavailable: true });
+  const fingerprint = pass('replacement-status', 's21', ...selfCancel);
+  assert.equal(fingerprint.source, 'fingerprint');
+  assert.equal(fingerprint.state, 'TEST_INSTALLED');
+  assert.equal(fingerprint.deviceSha256, null);
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), registeredBeforeStatus);
+  update({ pullDelay: 0, installedToolDelay: 0, androidHashUnavailable: false });
   assert.equal(selfClaim().replacement.phase, 'active');
   assert.deepEqual(selfClaim().replacement.original, original);
   blocked('PROTECTED_APP', 'install', 's21', ...selfRestore);
@@ -157,21 +175,41 @@ withDeviceFixture(({
   assert.ok(!calls().slice(beforeRejected).some(row => row.tool === 'adb'));
   const beforeCancel = androidWrites().length;
   update({ androidAPK: 'version-two|' + accountName });
-  blocked('ARTIFACT_MISMATCH', 'cancel-replacement', 's21', ...selfCancel, ...approval(selfCard));
+  const beforeUnknownStatus = fs.readFileSync(registryPath, 'utf8');
+  assert.equal(pass('replacement-status', 's21', ...selfCancel).state, 'IDENTITY_UNVERIFIED');
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), beforeUnknownStatus);
+  const unknown = JSON.parse(blocked('IDENTITY_UNVERIFIED', 'cancel-replacement', 's21', ...selfCancel, ...approval(selfCard)).stdout).details;
+  assert.equal(unknown.matches, null);
+  assert.equal(unknown.retryCommand, `res device cancel-replacement s21 --bundle ${env.FIXTURE_BUNDLE} ${context.join(' ')} --approved-card ${selfCard}`);
   assert.equal(selfClaim().replacement.phase, 'pending');
+  assert.equal(selfClaim().replacement.identityUnverified, true);
   update({ androidAPK: 'version-two' });
   assert.equal(pass('cancel-replacement', 's21', ...selfCancel, ...approval(selfCard)).cancelled, true);
   assert.equal(androidWrites().length, beforeCancel);
   assert.deepEqual(selfClaim(), originalClaim);
 
   preparePending();
-  update({ failInstallReadback: true });
-  blocked('INSTALL_UNVERIFIED', 'install', 's21', ...selfInstall, ...approval(selfCard));
-  update({ failInstallReadback: false, pullFailure: false });
+  update({ slowInstallReadback: true });
+  const receipt = path.join(dir, 'install-timeout.json');
+  const clock = fileURLToPath(new URL('./fixtures/device-kit-install-clock.cjs', import.meta.url));
+  const expectInstallTimeout = (...args) => expectBlocked('TIMEOUT', commandWithEnv({ ...env, FIXTURE_FAST_APK_INSPECTION: '1',
+    NODE_OPTIONS: `--require ${JSON.stringify(clock)}` }, 'install', 's21', ...args, ...approval(selfCard)));
+  const timed = expectInstallTimeout(...selfInstall, '--receipt', receipt);
+  const details = JSON.parse(timed.stdout).details;
+  assert.deepEqual(JSON.parse(fs.readFileSync(receipt, 'utf8')), details);
+  assert.equal(details.phase, 'after-install');
+  assert.equal(details.stage, 'pull');
+  assert.equal(details.inspection.timeoutMs, 270_000);
+  assert.deepEqual(details.inspection.stages.map(({ stage, status }) => [stage, status]), [['device-hash', 'UNAVAILABLE'], ['pull', 'TIMEOUT']]);
+  update({ slowInstallReadback: false, androidHashUnavailable: false });
   assert.equal(selfClaim().replacement.phase, 'pending');
   assert.equal(read().androidAPK, fs.readFileSync(androidLoan, 'utf8'));
-  blocked('APP_GUARD_REFUSED', 'cancel-replacement', 's21', ...selfCancel, ...approval(selfCard));
   blocked('PROTECTED_APP', 'terminate', 's21', ...selfName, ...approval(legacyCard));
+  const recovered = pass('cancel-replacement', 's21', ...selfCancel, ...approval(selfCard));
+  assert.equal(recovered.cancelled, false);
+  assert.equal(recovered.state, 'TEST_INSTALLED');
+  assert.equal(selfClaim().replacement.phase, 'active');
+  update({ pullDelay: 0 });
   update({ androidService: 444 });
   blocked('APP_RUNNING', 'install', 's21', ...selfRestore, ...approval(selfCard));
   assert.equal(pass('terminate', 's21', ...selfName, ...approval(selfCard)).stopped, true);
@@ -199,8 +237,12 @@ withDeviceFixture(({
   assert.equal(calls().slice(registryCalls).filter(row => row.tool === 'node'
     && path.basename(row.args[0]) === 'device-apps.mjs' && row.args[1] === 'claim').length, 2);
   assert.equal(selfClaim().replacement.phase, 'active');
-  blocked('TRANSFER_REQUIRED', 'cancel-replacement', 's21', ...selfCancel, ...approval(selfCard));
-  assert.equal(pass('install', 's21', ...selfRestore, ...approval(selfCard)).sha256, original.sha256);
+  assert.equal(pass('cancel-replacement', 's21', ...selfCancel, ...approval(selfCard)).state, 'TEST_INSTALLED');
+  update({ slowInstallReadback: true });
+  assert.equal(JSON.parse(expectInstallTimeout(...selfRestore).stdout).details.phase, 'after-install');
+  update({ slowInstallReadback: false, androidHashUnavailable: false, pullDelay: 0 });
+  assert.equal(pass('cancel-replacement', 's21', ...selfCancel, ...approval(selfCard)).state, 'CANCELLED');
+  assert.equal(selfClaim().replacement, undefined);
 
   preparePending();
   update({ lockRegistryOnInstall: true });
