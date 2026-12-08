@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 withDeviceFixture(({
@@ -11,6 +12,15 @@ withDeviceFixture(({
   update({ awake: true, locked: false });
   const controlUrl = 'fixture://control/props?count=3&label=first%20frame';
   const ownedUrlArgs = [...app, '--url', controlUrl];
+  const receipt = result => JSON.parse(result.stdout).details;
+  const resFixture = (...args) => spawnSync(res, args, { cwd: dir, env, encoding: 'utf8' });
+  const take = id => resFixture('take', id, ...context, '--for', 'Fixture lease', '--offline', '--pid', String(process.pid));
+  const radioJournal = file => fs.readFileSync(file, 'utf8').trim().split('\n').flatMap(line => {
+    try {
+      const row = JSON.parse(line);
+      return row?.event ? [row] : [];
+    } catch { return []; }
+  });
   lease('iphone8');
   register('iphone8');
   assert.equal(pass('info', 'iphone8').observed, '16.7.10');
@@ -44,6 +54,91 @@ withDeviceFixture(({
   blocked('APP_GUARD_REFUSED', 'launch', 'iphone8', ...app);
   register('iphone8', project, '2.0/-');
   assert.equal(pass('terminate', 'iphone8', ...app).stopped, true);
+
+  const legacySnapshot = path.join(dir, 'legacy-snapshot.json');
+  const legacyJournal = path.join(dir, 'notes', 'iphone8.radio.jsonl');
+  const legacyRadio = () => pass('info', 'iphone8').radio;
+  const returnRows = () => radioJournal(legacyJournal).filter(row => row.phase === 'return');
+  const manualFlag = '--manual-readback', checked = ['--reason', 'Fixture holder checked Settings'];
+  const online = [manualFlag, 'airplane=off,wifi=on', ...checked];
+  const restoreLegacy = (...args) => receipt(blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', legacySnapshot, ...args));
+  pass('safe-state', 'iphone8', '--snapshot', legacySnapshot);
+  const unavailable = restoreLegacy();
+  assert.deepEqual(unavailable.warnings.map(note => note.kind), ['RADIO_UNVERIFIED']);
+  assert.equal(unavailable.restoredTo, undefined);
+  assert.equal(legacyRadio().observation, undefined);
+  const legacyStatus = resFixture('status', 'iphone8');
+  assert.equal(legacyStatus.stderr.match(/RADIO_UNVERIFIED/g)?.length, 1);
+  assert.doesNotMatch(legacyStatus.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.match(take('iphone8').stderr, /RADIO_UNVERIFIED/); // An idempotent take keeps this lease's note.
+  const unverifiedReceipt = path.join(dir, 'legacy-unverified.json');
+  restoreLegacy('--receipt', unverifiedReceipt);
+  const handBackLegacy = resFixture('device', 'hand-back', 'iphone8', ...context, '--state-receipt', unverifiedReceipt,
+    '--receipt', path.join(dir, 'legacy-return.json'));
+  assert.equal(handBackLegacy.status, 0, handBackLegacy.stderr);
+  assert.match(handBackLegacy.stderr, /RADIO_UNVERIFIED/);
+  assert.doesNotMatch(handBackLegacy.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.equal(returnRows().length, 0);
+  blocked('LEASE_REQUIRED', 'safe-state', 'iphone8', ...online);
+  const retakeLegacy = take('iphone8');
+  assert.equal(retakeLegacy.status, 0, retakeLegacy.stderr);
+  assert.doesNotMatch(retakeLegacy.stderr, /RADIO_UNVERIFIED/);
+  assert.equal(legacyRadio().warnings, undefined);
+
+  const manualStart = calls().length;
+  for (const values of ['airplane=off,airplane=on', 'wifi=true', 'networkReachable=on', 'wifi=on,']) {
+    blocked('USAGE', 'safe-state', 'iphone8', manualFlag, values, ...checked);
+  }
+  blocked('USAGE', 'safe-state', 'iphone8', manualFlag, 'wifi=on');
+  blocked('USAGE', 'safe-state', 'iphone8', ...online, '--snapshot', path.join(dir, 'not-a-snapshot.json'));
+  const verified = pass('safe-state', 'iphone8', ...online);
+  assert.equal(verified.source, 'manual');
+  assert.deepEqual(verified.changed, []);
+  assert.deepEqual(calls().slice(manualStart), [], 'manual readback must not access a device transport');
+  const journaled = radioJournal(legacyJournal).findLast(row => row.source === 'manual');
+  assert.deepEqual([journaled.owner, journaled.project, journaled.task, journaled.leaseGeneration, journaled.reason],
+    [context[1], project, task, verified.leaseGeneration, checked[1]]);
+  assert.deepEqual(journaled.fields, { airplane: false, wifi: true });
+
+  const secondSnapshot = path.join(dir, 'legacy-second-snapshot.json');
+  pass('safe-state', 'iphone8', '--snapshot', secondSnapshot);
+  blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot);
+  assert.deepEqual(legacyRadio().observation.fields, journaled.fields, 'missing readback must not overwrite a match');
+  assert.deepEqual(legacyRadio().warnings.map(note => note.kind), ['RADIO_UNVERIFIED']);
+  pass('safe-state', 'iphone8', ...online);
+  assert.equal(legacyRadio().warnings, undefined, 'a matching manual readback retires the note');
+  blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone8', '--restore', secondSnapshot);
+  const manualMismatch = pass('safe-state', 'iphone8', manualFlag, 'airplane=on', ...checked);
+  assert.equal(manualMismatch.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
+  assert.deepEqual(legacyRadio().warnings[1].fields, ['wifi'], 'only the fields checked retire their notes');
+  assert.equal(radioJournal(legacyJournal).findLast(row => row.phase === 'manual').warning.fields[0].observed, true);
+
+  const hold = fs.openSync(path.join(dir, 'locks', 'iphone8.d'), 'r');
+  try {
+    const giveBack = resFixture('return', 'iphone8', '--by', context[1]);
+    assert.equal(giveBack.status, 0, giveBack.stderr);
+    assert.match(giveBack.stderr, /RADIO_BASELINE_MISMATCH/);
+    assert.equal(returnRows().length, 1);
+    // Exercise the same lease's reporter again with the still-open hold, as
+    // with two returns that opened it before one of them released the lease.
+    const helper = path.join(dir, 'radio-helper.mjs');
+    fs.symlinkSync(fileURLToPath(new URL('../res/device-radio.mjs', import.meta.url)), helper);
+    const retry = spawnSync(process.execPath, [helper, 'return', dir, 'iphone8', context[1], project, task,
+      String(verified.leaseStart), context[1]], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', ...Array(6).fill('ignore'), hold] });
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stderr, /RADIO_BASELINE_MISMATCH/);
+    assert.equal(returnRows().length, 1);
+  } finally { fs.closeSync(hold); }
+  const nextLegacy = take('iphone8');
+  assert.equal(nextLegacy.status, 0, nextLegacy.stderr);
+  assert.match(nextLegacy.stderr, /RADIO_BASELINE_MISMATCH/);
+  assert.doesNotMatch(nextLegacy.stderr, /RADIO_UNVERIFIED/);
+  const nextReturn = resFixture('return', 'iphone8', '--by', context[1]);
+  assert.equal(nextReturn.status, 0, nextReturn.stderr);
+  assert.equal(returnRows().length, 2, 'unchanged mismatch must be logged for a different lease');
+  assert.equal(take('iphone8').status, 0);
+  pass('safe-state', 'iphone8', ...online);
+  assert.equal(legacyRadio().warnings, undefined);
 
   lease('iphone11');
   const beforeOwnedIos = calls().length;
@@ -99,12 +194,7 @@ withDeviceFixture(({
   const iosInstallArgs = [...app, '--artifact', packageDir, '--sha256', appPin];
   const preset = ['--preset', 'webview-silent', ...wdaArgs];
   const journalFile = path.join(dir, 'notes', 'iphone11.radio.jsonl');
-  const journal = () => fs.readFileSync(journalFile, 'utf8').trim().split('\n').flatMap(line => {
-    try {
-      const row = JSON.parse(line);
-      return row?.event ? [row] : [];
-    } catch { return []; }
-  });
+  const journal = () => radioJournal(journalFile);
   const ageJournal = () => {
     const rows = journal().map(row => {
       for (const key of ['at', 'observedAt']) if (row[key]) row[key] = new Date(Date.parse(row[key]) - 65_000).toISOString();
@@ -112,8 +202,6 @@ withDeviceFixture(({
     });
     fs.writeFileSync(journalFile, rows.join('\n') + '\n');
   };
-  const receipt = result => JSON.parse(result.stdout).details;
-  const resFixture = (...args) => spawnSync(res, args, { env, encoding: 'utf8' });
   const iosCommand = (verb, ...args) => resFixture('device', verb, 'iphone11', ...context, ...args);
   const reminded = (kind, verb, ...args) => {
     const result = iosCommand(verb, ...args);
@@ -142,8 +230,21 @@ withDeviceFixture(({
   assert.ok(snapNote.at && snapNote.observedAt);
   assert.equal(pass('info', 'iphone11').radio.warnings[0].kind, 'RADIO_BASELINE_MISMATCH');
   assert.match(resFixture('status', 'iphone11').stderr, /RADIO_BASELINE_MISMATCH/);
-  const unsafe = receipt(blocked('RADIO_BASELINE_MISMATCH', 'safe-state', 'iphone11', '--restore', snapshot));
-  assert.match(unsafe.warnings[0].fields[0].manual, /Airplane Mode: set to OFF/);
+  const savedLegacyJournal = path.join(dir, 'legacy-radio.saved');
+  fs.renameSync(legacyJournal, savedLegacyJournal);
+  fs.mkdirSync(legacyJournal); // A journal error for the first phone must not hide the next one.
+  try {
+    const allStatus = resFixture('status');
+    assert.equal(allStatus.status, 0, allStatus.stderr);
+    assert.match(allStatus.stderr, /iphone8: RADIO_JOURNAL_UNVERIFIED/);
+    assert.match(allStatus.stderr, /iphone11: RADIO_BASELINE_MISMATCH/);
+  } finally {
+    fs.rmdirSync(legacyJournal);
+    fs.renameSync(savedLegacyJournal, legacyJournal);
+  }
+  const unsafe = receipt(blocked('RADIO_UNVERIFIED', 'safe-state', 'iphone11', '--restore', snapshot));
+  assert.deepEqual(unsafe.warnings[0].fields, ['airplane', 'wifi']);
+  assert.deepEqual(pass('info', 'iphone11').radio.warnings.map(row => row.kind), ['RADIO_BASELINE_MISMATCH', 'RADIO_UNVERIFIED']);
   assert.equal(unsafe.comparison.airplane.status, 'UNVERIFIED');
   assert.deepEqual(unsafe.radioRestoreExpected, { airplane: false, wifi: true });
   assert.equal(unsafe.restoredTo, undefined);
@@ -162,7 +263,8 @@ withDeviceFixture(({
   assert.ok(pass('info', 'iphone11').radio.warnings[0].fields.every(field => field.ageSeconds >= 60));
   blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app);
   assert.ok(!calls().slice(beforeTrustGate).some(row => isCoreLaunch(row) || row.args[2] === 'install' || row.args[3] === 'terminate'));
-  reminded(/radio\/network readiness unverified/, 'verify-developer', ...app);
+  reminded(/last known offline state \(\d+s ago\): Airplane Mode is ON/, 'verify-developer', ...app);
+  reminded(/last known offline state \(\d+s ago\): Airplane Mode is ON/, 'install', ...iosInstallArgs);
   for (const [verb, args] of [['launch', app], ['wake', app], ['open-url', ownedUrlArgs]]) {
     reminded(/proceeding offline as requested/, verb, ...args, '--offline-ok', `Fixture offline ${verb}`);
   }
@@ -207,7 +309,7 @@ withDeviceFixture(({
 
   const finalState = path.join(dir, 'final-state.json');
   // A partial readback does not refresh or erase the known airplane/Wi-Fi mismatch.
-  const finalReadback = pass('safe-state', 'iphone11', ...observe({ bluetooth: true, volume: 0 }), '--receipt', finalState);
+  const finalReadback = pass('safe-state', 'iphone11', ...observe({ bluetooth: true, volume: 0, networkReachable: false }), '--receipt', finalState);
   ageJournal();
   finalReadback.observedAt = new Date(Date.parse(finalReadback.observedAt) - 65_000).toISOString();
   fs.writeFileSync(finalState, JSON.stringify(finalReadback));
@@ -232,7 +334,10 @@ withDeviceFixture(({
   assert.match(resFixture('status', 'iphone11').stderr, /RADIO_BASELINE_MISMATCH/);
   blocked('BASELINE_UNVERIFIED', 'safe-state', 'iphone11', '--restore', snapshot, ...wdaArgs);
   blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app); // Another lease's intent cannot authorize even the same holder.
-  reminded(/radio\/network readiness unverified/, 'verify-developer', ...app);
+  reminded(/last known offline state \(\d+s ago\): Airplane Mode is ON/, 'verify-developer', ...app);
+  pass('safe-state', 'iphone11', ...observe({ airplane: false }));
+  reminded(/last known offline state \(\d+s ago\): the phone reports no network path/, 'verify-developer', ...app);
+  assert.match(blocked('IOS_OFFLINE_UNEXPLAINED', 'launch', 'iphone11', ...app).stderr, /no network path/);
   update({ iosDeveloperSigned: false, candidateDeveloperSigned: false });
   assert.ok(pass('launch', 'iphone11', ...app).pids.length, 'distribution-signed launch is not gated');
   update({ iosDeveloperSigned: true, candidateDeveloperSigned: true });

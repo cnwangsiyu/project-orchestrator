@@ -4666,9 +4666,16 @@ show_radio_baseline() {
   local helper
   helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-radio.mjs"
   [ -f "$helper" ] || return 0  # Standalone legacy res copies do not ship the device kit.
-  node "$helper" "$1" "$RES_DIR" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" || {
-    printf 'res: radio baseline journal unavailable; radio state UNVERIFIED\n' >&2
-  }
+  if [ "$1" = return ]; then
+    # Serialize journal check-and-append for retries of this lease, without
+    # taking a transport lock (hand-back already owns it).
+    (
+      python3 -B -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' &&
+        node "$helper" "$1" "$RES_DIR" "${@:2}"
+    ) 9<"$LOCKS/$2.d" || printf 'res: radio baseline journal unavailable; radio state UNVERIFIED\n' >&2
+  else
+    node "$helper" "$1" "$RES_DIR" "${@:2}" || printf 'res: radio baseline journal unavailable; radio state UNVERIFIED\n' >&2
+  fi
 }
 
 cmd_status() {
