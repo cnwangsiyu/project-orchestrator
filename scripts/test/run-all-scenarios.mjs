@@ -39,6 +39,20 @@ if (process.env.FAKE_SHARD_EMPTY) {
   });
   console.log('SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64'));
   process.exitCode = 1;
+} else if (process.env.FAKE_QUEUE_PARTS) {
+  const flag = name => process.argv[process.argv.indexOf(name) + 1];
+  const out = flag('--out'), count = Number(flag('--shards'));
+  const groups = [...process.argv[at + 1].matchAll(/'--files' '([^']+)'/g)].map(match => match[1].split(','));
+  if (groups.length !== count) throw Error('unexpected queue shard count');
+  fs.mkdirSync(out);
+  const shards = groups.map((names, index) => {
+    const results = names.map(file => ({ file, pass: !(process.env.FAKE_QUEUE_FAIL && file.endsWith('part-3')),
+      exit: process.env.FAKE_QUEUE_FAIL && file.endsWith('part-3') ? 1 : 0, error: null, durationSec: 1 }));
+    fs.writeFileSync(out + '/shard-' + (index + 1) + '.log', 'SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
+    return { shard: index + 1, exit: results.some(row => !row.pass) ? 1 : 0 };
+  });
+  fs.writeFileSync(out + '/summary.json', JSON.stringify({ shards }));
+  process.exitCode = shards.some(row => row.exit) ? 1 : 0;
 } else {
   const flag = name => process.argv[process.argv.indexOf(name) + 1];
   const count = Number(flag('--shards')), out = flag('--out');
@@ -262,6 +276,20 @@ assert.equal(result.status, 1, result.stderr);
 assert.equal((result.stdout.match(/^FAIL \[devbox\]/gm) ?? []).length, formerLocal.length);
 assert.equal(fs.readFileSync(calls, 'utf8'), '', 'broad remote failures never retry on the main mini');
 console.log('PASS changed-suite selection and strict remote bulk execution');
+
+for (const failing of [false, true]) {
+  const report = path.join(tmp, `queue-parts-${failing}.json`);
+  result = run(['--on', 'devbox', '--files', 'queue-decision-scenarios.mjs', '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
+    SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_QUEUE_PARTS: '1', FAKE_QUEUE_FAIL: failing ? '1' : '',
+  });
+  assert.equal(result.status, failing ? 1 : 0, result.stderr);
+  const [row] = JSON.parse(fs.readFileSync(report)).results;
+  assert.equal(row.file, 'queue-decision-scenarios.mjs');
+  assert.equal(row.pass, !failing, 'a failing batch fails the original suite');
+  assert.equal(row.durationSec, 4);
+  assert.deepEqual(row.parts.map(part => part.file), [1, 2, 3, 4].map(index => `queue-decision-scenarios.mjs:part-${index}`));
+}
+console.log('PASS all queue batches are required for a complete suite receipt');
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');
 console.log('PASS former local suites placed on devbox/mini2, pinned source projection, no main claim, light fallback and fail-closed memory guard');

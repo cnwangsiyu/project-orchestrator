@@ -8,6 +8,9 @@ import {spawnSync} from 'node:child_process';
 const root=new URL('../../',import.meta.url).pathname.replace(/\/$/,''),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-decisions-'));
 const now=Date.now(),min=60000,owner='c2987dae-1fac-5a84-a312-a29117f1b8c7',SOL='gpt-6.1-sol',TERRA='gpt-5.6-terra',ASTRA='gpt-6-astra';
 const handoffOnly=process.argv.includes('--handoff-only');
+const batchAt=process.argv.indexOf('--fixture-batch'),batch=batchAt<0?null:process.argv[batchAt+1]?.match(/^([1-4])\/4$/);
+if(batchAt>=0&&!batch)throw Error('--fixture-batch requires 1/4..4/4');
+const batchNumber=batch?Number(batch[1]):1,contracts=!handoffOnly&&batchNumber===1;
 const policy=JSON.parse(fs.readFileSync(path.join(root,'references/personal-fallback.json')));
 const bin=path.join(tmp,'bin');fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin,'claude'),`#!${process.execPath}
@@ -59,7 +62,7 @@ function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','hig
 }
 try {
   let f=fixture();const events=[];
-  if (!handoffOnly) {
+  if (contracts) {
   const personal=fixture();
   personal.raw.accounts.find(a=>a.id==='trae').catalog=[SOL];
   personal.raw.lanes=personal.raw.lanes.filter(l=>l.accountId!=='trae' || l.modelId===SOL);
@@ -624,6 +627,7 @@ try {
   settleQueueChoice(f.row,'selected',now);
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
+  let episodeIndex=0;
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
     ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
@@ -634,6 +638,7 @@ try {
     ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
     ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
+    if(batch&&episodeIndex++%4!==batchNumber-1)continue;
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
     if (handoffOnly && !/^(work-then-interrupt|overlap-|late-interrupt)/.test(label) && !['dispatch-rejected','accepted-dispatch-rejected','thread-dispatch-rejected','work-during-readback','ready-notice-wait','cancel-delayed','cancel-late-work','cancel-failed','cancel-unverified-rollback','cancel-unconfirmed','deadline-first-auto','ttadk'].includes(label)) continue;
     const episodeNow=Date.now();
@@ -897,7 +902,7 @@ try {
     if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     console.log(`PASS one-step queue choice ${label}`);
   }
-  if (!handoffOnly) {
+  if (contracts) {
   assert.ok(readEvents().some(e=>e.kind==='queue-stalled'&&e.wake));
   process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
   f=fixture();

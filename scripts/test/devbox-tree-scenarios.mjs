@@ -368,7 +368,7 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe'].includes(operation)));
-  assert.equal(hash(JSON.stringify(nonRun)), '96eed7cbe3f6045d08466387f825fc45c14c9defdaa46f360b05bf3b6dd7d35a', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
+  assert.equal(hash(JSON.stringify(nonRun)), '8770dce9ea4d8783c45fd069876ea4a2aec38c3831ae6c531158c0ff6688072d', 'remote metrics include existing-root selection for periodic sampling (61cb361d); other land-7 scripts retain their bytes');
   assert.equal(hash(remoteScripts.inputs), '2f7439d7f41be7d5edc228f60c77ef46a86790308d880d5f78b73fde583ff9d6', 'input verification can check the byte SHA without touching cached archives');
   assert.equal(hash(remoteScripts['inputs-ready']), '177b0879df75553c261f896d019574b2aa52289945e55402890b7bbca7a45272', 'input preparation shares archive verification and guarded path-map publication');
   assert.equal(hash(remoteScripts.seed), 'ede91105682880df3e735876db2dcb39b16fc369fb2fe894d39f219297f200cd', 'seed reports progress from receive start and verifies bytes before atomic publication');

@@ -58,20 +58,28 @@ for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['COD
 let suites = registry.filter(suite => !suite.targeted || selected?.includes(suite.name));
 if (!suites.some(suite => suite.name === 'pipeline-invariants.mjs')) throw Error('pipeline invariant suite is missing');
 const resName = 'res-scenarios.mjs';
+const queueName = 'queue-decision-scenarios.mjs';
 const resParts = {
   'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
   'res-scenarios.mjs:rest': { RES_TEST_EXCLUDE_SUITES: 'build.mjs' },
 };
+const queueParts = Object.fromEntries(Array.from({ length: 4 }, (_, index) =>
+  [`${queueName}:part-${index + 1}`, `${index + 1}/4`]));
 if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
   const resSuite = suites.find(suite => suite.name === resName);
   for (const [name, overrides] of Object.entries(resParts)) {
     if (selected?.includes(name)) suites.push({ ...resSuite, name, overrides });
+  }
+  const queueSuite = suites.find(suite => suite.name === queueName);
+  for (const [name, batch] of Object.entries(queueParts)) {
+    if (selected?.includes(name)) suites.push({ ...queueSuite, name, args: [...queueSuite.args, '--fixture-batch', batch] });
   }
 }
 const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.json'), 'utf8'));
 // Estimates for the split, seeded from the original res suite's combined time.
 durations['res-scenarios.mjs:build'] = durations[resName] * 0.4;
 durations['res-scenarios.mjs:rest'] = durations[resName] * 0.6;
+for (const name of Object.keys(queueParts)) durations[name] = durations[queueName] / 4;
 const ordered = names => names.every(name => durations[name] > 0)
   ? names.toSorted((a, b) => durations[b] - durations[a])
   : names;
@@ -158,7 +166,12 @@ async function runRemote(place, remoteSuites) {
   const names = remoteSuites.map(suite => suite.name);
   const { shards, parallel } = place === 'devbox' ? devboxLayout(names.length) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
-  const units = splitRes ? names.flatMap(name => name === resName ? Object.keys(resParts) : [name]) : names;
+  const split = new Map();
+  if (splitRes) split.set(resName, Object.keys(resParts));
+  // Every episode keeps its real waits and assertions, in a private process.
+  // Four bounded batches avoid the single 600-second serial fixture watchdog.
+  if (names.includes(queueName)) split.set(queueName, Object.keys(queueParts));
+  const units = names.flatMap(name => split.get(name) ?? [name]);
   const groups = shards === 1 ? [units] : assignUnits(units, shards, Object.fromEntries(
     units.map(name => [name, { durationSec: durations[name] }]))).groups;
   const commands = groups.map(group => remoteCommand(place, group, Math.min(parallel, group.length)));
@@ -220,13 +233,13 @@ async function runRemote(place, remoteSuites) {
   if (shards > 1 && run.status !== 0 && receipts.length === shards && receipts.every(row => row.exit === 0)) {
     throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
   }
-  if (splitRes && Object.keys(resParts).every(name => results.has(name))) {
-    const parts = Object.keys(resParts).map(name => results.get(name));
+  for (const [name, partNames] of split) if (partNames.every(name => results.has(name))) {
+    const parts = partNames.map(name => results.get(name));
     const verdict = parts.find(part => !part.pass) ?? parts[0];
-    results.set(resName, { ...verdict, file: resName,
+    results.set(name, { ...verdict, file: name,
       durationSec: parts.reduce((sum, part) => sum + part.durationSec, 0), parts });
   }
-  const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (splitRes && name === resName && !results.has(name)));
+  const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (split.has(name) && !results.has(name)));
   const finished = names.filter(name => results.has(name)).map(name => results.get(name));
   for (const result of finished.filter(result => result.pass || strictRemote))
     printResult(result, place, undefined, false);
