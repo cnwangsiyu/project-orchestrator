@@ -23,6 +23,7 @@ class RemoteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             data=dict(runId=str(uuid.uuid4()),slot="mini2-exec-1")
             run=m.location(data["runId"])
+            run.mkdir(parents=True)
             m.atomic(run/"intent.json",data)
             with contextlib.redirect_stdout(io.StringIO()): m.request_cancel(data)
             marker=run/"yield-requested"

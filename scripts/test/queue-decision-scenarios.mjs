@@ -647,6 +647,7 @@ try {
     // Every episode reuses fixture turn IDs. Its durable events and cutovers
     // must not depend on which earlier episodes share this batch.
     process.env.RULES_SHARED=path.join(tmp,'episodes',label);
+    fs.mkdirSync(process.env.RULES_SHARED,{recursive:true});
     const episodeNow=Date.now();
     process.env.ROUTE_NOW=String(episodeNow);
     fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady,undefined,undefined,undefined,episodeNow);

@@ -725,7 +725,10 @@ def acquire(root, args):
                         reason = "fifo"; break
                     bypass.append((file,older))
                 exclusive=exclusive_gate(root,require_empty=idle_only)
-                if reason == "open" and (exclusive or idle_only and any(file != ticket for file in queue.glob("*.json"))):
+                other_waiters=idle_only and any(file != ticket for file in queue.glob("*.json"))
+                if other_waiters and reason in ("open","fifo"):
+                    reason="mini2-not-idle"
+                elif reason == "open" and exclusive:
                     reason=exclusive or "mini2-not-idle"
                 resource = getattr(args,"resource",None) or SLOT
                 if resource != "mini2" and not LEASE_ID.fullmatch(resource): raise ValueError("unknown mini2 resource")
