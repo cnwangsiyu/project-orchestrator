@@ -73,7 +73,10 @@ def info(hold):
 def claims(root):
     result=[]
     for hold in holds(root):
-        value=read(hold/"lease.json",{})
+        try: value=read(hold/"lease.json",{})
+        except (ValueError,OSError):
+            # Do not drop a reservation merely because its metadata is unreadable.
+            value={}
         if value.get("ownerId") and value["ownerId"]!=hold.name[:-2]: continue
         result.append((hold,value))
     return result
