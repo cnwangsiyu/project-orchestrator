@@ -353,7 +353,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     }
     for (const row of latest.values()) ingestAttempt({...row,id:row.id??`launch-${row.t}`});
   }
-  // A no-work queue source has a separate receipt; do not replace or reinterpret
+  // A queue source has a separate receipt; do not replace or reinterpret
   // the actual tuples of earlier quality retries. Keep old recovery argv readable.
   let queueSource;
   if (parsed.autoRerouteDepth > 0 && ownedDir) {
@@ -364,9 +364,10 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const evidenceId = preflight ? r.pendingCancellationId : r?.cancellationEvidenceId;
     const source = r?.from, previous = attempts[0];
     const separateQueueSource = r?.queueSourceFromReceipt === true && r.reason === 'queue-too-slow'
-      && source?.workStarted === false && source.threadId && source.turnId && source.account && source.model && source.effort
-      && typeof evidenceId === 'string' && evidenceId.startsWith('cancelled-no-work:')
-      && (preflight || noWorkCancellation(source.cancellationResult));
+      && source?.threadId && source.turnId && source.account && source.model && source.effort
+      && typeof evidenceId === 'string' && (source.workStarted === false && evidenceId.startsWith('cancelled-no-work:')
+        && (preflight || noWorkCancellation(source.cancellationResult))
+        || source.workStarted === true && evidenceId.startsWith('interrupted-mid-turn:') && source.cancellationResult === 'confirmed-interrupted');
     const legacyMatch = !r?.queueSourceFromReceipt && flags.actual && attempts.length === 1 && previous?.actual && source
       && previous.actual.accountId === source.account && previous.actual.modelId === modelId(source.model)
       && previous.actual.effort === source.effort;
@@ -374,8 +375,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       && (separateQueueSource || legacyMatch)) {
       if (separateQueueSource) {
         const live = attempts.findIndex(a => a.thread === source.threadId && a.turn === source.turnId
-          && a.actual?.accountId === source.account && a.usefulWork !== true
-          && (['starting','queued','running','cancel-pending','UNKNOWN'].includes(a.state)
+          && a.actual?.accountId === source.account && !a.qualityFailure
+          && (['starting','queued','running','cancel-pending','UNKNOWN','interrupted'].includes(a.state)
             || a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow'));
         if (live >= 0) attempts.splice(live, 1);
         queueSource = { id:evidenceId, taskId:id, role, thread:source.threadId, turn:source.turnId, actualStatus:'KNOWN',
@@ -398,7 +399,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
           && r.from.waitedMin >= TRAE_QUEUE_SKIP_MIN && evidenceId.startsWith('cancelled-no-work:')
           && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           ? { rerouteDecision: traeStrongDecision } : {}),
-        rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,
+        rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,predictedStartMin:r.from.predictedStartMin??null,
         failureKind:r.reason==='policy-block'?'policy-block':'infra'});
       const choice=r.route?.plan?.task?.queueOwnerChoice;
       if(r.from.workStarted && choice?.midTurn && choice.decisionId===r.selection?.noticeId

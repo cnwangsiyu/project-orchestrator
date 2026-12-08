@@ -160,6 +160,7 @@ globalThis.WebSocket = class {
       const turn = { id: 'turn', status: config.readStatus ?? (this.failed ? 'failed' : this.interrupted ? 'interrupted' : 'inProgress'),
         items: config.midTurn && fail && this.midWorked ? [{id:'mid-tool',type:config.midToolType??'commandExecution',status:this.toolLive||config.midReadRunning?'inProgress':'completed'}]
           : config.readWork && fail ? [{ type: 'commandExecution' }] : [] };
+      if(config.midTurn&&fail&&this.midWorked)turn.items.push({type:'agentMessage',text:'completed predecessor stage'});
       if(this.working)turn.items.push({id:'race-tool',type:'commandExecution',status:'inProgress'});
       if(this.completedWork)turn.items.push(this.completedWork);
       if(source&&config.idleLookingSource&&!this.completedWork)turn.items=[];

@@ -82,11 +82,11 @@ import { runHubReload } from './lib/hub-reload.mjs';
 import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
-import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
+import { parseRouteArgs, routeFlag, rerouteWorker, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
-import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
+import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
 import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
@@ -2357,7 +2357,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         deferQueueChoice(ownerRow,state.choice);handingOff=false;return;
       }
       const beforeError=reconcile(before);if(beforeError)throw Error(beforeError);
-      const sourceArgs = option?.type === 'switch' ? queueSourceArgs(ownerRow,ownerLaunch).args : ROUTE_ARGS;
+      const sourceArgs = queueSourceArgs(ownerRow,ownerLaunch).args;
       const source=sourceArgs??[];
       const held=heldTaskResources(source,opts.name);if(held)throw Error(held);
       if (routeFlag(source,'signing') || opts.signing) throw Error('signing work is protected; original queue retained');
@@ -2385,10 +2385,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const current=await readSourceTurn();
         const error=reconcile(current);
         if(error || itemRevision!==startRevision || busy(current)) throw Error(error??'source became active before interruption');
-        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,currentQueue(),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
+        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,withQueueDrain(currentQueue(),Date.now()),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
           throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
         checkSuccessor.assertCurrent?.();
-        const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch',
+        const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch'&&!midTurn,
           onSent:()=>{markInterrupting();cancelSent=true;},started:()=>itemRevision!==startRevision||!midTurn&&workStarted});
         if (!after.result) {
           terminalTurn=after.turn??null;
@@ -2404,14 +2404,22 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         return cutoverResult;
       };
       if(option?.type==='park') {
-        await interrupt();
-        settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
-        console.log('queue-choice: parked; no replacement launched');finish(0);return;
+        const result=await interrupt();
+        const stopped=deferredCompletion?.turn??await readSourceTurn();
+        if(!Array.isArray(stopped?.items)||turnHasRunningTools(stopped)||!['interrupted','cancelled'].includes(stopped.status)
+          || !['confirmed-interrupted','confirmed-interrupted-no-work'].includes(result))
+          throw Object.assign(Error('park could not verify the interrupted source and its tool state'),{sourceTurn:stopped});
+        const relaunchCommand=await queueParkRelaunch({args:sourceArgs,depth:Math.min(REROUTE_DEPTH,1),turn:stopped,
+          from:{account:ownerRow.account,model:ownerRow.model,effort:ownerRow.effort,threadId,turnId,workStarted:midTurn,
+            waitedMin:(now-state.since)/60000,predictedStartMin:queueRemainingWait(sourceQueue,now),cancellationResult:result},
+          opts:{...opts,owner:ownerRow.owner},prompt:text|| (opts.brief ? 'Read '+opts.brief+' and follow it.' : '')});
+        settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id,relaunchCommand});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
+        console.log(`queue-choice: parked; no replacement launched. To relaunch:\n${relaunchCommand}`);finish(0);return;
       }
       const code = await rerouteWorker({args:sourceArgs,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
         prompt:text || (opts.brief ? 'Read ' + opts.brief + ' and follow it.' : ''),
         from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
-          waitedMin:(now-state.since)/60000,predictedStartMin:sourceQueue.drainPerMin>0&&sourceQueue.position>0?sourceQueue.position/sourceQueue.drainPerMin:null,
+          waitedMin:(now-state.since)/60000,predictedStartMin:queueRemainingWait(sourceQueue,now),
           threadId,turnId,workStarted:midTurn,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
         opts:{...opts,...overlapOptions,owner:ownerRow.owner,
           revalidateQueueRoute:()=>{

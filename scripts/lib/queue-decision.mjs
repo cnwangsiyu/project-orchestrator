@@ -9,7 +9,7 @@ import { processAlive, processIdentity, sameProcessIdentity } from './process-id
 import { readQueueCutover } from './queue-cutover.mjs';
 import { appendEvent } from './worker-events.mjs';
 import { queuePolicy } from './queue-stall-watch.mjs';
-import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRetryDelayMs } from './queue-patience.mjs';
+import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRemainingWait, queueRetryDelayMs } from './queue-patience.mjs';
 import { acquireRoute } from './route-data.mjs';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, enumerateCandidates, validatePlan } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
@@ -133,19 +133,23 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   // An option preview must not invent an escalation to make a rejected tuple eligible.
   if (context.task.tier==='normal' && isAstra(c.modelId)) requireFloor=true;
   const account = candidateParts(snapshot,c).account, attemptId=`queue-choice:${decisionId}`;
-  const actual = queue.workStarted && context.args && routeFlag(context.args, 'actual');
-  const flags={...context.task.flags,...(actual ? {actual} : {}),'exclude-lane':[context.task.flags['exclude-lane'],`${row.account}:${row.model}`].filter(Boolean).join(','),
+  const flags={...context.task.flags,'exclude-lane':[context.task.flags['exclude-lane'],`${row.account}:${row.model}`].filter(Boolean).join(','),
     ...(userOK?{'user-ok':userOK}:{})};
   const effort = row.effort ?? context.effort;
-  const prior = context.task.previousAttempts.filter(a => !(a.thread === row.thread && a.turn === row.turn));
+  const prior = context.task.previousAttempts.filter(a => !(a.thread === row.thread && a.turn === row.turn
+    && !a.qualityFailure && !['failed','completed','succeeded'].includes(a.state)));
+  const floor = requireFloor ? {...context.task.floor,previousAttemptIds:context.task.floor.previousAttemptIds
+    .filter(id=>prior.some(a=>a.id===id) || !context.task.previousAttempts.some(a=>a.id===id))}
+    : {...context.task.floor,previousAttemptIds:[]};
   const task = createTaskSpec({...context.task,flags,
     approvalRefs:userOK?[...context.task.approvalRefs,userOK]:context.task.approvalRefs,
     previousAttempts:[...(requireFloor ? prior : []),{id:attemptId,taskId:context.task.taskId,role:context.task.role,actualStatus:'KNOWN',
       actual:{accountId:row.account,modelId:row.model,effort},state:queue.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!queue.workStarted,
       failureKind:'infra',cancellationEvidenceId:decisionId,rerouteReason:'queue-too-slow',queueWaitMinutes:(context.now-queue.since)/60000,
+      predictedStartMin:queueRemainingWait(queue,context.now),
       ...(!queue.workStarted && traeStrongSource(snapshot.accounts.find(a=>a.id===row.account)?.kind,row.model)
         ? {rerouteDecision:traeStrongDecision} : {})}],
-    floor:requireFloor ? context.task.floor : {...context.task.floor,previousAttemptIds:[]},
+    floor,
     queueOwnerChoice:{candidateId,decisionId,owner:row.owner,previousAttemptId:attemptId,midTurn:!!queue.workStarted,requireFloor,allowLowerFloor:!requireFloor && account.kind==='trae',allowFamilyChange:!requireFloor && c.family==='claude'},
     ...(!requireFloor && isAstra(c.modelId)?{selectionCause:'quality-escalation',qualityEscalation:{modelId:c.modelId,policyVersion:snapshot.policyVersion,evidenceId:decisionId}}:{})});
   const base = routePure(task,snapshot), r = base.trace?.candidates.find(r=>r.candidate.id===candidateId);
@@ -399,7 +403,7 @@ export function noticeRow(noticeId, owner) {
 const matchesChoice = (choice, requested) => requested===choice.option?.id || requested===choice.requestedOptionId
   || requested==='best' && choice.decidedBy==='auto';
 const alreadyApplied = (choice, requested, status) => matchesChoice(choice,requested)
-  ? {exitCode:0,applied:true,pending:false,option:choice.option,status,successorThread:choice.successorThread,reason:'this notice already applied the requested choice'}
+  ? {exitCode:0,applied:true,pending:false,option:choice.option,status,successorThread:choice.successorThread,relaunchCommand:choice.relaunchCommand,reason:'this notice already applied the requested choice'}
   : {exitCode:2,applied:false,pending:false,option:choice.option,status,
     reason:`different choice already applied: ${choice.option?.lane??choice.option?.id}`};
 
@@ -556,20 +560,20 @@ export function queueChoiceResult(row, choiceId, requested) {
     reason:'recorded; waiting for tool activity to end and a model queue observation' } : null);
 }
 
-export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{choiceId,successorThread}={}) {
+export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{choiceId,successorThread,relaunchCommand}={}) {
   const file=queueDecisionFile(row); if(!fs.existsSync(file))return;
   const failed=withLock(file,()=>{
     const s=read(file);
     if(!s || (choiceId && (s.status!=='choosing'||s.choice?.id!==choiceId))
       || (!choiceId && status==='ended' && s.status!=='waiting') || ['selected','parked'].includes(s.status)) return null;
     const applied=['selected','parked'].includes(status), choice=s.choice;
-    const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread} : {
+    const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread,relaunchCommand} : {
       exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied' };
     const choiceResults=choice?.id ? Object.fromEntries(Object.entries({...s.choiceResults,[choice.id]:result}).slice(-8)) : s.choiceResults;
     const autoFailures=(s.autoFailures??0)+(status==='waiting' && failure && choice?.decidedBy==='auto'?1:0);
     const retryAt = status==='waiting' && failure ? now + queueRetryDelayMs(autoFailures) : null;
     writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,
-      ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id,successorThread}:{...choice,successorThread}}:{})});
+      ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id,successorThread,relaunchCommand}:{...choice,successorThread,relaunchCommand}}:{})});
     return !applied && choice && (choice.id || failure) ? {choice,result,row:s.row} : null;
   });
   if(failed) appendEvent({...failed.row,event:'message',kind:'queue-choice-failed',severity:'risk',

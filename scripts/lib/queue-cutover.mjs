@@ -264,7 +264,7 @@ export async function reconcileQueueCutovers(owner) {
   for (const name of names) {
     const id=name.match(/^([a-f0-9-]{36})\.json$/)?.[1];
     if (!id) continue;
-    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed','rolled-back-following'].includes(record.status)
+    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed','rolled-back-following','source-first-interrupting','source-first-stopped'].includes(record.status)
         || record.status==='late-interrupt-recovering'&&(!record.recoveredBy||!readQueueCutover(owner,record.recoveredBy))
         || ['committed','rolled-back'].includes(record.status)&&!['completed','failed','interrupted','cancelled'].includes(record.delivery?.[record.status==='committed'?'successor':'source']))
       && !(record.controller?sameProcessIdentity(record.controller):processAlive(record.pid));
@@ -304,6 +304,27 @@ export async function reconcileQueueCutovers(owner) {
           }
           if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,source:delivery}});
         }
+        continue;
+      }
+      if (record.sourceFirst && ['source-first-interrupting','source-first-stopped','starting'].includes(record.status)) {
+        const source=await read(record.source);
+        const turns=record.starting ? await readQueueCutoverTurns(record.starting).catch(()=>null) : [];
+        if (!source || record.starting && (!turns || turns.length>1)) {
+          alertQueueCutover(record,'same-worktree handoff is unconfirmed; do not relaunch');continue;
+        }
+        if (ended(source) && turns.length===1) {
+          record.successor={...record.starting,turn:turns[0].id};
+          record.status='committed';writeQueueCutover(record);
+          const delivery=await publishRecoveredTurn(record,'successor');
+          if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,successor:delivery}});
+          await settleRecoveredChoice(record,'selected');
+        } else if (ended(source)) {
+          record.status='rolled-back';writeQueueCutover(record);
+          alertQueueCutover(record,'source stopped before the replacement launched; see reroute.json for the checked route and handoff');
+          await settleRecoveredChoice(record,'blocked',{exitCode:7,reason:'source ended before replacement launch'});
+        } else if (!record.starting && record.status==='source-first-interrupting') {
+          await publishRecoveredTurn(record,'source'); // The interrupt may still settle; keep the record actionable.
+        } else alertQueueCutover(record,'same-worktree source stop is not confirmed; do not relaunch');
         continue;
       }
       if(record.status==='starting') {

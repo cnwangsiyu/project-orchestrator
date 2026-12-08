@@ -6,7 +6,7 @@ import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAI
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
-  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision } from './policy.mjs';
+  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, noWorkQueueHandoff, hardAstraQueueSource, hardAstraQueueSol } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { quotaHeadroomText } from './quota-headroom.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
@@ -20,8 +20,6 @@ const pass = (id) => result(id);
 const deny = (id, code, text, c, extra) => result(id, code, text, [c.id], extra);
 const effortIndex = (e) => EFFORTS.indexOf(e);
 const sameSet = (a, b) => stable([...a].sort()) === stable([...b].sort());
-const noWorkQueueHandoff = a => a.rerouteReason === 'queue-too-slow' && a.failureKind === 'infra'
-  && a.state === 'cancelled-no-work' && a.usefulWork === false && a.cancellationEvidenceId;
 export function approvalScope(t, c, action) {
   return { taskId: t.taskId, constraintHash: t.constraintHash, roles: [t.role], action, accounts: [c.accountId], models: [c.modelId],
     efforts: [c.effort], artifactHash: t.artifactRevision, origins: t.allowedOrigins, apps: t.allowedApps, allowPersonalWithCompany: false };
@@ -114,18 +112,16 @@ export function pAvailable(t, s, c, context = {}) {
     return deny('pAvailable', code, text, c, { gate: { ...gate, scope: { ...gate.scope, cardId: card.cardId },
       ...(approval ? { state: 'wait', approvalRef: approval.id } : {}) } });
   }
+  if (known(a.providerDenied) === true) return deny('pAvailable', 'PROVIDER_QUOTA_DENIED', 'Provider explicitly denied quota capacity.', c,
+    { reconsiderAt: known(a.denialResetAt) > s.decisionAt ? known(a.denialResetAt) : null });
   // Do not replace a queued HARD Astra turn with an unservable company Sol.
   // This is a startability check, not a quality floor from the unused Astra.
-  if (t.tier === 'hard' && company(a) && ['sol', 'gpt-5.6-sol'].includes(policyModel(m.id))
-    && t.previousAttempts.some(prior => prior.taskId === t.taskId && (prior.role ?? 'primary') === t.role
-      && noWorkQueueHandoff(prior) && isAstra(prior.actual?.modelId))) {
+  if (hardAstraQueueSol(t, c, a)) {
     const estimate = estimateCandidate(t, s, c);
-    if (known(a.providerDenied) === true || !Number.isFinite(estimate.startDelayMin)
+    if (!Number.isFinite(estimate.startDelayMin)
       || !companyRowCanServe(s, { candidate:c, estimate, predicates:[] }))
       return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE', 'A HARD Astra queue can switch to company Sol only with a confirmed start within 15 minutes.', c);
   }
-  if (known(a.providerDenied) === true) return deny('pAvailable', 'PROVIDER_QUOTA_DENIED', 'Provider explicitly denied quota capacity.', c,
-    { reconsiderAt: known(a.denialResetAt) > s.decisionAt ? known(a.denialResetAt) : null });
   const estimate = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
     ? estimateCandidate(t, s, c) : null;
   const exhausted = unavailableDayQuota(a, l, s, { estimate });
@@ -193,12 +189,13 @@ export function pTierFloor(t, s, c, context = {}) {
   }
   if (rung === 'astra' && t.tier !== 'hard' && !normalAstra && t.category !== 'image-read' && !explicitEscalation) return deny('pTierFloor', 'ASTRA_SUBSTITUTION_HARD_ONLY', 'Astra substitutions require hard work or the scoped normal TRAE overflow.', c);
   const hardNonGPT = adversarial(t) && isReview(t) && !t.writes && !t.runsTests && ['kimi', 'deepseek'].includes(c.family);
-  if (t.tier === 'hard' && !['astra', 'sol', 'opus', 'fable'].includes(rung) && !hardNonGPT && !ownerDowngrade)
+  const queueSol = hardAstraQueueSol(t, c, account);
+  if (t.tier === 'hard' && !['astra', 'sol', 'opus', 'fable'].includes(rung) && !hardNonGPT && !ownerDowngrade && !queueSol)
     return deny('pTierFloor', 'TIER_QUALITY_FLOOR', 'Candidate is outside the established hard-task floor.', c);
   if (t.tier !== 'hard' && !['astra', 'sol', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.5', 'gpt-6.1-terra', 'gpt-6-luna',
     'gpt-5.6-luna', 'kimi-k3', 'deepseek-v4.1-flash', 'gemini-3.1-pro-preview', 'seed-evolving', 'opus', 'sonnet', 'haiku', 'fable'].includes(rung))
     return deny('pTierFloor', 'TIER_QUALITY_FLOOR', 'Model has no established category qualification.', c);
-  if (!modelPreference(t,account,s).includes(rung)&&!explicitEscalation&&!ownerDowngrade) return deny('pTierFloor','CATEGORY_MODEL_FIT','Model is outside the category/account policy list.',c);
+  if (!modelPreference(t,account,s).includes(rung)&&!explicitEscalation&&!ownerDowngrade&&!queueSol) return deny('pTierFloor','CATEGORY_MODEL_FIT','Model is outside the category/account policy list.',c);
   if (effortIndex(c.effort) < effortIndex(policyEffort(t, c, account,s))) return deny('pTierFloor', 'TIER_EFFORT_FLOOR', 'Effort is below the category/model floor.', c);
   return pass('pTierFloor');
 }
@@ -253,6 +250,13 @@ export function pPreviousFloor(t, s, c, context = {}) {
     && c.family === 'gpt' && !['sol', 'astra'].includes(policyModel(c.modelId)))
     return deny('pPreviousFloor', 'RETRY_LIGHT_REQUIRES_SOL', 'A failed light quality rung requires the Sol retry or a stronger model.', c);
   for (const a of relevant) {
+    // HARD Astra -> Sol preserves effort, including a continuation after useful work.
+    if (t.tier === 'hard' && isAstra(a.actual.modelId) && company(candidateParts(s,c).account)
+      && ['sol','gpt-5.6-sol'].includes(policyModel(c.modelId)) && (noWorkQueueHandoff(a) || hardAstraQueueSource(t,a))) {
+      if (!hardAstraQueueSource(t,a) || !EFFORTS.includes(a.actual.effort) || effortIndex(c.effort) < effortIndex(a.actual.effort))
+        return deny('pPreviousFloor', 'QUEUE_CONTINUATION_FLOOR', 'A HARD Astra queue must have a long or unknown wait; Sol must preserve its effort.', c);
+      continue;
+    }
     // A confirmed no-work queue handoff is capacity evidence, not a quality attempt.
     if (noWorkQueueHandoff(a)) continue;
     // Category-qualified company recovery may step back from a personal model
