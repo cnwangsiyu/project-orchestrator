@@ -37,7 +37,7 @@ class Mini2Tests(unittest.TestCase):
         self.assertEqual(m.admission(self.root,{**self.cfg,"maintenance":True},self.now,qualification=True),"maintenance")
         self.assertEqual(m.admission(self.root,self.cfg,self.now,disk=8.01),"disk")
         self.assertEqual(m.admission(self.root,self.cfg,self.now,need=["ios-sim"]),"capability")
-        for at in (self.now+1,self.now-300):
+        for at in (self.now+1,self.now-m.METRICS_TTL):
             sample=m.read(self.root/"mini2-metrics.json"); sample["at"]=at
             m.atomic(self.root/"mini2-metrics.json",sample)
             self.assertEqual(m.admission(self.root,self.cfg,self.now),"metrics-stale-or-foreign")
@@ -181,6 +181,32 @@ class Mini2Tests(unittest.TestCase):
     def take_args(self,**kwargs):
         return argparse.Namespace(by="fixture",project="fixture",task="fixture",purpose="check",pid=os.getpid(),
                                   profile="light",disk_gib=8,timeout=0,qualification="",need="cmake-native",**kwargs)
+
+    def test_301_second_cached_sample_is_refreshed_during_take(self):
+        stale=dict(schema=1,host=m.HOST,at=self.now-301,ok=True,arch="arm64",cores=10,totalGiB=32,
+                   load1=8,load5=90,load15=90,memAvailableGiB=20,freeGiB=100,pressure=1,swapGiB=0,
+                   compressorGiB=0,freeInactiveGiB=20,compressedLogicalGiB=0)
+        m.atomic(self.root/"host-samples/latest.json",dict(schema=1,hosts={m.HOST:stale}))
+        m.atomic(self.root/"mini2-metrics.json",{**stale,"at":self.now-302,"availableGiB":20})
+        (self.root/"machine.conf").write_text("SAMPLE_TTL=180\n")
+        refreshed={k:v for k,v in stale.items() if k not in ("schema","host","at","ok")}
+        refreshed.update(load5=1.4)
+        with patch.object(m.runpy,"run_path",return_value={"collect":lambda *_:refreshed}) as sampler,\
+             contextlib.redirect_stdout(io.StringIO()):
+            m.acquire(self.root,self.take_args())
+        sampler.assert_called_once()
+        self.assertEqual(m.metrics(self.root,time.time())["load5"],1.4)
+        self.assertTrue((self.root/"locks"/(m.SLOT+".d")).is_dir())
+
+    def test_expired_sample_refresh_error_reports_age_and_does_not_take(self):
+        sample=m.read(self.root/"mini2-metrics.json")
+        m.atomic(self.root/"mini2-metrics.json",{**sample,"at":self.now-601})
+        with patch.object(m,"refresh_metrics",return_value="timeout") as refresh:
+            with self.assertRaisesRegex(ValueError,r"metrics-stale-or-foreign \(sample_age=60[1-9]s, refresh_error=timeout\)"):
+                m.acquire(self.root,self.take_args())
+        refresh.assert_called_once_with(self.root)
+        self.assertFalse(m.lease_holds(self.root))
+        self.assertFalse(list((self.root/"mini2-waiters").glob("*.json")))
 
     def test_same_slot_held_and_receipt_required(self):
         with contextlib.redirect_stdout(io.StringIO()): m.acquire(self.root,self.take_args())
@@ -439,11 +465,12 @@ class DynamicMini2Tests(unittest.TestCase):
         self.release(second); self.release(third)
 
     def test_stale_foreign_unknown_and_pressure_close(self):
-        for changes,reason in (({"at":self.now-300},"metrics-stale"),({"host":"other"},"metrics-stale"),
-                               ({"cores":None},"hardware-mismatch"),({"swapGiB":float("nan")},"invalid-metrics"),
-                               ({"compressorGiB":-1},"invalid-metrics"),({"pressure":2},"pressure")):
-            m.atomic(self.root/"mini2-metrics.json",{**self.sample,**changes})
-            with self.assertRaisesRegex(ValueError,reason): self.take()
+        with patch.object(m,"refresh_metrics",return_value="timeout"):
+            for changes,reason in (({"at":self.now-m.METRICS_TTL},"metrics-stale"),({"host":"other"},"metrics-stale"),
+                                   ({"cores":None},"hardware-mismatch"),({"swapGiB":float("nan")},"invalid-metrics"),
+                                   ({"compressorGiB":-1},"invalid-metrics"),({"pressure":2},"pressure")):
+                m.atomic(self.root/"mini2-metrics.json",{**self.sample,**changes})
+                with self.assertRaisesRegex(ValueError,reason): self.take()
         with self.assertRaises(ValueError): self.take(cores=float("nan"))
 
     def test_bypass_count_persists_and_stops_at_three(self):

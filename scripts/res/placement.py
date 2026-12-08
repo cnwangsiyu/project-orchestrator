@@ -18,7 +18,7 @@ import mini2_control as mini
 
 RES = str(Path(__file__).resolve().with_name("res"))
 WAITABLE = {"open", "load", "load5", "memory", "disk", "pressure", "fifo", "checkout-held",
-            "max-claims", "io-pressure", "held", "held-or-pending"}
+            "max-claims", "io-pressure", "held", "held-or-pending", "metrics-stale-or-foreign"}
 
 
 def tags(description):
