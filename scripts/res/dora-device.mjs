@@ -497,7 +497,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         assertBudget(105_000);
         session.recordInstall?.({ bundle, sha256 });
         const app = { sha256, ...metadata, verified: false };
-        const outcome = await packageCommand(['install', '--user', '0', artifact], 35_000,
+        const outcome = await packageCommand(['install', '-g', '--user', '0', artifact], 35_000,
           () => { ownedInstalls.set(bundle, app); }, true);
         app.installOutcome = outcome;
         need(outcome === 'SUCCESS_LINE', `Dora install: ${outcome}`);

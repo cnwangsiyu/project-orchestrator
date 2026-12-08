@@ -105,14 +105,14 @@ async function scenario(options = {}) {
       }
       assert.deepEqual(args.slice(0, 2), ['-t', '1']);
       const command = args.slice(2);
-      if (options.projectLease && command[0] === 'install' && command[3] === '/task/second.apk') {
-        assert.deepEqual(command, ['install', '--user', '0', '/task/second.apk']);
+      if (options.projectLease && command[0] === 'install' && command.at(-1) === '/task/second.apk') {
+        assert.deepEqual(command, ['install', '-g', '--user', '0', '/task/second.apk']);
         add('installSecond');
         secondInstalled = true;
         return reply();
       }
       if (command[0] === 'install') {
-        assert.deepEqual(command, ['install', '--user', '0', '/task/fixture.apk']);
+        assert.deepEqual(command, ['install', ...(options.projectLease ? ['-g'] : []), '--user', '0', '/task/fixture.apk']);
         add('install');
         installed = !options.absentAfterInstall;
         if (options.profileAfterInstall) profileInstalled = true;

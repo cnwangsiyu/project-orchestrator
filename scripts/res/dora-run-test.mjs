@@ -1,0 +1,104 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { resolveTalkbackIdentity } from '../lib/worker-talkback.mjs';
+import { command, need } from './dora-common.mjs';
+import { inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
+import { doraProjectCli, taskDirectory } from './dora-project.mjs';
+import { doraLeaseCli } from './dora-ios-lease.mjs';
+
+export function doraIdentity(options, env = process.env) {
+  const context = Object.fromEntries(['by', 'project', 'task'].map(name =>
+    [name, options[name] ?? env['RES_DEVICE_' + name.toUpperCase()]]));
+  if (Object.values(context).some(value => !value)) {
+    const worker = resolveTalkbackIdentity({ account: env.CODEX_WORKER_ACCOUNT, thread: env.CODEX_WORKER_THREAD, env });
+    context.by ??= worker.name; context.project ??= worker.project; context.task ??= worker.task;
+  }
+  need(Object.values(context).every(value => idPattern.test(value ?? '') && !['.', '..'].includes(value)),
+    'Dora requires the worker identity or --by, --project and --task');
+  return context;
+}
+
+export async function artifactMetadata(artifact, platform, expected) {
+  need(path.isAbsolute(artifact ?? '') && artifact.endsWith(platform === 'android' ? '.apk' : '.ipa'),
+    'run-test requires an absolute APK or IPA path for the selected platform');
+  const fd = fs.openSync(artifact, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  const digest = createHash('sha256');
+  try {
+    const info = fs.fstatSync(fd);
+    need(info.isFile() && info.size > 0 && info.size <= 2 * 1024 ** 3, 'expected a bounded app artifact');
+    for await (const chunk of fs.createReadStream('', { fd, autoClose: false })) digest.update(chunk);
+  } finally { fs.closeSync(fd); }
+  const sha256 = digest.digest('hex');
+  need(!expected || sha256 === expected, 'artifact differs from the supplied SHA-256');
+  if (platform === 'android') return { ...await inspectProjectApk(artifact), sha256 };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dora-inspect-'));
+  try {
+    const helper = fileURLToPath(new URL('./dora-ios-ipa.py', import.meta.url));
+    const result = await command('/usr/bin/python3', ['-I', helper, artifact, path.join(dir, 'app.ipa'), sha256],
+      'Dora IPA metadata', { timeout: 90_000 });
+    need(result.code === 0, 'IPA metadata could not be verified');
+    return { ...JSON.parse(result.output), sha256 };
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+export function tapOptions(value) {
+  const coordinates = /^(\d+),(\d+)$/.exec(value);
+  if (coordinates) return { x: coordinates[1], y: coordinates[2] };
+  const selector = /^(id|text|desc):(.+)$/.exec(value);
+  need(selector, '--tap requires X,Y or id:VALUE, text:VALUE, desc:VALUE');
+  return { ['element-' + selector[1]]: selector[2] };
+}
+
+export async function doraRunTest(id, args, deps) {
+  const { root, inspect = artifactMetadata } = deps;
+  const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk',
+    'minutes', 'tap', 'screenshot', 'record', 'record-out', 'approved-card'];
+  const opts = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const name = args[i]?.slice(2), value = args[i + 1];
+    need(args[i]?.startsWith('--') && names.includes(name) && !Object.hasOwn(opts, name)
+      && typeof value === 'string' && value.length && !/[\x00-\x1f\x7f]/.test(value), 'invalid Dora run-test option');
+    opts[name] = value;
+  }
+  const platform = id === 'dora-android' ? 'android' : 'ios';
+  const context = doraIdentity(opts);
+  const dir = deps.dir ?? taskDirectory(root, context);
+  const metadata = await inspect(opts.artifact, platform, opts.sha256);
+  need(!opts.bundle || opts.bundle === metadata.bundle, 'artifact bundle differs from --bundle');
+  need(!opts.name || opts.name === metadata.name, 'artifact name differs from --name');
+  const tap = opts.tap && tapOptions(opts.tap);
+  if (opts.screenshot) evidencePath(dir, opts.screenshot);
+  if (opts.record && platform === 'ios') return { status: 'UNSUPPORTED', device: id, reason: 'Dora iOS recording is unsupported; no lease acquired' };
+  if (opts.record) need(/^\d+$/.test(opts.record) && Number(opts.record) >= 1 && Number(opts.record) <= 300,
+    '--record requires 1..300 seconds');
+  const capture = opts.record && evidencePath(dir, opts['record-out'] ?? path.join(dir, `dora-${randomUUID()}.mp4`));
+  const leaseArgs = Object.entries({ ...context, minutes: opts.minutes ?? '30', model: opts.model,
+    ...(platform === 'android' ? { sdk: opts.sdk, os: opts.os } : { os: opts.os }),
+    ...(platform === 'ios' ? { ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
+  }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
+  let step = 'lease';
+  const actions = [];
+  const operate = async (execute, lease) => {
+    const run = async (verb, options) => {
+      step = verb;
+      const result = await execute(verb, options);
+      need(!result?.status || result.status === 'PASS', result?.failure ?? `${verb} did not pass`);
+      actions.push({ action: verb, ...result });
+    };
+    await run('install', { bundle: metadata.bundle, artifact: opts.artifact, sha256: metadata.sha256,
+      ...(platform === 'android' ? { name: metadata.name } : {}) });
+    await run('launch', { bundle: metadata.bundle });
+    if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
+    if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
+    if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
+    if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
+    step = 'cleanup';
+  };
+  const leaseCli = deps.leaseCli ?? (platform === 'android' ? doraProjectCli : doraLeaseCli);
+  const result = await leaseCli('dora-lease', leaseArgs, { ...deps, operate });
+  return { ...result, device: id, bundle: metadata.bundle, artifactSha256: metadata.sha256, actions,
+    ...(result.status !== 'PASS' && { failedStep: step }) };
+}

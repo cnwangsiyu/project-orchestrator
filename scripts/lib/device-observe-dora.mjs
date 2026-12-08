@@ -4,7 +4,7 @@ import { evidencePath } from '../res/dora-project-actions.mjs';
 import { fail, secondsArg } from './device-observe-common.mjs';
 import { record } from './device-observe-record.mjs';
 
-export const doraObserveOptions = { record: ['bundle', 'out', 'seconds'] };
+export const doraObserveOptions = { record: ['bundle', 'out', 'seconds', 'approved-card'] };
 
 export function doraObserveGeneration(root, context) {
   // Resolve the currently registered generation, never a serial supplied by the
@@ -31,6 +31,7 @@ export async function doraObserveRecord(opts, { dir, ops, assertRunning }) {
     if (seconds > 300) fail('USAGE', 'Dora MP4 export supports at most 300 seconds');
     const out = evidencePath(dir, opts.out);
     await ops.checkpoint();
+    if (opts.bundle) { await ops.verify(opts.bundle); await ops.foreground(opts.bundle, true); }
     const checkLease = () => {
       assertRunning();
       ops.assertBudget();
@@ -38,6 +39,7 @@ export async function doraObserveRecord(opts, { dir, ops, assertRunning }) {
     };
     const receipt = await record({ ...opts, out }, { id: 'dora-android', target: ops.serial, checkLease });
     await ops.checkpoint();
+    if (opts.bundle) await ops.foreground(opts.bundle, true);
     return receipt;
   } catch (error) {
     return { status: error.kind ?? 'FAILED', failure: error.kind ? error.message : 'Dora recording could not be completed',

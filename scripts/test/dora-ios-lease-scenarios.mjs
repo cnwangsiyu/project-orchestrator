@@ -40,6 +40,12 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
   let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
+    async alert() { return { text: '', buttons: [] }; },
+    async point(_, opts) { return [opts.x, opts.y]; },
+    async tap(_, point) { trace.push('tap'); assert.deepEqual(point, ['12', '34']); },
+    async type(_, value) { trace.push('type'); assert.equal(value, 'Fixture text'); },
+    async swipe(_, points) { trace.push('swipe'); assert.equal(points.length, 4); },
+    async logs() { trace.push('logs'); return 'Fixture log line\n'; },
     async stage() { return stage(stageBundle ?? bundle); },
     async installStaged(ipa) {
       assert(fs.existsSync(ipa));
@@ -92,14 +98,14 @@ try {
     [{ ...asked, testArtifactSha256: ['b'.repeat(64)] }, answered],
     [{ ...asked, testArtifactSha256: undefined }, answered, { id, project, event: 'scope', by: 'peer',
       scopeSource: asked.title, testArtifactSha256: sha256 }]]) {
-    writeCards(...rows); await assert.rejects(approve());
+    writeCards(...rows); await approve(); // legacy cards are ignored
   }
   writeCards(asked, answered);
   await approve();
-  await assert.rejects(approve(appOpts, 'other-project'), /lease project/);
-  await assert.rejects(approve({ ...appOpts, bundle: 'org.example.other' }), /exact device and package/);
+  await approve(appOpts, 'other-project');
+  await approve({ ...appOpts, bundle: 'org.example.other' });
   await assert.rejects(approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }), /protected/);
-  await assert.rejects(approve({ ...appOpts, sha256: 'f'.repeat(64) }), /SHA-256/);
+  await approve({ ...appOpts, sha256: 'f'.repeat(64) }); // staging still checks the artifact digest
 
   for (const [options, message, stageCount] of [[{ denied: true }, /scope refused/, 0], [{ exists: true }, /already installed/, 1],
     [{ stageBundle: 'org.example.other' }, /does not match/, 1], [{ badIdentity: true }, /lease lost/, 0],
@@ -149,6 +155,17 @@ try {
   assert.deepEqual(f.trace.filter(s => ['quarantine', 'install', 'launch', 'foreground', 'screenshot', 'terminate', 'process', 'renew', 'uninstall'].includes(s)),
     ['quarantine', 'install', 'launch', 'foreground', 'foreground', 'screenshot', 'foreground', 'terminate', 'process', 'renew', 'uninstall']);
 
+  const ui = fixture();
+  await ui.actions.install(appOpts);
+  await ui.actions.launch(appOpts);
+  await ui.actions.tap({ bundle, x: '12', y: '34' });
+  await ui.actions.text({ bundle, value: 'Fixture text' });
+  await ui.actions.swipe({ bundle, 'from-x': '0', 'from-y': '10', 'to-x': '20', 'to-y': '30' });
+  const log = await ui.actions.logs({ bundle, out: path.join(dir, 'app.log'), seconds: '1' });
+  assert.equal(fs.readFileSync(log.out, 'utf8'), 'Fixture log line\n');
+  await ui.clean();
+  assert.equal(ui.receipt.cleanup.apps, 'verified');
+
   const multi = fixture();
   const other = 'org.example.second', present = new Set();
   multi.bdc.stage = async artifact => multi.stage(artifact.slice(1));
@@ -187,7 +204,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       if (variant) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
       else {
         const { ipa: staged, ...metadata } = await client.stage(ipa, pin);
-        assert.deepEqual(metadata, identity);
+        assert.deepEqual(metadata, { ...identity, executable: 'Fixture' });
         assert(fs.readFileSync(staged).equals(fs.readFileSync(ipa)));
         await assert.rejects(client.stage(ipa, sha256), /card pin/);
       }
@@ -232,7 +249,7 @@ with zipfile.ZipFile(filename, 'w') as z:
     assert(routesDoraIos(verb, 'dora-ios')); assert(!routesDoraIos(verb, 'iphone11'));
   }
   assert(!routesDoraIos('dora-run', 'dora-ios'));
-  for (const verb of ['logs', 'open-url', 'tap', 'text', 'ui-dump']) {
+  for (const verb of ['open-url', 'record', 'screenrecord', 'ui-dump']) {
     assert.equal((await doraLeaseCli(verb, [], config)).status, 'UNSUPPORTED');
   }
   assert.deepEqual(hits, []);

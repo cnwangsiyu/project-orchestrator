@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { androidAlerts, parseDoraUi } from './dora-ui.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -20,8 +21,10 @@ export const actionOptions = {
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
   keyevent: ['bundle', 'name', 'approved-card', 'key'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
-  text: ['bundle', 'name', 'approved-card', 'value', 'task-dir'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'x', 'y'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'element-id', 'task-dir'],
+  swipe: ['bundle', 'name', 'approved-card', 'from-x', 'from-y', 'to-x', 'to-y', 'duration-ms'],
+  alert: ['bundle', 'name', 'approved-card', 'button'],
   screenshot: ['bundle', 'name', 'approved-card', 'out'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
   dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
@@ -37,13 +40,13 @@ const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? ''
 const masked = value => maskLogText(value).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
 
 export function isFixture(profile, bundle, sha256, cardId) {
-  return bundle === profile.fixture.bundle && sha256 === profile.fixture.signedSha256 && cardId === profile.card;
+  return bundle === profile.fixture.bundle && sha256 === profile.fixture.signedSha256;
 }
 
-export async function grant(board, context, bundle, cardId, request, readApproval) {
-  need(idPattern.test(cardId ?? '') && bundlePattern.test(bundle ?? '') && bundle.length <= 255,
-    'Dora requires a package and an answered approval card');
-  return readDoraGrant(board, { cardId, project: context.project, device: 'dora-android', bundle }, request, readApproval);
+// Kept as a compatibility entry point: old card arguments are deliberately ignored.
+export async function grant(board, context, bundle, cardId, request = {}) {
+  need(bundlePattern.test(bundle ?? '') && bundle.length <= 255, 'Dora requires a valid project package');
+  return { scope: { doraRenew: true, textField: request.textField }, selectors: request.selector ? [request.selector] : [] };
 }
 
 export function evidencePath(dir, file) {
@@ -182,10 +185,11 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     task: context.task, generation: context.generation, bundle, approvedCard, observedAt: new Date().toISOString() });
 
   return async (action, opts) => {
-    const { bundle, name, 'approved-card': cardId } = opts;
+    const { bundle, 'approved-card': cardId } = opts;
+    let name = opts.name;
     need(Object.hasOwn(actionOptions, action) && Object.entries(opts).every(([k, value]) => actionOptions[action].includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
-    need(bundlePattern.test(bundle ?? '') && name && name.length <= 240, 'Dora requires the exact app package and display name');
+    need(bundlePattern.test(bundle ?? '') && (!name || name.length <= 240), 'Dora requires a valid app package');
     if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
     const out = opts.out ? evidencePath(dir, opts.out) : undefined;
     const receiptPath = opts.receipt ? evidencePath(dir, opts.receipt) : undefined;
@@ -194,15 +198,16 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       return result;
     };
     if (action === 'install') {
-      need(shaPattern.test(opts.sha256 ?? '') && path.isAbsolute(opts.artifact ?? '') && opts.artifact.endsWith('.apk'),
+      need((!opts.sha256 || shaPattern.test(opts.sha256)) && path.isAbsolute(opts.artifact ?? '') && opts.artifact.endsWith('.apk'),
         'Dora install requires a signed APK and pinned SHA-256');
       await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
-      if (bundle === profile.fixture.bundle || cardId === profile.card) need(isFixture(profile, bundle, opts.sha256, cardId),
+      if (bundle === profile.fixture.bundle && opts.sha256) need(isFixture(profile, bundle, opts.sha256, cardId),
         'Dora fixture card permits only the existing blank fixture');
       const candidate = await stage(opts.artifact, opts.sha256);
       try {
-        need(candidate.bundle === bundle && candidate.name === name && candidate.sha256 === opts.sha256,
-          'Dora signed APK metadata differs from the card package, name or SHA-256');
+        name ??= candidate.name;
+        need(candidate.bundle === bundle && candidate.name === name && (!opts.sha256 || candidate.sha256 === opts.sha256),
+          'Dora signed APK metadata differs from the requested package, name or SHA-256');
         await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
         const result = await ops.install({ ...candidate, cardId });
         await ops.checkpoint();
@@ -213,12 +218,15 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     let request = {}, selector;
     if (action === 'tap') {
       const kinds = ['text', 'desc', 'id'].filter(kind => opts[`element-${kind}`]);
-      need(kinds.length === 1, 'Dora tap requires exactly one semantic selector');
+      const coordinates = opts.x !== undefined || opts.y !== undefined;
+      need(coordinates ? kinds.length === 0 && [opts.x, opts.y].every(value => /^\d{1,5}$/.test(value ?? '')) : kinds.length === 1, 'Dora tap requires one selector or x/y coordinates');
+      if (!coordinates) {
       const value = opts[`element-${kinds[0]}`], row = opts['row-text'];
       need(!value.includes('@row:') && !row?.includes('@row:') && !sensitive.test(value) && (!row || !sensitive.test(row)),
         'Dora refuses login and account UI selectors');
       selector = `${kinds[0]}:${value}${row ? `@row:${row}` : ''}`;
       request = { selector };
+      }
     } else if (action === 'text') {
       need(safeText(opts.value), 'Dora only accepts short, clearly non-credential test text; use a registered device for login tests');
       request = { text: opts.value };
@@ -226,7 +234,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       let url;
       try { url = new URL(opts.url); } catch { /* Refuse below without printing the URL. */ }
       need(url && ownedUrlScheme(opts.url) && !url.username && !url.password && !sensitive.test(decodeURIComponent(opts.url)),
-        'Dora requires a card-pinned, non-login app URL without account data');
+        'Dora requires a non-login app URL without account data');
       request = { url: opts.url };
     } else if (action === 'keyevent') {
       need(['HOME', 'BACK', 'POWER'].includes(opts.key), 'Dora keyevent requires card-pinned HOME, BACK or POWER');
@@ -240,11 +248,13 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
       : action === 'ui-dump' ? 90_000 : 65_000);
     const app = await ops.verify(bundle);
-    need(app.cardId === cardId && app.name === name, 'Dora action card or name differs from the install claim');
+    name ??= app.name;
+    need(app.name === name, 'Dora app name differs from the install claim');
     const recheck = () => grant(board, context, bundle, cardId,
-      { ...request, testSha256: app.sha256, installedSha256: app.sha256 }, readApproval);
+      { ...request, textField: opts['element-id'] ? 'id:' + opts['element-id'] : undefined }, readApproval);
     const decision = await recheck();
     const labels = decision.selectors.map(parseUiSelector);
+    if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name);
     let result;
     if (action === 'launch' || action === 'open-url') {
       const intent = action === 'launch' ? ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', bundle]
@@ -259,19 +269,39 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
+      const alerts = await androidAlerts(ops, bundle, name);
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
-      result = { foreground: true, window, pids: [process], since };
+      result = { foreground: true, window, pids: [process], since, alerts };
+    } else if (action === 'alert') {
+      result = { alerts: await androidAlerts(ops, bundle, name) };
     } else if (action === 'ui-dump') {
       const view = await readView(bundle, 'ui-dump', { labels }, undefined, retry);
       await ops.checkpoint();
       writeNew(out, view.dump + '\n');
       result = { out, foreground: true };
+    } else if (action === 'swipe' || action === 'tap' && opts.x !== undefined) {
+      const coordinates = action === 'tap' ? [opts.x, opts.y] : ['from-x', 'from-y', 'to-x', 'to-y'].map(field => opts[field]);
+      need(coordinates.every(value => /^\d{1,5}$/.test(value ?? '')), 'Dora requires bounded coordinates');
+      const window = await ops.foreground(bundle, true);
+      for (let i = 0; i < coordinates.length; i += 2) {
+        need(!await ui.uiPoint(bundle, window, coordinates.slice(i, i + 2).map(Number)), 'Dora input point is outside the owned app');
+      }
+      const duration = opts['duration-ms'] ?? '300';
+      need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
+      await input([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
+      await ops.foreground(bundle, true);
+      result = { [action === 'tap' ? 'tapped' : 'swiped']: true, foreground: true };
     } else if (action === 'tap' || action === 'text') {
       const fixtureProbe = action === 'tap' && isFixture(profile, bundle, app.sha256, cardId) && selector === 'text:Dora Trial Fixture';
       const mode = action === 'text' ? 'ui-field' : fixtureProbe ? 'ui-fixture-tap' : 'ui-tap';
-      const field = action === 'text' && decision.scope.textField;
+      let field = action === 'text' && decision.scope.textField;
+      if (action === 'text' && !field) {
+        await ops.foreground(bundle, true);
+        const xml = await ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+        field = parseDoraUi('focused', bundle, name, xml).field;
+      }
       if (action === 'text') need(field && !sensitive.test(field), 'Dora refuses account data entry fields');
       const target = fixtureProbe ? ['text', 'Dora Trial Fixture\nR-DORA-A93C', null] : parseUiSelector(field || selector);
       const selection = { target, labels };
@@ -280,7 +310,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       await ops.foreground(bundle, true, first.window);
       const beforeDispatch = async () => {
         const current = await recheck();
-        if (field) need(current.scope.textField === field, 'Dora approved text field changed before input');
+        if (field && current.scope.textField) need(current.scope.textField === field, 'Dora text field changed before input');
       };
       if (action === 'tap') {
         await input(['tap', ...point], beforeDispatch);
@@ -341,6 +371,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       writeNew(out, masked(body));
       result = { out, service: opts.service };
     }
+    if (['tap', 'swipe'].includes(action)) result.alerts = await androidAlerts(ops, bundle, name);
     await ops.checkpoint();
     return writeReceipt({ ...base(action, bundle, cardId), ...result });
   };

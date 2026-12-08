@@ -1,5 +1,8 @@
-import { sameProject } from '../lib/project-aliases.mjs';
+import { sameProject, readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 import { readCardApproval } from '../board/card-approval.mjs';
 import { need } from './dora-common.mjs';
 
@@ -24,4 +27,32 @@ export async function withLeaseOwner(message, run) {
   for (const signal of signals) process.on(signal, stop);
   try { return await run(assertRunning); }
   finally { for (const signal of signals) process.off(signal, stop); }
+}
+
+export function taskDirectory(root, { project, task }, { shared = false,
+  supplied = process.env.CODEX_WORKER_TASK_DIR } = {}) {
+  need(project !== '_shared' && [project, task].every(value => idPattern.test(value ?? '') && !['.', '..'].includes(value)),
+    'invalid Dora project or task');
+  const dir = supplied || path.join(root, 'tasks', task);
+  const canonicalRoot = fs.realpathSync(root);
+  const alternateRoot = path.join(os.homedir(), 'code/.claude-data/orchestrator');
+  const aliases = readProjectAliases(root), input = path.resolve(dir);
+  const resolved = fs.realpathSync(dir);
+  const matches = [path.dirname(canonicalRoot), fs.existsSync(alternateRoot) ? fs.realpathSync(alternateRoot) : alternateRoot].some(parent => {
+    const projectDir = aliases.directory(project, slug => path.join(parent, slug));
+    if (resolved !== path.join(projectDir, 'tasks', task)) return false;
+    if (input === resolved) return true;
+    // Allow only the old project-root link created by the rename, not a
+    // symlink at the task level or a link from an unrelated project/root.
+    return aliases.names(project).some(slug => {
+      const oldDir = path.join(parent, slug);
+      return slug !== aliases.resolve(project) && path.basename(projectDir) === aliases.resolve(project)
+        && input === path.join(oldDir, 'tasks', task)
+        && fs.lstatSync(oldDir, { throwIfNoEntry: false })?.isSymbolicLink()
+        && fs.readlinkSync(oldDir) === path.basename(projectDir);
+    });
+  });
+  const sharedMatch = (shared || project === 'orchestrator') && input === resolved && resolved === path.join(canonicalRoot, 'tasks', task);
+  need((matches || sharedMatch) && fs.statSync(resolved).isDirectory(), 'worker task directory does not match the lease project and task');
+  return resolved;
 }
