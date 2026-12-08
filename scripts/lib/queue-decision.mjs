@@ -402,11 +402,19 @@ const alreadyApplied = (choice, requested, status) => matchesChoice(choice,reque
   : {exitCode:2,applied:false,pending:false,option:choice.option,status,
     reason:`different choice already applied: ${choice.option?.lane??choice.option?.id}`};
 
+const pendingReceipt = (row, choiceId) => {
+  const resultFile=queueDecisionFile(row);
+  const script="const s=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8')); console.log(JSON.stringify(s.choiceResults?.[process.argv[2]]??{pending:true,status:s.status}));";
+  return {resultFile,resultCommand:[process.execPath,'-e',script,resultFile,choiceId].map(shellQuote).join(' '),
+    resultInstructions:`The final choice result will be written to ${resultFile}; run resultCommand to read it.`};
+};
+
 function existingQueueChoice(state, row, noticeId, requested) {
   if (state?.noticeId!==noticeId || state.row.owner!==row.owner) return null;
   if (['selected','parked'].includes(state.status) && state.decision) return alreadyApplied(state.decision,requested,state.status);
   if (state.choice) return {
     exitCode:QUEUE_CHOICE_PENDING,applied:false,pending:true,option:state.choice.option,choiceId:state.choice.id,
+    ...pendingReceipt(row,state.choice.id),
     reason:`${state.choice.decidedBy==='auto'?'automatic':'owner'} choice is already recorded; following its result` };
   return null;
 }
@@ -503,6 +511,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
     return explicitWait ? {exitCode:0,option,applied:true,pending:false,
       ...(best ? {reason:'no runnable replacement meets the task quality floor; keeping the existing queue'} : {})} : {
       exitCode:QUEUE_CHOICE_PENDING,option,choiceId,applied:false,pending:true,busy,
+      ...pendingReceipt(row,choiceId),
       reason:busy?'recorded; waiting for tool activity to end and a model queue observation':'pending; will apply when the replacement is accepted and the source is rechecked' };
 
   });
@@ -542,6 +551,7 @@ export function queueChoiceResult(row, choiceId, requested) {
   if (result?.applied && requested && state.decision?.id===choiceId) return alreadyApplied(state.decision,requested,state.status);
   return result ?? (state?.choice?.id===choiceId && state.choice.deferred ? {
     exitCode:QUEUE_CHOICE_PENDING,applied:false,pending:true,
+    ...pendingReceipt(row,choiceId),
     reason:'recorded; waiting for tool activity to end and a model queue observation' } : null);
 }
 

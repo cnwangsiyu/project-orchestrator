@@ -715,6 +715,36 @@ try {
     assert.deepEqual(r.calls.filter(c=>c.method==='turn/interrupt').map(c=>c.params.threadId),['fixture']);
     assert.match(r.stdout,/final: DONE automatic replacement/);
   }
+  const late=run('strong-work-then-interrupt-4600',{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:4600,lateInterruptRecovery:true,
+    queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+  assert.equal(late.status,0,late.stderr+late.stdout);
+  assert.equal(late.rows.find(row=>row.kind==='reroute')?.cancellationResult,'confirmed-late-interrupt');
+  assert.equal(recovery(late).depth,1,'re-dispatch is the same hop');
+  const lateTurns=JSON.parse(fs.readFileSync(JSON.parse(late.env.REROUTE_FIXTURE).rpc+'.turns.json'));
+  assert.equal(Object.values(lateTurns).filter(turn=>turn.status==='completed').length,1);
+  assert.equal(Object.values(lateTurns).filter(turn=>turn.status==='inProgress').length,0);
+  assert.equal(late.calls.filter(c=>c.method==='turn/start').length,3);
+  assert.equal(late.calls.filter(c=>c.method==='turn/interrupt'&&c.params.threadId==='fixture').length,1);
+  assert.match(late.stdout,/final: DONE automatic replacement/);
+  assert.ok(events(late).some(row=>row.kind==='queue-late-interrupt'&&row.wake&&row.text.includes('fixture/turn')&&row.text.includes('fresh-successor')));
+  for(const [label,lateGuard,virtualLateMs,completedFirstSuccessor] of [
+    ['idle-8',null,8000,false],['idle-30',null,30000,false],['owner','owner',8000,false],
+    ['expired','expired',130000,false],['completed-tool','completed-work',30000,false],['foreign','foreign',8000,false],
+    ['completed-first',null,8000,true],
+  ]) {
+    const r=run('strong-late-'+label,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:8000,lateInterruptRecovery:true,
+      lateGuard,virtualLateMs,completedFirstSuccessor,idleLookingSource:label.startsWith('idle'),
+      queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+    const recovers=label.startsWith('idle');
+    assert.equal(r.status,recovers||completedFirstSuccessor?0:1,r.stderr+r.stdout);
+    assert.equal(r.calls.filter(c=>c.method==='turn/start').length,recovers?3:2,label);
+    const turns=JSON.parse(fs.readFileSync(JSON.parse(r.env.REROUTE_FIXTURE).rpc+'.turns.json'));
+    assert.equal(Object.values(turns).filter(t=>t.status==='inProgress').length,0,label);
+    assert.equal(Object.values(turns).filter(t=>t.status==='completed').length,recovers||completedFirstSuccessor?1:0,label);
+    if(lateGuard)assert.ok(events(r).some(row=>row.kind==='queue-late-interrupt'&&row.text.includes('Automatic recovery disabled:')&&row.text.includes('codex-worker.mjs')),label);
+    if(completedFirstSuccessor)assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'completed-successor-retained');
+    console.log('PASS legacy bounded recovery '+label);
+  }
   const noReplacement=run('patience-requires-route-args',{complete:true},[],{omitRouteArgs:true});
   assert.equal(noReplacement.status,2,noReplacement.stderr+noReplacement.stdout);
   assert.match(noReplacement.stderr,/--queue-patience-min requires --route-args/);

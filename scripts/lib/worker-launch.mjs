@@ -143,6 +143,7 @@ export const saveLaunch = (account, thread, opts, owner, evidence = {}) => {
       ...(record?.requestBufferExceededAt != null ? { requestBufferExceededAt: record.requestBufferExceededAt } : {}),
       ...(record?.retirement ? { retirement: record.retirement } : {}),
       ...(record?.ownerInterrupts ? { ownerInterrupts: record.ownerInterrupts } : {}),
+      ...(record?.turnInterruptRequests ? { turnInterruptRequests: record.turnInterruptRequests } : {}),
       ...(record?.handoffClaims ? { handoffClaims: record.handoffClaims } : {}),
       ...(record?.queueHandoffRetry ? {queueHandoffRetry:record.queueHandoffRetry}:{}),
       ...(record?.transportRetry ? { transportRetry: record.transportRetry } : {}) });
@@ -216,11 +217,19 @@ export const markOwnerInterrupt = (account, thread, turn) => {
   const file = launchFile(account, thread);
   withLock(file, () => {
     const record = readLaunch(file);
-    if (record && !Object.hasOwn(record.ownerInterrupts ?? {}, turn)) writeJson(file, { ...record, ownerInterrupts: { ...record.ownerInterrupts, [turn]: Date.now() } });
+    if (record) writeJson(file, { ...record, ownerInterrupts: { ...record.ownerInterrupts, [turn]: Date.now() },
+      turnInterruptRequests:{...record.turnInterruptRequests,[turn]:{kind:'owner',at:Date.now()}} });
   });
 };
 export const ownerInterruptAt = (account, thread, turn) =>
   savedLaunch(account, thread)?.ownerInterrupts?.[turn];
+
+export const turnInterruptRequest = (account,thread,turn) => savedLaunch(account,thread)?.turnInterruptRequests?.[turn];
+export function recordTurnInterruptRequest(account,thread,turn,request) {
+  const file=launchFile(account,thread);
+  withLock(file,()=>{const record=readLaunch(file)??{account,thread,t:Date.now(),defaults:{}};
+    writeJson(file,{...record,turnInterruptRequests:{...record.turnInterruptRequests,[turn]:request}});});
+}
 
 export const readRequestBufferExceededAt = (account, thread) => readLaunch(launchFile(account, thread))?.requestBufferExceededAt ?? null;
 export const markRequestBufferExceeded = (account, thread, opts = {}, now = Date.now()) => {

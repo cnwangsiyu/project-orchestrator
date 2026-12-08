@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { rulesShared } from './global-rules.mjs';
 import { acquireLock, writeJson } from './shared-file.mjs';
 import { processAlive, sameProcessIdentity } from './process-identity.mjs';
 import { hubRPC } from './hub-state.mjs';
 import { workerHub } from './worker-running.mjs';
-import { savedLaunch } from './worker-launch.mjs';
+import { savedLaunch, ownerInterruptAt, turnInterruptRequest, recordTurnInterruptRequest } from './worker-launch.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { maskLogText } from './nightly-audit.mjs';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,28 @@ const live = turn => turn?.status==='inProgress';
 const idle = turn => live(turn) && Array.isArray(turn.items) && turn.items.every(item=>item?.type==='userMessage');
 const working = turn => live(turn) && Array.isArray(turn.items) && !idle(turn);
 const ended = turn => ['interrupted','cancelled','failed','completed'].includes(turn?.status);
+export const QUEUE_LATE_INTERRUPT_WINDOW_MS=120000;
+const messageItems=new Set(['userMessage','agentMessage','reasoning']);
+export const completedQueueItems = turn => (turn?.items??[]).flatMap((item,index)=>
+  typeof item?.type==='string'&&!messageItems.has(item.type)&&(item.status==='completed'||item.type==='fileChange'&&item.status!=='inProgress')
+    ? [item.id??`${index}:${item.type}`] : []);
+export function armQueueSourceInterrupt(record,now=Date.now()) {
+  record.sourceInterrupt={id:randomUUID(),cutoverId:record.id,kind:'queue-cutover',at:now};
+  record.sourceInterruptOutstanding=true;
+  if(record.owner)recordTurnInterruptRequest(record.source.account,record.source.thread,record.source.turn,record.sourceInterrupt);
+  return record.sourceInterrupt;
+}
+export function queueLateInterruptRefusal(record,turn,now=Date.now()) {
+  if(!record.sourceInterruptOutstanding)return 'cutover interrupt is no longer outstanding';
+  if(Number.isFinite(ownerInterruptAt(record.source.account,record.source.thread,record.source.turn)))return 'owner requested the source interruption';
+  const request=turnInterruptRequest(record.source.account,record.source.thread,record.source.turn);
+  if(!record.sourceInterrupt?.id||request?.id!==record.sourceInterrupt.id||request.cutoverId!==record.id)
+    return 'the latest interrupt request does not belong to this cutover';
+  if(!Number.isFinite(record.rollbackAt)||now<record.rollbackAt||now-record.rollbackAt>QUEUE_LATE_INTERRUPT_WINDOW_MS)return 'the 120-second rollback recovery window expired';
+  if(!Array.isArray(record.rollbackCompletedItems))return 'rollback work evidence is unavailable';
+  if(completedQueueItems(turn).some(id=>!record.rollbackCompletedItems.includes(id)))return 'source completed non-message work after rollback';
+  return null;
+}
 export const readQueueCutoverTurns = async target => {
   const hub=workerHub(target);
   if(!hub) return null;
@@ -62,6 +84,7 @@ export const readQueueCutoverTurn = async target => {
 const stopNoWork = async target => {
   // Recheck immediately before interrupt; never target a replacement turn on the same thread.
   if (!idle(await read(target))) return false;
+  recordTurnInterruptRequest(target.account,target.thread,target.turn,{kind:'reconcile-stop',at:Date.now()});
   await hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},3000).catch(()=>{});
   for (let i=0;i<3;i++) {
     if (['interrupted','cancelled'].includes((await read(target))?.status)) return true;
@@ -79,11 +102,12 @@ export const alertQueueCutover = (record, reason) => appendWorkerAlert({
 
 // Stops during an already-armed overlap may target working turns, but only
 // the two recorded identities, with terminal readback before declaring success.
-export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt}={}) {
+export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt,interruptRequest}={}) {
   if (!safeTarget(target)) return null;
   const before=await readTurn(target).catch(()=>null);
   if (ended(before)) return before;
   if (!live(before)) return null;
+  recordTurnInterruptRequest(target.account,target.thread,target.turn,interruptRequest??{kind:'cutover-stop',at:Date.now()});
   if (target.account==='claude') {
     try {
       await exec(process.execPath,[fileURLToPath(new URL('../launch-claude-worker.mjs',import.meta.url)),'--stop',target.thread],{timeout:25000});
@@ -109,9 +133,11 @@ const successorHasCommittedWork = (target, turn) => ['claude','cursor'].includes
   || turn.items?.some(item=>item.type==='fileChange' || item.status==='completed'
     && !['userMessage','reasoning','agentMessage'].includes(item.type));
 
-export async function resolveQueueOverlap(record,{readTurn=read,stopTurn=stopQueueCutoverTurn,onStopSuccessor=()=>{}}={}) {
+export async function resolveQueueOverlap(record,{readTurn=read,stopTurn=stopQueueCutoverTurn,onStopSuccessor=()=>{},onInterruptSource=()=>{}}={}) {
   if (!safeTarget(record.source) || !safeTarget(record.successor)) return null;
   const [source,next]=await Promise.all([record.source,record.successor].map(target=>readTurn(target).catch(()=>null)));
+  if(record.sourceInterruptOutstanding && ['interrupted','cancelled'].includes(source?.status)
+    && ended(next) && next.status!=='completed')return 'late-interrupt';
   if (ended(source) && source.status!=='completed') return 'committed';
   if (ended(next) && next.status!=='completed' && live(source)) return 'rolled-back';
   if (source?.status==='completed' && ended(next)) return 'rolled-back';
@@ -121,13 +147,21 @@ export async function resolveQueueOverlap(record,{readTurn=read,stopTurn=stopQue
     const current=await readTurn(record.source).catch(()=>null);
     if (ended(current)&&current.status!=='completed') return 'committed';
     if (!current) return null;
-    if (!record.stoppingSuccessor) { record.stoppingSuccessor=true; onStopSuccessor(); }
-    return ended(await stopTurn(record.successor)) ? 'rolled-back' : null;
+    if (!record.stoppingSuccessor) {
+      record.stoppingSuccessor=true;
+      if(record.sourceInterruptOutstanding){record.rollbackAt=Date.now();record.rollbackCompletedItems=completedQueueItems(current);}
+      onStopSuccessor();
+    }
+    if(!ended(await stopTurn(record.successor)))return null;
+    const after=await readTurn(record.source).catch(()=>null);
+    return record.sourceInterruptOutstanding && ['interrupted','cancelled'].includes(after?.status) ? 'late-interrupt' : 'rolled-back';
   };
   if (source?.status==='completed' && live(next)) return stopSuccessor();
   if (!live(source) || (!live(next) && next?.status!=='completed')) return null;
   if (record.stoppingSuccessor || working(source) && live(next) && !successorHasCommittedWork(record.successor,next)) return stopSuccessor();
-  const stopped=await stopTurn(record.source);
+  armQueueSourceInterrupt(record);
+  onInterruptSource();
+  const stopped=await stopTurn(record.source,{interruptRequest:record.sourceInterrupt});
   if (ended(stopped)) return stopped.status==='completed' ? stopSuccessor() : 'committed';
   // A queued source gets repeated interrupts with backoff. If it is now
   // working and refused the interrupt, stop the newer live turn instead.
@@ -151,11 +185,32 @@ export async function reconcileQueueCutover(record, controls={}) {
   const [source,next] = await Promise.all([readTurn(record.source),readTurn(record.successor)]);
   if (ended(source) && source.status!=='completed') return 'committed';
   if (ended(next) && next.status!=='completed' && live(source)) return 'rolled-back';
+  if (record.status==='accepted' && working(source) && working(next)) {
+    record.overlapResolved=true;
+    return resolveQueueOverlap(record,controls);
+  }
   if ((working(source) || source?.status==='completed') && idle(next))
     return await stopTurn(record.successor) ? 'rolled-back' : null;
   if (idle(source) && (live(next) || next?.status==='completed'))
     return await stopTurn(record.source) ? 'committed' : null;
   return null;
+}
+
+export function reportQueueLateInterrupt(record, reason) {
+  appendWorkerAlert({...record.source,owner:record.owner,name:record.name,project:record.project,
+    runId:record.sourceWorker?.runId??record.id,event:'message',kind:'queue-late-interrupt',severity:'risk',wake:true,
+    text:maskLogText(`Queue rollback recovery: source ${label(record.source)}, successor ${label(record.successor)}. ${reason}\nWork: ${record.cwd??'the task worktree'}. Recheck the saved route before a manual relaunch:\n${record.relaunchCommand??'See the recorded reroute.json recovery command.'}`).text},
+    `queue-late-interrupt:${record.id}:${record.recoveryStatus??'detected'}`);
+}
+
+async function settleRecoveredChoice(record,status,failure) {
+  if(!record.noticeId)return;
+  const {readQueueDecision}=await import('./worker-queue.mjs');
+  const {settleQueueChoice}=await import('./queue-decision.mjs');
+  const notice=readQueueDecision(record.source);
+  if(notice?.noticeId===record.noticeId&&notice.status==='choosing'&&notice.choicePid===record.pid)
+    settleQueueChoice(record.source,status,Date.now(),null,failure,
+      {choiceId:notice.choice?.id,successorThread:status==='selected'?record.successor.thread:undefined});
 }
 
 const recoveryCommand = (record,target) => {
@@ -168,7 +223,7 @@ const recoveryCommand = (record,target) => {
     if(typeof defaults[key]==='string')args.push('--'+key,defaults[key]);
   return args.map(shellQuote).join(' ');
 };
-async function publishRecoveredTurn(record,role) {
+export async function publishRecoveredTurn(record,role) {
   const target=record[role],turn=await read(target);
   if(!turn)return null;
   let current;try{current=workerContext(target.account,target.thread,true);}catch{}
@@ -209,7 +264,8 @@ export async function reconcileQueueCutovers(owner) {
   for (const name of names) {
     const id=name.match(/^([a-f0-9-]{36})\.json$/)?.[1];
     if (!id) continue;
-    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed'].includes(record.status)
+    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed','rolled-back-following'].includes(record.status)
+        || record.status==='late-interrupt-recovering'&&(!record.recoveredBy||!readQueueCutover(owner,record.recoveredBy))
         || ['committed','rolled-back'].includes(record.status)&&!['completed','failed','interrupted','cancelled'].includes(record.delivery?.[record.status==='committed'?'successor':'source']))
       && !(record.controller?sameProcessIdentity(record.controller):processAlive(record.pid));
     if (!actionable(readQueueCutover(owner,id))) continue;
@@ -219,6 +275,37 @@ export async function reconcileQueueCutovers(owner) {
       const record=readQueueCutover(owner,id);
       if (!actionable(record)) continue;
       if(record.status==='interrupting'&&Date.now()-(record.interruptingAt??0)<7000) continue;
+      if(['rolled-back-following','late-interrupt-recovering'].includes(record.status)) {
+        const source=await read(record.source),next=await read(record.successor);
+        const refusal=queueLateInterruptRefusal(record,source);
+        if(next?.status==='completed'&&ended(source)) {
+          record.status='committed';record.sourceInterruptOutstanding=false;writeQueueCutover(record);
+          const delivery=await publishRecoveredTurn(record,'successor');
+          if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,successor:delivery}});
+          await settleRecoveredChoice(record,'selected');
+        } else if (!refusal && ['interrupted','cancelled'].includes(source?.status) && ended(next)) {
+          record.status='late-interrupt-blocked';record.recoveryStatus='follower-lost';writeQueueCutover(record);
+          record.sourceInterruptOutstanding=false;writeQueueCutover(record);
+          reportQueueLateInterrupt(record,'Both turns ended while the recovery follower was absent. Interruption attribution cannot be confirmed after follower loss; no automatic replacement is dispatched. Use the exact relaunch command below.');
+          await settleRecoveredChoice(record,'blocked',{exitCode:7,reason:'both turns stopped after a late source interrupt; recovery follower is absent; see the recorded relaunch command'});
+        } else {
+          if(refusal) {
+            record.sourceInterruptOutstanding=false;record.recoveryStatus='ineligible';record.status='rolled-back';writeQueueCutover(record);
+            reportQueueLateInterrupt(record,`Automatic recovery disabled: ${refusal}. The recovery follower is absent; no replacement is dispatched. Collect the source result or use the relaunch command after confirming its state.`);
+          }
+          if(next?.status==='completed') {
+            const successorDelivery=await publishRecoveredTurn(record,'successor');
+            if(successorDelivery)record.delivery={...record.delivery,successor:successorDelivery};
+          }
+          const delivery=await publishRecoveredTurn(record,'source');
+          if(ended(source)){
+            record.status='rolled-back';record.sourceInterruptOutstanding=false;
+            await settleRecoveredChoice(record,'ended',{reason:`source ${source.status} after rollback; its result was recovered`});
+          }
+          if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,source:delivery}});
+        }
+        continue;
+      }
       if(record.status==='starting') {
         const target=record.starting;
         const turns=await readQueueCutoverTurns(target).catch(()=>null);
@@ -233,22 +320,23 @@ export async function reconcileQueueCutovers(owner) {
       }
       const overlap=record.status==='source-unconfirmed'||record.status==='interrupting';
       const status=['committed','rolled-back'].includes(record.status)?record.status
-        : await reconcileQueueCutover(record,{onStopSuccessor:()=>writeQueueCutover(record)});
+        : await reconcileQueueCutover(record,{onStopSuccessor:()=>writeQueueCutover(record),onInterruptSource:()=>writeQueueCutover(record)});
+      if(status==='late-interrupt') {
+        record.status='late-interrupt-blocked';record.recoveryStatus='follower-lost';record.sourceInterruptOutstanding=false;writeQueueCutover(record);
+        reportQueueLateInterrupt(record,'Both recorded turns stopped during overlap settlement after follower loss. No automatic replacement is dispatched; use the exact relaunch command below.');
+        await settleRecoveredChoice(record,'blocked',{exitCode:7,reason:'both turns stopped during overlap; recovery follower is absent; see the recorded relaunch command'});
+        continue;
+      }
       if (status) {
-        const updated={...record,status,reconciledAt:Date.now()};
+        const updated={...record,status:status==='rolled-back'&&record.sourceInterruptOutstanding?'rolled-back-following':status,reconciledAt:Date.now()};
         writeQueueCutover(updated);
-        if(overlap)reportQueueOverlap(updated,status);
+        if(overlap||record.overlapResolved)reportQueueOverlap(updated,status);
         const role=status==='committed'?'successor':'source';
         const delivery=await publishRecoveredTurn(updated,role);
         if(delivery)writeQueueCutover({...updated,delivery:{...record.delivery,[role]:delivery}});
-        if(record.noticeId) {
-          const {readQueueDecision}=await import('./worker-queue.mjs');
-          const {settleQueueChoice}=await import('./queue-decision.mjs');
-          const notice=readQueueDecision(record.source);
-          if(notice?.noticeId===record.noticeId&&notice.status==='choosing'&&notice.choicePid===record.pid)
-            settleQueueChoice(record.source,status==='committed'?'selected':'waiting',Date.now(),null,
-              status==='rolled-back'?{reason:'successor stopped; original retained after follower loss'}:null,
-              {choiceId:notice.choice?.id,successorThread:status==='committed'?record.successor.thread:undefined});
+        if(record.noticeId && updated.status!=='rolled-back-following') {
+          await settleRecoveredChoice(updated,status==='committed'?'selected':'waiting',
+            status==='rolled-back'?{reason:'successor stopped; original retained after follower loss'}:null);
         }
       } else alertQueueCutover(record,'cannot prove which turn can safely be interrupted');
     } catch {

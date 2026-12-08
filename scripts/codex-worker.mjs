@@ -88,12 +88,14 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
 import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
 import { writeJson, replaceRegularFile, withLock } from './lib/shared-file.mjs';
+import { acquireQueueDispatch } from './lib/queue-dispatch.mjs';
+import { completedQueueItems } from './lib/queue-cutover.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation } from './lib/worker-launch.mjs';
@@ -174,7 +176,9 @@ if (argv[0] === 'queue-choice') {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
-      option, successorThread:result.successorThread, reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
+      option, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
+      resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
+      reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
     process.exitCode = exitCode;
   };
   try {
@@ -902,6 +906,7 @@ const workerConfig = (config, env) => ({
 });
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {
+  if(method==='turn/start'&&['start','turn'].includes(cmd))ensureTaskDispatch();
   if (!resSandboxConfig) return call(method, params);
   let response;
   try { response = await call(method, params); }
@@ -1432,6 +1437,19 @@ const pending = new Map();
 const handlers = [];
 const browserStartup = mcpStartupMonitor();
 const cleanups = new Set();
+let taskDispatch;
+const ensureTaskDispatch = () => {
+  if(taskDispatch)return;
+  let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
+    ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
+  taskDispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(ROUTE_ARGS??[],'project'),
+    taskDir:opts['task-dir']??routeFlag(ROUTE_ARGS??[],'task-dir'),cwd:opts.cwd,name:opts.name,
+    role:opts.role,category:ROUTE_ARGS?.[0]},{inherited});
+  if(!taskDispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
+  opts.queueDispatchReceipt=taskDispatch.receipt;
+  process.env.WORKER_TASK_DISPATCH=JSON.stringify(taskDispatch.receipt);
+  cleanups.add(()=>taskDispatch.release());
+};
 let exitCode = null;
 let activeTurn = null, attemptThreadId = null, workStarted = false, hopProgressRecorded = false, preserveQueueNotice = false;
 let streamCompletion = null;
@@ -1671,6 +1689,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
     return;
   }
   const timer = setTimeout(() => finish(signalExit(signal)), 3000);
+  recordTurnInterruptRequest(account??'main',activeTurn.threadId,activeTurn.turnId,{kind:'follower-stop',at:Date.now(),signal});
   call('turn/interrupt', activeTurn).catch(() => {}).finally(() => { clearTimeout(timer); finish(signalExit(signal)); });
 });
 // Nobody is at the hub to answer a worker, so every server→client request gets a valid refusal. Approvals don't
@@ -2237,7 +2256,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   if (previousQueue?.turnId === turnId && queueWaiting(previousQueue)) queuePosition=previousQueue.position;
   let lastActivityAt=previousQueue?.turnId===turnId ? previousQueue.lastActivityAt ?? 0 : 0;
   let lastAdvanceAt=previousQueue?.turnId===turnId ? previousQueue.lastAdvanceAt ?? observedQueueSince : null;
-  let itemRevision=0, noticeCheck=false, noteFileVersion, noteAt=0;
+  let itemRevision=0, queueCompletedWorkRevision=0, noticeCheck=false, noteFileVersion, noteAt=0;
   let patienceSamples = [];
   let handingOff = false, reporting = false;
   let deferredCompletion = null;
@@ -2268,7 +2287,8 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   const overlapOptions = {
     readQueueCutoverTurn:target=>target.account===(account??'main')&&target.thread===threadId&&target.turn===turnId
       ? Promise.resolve(deferredCompletion?.turn).then(turn=>turn??readSourceTurn()) : readQueueCutoverTurn(target),
-    stopQueueCutoverTurn:target=>stopQueueCutoverTurn(target,{readTurn:overlapOptions.readQueueCutoverTurn,
+    queueCompletedWorkRevision:()=>queueCompletedWorkRevision,
+    stopQueueCutoverTurn:(target,controls={})=>stopQueueCutoverTurn(target,{...controls,readTurn:overlapOptions.readQueueCutoverTurn,
       ...(target.account===(account??'main')&&target.thread===threadId&&target.turn===turnId
         ? {interrupt:()=>queueControl(call('turn/interrupt',{threadId,turnId}))}: {})}),
   };
@@ -2393,7 +2413,15 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
           waitedMin:(now-state.since)/60000,predictedStartMin:sourceQueue.drainPerMin>0&&sourceQueue.position>0?sourceQueue.position/sourceQueue.drainPerMin:null,
           threadId,turnId,workStarted:midTurn,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
-        opts:{...opts,...overlapOptions,owner:ownerRow.owner,queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
+        opts:{...opts,...overlapOptions,owner:ownerRow.owner,
+          revalidateQueueRoute:()=>{
+            const current=queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,sourceQueue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
+            if(!queueOptionDispatchable(current))throw Object.assign(Error('saved replacement plan is no longer dispatchable'),{exitCode:8});
+            return current;
+          },
+          onQueueCompletedSuccessor:()=>{cutoverResult='completed-successor-retained';cancellationConfirmed=true;terminalTurn=null;},
+          onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;terminalTurn=null;},
+          queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
           selectRoute:()=>route,midTurn,commitSource:interrupt,onCutoverCreated:id=>linkQueueChoiceCutover(ownerRow,state.choice.id,id),onApplied:successorThread=>{
             settleQueueChoice(ownerRow,'selected',Date.now(),option,null,{choiceId:state.choice.id,successorThread});
             if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
@@ -2410,7 +2438,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     } catch(e) {
       if (cancelSent && !cancellationConfirmed) recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,
         firstWorkAt:firstWorkObservedAt,waitMinutes:(Date.now()-state.since)/60000,cancellationResult:terminalTurn?.status ?? 'unconfirmed'});
-      terminalTurn ??= deferredCompletion?.turn;
+      terminalTurn ??= e.sourceTurn ?? deferredCompletion?.turn;
       if(terminalTurn&&!reporting) {
         handingOff=false;reporting=true;queueSince=observedQueueSince=null;
         settleQueueChoice(ownerRow,'ended',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
@@ -2568,7 +2596,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const code=await rerouteWorker({args:ROUTE_ARGS,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
           from:{vendor:'codex',account:account??'main',model:opts.model,effort:opts.effort,threadId,turnId,position:pos,
             waitedMin,predictedStartMin:predicted,workStarted:false,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
-          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueCommitSource:interrupt,onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},
+          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueCommitSource:interrupt,
+            onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;},
+            onQueueCompletedSuccessor:()=>{cutoverResult='completed-successor-retained';cancellationConfirmed=true;},
+            onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},
           onHandoff:async(result)=>{
             if(result==='confirmed-after-reconciliation')cancellationConfirmed=true;
             outcomeSkip=true;tracker?.result('re-routed',{reason:'queue-too-slow',mayRun:!cancellationConfirmed});
@@ -2584,6 +2615,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:legacyFailures===0,text:`Queue handoff needs attention (exit ${code}); source ${account}/${threadId}/${turnId} is still running and its follower keeps observing it.`},`legacy-gate:${account}:${threadId}:${turnId}`);
         }
       } catch (e) {
+        if(e.sourceTurn)deferredCompletion??={turn:e.sourceTurn};
         if(cancellationSent&&!cancellationConfirmed) {
           recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
           console.error(`queue-cancel-unconfirmed: ${e.message}; check the original turn`);
@@ -2599,7 +2631,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       }
       handingOff=false;exitCode=null;legacyFailures++;legacyRetryAt=Math.max(legacyRetryAt,Date.now()+queueRetryDelayMs(legacyFailures));
       try{recordQueueHandoffRetry(account,threadId,turnId,legacyFailures,Number.isFinite(legacyRetryAt)?legacyRetryAt:null);}catch(error){console.error(`queue retry state: ${error.message}`);}
-      if(legacyFailures===1)appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,text:`Failed queue handoff; source ${account}/${threadId}/${turnId} is still running and remains followed. Retry uses 2/4/8/16/30-minute backoff.`},`legacy-failure:${account}:${threadId}:${turnId}`);
+      if(legacyFailures===1) {
+        const retained=deferredCompletion?.turn??await readSourceTurn().catch(()=>null);
+        const state=retained?.status??'unconfirmed';
+        appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,
+          text:`Failed queue handoff; source ${account}/${threadId}/${turnId} state: ${state}. ${state==='inProgress'?'Its follower keeps observing it; retry uses 2/4/8/16/30-minute backoff.':state==='unconfirmed'?'The follower is observing it; terminal state is unconfirmed.':'The follower will deliver its terminal result.'}`},`legacy-failure:${account}:${threadId}:${turnId}`);
+      }
       if(deferredCompletion?.turn && !reporting) {
         reporting=streamCompletion.reporting=true;
         await report(threadId,deferredCompletion.turn,final,usage,{evidence:evidence.snapshot(),live:true,completedEvent:true});
@@ -2692,6 +2729,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (p.threadId !== undefined && p.threadId !== threadId) return;
     if (p.turnId !== undefined && p.turnId !== turnId) return;
     evidence.observe(m);
+    if(m.method==='item/completed'&&completedQueueItems({items:[{...p.item,status:'completed'}]}).length)queueCompletedWorkRevision++;
     if (m.method === 'item/started' && p.item?.type === 'agentMessage') streamCompletion.partial = { id: p.item.id, text: '' };
     if (m.method === 'item/agentMessage/delta') {
       if (streamCompletion.partial?.id !== p.itemId) streamCompletion.partial = { id: p.itemId, text: '' };
@@ -2787,6 +2825,7 @@ try {
     tracker?.set({ rulesVersion });
     checkNewThreadAdmission();
     checkModelAccessAdmission(opts.model);
+    ensureTaskDispatch();
     const th = await callWithWorkerSandbox('thread/start', {
       cwd: path.resolve(opts.cwd), model: opts.model, sandbox: resSandboxConfig ? undefined : opts.sandbox, approvalPolicy: APPROVAL_POLICY,
       developerInstructions: [browserHowTo, projectWorkerInstructions(digest), reviewHowTo].filter(Boolean).join('\n'),
@@ -2827,6 +2866,7 @@ try {
     follow(threadId, ts.turn?.id ?? ts.turnId, [], submittedAt);
   } else if (cmd === 'turn') {
     if (!opts.thread || !text) die('turn needs --thread and a prompt');
+    ensureTaskDispatch();
     if (PROF?.kind === 'trae') checkModelAccessAdmission(opts.model ?? threadModel(PROF.home, opts.thread));
     const talkback = talkbackContext(opts.thread);
     const config = workerConfig(TRAE_MCP_CONFIG, talkback.config.shell_environment_policy.set);
