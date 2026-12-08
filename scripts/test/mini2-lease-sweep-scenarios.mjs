@@ -6,7 +6,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sweepMini2Leases } from '../lib/mini2-lease-sweep.mjs';
 import { suiteParallelism } from '../lib/suite-placement.mjs';
-import { reconcileRun } from '../mini2-run.mjs';
+import { reconcileRun, cancelAndCollect } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-lease-sweep-'));
@@ -69,6 +69,18 @@ try {
   fs.writeFileSync(path.join(out,'reconciled.json'),JSON.stringify({runId:randomUUID(),clean:true}));
   await assert.rejects(reconcileRun(out,'fixture',{candidate,runRemote:missing,runControl}),/cleanup evidence missing/);
   assert.equal(control.length,2,'foreign receipt cannot release a missing run');
+  const cancellation=[]; let reads=0;
+  const cancelled=await cancelAndCollect(async(op,data)=>{
+    cancellation.push(op); assert.equal(data.runId,runId);
+    if(op==='request_cancel'){assert.equal(data.slot,candidate.slot);return JSON.stringify({runId,requested:true});}
+    assert.equal(op,'collect'); assert.deepEqual(data.artifacts,[]);
+    if(reads++===0)throw Error('terminal is still settling');
+    return JSON.stringify({receipt:{runId,exit:143,cleanupReady:true},artifacts:[]});
+  },runId,candidate.slot,{timeoutMs:1000,pollMs:1});
+  assert.equal(cancelled.receipt.exit,143); assert.deepEqual(cancellation,['request_cancel','collect','collect']);
+  await assert.rejects(cancelAndCollect(async()=>JSON.stringify({runId:randomUUID(),requested:true}),runId,candidate.slot),/cancel identity mismatch/);
+  await assert.rejects(cancelAndCollect(async op=>op==='request_cancel'?JSON.stringify({runId,requested:true}):Promise.reject(Error('no terminal')),
+    runId,candidate.slot,{timeoutMs:0,pollMs:1}),/cancel terminal evidence unavailable/);
   console.log('PASS Mini2 sweep retries, project owner routing, daily deduplication, delivery retry, and admitted suite parallelism');
 } finally {
   for(const [name,value] of Object.entries(saved)) {if(value===undefined) delete process.env[name]; else process.env[name]=value;}

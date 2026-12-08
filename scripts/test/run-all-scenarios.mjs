@@ -18,7 +18,7 @@ const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
 const calls = path.join(tmp, 'calls');
 const mini2Calls = path.join(tmp, 'mini2-calls.jsonl');
 const devboxCalls = path.join(tmp, 'devbox-calls.jsonl');
-fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane) printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
+fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  status) if [ -n "$FAKE_MINI2_STATUS" ]; then printf '%s\\n' "$FAKE_MINI2_STATUS"; else printf '{"held":0,"pending":0,"queued":0,"reason":"open"}\\n'; fi ;;\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane) printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
 fs.writeFileSync(fakeDevbox, `
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -90,7 +90,8 @@ fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs:
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
-const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: { ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', ...env }, encoding: 'utf8', timeout: 30000 });
+const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: { ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', ...env }, encoding: 'utf8', timeout: 30000 });
+const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && line !== 'status mini2');
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
@@ -204,7 +205,7 @@ assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios.mjs/);
 assert.match(result.stdout, /Full suite: 5\/5 passed; attempted=5/);
 assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=|suite slot:/);
-assert.equal(fs.readFileSync(calls, 'utf8'), '', 'successful remote batches never reserve main capacity');
+assert.deepEqual(mainClaims(), [], 'successful remote batches only probe Mini2 and never reserve main capacity');
 assert.deepEqual(JSON.parse(fs.readFileSync(placementsReport, 'utf8')).results.map(row => row.place), ['devbox', 'devbox', 'devbox', 'devbox', 'mini2']);
 const nativeCalls = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').map(JSON.parse);
 assert.equal(nativeCalls.length, 1);
@@ -274,7 +275,7 @@ result = run(['--on', 'devbox', '--files', remoteFailure, '--list-failing'], {
 });
 assert.equal(result.status, 1, result.stderr);
 assert.equal((result.stdout.match(/^FAIL \[devbox\]/gm) ?? []).length, formerLocal.length);
-assert.equal(fs.readFileSync(calls, 'utf8'), '', 'broad remote failures never retry on the main mini');
+assert.deepEqual(mainClaims(), [], 'broad remote failures never retry on the main mini');
 console.log('PASS changed-suite selection and strict remote bulk execution');
 
 for (const failing of [false, true]) {
@@ -286,9 +287,33 @@ for (const failing of [false, true]) {
   const [row] = JSON.parse(fs.readFileSync(report)).results;
   assert.equal(row.file, 'queue-decision-scenarios.mjs');
   assert.equal(row.pass, !failing, 'a failing batch fails the original suite');
-  assert.equal(row.durationSec, 4);
-  assert.deepEqual(row.parts.map(part => part.file), [1, 2, 3, 4].map(index => `queue-decision-scenarios.mjs:part-${index}`));
+  assert.equal(row.durationSec, 5);
+  assert.deepEqual(row.parts.map(part => part.file), ['queue-decision-scenarios.mjs:contracts', ...[1, 2, 3, 4].map(index => `queue-decision-scenarios.mjs:part-${index}`)]);
 }
+for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:1,queued:0,reason:'open'},
+  {held:0,pending:0,queued:1,reason:'open'}, {held:0,pending:0,queued:0,reason:'load5'}]) {
+  const before = fs.readFileSync(mini2Calls, 'utf8');
+  const report = path.join(tmp, `busy-${state.held}-${state.pending}-${state.queued}-${state.reason}.json`);
+  result = run(['--on','devbox','--files','mini2-scenarios.mjs','--no-local-retry','--report',report], {FAKE_MINI2_STATUS:JSON.stringify(state)});
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /PASS with NOT RUN: mini2-scenarios.mjs/);
+  assert.equal(fs.readFileSync(mini2Calls, 'utf8'), before, 'busy native admission never starts a runner or creates a reservation');
+  const [row] = JSON.parse(fs.readFileSync(report)).results;
+  assert.equal(row.status,'NOT RUN'); assert.equal(row.reason,'resource-busy'); assert.equal(row.pass,false);
+}
+const failFast = path.join(tmp, 'fail-fast.mjs'), firstFile = 'pipeline-invariants.mjs', laterFile = 'resource-scenarios.mjs';
+fs.writeFileSync(failFast, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync; cp.spawnSync=(exe,args,opts)=>{
+ if(args.at(-1)?.endsWith('/${firstFile}'))return{status:1,stdout:'first fixture failed',stderr:''};
+ if(args.at(-1)?.endsWith('/${laterFile}'))throw Error('later suite must not execute');
+ return original(exe,args,opts);
+};syncBuiltinESMExports();`);
+const failFastReport=path.join(tmp,'fail-fast.json');
+result=run(['--on','local','--files',`${firstFile},${laterFile}`,'--stop-on-failure','--report',failFastReport],{},[failFast]);
+assert.equal(result.status,1,result.stderr);
+const stopped=JSON.parse(fs.readFileSync(failFastReport)).results;
+assert.equal(stopped[0].pass,false); assert.equal(stopped[1].status,'NOT RUN'); assert.equal(stopped[1].reason,'prior-failure');
+assert.match(result.stdout,/FAIL with NOT RUN:/);
 console.log('PASS all queue batches are required for a complete suite receipt');
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');

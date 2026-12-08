@@ -557,6 +557,16 @@ def nested_sandbox_failed(file):
     return False
 
 
+def request_cancel(data):
+    run=location(data["runId"],create=False)
+    intent=run_file(run,"intent.json")
+    if intent.get("runId") != data["runId"] or intent.get("slot") != data["slot"]:
+        raise RuntimeError("remote run identity mismatch")
+    marker=os.open(run/"yield-requested",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    os.close(marker)
+    print(json.dumps(dict(runId=data["runId"],requested=True)))
+
+
 def execute_owned(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
@@ -623,6 +633,7 @@ def execute_owned(data):
         samples = [sample]
         last_sample = 0
         while child.poll() is None:
+            if (run/"yield-requested").exists(): cancelled=True
             try:
                 current = processes(tolerant=True)
                 for row in current.values():
@@ -1099,6 +1110,6 @@ if __name__ == "__main__":
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup"):
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

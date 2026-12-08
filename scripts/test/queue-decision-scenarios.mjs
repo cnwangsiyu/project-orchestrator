@@ -10,7 +10,8 @@ const now=Date.now(),min=60000,owner='c2987dae-1fac-5a84-a312-a29117f1b8c7',SOL=
 const handoffOnly=process.argv.includes('--handoff-only');
 const batchAt=process.argv.indexOf('--fixture-batch'),batch=batchAt<0?null:process.argv[batchAt+1]?.match(/^([1-4])\/4$/);
 if(batchAt>=0&&!batch)throw Error('--fixture-batch requires 1/4..4/4');
-const batchNumber=batch?Number(batch[1]):1,contracts=!handoffOnly&&batchNumber===1;
+const contractsOnly=process.argv.includes('--contracts-only');
+const batchNumber=batch?Number(batch[1]):1,contracts=!handoffOnly&&!batch;
 const policy=JSON.parse(fs.readFileSync(path.join(root,'references/personal-fallback.json')));
 const bin=path.join(tmp,'bin');fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin,'claude'),`#!${process.execPath}
@@ -639,6 +640,7 @@ try {
     ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
     ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
+    if(contractsOnly)continue;
     if(batch&&episodeIndex++%4!==batchNumber-1)continue;
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
     if (handoffOnly && !/^(work-then-interrupt|overlap-|late-interrupt)/.test(label) && !['dispatch-rejected','accepted-dispatch-rejected','thread-dispatch-rejected','work-during-readback','ready-notice-wait','cancel-delayed','cancel-late-work','cancel-failed','cancel-unverified-rollback','cancel-unconfirmed','deadline-first-auto','ttadk'].includes(label)) continue;
@@ -691,7 +693,10 @@ try {
     const expectInterrupt=label!=='work-during-readback'&&!isolationRejected&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
     // Collecting a completed first turn adds a separate historical follower
     // and its bounded result/redaction checks after the source settles.
-    const followerTimeoutMs=completedFirst?45000:20000;
+    // The 30-second virtual late-interrupt recovery exhausted 20 seconds in
+    // two isolated Linux runs. Keep its real delays and the existing 45-second
+    // bound already used by completed-successor recovery.
+    const followerTimeoutMs=completedFirst||label==='late-interrupt-30000'?45000:20000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,

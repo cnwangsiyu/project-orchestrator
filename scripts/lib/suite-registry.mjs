@@ -23,9 +23,12 @@ export function suiteRegistry(root, resTimeouts = {}) {
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
       // The 300-second Linux sweep reached the final policy matrix before
       // timing out. This fixture performs hundreds of serial CLI/approval probes.
-      ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
+      // of measured overhead margin without changing any route assertion.
+      ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
     }));
   const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
+  if (queue) suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });
   for (let batch = 1; queue && batch <= 4; batch++) suites.push({ ...queue,
     name: `${queue.name}:part-${batch}`, args: [...queue.args, '--fixture-batch', `${batch}/4`], targeted: true });
   suites.push(python('cleanup-python', 'scripts/resource-cleanup', 'scripts/resource-cleanup', 'test*.py'));

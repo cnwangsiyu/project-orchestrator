@@ -63,8 +63,8 @@ const resParts = {
   'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
   'res-scenarios.mjs:rest': { RES_TEST_EXCLUDE_SUITES: 'build.mjs' },
 };
-const queueParts = Object.fromEntries(Array.from({ length: 4 }, (_, index) =>
-  [`${queueName}:part-${index + 1}`, `${index + 1}/4`]));
+const queueParts = { [`${queueName}:contracts`]: null, ...Object.fromEntries(Array.from({ length: 4 }, (_, index) =>
+  [`${queueName}:part-${index + 1}`, `${index + 1}/4`])) };
 if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
   const resSuite = suites.find(suite => suite.name === resName);
   for (const [name, overrides] of Object.entries(resParts)) {
@@ -73,7 +73,7 @@ if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
   const queueSuite = suites.find(suite => suite.name === queueName);
   for (const [name, batch] of Object.entries(queueParts)) {
     if (selected?.includes(name) && !suites.some(suite => suite.name === name))
-      suites.push({ ...queueSuite, name, args: [...queueSuite.args, '--fixture-batch', batch] });
+      suites.push({ ...queueSuite, name, args: [...queueSuite.args, ...(batch ? ['--fixture-batch', batch] : ['--contracts-only'])] });
   }
 }
 const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.json'), 'utf8'));
@@ -119,6 +119,10 @@ if (changed && suites.length && chosenOn === 'devbox' && git('status', '--porcel
 const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
 const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL', localLog = true) => {
+  if (result.status === 'NOT RUN') {
+    console.log(`NOT RUN [${place}] ${result.file}: reason=${result.reason}`);
+    return;
+  }
   console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
   if (!result.pass && !listFailing && localLog && result.log) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
 };
@@ -130,6 +134,7 @@ const execute = (exe, argv, options) => new Promise(resolve => {
 });
 
 function devboxLayout(count) {
+  if (stopOnFailure) return { shards: 1, parallel: 1 };
   if (!selected && !requestedShards && !requestedParallel) return devboxSuitePlan(count, cores => openSuiteHosts(res, cores));
   const workers = requestedParallel ?? (selected ? 1 : 6);
   const shards = Math.min(requestedShards ?? 1, count);
@@ -140,6 +145,7 @@ const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const remoteCommand = (place, names, parallel) => {
   const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--no-local-retry', '--files', names.join(',')];
   if (listFailing) remoteArgs.push('--list-failing');
+  if (stopOnFailure) remoteArgs.push('--stop-on-failure');
   if (parallel > 1) remoteArgs.push('--parallel', String(parallel));
   return `SUITE_REMOTE_CHILD=1 SUITE_LOCATION=${place} SUITE_RESULT_STDOUT=1 SUITE_NO_CLAIM_REASON=${quote(place + ' lease owns remote resources')} ${['node', ...remoteArgs].map(quote).join(' ')}`;
 };
@@ -159,12 +165,36 @@ function readRemoteBatch(place, names, output, status) {
       rows.some(result => typeof result?.pass !== 'boolean' || !Number.isFinite(result.durationSec) || result.durationSec < 0 ||
         (result.exit !== null && !Number.isInteger(result.exit)) || (result.error !== null && !/^[A-Z_]+$/.test(result.error)) || !expected.delete(result.file)) ||
       expected.size) throw Error(`${place} suite returned duplicate, invalid or incomplete results`);
-  if (status !== 0 && rows.every(result => result.pass)) throw Error(`${place} suite transport failed after passing results (exit ${status})`);
+  if (rows.some(row => row.status === 'NOT RUN' && (row.pass || row.exit !== null || row.error !== null || row.durationSec !== 0 || row.reason !== 'prior-failure')))
+    throw Error(`${place} suite returned invalid NOT RUN results`);
+  if (status !== 0 && rows.every(result => result.pass || result.status === 'NOT RUN')) throw Error(`${place} suite transport failed after passing results (exit ${status})`);
   return rows.map(result => ({ ...result, place }));
 }
 
 async function runRemote(place, remoteSuites) {
   const names = remoteSuites.map(suite => suite.name);
+  if (place === 'mini2') {
+    const admissionTimeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 5000);
+    if (!Number.isFinite(admissionTimeout) || admissionTimeout < 0 || admissionTimeout > 15000) throw Error('invalid Mini2 admission timeout');
+    const until = Date.now() + admissionTimeout;
+    let admissible = false;
+    do {
+      const probe = await execute(res, ['status', 'mini2'], { cwd: root, timeout: 1000, maxBuffer: 1024 * 1024 });
+      let state;
+      try { state = JSON.parse(probe.stdout); } catch {
+        state = Object.fromEntries(['held', 'pending', 'queued', 'reason'].map(name => [name,
+          probe.stdout?.match(new RegExp(`(?:^|\\s)${name}=([^\\s]+)`))?.[1]]));
+      }
+      admissible = probe.status === 0 && ['held', 'pending', 'queued'].every(name => String(state?.[name]) === '0') && state.reason === 'open';
+      if (admissible || Date.now() >= until) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (true);
+    if (!admissible) {
+      const finished = names.map(file => ({ file, place, pass: false, status: 'NOT RUN', reason: 'resource-busy', exit: null, error: null, durationSec: 0, log: null }));
+      for (const row of finished) printResult(row, place);
+      return { finished, fallback: [] };
+    }
+  }
   let { shards, parallel } = place === 'devbox' ? devboxLayout(names.length) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
@@ -196,7 +226,7 @@ async function runRemote(place, remoteSuites) {
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', `suite-mini2-${process.pid}-${Date.now()}`,
         '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', out,
         '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', '2', '--disk-gib', '2',
-        '--timeout', '120', '--claim-timeout', String(Math.min(120, Number(claimTimeout))), '--watch-pid', String(process.pid), '--', command];
+        '--timeout', '120', '--claim-timeout', '0', '--idle-only', '--watch-pid', String(process.pid), '--', command];
     }
     run = await execute(process.execPath, transportArgs, { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20, killSignal: 'SIGTERM' });
   } catch (error) {
@@ -218,6 +248,10 @@ async function runRemote(place, remoteSuites) {
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
     const rows = readRemoteBatch(place, group, output, status);
     if (!rows) {
+      if (place === 'mini2' && (run.status === 75 || /NOT RUN reason=resource-busy/.test(run.stderr ?? ''))) {
+        for (const file of group) results.set(file, { file, place, pass: false, status: 'NOT RUN', reason: 'resource-busy', exit: null, error: null, durationSec: 0, log: null });
+        continue;
+      }
       if (strictRemote) {
         console.warn(`${place} suite run returned no receipt (${run.error?.message || `exit ${status}`}); no main-mini retry`);
         for (const file of group) results.set(file, { file, place, pass: false, exit: null, error: 'REMOTE_UNAVAILABLE', durationSec: 0, log: null });
@@ -237,7 +271,7 @@ async function runRemote(place, remoteSuites) {
   }
   for (const [name, partNames] of split) if (partNames.every(name => results.has(name))) {
     const parts = partNames.map(name => results.get(name));
-    const verdict = parts.find(part => !part.pass) ?? parts[0];
+    const verdict = parts.find(part => !part.pass && part.status !== 'NOT RUN') ?? parts.find(part => !part.pass) ?? parts[0];
     results.set(name, { ...verdict, file: name,
       durationSec: parts.reduce((sum, part) => sum + part.durationSec, 0), parts });
   }
@@ -251,7 +285,21 @@ async function runRemote(place, remoteSuites) {
 if (chosenOn === 'devbox' && suites.length) {
   remoteHead = git('rev-parse', '--verify', 'HEAD');
   const places = ['devbox', 'mini2'].map(place => [place, suites.filter(suite => suiteTarget(suite.name) === place)]);
-  const batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
+  let batches;
+  if (stopOnFailure) {
+    batches = [];
+    let definitiveFailure = false;
+    for (const [place, batch] of places.filter(([, batch]) => batch.length)) {
+      if (definitiveFailure) {
+        batches.push({ status: 'fulfilled', value: { finished: batch.map(suite => ({ file: suite.name, place,
+          pass: false, status: 'NOT RUN', reason: 'prior-failure', exit: null, error: null, durationSec: 0, log: null })), fallback: [] } });
+        continue;
+      }
+      const value = await runRemote(place, batch);
+      definitiveFailure = value.finished.some(row => !row.pass && row.status !== 'NOT RUN');
+      batches.push({ status: 'fulfilled', value });
+    }
+  } else batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
     .map(([place, batch]) => runRemote(place, batch)));
   suites = [];
   for (const batch of batches) {
@@ -348,12 +396,12 @@ const writeResults = () => {
   fs.writeFileSync(path.join(tmp, 'results.json'), JSON.stringify(results, null, 2) + '\n');
   if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, results }, null, 2) + '\n', { mode: 0o600 });
 };
-let failed = results.filter(result => !result.pass).length;
+let failed = results.filter(result => !result.pass && result.status !== 'NOT RUN').length;
 if (results.length) writeResults();
 const record = result => {
   result.place = location;
   results.push(result);
-  if (!result.pass) failed++;
+  if (!result.pass && result.status !== 'NOT RUN') failed++;
   writeResults();
   printResult(result, location);
 };
@@ -362,7 +410,7 @@ if (concurrent) {
   const queue = ordered([...byName.keys()]);
   let next = 0;
   const worker = async () => {
-    while (next < queue.length) record(await runSuite(byName.get(queue[next++])));
+    while (next < queue.length && !(failed && stopOnFailure)) record(await runSuite(byName.get(queue[next++])));
   };
   await Promise.all(Array.from({ length: Math.min(parallelism, queue.length) }, worker));
 } else {
@@ -371,9 +419,15 @@ if (concurrent) {
     record(await runSuite(suite));
   }
 }
+for (const suite of suites) if (!results.some(row => row.file === suite.name)) record({ file: suite.name,
+  pass: false, status: 'NOT RUN', reason: 'prior-failure', exit: null, error: null, durationSec: 0, log: null });
 // The strict transport redactor scans receipt lines, too. Hex avoids
 // accidental credential words that can appear in an opaque base64 payload.
 if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=0x${Buffer.from(JSON.stringify(results)).toString('hex')}`);
 const flaky = results.filter(result => result.status === 'FLAKY-SHARD').length;
-if (!process.env.SUITE_REMOTE_CHILD) console.log(`Full suite: ${results.length - failed}/${originalSuites.length} passed; attempted=${results.length}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
+const notRun = results.filter(row => row.status === 'NOT RUN');
+if (!process.env.SUITE_REMOTE_CHILD) {
+  console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
+  if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
+}
 process.exitCode = failed ? 1 : 0;

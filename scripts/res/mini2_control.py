@@ -487,6 +487,14 @@ def refresh_metrics(root):
     return None
 
 
+def exclusive_gate(root, *, require_empty=False):
+    leases=reservation_leases(root)
+    if any(lease.get("idleOnly") for lease in leases): return "exclusive-mini2-run"
+    if require_empty and (leases or pending_cleanup(root) or any((root/"mini2-pending").glob("*/pending.json"))):
+        return "mini2-not-idle"
+    return None
+
+
 def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
     if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
     if reason:=link_gate(root,cfg,now,qualification): return reason
@@ -566,11 +574,12 @@ def status(root, now=None):
                 takes += now-86400 <= at <= now
     except FileNotFoundError: pass
     reservations=pending_status(root,now)
+    queued=sum(1 for file in (root/"mini2-waiters").glob("*.json") if file.is_file())
     return dict(host=HOST, slot=SLOT, pool="mini2", enabled=cfg["enabled"],
                 maintenance=cfg["maintenance"] or link.get("maintenance", True),
                 link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, MONITOR_INTERVAL) else "UNKNOWN",
                 lastSuccess=link.get("lastSuccess") if iso_timestamp(link.get("lastSuccess")) is not None else None, reason="held" if reason == "open" and held and not dynamic else reason,
-                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), pendingReservations=reservations,
+                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), queued=queued, pendingReservations=reservations,
                 capacity=capacity(root,cfg,sample,dynamic), takes24h=takes, metricsAge=age(sample,now),
                 factsAge=age(facts,now), caps=facts.get("caps", []),
                 alert=link.get("alert", "UNCONFIGURED"))
@@ -646,6 +655,7 @@ def acquire(root, args):
     for value in (args.by, args.project, args.task, args.purpose):
         if any(c in value for c in "\t\r\n\0"): raise ValueError("invalid hold field")
     cost = weights(args)
+    idle_only=getattr(args,"idle_only",False)
     pid_start = process_start(args.pid)
     if pid_start is None: raise ValueError("holder is dead")
     if not math.isfinite(args.timeout) or args.timeout < 0: raise ValueError("invalid timeout")
@@ -685,6 +695,11 @@ def acquire(root, args):
                 row = registry_row(root)
                 dynamic = dynamic_row(row)
                 reap_dead(root)
+                if not idle_only:
+                    for hold in lease_holds(root):
+                        value=read(hold/"lease.json",{})
+                        if isinstance(value,dict) and value.get("idleOnly"):
+                            (hold/"yield-requested").touch(mode=0o600,exist_ok=True)
                 profile=args.profile or ("light" if set(required)<={"cmake-native"} else "heavy")
                 details=evidence({})
                 reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details)
@@ -709,6 +724,9 @@ def acquire(root, args):
                     if not smaller_bypass(cost,old_cost,old_reason,older["bypasses"],MAX_BYPASS):
                         reason = "fifo"; break
                     bypass.append((file,older))
+                exclusive=exclusive_gate(root,require_empty=idle_only)
+                if reason == "open" and (exclusive or idle_only and any(file != ticket for file in queue.glob("*.json"))):
+                    reason=exclusive or "mini2-not-idle"
                 resource = getattr(args,"resource",None) or SLOT
                 if resource != "mini2" and not LEASE_ID.fullmatch(resource): raise ValueError("unknown mini2 resource")
                 if resource not in (SLOT,"mini2") and not dynamic: raise ValueError("dynamic admission disabled")
@@ -729,6 +747,7 @@ def acquire(root, args):
                                     slot=resource,dynamic=dynamic,weights=cost,dispatch="unbound" if getattr(args,"resource",None)=="mini2" else "legacy",
                                     limits=dict(loadLimit=details["limits"][0],memoryFloorGiB=details["limits"][1],diskFloorGiB=cfg["minFreeGiB"]),
                                     generation=str(uuid.uuid4()), remote_host=HOST, remote_cleanup_required="1", purpose=args.purpose)
+                        if idle_only: values["idleOnly"]=True
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
                         atomic(hold/"lease.json", values)
                         (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
@@ -827,6 +846,7 @@ def main():
     parser.add_argument("--disable", action="store_true")
     parser.add_argument("--maintenance", choices=("on", "off"))
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--idle-only", action="store_true")
     args = parser.parse_args()
     root = root_dir()
     if args.action == "devbox-registry":

@@ -45,6 +45,7 @@ if (args.includes('--help')) { console.log('usage: run-all'); process.exit(0); }
 if (process.env.KIT_LAND || !args.includes('--no-local-retry') || args[args.indexOf('--on')+1] !== 'devbox' || !args.includes('--shards') || !args.includes('--parallel')) process.exit(4);
 const marker=base+'/gate-log', first=!fs.existsSync(marker);
 fs.appendFileSync(marker, 'gate\\n');
+fs.appendFileSync(base+'/gate-args', JSON.stringify(args)+'\\n');
 const behavior=fs.readFileSync(base+'/behavior','utf8');
 if (behavior==='fail') process.exit(2);
 if (behavior==='move' && first) execFileSync('git',['-C',base+'/advance','push','origin','HEAD:refs/heads/main']);
@@ -53,6 +54,10 @@ const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
 if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
 if (behavior==='baseline-dirty' && !candidate) fs.appendFileSync('task.txt','fixture dirty baseline\\n');
 const timedOut=behavior==='pre-existing-timeout';
+if (behavior==='not-run') {
+ fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:false,status:'NOT RUN',reason:'resource-busy',exit:null,error:null,place:'mini2'}))}));
+ process.exit(0);
+}
 const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate);
 fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:!failed,exit:timedOut?null:failed?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}))}));
 if (failed) process.exit(1);
@@ -96,6 +101,7 @@ try {
   assert.equal(done.error, undefined, done.lines);
   assert.match(done.lines, new RegExp(`RESOLVE OK ${normal.sha}`));
   assert.match(done.lines, /--shards 1 --parallel 1/);
+  assert.ok(JSON.parse(log(normal.dir,'gate-args').trim()).includes('--stop-on-failure'));
   assert.equal(normal.remoteHead(), normal.sha);
   assert.equal(log(path.join(normal.dir, 'bare.git'), 'kit-land-receipt'), 'marked\n');
   assert.equal(g(normal.live, 'rev-parse', 'HEAD'), normal.sha);
@@ -151,6 +157,21 @@ try {
   assert.match(quiet.lines, /GATE FAIL/);
   assert.doesNotMatch(quiet.lines, /BASELINE RUN/);
   assert.equal(log(quietFailure.dir, 'gate-log').match(/gate/g).length, 1);
+  const keepGoing=fixture('R-keep-going','pre-existing');
+  await keepGoing.invoke({'keep-going':true});
+  assert.ok(!JSON.parse(log(keepGoing.dir,'gate-args').trim().split('\n')[0]).includes('--stop-on-failure'));
+  for (const accepted of [undefined,'pipeline-invariants.mjs','mini2-scenarios.mjs']) {
+    const native=fixture(`R-not-run-${accepted??'none'}`,'not-run','scripts/test/mini2-scenarios.mjs');
+    const result=await native.invoke({suites:'mini2-scenarios.mjs','no-switch':true,...(accepted?{'accept-not-run':accepted}:{})});
+    assert.match(result.lines,/GATE PASS with NOT RUN: mini2-scenarios.mjs/);
+    if(accepted==='mini2-scenarios.mjs') {
+      assert.equal(result.error,undefined,result.lines);
+      assert.match(result.lines,/NOT_RUN ACCEPTED/); assert.equal(native.remoteHead(),native.sha);
+    } else {
+      assert.match(result.lines,/owner acceptance required: --accept-not-run mini2-scenarios.mjs/);
+      assert.equal(native.remoteHead(),native.previous); assert.equal(log(native.dir,'board-log'),'');
+    }
+  }
   for (const mode of ['separate', 'overlap']) {
     const moving = fixture(`R-${mode}`, 'move');
     const newBase = moving.move(mode);

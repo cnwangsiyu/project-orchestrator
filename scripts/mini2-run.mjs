@@ -129,6 +129,7 @@ export function args(argv) {
     const arg = argv[i];
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
+    if (arg === '--idle-only') { opts.idleOnly = true; continue; }
     if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
@@ -153,6 +154,7 @@ export function args(argv) {
   opts.diskGiB ??= opts.profile==='heavy' || opts.need.split(',').some(cap=>cap!=='cmake-native') ? 16 : 8;
   for (const field of ['timeout', 'diskGiB', ...['cores','memGib'].filter(name=>opts[name]!==undefined)]) if (!Number.isFinite(+opts[field]) || +opts[field] <= 0) throw Error('invalid ' + field);
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
+  if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (!Number.isFinite(+opts.claimTimeout) || +opts.claimTimeout<0 || +opts.claimTimeout>120) throw Error('invalid claim timeout');
   if (opts.repo) opts.repo = fs.realpathSync(opts.repo);
   if (opts.out) opts.out = path.resolve(opts.out);
@@ -191,8 +193,13 @@ export async function main(argv) {
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
   const state = { cancel: 0, children: new Set(), values: [] }, runId = maskScope.runId;
-  let lease, clean = false, prepared = false, watch;
-  const stop = () => { state.cancel = 143; for (const child of state.children) child('SIGTERM'); };
+  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch;
+  const requestCancel = () => cancelRequest ??= remote('request_cancel', { runId, slot: lease.slot }).catch(error => ({ error: error.message }));
+  const stop = () => {
+    state.cancel = 143;
+    if (executing && lease) void requestCancel();
+    else for (const child of state.children) child('SIGTERM');
+  };
   process.on('SIGTERM', stop); process.on('SIGINT', stop); process.on('SIGHUP', stop);
   if (opts.watchPid) {
     const pid = Number(opts.watchPid); if (!Number.isInteger(pid) || pid <= 1) throw Error('invalid watched PID');
@@ -200,7 +207,7 @@ export async function main(argv) {
   }
   const ctl = async input => {
     const result = await execute('python3', ['-B', control, ...input], { state, timeout: input[0]==='wait-pool' ? Math.max(30000,(+opts.claimTimeout*60+5)*1000) : 30000,
-      cancellable: !['return', 'retain-remote'].includes(input[0]) });
+      cancellable: !['return', 'retain-remote', 'wait-pool', 'bind'].includes(input[0]) });
     if (result.code) throw Error(result.stderr || 'mini2 controller failed');
     return result.stdout;
   };
@@ -263,9 +270,10 @@ export async function main(argv) {
       lease = held;
     } else lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
       '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
-      '--timeout',String(opts.claimTimeout),
+      '--timeout',String(opts.claimTimeout), ...(opts.idleOnly ? ['--idle-only'] : []),
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
+    if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
@@ -275,12 +283,17 @@ export async function main(argv) {
     const syncStart = performance.now();
     prepared = true; // Lost prepare replies must retain the hold too.
     await operation('prepare', data, { state });
+    if (opts.idleOnly) {
+      const marker = path.join(shared(), 'locks', `${lease.slot}.d`, 'yield-requested');
+      yieldWatch = setInterval(() => { if (fs.existsSync(marker)) stop(); }, 250);
+    }
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
     const terminal = await terminalAfterExecute(async () => {
+      executing = true; executionStarted = true;
       try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
-      finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
+      finally { executing = false; if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     }, operation, runId, evidence, () => state.cancel);
     evidence.receipt = terminal.receipt;
     if (!isDeepStrictEqual(terminal.receipt.buildSettings, opts.buildSettings)) {
@@ -315,8 +328,25 @@ export async function main(argv) {
     evidence.error = error.message;
     evidence.recoveryReason = error.recoveryReason;
     console.error('mini2-run: ' + error.message);
+    if (!lease && opts.idleOnly && /mini2 admission closed:/.test(error.message)) {
+      console.error('mini2-run: NOT RUN reason=resource-busy');
+      return 75;
+    }
     return 1;
   } finally {
+    if (lease && !clean && executionStarted) {
+      try {
+        if (cancelRequest) await cancelRequest;
+        const terminal = await cancelAndCollect((...args) => remote(...args), runId, lease.slot);
+        evidence.receipt = terminal.receipt;
+        if (terminal.receipt.cleanupReady !== true) throw Error('terminal cleanup is unverified');
+        const receipt = JSON.parse(await remote('finish', { runId, artifactsVerified: true }));
+        if (receipt.runId !== runId || receipt.clean !== true) throw Error('cancel cleanup mismatch');
+        write(path.join(opts.out, 'clean.json'), { ...receipt, generation: lease.generation });
+        await ctl(['return', lease.slot, '--by', opts.by, '--receipt', path.join(opts.out, 'clean.json')]);
+        clean = true;
+      } catch (error) { evidence.cancelCleanupError = error.message; }
+    }
     if (lease && !clean && !evidence.receipt) {
       try {
         const receipt = prepared ? JSON.parse(await remote('clean', { runId, artifactsVerified: false, neverLaunchedOnly:true })) : { runId, clean: true, neverDispatched: true };
@@ -331,9 +361,26 @@ export async function main(argv) {
       await ctl(['retain-remote', lease.slot, '--by', opts.by, '--note', evidence.recoveryReason || 'cleanup-unconfirmed']).catch(() => {});
     }
     evidence.clean = clean; write(path.join(opts.out, 'summary.json'), evidence);
-    clearInterval(watch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
+    clearInterval(watch); clearInterval(yieldWatch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
     fs.rmSync(temp, { recursive: true, force: true });
   }
+}
+
+export async function cancelAndCollect(operation, runId, slot, { timeoutMs = 120_000, pollMs = 250 } = {}) {
+  const requested = JSON.parse(await operation('request_cancel', { runId, slot }));
+  if (requested.runId !== runId || requested.requested !== true) throw Error('cancel identity mismatch');
+  const until = Date.now() + timeoutMs;
+  let last;
+  do {
+    try {
+      const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
+      if (terminal.receipt?.runId !== runId || !Number.isInteger(terminal.receipt.exit)) throw Error('terminal receipt mismatch');
+      return terminal;
+    } catch (error) { last = error; }
+    if (Date.now() >= until) break;
+    await new Promise(resolve => setTimeout(resolve, pollMs));
+  } while (true);
+  throw Error(`cancel terminal evidence unavailable: ${last?.message ?? 'no receipt'}`);
 }
 
 export async function terminalAfterExecute(launch, operation, runId, evidence, cancelled) {

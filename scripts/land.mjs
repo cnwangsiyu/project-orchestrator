@@ -17,6 +17,7 @@ import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.m
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
        [--explain-failures | --no-explain-failures]
+       [--keep-going] [--accept-not-run NAME,...]
 Runs the kit landing flow against origin/main; the default gate is --changed.
 Failed suites are compared with the clean merge base by default.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
@@ -121,7 +122,7 @@ function auditAssertions(integration, base, tip) {
 }
 
 function explainGateFailures(root, run, base, tip, rows, env, round) {
-  const failed = [...new Set(rows.filter(row => row.pass === false).map(row => row.file))];
+  const failed = [...new Set(rows.filter(row => row.pass === false && row.status !== 'NOT RUN').map(row => row.file))];
   if (!failed.length) return;
   const mergeBase = git(root, 'merge-base', base, tip);
   const clean = path.join(run, `baseline-${round}`);
@@ -169,7 +170,8 @@ function runGate(root, live, run, base, tip, opts, round) {
   const plan = devboxSuitePlan(expected.filter(name => suiteTarget(name) === 'devbox').length,
     cores => openSuiteHosts(path.join(live, 'scripts/res/res'), cores));
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
-    '--shards', String(plan.shards), '--parallel', String(plan.parallel)];
+    '--shards', String(opts['keep-going'] ? plan.shards : 1), '--parallel', String(opts['keep-going'] ? plan.parallel : 1)];
+  if (!opts['keep-going']) argv.push('--stop-on-failure');
   if (list) argv.push('--files', list.join(','));
   result('SUITES', 'RUN', `node ${argv.join(' ')}`);
   const env = { ...process.env };
@@ -186,8 +188,16 @@ function runGate(root, live, run, base, tip, opts, round) {
     throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
   }
   const outstanding = new Set(expected);
-  if (!Array.isArray(rows) || rows.some(row => row.pass !== true || !['devbox', 'mini2'].includes(row.place) || !outstanding.delete(row.file)) || outstanding.size) {
+  if (!Array.isArray(rows) || rows.some(row => !(row.pass === true || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
+      || !['devbox', 'mini2'].includes(row.place) || suiteTarget(row.file) !== row.place || !outstanding.delete(row.file)) || outstanding.size) {
     throw Error(`incomplete or non-remote suite receipt: ${report}`);
+  }
+  const notRun = rows.filter(row => row.status === 'NOT RUN').map(row => row.file);
+  if (notRun.length) {
+    result('GATE', 'PASS with NOT RUN:', notRun.join(', '));
+    const accepted = new Set(opts['accept-not-run']?.split(',') ?? []);
+    if (notRun.some(name => !accepted.has(name))) throw Error(`owner acceptance required: --accept-not-run ${notRun.join(',')}; receipt: ${report}`);
+    result('NOT_RUN', 'ACCEPTED', notRun.join(', '));
   }
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
@@ -440,11 +450,12 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
 
 async function main(argv) {
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }
-  const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project'],
-    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures'] });
+  const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project', 'accept-not-run'],
+    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going'] });
   if (pos.length || !opts.task || [opts.suites, opts.changed, opts.all].filter(Boolean).length > 1 ||
       (opts.commit && !/^[a-f\d]{4,64}$/i.test(opts.commit)) ||
       (opts.suites !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts.suites)) ||
+      (opts['accept-not-run'] !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts['accept-not-run'])) ||
       (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
       (opts['explain-failures'] && opts['no-explain-failures'])) throw Error(usage);
   await land(opts);

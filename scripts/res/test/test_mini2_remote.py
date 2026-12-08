@@ -19,6 +19,23 @@ spec=importlib.util.spec_from_file_location("mini2_remote",Path(__file__).resolv
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
 class RemoteTests(unittest.TestCase):
+    def test_cancel_request_matches_the_owned_run_and_slot(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            data=dict(runId=str(uuid.uuid4()),slot="mini2-exec-1")
+            run=m.location(data["runId"])
+            m.atomic(run/"intent.json",data)
+            with contextlib.redirect_stdout(io.StringIO()): m.request_cancel(data)
+            marker=run/"yield-requested"
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.stat().st_mode & 0o777,0o600)
+            marker.unlink()
+            with self.assertRaisesRegex(RuntimeError,"identity mismatch"): m.request_cancel({**data,"slot":"mini2-exec-2"})
+            self.assertFalse(marker.exists())
+            outside=Path(temp)/"outside"; outside.write_text("fixture")
+            marker.symlink_to(outside)
+            with self.assertRaises(OSError): m.request_cancel(data)
+            self.assertEqual(outside.read_text(),"fixture")
+
     def test_read_only_scratch_cleanup_on_prelaunch_normal_and_reconcile_paths(self):
         for launched, reconciled in ((False, False), (True, False), (True, True)):
             with self.subTest(launched=launched, reconciled=reconciled),\

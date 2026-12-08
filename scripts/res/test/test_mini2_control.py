@@ -42,6 +42,28 @@ class Mini2Tests(unittest.TestCase):
             m.atomic(self.root/"mini2-metrics.json",sample)
             self.assertEqual(m.admission(self.root,self.cfg,self.now),"metrics-stale-or-foreign")
 
+    def test_idle_only_claim_rechecks_queue_and_owns_exclusive_lease(self):
+        registry=self.root/"resources.tsv"
+        registry.write_text(registry.read_text().rstrip()+" dynamic-host\n")
+        m.atomic(self.root/"mini2-metrics.json",{**m.read(self.root/"mini2-metrics.json"),
+                 "load5":0,"availableGiB":32,"freeGiB":100,"arch":"arm64"})
+        args=argparse.Namespace(by="idle",project="fixture",task="fixture",purpose="fixture",pid=os.getpid(),
+            timeout=0,qualification="",need="cmake-native",resource="mini2",profile="light",
+            cores=1,mem_gib=1,disk_gib=2,idle_only=True)
+        waiter=self.root/"mini2-waiters/0000.json"
+        m.atomic(waiter,dict(pid=os.getpid(),controller=os.getpid(),cost=[1,1,2],need="cmake-native",bypasses=0))
+        with self.assertRaisesRegex(ValueError,"mini2-not-idle"): m.acquire(self.root,args)
+        self.assertEqual(m.status(self.root)["queued"],1)
+        self.assertFalse(m.lease_holds(self.root))
+        waiter.unlink()
+        with contextlib.redirect_stdout(io.StringIO()): m.acquire(self.root,args)
+        hold=m.lease_holds(self.root)[0]
+        self.assertTrue(m.read(hold/"lease.json")["idleOnly"])
+        ordinary=argparse.Namespace(**{**vars(args),"by":"ordinary","idle_only":False})
+        with self.assertRaisesRegex(ValueError,"exclusive-mini2-run"): m.acquire(self.root,ordinary)
+        self.assertTrue((hold/"yield-requested").is_file())
+        self.assertEqual(len(m.lease_holds(self.root)),1)
+
     def test_metric_failures_and_pending(self):
         original=m.read(self.root/"mini2-metrics.json")
         for key,value,reason in [("load5",6.01,"load5"),("availableGiB",15.99,"memory"),("pressure",4,"pressure"),("load5",float("nan"),"invalid-metrics")]:
