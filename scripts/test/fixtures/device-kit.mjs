@@ -191,7 +191,9 @@ else if (tool === 'iproxy') {
   const extract = args.find((arg) => arg.startsWith('--extract-certificates='));
   if (extract) fs.writeFileSync(extract.slice('--extract-certificates='.length) + '0', 'fake-cert');
   if (args.includes('--entitlements')) {
-    const data = fs.readFileSync(path.join(args.at(-1), 'Info.plist'), 'utf8');
+    const target = args.at(-1);
+    const data = fs.statSync(target).isDirectory() ? fs.readFileSync(path.join(target, 'Info.plist'), 'utf8')
+      : '<?xml version="1.0"?><plist version="1.0"><dict></dict></plist>';
     const team = s.candidateTeam ?? 'ABCDEFGHIJ';
     out(data.replace(/<dict>[\s\S]*<\/dict>/,
       '<dict>' + (s.candidateDeveloperSigned ? '<key>get-task-allow</key><true/>' : '') + '<key>application-identifier</key><string>' + (s.candidatePrefix ?? 'ABCDEFGHIJ') + '.' + bundle +
