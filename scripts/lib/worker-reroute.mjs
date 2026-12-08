@@ -186,7 +186,7 @@ export async function queueParkRelaunch({args, depth, from, opts, turn, prompt})
   const recordFile=path.join(taskDir,'reroute.json');
   const launch=`const fs=require('node:fs'),cp=require('node:child_process');
 const route=JSON.parse(fs.readFileSync(0,'utf8'));
-if(route.blocked||route.deferred||route.needsUserOK?.length||route.redeemFirst||!route.pick?.workerArgs)throw Error('route did not return a runnable worker');
+if(route.blocked||route.deferred||route.needsUserOK?.length||route.redeemFirst||!route.pick?.workerArgs)throw Error('route did not return a runnable worker: '+(route.needsUserOK?.join('; ')||route.why||route.kind||'unavailable'));
 const prompt=JSON.parse(fs.readFileSync(process.argv[2],'utf8')).recovery.continuationPrompt;
 const child=cp.spawnSync(process.execPath,[process.argv[1],...route.pick.workerArgs,prompt],{stdio:['ignore','inherit','inherit']});
 if(child.error)throw child.error; process.exitCode=child.status??1;`;

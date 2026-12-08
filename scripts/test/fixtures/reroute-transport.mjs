@@ -187,6 +187,7 @@ globalThis.WebSocket = class {
       }
       const externalTurn=m.method==='thread/read' && !this.ownedThread ? readFixtureTurn(m.params.threadId) : null;
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
+        : m.method === 'thread/list' && config.mode==='size' ? {data:[{id:'fixture',status:{type:'idle'}}]}
         : m.method === 'thread/start' ? { thread: { id: threadId } }
         : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:m.params.threadId,turns: [externalTurn??turn] } } : {};
       if (m.method==='thread/read' && this.readyDuringRead) { const notify=this.readyDuringRead;this.readyDuringRead=null;notify(); }
@@ -383,7 +384,7 @@ globalThis.WebSocket = class {
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if(config.complete && config.acceptedReplacementFailure) {
+        if(config.complete && (config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
           // Keep the source alive until the follower classifies the rejected
           // successor; this fixture is not the concurrent-completion case.
           const decision=queueDecisionFile({account,thread:threadId,turn:'turn'});

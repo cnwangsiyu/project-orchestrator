@@ -446,7 +446,7 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
     claim: () => claimWorkerHandoff(source, thread, null, opts),
     onHandoff: successor => {
       outcomeSkip = true;
-      tracker?.result('re-routed', { ...successor, finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
+      tracker?.result('re-routed', { ...successor, reason:'thread-too-large', phase:'thread-size', finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
       tracker?.end(0);
     } });
 };
@@ -786,7 +786,6 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   try { profile = cursorProfile(rulesShared()); }
   catch { /* An invalid installation cannot prove admission. */ }
   if (!profile) die('BLOCKED: Cursor company CLI installation is unavailable.\nWORKER-RESULT: blocked-environment', 1);
-  try { process.once('exit',claimTaskDispatch(ROUTE_ARGS,category).release); } catch(error) {die(error.message,7);}
   auditStart(opts.model, opts.sandbox, previous ? { thread: opts.thread, name: previous.defaults.name } : undefined);
   const runId = tracker.metadata().runId;
   let claim, result;
@@ -796,6 +795,8 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     tracker.set({ settled: true });
     die(`Cursor admission unavailable: ${error.message}\nWORKER-RESULT: blocked-environment`, 1);
   }
+  try { process.once('exit',claimTaskDispatch(ROUTE_ARGS,category).release); }
+  catch(error) { claim.finish(false);die(error.message,7); }
   const paths = [opts.log, opts.out];
   const maskAudit = captureMaskAudit({ cwd: opts.cwd, paths, taskDirectory: path.dirname(opts.log) });
   try {
@@ -2434,6 +2435,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           from:{account:ownerRow.account,model:ownerRow.model,effort:ownerRow.effort,threadId,turnId,workStarted:midTurn,
             waitedMin:(now-state.since)/60000,predictedStartMin:queueRemainingWait(sourceQueue,now),cancellationResult:result},
           opts:{...opts,owner:ownerRow.owner},prompt:text|| (opts.brief ? 'Read '+opts.brief+' and follow it.' : '')});
+        // Release the stopped follower's claim and finish its log work before
+        // the owner can paste the relaunch command from the applied receipt.
+        try {await redactEndedTurn();} catch {console.error('redaction warning: turn-end redaction could not complete');}
         settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id,relaunchCommand});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
         console.log(`queue-choice: parked; no replacement launched. To relaunch:\n${relaunchCommand}`);finish(0);return;
       }

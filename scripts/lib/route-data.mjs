@@ -400,6 +400,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
           && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           ? { rerouteDecision: traeStrongDecision } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,predictedStartMin:r.from.predictedStartMin??null,
+        ...(separateQueueSource && r.status==='parked' ? {queueParked:true} : {}),
         failureKind:r.reason==='policy-block'?'policy-block':'infra'});
       const choice=r.route?.plan?.task?.queueOwnerChoice;
       if(r.from.workStarted && choice?.midTurn && choice.decisionId===r.selection?.noticeId

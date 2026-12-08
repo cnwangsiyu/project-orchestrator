@@ -654,7 +654,7 @@ try {
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
     ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['late-interrupt-completed-first-source-failed',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['hard-first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
-    ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
+    ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},true],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
     ['mid-deferred',{id:'park'},false],['mid-no-fresh',{id:'park'},false],['mid-ended-pending',{id:'park'},false],['mid-reporting',null,false],['mid-items-only',null,false],['mid-server-request',null,false],
     ['mid-complete-race',{id:'park'},false],
@@ -845,6 +845,14 @@ try {
       assert.match(receipt.relaunchCommand,/--exclude-lane.{1,6}trae:gpt-6\.1-sol/);
       assert.match(receipt.relaunchCommand,/route\.mjs.*codex-worker\.mjs/s);
       assert.equal(calls.filter(c=>c.method==='turn/start').length,1);
+      const relaunchRpc=rpc+'.park-relaunch';
+      const relaunched=spawnSync('/bin/sh',['-c',receipt.relaunchCommand],{encoding:'utf8',timeout:20000,
+        env:{...process.env,NODE_OPTIONS:`--import=${transport}`,REROUTE_FIXTURE:JSON.stringify({source:'no-original',rpc:relaunchRpc})}});
+      assert.equal(relaunched.error,undefined);assert.equal(relaunched.status,0,relaunched.stderr+relaunched.stdout);
+      const runs=fs.readFileSync(relaunchRpc,'utf8').trim().split('\n').map(JSON.parse).filter(c=>c.method==='turn/start');
+      assert.equal(runs.length,1,'the parked receipt launches exactly one replacement');
+      assert.equal(runs[0].account,'ttadk');
+      assert.match(runs[0].params.input.map(i=>i.text??'').join(' '),/Recent assistant messages[\s\S]*completed predecessor stage/);
     }
     if(label==='mid-complete-race') {
       assert.match(r.stdout,/final: DONE original completed during queue choice/);

@@ -415,10 +415,11 @@ export function pLaunchMatches(t, s, c, context = {}) {
       && s.personalAccounts.includes(c.accountId) && candidateParts(s,c).account.kind === 'chatgpt';
     const ownerChoice=t.queueOwnerChoice?.candidateId===c.id&&t.queueOwnerChoice.owner&&t.queueOwnerChoice.decisionId;
     if (t.autoRerouteDepth > 2 || t.background&&!ownerChoice || t.flags.signing || (!company(candidateParts(s,c).account) && !personalQueue&&!denialHandoff&&!ownerChoice)) return deny('pLaunchMatches', 'AUTO_REROUTE_FORBIDDEN', 'Automatic hop limit or task scope forbids replacement.', c);
-    const checked = (ownerChoice || t.queueOwnerChoice?.requireFloor) ? prior.filter(a=>a.id === t.queueOwnerChoice.previousAttemptId) : prior;
+    const parked = prior.find(a=>a.queueParked === true && a.rerouteReason==='queue-too-slow' && a.failureKind==='infra');
+    const checked = (ownerChoice || t.queueOwnerChoice?.requireFloor) ? prior.filter(a=>a.id === t.queueOwnerChoice.previousAttemptId) : parked ? [parked] : prior;
     const ownerInterruption = t.queueOwnerChoice?.owner && t.queueOwnerChoice.decisionId && t.queueOwnerChoice.midTurn === true;
     const confirmed = a => a.cancellationEvidenceId && (a.state === 'cancelled-no-work' && a.usefulWork === false
-      || ownerInterruption && a.id === t.queueOwnerChoice.previousAttemptId && a.state === 'interrupted' && a.usefulWork === true
+      || (a===parked || ownerInterruption && a.id === t.queueOwnerChoice.previousAttemptId) && a.state === 'interrupted' && a.usefulWork === true
       || a.terminalHandoff === true && a.state === 'failed' && a.failureKind === 'infra' && company(candidateParts(s,c).account)
         && (a.rerouteReason === 'thread-too-large' || ['ttadk-quota-exhausted', 'cursor-quota-exhausted'].includes(a.rerouteReason) && a.actual?.accountId !== c.accountId
           || a.rerouteReason === 'ttadk-model-expired' && (a.actual?.accountId !== c.accountId || a.actual?.modelId !== c.modelId))
