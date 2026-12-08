@@ -25,6 +25,13 @@ import time
 import uuid
 
 # The remote command embeds the helper; direct module tests load its sibling.
+if "decaying_load1" not in globals():
+    import importlib.util
+    _capacity_spec = importlib.util.spec_from_file_location("dynamic_capacity", Path(__file__).parents[1]/"res/dynamic_capacity.py")
+    _capacity_module = importlib.util.module_from_spec(_capacity_spec)
+    _capacity_spec.loader.exec_module(_capacity_module)
+    decaying_load1 = _capacity_module.decaying_load1
+
 if "remove_owned_tree" not in globals():
     import importlib.util
     _tree_spec = importlib.util.spec_from_file_location("owned_rmtree", Path(__file__).with_name("owned_rmtree.py"))
@@ -132,7 +139,7 @@ def metrics():
     now=time.time()
     return dict(at=now, host=command(["/bin/hostname"]), os=command(["/usr/bin/sw_vers", "-productVersion"]),
                 arch=command(["/usr/bin/uname", "-m"]), cores=int(command(["/usr/sbin/sysctl", "-n", "hw.ncpu"])),
-                load5=os.getloadavg()[1], availableGiB=available/GIB, totalGiB=total/GIB,
+                load1=os.getloadavg()[0], load1WindowSeconds=60, load5=os.getloadavg()[1], availableGiB=available/GIB, totalGiB=total/GIB,
                 freeGiB=disk.f_bavail*disk.f_frsize/GIB, pressure=pressure,
                 compressorGiB=pages["Pages occupied by compressor"]*page/GIB,
                 compressedLogicalGiB=pages["Pages stored in compressor"]*page/GIB,
@@ -358,7 +365,10 @@ def launch_limits(data):
 
 def launch_gate(sample,data):
     limits=launch_limits(data)
-    if sample["load5"]>limits["loadLimit"] or sample["availableGiB"]<limits["memoryFloorGiB"] or sample["pressure"]!=1:
+    load = sample["load5"]
+    if data.get("loadBasis") == "load1-idle" and decaying_load1(sample,limits["loadLimit"]):
+        load = sample["load1"] + data["cores"]
+    if load>limits["loadLimit"] or sample["availableGiB"]<limits["memoryFloorGiB"] or sample["pressure"]!=1:
         raise RuntimeError("launch admission closed")
 
 
@@ -419,6 +429,7 @@ def isolation(run, cores, offline=False, *, build_settings=None):
 passthrough=0
 list=0
 scheme=0
+swift_flags='$(inherited)'
 for arg in "$@"; do
     case "$arg" in
         -runFirstLaunch|-runFirstLaunch=*|-license|-license=*)
@@ -426,6 +437,7 @@ for arg in "$@"; do
             exit 64
             ;;
         -scheme|-scheme=*) scheme=1 ;;
+        OTHER_SWIFT_FLAGS=*) swift_flags="${arg#OTHER_SWIFT_FLAGS=}" ;;
         -list) list=1 ;;
         -version|-showsdks|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-checkFirstLaunchStatus)
             passthrough=1 ;;
@@ -438,6 +450,9 @@ exec /usr/bin/xcodebuild "$@"'''
     if build_settings:
         script += " " + shlex.join(f"{name}={value}" for name, value in build_settings.items())
     script += ' -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$MINI2_JOBS" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
+    # Xcode's target scheduler and Swift's driver have separate job limits.
+    # One Swift worker per scheduled target keeps their product within -jobs.
+    script += ' "OTHER_SWIFT_FLAGS=$swift_flags -j1 -num-threads 1"'
     if offline:
         # Keep the enforced unsigned settings last in the real build invocation.
         script += (" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="
@@ -915,13 +930,33 @@ def require_survivor_absence(run,run_id):
     if alive: raise RuntimeError("recorded survivor still present; retained")
 
 
+def require_terminal_absence(run, run_id):
+    """Retry an old identity observation only after every recorded PID is gone."""
+    receipt=run_file(run,"receipt.json")
+    if (receipt.get("runId") != run_id or type(receipt.get("exit")) is not int
+            or receipt.get("cleanupReady") is not False or receipt.get("failure") != "process-identity-changed"
+            or receipt.get("remaining") != []):
+        raise RuntimeError("terminal identity evidence missing; retained")
+    tracked=run_file(run,"tracked.json")
+    if not isinstance(tracked,list) or not tracked:
+        raise RuntimeError("tracked process record missing; retained")
+    for row in tracked:
+        if stable_identity(row["pid"]) is not None:
+            raise RuntimeError("recorded PID still present or reused; retained")
+
+
+def require_automatic_absence(run, data):
+    if data.get("retryTerminal") is True: require_terminal_absence(run,data["runId"])
+    else: require_survivor_absence(run,data["runId"])
+
+
 def reconcile(data):
     run=location(data["runId"])
     intent=json.loads((run/"intent.json").read_text())
     done=run/"clean.json"
     if data.get("automatic") is True and not done.exists():
         reconciliation_baseline(run)  # Never compare process identity across boots.
-        require_survivor_absence(run,data["runId"])
+        require_automatic_absence(run,data)
     with execution_guard(run,intent.get("dynamic",False)):
         if not data.get("inspect") and done.exists():
             print(json.dumps(clean_receipt(done,data["runId"]))); return
@@ -938,7 +973,7 @@ def reconcile_owned(data, *, inline=False, attempts=None, waiver=None):
         # file. When execution itself reported a failure, keep the watchdog's
         # survivor and PID reuse checks.
         if not inline or not receipt["cleanupReady"]:
-            require_survivor_absence(run,data["runId"])
+            require_automatic_absence(run,data)
     current=processes()
     if (run/"ownership.json").exists():
         ownership={int(version):owned for version,owned in json.loads((run/"ownership.json").read_text()).items()}

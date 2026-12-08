@@ -7,6 +7,12 @@ import { squashSnapshotCommit } from '../devbox-run.mjs';
 // This suite exercises sandbox-exec, TCP/DNS isolation and nested Darwin sandboxes.
 export const suiteTarget = name => name === 'mini2-scenarios.mjs' ? 'mini2' : 'devbox';
 
+export function suiteParallelism(requested, location, env=process.env) {
+  if (location !== 'mini2') return requested;
+  if (!/^[1-9]\d*$/.test(env.MINI2_JOBS ?? '')) throw Error('mini2 suite requires admitted MINI2_JOBS');
+  return Math.min(requested,Number(env.MINI2_JOBS));
+}
+
 export async function mini2SuiteSource(root, head, directory) {
   const run = (exe, args, options = {}) => {
     const result = spawnSync(exe, args, { cwd: root, maxBuffer: 32 * 2 ** 20, ...options });

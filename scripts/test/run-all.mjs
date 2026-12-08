@@ -8,7 +8,7 @@ import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS } from '../res/test/run.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource } from '../lib/suite-placement.mjs';
+import { suiteTarget, mini2SuiteSource, suiteParallelism } from '../lib/suite-placement.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(path.dirname(base));
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
 const noClaim = args.includes('--no-claim');
@@ -296,7 +296,9 @@ const runSuite = async (suite, cwd = root) => {
   return { file: suite.name, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
     durationSec: (performance.now() - started) / 1000, log };
 };
-const concurrent = process.env.SUITE_REMOTE_CHILD && location === 'devbox' && (requestedParallel ?? 1) > 1;
+const parallelism = process.env.SUITE_REMOTE_CHILD && ['devbox','mini2'].includes(location)
+  ? suiteParallelism(requestedParallel ?? 1,location) : 1;
+const concurrent = parallelism > 1;
 const results = [...remoteResults];
 if (shardFailures.length) {
   // Use a detached checkout so edits or a branch switch during the shard run
@@ -335,7 +337,7 @@ if (concurrent) {
   const worker = async () => {
     while (next < queue.length) record(await runSuite(byName.get(queue[next++])));
   };
-  await Promise.all(Array.from({ length: Math.min(requestedParallel, queue.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(parallelism, queue.length) }, worker));
 } else {
   for (const suite of suites) {
     if (failed && stopOnFailure) break;

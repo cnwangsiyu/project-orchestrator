@@ -66,6 +66,7 @@ def probe(mode, root):
         result = darwin(mode == "local")
     disk = os.statvfs(root)
     result["load1"], result["load5"], result["load15"] = os.getloadavg()
+    if mode == "mini2": result["load1WindowSeconds"] = 60
     result["freeGiB"] = disk.f_bavail * disk.f_frsize / 2**30
     return result
 

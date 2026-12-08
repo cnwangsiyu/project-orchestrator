@@ -2,6 +2,7 @@
 import { isMain } from './lib/is-main.mjs';
 import { monitorCompanyLogins } from './lib/company-login-monitor.mjs';
 import { sweepDevboxLeases } from './lib/devbox-lease-sweep.mjs';
+import { sweepMini2Leases } from './lib/mini2-lease-sweep.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -248,6 +249,8 @@ if (isMain(import.meta.url)) {
     catch { console.error('session health could not complete its scan'); process.exitCode = 1; }
     try { await sweepDevboxLeases({ sessions: health?.sessions }); }
     catch { console.error('devbox lease sweep could not complete its scan'); process.exitCode = 1; }
+    try { await sweepMini2Leases({ sessions: health?.sessions }); }
+    catch { console.error('mini2 lease sweep could not complete its scan'); process.exitCode = 1; }
     try { monitorCompanyLogins(); }
     catch { console.error('company login monitor could not complete its scan'); process.exitCode = 1; }
   }
