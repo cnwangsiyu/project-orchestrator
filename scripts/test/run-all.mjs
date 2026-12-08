@@ -72,7 +72,8 @@ if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
   }
   const queueSuite = suites.find(suite => suite.name === queueName);
   for (const [name, batch] of Object.entries(queueParts)) {
-    if (selected?.includes(name)) suites.push({ ...queueSuite, name, args: [...queueSuite.args, '--fixture-batch', batch] });
+    if (selected?.includes(name) && !suites.some(suite => suite.name === name))
+      suites.push({ ...queueSuite, name, args: [...queueSuite.args, '--fixture-batch', batch] });
   }
 }
 const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.json'), 'utf8'));

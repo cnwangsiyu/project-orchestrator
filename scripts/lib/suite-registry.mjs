@@ -21,6 +21,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
     .map(f => node(f, `scripts/test/${f}`, suitePlacements[f]));
+  const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
+  for (let batch = 1; batch <= 4; batch++) suites.push({ ...queue,
+    name: `${queue.name}:part-${batch}`, args: [...queue.args, '--fixture-batch', `${batch}/4`], targeted: true });
   suites.push(python('cleanup-python', 'scripts/resource-cleanup', 'scripts/resource-cleanup', 'test*.py'));
   for (const file of sorted(path.join(root, resDir), f => /^test_\w+\.py$/.test(f))) {
     suites.push(python(`res:${file}`, `${resDir}/${file}`, resDir, file));
