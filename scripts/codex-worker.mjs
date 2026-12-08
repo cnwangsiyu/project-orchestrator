@@ -88,7 +88,7 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
@@ -653,7 +653,7 @@ if (PATIENCE_MIN != null && !ROUTE_ARGS) die('--queue-patience-min requires --ro
 let routedMetadata;try {routedMetadata=opts['routed-seat']?JSON.parse(opts['routed-seat']):undefined;} catch {die('--routed-seat needs JSON');}
 const projectWorkerInstructions = (digest) => [workerInstructions(digest, {
   project: opts.project ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'project')) ?? routedMetadata?.project,
-}), workerResultInstructions].join('\n');
+}), workerResultInstructions, kitSuitePreamble].join('\n');
 const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
   try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
     account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata});}
