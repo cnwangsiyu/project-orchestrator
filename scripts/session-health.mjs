@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { rulesShared } from './lib/global-rules.mjs';
-import { heartbeatFile, lastSuccessfulHeartbeat } from './lib/hook-heartbeat.mjs';
+import { lastSuccessfulHeartbeat, readHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { orchestratorRoster, orchestratorTitle, registeredWorker } from './lib/hook-context.mjs';
 import { validRulesSession } from './lib/rules-delivery.mjs';
 import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
@@ -159,7 +159,7 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       }
       if (!orchestratorTitle(title, roster) || await registeredWorker(sessionId, shared)) continue;
       const [{ lastActivity, lastEnd }, heartbeat, inbox] = await Promise.all([
-        jobActivity(job, claudeDir, state, now), json(heartbeatFile(sessionId, shared)), readInboxAsync(sessionId),
+        jobActivity(job, claudeDir, state, now), readHookHeartbeat(sessionId, shared), readInboxAsync(sessionId),
       ]);
       const hb = time(lastSuccessfulHeartbeat(heartbeat, sessionId));
       const lastHeartbeat = Number.isFinite(hb) && hb <= now ? hb : undefined;

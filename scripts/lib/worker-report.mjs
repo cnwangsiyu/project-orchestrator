@@ -30,8 +30,11 @@ export function workerReport(file, since) {
 export function classifyWorkerReport(row) {
   if (!row.reportFile || !(row.event === 'finished' || row.event === 'needs-user' && row.status === 'completed')) return row;
   const { status, problem } = workerReport(row.reportFile, row.reportSince);
-  const finalStatus = /^(?:\S+\s+)?(DONE|BLOCKED)\b/.exec(row.finalLine?.trim() ?? '')?.[1];
-  const why = problem ?? (finalStatus && status !== finalStatus ? 'report status disagrees with the worker final status' : null);
+  const finalStatus = /^(?:\S+\s+)?(DONE|BLOCKED|QUESTION)\b/.exec(row.finalLine?.trim() ?? '')?.[1];
+  const blocked = row.event === 'needs-user' || ['BLOCKED', 'QUESTION'].includes(finalStatus);
+  const expected = blocked ? 'BLOCKED' : finalStatus;
+  const why = problem ?? (expected && status !== expected ? 'report status disagrees with the worker final status' : null);
+  if (why && blocked) return { ...row, event: 'needs-user', reportProblem: why };
   if (why) return { ...row, event: 'incomplete-report', reportStatus: 'INCOMPLETE-REPORT', reason: why,
     finalLine: `INCOMPLETE-REPORT: ${why}; expected ${row.reportFile}` };
   return { ...row, event: status === 'BLOCKED' ? 'needs-user' : row.event, reportStatus: status };

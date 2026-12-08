@@ -148,6 +148,10 @@ try {
     assert.equal(result.events.at(-1).event, event, result.stderr + result.stdout);
     assert.equal(result.events.at(-1).reportStatus, status);
   }
+  const blocked = 'BLOCKED\n\nWORKER-RESULT: blocked-environment';
+  const blockedWithoutArtifact = run({ final: blocked, messages: [], terminal: { items: [item(blocked)] } }, { report: 'separate' });
+  assert.equal(blockedWithoutArtifact.events.at(-1).event, 'needs-user', 'an environment blocker is not a report quality failure');
+  assert.equal(blockedWithoutArtifact.events.at(-1).reportProblem, 'report artifact missing');
   console.log('PASS completion verifies the artifact, and read-only reports use the final output schema');
   const legacy = run({ messages: [], terminal: { items: [{ type: 'agentMessage', text: final }] } });
   assert.equal(legacy.status, 0, legacy.stderr + legacy.stdout);

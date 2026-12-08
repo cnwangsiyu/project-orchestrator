@@ -27,7 +27,7 @@ export function recordWorkerItem(row) {
       rows[id] = { id, owner, event, account, thread, turn, runId, questionId, at: row.t,
         project: row.project ?? null, task: row.task ?? row.name ?? null, name: row.name ?? thread ?? runId,
         resultFile: row.reportStatus ? row.reportFile : row.outFile ?? row.logFile ?? null,
-        ...(event === 'incomplete-report' && { problem: row.reason }) };
+        ...((event === 'incomplete-report' || row.reportProblem) && { problem: row.reportProblem ?? row.reason }) };
       atomicJson(file, rows);
     }
     return id;

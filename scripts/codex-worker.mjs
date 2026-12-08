@@ -402,7 +402,7 @@ const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '
 const freshReroute = cmd === 'start' && opts['reroute-hop-at'];
 const preamble = freshReroute && typeof opts['reroute-preamble'] === 'string' ? opts['reroute-preamble'] : null;
 const reportHowTo = opts['report-file'] && reportInstruction(opts['report-file'], opts['report-file'] === opts.out);
-const turnPrompt = [text, reportHowTo].filter(Boolean).join('\n\n');
+const turnPrompt = text && [text, reportHowTo].filter(Boolean).join('\n\n');
 const initialPrompt = [preamble, turnPrompt].filter(Boolean).join('\n\n');
 const announceSuccessor = thread => {
   if (freshReroute && process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
@@ -2160,6 +2160,11 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     tracker?.result('failed',{thread:threadId,turn:turn.id,status:'transport-failed',mayRun:false,finalLine:line});
     await finish(1);
     return;
+  }
+  if (cmd === 'wait' && tracker?.metadata().reportFile) {
+    const prior = readEvents().findLast(row => row.account === (account ?? 'main') && row.thread === threadId
+      && row.turn === turn.id && Number.isFinite(row.reportSince));
+    if (prior) tracker.set({ reportSince: prior.reportSince });
   }
   const continuation = truncated ? continuationCommand({ script: fileURLToPath(import.meta.url), account: account ?? 'main',
     thread: threadId, owner: tracker?.owner, out: opts.out, log: opts.log }) : null;

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanSessionHealth } from '../session-health.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
-import { ackFile, appendEvent, deliver, readEvents, saveWorkerContext } from '../lib/worker-events.mjs';
+import { ackFile, appendEvent, deliver, ownerKey, readEvents, saveWorkerContext } from '../lib/worker-events.mjs';
 import { readWorkerItems } from '../lib/worker-disposition.mjs';
 import { wakeRequestFile } from '../lib/session-health-paths.mjs';
 
@@ -75,7 +75,7 @@ globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 || ms === 20 ? 1
     assert.ok(Number.isFinite(Date.parse(stamp)));
     assert.deepEqual(value, { sessionId: heartbeatSession, event });
   }
-  assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [path.basename(heartbeatFile(heartbeatSession))]);
+  assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [`${heartbeatSession}.json`]);
   invokeHook('worker-inbox-hook', { session_id: 'worker-fixture', hook_event_name: 'Stop', session_title: 'Worker', cwd: root });
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).event, 'Input');
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).identityVerified, false,
@@ -97,6 +97,8 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
 
   const dead = agent(1, '全局规则主对话');
   writeHeartbeat(dead, now - 41 * M); // A completed turn is 31 min after the last successful hook.
+  const beforeUpgrade = path.join(path.dirname(heartbeatFile(dead.sessionId)), `${ownerKey(dead.sessionId)}.json`);
+  fs.renameSync(heartbeatFile(dead.sessionId), beforeUpgrade);
   const overdue = agent(2, 'Roster entry', { queued: 1 });
   writeHeartbeat(overdue, now - 9 * M);
   fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# fixture\nRoster entry\n');
