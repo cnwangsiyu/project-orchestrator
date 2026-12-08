@@ -43,7 +43,7 @@ class DynamicFixTests(unittest.TestCase):
         mini.atomic(self.root/"mini2-config.json",self.config)
         mini.atomic(self.root/"mini2-link.json",dict(at=time.time(),link="UP",maintenance=False))
         mini.atomic(self.root/"mini2-facts.json",dict(at=time.time(),host=mini.HOST,caps=["cmake-native"]))
-        self.sample=dict(at=time.time(),host=os.uname().nodename,cores=14,totalGiB=64,load5=0,
+        self.sample=dict(at=time.time(),host=os.uname().nodename,cores=14,totalGiB=64,load5=0,cpuIdleFraction=1,
                          availableGiB=64,freeGiB=1000,pressure=1,swapGiB=0,compressorGiB=0)
         mini.atomic(self.root/"sample.json",self.sample)
         mini.atomic(self.root/"mini2-metrics.json",{**self.sample,"host":mini.HOST,"cores":10,"totalGiB":32,"availableGiB":32,"arch":"arm64"})
@@ -88,7 +88,7 @@ class DynamicFixTests(unittest.TestCase):
                             load1=1,load5=99,load15=1,memAvailableGiB=32,freeInactiveGiB=20,compressedLogicalGiB=0)
                  for host in (mini.HOST,os.uname().nodename)}
         mini.atomic(self.root/"host-samples/latest.json",dict(schema=1,hosts=hosts))
-        for pool,reason in (("local-light","load"),("mini2","load5")):
+        for pool,reason in (("local-light","headroom"),("mini2","load5")):
             result = self.cli("pool-capacity",pool)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(next(iter(json.loads(result.stdout).values()))["gate"],reason)
@@ -136,6 +136,7 @@ class DynamicFixTests(unittest.TestCase):
         for state,start,expected in (("young",now-60,2),("old",now-900,6),("unknown","invalid",2)):
             for file in (local_file,mini_file):
                 mini.atomic(file,{**mini.read(file),"start":start})
+            mini.atomic(self.root/"sample.json",{**self.sample,"at":time.time(),"cpuIdleFraction":0.5})
             info=local.info(devbox_info.parent); info["start"]=str(start)
             devbox_info.write_text("".join(k+"\t"+v+"\n" for k,v in info.items()))
             entries=json.loads(reserve_file.read_text())
@@ -147,7 +148,7 @@ class DynamicFixTests(unittest.TestCase):
                     result=self.cli("pool-capacity",pool)
                     self.assertEqual(result.returncode,0,result.stderr)
                     capacity=next(iter(json.loads(result.stdout).values()))
-                    self.assertEqual((capacity["gate"],capacity["claims"]),("headroom",expected))
+                    self.assertEqual((capacity["gate"],capacity["claims"]),("headroom",2 if pool=="local-light" else expected))
             result=self.cli("box-health","--json")
             self.assertEqual(result.returncode,0,result.stderr)
             placement[state]=json.loads(result.stdout)[box]
@@ -204,7 +205,7 @@ class DynamicFixTests(unittest.TestCase):
         self.assertEqual(groups["first"]["claims"],1)
         self.assertEqual(groups["second"]["refusals"],{"load":1})
         last=json.loads((self.root/"host-samples/admission.ndjson").read_text().splitlines()[-1])
-        self.assertEqual((last["chargedCores"],last["source"],last["limits"][0]),(4,"probe",14))
+        self.assertEqual((last["chargedCores"],last["source"],last["limits"][0]),(5,"probe",14))
 
     def test_unbound_memory_credit_cannot_break_the_reserve_floor(self):
         self.activate("local")
@@ -264,7 +265,8 @@ class DynamicFixTests(unittest.TestCase):
              patch.object(local.subprocess,"check_output",side_effect=hardware),\
              patch.object(local.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"37.5\n","")),\
              patch.object(local.os,"statvfs",side_effect=materialize),patch.object(local.os,"getloadavg",return_value=(0,0,0)):
-            sample=local.measured(self.root,{})
+            now=time.time()
+            sample=local.measured(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
         self.assertEqual(sample["availableGiB"],24)
         self.assertEqual(actual["available"],16)
         self.assertNotIn("leaseUsage",sample)

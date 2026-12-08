@@ -26,7 +26,7 @@ class PlacementTests(unittest.TestCase):
         self.write("mini2-facts.json", dict(at=now, host=mini.HOST, caps=[cap]))
         self.write("mini2-metrics.json", dict(self.sample, at=now, host=mini.HOST, cores=10,
                                              load5=1.7, totalGiB=32, arch="arm64"))
-        self.write("sample.json", dict(self.sample, load5=13.5, at=now))
+        self.write("sample.json", dict(self.sample, load5=13.5, cpuIdleFraction=0.1, at=now))
         for i in (1, 2):
             self.write(f"locks/heavy-lane-{i}.d/lease.json", dict(weights=[1, 2, 2], start=now-600))
         return cap
@@ -182,8 +182,8 @@ class PlacementTests(unittest.TestCase):
 
     def test_main_headroom_preference(self):
         cap = self.configure()
-        for load, chosen in [(3, "mini2"), (0, "main")]:
-            self.write("sample.json", dict(self.sample, at=time.time(), load5=load))
+        for load, chosen in [(6, "mini2"), (0, "main")]:
+            self.write("sample.json", dict(self.sample, at=time.time(), load5=load, cpuIdleFraction=1-load/14))
             self.assertEqual(self.place("--need", cap)["chosen"], chosen)
 
 

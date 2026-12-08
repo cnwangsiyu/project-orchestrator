@@ -77,16 +77,39 @@ def fixture_file(root,name):
     return file
 
 
-def measured(root,parsed):
+CPU_MARGIN_CORES = 1
+CPU_SAMPLE_SECONDS = 3
+CPU_STARTUP_SECONDS = 15
+
+
+def cpu_window():
+    # Darwin top's first row is cumulative since boot. The next three are
+    # one-second host counter deltas; ask for no process rows at all.
+    started=time.time()
+    output=subprocess.check_output(["/usr/bin/top","-l","4","-s","1","-n","0","-stats","pid"],
+                                   env={**os.environ,"LC_ALL":"C"},text=True,timeout=8)
+    ended=time.time()
+    idle=[float(v) for v in re.findall(r"(?m)^CPU usage:[^\n]*?([0-9]+(?:\.[0-9]+)?)% idle\b",output)]
+    if len(idle)!=4 or any(not 0<=v<=100 for v in idle) or ended-started<CPU_SAMPLE_SECONDS-0.25:
+        raise ValueError("invalid CPU idle window")
+    return dict(cpuIdleFraction=min(idle[1:])/100,cpuWindowAt=ended,cpuWindowStart=started)
+
+
+def measured(root,parsed,cpu=None):
     fixture=fixture_file(root,"RES_TEST_LOCAL_SAMPLE")
+    if fixture:
+        sample=read(fixture,{})
+        cpu=dict(cpuIdleFraction=sample.get("cpuIdleFraction"),cpuWindowAt=sample.get("cpuWindowAt",sample.get("at")))
+        if "cpuWindowStart" in sample: cpu["cpuWindowStart"]=sample["cpuWindowStart"]
+    elif cpu is None: cpu=cpu_window()
     cached = shared(root, os.uname().nodename, time.time(), darwin=True)
     if cached:
         # Reuse the local guard (including swapfile count and sustained pressure)
         # with the same page totals as the original vm_stat/sysctl observation.
         memory = helpers()["memory_probe"](str(root), parsed, sampled=cached, prefer_native=True)
         if memory["memory"] == "HIGH": raise ValueError("memory-guard-high")
-        return cached
-    if fixture: return read(fixture,{})
+        return {**cached,**cpu}
+    if fixture: return sample
     helper=helpers()
     at=time.time()
     hardware=subprocess.check_output(["/usr/sbin/sysctl","-n","hw.physicalcpu","hw.memsize","kern.memorystatus_vm_pressure_level"],text=True,timeout=3).splitlines()
@@ -106,7 +129,7 @@ def measured(root,parsed):
     disk=os.statvfs(root)
     sample=dict(at=at,host=os.uname().nodename,cores=cores,totalGiB=total/2**30,load5=os.getloadavg()[1],
                 availableGiB=available,pressure=pressure,compressedLogicalGiB=counts["Pages stored in compressor"]*size/2**30,freeGiB=disk.f_bavail*disk.f_frsize/2**30,compressorGiB=counts["Pages occupied by compressor"]*size/2**30,swapGiB=float(re.search(r"used = ([\d.]+)K",swap)[1])/1024**2)
-    return sample
+    return {**sample,**cpu}
 
 
 def limits(cfg,sample):
@@ -143,10 +166,34 @@ def gate(root,cfg,sample,cost, details=None):
         amounts=reservation_totals(leases)
     except ValueError: return "legacy-or-incomplete-hold"
     load,floor=limits(cfg,sample)
-    charged, available, window = basis(root,sample["host"],sample,amounts,now,leases)
+    _, available, window = basis(root,sample["host"],sample,amounts,now,leases)
+    fraction=numeric_metric(sample.get("cpuIdleFraction"))
+    ended=numeric_metric(sample.get("cpuWindowAt",sample["at"]))
+    started=numeric_metric(sample.get("cpuWindowStart",ended-CPU_SAMPLE_SECONDS if ended is not None else None))
+    if (fraction is None or fraction>1 or started is None or ended is None or
+            started>=ended or not 0<=now-ended<cfg["LOCAL_METRICS_TTL_SECONDS"]):
+        return "stale-or-missing-cpu-idle"
+    # Don't count established activity twice, but charge unbound/new reservations
+    # which the measured window may not yet reflect. Keep the full declared cap.
+    unseen=sum(lease["weights"][0] for lease in leases if lease.get("dispatch")=="unbound"
+               or (start:=numeric_metric(lease.get("start"),True)) is None or start>=started-CPU_STARTUP_SECONDS)
+    idle=fraction*sample["cores"]
+    cpu_budget=max(0,min(load-amounts[0],idle-CPU_MARGIN_CORES-unseen))
+    busy=load-cpu_budget
+    cpu=dict(idleCores=round(idle,3),neededCores=cost[0],marginCores=CPU_MARGIN_CORES,
+             unseenCores=unseen,reservedCores=amounts[0],availableCores=cpu_budget,
+             admittedBuilds=sum(lease.get("build") is True for lease in leases))
     if details is not None:
-        details.update(evidence(sample,amounts,[load,floor,cfg["LOCAL_MIN_FREE_GIB"]],window,charged,available))
-    return headroom(charged,available,sample["freeGiB"],(0,0,amounts[2]),cost,load,floor,cfg["LOCAL_MIN_FREE_GIB"])
+        details.update(evidence(sample,amounts,[load,floor,cfg["LOCAL_MIN_FREE_GIB"]],
+                                {**window,"cpuBasis":"short-idle"},busy,available),cpu=cpu)
+    return headroom(busy,available,sample["freeGiB"],(0,0,amounts[2]),cost,load,floor,cfg["LOCAL_MIN_FREE_GIB"])
+
+
+def cpu_summary(details):
+    if not (cpu:=details.get("cpu")): return ""
+    return (" (idle_cores={idleCores:g} requested_cores={neededCores:g} margin_cores={marginCores:g}"
+            " available_cores={availableCores:.3f} reserved_cores={reservedCores:g}"
+            " starting_cores={unseenCores:g} admitted_builds={admittedBuilds})").format(**cpu)
 
 
 def log(root,event,id,by,detail=""):
@@ -232,17 +279,19 @@ def acquire(root,args):
     hinted=False
     deadline=time.monotonic()+args.timeout*60
     try:
+        fixture=fixture_file(root,"RES_TEST_LOCAL_SAMPLE")
         while True:
-            if process_start(args.pid)!=born: raise ValueError("holder exited or changed")
+            # Never block return, status or other allocators for the sampling window.
+            cpu=None if fixture else cpu_window()
             with guard(root,"local-capacity.guard"):
-                # Register in transaction order. An immediate claim must not see
-                # an unpriced ticket belonging to a caller still entering the guard.
+                if process_start(args.pid)!=born: raise ValueError("holder exited or changed")
+                # Publish and price a ticket in the same transaction.
                 if ticket is None:
                     ticket=queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
                     atomic(ticket,dict(pid=args.pid,controller=os.getpid(),cost=None,bypasses=0))
                 cfg,parsed=configuration(root)
                 try:
-                    sample=measured(root,parsed)
+                    sample=measured(root,parsed,cpu)
                 except (ValueError,OSError,subprocess.SubprocessError) as error:
                     reason="memory-guard-high" if str(error)=="memory-guard-high" else "invalid-metrics"
                     decision(root,os.uname().nodename,args.project,args.task,args.profile or "unknown",None,
@@ -323,7 +372,7 @@ def acquire(root,args):
                     return
                 if time.monotonic()>=deadline:
                     ticket.unlink(missing_ok=True)
-                    raise ValueError("local admission closed: "+reason)
+                    raise ValueError("local admission closed: "+reason+cpu_summary(details))
             if not hinted and args.action in ("wait-lane","wait-build"):
                 hinted=True
                 from placement import local_hint
@@ -402,18 +451,20 @@ def report(root,args):
     sample=measured(root,parsed)
     if any(numeric_metric(sample.get(name),True) is None for name in ("cores","totalGiB")): raise ValueError("invalid hardware metrics")
     _,cost=cost_for(args,cfg,sample)
-    reason=gate(root,cfg,sample,cost)
-    try:
-        leases=[lease for _,lease in claims(root)]
-        amounts=reservation_totals(leases)
-    except ValueError: amounts=None
+    details={}
+    reason=gate(root,cfg,sample,cost,details)
+    amounts=details.get("reserved")
+    if amounts is None:
+        try: amounts=reservation_totals([lease for _,lease in claims(root)])
+        except ValueError: pass
     load,floor=limits(cfg,sample)
-    if reason=="open": charged,available,_=basis(root,sample["host"],sample,amounts,time.time(),leases)
-    count=0 if reason!="open" or amounts is None else max(0,min(math.floor((load-charged)/cost[0]),math.floor((available-floor)/cost[1]),(math.floor((sample["freeGiB"]-cfg["LOCAL_MIN_FREE_GIB"]-amounts[2])/cost[2]) if cost[2] else math.inf)))
+    cpu=details.get("cpu")
+    available=details.get("availableBeforeFloorGiB")
+    count=0 if reason!="open" else max(0,min(math.floor(cpu["availableCores"]/cost[0]),math.floor((available-floor)/cost[1]),(math.floor((sample["freeGiB"]-cfg["LOCAL_MIN_FREE_GIB"]-amounts[2])/cost[2]) if cost[2] else math.inf)))
     return {os.uname().nodename:dict(claims=count,gate="headroom" if reason=="open" else reason,
                                    cores=numeric_metric(sample["cores"],True),memGiB=numeric_metric(sample["totalGiB"],True),loadLimit=load,memoryFloorGiB=floor,
                                    load5=numeric_metric(sample.get("load5")),availableGiB=numeric_metric(sample.get("availableGiB")),pressure=numeric_metric(sample.get("pressure")),freeGiB=numeric_metric(sample.get("freeGiB")),diskFloorGiB=cfg["LOCAL_MIN_FREE_GIB"],
-                                   reserved=amounts,held=len(claims(root)),dynamic=activated(root))}
+                                   reserved=amounts,cpu=cpu,held=len(claims(root)),dynamic=activated(root))}
 
 
 def main():
@@ -455,7 +506,7 @@ def main():
             print("dynamic_gate="+("OPEN" if opened else "CLOSED")+" dynamic_reason="+detail["gate"]+
                   " dynamic_claims="+str(detail["claims"])+" dynamic_reserved="+json.dumps(json_safe(detail.get("reserved")),separators=(",",":"))+
                   " dynamic_memory_floor_gib="+str(detail.get("memoryFloorGiB"))+
-                  " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB")))
+                  " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB"))+cpu_summary(detail))
             sys.exit(0 if opened else 5)
         if args.action=="status" and not args.json:
             status_rows(root,args.resource)

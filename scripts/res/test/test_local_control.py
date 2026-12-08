@@ -21,7 +21,7 @@ class LocalCapacityTests(unittest.TestCase):
         self.original=("heavy-build\tslot\topen\t-\tFull build\n"+"".join(f"heavy-lane-{i}\tslot\topen\t-\tLocal lane\n" for i in range(1,4))).encode()
         (self.root/"resources.tsv").write_bytes(self.original.replace(b"Full build",b"Full build dynamic-local"))
         (self.root/"machine.conf").write_text("# fixture\n")
-        self.sample=dict(at=time.time(),host=os.uname().nodename,cores=14,totalGiB=64,load5=0,
+        self.sample=dict(at=time.time(),host=os.uname().nodename,cores=14,totalGiB=64,load5=0,cpuIdleFraction=1,
                          availableGiB=64,pressure=1,freeGiB=1000,swapGiB=0,compressorGiB=0)
         self.write("sample.json",self.sample)
         self.env={**os.environ,"RES_DIR":str(self.root),"RULES_SHARED":str(self.root),
@@ -67,12 +67,26 @@ class LocalCapacityTests(unittest.TestCase):
         fourth=self.take("fourth","light")
         self.assertEqual(fourth["build-lane"],"heavy-lane-4")
         self.assertEqual(self.cli("slot-host","heavy-lane-4").returncode,0)
-        fifth=self.take("fifth","light")
-        self.assertEqual(fifth["build-lane"],"heavy-lane-5")
         self.assertEqual(self.capacity("local-light")["claims"],0)
         for i in successful: self.release("job-"+str(i))
-        self.release("fourth"); self.release("fifth")
+        self.release("fourth")
         self.assertFalse(list((self.root/"locks").glob("*.d")))
+
+    def test_short_window_admits_after_load_spike_and_reports_busy_headroom(self):
+        self.write("sample.json",{**self.sample,"load5":30,"cpuIdleFraction":0.8})
+        self.take("idle-after-spike","heavy","--wrapper")
+        self.take("parallel","heavy","--wrapper")
+        self.write("sample.json",{**self.sample,"at":time.time(),"load5":0,"cpuIdleFraction":0.25})
+        refused=self.cli("take-build",*self.args("busy"))
+        self.assertNotEqual(refused.returncode,0)
+        self.assertIn("load (idle_cores=3.5 requested_cores=4 margin_cores=1",refused.stderr)
+        self.assertIn("reserved_cores=8 starting_cores=8 admitted_builds=2",refused.stderr)
+        self.release("idle-after-spike"); self.release("parallel")
+
+    def test_stale_or_missing_cpu_window_closes(self):
+        for changes in ({"cpuWindowAt":time.time()-10},{"cpuIdleFraction":None},{"cpuIdleFraction":1.1}):
+            self.write("sample.json",{**self.sample,"at":time.time(),**changes})
+            self.assertEqual(self.capacity()["gate"],"stale-or-missing-cpu-idle")
 
     def test_real_memory_boundary_pressure_and_stale_close(self):
         for changes,reason in (({"availableGiB":15.67},"memory"),({"pressure":2},"pressure"),
@@ -87,12 +101,12 @@ class LocalCapacityTests(unittest.TestCase):
         self.take("boundary"); self.release("boundary")
 
     def test_kind_defaults_derive_from_hardware(self):
-        for profile,expected in (("heavy",3),("medium",7),("light",14)):
+        for profile,expected in (("heavy",3),("medium",6),("light",13)):
             result=self.cli("pool-capacity","local","--profile",profile)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(json.loads(result.stdout)[os.uname().nodename]["claims"],expected)
         self.write("sample.json",{**self.sample,"cores":8,"totalGiB":32,"availableGiB":32})
-        value=self.capacity(); self.assertEqual(value["claims"],4)
+        value=self.capacity(); self.assertEqual(value["claims"],3)
         self.assertEqual(value["memoryFloorGiB"],4)
         self.assertEqual(value["loadLimit"],8)
 
@@ -264,7 +278,7 @@ class LocalCapacityTests(unittest.TestCase):
 
     def test_bounded_bypass_and_fitting_head(self):
         self.write("local-waiters/0000-head.json",dict(pid=os.getpid(),controller=os.getpid(),cost=[8,16,16],bypasses=0))
-        self.write("sample.json",{**self.sample,"load5":9})
+        self.write("sample.json",{**self.sample,"load5":9,"cpuIdleFraction":0.4})
         for count in range(1,4):
             self.take("small-"+str(count),"light"); self.release("small-"+str(count))
             self.assertEqual(json.loads((self.root/"local-waiters/0000-head.json").read_text())["bypasses"],count)
