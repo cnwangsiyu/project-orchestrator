@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // No sudo, device probes, environments, session/credential files or model calls.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,7 +7,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, unsafeFile } from './lib/resource-data.mjs';
 import { lockSnapshot, matchBuildLock, observeWaiters, parseHeavyCheck, parseHeavyStatus, readLockJournal, workload } from './lib/resource-locks.mjs';
 import { parseCcacheStats, parseHubListeners } from './lib/resource-extras.mjs';
@@ -208,7 +208,7 @@ async function main() {
   if (sample.failedProbes.length) console.error(`Failed probes (UNKNOWN): ${sample.failedProbes.join(', ')}`);
   if (!sample.complete) process.exitCode = 2;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((e) => {
+if (isMain(import.meta.url)) main().catch((e) => {
   console.error(`BLOCKED: ${e.message}`);
   if (!process.argv.some(arg => ['--read-only', '--dry-run'].includes(arg))) try { notifyMonitorFailure('sampler/failed', { event: 'failed' }); } catch { console.error('Monitoring event NOT RECORDED'); }
   process.exitCode = 2;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact } from './lib/task-storage.mjs';
 import { workerFacts } from './lib/task-board.mjs';
 import { readQueue } from './lib/user-queue.mjs';
@@ -21,4 +21,4 @@ export async function main(argv = process.argv.slice(2)) {
     catch { console.log('\nFleet (24h): unavailable (resource history or registry missing/invalid).'); }
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error => { console.error(`status: ${error.message}`); process.exitCode = 1; });
+if (isMain(import.meta.url)) main().catch(error => { console.error(`status: ${error.message}`); process.exitCode = 1; });

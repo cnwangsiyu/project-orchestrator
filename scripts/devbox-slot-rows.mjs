@@ -1,8 +1,7 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // Print proposed TSV only. Never install rows or mutate the live registry.
 import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export function slotRows(text, host, count, first) {
   if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.split('.').some(n => Number(n) > 255) || !Number.isInteger(count) || count < 1 || count > 64 || !Number.isSafeInteger(first + count) || first < 1) throw Error('invalid host/count/first-id');
@@ -27,7 +26,7 @@ export function slotRows(text, host, count, first) {
   }).join('\n') + '\n';
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     const args = process.argv.slice(2), opts = {};
     if (args.length !== 8) throw Error('usage: devbox-slot-rows.mjs --registry FILE --host IP --count NEW_ROWS --first-id N');

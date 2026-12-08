@@ -1,11 +1,11 @@
 #!/usr/bin/env node
+import { isMain } from '../lib/is-main.mjs';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
@@ -396,7 +396,7 @@ async function main() {
   } while (interval);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(() => {
+if (isMain(import.meta.url)) main().catch(() => {
   console.error('usage: collect.mjs [--data DIR] [--loop SECONDS]');
   process.exitCode = 1;
 });

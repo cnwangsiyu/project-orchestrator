@@ -1,8 +1,8 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // File delivery only. No session, model call, dispatch, lease change or live messaging.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { LOG, SHARED, isReadyTask, readTelemetryTail, safeId, unsafeFile } from './lib/resource-data.mjs';
 const policy = JSON.parse(fs.readFileSync(new URL('./resource-policy.json', import.meta.url), 'utf8'));
 const targetName = (s) => typeof s === 'string' && s.trim() && /^[\p{L}\p{N} ._:/+-]{1,120}$/u.test(s)
@@ -52,7 +52,7 @@ export function writeIdleHints({ samples = null, log = LOG, file = path.join(SHA
     return delivered;
   } finally { fs.closeSync(fd); fs.unlinkSync(lock); }
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     if (process.argv.length !== 2) throw Error('usage: node resource-idle-hint.mjs');
     writeIdleHints();

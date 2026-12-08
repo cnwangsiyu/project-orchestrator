@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { readFleet, formatFleet } from './lib/fleet-report.mjs';
 
 export function main(argv = process.argv.slice(2)) {
@@ -21,6 +21,6 @@ export function main(argv = process.argv.slice(2)) {
   const report = readFleet({ now, since });
   console.log(json ? JSON.stringify(report, null, 2) : formatFleet(report));
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   try { main(); } catch (error) { console.error(`fleet-report: ${error.message}`); process.exitCode = 1; }
 }

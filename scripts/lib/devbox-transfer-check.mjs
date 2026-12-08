@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './is-main.mjs';
 // Inspect source locally. Only path/key/count metadata can leave this process.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -519,7 +520,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   return findings;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   let lastProgress = { phase: 'startup', blobsDiscovered: 0, blobsProcessed: 0, cacheHits: 0 };
   const printProgress = () => process.stderr.write(`scanProgress phase=${lastProgress.phase} blobsDiscovered=${lastProgress.blobsDiscovered} blobsProcessed=${lastProgress.blobsProcessed} cacheHits=${lastProgress.cacheHits}\n`);
   process.on('SIGTERM', () => { activeBatch?.kill('SIGTERM'); printProgress(); process.exit(143); });

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
+import { isMain } from '../lib/is-main.mjs';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { classifyBoardHealth } from './collect.mjs';
 
@@ -168,7 +168,7 @@ async function main() {
   server.listen(port, values.host);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(() => {
+if (isMain(import.meta.url)) main().catch(() => {
   console.error('board server: check --host, --port, --data and the private --token-file');
   process.exitCode = 1;
 });

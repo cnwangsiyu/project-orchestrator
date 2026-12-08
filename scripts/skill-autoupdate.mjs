@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // SessionStart does local work only; a detached copy performs the network fetch.
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -241,11 +242,10 @@ export async function autoupdate({ budgetMs = 180 } = {}) {
 }
 
 // Imports must not await filesystem I/O before the caller can arm its deadline.
-// Installed/symlinked copies retain this basename; only direct CLI execution needs canonicalization.
-if (path.basename(process.argv[1] ?? '') === path.basename(script)
-  && await fs.realpath(process.argv[1]).catch(() => '') === script) {
+if (isMain(import.meta.url)) {
   try {
-    if (process.argv[2] === '--fetch') await fetchWorker(...process.argv.slice(3));
+    if (process.argv.includes('--help') || process.argv.includes('-h')) console.log('usage: skill-autoupdate.mjs [--status|--run]');
+    else if (process.argv[2] === '--fetch') await fetchWorker(...process.argv.slice(3));
     else for (const row of await updatePass({ status: process.argv.includes('--status'), budgetMs: process.argv.includes('--run') ? 30000 : 5000 })) console.log(JSON.stringify(row));
   } catch { /* Fail open, including when Git/shared storage is unavailable. */ }
 }

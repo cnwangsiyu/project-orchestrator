@@ -1,10 +1,10 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // Owner entry point; normal workers never run this against a live devbox.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { execute, readRegistry } from './devbox-run.mjs';
 import { treeSettings, treePython } from './lib/devbox-trees.mjs';
 
@@ -94,7 +94,7 @@ print(json.dumps({'trees':trees,'roots':roots}))
   } finally { clearInterval(watch); for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.removeListener(signal, stop); }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const args = process.argv.slice(2);
   try {
     if (args[0] === '--enabled' && args.length === 2) console.log(treeSettings(shared())[args[1].split('@')[1]] ? 'enabled' : 'disabled');

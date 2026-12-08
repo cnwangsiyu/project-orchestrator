@@ -1,7 +1,6 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { exportSource } from './lib/devbox-export.mjs';
 
 export function parseArgs(args) {
@@ -20,7 +19,7 @@ export function parseArgs(args) {
   }
   return opts;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     const result = await exportSource(parseArgs(process.argv.slice(2)));
     console.log(JSON.stringify({ status: result.status, findingCount: result.findings.length, rewriteCount: result.receipts.reduce((sum, r) => sum + (r.rewritten || 0), 0), hydratedLfsCount: result.hydratedLfs.length }));

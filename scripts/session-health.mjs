@@ -1,9 +1,9 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { rulesShared } from './lib/global-rules.mjs';
 import { heartbeatFile } from './lib/hook-heartbeat.mjs';
@@ -237,8 +237,11 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
   } finally { release(); }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { await scanSessionHealth(); }
+if (isMain(import.meta.url)) {
+  try {
+    if (process.argv.includes('--help') || process.argv.includes('-h')) console.log('usage: session-health.mjs');
+    else await scanSessionHealth();
+  }
   catch {
     // Do not log raw CLI output or job metadata.
     console.error('session health could not complete its scan');

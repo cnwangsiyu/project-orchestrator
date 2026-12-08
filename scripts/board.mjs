@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { parseOptions, oneLine } from './lib/task-storage.mjs';
 import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoard, visibleBoard } from './lib/task-board.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
@@ -45,4 +45,4 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(error => { console.error(`board: ${error.message}`); process.exitCode = 1; });
+if (isMain(import.meta.url)) main().catch(error => { console.error(`board: ${error.message}`); process.exitCode = 1; });

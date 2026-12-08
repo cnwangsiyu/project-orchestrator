@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // Linux work runs under a public res hold; this process never takes a mini lane.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -4442,9 +4443,7 @@ async function main(args) {
   }
 }
 
-// Node resolves module paths through symlinks (including macOS /var -> /private/var).
-// Compare both real paths so an aliased CLI entry still runs main and writes its summary.
-if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(script)) {
+if (isMain(import.meta.url)) {
   if (process.argv[2] === '--internal-shard' && process.send) {
     process.once('message', async opts => {
       try { const result = await shard(opts); process.send(result, () => { process.disconnect(); process.exit(result.exit); }); }

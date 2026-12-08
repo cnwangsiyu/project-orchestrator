@@ -1,7 +1,7 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { rulesShared } from './lib/global-rules.mjs';
 import { appendEvent, readEvents, validOwner } from './lib/worker-events.mjs';
@@ -75,7 +75,7 @@ export function checkResidents({ shared = rulesShared(), now = Date.now(), notif
   return { status: errors.length ? 'UNKNOWN' : missing.length ? 'MISSING' : 'HEALTHY', residents, missing, errors };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args.some(arg => !['--read-only', '--json'].includes(arg))) throw Error('unknown resident-check option');
   const result = checkResidents({ notify: !args.includes('--read-only') });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { GIB, LOG, SHARED, readJsonl, readRegistry, TERMINAL, unsafeFile } from './lib/resource-data.mjs';
 import { assessThresholds, inspectLockInterval, reviewLockTiming } from './lib/resource-lock-review.mjs';
 import { reviewExtras } from './lib/resource-extras.mjs';
@@ -263,4 +263,4 @@ async function main() {
   console.log(json ? JSON.stringify(r, null, 2) : formatReview(r) + (errors.length ? `\nRead errors: ${errors.join('; ')}` : ''));
   if (!r.coverage.observedMinutes || errors.length || (!stdin && !explicitInput && !fresh)) process.exitCode = 2;
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((e) => { console.error(`BLOCKED: ${e.message}`); process.exitCode = 2; });
+if (isMain(import.meta.url)) main().catch((e) => { console.error(`BLOCKED: ${e.message}`); process.exitCode = 2; });

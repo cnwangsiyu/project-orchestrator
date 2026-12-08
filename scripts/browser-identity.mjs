@@ -1,8 +1,7 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import http from 'node:http';
-import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
 const usage = 'usage: browser-identity.mjs serve [--minutes N] [--once]\nBind 127.0.0.1 on a free port, print a URL and random machine-proof token, and serve it as plain text for N minutes (default 10). --once stops after the first valid hit.\n';
 export function parseIdentityArgs(args) {
@@ -52,7 +51,7 @@ export async function serveIdentity({ minutes = 10, once = false } = {}) {
   return { url: `http://127.0.0.1:${server.address().port}/identity`, token, expiresAt, server, close, closed };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     const options = parseIdentityArgs(process.argv.slice(2));
     if (options.help) process.stdout.write(usage);

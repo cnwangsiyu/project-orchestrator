@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact, oneLine } from './lib/task-storage.mjs';
 import { addQuestion, updateQuestion, readQueue, queueOpen } from './lib/user-queue.mjs';
 import { answerBoardCard } from './board/card-answer.mjs';
@@ -38,6 +38,6 @@ export function main(argv = process.argv.slice(2)) {
   } else updateQuestion(id, cmd);
   console.log(`${cmd}: ${id}`);
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   try { main(); } catch (error) { console.error(`user-queue: ${error.message}`); process.exitCode = 1; }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { checkedMaskPath } from './lib/masking-scope.mjs';
@@ -230,7 +230,7 @@ export function findMaskArtifacts(repo, directories = [], { allUntrackedText = f
     scannedFiles, scannedBytes, groups: [...groups.values()].map(group => ({ directory: group.directory, files: group.files.size, count: group.count })) };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     const args = process.argv.slice(2), directories = [], options = { excludes: [] };
     const limits = { '--max-files': 'maxFiles', '--max-seconds': 'maxDurationMs', '--max-bytes': 'maxBytes' };

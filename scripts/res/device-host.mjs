@@ -1,3 +1,4 @@
+import { isMain } from '../lib/is-main.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -59,8 +60,11 @@ function linkProbe(id, target) {
   console.log('connected');
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { linkProbe(process.argv[2], process.argv[3]); }
+if (isMain(import.meta.url)) {
+  try {
+    if (process.argv.includes('--help') || process.argv.includes('-h')) console.log('usage: device-host.mjs DEVICE TARGET');
+    else linkProbe(process.argv[2], process.argv[3]);
+  }
   catch (error) {
     if (error.exitCode === 4) console.log(error.message);
     console.error(error.message);

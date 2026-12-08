@@ -1,13 +1,12 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { checkedLogStat, readLogText, redactLogFile } from './lib/log-redaction.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { assertMaskTarget, scopeForDirectory, checkedMaskPath, worktreeFor, markedFileScope, safeTempRoot } from './lib/masking-scope.mjs';
 
-const script = fileURLToPath(import.meta.url);
 const extensions = /\.(?:log|txt|out)$/i;
 
 function textLog(file, stat) {
@@ -126,7 +125,7 @@ function usage() {
   return 2;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === script) {
+if (isMain(import.meta.url)) {
   const args = process.argv.slice(2); let dryRun = false, force = false;
   let runDirectory, runId, taskDirectory;
   while (args[0]?.startsWith('--')) {

@@ -1,15 +1,14 @@
 #!/usr/bin/env node
+import { isMain } from './is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { redactLogFile } from './log-redaction.mjs';
 import { unsafeFile } from './resource-data.mjs';
 import { maskLogText } from './nightly-audit.mjs';
 import { assertMaskTarget } from './masking-scope.mjs';
 import { privateKeyBlockStream } from './private-key-blocks.mjs';
 
-const script = fileURLToPath(import.meta.url);
 const signals = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143, SIGKILL: 137, SIGQUIT: 131 };
 
 function writeAll(fd, chunk) {
@@ -52,7 +51,7 @@ export async function runWithMaskedLog(logFile, command, args) {
   return result.code ?? signals[result.signal] ?? 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === script) {
+if (isMain(import.meta.url)) {
   const separator = process.argv.indexOf('--', 2);
   if (separator !== 3 || process.argv.length < 5) {
     console.error('usage: run-with-masked-log.mjs /absolute/build.log -- command [args...]');

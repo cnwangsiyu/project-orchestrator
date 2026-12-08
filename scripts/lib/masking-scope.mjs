@@ -1,9 +1,9 @@
+import { isMain } from './is-main.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
 const markerName = '.mask-output-owner.json';
 const owned = new Map();
@@ -170,7 +170,7 @@ export function scopeForDirectory(directory, runId) {
   return scope;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     if (process.argv.length !== 4 || process.argv[2] !== 'check-new-file') throw Error('usage: masking-scope.mjs check-new-file FILE');
     const file = process.argv[3];

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // Cable-only Darwin execution. Remote work never acquires a main-mini lane.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -381,6 +382,6 @@ async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runCont
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch(error => { console.error(error.message); process.exitCode=1; });
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
+import { isMain } from './lib/is-main.mjs';
 // Owner-operated atomic migration. Default is a read-only unified diff.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 const oldId = /^devbox-cn-(?:\d+|light(?:-\d+)?)$/;
 const tag = (text, name) => new RegExp(`(?:^|\\s)${name}=([^\\s]+)`).exec(text)?.[1];
 export function migrate(text, facts = {}) {
@@ -111,6 +111,6 @@ export function main(args) {
   atomic(file, proposal.text, mode);
   console.log('Applied. Rollback: node scripts/devbox-host-migrate.mjs --registry ' + file + ' --backup ' + backup + ' --rollback');
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
