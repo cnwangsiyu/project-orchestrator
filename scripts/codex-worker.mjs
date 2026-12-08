@@ -435,7 +435,8 @@ const originalBrief = args => {
   const dir = routeFlag(args, 'task-dir');
   if (typeof dir === 'string' && dir !== '<task dir>') return path.resolve(dir, 'brief.md');
   if (typeof opts['task-dir'] === 'string') return path.join(opts['task-dir'], 'brief.md');
-  return typeof opts.log === 'string' ? path.resolve(path.dirname(opts.log), 'brief.md') : null;
+  const output = [opts.log, opts.out].find(file => typeof file === 'string');
+  return output ? path.resolve(path.dirname(output), 'brief.md') : null;
 };
 const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, beforeRoute } = {}) => {
   const args = parseRouteArgs(opts['route-args']);

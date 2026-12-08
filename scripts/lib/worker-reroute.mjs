@@ -256,6 +256,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const { maskSuccessorMessage, successorPreamble } = await import('./worker-handoff.mjs');
   const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${cutover ? 'was queued when the handoff began' : missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
   const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
+  const brief = opts.brief ?? routeFlag(args, 'brief') ?? (sizeHandoff ? path.join(taskDir, 'brief.md') : null);
+  const renderPreamble = (sameProvider, queueHandoff) => fresh ? successorPreamble({
+    name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name, taskDir, brief, out: opts.out,
+    from, reason, laneSummary, sameProvider, queueHandoff,
+    launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     ...(queueSourceFromReceipt ? { queueSourceFromReceipt } : {}),
@@ -265,7 +270,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
-      continuationPrompt: message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
+      continuationPrompt: sizeHandoff ? null : message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
   const previewId = cutover ? state.cancellationEvidenceId : null;
   if (cutover) {state.cancellationEvidenceId=null;state.pendingCancellationId=previewId;}
@@ -290,6 +295,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   }
   let route;
   try {
+    // A recovery command can choose another account. Save the request with the
+    // bounded preamble without inlining the predecessor's task or final output.
+    if (sizeHandoff) {
+      const preamble = renderPreamble(false);
+      if (!preamble) throw Error('oversized replacement requires a fresh thread with a handoff preamble');
+      state.recovery.continuationPrompt = `${preamble}\n\n${message}`;
+    }
     persist();
     const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000, ...(previewId?{env:{...process.env,ORCH_QUEUE_PREFLIGHT:previewId}}:{}) });
     if (routed && routed.code !== 0) throw Object.assign(Error(`route exited ${routed.code}`), { exitCode: routed.code });
@@ -366,10 +378,6 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     persist();console.log(`reroute-needs-user: ${state.error.message}`);return REROUTE_EXIT.needsUser;
   }
   let stoppedSource, sourceResult;
-  const renderPreamble = sameProvider => fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
-    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary, sameProvider,
-    launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt,
-    queueHandoff:sourceFirst?{cwd:sourceWorkspace,turn:stoppedSource}:null }) : null;
   if (!strongNext && !pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.personalQueueWaitMinutes} min → personal ${pick.account} by routing`);
@@ -580,9 +588,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     delete state.pendingCancellationId;
     state.status='source-stopped';trackCutover('source-first-stopped');persist();
   }
-  const preamble = renderPreamble(pick.vendor === 'codex' && to.account === from.account);
+  const queueHandoff = sourceFirst ? { cwd: sourceWorkspace, turn: stoppedSource } : null;
+  const preamble = renderPreamble(pick.vendor === 'codex' && to.account === from.account, queueHandoff);
   // Capture context before the successor can overwrite the predecessor's output.
-  const reviewPreamble = route.secondOpinion ? renderPreamble(false) : null;
+  const reviewPreamble = route.secondOpinion ? renderPreamble(false, queueHandoff) : null;
   const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
   const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
   if(selection&&pick.vendor==='claude') {
@@ -625,10 +634,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   }
   childArgs.push('--reroute-hop-at', String(record.t));
   for (const key of ['owner', 'brief', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
-    if (typeof opts[key] === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
+    const value = sizeHandoff && key === 'brief' ? brief : opts[key];
+    if (typeof value === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
       const i = childArgs.indexOf(`--${key}`);
       if (i >= 0) childArgs.splice(i, 2);
-      childArgs.push(`--${key}`, opts[key]);
+      childArgs.push(`--${key}`, value);
     }
   }
   state.status = 'following'; state.recovery.workerArgs = childArgs; persist();

@@ -122,8 +122,9 @@ const run = (label, config = {}, flags = [], options = {}) => {
   let routeArgs = [options.category ?? (options.strong && !hardStrong ? 'implement' : 'implement-hard'), '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
     '--failures', '0', ...(!options.strong ? ['--exclude-account', 'main,b'] : []), ...flags];
   if (options.template) for (const key of ['cwd', 'task-dir']) routeArgs = setRouteFlag(routeArgs, key, null);
+  if (options.plainTurn) routeArgs = setRouteFlag(routeArgs, 'task-dir', null);
   const priorFinal = options.turn && path.join(task, 'final.md');
-  const brief = path.join(dir, 'original', 'brief.md');
+  const brief = options.plainTurn ? path.join(task, 'brief.md') : path.join(dir, 'original', 'brief.md');
   const fixtureValue = 'fixture-value-to-mask';
   if (options.handoff) {
     fs.writeFileSync(path.join(task, 'task.md'), `# Fixture original task\n\n- Local commit only; no push or live devices.\n${options.handoff === 'large' ? 'OVERSIZED_TASK_BODY'.repeat(4096) : 'Do not redo finished steps.'}\n`);
@@ -143,7 +144,9 @@ const run = (label, config = {}, flags = [], options = {}) => {
     const launchDir = path.join(dir, 'worker-launches', sourceAccount);
     fs.mkdirSync(launchDir, { recursive: true });
     fs.writeFileSync(path.join(launchDir, 'fixture.json'), JSON.stringify({ account: sourceAccount, thread: 'fixture', t: now - min,
-      defaults: { brief, ...(!options.noRouteArgs && { 'route-args': JSON.stringify(routeArgs) }) } }));
+      defaults: { ...(options.plainTurn ? { cwd: dir, model: source, effort: 'high', sandbox: 'workspace-write', name: label,
+        owner: OWNER, 'task-dir': task, out: priorFinal } : { brief }),
+        ...(!options.noRouteArgs && { 'route-args': JSON.stringify(routeArgs) }) } }));
     fs.writeFileSync(priorFinal, `Completed the first step.\n## New turn message\n${OWNER_MESSAGE_BOUNDARY}\n${'x'.repeat(6400)}\nOmitted tail\n`);
     if (options.turn === 'guard') {
       const rolloutDir = path.join(traeHome, 'sessions', '2026', '11', '29');
@@ -152,8 +155,10 @@ const run = (label, config = {}, flags = [], options = {}) => {
       fs.writeFileSync(rollout, ''); fs.truncateSync(rollout, 6 * 1024 * 1024);
     }
   }
-  const command = ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', sourceAccount,
-    ...(options.turn ? ['turn', '--thread', 'fixture'] : ['start']), '--cwd', dir, '--model', source,
+  const entry = ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', sourceAccount,
+    ...(options.turn ? ['turn', '--thread', 'fixture'] : ['start'])];
+  const prompt = options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.';
+  const command = options.plainTurn ? [...entry, prompt] : [...entry, '--cwd', dir, '--model', source,
     '--effort', 'high', '--sandbox', 'workspace-write', '--name', label,
     '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7',
     // A template can omit the route flag; log/out paths are not task identity.
@@ -168,7 +173,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.requireModel ? ['--require-model'] : []),
     ...(options.workerBackground ? ['--background'] : []),
     ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
-    options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.'];
+    prompt];
   // This outer watchdog covers process startup and result cleanup as well as
   // the fixture's own queue/settlement deadlines, which are asserted below.
   const childOptions = { env, encoding: 'utf8', timeout: options.timeoutMs ?? 60000 };
@@ -486,11 +491,13 @@ try {
     assert.equal(r.calls.filter(c => c.method === 'turn/start').length, 1);
   }
   console.log('ok   unrelated HTTP failures and policy blocks leave the TTADK model catalog intact');
-  for (const turn of ['guard', 'provider']) {
+  for (const turn of ['guard', 'provider', 'plain-turn']) {
+    const guard = turn !== 'provider';
     const r = run('size-' + turn, { mode: 'size' }, ['--failure-kind=quality'],
-      { turn, handoff: turn === 'guard' ? 'small' : 'large' });
+      { turn: guard ? 'guard' : 'provider', plainTurn: turn === 'plain-turn', handoff: guard ? 'small' : 'large' });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     const successor = r.calls.find(c => c.method === 'turn/start' && c.params.threadId === 'fresh-successor');
+    assert.ok(successor, `${turn}: expected a fresh successor turn`);
     const prompt = successor.params.input[0].text;
     assert.ok(prompt.includes(r.brief));
     assert.match(prompt, /Prior thread: fixture/);
@@ -500,7 +507,7 @@ try {
     assert.ok(prompt.includes(`> ${OWNER_MESSAGE_BOUNDARY}`));
     assert.match(prompt, /Commit SHAs mentioned by the predecessor: .*e27ad1ce/);
     assert.ok(Buffer.byteLength(prompt) < 24000);
-    if (turn === 'guard') assert.match(prompt, /# Fixture original task/);
+    if (guard) assert.match(prompt, /# Fixture original task/);
     else {
       assert.match(prompt, /Original task instructions: .*task\.md.*contents not included/);
       assert.ok(!prompt.includes('OVERSIZED_TASK_BODY'));
@@ -508,16 +515,23 @@ try {
     assert.match(prompt, /Completed the first step/);
     assert.match(prompt, /Prior final truncated/);
     assert.ok(!prompt.includes(r.fixtureValue) && !prompt.includes('Omitted tail'));
-    assert.match(prompt, /Verify the result of the first step/);
+    assert.ok(prompt.endsWith(`${OWNER_MESSAGE_BOUNDARY}\n\nVerify the result of the first step.`));
     assert.match(prompt, /Verify what the prior thread already did before redoing side effects/);
-    assert.equal(routeFlag(recovery(r).routeArgs, 'failure-kind'), 'infra');
-    assert.equal(recovery(r).recovery.continuationPrompt, 'Verify the result of the first step.');
+    const receipt = recovery(r);
+    assert.equal(routeFlag(receipt.routeArgs, 'failure-kind'), 'infra');
+    assert.equal(routeFlag(receipt.recovery.workerArgs, 'brief'), r.brief);
+    const recoveryPrompt = receipt.recovery.continuationPrompt;
+    checkBoundary(recoveryPrompt);
+    assert.ok(recoveryPrompt.includes(r.brief));
+    assert.match(recoveryPrompt, /Prior final message: .*contents not included/);
+    assert.ok(recoveryPrompt.endsWith(`${OWNER_MESSAGE_BOUNDARY}\n\nVerify the result of the first step.`));
+    assert.ok(Buffer.byteLength(recoveryPrompt) < 24000 && !recoveryPrompt.includes(r.fixtureValue));
     const handoff = events(r).find(row => row.event === 're-routed');
     assert.deepEqual([handoff.reason, handoff.thread, handoff.successorThread], ['thread-too-large', 'fixture', 'fresh-successor']);
     assert.match(handoff.finalLine, /thread-too-large.*successor thread=fresh-successor/);
     assert.deepEqual(boardLinks(r), [{ thread: 'fixture', account: 'trae' }, { thread: 'fresh-successor', account: successor.account }]);
     assert.equal(r.stdout.match(/added successor preamble/g)?.length, 1);
-    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, turn === 'guard' ? 1 : 2);
+    assert.equal(r.calls.filter(c => c.method === 'turn/start').length, guard ? 1 : 2);
     assert.ok(!r.calls.some(c => c.method === 'thread/read' && c.params.threadId === 'fixture' && c.params.includeTurns));
     const stateFiles = [path.join(r.task, 'reroute.json'), path.join(r.dir, 'worker-events.jsonl'),
       path.join(r.dir, 'worker-launches', 'trae', 'fixture.json'), path.join(r.task, 'final.md')];
