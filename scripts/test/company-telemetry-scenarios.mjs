@@ -211,99 +211,54 @@ globalThis.WebSocket = class {
     assert.equal(terminal.state, 'ready'); assert.equal(terminal.position, undefined);
   }
   console.log('ok   real worker queue printing: cumulative 10% moves, pending state changes, minute throttle and ready/requeue');
-  // Optimistic-launch patience (addendum, 2026-11-13 night): a measured drain predicts a start later than the deadline
-  // passed by route.mjs, so the worker interrupts its queued turn, prints the re-route line and exits 7. No turn/completed
-  // is sent: the point is the clean stop, not a finished turn.
+  // Keep the telemetry coverage for moving, high-frequency and rising
+  // queues. The router deliberately fails, so no source may be interrupted.
   const patienceTransport = path.join(tmp, 'patience-transport.mjs');
-  let patienceCase = 0;
-  const freshPatienceThread = () => {
-    const thread = `patience-fixture-${++patienceCase}`;
-    fs.writeFileSync(path.join(workerHome, 'thread-models.json'), JSON.stringify({ [thread]: 'GPT-6.1-Sol' }));
-    return thread;
-  };
   fs.writeFileSync(patienceTransport, `
 import fs from 'node:fs';
+if (process.argv[1]?.endsWith('/route.mjs')) process.exit(2);
 const thread = process.env.FIXTURE_PATIENCE_THREAD;
 globalThis.WebSocket = class {
   constructor() { setImmediate(() => this.onopen()); }
   close() {}
   send(raw) {
-    const m = JSON.parse(raw);
-    if (m.id == null) return;
-    if (m.method === 'turn/interrupt') {
-      fs.appendFileSync(process.env.FIXTURE_INTERRUPT_LOG, JSON.stringify(m.params)+'\\n');
-      if (process.env.FIXTURE_INTERRUPT_MODE === 'silent') return;
-      if (process.env.FIXTURE_INTERRUPT_MODE === 'close') { setTimeout(() => this.onclose(), 50); return; }
-      setTimeout(() => this.onmessage({data:JSON.stringify({id:m.id,
-        ...(process.env.FIXTURE_INTERRUPT_MODE === 'error' ? {error:{code:-1,message:'fixture cancel failure'}} : {result:{}})})}), 50);
-      return;
-    }
-    setImmediate(() => {
-      this.onmessage({data:JSON.stringify({id:m.id,result:{thread:{turns:[{id:'turn',status:'inProgress'}]}}})});
-      if (m.method !== 'thread/read') return;
-      setTimeout(() => {
-        const notify = (params) => this.onmessage({data:JSON.stringify({method:'queue/status',params})});
-        const base = Date.now(); let clock = base; Date.now = () => clock;
-        for (const [offset, state, position] of JSON.parse(process.env.FIXTURE_QUEUE_EVENTS || '[]')) {
-          clock = base + offset;
-          notify({threadId:thread,turnId:'turn',state,position});
+    const m=JSON.parse(raw);
+    if(m.id==null)return;
+    if(m.method==='turn/interrupt')fs.appendFileSync(process.env.FIXTURE_INTERRUPT_LOG,JSON.stringify(m.params)+'\\n');
+    setImmediate(()=>{
+      this.onmessage({data:JSON.stringify({id:m.id,result:{thread:{turns:[{id:'turn',status:'inProgress',items:[]}]}}})});
+      if(m.method!=='thread/read'||this.followed)return;
+      this.followed=true;
+      setTimeout(()=>{
+        const notify=(method,params)=>this.onmessage({data:JSON.stringify({method,params:{threadId:thread,turnId:'turn',...params}})});
+        const realNow=Date.now,base=realNow();
+        for(const [offset,state,position] of JSON.parse(process.env.FIXTURE_QUEUE_EVENTS)) {
+          Date.now=()=>base+offset;notify('queue/status',{state,position});
         }
-        if (process.env.FIXTURE_COMPLETE) setTimeout(()=>this.onmessage({data:JSON.stringify({method:'turn/completed',
-          params:{threadId:thread,turnId:'turn',turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'done'}]}}})}),Number(process.env.FIXTURE_COMPLETE_DELAY||0));
-      }, 10);
+        Date.now=realNow;
+        setTimeout(()=>notify('turn/completed',{turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'done'}]}}),1200);
+      },10);
     });
   }
 };
 `);
-  let tooSlow;
-  const interruptLog = path.join(tmp, 'interrupt-log.jsonl');
-  const slowThread = freshPatienceThread();
-  try {
-    tooSlow = exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
-      'wait', '--thread', slowThread, '--queue-patience-min', '5', '--alt', 'route.mjs --exclude-model gpt-6-astra'],
-    { env: { ...env, FIXTURE_PATIENCE_THREAD: slowThread, FIXTURE_INTERRUPT_LOG: interruptLog,
-      FIXTURE_QUEUE_EVENTS: JSON.stringify([[0, 'queued', 100], [300000, 'queued', 90], [360000, 'queued', 89], [420000, 'queued', 88]]) }, encoding: 'utf8', timeout: 5000 });
-  } catch (e) { tooSlow = e; }
-  assert.equal(tooSlow.status, 7);
-  assert.match(tooSlow.stdout, /queue-too-slow: position 90, drain 2\.0\/min, elapsed wait 5\.0 min >= patience 5 — re-route: route\.mjs --exclude-model gpt-6-astra/);
-  assert.equal(tooSlow.stdout.match(/queue-too-slow:/g)?.length, 1);
-  assert.ok(!/turn completed|final:/.test(tooSlow.stdout), 'completion during cancellation cannot change the exit');
-  assert.deepEqual(fs.readFileSync(interruptLog, 'utf8').trim().split('\n').map(JSON.parse), [{threadId:slowThread,turnId:'turn'}]);
-  for (const mode of ['silent', 'error', 'close']) {
-    fs.writeFileSync(interruptLog, '');
-    const started = performance.now();
-    let result; const cancelThread = freshPatienceThread();
-    try { const stdout=exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
-      'wait', '--thread', cancelThread, '--queue-patience-min', '30', '--alt', 'schedule TTADK at its reset'],
-    {env:{...env, FIXTURE_PATIENCE_THREAD:cancelThread, FIXTURE_INTERRUPT_LOG:interruptLog, FIXTURE_INTERRUPT_MODE:mode,FIXTURE_COMPLETE:'1',FIXTURE_COMPLETE_DELAY:'3500',
-      FIXTURE_QUEUE_EVENTS:JSON.stringify([[0,'queued',887],[300000,'queued',879],[360000,'queued',875],[420000,'queued',872]])},
-      encoding:'utf8',timeout:12000}); result={status:0,stdout,stderr:''}; } catch (e) { result = e; }
-    assert.equal(result?.status??0, mode==='close'?7:0, mode);
-    assert.ok(performance.now() - started < 11000, `${mode}: wrapper follows the retained source through completion without manual interruption`);
-    assert.equal(result.stdout.match(/queue-too-slow:/g)?.length, 1, mode);
-    if(mode==='close')assert.ok(result.stderr.includes(`Source trae/${cancelThread}/turn may still be running without its follower`),'disconnect names the retained source in its loud recovery alert');
-    else assert.match(result.stdout, /turn completed/,'an unknown cancellation keeps the source followed until completion');
-    assert.equal(fs.readFileSync(interruptLog,'utf8').trim().split('\n').length,1, mode);
+  const interruptLog=path.join(tmp,'interrupt-log.jsonl');
+  for(const [name,patience,events,trigger] of [
+    ['moving',5,[[0,'queued',100],[300000,'queued',90]],/position 90, drain 2\.0\/min, elapsed wait 5\.0 min/],
+    ['rapid',30,Array.from({length:301},(_,i)=>[i*1000,'queued',887-i/15]),/predicted start/],
+    ['rising',5,[[0,'queued',90],[120000,'queued',100]],null],
+  ]) {
+    const thread=`patience-fixture-${name}`;
+    fs.writeFileSync(path.join(workerHome,'thread-models.json'),JSON.stringify({[thread]:'GPT-6.1-Sol'}));
+    const output=exec(process.execPath,['--import',patienceTransport,path.join(root,'codex-worker.mjs'),'--account','trae',
+      'wait','--thread',thread,'--queue-patience-min',String(patience),'--route-args',JSON.stringify(['analysis','--impact','service','--cwd',tmp])],{
+      env:{...env,FIXTURE_PATIENCE_THREAD:thread,FIXTURE_INTERRUPT_LOG:interruptLog,FIXTURE_QUEUE_EVENTS:JSON.stringify(events)},encoding:'utf8',timeout:6000});
+    if(trigger) { assert.match(output,trigger);assert.equal(output.match(/queue-too-slow:/g)?.length,1); }
+    else assert.doesNotMatch(output,/queue-too-slow/);
+    assert.match(output,/turn completed/);
+    assert.ok(!fs.existsSync(interruptLog),'no dispatchable replacement means no interruption');
   }
-  fs.writeFileSync(interruptLog,'');
-  let rapid; const rapidThread = freshPatienceThread();
-  try { exec(process.execPath,['--import',patienceTransport,path.join(root,'codex-worker.mjs'),'--account','trae',
-    'wait','--thread',rapidThread,'--queue-patience-min','30'],{env:{...env,FIXTURE_PATIENCE_THREAD:rapidThread,FIXTURE_INTERRUPT_LOG:interruptLog,
-      FIXTURE_QUEUE_EVENTS:JSON.stringify(Array.from({length:301},(_,i)=>[i*1000,'queued',887-i/15]))},encoding:'utf8',timeout:5000});
-  } catch(e) { rapid=e; }
-  assert.equal(rapid?.status,7,'frequent status notifications retain enough history to estimate drain');
-  assert.equal(rapid.stdout.match(/queue-too-slow:/g)?.length,1);
-  // A rising or stalled queue has no usable drain: the worker keeps waiting instead of inventing a prediction.
-  // End the synthetic turn explicitly: the referenced idle guard now keeps a quiet follower alive.
-  fs.writeFileSync(interruptLog, '');
-  const risingThread = freshPatienceThread();
-  const stillQueued = exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
-    'wait', '--thread', risingThread, '--queue-patience-min', '5', '--alt', 'route.mjs --exclude-model gpt-6-astra'],
-  { env: { ...env, FIXTURE_PATIENCE_THREAD: risingThread, FIXTURE_INTERRUPT_LOG: interruptLog, FIXTURE_COMPLETE: '1',
-    FIXTURE_QUEUE_EVENTS: JSON.stringify([[0, 'queued', 90], [120000, 'queued', 100]]) }, encoding: 'utf8', timeout: 5000 });
-  assert.ok(!/queue-too-slow/.test(stillQueued));
-  assert.match(stillQueued, /turn completed/); assert.equal(fs.readFileSync(interruptLog, 'utf8'), '');
-  console.log('ok   real worker patience: measured drain past the deadline interrupts and exits 7; stalled/rising queues wait');
+  console.log('ok   worker patience detects measured delays without interrupting when the router fails');
   console.log('\nall pass');
 } finally {
   childProcess.execFileSync = exec; syncBuiltinESMExports();

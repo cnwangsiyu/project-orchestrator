@@ -25,7 +25,7 @@ const fixtureEnv={PATH:[bin,path.dirname(process.execPath),'/usr/bin','/bin','/u
 for (const k of Object.keys(process.env)) delete process.env[k];
 Object.assign(process.env,fixtureEnv);
 const {createSnapshot,parseTaskSpec,createTaskSpec}=await import('../lib/pipeline/index.mjs');
-const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue,queueNoticeDue}=await import('../lib/queue-decision.mjs');
+const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,queueChoiceResult,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue,queueNoticeDue}=await import('../lib/queue-decision.mjs');
 const {queueStallLabel}=await import('../lib/queue-stall-watch.mjs');
 const {saveQueue}=await import('../lib/worker-queue.mjs');
 const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fallback.mjs');
@@ -343,7 +343,7 @@ try {
   f=fixture(false);
   const changed=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+10*min,policy,context:f.context,emit});
   assert.ok(!changed.options.some(o=>o.id===gone.id));
-  assert.throws(()=>requestQueueChoice(f.row,changed.noticeId,gone.id,null,now),/no current replacement.*queue retained/);
+  assert.equal(requestQueueChoice(f.row,changed.noticeId,gone.id,null,now).reasonCode,'noEligible');
   const compact=spawnSync(process.execPath,[path.join(root,'scripts/codex-worker.mjs'),'queue-choice','--notice',changed.noticeId,'--best'],
     {env:{...process.env,ORCHESTRATOR_OWNER:owner},encoding:'utf8'});
   assert.equal(compact.status,3,compact.stderr);assert.equal(JSON.parse(compact.stdout).pending,true);
@@ -529,6 +529,27 @@ try {
   assert.equal(noEligible.exitCode,15);assert.ok(noEligible.optionDiagnostics.length);
   assert.ok(noEligible.optionDiagnostics.every(o=>!o.eligible&&o.reasons.length));
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
+  const switching=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
+  const ttadkOption=switching.options.find(o=>o.type==='switch'&&o.account==='ttadk');
+  const currentFile=queueDecisionFile(f.row);
+  const requested=requestQueueChoice(f.row,switching.noticeId,ttadkOption.id,null,now);
+  assert.ok(claimQueueChoice(f.row,{policy,since:f.queue.since,now}));
+  const orphan=JSON.parse(fs.readFileSync(currentFile));delete orphan.choiceProcess;orphan.choicePid=99999999;
+  fs.writeFileSync(currentFile,JSON.stringify(orphan));
+  assert.equal(queueChoiceResult(f.row,requested.choiceId).applied,false);
+  assert.equal(JSON.parse(fs.readFileSync(currentFile)).status,'waiting','dead pre-acceptance claim clears');
+  f.raw.lanes.find(l=>l.accountId==='ttadk'&&l.modelId===ttadkOption.model).selectable=false;
+  fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+  const expiredLane=requestQueueChoice(f.row,switching.noticeId,ttadkOption.id,null,now);
+  assert.equal(expiredLane.reasonCode,'noEligible');assert.match(expiredLane.reason,/no substitute/);
+  assert.ok(expiredLane.currentOptions.some(o=>o.id==='wait'));assert.ok(!expiredLane.currentOptions.some(o=>o.id===ttadkOption.id));
+  const atLimit=JSON.parse(fs.readFileSync(currentFile));atLimit.launch.defaults['auto-reroute-depth']=2;
+  fs.writeFileSync(currentFile,JSON.stringify(atLimit));
+  const refusal=requestQueueChoice(f.row,switching.noticeId,'best',null,now);
+  assert.equal(refusal.exitCode,10);assert.equal(refusal.reasonCode,'hopLimit');
+  assert.deepEqual(refusal.availableActions.slice(0,2).map(o=>o.action),['wait','park']);
+  assert.match(refusal.availableActions.at(-1).command,/route\.mjs.*--worker/);
+  f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
   const exhausted=f.raw.accounts.find(a=>a.id==='trae');exhausted.quota=[{bucketId:SOL,usage:{used:100,limit:100,remaining:0,depleted:true,resetsAt:now+60*min}}];
   const immediateQueue={...f.queue,since:now,lastAdvanceAt:now,position:295};
   const early=notifyQueueOwner(f.row,immediateQueue,f.launch,{now,policy,context:{...f.context,snapshot:createSnapshot(f.raw)},emit:e=>e});
@@ -565,7 +586,7 @@ try {
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
-    ['thread-dispatch-rejected',null,true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+    ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -575,7 +596,7 @@ try {
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
     ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
-    if (handoffOnly && !['dispatch-rejected','accepted-dispatch-rejected','thread-dispatch-rejected','work-during-readback','ready-notice-wait','cancel-delayed','cancel-late-work','cancel-failed','cancel-unverified-rollback','cancel-unconfirmed','deadline-first-auto','ttadk'].includes(label)) continue;
+    if (handoffOnly && !/^(work-then-interrupt|overlap-)/.test(label) && !['dispatch-rejected','accepted-dispatch-rejected','thread-dispatch-rejected','work-during-readback','ready-notice-wait','cancel-delayed','cancel-late-work','cancel-failed','cancel-unverified-rollback','cancel-unconfirmed','deadline-first-auto','ttadk'].includes(label)) continue;
     fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady);
     fs.writeFileSync(process.env.ROUTE_LOG_FILE,'');
     const log=path.join(tmp,`${label}.log`),rpc=path.join(tmp,`${label}.rpc.jsonl`),out=path.join(tmp,`${label}.md`);
@@ -602,9 +623,11 @@ try {
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',SOL,
       '--effort','high','--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
       ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
-        : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30',
+        : ['--route-args',f.launch.defaults['route-args'],'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30']),
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
-    const cancelCase=label.startsWith('cancel-');
+    const workRace=label.startsWith('work-then-interrupt-'), overlap=label.startsWith('overlap-');
+    const overlapRetainsSource=overlap && !label.endsWith('source-stops');
+    const cancelCase=label.startsWith('cancel-')||overlap;
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
     const isolationRejected=['mid-resume','mid-fresh'].includes(label);
@@ -613,7 +636,7 @@ try {
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
-      complete:['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:rejectedDispatch ? 8500 : label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 12000 : 3500,
+      complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:rejectedDispatch ? 8500 : label==='cancel-silent' ? 8500 : (overlapRetainsSource||['cancel-late-work','cancel-unverified-rollback'].includes(label)) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
       workDuringSuccessorRead:label==='work-during-readback',rollbackUnconfirmed:label==='cancel-unverified-rollback',readyAfterNotice:label==='ready-notice-wait',acceptedReplacementFailure:label==='accepted-dispatch-rejected',childFails:label==='accepted-dispatch-rejected',rejectReplacementStart:label==='dispatch-rejected',rejectReplacementThread:label==='thread-dispatch-rejected',queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
       // Exercise an approval arriving after the passive completion deadline.
@@ -623,6 +646,8 @@ try {
         midWithoutReady:['mid-items-only','mid-server-request'].includes(label),midServerRequest:label==='mid-server-request',
         midSamples:strongQueue ? [5,15,16] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
       ...(fixtureCancel?{cancel:fixtureCancel}:{})};
+    if(workRace)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:Number(label.split('-').at(-1))});
+    if(overlap)Object.assign(config,{cancel:'overlap',overlap:label.slice('overlap-'.length)});
     if (label==='mid-note') config.midNote=true;
     if (label==='mid-stale') config.readyDuringRead=true;
     if (['mid-deferred','mid-no-fresh','mid-ended-pending'].includes(label)) config.chooseDuringTool=true;
@@ -637,8 +662,9 @@ try {
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
     if(label==='ready-notice-wait'){const retained=calls.find(c=>c.method==='fixture/retained-notice');assert.ok(retained);assert.equal(retained.before,retained.after,'ready metadata preserves the choosable notice');}
-    const sourceInterrupts=interrupts.filter(c=>c.model===SOL&&c.account==='trae');
-    assert.equal(sourceInterrupts.length,expectInterrupt?1:0,label);
+    const sourceInterrupts=interrupts.filter(c=>c.params.threadId==='fixture');
+    if(overlap||['cancel-unconfirmed','cancel-silent'].includes(label))assert.ok(sourceInterrupts.length>=2,label);
+    else assert.equal(sourceInterrupts.length,expectInterrupt?1:0,label);
     if (sourceInterrupts.length && (firstAuto || selection?.account) && !cancelCase) {
       const replacement = calls.findIndex(c=>c.method==='turn/start' && c.pid!==sourceInterrupts[0].pid);
       assert.ok(replacement>=0 && replacement<calls.indexOf(sourceInterrupts[0]),'successor starts before source interrupt');
@@ -755,12 +781,26 @@ try {
       assert.ok(calls.some(call=>call.method==='fixture/source-work-race'),'rollback follows observed source work');
       assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     }
-    if(label==='cancel-unconfirmed') {
-      assert.equal(interrupts.length,1,'unknown source status must not roll back the accepted replacement');
+    if(['cancel-unconfirmed','cancel-silent'].includes(label)) {
+      assert.ok(interrupts.length>=2,'unknown source status must keep the follower retrying');
       assert.equal(decision.status,'selected');
       const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
-      assert.equal(recovery.from.cancellationResult,'interruption-unconfirmed');
+      assert.equal(recovery.from.cancellationResult,'confirmed-after-reconciliation');
       assert.equal(recovery.cancellationEvidenceId,null);
+    }
+    if(workRace || overlap) {
+      const {readQueueCutover}=await import('../lib/queue-cutover.mjs');
+      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      assert.equal(readQueueCutover(owner,diagnostic.queueCutoverId).status,overlapRetainsSource?'rolled-back':'committed');
+      const failures=Object.values(decision.choiceResults);
+      assert.equal(failures.length,1,'work-start cannot write a second receipt');
+      assert.equal(failures[0].applied,!overlapRetainsSource,label);
+      if(!overlapRetainsSource)assert.equal(failures[0].successorThread,'fresh-successor-ttadk');
+      if(workRace)assert.equal(JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout).successorThread,failures[0].successorThread);
+      assert.match(fs.readFileSync(out,'utf8'),overlapRetainsSource?/DONE original/:/DONE automatic replacement/);
+      const other=interrupts.filter(c=>c.params.threadId==='fresh-successor-ttadk');
+      assert.equal(other.length===0,!overlapRetainsSource,'only the losing turn is rolled back');
+      if(overlap)assert.ok(readEvents().some(e=>e.kind==='queue-cutover-resolved'&&e.text.includes(tmp)));
     }
     if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     console.log(`PASS one-step queue choice ${label}`);

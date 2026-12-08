@@ -1,10 +1,11 @@
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
-import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn } from './queue-cutover.mjs';
+import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap } from './queue-cutover.mjs';
 import { processIdentity } from './process-identity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesLog } from './global-rules.mjs';
@@ -97,13 +98,20 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
 
 // A spawned wrapper is not launch evidence. The successor must acknowledge
 // the hub's turn/start before we ask the original follower to interrupt.
-async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity) {
-  let child, timer, exited, rejected, receipt, dispatchRejected=false;
+async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity, onStarting) {
+  let child, timer, exited, rejected, receipt, starting, dispatchRejected=false;
   let acknowledge;
   const accepted = new Promise(resolve => { acknowledge = resolve; });
   const running = runNode(script, args, {
     env: { ...process.env, WORKER_QUEUE_SUCCESSOR: JSON.stringify(cutoverIdentity) }, onSpawn: value => { child = value; },
     onMessage: message => {
+      if (message?.kind === 'reroute-successor-starting' && validWorkerIdentifier(message.thread)) {
+        starting={account:cutoverIdentity.successorAccount,thread:message.thread,worker:message.worker};
+        try {
+          onStarting(starting);
+          if(child?.connected)child.send({kind:'queue-successor-may-submit'},()=>{});
+        } catch (e) { rejected=e; if(child&&!exited)child.kill('SIGTERM'); }
+      }
       if (message?.kind === 'reroute-successor' && message.thread && message.turn) acknowledge(message);
       if (message?.kind === 'reroute-successor-rejected') dispatchRejected=true;
       if (message?.kind === 'reroute-successor-failed') rejected=Error('replacement failed before source interruption');
@@ -138,14 +146,21 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity)
     // touch any worker other than the child we started for this attempt.
     if (child && !exited) child.kill('SIGTERM');
     await running.catch(() => {});
-    if (receipt) {
-      const record={...(readQueueCutover(cutoverIdentity.owner,cutoverIdentity.id)??cutoverIdentity),owner:cutoverIdentity.owner,source:cutoverIdentity.source,
-        successor:{account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker}};
-      const turn=await readQueueCutoverTurn(record.successor).catch(()=>null);
+    const target = receipt ? {account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker} : starting;
+    if (dispatchRejected && !receipt) error.rollbackConfirmed=true;
+    else if (target) {
+      // turn/start may have succeeded at the hub without its reply reaching
+      // the child. Inspect only the fresh thread it identified before dispatch.
+      if (!target.turn && target.account!=='cursor') {
+        const turns=await readQueueCutoverTurns(target).catch(()=>null);
+        if(turns?.length===1) target.turn=turns[0].id;
+      }
+      let turn=target.turn||target.account==='cursor' ? await readQueueCutoverTurn(target).catch(()=>null) : null;
+      if(turn?.status==='inProgress') turn=await stopQueueCutoverTurn(target);
       error.rollbackConfirmed=['interrupted','cancelled','failed','completed'].includes(turn?.status);
-      error.rollbackUnconfirmed=!error.rollbackConfirmed;
-      if(error.rollbackUnconfirmed)alertQueueCutover(record,'Codex successor rollback could not be verified');
-    } else error.rollbackConfirmed=dispatchRejected;
+      if(target.turn) error.successor=target;
+    } else error.rollbackConfirmed=cutoverIdentity.successorAccount!=='cursor'; // No turn/start was sent by the exited hub child.
+    error.rollbackUnconfirmed=!error.rollbackConfirmed;
     throw error;
   } finally { clearTimeout(timer); }
 }
@@ -339,19 +354,19 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const handoff = async () => {
     fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
     try { fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n'); }
-    finally { if (!sizeHandoff) await onHandoff(); }
+    finally { if (!sizeHandoff) await onHandoff(from.cancellationResult); }
     if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} ${from.cancellationResult ?? 'interruption status unavailable'} after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
     console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
   };
   const transaction = cutover ? {id:randomUUID(),owner:selection?.owner??opts.owner, name:opts.name,project:routeFlag(args,'project'),
-    pid:process.pid,controller:processIdentity(process.pid),noticeId:selection?.noticeId??null,
+    pid:process.pid,controller:processIdentity(process.pid),noticeId:selection?.noticeId??null,cwd:opts.cwd??route.plan?.task?.cwd,
     source:{account:from.account,thread:from.threadId,turn:from.turnId},sourceWorker:predecessor??null,successor:null} : null;
   if(transaction)state.queueCutoverId=transaction.id;
   const trackCutover = status => {
     if (transaction?.owner) writeQueueCutover({...transaction,status});
   };
   const commit = async (receipt, checkSuccessor = () => {}) => {
-    transaction.successor={account:to.account,thread:receipt.thread,turn:receipt.turn,...(receipt.worker?{worker:receipt.worker}:{})};
+    transaction.successor={account:to.account,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker,cwd:routeFlag(pick.workerArgs??[],'cwd')??route.plan?.task?.cwd};
     transaction.successorWorker=receipt.worker??null;
     trackCutover('accepted');
     onMessage?.({kind:'reroute-successor',...receipt});
@@ -366,30 +381,52 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       }
     };
     verifySuccessor.assertCurrent=()=>checkSuccessor.assertCurrent?.();
-    record.cancellationResult = from.cancellationResult = await cutover(verifySuccessor, () => trackCutover('interrupting'));
-    const uncertain = from.cancellationResult==='interruption-unconfirmed';
-    if(from.cancellationResult==='confirmed-failed')from.workStarted=true;
-    if (!uncertain && !['interrupted-work-unconfirmed','confirmed-failed'].includes(from.cancellationResult)) state.cancellationEvidenceId=state.pendingCancellationId;
-    delete state.pendingCancellationId;state.sourceInterruptionUnconfirmed=uncertain;
+    let result = await cutover(verifySuccessor, () => {
+      transaction.interruptingAt=Date.now();trackCutover('interrupting');
+    });
+    if(result==='interruption-unconfirmed') {
+      state.status='source-unconfirmed';state.sourceInterruptionUnconfirmed=true;
+      trackCutover('source-unconfirmed');persist();
+      if(transaction.owner)try {alertQueueCutover(transaction,'source interruption is unconfirmed; the follower is resolving both exact turns');}
+      catch (e) { console.error(`queue handoff audit: ${e.message}`); }
+      let status,wait=200;
+      do {
+        await delay(wait);
+        status=await resolveQueueOverlap(transaction,{readTurn:opts.readQueueCutoverTurn,
+          stopTurn:opts.stopQueueCutoverTurn,onStopSuccessor:()=>trackCutover('source-unconfirmed')});
+        wait=Math.min(wait*2,5000);
+      } while (!status);
+      if(transaction.owner)try {reportQueueOverlap(transaction,status);}
+      catch (e) { console.error(`queue handoff audit: ${e.message}`); }
+      if(status==='rolled-back')throw Error('queue overlap resolved by retaining the source and stopping the replacement');
+      result='confirmed-after-reconciliation';
+    }
+    record.cancellationResult = from.cancellationResult = result;
+    if(result==='confirmed-failed')from.workStarted=true;
+    if (['confirmed-interrupted-no-work','confirmed-failed-no-work','confirmed-interrupted'].includes(result)) state.cancellationEvidenceId=state.pendingCancellationId;
+    delete state.pendingCancellationId;state.sourceInterruptionUnconfirmed=false;
     state.status='following';
-    if(uncertain)alertQueueCutover(transaction,'source interruption is unconfirmed; keep the accepted successor and reconcile both turns');
-    // The source is already interrupted; an audit write error must not roll
+    // The source is already terminal; an audit write error must not roll
     // back its replacement or change a successful cutover into a failed one.
-    for (const recordCutover of [() => trackCutover(uncertain?'source-unconfirmed':'committed'), persist,
-      () => selection?.onApplied?.(), handoff]) {
+    for (const recordCutover of [() => trackCutover('committed'), persist,
+      () => selection?.onApplied?.(receipt.thread), handoff]) {
       try { await recordCutover(); } catch (e) { console.error(`queue handoff audit: ${e.message}`); }
     }
   };
   const failedLaunch = e => {
     state.status='launch-failed';state.exitCode=e.exitCode??REROUTE_EXIT.stopped;
     state.error={stage:'dispatch',message:e.message,rollbackConfirmed:e.rollbackConfirmed===true,rollbackUnconfirmed:e.rollbackUnconfirmed===true};
-    if(e.rollbackUnconfirmed&&transaction?.successor)alertQueueCutover(transaction,'successor rollback is unconfirmed; source retained');
-    if (transaction?.successor) trackCutover(e.rollbackUnconfirmed?'blocked':'rolled-back');
+    if(e.successor && !transaction.successor) transaction.successor=e.successor;
+    if(transaction.successor || transaction.starting){
+      trackCutover(e.rollbackUnconfirmed?'blocked':'rolled-back');
+      if(e.rollbackUnconfirmed && transaction.owner)alertQueueCutover({...transaction,successor:transaction.successor??transaction.starting},'successor rollback is unconfirmed; source retained');
+    }
     persist();
     opts.onQueueReplacementFailed?.(e.rollbackConfirmed===true);
     throw e;
   };
   if (!cutover) await handoff();
+  if(transaction) selection?.onCutoverCreated?.(transaction.id);
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID()};
     const workspace = route.plan.task.cwd ?? opts.cwd;
@@ -408,7 +445,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       try { await commit({thread:metadata.thread}); }
       catch (e) {
         const stopped = await runNode(path.join(scripts,'launch-claude-worker.mjs'), ['--stop',metadata.thread],{cwd});
-        if (stopped.code!==0) {
+        if(stopped.code===0)e.rollbackConfirmed=true;
+        else {
           const message=`Queue cutover BLOCKED: Claude rollback unconfirmed; source ${from.account}/${from.threadId}, successor ${to.account}/${metadata.thread}.`;
           console.error(message);alertQueueCutover(transaction,'Claude stop could not be confirmed');
           e=Object.assign(Error(message),{exitCode:8,rollbackUnconfirmed:true});
@@ -440,7 +478,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const workerScript = path.join(scripts, 'codex-worker.mjs');
   if (cutover) opts.onQueueReplacementStarting?.();
   const result = cutover
-    ? await startQueueSuccessor(workerScript,[...childArgs,...input],commit,{owner:transaction.owner,id:transaction.id,source:transaction.source,successorAccount:to.account}).catch(failedLaunch)
+    ? await startQueueSuccessor(workerScript,[...childArgs,...input],commit,{owner:transaction.owner,id:transaction.id,source:transaction.source,successorAccount:to.account}, starting=>{transaction.starting=starting;trackCutover('starting');}).catch(failedLaunch)
     : await runNode(workerScript,[...childArgs,...input],{onSpawn:selection?.onApplied,onMessage});
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {

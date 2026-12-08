@@ -249,7 +249,7 @@ authorize interrupting a live source.
 Exclude only the source lane and rank eligible replacements in the normal
 order for the task. Verify the replacement and obtain a dispatch receipt before
 interrupting the source, rechecking live work and tools immediately before
-interruption. A rejected dispatch retains the source and re-arms the notice.
+interruption. Once sent, read back through the settlement deadline; transient work does not roll back a replacement when the source ends interrupted or failed. If the source remains unconfirmed, the follower keeps observing and resolves overlap before settling. A rejected dispatch retains the source and re-arms the notice.
 Same-account switches need a fresh thread because the source is still in flight.
 Automatic selection may use personal only when it is genuinely next under the
 standing company-cannot-serve grant. Explicit waits, active/mid-turn work,

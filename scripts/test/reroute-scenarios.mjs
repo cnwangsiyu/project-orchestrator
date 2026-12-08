@@ -140,8 +140,8 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.turn ? ['turn', '--thread', 'fixture'] : ['start']), '--cwd', dir, '--model', source,
     '--effort', 'high', '--sandbox', 'workspace-write', '--name', label,
     '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7',
-    ...(!options.turn ? ['--route-args', JSON.stringify(routeArgs)] : []),
-    '--auto-reroute-depth', String(options.depth ?? 0), '--queue-patience-min', String(options.patience ?? 5),
+    ...(!options.turn && !options.omitRouteArgs ? ['--route-args', JSON.stringify(routeArgs)] : []),
+    '--auto-reroute-depth', String(options.depth ?? 0), ...(!options.noRouteArgs?['--queue-patience-min', String(options.patience ?? 5)]:[]),
     ...(options.stallMin === undefined ? [] : ['--stall-min', String(options.stallMin)]),
     ...(options.altStart === undefined ? [] : ['--queue-alt-start-min', String(options.altStart)]),
     ...(options.canonical ? ['--queue-alternative', JSON.stringify({ model: SOL, account: 'ttadk', basis: 'reset',
@@ -180,17 +180,21 @@ const verifySecondQueue = companyNextOptions => {
   assert.ok(secondHops[1].from.waitedMin>=15&&secondHops[1].from.waitedMin<16);
   assert.equal(secondQueue.calls.filter(call=>call.method==='turn/interrupt').length,2);
 };
-const verifyStrongRetry = options => {
-  const retried=run('strong-rejected-then-retry',{queueAgeMin:15,samples:[[0,100],[15*min,100]],
-    rejectReplacementOnce:true,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:30000});
+const verifyStrongRetry = (options,timeout=false) => {
+  const retried=run(timeout?'strong-timeout-then-retry':'strong-rejected-then-retry',{queueAgeMin:15,samples:[[0,100],[15*min,100]],
+    rejectReplacementOnce:!timeout,startTimeoutOnce:timeout,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:30000});
   assert.equal(retried.status,0,retried.stderr+retried.stdout);
   assert.equal(retried.calls.find(row=>row.method==='fixture/retry-before-backoff')?.count,1,'a one-minute tick cannot shorten the two-minute backoff');
   assert.equal(retried.calls.filter(row=>row.method==='turn/start'&&row.account==='main').length,2);
   assert.equal(retried.calls.filter(row=>row.method==='turn/interrupt'&&row.account==='trae').length,1);
+  if(timeout) {
+    assert.match(retried.stderr,/replacement hub acceptance timed out/);
+    assert.ok(retried.calls.some(c=>c.method==='turn/interrupt'&&c.params.threadId==='fresh-successor-main'));
+  }
   assert.doesNotMatch(retried.stdout,/already claimed/,'verified rejected launch releases the exact handoff claim');
   assert.ok(!fs.readFileSync(path.join(retried.dir,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).some(row=>row.event==='failed'&&row.account==='trae'));
 };
-if(process.argv.includes('--strong-retry-only')){try{verifyStrongRetry({strong:true,source:'gpt-6.2-sol'});console.log('PASS verified strong-queue failure releases the claim and retries after backoff');}finally{fs.rmSync(tmp,{recursive:true,force:true});}process.exit(0);}
+if(process.argv.includes('--strong-retry-only')){try{verifyStrongRetry({strong:true,source:'gpt-6.2-sol'});verifyStrongRetry({strong:true,source:'gpt-6.2-sol'},true);console.log('PASS verified strong-queue failure releases the claim and retries after backoff');}finally{fs.rmSync(tmp,{recursive:true,force:true});}process.exit(0);}
 if (process.argv.includes('--second-hop-only')) {
   try { verifySecondQueue({strong:true,source:SOL,sourceAccount:'trae',ttName:'ttadk-next',ttReady:true,traeQueuePosition:7});
     console.log('PASS second company hop deadline and settlement');
@@ -668,10 +672,23 @@ try {
     `Read ${backgroundLaunch.dir}/brief.md and follow it.`);
   assert.ok(!backgroundLaunch.calls.some((c) => c.method === 'turn/interrupt'));
   assert.ok(!backgroundLaunch.rows.some((r) => r.kind === 'reroute'));
+  verifyStrongRetry({strong:true,source:'gpt-6.2-sol'},true);
+  for(const sourceWorkInterruptDelayMs of [0,700,1500]) {
+    const r=run(`strong-work-then-interrupt-${sourceWorkInterruptDelayMs}`,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs,
+      queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+    assert.equal(r.status,0,r.stderr+r.stdout);
+    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'interrupted-work-unconfirmed');
+    assert.deepEqual(r.calls.filter(c=>c.method==='turn/interrupt').map(c=>c.params.threadId),['fixture']);
+    assert.match(fs.readFileSync(path.join(r.task,'final.md'),'utf8'),/DONE automatic replacement/);
+  }
+  const noReplacement=run('patience-requires-route-args',{complete:true},[],{omitRouteArgs:true});
+  assert.equal(noReplacement.status,2,noReplacement.stderr+noReplacement.stdout);
+  assert.match(noReplacement.stderr,/--queue-patience-min requires --route-args/);
+  assert.equal(noReplacement.calls.length,0,'preflight refuses before a turn can start');
   for (const cancel of ['silent', 'unconfirmed']) {
     const r = run(`cancel-${cancel}`, { cancel }); assert.equal(r.status, 0, r.stderr + r.stdout);
-    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'interruption-unconfirmed');
-    assert.equal(r.calls.filter(call=>call.method==='turn/interrupt').length,1);
+    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'confirmed-after-reconciliation');
+    assert.ok(r.calls.filter(call=>call.method==='turn/interrupt'&&call.params.threadId==='fixture').length>=2);
   }
   const held = run('held-wrapper', { complete:true,completeDelayMs:500 }, ['--shared-lock'], { hold: true });
   assert.equal(held.status, 11,'completion with an unreleased caller hold remains TRUNCATED'); assert.match(held.stdout, /owning wrapper/);

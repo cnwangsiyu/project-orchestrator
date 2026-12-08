@@ -329,10 +329,9 @@ remain routing telemetry, not local spending/concurrency caps. Reports must name
   on exit, never another task's holds. Acquire device/build resources only after the first model response.
   Queue replacements acknowledge dispatch before source interruption, with an acceptance budget aligned to
   the 300-second hub setup deadline. Source interruption uses a three-second RPC budget and bounded readback.
-  An unknown interruption retains the accepted successor, records source-unconfirmed, and creates no confirmed
-  cancellation receipt. Proven source work/completion rolls back the successor; unverified rollback blocks the
-  task with an owner alert naming both workers. Accepted/interrupting cutovers persist exact turn identities;
-  the next owner mine/watch pass reconciles them after controller loss. Staged results publish after commitment.
+  An unknown interruption records source-unconfirmed and keeps the source follower attached while it resolves the
+  two exact turns. Unverified rollback blocks the task with an owner alert naming both workers. The next owner
+  mine/watch pass reconciles durable cutovers after controller loss. Staged results publish only after commitment.
   Router/start failure retains the queued source and re-arms its notice. `reroute.json` retains selected options,
   candidate traces and source/successor identities,
   route argv and the continuation prompt for recovery; a followed child's later deferral record remains authoritative.
@@ -744,5 +743,7 @@ blocks progress. Mid-turn requeues need the owner's choice; a replacement must
 be accepted before sending any interrupt for a handoff. The existing automatic cancellation path applies
 only to initial queues with confirmed no work, and preserves explicit waits.
 New priority turns use the pipeline's `QUOTA_HEADROOM` check before admission.
+
+Once an interrupt is sent, poll to the deadline even if the source starts work. An interrupted or failed source commits the accepted replacement; a completed or still-working source retains the original. The receipt names the committed successor thread. If the source is still idle or unconfirmed, its follower keeps watching and retries with backoff. When both turns work, stop the newer turn if it has no committed work; otherwise retry stopping the source, falling back to stopping the newer turn. Report which exact turn stopped and where its work remains. No queue patience is accepted at launch without route arguments.
 
 Mid-turn switches require a distinct successor worktree. If the source is paused in the same workspace, switch returns exit 8 and leaves it followed; wait and a safety-checked explicit park remain available. Verified failed legacy handoffs release their exact claim and use the same 2/4/8/16/30-minute retry backoff. Approval/deferral/hop-limit gates keep following the live source. Reconciliation makes accepted orphan turns visible and sends an owner alert with exact reattach commands; completed orphan results are delivered in that alert. Queue-choice commands pin RULES_SHARED. Refusal exits distinguish stale (12), ended (13), wrong owner (14), and no eligible alternative (15), with candidate reasons. A waiting notice is labelled stalled only after five minutes without movement; no alternative means no best command.

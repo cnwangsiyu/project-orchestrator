@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { rulesShared, rulesLog, readRecords, loadDigest } from './global-rules.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
+import { processAlive, processIdentity, sameProcessIdentity } from './process-identity.mjs';
+import { readQueueCutover } from './queue-cutover.mjs';
 import { appendEvent } from './worker-events.mjs';
 import { queuePolicy } from './queue-stall-watch.mjs';
 import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRetryDelayMs } from './queue-patience.mjs';
@@ -396,7 +398,7 @@ export function noticeRow(noticeId, owner) {
 const matchesChoice = (choice, requested) => requested===choice.option?.id || requested===choice.requestedOptionId
   || requested==='best' && choice.decidedBy==='auto';
 const alreadyApplied = (choice, requested, status) => matchesChoice(choice,requested)
-  ? {exitCode:0,applied:true,pending:false,option:choice.option,status,reason:'this notice already applied the requested choice'}
+  ? {exitCode:0,applied:true,pending:false,option:choice.option,status,successorThread:choice.successorThread,reason:'this notice already applied the requested choice'}
   : {exitCode:2,applied:false,pending:false,option:choice.option,status,
     reason:`different choice already applied: ${choice.option?.lane??choice.option?.id}`};
 
@@ -409,10 +411,40 @@ function existingQueueChoice(state, row, noticeId, requested) {
   return null;
 }
 
+// Only reclaim before acceptance. A durable cutover with two exact turns is
+// owned by reconciliation, not by the next queue-choice caller.
+export function recoverQueueChoice(row) {
+  const file=queueDecisionFile(row);
+  const orphaned = state => state?.status==='choosing' && (!row.owner || state.row.owner===row.owner)
+    && !(state.choiceProcess ? sameProcessIdentity(state.choiceProcess) : processAlive(state.choicePid));
+  const before=read(file);
+  if (!orphaned(before)) return before;
+  return withLock(file,()=>{
+    const state=read(file);
+    if (!orphaned(state)) return state;
+    const cutover=state.choiceCutoverId && readQueueCutover(state.row.owner,state.choiceCutoverId);
+    if (cutover && cutover.status!=='rolled-back' && (cutover.successor || cutover.starting || cutover.status==='blocked')) return state;
+    const result={exitCode:7,applied:false,pending:false,reason:'choice controller exited before replacement acceptance; source retained, choose again'};
+    const choiceResults=state.choice?.id ? {...state.choiceResults,[state.choice.id]:result} : state.choiceResults;
+    const next={...state,status:'waiting',choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults};
+    writeJson(file,next);return next;
+  });
+}
+
+export function linkQueueChoiceCutover(row,choiceId,cutoverId) {
+  const file=queueDecisionFile(row);
+  withLock(file,()=>{
+    const state=read(file);
+    if(state?.status!=='choosing'||state.choice?.id!==choiceId||state.choicePid!==process.pid)
+      throw Error('queue choice no longer owns the cutover');
+    writeJson(file,{...state,choiceCutoverId:cutoverId});
+  });
+}
+
 export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.now()) {
   const policy = queuePolicy(now);
   if(!policy?.enabled)throw Error('queue notice policy is disabled; reconcile with legacy controls');
-  const file=queueDecisionFile(row);let state=read(file);
+  const file=queueDecisionFile(row);let state=recoverQueueChoice(row);
   if(!state||state.noticeId!==noticeId)throw rejectChoice('stale','stale notice: it was removed or superseded by a newer queue episode');
   if(state.row?.owner!==row.owner)throw rejectChoice('wrongOwner','wrong owner: notice is owned by another orchestrator');
   if(state.status==='ended') {
@@ -437,13 +469,19 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
   const best = optionId === 'best';
   if (best || option?.type === 'switch' || !option) {
     context=queueRouteContext(state.row,state.launch,now);
-    if (context.depth >= 2) return {exitCode:10,applied:false,pending:false,reason:'at most two reroute hops; original queue retained'};
     const options=queueOptions(state.row,current,state.launch,now,context,noticeId);
-    const companyKind=option?.company ?? (kind === 'company');
-    if(best&&!options.some(o=>o.type==='switch'&&o.bestEligible&&!o.needsUserApproval))return {exitCode:15,applied:false,pending:false,reasonCode:'noEligible',reason:'no eligible alternative; the turn stays queued',optionDiagnostics:options.diagnostics,availableActions:retainedActions};
-    option=best ? options[0] : options.find(o=>o.id===optionId)
-      ?? options.find(o=>o.bestEligible && o.company===companyKind);
-    if(!option)throw rejectChoice('noEligible','no current replacement of the requested kind; queue retained',{optionDiagnostics:options.diagnostics,availableActions:retainedActions});
+    const currentOptions=options.map(o=>({...o,command:command([process.execPath,`${root}/scripts/codex-worker.mjs`,'queue-choice','--notice',noticeId,'--option',o.id,'--owner',row.owner])}));
+    if (context.depth >= 2) {
+      let fresh=context.source.args;
+      for(const key of ['auto-reroute-depth','actual','fresh','dry','table','json']) fresh=setRouteFlag(fresh,key,null);
+      return {exitCode:10,applied:false,pending:false,reasonCode:'hopLimit',reason:'at most two reroute hops; original queue retained',currentOptions,
+        availableActions:[...currentOptions.filter(o=>o.id==='wait'||o.id==='park').map(o=>({action:o.id,command:o.command})),
+          {action:'fresh routed launch after the current turn ends',command:command([process.execPath,`${root}/scripts/route.mjs`,...fresh,'--worker'])}]};
+    }
+    option=best ? options.find(o=>o.type==='switch'&&o.bestEligible&&!o.needsUserApproval) : options.find(o=>o.id===optionId);
+    if(!option)return {exitCode:QUEUE_CHOICE_REJECTION.noEligible,applied:false,pending:false,reasonCode:'noEligible',
+      reason:best?'no eligible alternative; the turn stays queued':'requested replacement is no longer eligible; no substitute was selected',
+      optionDiagnostics:options.diagnostics,availableActions:retainedActions,currentOptions};
   }
   let route=null;
   if(option.type==='switch') {
@@ -472,6 +510,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
 export const pendingQueueChoice = row => {const state=read(queueDecisionFile(row));return state?.status==='waiting'&&state.choice?state:null;};
 export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
   const file=queueDecisionFile(row);if(!fs.existsSync(file))return null;
+  recoverQueueChoice(row);
   return withLock(file,()=>{
     const state=read(file);
     if(state?.status!=='waiting' || state.row.owner!==row.owner || since!==undefined && state.since!==since || policy && !policy.enabled) return null;
@@ -485,7 +524,7 @@ export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
       state.lastAutoNotice=state.noticeCount;
       state.choice={id:randomUUID(),option,optionId:option.id,decidedBy:'auto',owner:row.owner,at:now};
     }
-    writeJson(file,{...state,row:{...state.row,...row},status:'choosing',choicePid:process.pid});return state;
+    writeJson(file,{...state,row:{...state.row,...row},status:'choosing',choicePid:process.pid,choiceProcess:processIdentity(process.pid)});return state;
   });
 }
 export function deferQueueChoice(row, choice) {
@@ -493,31 +532,33 @@ export function deferQueueChoice(row, choice) {
   return withLock(file,()=>{
     const state=read(file);
     if(state?.status!=='choosing' || !state.choice || state.choice.id!==choice.id || state.choicePid!==process.pid) return;
-    if(choice.decidedBy==='auto') writeJson(file,{...state,status:'waiting',choice:null,choicePid:null});
-    else writeJson(file,{...state,status:'waiting',choice:{...state.choice,deferred:true},choicePid:null});
+    if(choice.decidedBy==='auto') writeJson(file,{...state,status:'waiting',choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null});
+    else writeJson(file,{...state,status:'waiting',choice:{...state.choice,deferred:true},choicePid:null,choiceProcess:null,choiceCutoverId:null});
   });
 }
 
 export function queueChoiceResult(row, choiceId, requested) {
-  const state=readQueueDecision(row), result=state?.choiceResults?.[choiceId];
+  const state=recoverQueueChoice(row), result=state?.choiceResults?.[choiceId];
   if (result?.applied && requested && state.decision?.id===choiceId) return alreadyApplied(state.decision,requested,state.status);
   return result ?? (state?.choice?.id===choiceId && state.choice.deferred ? {
     exitCode:QUEUE_CHOICE_PENDING,applied:false,pending:true,
     reason:'recorded; waiting for tool activity to end and a model queue observation' } : null);
 }
 
-export function settleQueueChoice(row,status,now=Date.now(),selected,failure) {
+export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{choiceId,successorThread}={}) {
   const file=queueDecisionFile(row); if(!fs.existsSync(file))return;
   const failed=withLock(file,()=>{
-    const s=read(file);if(!s || status==='ended' && !['waiting','choosing'].includes(s.status))return null;
+    const s=read(file);
+    if(!s || (choiceId && (s.status!=='choosing'||s.choice?.id!==choiceId))
+      || (!choiceId && status==='ended' && s.status!=='waiting') || ['selected','parked'].includes(s.status)) return null;
     const applied=['selected','parked'].includes(status), choice=s.choice;
-    const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status} : {
+    const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread} : {
       exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied' };
     const choiceResults=choice?.id ? Object.fromEntries(Object.entries({...s.choiceResults,[choice.id]:result}).slice(-8)) : s.choiceResults;
     const autoFailures=(s.autoFailures??0)+(status==='waiting' && failure && choice?.decidedBy==='auto'?1:0);
     const retryAt = status==='waiting' && failure ? now + queueRetryDelayMs(autoFailures) : null;
-    writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceResults,
-      ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id}:choice}:{})});
+    writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,
+      ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id,successorThread}:{...choice,successorThread}}:{})});
     return !applied && choice && (choice.id || failure) ? {choice,result,row:s.row} : null;
   });
   if(failed) appendEvent({...failed.row,event:'message',kind:'queue-choice-failed',severity:'risk',

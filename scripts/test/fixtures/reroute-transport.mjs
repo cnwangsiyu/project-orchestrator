@@ -7,18 +7,18 @@ import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
-if(config.failOnlyAfterCutover)process.on('message',message=>{
+if(config.failOnlyAfterCutover||config.overlap)process.on('message',message=>{
   if(message?.kind==='queue-source-committed') {
     cutoverAcknowledged=true;
     if(emitAfterCutover)setImmediate(emitAfterCutover);
   }
 });
 const setupBudget = config.functionalSetupBudget === true ? [60, 1000] : config.functionalSetupBudget;
-if (setupBudget) {
+if (setupBudget || config.startTimeoutOnce) {
   // Give the synthetic hub time to connect without changing the follow stall interval.
-  const [setupMs, allowedMs] = setupBudget;
+  const [setupMs, allowedMs] = setupBudget??[];
   const timeout = globalThis.setTimeout;
-  globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === setupMs ? allowedMs : ms, ...args);
+  globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, config.startTimeoutOnce && ms===315000 ? 1000 : ms === setupMs ? allowedMs : ms, ...args);
 }
 if (config.authGuard) {
   fs.appendFileSync(config.authGuard, JSON.stringify({ kind: 'guard-active', pid: process.pid }) + '\n');
@@ -57,9 +57,18 @@ globalThis.WebSocket = class {
     const m = JSON.parse(raw);
     if (m.id == null) return;
     fs.appendFileSync(config.rpc, JSON.stringify({ pid: process.pid, model, account, ...m }) + '\n');
-    if (m.method === 'turn/interrupt' && config.cancel === 'silent') return;
+    const sourceInterrupt=m.method==='turn/interrupt'&&source&&m.params.threadId===threadId;
+    if(sourceInterrupt) this.sourceInterrupts=(this.sourceInterrupts??0)+1;
+    if (sourceInterrupt && config.cancel === 'silent' && this.sourceInterrupts===1) return;
     if (m.method === 'turn/interrupt') {
-      if (source && config.cancel==='delayed') setTimeout(()=>{this.interrupted=true;},450);
+      if(sourceInterrupt&&['work-then-interrupt','overlap'].includes(config.cancel)) {
+        if(this.sourceInterrupts===1) {
+          const work=()=>{this.working=true;this.onmessage?.({data:JSON.stringify({method:'item/started',params:{threadId,turnId:'turn',item:{id:'race-tool',type:'commandExecution',status:'inProgress'}}})});};
+          if(config.cancel==='work-then-interrupt') {work();setTimeout(()=>{this.interrupted=true;},config.sourceWorkInterruptDelayMs);}
+          else setTimeout(work,4400);
+        } else if(config.overlap==='productive-source-stops'&&this.working) this.interrupted=true;
+      } else if (sourceInterrupt && config.cancel==='unconfirmed' && this.sourceInterrupts===1) { /* ack without readback */ }
+      else if (sourceInterrupt && config.cancel==='delayed') setTimeout(()=>{this.interrupted=true;},450);
       else this.interrupted=true;
     }
     const replacementStarted=source && config.acceptedReplacementFailure && m.method==='thread/read'
@@ -74,7 +83,7 @@ globalThis.WebSocket = class {
           turns[m.params.threadId].status='interrupted';
           fs.writeFileSync(config.cutoverStore,JSON.stringify(turns));
         }
-        const result=m.method==='thread/read' ? {thread:{turns:[turns[m.params.threadId]]}} : {};
+        const result=m.method==='thread/read' ? {thread:{id:m.params.threadId,turns:[turns[m.params.threadId]]}} : {};
         this.onmessage({data:JSON.stringify({id:m.id,result})});return;
       }
       if (source && config.rejectSelectedOptionBeforeInterrupt && m.method==='thread/read') {
@@ -88,6 +97,10 @@ globalThis.WebSocket = class {
       }
       if (!source && config.rejectReplacementThread && m.method==='thread/start') {
         this.onmessage({data:JSON.stringify({id:m.id,error:{code:-32600,message:'fixture rejects replacement thread dispatch'}})});return;
+      }
+      if (!source && config.startTimeoutOnce && m.method==='turn/start' && !fs.existsSync(config.rpc+'.rejected')) {
+        saveFixtureTurn(m.params.threadId,{id:'turn',status:'inProgress',items:[]});
+        fs.writeFileSync(config.rpc+'.rejected','unacknowledged start');return;
       }
       if (!source && config.rejectReplacementOnce && m.method==='turn/start' && !fs.existsSync(config.rpc+'.rejected')) {
         fs.writeFileSync(config.rpc+'.rejected','once');
@@ -112,11 +125,12 @@ globalThis.WebSocket = class {
           message: config.mode === 'policy-start' ? 'cyberPolicy: flagged for possible cybersecurity risk' : 'Model access temporarily restricted. (983)' } }) }); return;
       }
       if(source&&config.workDuringSuccessorRead&&m.method==='thread/read'&&!this.ownedThread&&m.params.threadId.startsWith('fresh-successor'))fs.writeFileSync(config.rpc+'.source-work','working');
-      const turn = { id: 'turn', status: config.readStatus ?? (this.failed ? 'failed' : this.interrupted && (!source || config.cancel !== 'unconfirmed') ? 'interrupted' : 'inProgress'),
+      const turn = { id: 'turn', status: config.readStatus ?? (this.failed ? 'failed' : this.interrupted ? 'interrupted' : 'inProgress'),
         items: config.midTurn && fail && this.midWorked ? [{id:'mid-tool',type:config.midToolType??'commandExecution',status:this.toolLive||config.midReadRunning?'inProgress':'completed'}]
           : config.readWork && fail ? [{ type: 'commandExecution' }] : [] };
+      if(this.working)turn.items.push({id:'race-tool',type:'commandExecution',status:'inProgress'});
       if(source&&config.workDuringSuccessorRead&&this.ownedThread&&fs.existsSync(config.rpc+'.source-work'))turn.items.push({type:'commandExecution',status:'completed'});
-      if (this.interrupted && source && config.cancel==='work-race') {
+      if (this.interrupted && this.ownedThread===threadId && source && config.cancel==='work-race') {
         turn.status='inProgress';turn.items.push({type:'commandExecution',status:'completed'});
         fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/source-work-race',pid:process.pid,model,account})+'\n');
       }
@@ -133,7 +147,7 @@ globalThis.WebSocket = class {
       const externalTurn=m.method==='thread/read' && !this.ownedThread ? readFixtureTurn(m.params.threadId) : null;
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
         : m.method === 'thread/start' ? { thread: { id: threadId } }
-        : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { turns: [externalTurn??turn] } } : {};
+        : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:m.params.threadId,turns: [externalTurn??turn] } } : {};
       if (m.method==='thread/read' && this.readyDuringRead) { const notify=this.readyDuringRead;this.readyDuringRead=null;notify(); }
       this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) });
       if (m.method !== 'turn/start') return;
@@ -153,7 +167,13 @@ globalThis.WebSocket = class {
           notify('turn/completed', { turn: { id: 'turn', status: config.childFails ? 'failed' : 'completed',
             items: [{ type: 'agentMessage', text: 'DONE automatic replacement completed' }] } });
           };
-          if(config.failOnlyAfterCutover&&fixtureQueueSuccessor) {
+          if(config.overlap&&fixtureQueueSuccessor) {
+            const useful=config.overlap!=='newer-no-committed-work';
+            const item=useful?{type:'fileChange',status:'completed'}:{type:'reasoning',status:'inProgress'};
+            saveFixtureTurn(threadId,{id:'turn',status:'inProgress',items:[item]});
+            notify('item/started',{item});
+          }
+          if((config.failOnlyAfterCutover||config.overlap)&&fixtureQueueSuccessor) {
             emitAfterCutover=emit;if(cutoverAcknowledged)setImmediate(emit);
           } else emit();
           return;
@@ -315,8 +335,8 @@ globalThis.WebSocket = class {
             if(!fs.existsSync(config.rpc+'.rejected'))return;clearInterval(retry);
             setTimeout(()=>{Date.now=()=>clockBase+60000;notify('queue/status',{state:'queued',position:100});
               const count=fs.readFileSync(config.rpc,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.method==='turn/start'&&row.account!==account).length;
-              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/retry-before-backoff',count})+'\n');},500);
-            setTimeout(()=>{Date.now=()=>clockBase+125000;notify('queue/status',{state:'queued',position:100});},900);
+              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/retry-before-backoff',count})+'\n');},config.startTimeoutOnce?1500:500);
+            setTimeout(()=>{Date.now=()=>clockBase+125000;notify('queue/status',{state:'queued',position:100});},config.startTimeoutOnce?2600:900);
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);

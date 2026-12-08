@@ -83,7 +83,7 @@ export function presentRoute(plan, view, context) {
   if(ownerQueue) {
     const i=notes.findIndex(line=>line.startsWith('Queue patience:'));
     const count=snapshot.personalFallback.queueAutoChoiceAfterNotices;
-    const notice=count>0 ? `Notify the owner on first queue observation. A faster eligible company lane can be selected after ${count} notice(s).`
+    const notice=count>0 ? `Queue notices are advisory while the source can serve. A faster lane alone does not switch the task.`
       : 'Notify the owner on first queue observation and await their choice.';
     if(i>=0) notes[i]=notice;
     else if(strongDeadline) notes.push(notice);
