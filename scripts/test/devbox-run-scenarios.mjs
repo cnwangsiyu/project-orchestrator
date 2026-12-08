@@ -2630,11 +2630,12 @@ async function scenarios() {
   assert.equal(deniedPointer.code, 1);
   assert.match(deniedPointer.stderr, /unhydrated Git LFS pointer/);
   assert.deepEqual(pointers.events(), [], 'worktree pointer refusal precedes network/lease operations');
-  const exactRefPointer = await run(pointers, ['--ref', 'HEAD']); ok(exactRefPointer); returned(pointers);
+  const checkPointer = "grep -qx 'version https://git-lfs.github.com/spec/v1' intentional.pointer";
+  const exactRefPointer = await run(pointers, ['--ref', 'HEAD'], checkPointer); ok(exactRefPointer); returned(pointers);
   assert.equal(exactRefPointer.summary.allowLfsPointers, false);
   assert.equal(exactRefPointer.summary.lfsPointers.count, 1);
   assert.match(exactRefPointer.stderr, /Git LFS pointer text in HEAD/);
-  const allowedPointer = await run(pointers, ['--ref', 'worktree', '--allow-lfs-pointers'], "grep -qx 'version https://git-lfs.github.com/spec/v1' intentional.pointer");
+  const allowedPointer = await run(pointers, ['--ref', 'worktree', '--allow-lfs-pointers'], checkPointer);
   ok(allowedPointer);
   assert.equal(allowedPointer.summary.allowLfsPointers, true);
   assert.equal(allowedPointer.summary.lfsPointers.count, 1);
