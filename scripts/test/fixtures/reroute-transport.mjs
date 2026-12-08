@@ -34,7 +34,7 @@ const model = flag('model')?.toLowerCase(), account = flag('account');
 const terminalHandoff = ['size', 'quota', 'model-denial', 'model-not-found'].includes(config.mode);
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
-const threadId = terminalHandoff && !source ? 'fresh-successor' : 'fixture';
+const threadId = (terminalHandoff || config.distinctLaneThread) && !source ? 'fresh-successor' : 'fixture';
 const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 globalThis.WebSocket = class {
   constructor() { setImmediate(() => this.onopen()); }

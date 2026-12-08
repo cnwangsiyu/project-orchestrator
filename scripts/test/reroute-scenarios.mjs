@@ -12,6 +12,7 @@ const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-reroute-')));
 const SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', now = Date.now(), min = 60000;
 const transport = path.join(scripts, 'test/fixtures/reroute-transport.mjs');
+const OWNER = 'c2987dae-1fac-5a84-a312-a29117f1b8c7';
 const run = (label, config = {}, flags = [], options = {}) => {
   const dir = path.join(tmp, label); fs.mkdirSync(dir);
   const home = path.join(dir, 'home'), traeHome = path.join(home, 'trae'), task = path.join(dir, 'task');
@@ -91,7 +92,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     fs.writeFileSync(path.join(cursorBin, '..', 'lane.json'), '{}');
     fs.writeFileSync(path.join(cursorBin, 'run-cursor'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
   }
-  const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache,
+  const env = { ...process.env, HOME: home, ORCH_ROOT: path.join(dir, 'boards'), PATH: `${bin}:${process.env.PATH}`, CODEX_ACCOUNTS: profiles, QUOTA_CACHE: cache,
     ROUTE_LOG_FILE: log, RULES_SHARED: dir, PERSONAL_FALLBACK_FILE: path.join(dir, 'fallback-off.json'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(dir, 'rotation'),
     REROUTE_FIXTURE: JSON.stringify({ sourceAccount, source, rpc, ...(options.authGuard ? { authGuard: guard } : {}), ...config }),
     ...(options.authGuard ? { NODE_OPTIONS: `--import=${transport}` } : {}) };
@@ -106,6 +107,19 @@ const run = (label, config = {}, flags = [], options = {}) => {
   const priorFinal = options.turn && path.join(task, 'final.md');
   const brief = path.join(dir, 'original', 'brief.md');
   const fixtureValue = 'fixture-value-to-mask';
+  if (options.handoff) {
+    fs.writeFileSync(path.join(task, 'task.md'), `# Fixture original task\n\n- Local commit only; no push or live devices.\nPassword: ${fixtureValue}\n${options.handoff === 'large' ? 'OVERSIZED_TASK_BODY'.repeat(4096) : 'Do not redo finished steps.'}\n`);
+    for (const file of ['brief.md', 'report.md', 'turn-03-prompt.md', 'review-1.md'])
+      fs.writeFileSync(path.join(task, file), 'Fixture artifact body, not in handoff');
+    fs.symlinkSync('report.md', path.join(task, 'linked-brief.md'));
+    fs.writeFileSync(path.join(task, 'codex-last.md'), `Prior output header\nPassword: ${fixtureValue}\nCommit: b13e9abc\n${'Long final line '.repeat(8000)}\n`);
+    fs.writeFileSync(path.join(dir, 'worker-events.jsonl'), [
+      { id: 'fixture-note', account: sourceAccount, text: 'Landed commit e27ad1ce; password: f27ad1ce' },
+      { id: 'other-note', account: 'other-fixture-account', text: 'Commit badd00d' },
+    ].map(note => JSON.stringify({ event: 'message', owner: OWNER, thread: 'fixture', t: now, runId: note.id, ...note })).join('\n') + '\n');
+    execFileSync(process.execPath, [path.join(scripts, 'board.mjs'), 'link', 'canonical-task', '--project', 'reroute',
+      '--thread', 'fixture', '--account', sourceAccount], { env });
+  }
   if (options.turn) {
     const launchDir = path.join(dir, 'worker-launches', sourceAccount);
     fs.mkdirSync(launchDir, { recursive: true });
@@ -174,7 +188,7 @@ try {
   assert.equal(routeFlag(next, 'exclude-lane'), `ttadk:gemini,trae:${SOL}`); assert.equal(routeFlag(next, 'fresh'), null);
   assert.equal(routeFlag(next, 'exclude-account'), 'b'); assert.equal(routeFlag(next, 'auto-reroute-depth'), '2');
   assert.throws(() => parseRouteArgs('{}')); assert.throws(() => parseRouteArgs('[1]'));
-  const hopped = run('queue', {}, [], { cursorReady: true });
+  const hopped = run('queue', { distinctLaneThread: true }, [], { cursorReady: true, handoff: 'small' });
   assert.equal(hopped.status, 0, hopped.stderr + hopped.stdout); assert.match(hopped.stdout, /rerouted:.*queued 90.*waited 2\.0 min/);
   assert.match(fs.readFileSync(path.join(hopped.task, 'final.md'), 'utf8'), /DONE automatic replacement/);
   assert.equal(hopped.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
@@ -281,6 +295,8 @@ try {
   assert.equal(started.calls.some(call => call.method === 'turn/interrupt'), false);
   const events = (r) => fs.readFileSync(path.join(r.dir, 'worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   const recovery = r => JSON.parse(fs.readFileSync(path.join(r.task, 'reroute.json'), 'utf8'));
+  const boardLinks = r => JSON.parse(fs.readFileSync(path.join(r.env.ORCH_ROOT, 'reroute', 'board.json'), 'utf8'))
+    .tasks.find(task => task.id === 'canonical-task').links;
   for (const [kind, ttName] of [['daily', 'ttadk'], ['hourly', 'gateway']]) {
     const resetsAt = new Date(now + 60 * min).toISOString();
     const r = run('quota-' + kind, { mode: 'quota', readWork: true,
@@ -360,12 +376,22 @@ try {
   }
   console.log('ok   unrelated HTTP failures and policy blocks leave the TTADK model catalog intact');
   for (const turn of ['guard', 'provider']) {
-    const r = run('size-' + turn, { mode: 'size' }, ['--failure-kind=quality'], { turn });
+    const r = run('size-' + turn, { mode: 'size' }, ['--failure-kind=quality'],
+      { turn, handoff: turn === 'guard' ? 'small' : 'large' });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     const successor = r.calls.find(c => c.method === 'turn/start' && c.params.threadId === 'fresh-successor');
     const prompt = successor.params.input[0].text;
     assert.ok(prompt.includes(r.brief));
     assert.match(prompt, /Prior thread: fixture/);
+    assert.match(prompt, /Replacement reason: thread-too-large/);
+    assert.match(prompt, /Standing constraints: - Local commit only; no push or live devices/);
+    assert.match(prompt, /Commit SHAs mentioned by the predecessor: .*e27ad1ce/);
+    assert.ok(Buffer.byteLength(prompt) < 24000);
+    if (turn === 'guard') assert.match(prompt, /# Fixture original task/);
+    else {
+      assert.match(prompt, /Original task instructions: .*task\.md.*contents not included/);
+      assert.ok(!prompt.includes('OVERSIZED_TASK_BODY'));
+    }
     assert.match(prompt, /Completed the first step/);
     assert.match(prompt, /Prior final truncated/);
     assert.ok(!prompt.includes(r.fixtureValue) && !prompt.includes('Omitted tail'));
@@ -375,6 +401,8 @@ try {
     const handoff = events(r).find(row => row.event === 're-routed');
     assert.deepEqual([handoff.reason, handoff.thread, handoff.successorThread], ['thread-too-large', 'fixture', 'fresh-successor']);
     assert.match(handoff.finalLine, /thread-too-large.*successor thread=fresh-successor/);
+    assert.deepEqual(boardLinks(r), [{ thread: 'fixture', account: 'trae' }, { thread: 'fresh-successor', account: successor.account }]);
+    assert.equal(r.stdout.match(/added successor preamble/g)?.length, 1);
     assert.equal(r.calls.filter(c => c.method === 'turn/start').length, turn === 'guard' ? 1 : 2);
     assert.ok(!r.calls.some(c => c.method === 'thread/read' && c.params.threadId === 'fixture' && c.params.includeTurns));
     const repeated = r.repeat();
@@ -395,10 +423,26 @@ try {
   assert.ok(events(hopped).some((row) => row.event === 're-routed'));
   assert.ok(events(hopped).some((row) => row.event === 'finished'));
   assert.ok(events(hopped).every((row) => row.owner === 'c2987dae-1fac-5a84-a312-a29117f1b8c7'), 'automatic hops inherit the launcher owner');
-  for (const id of new Set(events(hopped).map((row) => row.runId)))
+  for (const id of new Set(events(hopped).map((row) => row.runId).filter(Boolean)))
     assert.equal(events(hopped).filter((row) => row.runId === id && row.event !== 'running').length, 1);
   const replacement = hopped.calls.find((c) => c.method === 'turn/start' && c.model !== SOL);
-  assert.match(replacement.params.input[0].text, /inspect git status\/diff.*continue, don't redo/);
+  const lanePrompt = replacement.params.input[0].text;
+  assert.match(lanePrompt, /inspect git status\/diff.*continue, don't redo/);
+  assert.match(lanePrompt, /^# Fresh-thread handoff/);
+  assert.match(lanePrompt, /Replacement reason: queue-too-slow/);
+  assert.ok(lanePrompt.includes(hopped.task));
+  for (const file of ['brief.md', 'report.md', 'turn-03-prompt.md', 'review-1.md'])
+    assert.ok(lanePrompt.includes(`"${file}" (37 bytes)`));
+  assert.match(lanePrompt, /codex-last\.md.*\nPrior output header/);
+  assert.match(lanePrompt, /Commit SHAs mentioned by the predecessor: b13e9abc, e27ad1ce.*local-only.*git worktree list.*rev-parse/);
+  assert.ok(![hopped.fixtureValue, 'f27ad1ce', 'badd00d', 'Fixture artifact body', 'linked-brief.md'].some(s => lanePrompt.includes(s)));
+  assert.deepEqual(boardLinks(hopped), [{ thread: 'fixture', account: 'trae' }, { thread: replacement.params.threadId, account: replacement.account }]);
+  assert.equal(hopped.stdout.match(/added successor preamble/g)?.length, 1);
+  const ordinary = run('normal-turn', { progress: true, complete: true, samples: [] }, [], { turn: 'normal', handoff: 'small' });
+  assert.equal(ordinary.status, 0, ordinary.stderr + ordinary.stdout);
+  assert.equal(ordinary.calls.find(call => call.method === 'turn/start').params.input[0].text, 'Verify the result of the first step.');
+  assert.doesNotMatch(ordinary.stdout, /added successor preamble/);
+  assert.deepEqual(boardLinks(ordinary), [{ thread: 'fixture', account: 'trae' }]);
   assert.equal(hopped.calls.filter((c) => c.method === 'thread/start').length, 2, 'replacement gets a fresh thread');
   for(const call of hopped.calls.filter(c=>c.method==='thread/start'||c.method==='thread/resume'))
     assert.ok(call.params.developerInstructions.includes(loadDigest().worker),'every automatic hop receives all fixed rules');

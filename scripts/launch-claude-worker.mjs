@@ -28,7 +28,10 @@ if (child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout 
 } else {
   if (child.stdout) process.stdout.write(child.stdout);
   if (child.stderr) process.stderr.write(child.stderr);
-  if (child.status === 0) appendEvent({ ...row, event: 'running', mayRun: true });
+  if (child.status === 0) {
+    appendEvent({ ...row, event: 'running', mayRun: true });
+    if (process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
+  }
   if (child.error) console.error(`launch-claude-worker: ${child.error.message}`);
   process.exitCode = child.status ?? 1;
 }

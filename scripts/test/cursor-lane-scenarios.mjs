@@ -59,6 +59,8 @@ if (prompt.endsWith('wait')) {
   console.error('Not logged in');
   process.exit(1);
 } else if (prompt.endsWith('fail')) send({ type: 'result', subtype: 'error', is_error: true, result: 'Invalid request' });
+else if (prompt.endsWith('successor')) send({ type: 'result', subtype: 'success', is_error: false,
+  result: prompt.includes('# Fresh-thread handoff') ? 'fixture successor context' : 'missing handoff' });
 else send({ type: 'result', subtype: 'success', is_error: false, result: resume ? 'resumed ' + resume : 'fixture result' });
 `;
 fs.writeFileSync(bin, fake, { mode: 0o700 });
@@ -117,6 +119,10 @@ try {
   assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'fixture result\n');
   assert.ok(fs.readFileSync(completed.logFile, 'utf8').split('\n').filter(Boolean).map(JSON.parse)
     .some(row => row.type === 'result'));
+
+  const successor = cursor([...start, '--reroute-hop-at', '1', '--reroute-preamble', '# Fresh-thread handoff'], 'Continue as successor');
+  assert.equal(successor.status, 0, successor.stderr);
+  assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'fixture successor context\n');
 
   const resume = ['--account', 'cursor', 'turn', '--thread', completed.thread, '--owner', owner];
   const follow = cursor(resume, 'Resume fixture');

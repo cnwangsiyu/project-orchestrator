@@ -94,7 +94,7 @@ import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation } from './lib/worker-launch.mjs';
 import { TRANSPORT_BACKOFF_MS, TRANSPORT_CONTINUE_MESSAGE, transportHealthBlock, transportQuotaBlock, transportSourceBlock, boundedTransportRead } from './lib/worker-transport-retry.mjs';
-import { sizeLimits, threadSize, freshThreadRoute, threadHandoffBrief } from './lib/worker-thread-size.mjs';
+import { sizeLimits, threadSize, freshThreadRoute } from './lib/worker-thread-size.mjs';
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
 import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
@@ -355,6 +355,12 @@ if (['start', 'turn', 'wait'].includes(cmd)) {
   catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '), opts.cwd) : pos.join(' ');
+const freshReroute = cmd === 'start' && opts['reroute-hop-at'];
+const preamble = freshReroute && typeof opts['reroute-preamble'] === 'string' ? opts['reroute-preamble'] : null;
+const initialPrompt = preamble ? `${preamble}\n\n${text}` : text;
+const announceSuccessor = thread => {
+  if (freshReroute && process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
+};
 if (cmd === 'start') opts.brief ??= /^Read ([^\n]+?brief\.md) and follow it\./.exec(text)?.[1];
 // Ordinary read-only workers deliver through --out; res workers have bounded writable roots.
 if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res']) {
@@ -396,11 +402,10 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
     return 9;
   }
   const brief = originalBrief(args);
-  const prompt = await threadHandoffBrief({ brief, thread, out: opts.out, message: text });
   await beforeRoute?.();
   const from = { vendor: 'codex', account: source, model: (opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
     threadId: thread, turnId: turn ?? null, workStarted: workStarted ?? true };
-  return rerouteWorker({ args, depth, from, reason: 'thread-too-large', prompt,
+  return rerouteWorker({ args, depth, from, reason: 'thread-too-large', prompt: text,
     opts: { ...opts, brief, name: opts.name ?? routeFlag(args, 'name'), owner: tracker?.sessionId ?? opts.owner },
     claim: () => claimWorkerHandoff(source, thread, null, opts),
     onHandoff: successor => {
@@ -696,7 +701,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   const tier = routedMetadata?.tier;
   if (routedMetadata?.needsGitWrite === true || needsGitWrite(category, flags)) die(CURSOR_GIT_WRITE_UNAVAILABLE);
   if (!cursorScope(category, flags, opts.sandbox) || opts.sandbox === 'danger-full-access' || !CURSOR_EFFORTS.includes(opts.effort)
-    || !cursorModelAllowed(tier, opts.model) || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !text)
+    || !cursorModelAllowed(tier, opts.model) || !opts.cwd || !opts.log || !opts.out || opts.log === opts.out || opts.out === opts.brief || !initialPrompt)
     die('Cursor launch needs a supported routed one-shot tuple, cwd, separate log and output files, and a prompt');
   const previous = cmd === 'turn' ? savedLaunch(account, opts.thread) : null;
   const owner = tracker.owner;
@@ -728,11 +733,12 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     result = await runCursor({ bin: profile.bin, opts, tracker, claim, stallMin: STALL_MIN,
       prompt: [projectWorkerInstructions(digest),
         'This is an unattended one-shot turn. Work only in the named workspace. Use the final response for the result.',
-        opts.sandbox === 'read-only' ? 'Read-only task. Make no edits.' : null, text,
+        opts.sandbox === 'read-only' ? 'Read-only task. Make no edits.' : null, initialPrompt,
         reviewSeat({ category, role: opts.role, name: opts.name }) ? reviewInstructions : null].filter(Boolean).join('\n\n'),
       onThread: (thread, actualModel) => {
         saveLaunch(account, thread, opts, owner, { rulesVersion: digest.version });
         tracker.update({ thread, turn: runId, actualModel });
+        announceSuccessor(thread);
         console.log(`thread=${thread} account=${account} model=${actualModel ?? opts.model} effort=${opts.effort}`);
       } });
   } catch (error) {
@@ -2108,8 +2114,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   });
   activeTurn = { threadId, turnId };
   tracker?.update({ thread: threadId, turn: turnId, model: opts.model ?? null, mayRun: true });
-  if (cmd === 'start' && opts['reroute-hop-at'] && process.connected)
-    process.send({ kind: 'reroute-successor', thread: threadId }, () => {});
+  announceSuccessor(threadId);
   const context = talkbackContext(threadId);
   const relay = createTalkbackRelay({ ...context.metadata, turn: turnId }, (line) => console.error(line));
   handlers.push(relay);
@@ -2562,7 +2567,7 @@ try {
     } finally { await call('thread/unsubscribe', { threadId }).catch(() => {}); }
     await finish(0);
   } else if (cmd === 'start') {
-    if (!opts.cwd || !text) die('start needs --cwd and a prompt');
+    if (!opts.cwd || !initialPrompt) die('start needs --cwd and a prompt');
     // Browser / desktop threads (2026-11-10, the MacBook's main account): the ChatGPT app's unified-computer-use plugin
     // (cua_repl) needs the app's own runtime — under the CLI hub it accepted the site approval, then failed every call
     // with "Cannot read properties of undefined (reading 'timeoutMs')"; and an account set to auto-review declined the
@@ -2622,7 +2627,7 @@ try {
     markOutputStart();
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId, input: textInput(configured ? text : `${talkback.instructions}\n\n${text}`), effort: opts.effort, model: opts.model,
+      threadId, input: textInput(configured ? initialPrompt : `${talkback.instructions}\n\n${initialPrompt}`), effort: opts.effort, model: opts.model,
       sandboxPolicy: opts.network !== undefined ? turnSandbox() : undefined,
     });
     follow(threadId, ts.turn?.id ?? ts.turnId, [], submittedAt);

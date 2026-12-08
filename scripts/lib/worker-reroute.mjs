@@ -14,6 +14,9 @@ import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { checkedMaskPath } from './masking-scope.mjs';
 import { resLaunchOutputDir } from './launch-paths.mjs';
 import { MODEL_NOT_FOUND } from './model-availability.mjs';
+import { maskSuccessorMessage, successorPreamble } from './worker-handoff.mjs';
+import { validWorkerIdentifier, workerContext } from './worker-events.mjs';
+import { linkTask, readBoard, resolveProject } from './task-board.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
 export const routeFlag = (args, key) => {
@@ -95,6 +98,7 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
 export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, prompt, opts, policy = false, claim,
   onHandoff = () => {} }) => {
   const selection=opts.queueSelection;
+  const fresh = !selection?.resume;
   const sizeHandoff = reason === 'thread-too-large';
   const companyDenial = reason === 'ttadk-quota-exhausted';
   const cursorDenial = reason === 'cursor-quota-exhausted';
@@ -104,8 +108,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
   if (typeof opts.owner === 'string') args = setRouteFlag(args, 'owner', opts.owner);
+  let predecessor;
+  if (from.threadId) try { predecessor = workerContext(from.account, from.threadId, true); } catch {}
   if (!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') {
     if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
+    else if (typeof predecessor?.taskDir === 'string') args = setRouteFlag(args, 'task-dir', predecessor.taskDir);
     else if (typeof opts.log === 'string') args = setRouteFlag(args, 'task-dir', path.dirname(path.resolve(opts.log)));
   }
   if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return REROUTE_EXIT.limit; }
@@ -132,7 +139,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const [, routeScript, ...routeArgs] = routeCommand;
   const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
   const terminalDenial = usageLimit && reason !== 'cursor-quota-before-work' || modelDenial;
-  const handover = sizeHandoff ? prompt : `Previous attempt on ${from.model}@${from.account} ${missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.\n\n${prompt}`;
+  const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
+  const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     reason, from, ...(strongHandoff ? { decision: traeStrongDecision } : {}), cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
@@ -141,7 +149,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
-      continuationPrompt: handover, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
+      cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
   if (selection?.midTurn) {
     state.cancellationEvidenceId = `interrupted-mid-turn:${selection.noticeId}`;
@@ -161,6 +169,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     console.log('reroute-skipped: a handoff was already claimed or the source turn changed; reconcile the prior attempt before replacement');
     return REROUTE_EXIT.stopped;
   }
+  const preamble = fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
+    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'),
+    out: opts.out, from, reason, laneSummary }) : null;
+  const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
+  state.recovery.continuationPrompt = handover;
   let route;
   try {
     persist();
@@ -237,6 +250,21 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (!sizeHandoff) onHandoff();
   const summary = missingModel ? MODEL_NOT_FOUND : `queued ${from.position ?? '?'}, waited ${Number(from.waitedMin ?? 0).toFixed(1)} min`;
   console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
+  const onMessage = fresh ? message => {
+    if (message?.kind !== 'reroute-successor' || !validWorkerIdentifier(message.thread) || state.successorThread) return;
+    const successorAccount = pick.vendor === 'claude' ? 'claude' : to.account;
+    if (message.thread === from.threadId && successorAccount === from.account) return;
+    state.successorThread = message.thread;
+    if (sizeHandoff) onHandoff({ successorThread: message.thread, successorAccount });
+    try {
+      const project = resolveProject(routeFlag(args, 'project') ?? opts.project ?? predecessor?.project ?? route.plan?.task?.project);
+      const linkedTask = from.threadId && readBoard(project).tasks.find(task => !task.aliasOf
+        && task.links?.some(link => link.thread === from.threadId && (!link.account || link.account === from.account)))?.id;
+      const task = linkedTask || routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name;
+      linkTask(project, task, message.thread, successorAccount);
+    } catch { console.error('reroute-board-link: could not link successor; use board.mjs link to reconcile'); }
+  } : undefined;
+  const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner};
     const workspace = route.plan.task.cwd ?? opts.cwd;
@@ -249,7 +277,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     const audit=await runNode(path.join(scripts,'launch-audit.mjs'),['--name',opts.name,'--project',metadata.project,
       '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef]);
     if(audit.code!==0){state.status='launch-failed';state.exitCode=audit.code;persist();return audit.code;}
-    const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),claudeArgs,{cwd});
+    announcePreamble();
+    const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),claudeArgs,{cwd,onMessage});
     state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();if(launched.code===0)selection.onApplied?.();return launched.code;
   }
   const childArgs = [...pick.workerArgs];
@@ -266,12 +295,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     }
   }
   state.status = 'following'; state.recovery.workerArgs = childArgs; persist();
-  const onMessage = sizeHandoff ? message => {
-    if (message?.kind !== 'reroute-successor' || typeof message.thread !== 'string' || state.successorThread) return;
-    state.successorThread = message.thread;
-    onHandoff({ successorThread: message.thread, successorAccount: to.account });
-  } : undefined;
-  const result = await runNode(path.join(scripts, 'codex-worker.mjs'), [...childArgs, handover], {onSpawn:selection?.onApplied,onMessage});
+  announcePreamble();
+  // Keep the new message separate in managed launches so a second hop rebuilds
+  // the preamble from the immediate predecessor rather than nesting handoffs.
+  const input = preamble ? ['--reroute-preamble', preamble, message] : [handover];
+  const result = await runNode(path.join(scripts, 'codex-worker.mjs'), [...childArgs, ...input], {onSpawn:selection?.onApplied,onMessage});
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.
