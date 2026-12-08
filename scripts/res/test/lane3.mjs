@@ -298,9 +298,16 @@ for (const command of ['res take-build|wait-build', 'res wait-lane', 'res return
   'declared reservation for life', 'acquired IDs are opaque', 'slot-host also resolves local/mini2 IDs',
   'an old unweighted hold closes admission until returned', 'res device-app check',
   'res device-app claim', 'res device-app list', 'res device <verb> <id>']) ok(currentHelp.includes(command));
+const addedDeviceHelp = [
+  'res device artifact-digest <path>    print the local artifact SHA-256; no lease required',
+  'res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered',
+];
+for (const line of addedDeviceHelp) eq(currentHelp.split('\n').filter(value => value === line).length, 1,
+  'added device help is checked exactly before legacy normalization');
 // Normalize new command lines and declared-input admission options; retain
 // the byte-for-byte baseline check for the remaining commands and diagnostics.
-const withoutPoolHelp = text => text.replace(/^res wait-pool[\s\S]*?(?=^res heavy-check)/m, '')
+const withoutPoolHelp = text => addedDeviceHelp.reduce((value, line) => value.replace(line + '\n', ''), text)
+  .replace(/^res wait-pool[\s\S]*?(?=^res heavy-check)/m, '')
   .replace('print local admission verdict; 5 if closed', 'print lane-aware load limit and available memory; 5 if overloaded')
   .replace(/^res audit[^\n]*\n/m, '')
   .replace(/^res holder[^\n]*\n/m, '')

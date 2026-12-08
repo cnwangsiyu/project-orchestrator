@@ -31,6 +31,7 @@ class LocalCapacityTests(unittest.TestCase):
             # res harness already provides this same isolated compatibility fixture.
             binary=self.root/"bin"; binary.mkdir()
             shutil.copy2(self.res.parent/"test/fixtures/shlock",binary/"shlock")
+            (binary/"shlock").chmod(0o755)
             self.env["PATH"]=str(binary)+os.pathsep+self.env["PATH"]
             self.env["RES_TEST_ROOT"]=str(self.root)
 

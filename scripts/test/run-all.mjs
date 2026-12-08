@@ -164,7 +164,7 @@ function readRemoteBatch(place, names, output, status) {
 
 async function runRemote(place, remoteSuites) {
   const names = remoteSuites.map(suite => suite.name);
-  const { shards, parallel } = place === 'devbox' ? devboxLayout(names.length) : { shards: 1, parallel: 1 };
+  let { shards, parallel } = place === 'devbox' ? devboxLayout(names.length) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
   if (splitRes) split.set(resName, Object.keys(resParts));
@@ -172,6 +172,7 @@ async function runRemote(place, remoteSuites) {
   // Four bounded batches avoid the single 600-second serial fixture watchdog.
   if (names.includes(queueName)) split.set(queueName, Object.keys(queueParts));
   const units = names.flatMap(name => split.get(name) ?? [name]);
+  if (place === 'devbox') ({ shards, parallel } = devboxLayout(units.length));
   const groups = shards === 1 ? [units] : assignUnits(units, shards, Object.fromEntries(
     units.map(name => [name, { durationSec: durations[name] }]))).groups;
   const commands = groups.map(group => remoteCommand(place, group, Math.min(parallel, group.length)));
