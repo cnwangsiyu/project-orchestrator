@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Synthetic company profiles and stubbed CLI calls only; never open a credential file or contact a provider.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

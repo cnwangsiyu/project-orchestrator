@@ -1,6 +1,7 @@
 """Measured local compute leases. Migration is independent of mini2."""
 import argparse
 import datetime
+import fcntl
 import getpass
 import json
 import math
@@ -514,7 +515,16 @@ def main():
         else: print(json.dumps(json_safe(value),allow_nan=False))
     elif args.action in ("take-build","wait-build","wait-lane","wait-pool","take","wait"):
         if args.lane and not re.fullmatch(r"heavy-lane-[1-9][0-9]*",args.lane): raise ValueError("invalid pinned lane")
-        acquire(root,args)
+        if args.action in ("take-build","wait-build") or args.resource.startswith("heavy-build"):
+            state=root/"kit-suites"
+            state.mkdir(mode=0o700,parents=True,exist_ok=True)
+            if state.is_symlink(): raise ValueError("kit-suites must not be a symlink")
+            # Suites take an exclusive lock only while choosing a free slot.
+            # A build can register before sampling without disturbing active suites.
+            with os.fdopen(os.open(state/"builds-waiting.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),"r+b") as waiting:
+                fcntl.flock(waiting,fcntl.LOCK_SH)
+                acquire(root,args)
+        else: acquire(root,args)
     elif args.action in ("return-build","return","bind","holder"):
         with guard(root,"local-capacity.guard"):
             if args.action=="return-build":

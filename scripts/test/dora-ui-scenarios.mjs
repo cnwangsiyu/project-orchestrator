@@ -1,3 +1,4 @@
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import { parseDoraUi, iosAlerts } from '../res/dora-ui.mjs';
 

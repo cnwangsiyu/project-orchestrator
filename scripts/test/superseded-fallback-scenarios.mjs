@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Synthetic replay of 2026-11-23 18:45 PT. No provider calls or live state.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

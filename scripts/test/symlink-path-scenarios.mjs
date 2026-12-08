@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // All launches use synthetic public account records and local mock transports.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

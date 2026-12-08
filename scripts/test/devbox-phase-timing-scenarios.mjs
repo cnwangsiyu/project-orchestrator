@@ -1,3 +1,4 @@
+import '../lib/suite-entry.mjs';
 // Worker runner timing is observational: use a fake clock, no SSH or resources.
 import assert from 'node:assert/strict';
 import { attemptTiming, timingLine } from '../lib/devbox-phase-timing.mjs';

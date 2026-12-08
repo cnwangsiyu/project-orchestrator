@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // User, 2026-11-13: explicit Claude Bypass/Remote Control and >=2-day SSO notice.
 // Synthetic homes/settings/quota only; never launch a worker or read live credentials.
 import fs from 'node:fs';

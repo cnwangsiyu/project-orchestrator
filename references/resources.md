@@ -720,6 +720,14 @@ suites run locally by default; choose `--on devbox` to offload them too. Commit 
 `--changed`, so the remote executes the code used for selection. `--no-claim` is for runner fixtures
 or interactive overrides; non-interactive callers must record `SUITE_NO_CLAIM_REASON`.
 
+On the main mini, managed suites share three admission slots and use niceness 15 (or inherit a
+lower CPU priority). Direct suite invocations wait once two are active and print the `run-all.mjs
+--files` hint. Keep to two concurrent suites per worker; normal `run-all` is serial locally. A pending
+`take-build`/`wait-build` pauses new starts; active suites are not interrupted. Locks live under
+`_shared/kit-suites` and follow owning processes. The owner may set `kit-suites/limit` to 1–16 with
+suites drained. Use `nice`, not macOS `taskpolicy -b`: the same gate fixture took 2.40 s under
+`nice -n 15` and 5.01 s with `taskpolicy -b` added, and stricter I/O throttling can skew watchdogs.
+
 Full host attribution, full-probe timing, actual message round trips, browser reconnect/recovery and actual launchd
 scheduling require authorized host qualification. Unit tests do not substitute for those boundaries. Process identity
 check-to-signal and tree metadata check-to-delete still have small races; the design is conservative, not an OS-level

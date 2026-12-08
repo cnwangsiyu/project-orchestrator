@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Regression tests for route.mjs + lib/state.mjs against synthetic quota states. Run after any routing change:
 //   node scripts/test/route-scenarios.mjs        (exit 0 = all pass)
 // Each case fixes the quota state and the route flags and states the decision the policy must produce. When a policy

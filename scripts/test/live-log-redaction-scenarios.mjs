@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // VAK W1152: masking a log that a process still writes must refuse, not rename over the writer's inode.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

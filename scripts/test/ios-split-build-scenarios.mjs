@@ -1,3 +1,4 @@
+import '../lib/suite-entry.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 

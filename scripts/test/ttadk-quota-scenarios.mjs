@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Regression tests for the TTADK daily-quota reader in lib/state.mjs (the LLMBox `/api/v1/user/quota` shape).
 // Synthetic responses only — no live LLMBox call, no credential: every request goes to a stub fetch or a local server.
 //   node scripts/test/ttadk-quota-scenarios.mjs      (exit 0 = all pass)

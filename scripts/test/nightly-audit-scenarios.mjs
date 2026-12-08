@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Synthetic log fixtures only; never open worker logs or authentication files.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

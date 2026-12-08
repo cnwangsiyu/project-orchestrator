@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // All observations, extension hosts and event journals are private fixtures.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

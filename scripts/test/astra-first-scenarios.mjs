@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Astra-first trial: public fixture snapshots only, with no hub or shared-state access.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

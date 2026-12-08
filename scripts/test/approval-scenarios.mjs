@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // approval.mjs: add from a route gate, route LAUNCHes with --user-ok, revoke blocks again, expiry enforced.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

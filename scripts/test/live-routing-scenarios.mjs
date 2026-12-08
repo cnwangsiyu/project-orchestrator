@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Public observations captured on the live machine. No credentials or provider calls.
 import fs from 'node:fs';
 import { parseRouteJSON } from './helpers/route-fixture.mjs';

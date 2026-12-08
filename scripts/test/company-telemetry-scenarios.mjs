@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Synthetic telemetry and the real quota/worker entry points with provider I/O stubbed. No live accounts or requests.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

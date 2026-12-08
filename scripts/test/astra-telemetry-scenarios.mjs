@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Missing Astra load: fixture-only adapter, public queue/health metadata, no hubs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

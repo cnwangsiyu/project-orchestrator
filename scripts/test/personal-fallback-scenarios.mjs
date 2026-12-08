@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Synthetic snapshots, public cache fixtures and launch audits; no provider/hub calls.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

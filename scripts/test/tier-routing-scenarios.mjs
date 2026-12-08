@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Difficulty policy against synthetic catalogs, quota and pauses only; never contact a provider.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Fake marker/body fixtures only; never load keys, sessions or vendor helpers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

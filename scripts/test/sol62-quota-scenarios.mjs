@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Frozen synthetic catalogs and telemetry; never query providers or live state.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

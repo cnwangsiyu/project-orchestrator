@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Pure telemetry plus isolated real entry points. No live login, locks, hubs or host installation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

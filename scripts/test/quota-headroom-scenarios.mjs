@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // Numeric fixtures only. No provider probes or real workers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

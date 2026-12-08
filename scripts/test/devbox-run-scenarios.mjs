@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-entry.mjs';
 // PATH shims exercise the real Git bundle/worktree/overlay code without network.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
