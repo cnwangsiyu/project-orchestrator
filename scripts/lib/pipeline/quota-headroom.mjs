@@ -1,5 +1,5 @@
 import { known } from './common.mjs';
-import { ETA } from '../eta.mjs';
+import { ETA, RUNNING_QUOTA_RESERVE_MIN } from '../eta.mjs';
 
 export const QUOTA_HEADROOM_DEFAULTS = Object.freeze({ perTurnPerMin: 0.30, safetyFactor: 0.8 });
 const positive = n => Number.isFinite(n) && n > 0;
@@ -27,7 +27,7 @@ export function quotaHeadroom(account, lane, snapshot, workMin) {
   const priorityWorkMin = Math.min(workMin, beforeResetMin);
   const workers = recordedWork ?? Array.from({ length: runningTurns }, () => ({
     remainingMin: ETA.workMin.normal, elapsedMin: sampleAgeMin }));
-  const remainingTurnMin = workers.reduce((sum, w) => sum + Math.min(w.remainingMin, beforeResetMin, ETA.workMin.hard), 0);
+  const remainingTurnMin = workers.reduce((sum, w) => sum + Math.min(Math.max(RUNNING_QUOTA_RESERVE_MIN, w.remainingMin), beforeResetMin, ETA.workMin.hard), 0);
   // Without attributable history, reserve the aggregate ONCE, spread across
   // current consumers. It is never used as one turn's rate and multiplied again.
   const concurrentRate = measured?.perTurnPerMin ?? (measured?.aggregatePerMin != null && runningTurns > 0

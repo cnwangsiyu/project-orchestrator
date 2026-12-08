@@ -443,7 +443,8 @@ test('company routing prefers admitted same-tier TRAE and admitted Playwright', 
       ['slow finish', TRAE_QUEUE_SKIP_MIN - 1, 40, false, 'trae'],
       ['queue boundary', TRAE_QUEUE_SKIP_MIN, 40, false, 'trae'],
       ['past boundary', TRAE_QUEUE_SKIP_MIN + 1, 40, false, 'ttadk'],
-      ...(!browser && !desktop ? [['expiry', 0, 40, true, category === 'implement-hard' ? 'trae' : 'ttadk']] : []),
+      // User 2026-12-07: serving TRAE Sol is first, then TTADK; expiry cannot displace it. LIGHT retains its expiry policy.
+      ...(!browser && !desktop ? [['expiry', 0, 40, true, category === 'lookup' ? 'ttadk' : 'trae']] : []),
     ]) {
       const raw = fixture([['ttadk', 'ttadk', [modelId]], ['trae', 'trae', [modelId]]]);
       const resetsAt = NOW + 3600000;

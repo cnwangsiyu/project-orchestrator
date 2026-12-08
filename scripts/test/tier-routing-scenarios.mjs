@@ -98,7 +98,8 @@ try {
     [['review-high'], 'hard', ASTRA], [['design'], 'hard', ASTRA],
     [['analysis', '--stakes', 'high'], 'hard', ASTRA], [['lookup', '--stakes', 'high'], 'hard', ASTRA],
     [['implement', '--failures', '1'], 'hard', ASTRA], [['implement', '--stakes', 'low', '--failures', '1'], 'hard', ASTRA],
-    [['implement'], 'normal', ASTRA], [['analysis'], 'normal', ASTRA], [['review'], 'normal', ASTRA],
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+    [['implement'], 'normal', SOL56], [['analysis'], 'normal', SOL56], [['review'], 'normal', SOL56],
     [['lookup'], 'light', TERRA56], [['extract'], 'light', TERRA56], [['draft'], 'light', TERRA56],
     [['analysis', '--stakes', 'low'], 'light', TERRA56], [['analysis', '--background'], 'light', TERRA56],
   ]) {
@@ -135,10 +136,12 @@ try {
     assert.deepEqual([overflow.kind, overflow.pick.account, overflow.needsUserOK.length], ['launch', 'main', 0]);
     assert.match(overflow.why.join(' '), /2026-11-24.*可以按照路由规则走个人的几个模型，不需要授权/);
     const tie = run(['implement'], { ...spent, daily: { ...spent.daily, [SOL56]: bucket() } });
-    assert.deepEqual([tie.pick.account, tie.pick.model], ['main', 'gpt-6.2-sol']);
+    // Company first: priority 5.6-Sol precedes Astra and personal (owner interpretation of the dated user decision).
+    assert.deepEqual([tie.pick.account, tie.pick.model], ['trae', SOL56]);
   } finally { fs.unlinkSync(priorityFile); }
   const proper = run(['implement'], { ...spent, daily: { ...spent.daily, [SOL56]: bucket() } });
-  assert.deepEqual([proper.pick.account, proper.pick.model], ['main', 'gpt-6.2-sol']);
+  // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; this company rung precedes personal.
+  assert.deepEqual([proper.pick.account, proper.pick.model], ['trae', SOL56]);
   const denied = run(['implement'], { ...spent, mainDenied: true });
   assert.deepEqual([denied.kind, denied.pick.account, denied.pick.model], ['launch', 'trae', FLASH]);
   assert.match(denied.why.join(' '), /main quota denied by provider.*company downgrade/);
@@ -155,7 +158,7 @@ try {
   for (const args of [['analysis'], ['lookup'], ['draft']]) {
     for (const models of [ids.filter((id) => id !== SOL), [ASTRA, FLASH, PRO]]) {
       const r = run(args, { models });
-      if(args[0]==='analysis')assert.equal(r.pick.model,ASTRA);else assert.notEqual(r.pick.model,ASTRA);
+      if(args[0]==='analysis')assert.equal(r.pick.model,models.includes(SOL56)?SOL56:ASTRA);else assert.notEqual(r.pick.model,ASTRA);
       assert.notEqual(r.pick.model, PRO);
     }
   }
@@ -194,7 +197,8 @@ try {
   }
   const paused = path.join(tmp, 'paused'); fs.mkdirSync(paused);
   noteFailure(paused, `-32600: model \`${SOL}\` is unavailable because its metadata could not be resolved`, now, SOL);
-  assert.equal(run(['analysis'], { traeHome: paused }).pick.model, ASTRA);
+  // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+  assert.equal(run(['analysis'], { traeHome: paused }).pick.model, SOL56);
   assert.equal(run(['debug'], { traeHome: paused }).pick.model, ASTRA);
   assert.equal(run(['implement', '--failures', '1'], { traeHome: paused }).pick.model, ASTRA);
   noteFailure(paused, `-32600: model \`${TERRA56}\` is unavailable because its metadata could not be resolved`, now, TERRA56);
@@ -266,7 +270,8 @@ try {
   const quality = run(['analysis', '--failures', '4'], { daily: active });
   assert.equal(quality.tier,'normal');assert.equal(quality.pick,null,'attested Astra max cannot fall below its actual floor'); assert.ok(!quality.plan.reasons?.some(r=>r.code==='PREVIOUS_ATTEMPT_UNKNOWN'));
   assert.equal(run(['analysis'], { daily: active }).pick.model, SOL);
-  assert.equal(run(['analysis', '--exclude-model', SOL], { daily: active }).pick.model, ASTRA);
+  // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+  assert.equal(run(['analysis', '--exclude-model', SOL], { daily: active }).pick.model, SOL56);
 
   // Re-review P1: current hard-tier capacity must see Astra even when the initial CODE tier could not.
   const astraOnly = [

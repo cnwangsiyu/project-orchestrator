@@ -26,7 +26,8 @@ try {
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
   assert.equal(digest.version, '2026-12-07.1');
   assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
-  assert.match(digest.text, /admitted TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*high-priority TRAE Astra/);
+  // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+  assert.match(digest.text, /serving TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*priority TRAE 5\.6-Sol.*priority TRAE Astra/);
   assert.match(digest.worker, /15-minute confirmed no-work deadline.*second hop.*5-minute notice.*30-minute maximum/);
   assert.match(digest.worker, /dismiss-debug-dialog, and if that tap immediately raises the app's own .* confirmation, tap its Confirm once; log both\. Never tap CREATE A GROUP/);
   assert.match(digestText, /^- 2026-11-24\.\d+: /m);

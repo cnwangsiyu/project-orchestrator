@@ -160,6 +160,11 @@ try {
     tier: 'normal', pick: { account: 'trae', model: SOL, effort: 'high' }, workEstimateMin: 44 }] });
   assert.ok(Math.abs(r.row.estimate.headroom.concurrentNeed - 0.6) < 1e-9);
   assert.equal(r.plan.primary.candidate.modelId, SOL);
+  r = fixture({ remaining: 12, workers: [running('overdue', SOL, { t: now - 60 * minute, startedAt: now - 60 * minute, workMin: 44 })] });
+  assert.equal(r.row.estimate.headroom.remainingTurnMin, 1);
+  assert.equal(r.row.estimate.headroom.concurrentNeed, 0.3);
+  r = fixture({ remaining: 1, resetsAt: now + 0.5 * minute, workers: [running('overdue-reset', SOL, { t: now - 60 * minute, workMin: 44 })] });
+  assert.equal(r.row.estimate.headroom.remainingTurnMin, 0.5, 'overdue floor still prorates to reset');
   r = fixture({ remaining: 40, workers: [running('capped', SOL, { t: now, startedAt: now, workMin: 1000 })] });
   assert.equal(r.row.estimate.headroom.remainingTurnMin, 90);
   console.log('PASS aggregate is reserved once, sampledAt joins turn counts, six unknown turns use their estimates, reset prorates work');

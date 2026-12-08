@@ -112,7 +112,8 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   }
   const capacityRepresentatives = new Map();
   for (const row of assessment.rows.toSorted((a, b) => EFFORTS.indexOf(a.candidate.effort) - EFFORTS.indexOf(b.candidate.effort))) {
-    if (!row.predicates.every(p => p.ok || ['pAvailable', 'pScopedApproval'].includes(p.ruleId))) continue;
+    if (!row.predicates.every(p => p.ok || ['pAvailable', 'pScopedApproval'].includes(p.ruleId)
+      || p.reason?.code === 'NORMAL_ASTRA_PRIORITY_REQUIRED')) continue;
     if (!capacityRepresentatives.has(row.candidate.laneId)) capacityRepresentatives.set(row.candidate.laneId, row);
   }
   const exhausted = [...capacityRepresentatives.values()].flatMap(r => r.predicates.filter(p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM'].includes(p.reason?.code)));

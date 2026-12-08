@@ -125,3 +125,11 @@ headroom miss. Then TTADK Sol, scoped Cursor Sol, priority 5.6-Sol, priority
 Astra and eligible personal. 5.6-Sol is a qualified NORMAL company rung; it
 does not justify personal quota as a company downgrade. HARD keeps its prior
 order. Unknown company status still cannot establish personal permission.
+
+When no company row meets admission and no granted alternative can start,
+NORMAL retains the best qualified company queue and explains that fallback.
+Every NORMAL company launch keeps automatic 15-minute no-work patience.
+LIGHT retains Terra/Flash preference; within Sol, fresh <=15-minute depleted
+starts rank by release just like NORMAL. HARD order stays unchanged, while
+known-negative company login can establish its existing personal grant.
+Active overdue turns reserve at least one remaining minute, prorated to reset.

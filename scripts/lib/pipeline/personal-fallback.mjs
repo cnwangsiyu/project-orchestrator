@@ -176,7 +176,8 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
           || p.reason?.code === 'TRANSPORT_UNKNOWN_OR_DENIED' && known(a.transport) === false
           || p.reason?.code === 'HEALTH_UNKNOWN' && known(a.health) === false;
         if (failures.some(p => !unavailable(p))) return null;
-        failures.forEach(p => accountReasons.add(p.reason.code));
+        failures.forEach(p => accountReasons.add(p.reason.code === 'AUTH_UNKNOWN_OR_DENIED' && known(a.auth) === false
+          ? 'login unavailable (expired or denied)' : p.reason.code));
         continue;
       }
       const admission = row.estimate.balance?.admission;

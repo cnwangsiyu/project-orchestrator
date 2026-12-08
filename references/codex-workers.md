@@ -663,7 +663,7 @@ facts behind it (2026-11-03):
   choices are separate: hard work retains its admitted Astra → Sol company ladder; normal work uses serving
   TRAE Sol (6.2 then 6.1) → TTADK Sol → scoped Cursor Sol → priority TRAE 5.6-Sol → priority
   TRAE Astra (6.2 then 6) → eligible personal Sol → Terra/Flash;
-  User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”, “1. 算服务不了” for exhausted Sol
+  User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”, “算服务不了” for exhausted Sol
   with a long queue, and “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
   Sol serves with priority headroom or fresh <=15-minute low-priority start/restart evidence, in the same
   first group. The owner interprets 5.6-Sol before personal from company-first and Astra already preceding

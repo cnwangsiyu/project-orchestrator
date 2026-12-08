@@ -1,3 +1,4 @@
+export const RUNNING_QUOTA_RESERVE_MIN = 1;
 // ETA comparison for company-lane choices (user, 2026-11-13 night). "Depleted" alone says little: a bucket at 80/80
 // can still run at normal speed when no queue cycles appear, while a near-empty queue can take hours. Pure functions
 // only — no I/O, no provider calls. route.mjs feeds them quota, lane telemetry and the task-size estimate.

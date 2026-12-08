@@ -211,7 +211,7 @@ TRAE GPT-5.6-Sol, can serve. Priority GPT-5.6-Sol precedes priority Astra;
 both precede personal. Headroom applies to both priority buckets. Cursor is not eligible for `implement`,
 `implement-hard` or any route with `--needs-git-write` (commits or worktrees).
 User decisions, 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”;
-“1. 算服务不了” (exhausted Sol with a long low-priority queue); and
+“算服务不了” (exhausted Sol with a long low-priority queue); and
 “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
 A modern TRAE Sol lane serves when priority quota covers task headroom, or
 fresh exact-model probe/queue evidence confirms a start within 15 minutes.
@@ -361,3 +361,14 @@ files must request `--sandbox workspace-write` and keep those files separate fro
 does not need a wider sandbox.
 
 Historical benchmarks, bucket facts, Kimi-K3 rationale and dated user decisions are in [model-evidence.md](model-evidence.md). Its superseded policy passages are marked changed 2026-11-15; the current pipeline is authoritative.
+
+Round-2 restoration, owner 2026-12-07: if no company lane meets the service
+threshold and no granted alternative can start, keep the best qualified company
+queue and explain why it is being launched. Every foreground NORMAL company
+launch retains automatic 15-minute no-work patience. Actual availability,
+capability and quality predicates still apply; this does not override a provider
+denial. HARD's company order is unchanged; its existing personal grant accepts
+known-negative company login evidence and names the unavailable/expired login.
+LIGHT retains its Terra/Flash preference and expiry policy; within Sol, it now
+uses the same fresh <=15-minute release order as NORMAL. Active overdue turns
+reserve at least one remaining minute of burn, still capped and prorated to reset.

@@ -59,9 +59,10 @@ try {
       assert.equal(normalizeTraeDaily({[id]:explicit,[alias]:raw[alias]})[id],explicit);
     }
   });
-  check('exhausted queued 6.2-Sol chooses ready 6.1-Sol with 46/80 left',()=>{
+  // User 2026-12-07: “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
+  check('exhausted 6.2-Sol with a fresh five-minute queue precedes ready 6.1-Sol',()=>{
     const raw=fixture();exhaust(raw,sol);Object.assign(quota(raw,oldSol).usage,{used:33.59205,remaining:46.40795});
-    assert.equal(pick(raw).modelId,oldSol);
+    assert.equal(pick(raw).modelId,sol);
     const {plan,snapshot}=run(raw);const rows=candidateAudit(plan,snapshot);
     assert.equal(rows.find(r=>r.model===oldSol&&r.account==='trae'&&r.effort==='high').bucket,'gpt_6_1');
     assert.equal(rows.find(r=>r.model===sol&&r.account==='trae'&&r.effort==='high').highPriority,false);
@@ -81,7 +82,8 @@ try {
     ['5-minute queue', raw => queueSol(raw, 5), sol],
     ['15-minute queue', raw => queueSol(raw, 15), sol],
     ['16-minute queue', raw => queueSol(raw, 16), oldSol, /16 min exceeds 15 min/],
-    ['depleted with short queue', raw => exhaust(raw, sol), oldSol, /day quota exhausted/],
+    // Same user decision: a fresh short depleted queue keeps the 6.2-before-6.1 order.
+    ['depleted with short queue', raw => exhaust(raw, sol), sol],
     ['6.1 bucket expiring', raw => { quota(raw, oldSol).usage.resetsAt = now + 60 * min; }, sol],
     ['6.2 lane excluded', () => {}, oldSol, /excluded/, { 'exclude-lane': `trae:${sol}` }],
     ['6.2 model excluded', () => {}, oldSol, /excluded/, { 'exclude-model': sol }],
@@ -140,11 +142,12 @@ try {
       assert.equal(pick(onlySol, task).modelId, sol);
     }
   });
-  check('ready high-priority Sol precedes a faster lower-tier company model',()=>{
+  // User 2026-12-07: “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
+  check('startable depleted 6.2-Sol precedes ready 6.1 and a faster lower-tier company model',()=>{
     const raw=fixture();exhaust(raw,sol);
     raw.etaHistory=[oldSol,flash].flatMap(modelId=>[1,2,3].map(i=>({attemptId:`${modelId}-${i}`,accountId:'trae',modelId,
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
-    assert.equal(pick(raw).modelId,oldSol);
+    assert.equal(pick(raw).modelId,sol);
   });
   for (const wait of [null,14,15]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
     const raw=fixture();exhaust(raw,sol,{wait:16});
@@ -209,6 +212,8 @@ try {
       if (account==='cursor' || model===astra) {
         Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:16,queueState:'queued'});
       }
+      // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; this fixture targets the later Astra rung.
+      if (model===astra) exhaust(raw,old,{wait:16});
       if (model===astra && category==='review') raw.accounts.find(a=>a.id==='cursor').providerDenied=true;
       raw.etaHistory=[['trae',sol,60],['ttadk',oldSol,40],['cursor',sol,5],['trae',astra,1]]
         .flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({attemptId:`${accountId}-${modelId}-${i}`,accountId,modelId,
@@ -258,11 +263,15 @@ try {
   });
   check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
     const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; make 5.6 unavailable to test Astra.
+    exhaust(raw,old,{wait:16});
     Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});
     assert.equal(pick(raw).modelId,astra);
   });
   check('normal Astra needs priority quota and light excludes Astra',()=>{
     const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; personal follows unavailable 5.6 too.
+    exhaust(raw,old,{wait:16});
     assert.equal(pick(raw).accountId,'main');
     const light=pick(fixture(),spec({category:'lookup'}));assert.ok(![astra,oldAstra].includes(light.modelId));
   });

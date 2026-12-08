@@ -2,7 +2,7 @@
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readEvents, quotaRunningWorkers } from './worker-events.mjs';
 import { readQuotaWarnings } from './worker-quota-warnings.mjs';
-import { median, workMinutes, ETA } from './eta.mjs';
+import { median, workMinutes, ETA, RUNNING_QUOTA_RESERVE_MIN } from './eta.mjs';
 
 const MINUTE = 60000, WINDOW = 120 * MINUTE;
 const canonical = model => Object.keys(normalizeTraeDaily({ [String(model ?? '').toLowerCase()]: {} }))[0];
@@ -72,7 +72,7 @@ export function readPriorityQuotaData(shared, quotaHistory, now, { rows, warning
       : workMinutes(category, tier, exact.length >= ETA.historyMin ? exact : pooled, effort);
     const elapsedMin = Math.max(0, (now - start) / MINUTE);
     return { id: `${row.thread ?? row.runId}:${row.turn ?? ''}`, estimateMin, elapsedMin,
-      remainingMin: Math.min(ETA.workMin.hard, Math.max(0, estimateMin - elapsedMin)) };
+      remainingMin: Math.min(ETA.workMin.hard, Math.max(RUNNING_QUOTA_RESERVE_MIN, estimateMin - elapsedMin)) };
   };
   return (account, model, usage, sampledAt) => {
     const live = matching(running, account, model), runningTurns = live.length;

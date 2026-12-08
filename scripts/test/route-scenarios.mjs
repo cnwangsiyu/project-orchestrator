@@ -1297,19 +1297,21 @@ for (const [sc, args] of ERRORS) {
   const note = (r, re) => r.allNotes.some((n) => re.test(n));
   for (const [sc, args, want] of [
     ['quotaAstra', ['implement'], 'gpt-6-astra'],
-    ['quotaPreferred', ['implement'], 'gpt-6-astra'],
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+    ['quotaPreferred', ['implement'], 'gpt-5.6-sol'],
     ['quotaPreferred', ['implement', '--failures', '1'], 'gpt-6-astra'],
     ['quotaPreferred', ['implement', '--stakes', 'high'], 'gpt-6-astra'],
-    ['quotaPreferred', ['review'], 'gpt-6-astra'],
+    ['quotaPreferred', ['review'], 'gpt-5.6-sol'],
     ['quotaPreferred', ['review-high'], 'gpt-6-astra'],
-    ['quotaPreferred', ['build-run'], 'gpt-6-astra'],
+    ['quotaPreferred', ['build-run'], 'gpt-5.6-sol'],
     ['quotaPreferred', ['image-read'], 'gpt-6-astra'], // 5.6-Sol vision is not qualified
     ['quotaPreferred', ['implement', '--security'], 'deepseek-v4.1-flash'],
     ['quotaPreferred', ['implement', '--exclude-model', 'gpt-5.6-sol'], 'gpt-6-astra'],
     ['quota56Depleted', ['implement'], 'gpt-6-astra'],
     ['quota56Expired', ['implement'], 'gpt-6-astra'],
     ['quota56Paused', ['implement'], 'gpt-6-astra'],
-    ['quotaBoth', ['implement'], 'gpt-6.1-sol'],
+    // User 2026-12-07: “算服务不了” for depleted Sol with a long queue; use priority 5.6 next.
+    ['quotaBoth', ['implement'], 'gpt-5.6-sol'],
     ['quotaBoth', ['implement', '--failures', '4'], undefined], // Availability fallbacks do not become retry rungs.
     ['quotaBoth', ['implement-hard'], undefined], // both hard buckets depleted: keep a hard model, never demote to 5.6/DeepSeek
     ['quotaBoth', ['lookup'], 'deepseek-v4.1-flash'],
@@ -1323,13 +1325,14 @@ for (const [sc, args] of ERRORS) {
     ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6.1-sol'], undefined],
     // Retain the escalation floor when the required Sol bucket is depleted.
     ['quotaBoth', ['lookup', '--failures', '1'], undefined],
-    ['quotaBoth', ['build-run'], 'gpt-6.1-sol'],
+    ['quotaBoth', ['build-run'], 'gpt-5.6-sol'],
     ['quotaMissing', ['implement'], 'gpt-6.1-sol'],
     ['quotaMissingModel', ['implement'], 'gpt-6.1-sol'], // fresh slow Sol telemetry beats an unknown bucket
     ['quotaUnknownAstra', ['implement'], 'gpt-6.1-sol'],
     ['quotaNoAstra', ['implement'], 'gpt-6.1-sol'],
     ['quotaPausedAstra', ['implement'], 'gpt-6.1-sol'],
-    ['quotaSecondFallback', ['implement'], 'gpt-6.1-sol'],
+    // Owner 2026-12-07: with no serving lane or granted alternative, launch the best qualified company queue.
+    ['quotaSecondFallback', ['implement'], 'gpt-5.6-sol'],
     ['quotaAstra', ['implement', '--exclude-model', 'gpt-6-astra'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--exclude-model', 'gpt'], 'gpt-6.1-sol'],
     ['quotaAstra', ['implement', '--security'], 'deepseek-v4.1-flash'],
@@ -1339,7 +1342,8 @@ for (const [sc, args] of ERRORS) {
     ['quotaTT', ['implement'], 'gpt-6.1-sol'], // healthy TTADK remains first
     ['quotaExpiredSol', ['implement'], 'gpt-6-astra'], // expiry does not erase fresh model queue evidence
     ['quotaExpiredAstra', ['implement'], 'gpt-6.1-sol'],
-    ['quotaExpiredFallback', ['implement'], 'gpt-6.1-sol'], // The fallback bucket has passed its reset.
+    // Owner 2026-12-07: the qualified 5.6 queue remains capacity when its priority counter is unknown.
+    ['quotaExpiredFallback', ['implement'], 'gpt-5.6-sol'], // The fallback bucket has passed its reset.
   ]) {
     // Exercise company reset timing with all personal alternatives explicitly excluded.
     const r = route(sc, want === undefined ? [...args,'--exclude-account','main,b,claude'] : args);
@@ -1367,7 +1371,8 @@ for (const [sc, args] of ERRORS) {
   cases.push(
     [route('quotaPreferred').pick?.effort, idle.pick?.effort],
     [route('quotaPreferred', ['implement', '--failures', '1']).blocked, false],
-    [route('quotaPreferred').pick?.command.includes('--model GPT-6-ASTRA'), true],
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; verify its launch id (#218).
+    [route('quotaPreferred').pick?.command.includes('--model GPT-5.6-SOL'), true],
     [route('quotaPreferred', ['lookup']).pick?.command.includes('-m DEEPSEEK-V4.1-FLASH'), true],
     [route('quotaPreferred', ['implement', '--failures', '1']).allNotes.some((n) => /rework thread rule.*continued original thread because/.test(n)), true],
     [route('quotaPreferred').allNotes.some((n) => /rework thread rule/.test(n)), false],
@@ -1950,7 +1955,8 @@ for (const [sc, args] of ERRORS) {
     }
     assert.equal(r(['analysis', '--background'], { models, sampledAt: now - 29 * 60000 }).pick?.model, TERRA56);
     const deterministic=r(['analysis'],{models,sampledAt:now-29*60000,daily:{...active,[SOL]:bucket(true)}});
-    assert.equal(deterministic.pick.model,ASTRA); assert.ok(deterministic.why.length>0);
+    // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
+    assert.equal(deterministic.pick.model,SOL56); assert.ok(deterministic.why.length>0);
     console.log('ok   actual personal approval, one-model/excluded/depleted neighbours, background isolation, company effort floors and quota reading age');
   } catch (e) { fail++; console.log(`FAIL fix-round routing regressions: ${e.stack}`); }
 }

@@ -25,7 +25,8 @@ const env = { ...process.env, RULES_SHARED: tmp, ROUTE_NOW: String(now), TRAE_PR
 const usage = (left, limit = 80) => ({ used: limit - left, limit, remaining: left, depleted: left === 0, resetsAt: reset });
 const queue = (minutes, t = now) => ({ t, state: 'queued', position: minutes * 30, drainPerMin: 30 });
 function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false,
-  telemetry = { [SOL]: queue(30), [OLD]: queue(30) }, category = 'implement', flags = [], probe = false, cursor = false } = {}) {
+  telemetry = { [SOL]: queue(30), [OLD]: queue(30) }, category = 'implement', flags = [], probe = false, cursor = false, grant = true, personalModels = [SOL] } = {}) {
+  fs.writeFileSync(fallback, JSON.stringify({ ...policy, enabled: grant }));
   fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify(telemetry));
   const probes = path.join(home, 'low-priority-probes');
   fs.rmSync(probes, { recursive: true, force: true });
@@ -40,7 +41,7 @@ function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false
     { name: 'ttadk', kind: 'ttadk', home: path.join(tmp, 'ttadk'), healthy: ttadk, live: ttadk,
       models: [OLD], windows: [], usage: { used: 10, limit: 100, resetsAt: reset } },
     { name: 'main', kind: 'chatgpt', home: path.join(tmp, 'main'), healthy: true, live: true,
-      models: [SOL], windows: [], usage: { used: 10, limit: 100, resetsAt: reset } },
+      models: personalModels, windows: [], usage: { used: 10, limit: 100, resetsAt: reset } },
   ] }));
   const parsed = parseTaskSpec([category, '--impact', 'throwaway', '--dry', ...flags], { taskId: 'fixture', requestId: 'fixture' });
   const context = acquireRoute(parsed, { root, now, env });
@@ -58,18 +59,26 @@ function pick(label, setup, model, account = 'trae') {
   assert.equal(result.plan.primary.candidate.accountId, account, label);
   assert.equal(result.plan.primary.candidate.modelId, model, label);
   assert.equal(result.view.needsUserOK.length, 0, label);
+  if (result.task.tier === 'normal' && ['trae', 'ttadk', 'cursor'].includes(account))
+    assert.equal(result.view.queuePatienceMin, 15, 'serving modern Sol retains the no-work handoff deadline');
   assert.ok(validatePlan(result.plan, result.snapshot).ok, label);
   console.log(`PASS ${label}: ${model}@${account}`);
   return result;
 }
 try {
   const tonight = pick('exhausted modern Sol, long queue, TTADK down uses company 5.6-Sol', {}, LEGACY);
+  assert.match(tonight.view.why.join(' '), /Sol|sol/);
+  assert.match(tonight.view.why.join(' '), /login unavailable.*next company rung/);
+  assert.ok(!tonight.view.why.some(s => /using the company downgrade order/.test(s)));
+  assert.equal(tonight.view.why.filter(s => s.startsWith(`trae/${LEGACY} priority quota:`)).length, 1);
   assert.ok(tonight.plan.rejected.some(r => r.reason?.code === 'NORMAL_ASTRA_SOL_SERVING'));
   pick('5.6-Sol short of headroom uses priority 6.2-Astra', { legacy: 1 }, ASTRA);
   const personal = pick('both fallback priority buckets short and long Sol queue uses standing personal fallback', { legacy: 1, astra: 1 }, SOL, 'main');
   assert.equal(personal.view.pick.approvalRef, 'standing:personal-when-company-cannot-serve-2026-12-03');
   pick('queued 5.6-Sol without priority does not displace priority Astra', { legacy: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, ASTRA);
   pick('queued 5.6-Sol without priority does not displace authorized personal', { legacy: 1, astra: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, SOL, 'main');
+  const slow = pick('no serving lane and no standing grant preserves the best company queue', { latest:80, older:80, legacy:0, astra:0, grant:false, telemetry:{ [SOL]:queue(45), [OLD]:queue(45) } }, SOL);
+  assert.match(slow.view.why.join(' '), /no granted alternative.*best qualified company queue/);
   pick('TTADK up precedes 5.6-Sol', { ttadk: true }, OLD, 'ttadk');
   pick('ample early-day modern Sol unchanged', { latest: 80, older: 80, telemetry: {}, ttadk: true }, SOL);
   pick('scoped Cursor Sol precedes 5.6-Sol and Astra', { cursor: true, category: 'review' }, SOL, 'cursor');
@@ -77,7 +86,10 @@ try {
   const uncertain = fixture({ legacy: 1, astra: 1 });
   const unknownSnapshot = createSnapshot({ ...uncertain.snapshot, accounts: uncertain.snapshot.accounts.map(a => a.id === 'ttadk' ? { ...a, auth: null, transport: null } : a) });
   assert.equal(routePure(uncertain.task, unknownSnapshot).kind, 'blocked', 'unknown login status retains personal quota gate');
+  pick('LIGHT Sol rungs use the same fresh short-queue release order', { latest: 0, older: 80, legacy: 0, astra: 0, telemetry: { [SOL]: queue(5) }, category: 'lookup' }, SOL);
   pick('HARD retains Astra before legacy Sol', { latest: 80, older: 80, telemetry: {}, category: 'implement-hard' }, ASTRA);
+  const hardLogin = pick('HARD known down company login supports standing personal fallback', { latest:0, older:0, legacy:0, astra:0, category:'implement-hard', personalModels:[SOL,ASTRA] }, ASTRA, 'main');
+  assert.match(hardLogin.view.why.join(' '), /login unavailable \(expired or denied\)/);
   pick('HARD retains priority older Sol before depleted newer Sol', { older: 80, astra: 0, telemetry: { [SOL]: queue(5) }, category: 'implement-hard' }, OLD);
   for (const latest of [0, 1]) {
     pick(`${latest} units and fresh 15-minute queue keeps 6.2 ahead of priority 6.1 and TTADK`,
@@ -104,6 +116,13 @@ try {
       if (model === LEGACY && !option.blocked) assert.equal(option.belowTier, false);
     }
   }
+  const deferred = fixture({ legacy:1, astra:1, grant:false });
+  // All priority-short normal candidates, including Astra, appear in reset reasons.
+  const companyOnlyTask = { ...deferred.task, exclusions:[{scope:'account',value:'main'},{scope:'account',value:'claude'}] };
+  const deferPlan = routePure(companyOnlyTask, deferred.snapshot);
+  assert.equal(deferPlan.kind, 'defer');
+  assert.match(deferPlan.reason.text, /gpt-6.2-astra/);
+  assert.match(deferPlan.reason.text, /gpt-6-astra/);
   console.log('PASS queue-switch qualification shares service predicates and treats eligible 5.6-Sol as NORMAL');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

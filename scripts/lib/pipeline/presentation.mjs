@@ -11,6 +11,7 @@ import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate, laneTransportDemoted } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
 import { quotaHeadroomText } from './quota-headroom.mjs';
+import { normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './company-service.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
   mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongRetry,
   traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision } from './policy.mjs';
@@ -58,12 +59,16 @@ export function presentRoute(plan, view, context) {
   const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)
     && !t.background && !f.signing && (!t.queueOwnerChoice || t.queueOwnerChoice.requireFloor && !t.queueOwnerChoice.midTurn)
     && t.previousAttempts.some(a => a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow');
-  const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || queueSuccessor);
+  const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || queueSuccessor
+    || normalCompanyOrder(t) && c && company(candidateParts(snapshot, c).account));
   const ownerQueue = snapshot.personalFallback?.enabled;
   if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
-    why.push(`${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision}); if it has not started in ${TRAE_QUEUE_SKIP_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
+    const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6-astra'].includes(c.modelId)
+      ? `NORMAL company ${c.accountId}/${c.modelId} under the routing decision 2026-12-07`
+      : `${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision})`;
+    why.push(`${subject}; if it has not started in ${TRAE_QUEUE_SKIP_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
   }
   const strongRetry = plan.kind === 'launch' && traeStrongRetry(t);
   const earlySolSwitch = strongRetry?.actual?.modelId === traeSolPreferredModel && c.modelId === traeStrongFallbackModel
@@ -101,7 +106,27 @@ export function presentRoute(plan, view, context) {
   if (plan.kind === 'launch' && plan.trace?.comparator?.tierOverflow && snapshot.personalAccounts.includes(c.accountId)
     && !seat.personalFallback?.text.includes(tierDecision))
     why.push(`Ready ${c.accountId} ${c.modelId} takes precedence over the lower-tier company lane under the user decision of ${tierDecision}.`);
-  if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)) {
+  if (plan.kind === 'launch' && normalCompanyOrder(t) && c && company(candidateParts(snapshot, c).account)) {
+    const picked = { candidate: c }, rank = normalCompanyRank(snapshot, picked);
+    const skipped = new Map();
+    for (const row of plan.trace?.candidates ?? []) {
+      if (row.candidate.effort !== c.effort || normalCompanyRank(snapshot, row) >= rank
+        || normalCompanyCanServe(t, snapshot, row) || skipped.has(row.candidate.laneId)) continue;
+      const account = candidateParts(snapshot, row.candidate).account, e = row.estimate;
+      const unavailable = known(account.auth) === false ? 'login unavailable (expired or denied)'
+        : known(account.transport) === false ? 'transport unavailable'
+        : row.predicates.find(p => !p.ok)?.reason.text;
+      const short = e.headroom?.allowed === false ? 'priority headroom insufficient' : e.quotaMode === 'low-priority' ? 'priority depleted/unknown' : null;
+      const wait = e.stalled ? 'queue stalled' : e.startDelayMin == null ? 'start unconfirmed within 15 min'
+        : e.startDelayMin > TRAE_QUEUE_SKIP_MIN ? `start ${Math.round(e.startDelayMin)} min > 15 min` : null;
+      skipped.set(row.candidate.laneId, `${account.id}/${row.candidate.modelId}: ${short ? [short, wait].filter(Boolean).join(', ') : unavailable ?? wait ?? 'cannot serve'}`);
+    }
+    if (skipped.size) why.push(`${[...skipped.values()].join('; ')}; ${c.accountId}/${c.modelId} is the next company rung.`);
+    if (plan.trace?.comparator?.normalCompanyFallback)
+      why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue rather than holding work for personal approval.');
+  }
+  if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)
+    && !(normalCompanyOrder(t) && c.modelId === 'gpt-5.6-sol')) {
     const unavailable = snapshot.accounts.filter(a => a.kind === 'chatgpt' && snapshot.personalAccounts.includes(a.id))
       .map(a => known(a.providerDenied) === true ? `${a.id} quota denied by provider`
         : t.exclusions.some(e => e.scope === 'account' && e.value === a.id) ? `${a.id} excluded` : null).filter(Boolean);
@@ -127,7 +152,7 @@ export function presentRoute(plan, view, context) {
     underused:personalBudgets.some(b=>b.underused),frontLoad:personalBudgets.some(b=>b.frontLoad),
     overspending:personalBudgets.some(b=>b.overspending),redeemDue:personalBudgets.some(b=>b.redemption)};
   const headroomRows = (plan.trace?.candidates ?? []).filter(r => r.estimate.headroom
-    && r.predicates.every(p => p.ok || ['QUOTA_HEADROOM', 'EXCLUDED'].includes(p.reason?.code)));
+    && r.predicates.every(p => p.ok || ['QUOTA_HEADROOM', 'EXCLUDED', 'NORMAL_ASTRA_PRIORITY_REQUIRED'].includes(p.reason?.code)));
   const headroomByLane = new Map();
   for (const r of headroomRows) {
     const prior = headroomByLane.get(r.candidate.laneId);
@@ -195,6 +220,7 @@ export function presentRoute(plan, view, context) {
     why.push('Prior actual account is unknown; retaining the supplied model/effort floor.');
   for(const warning of plan.warnings??[]) {
     if (capacityDefer && ['DAY_QUOTA_EXHAUSTED','QUOTA_HEADROOM'].includes(warning.code)) continue;
+    if (warning.code === 'QUOTA_HEADROOM' && quotaHeadroom.length) continue;
     why.push(warning.text);tellUser.push(warning.text);
   }
   for(const gate of plan.gates.filter((g)=>g.state==='needsOK')) {

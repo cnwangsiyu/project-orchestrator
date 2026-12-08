@@ -84,6 +84,8 @@ export function orderCandidates(task, snapshot, rows) {
   const ready=r=>!stalled(r)&&!r.estimate.capacityReset
     &&(parts(r).account.kind==='trae'?r.estimate.balance?.admission?.allowed===true:r.estimate.startDelayMin===0);
   const normalOrder = normalCompanyOrder(task);
+  const solPriorityParity = normalOrder || task.tier === 'light';
+  let normalCompanyFallback = false;
   const browser = ['browser', 'ui-browser'].includes(task.category);
   const interactive = browser || task.category === 'computer-use';
   // Queue handoffs spend company capacity before an approved personal window.
@@ -97,8 +99,8 @@ export function orderCandidates(task, snapshot, rows) {
   // An admitted short queue still serves; a usable priority bucket beats low priority.
   const traePool = model => cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && r.candidate.modelId === model);
   const currentSol = traePool(traeSolPreferredModel), previousSol = traePool(traeStrongFallbackModel);
-  if (!normalOrder && currentSol.length && previousSol.length) {
-    const capacity = rows => rows.some(r => ready(r) && r.estimate.balance.admission.highPriority) ? 0
+  if (currentSol.length && previousSol.length) {
+    const capacity = rows => !solPriorityParity && rows.some(r => ready(r) && r.estimate.balance.admission.highPriority) ? 0
       : rows.some(ready) ? 1 : 2;
     const newest = capacity(currentSol), older = capacity(previousSol);
     if (Math.min(newest, older) < 2) {
@@ -109,6 +111,7 @@ export function orderCandidates(task, snapshot, rows) {
   // A free high-priority pool precedes a depleted pool's low-priority queue,
   // even when that depleted pool belongs to the newer release.
   for (const rung of normalOrder ? [] : ['sol', 'astra']) {
+    if (rung === 'sol' && solPriorityParity) continue;
     const poolRows = cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && policyModel(r.candidate.modelId) === rung);
     const immediatePriority = poolRows.filter(r => ready(r) && r.estimate.startDelayMin === 0 && r.estimate.balance?.admission?.highPriority === true);
     if (immediatePriority.length) cohort = cohort.filter(r => !poolRows.includes(r) || immediatePriority.includes(r));
@@ -157,9 +160,13 @@ export function orderCandidates(task, snapshot, rows) {
     if (serving.length) {
       const firstRank = Math.min(...serving.map(r => normalCompanyRank(snapshot, r)));
       cohort = serving.filter(r => normalCompanyRank(snapshot, r) === firstRank);
-    } else if (!task.flags['allow-low-priority-queue']) {
+    } else if (!task.flags['allow-low-priority-queue'] && cohort.some(readyPersonal)) {
       cohort = cohort.filter(r => !Number.isFinite(normalCompanyRank(snapshot, r))
         || normalCompanyCanServe(task, snapshot, r));
+    } else {
+      // No admitted alternative: preserve the best qualified company queue,
+      // rather than replacing the old launch with a personal approval block.
+      normalCompanyFallback = cohort.some(r => r.ok && company(parts(r).account));
     }
   }
   // Other tiers and special channels retain their existing Cursor preference.
@@ -354,6 +361,7 @@ export function orderCandidates(task, snapshot, rows) {
   });
   return freeze({ rows: decorated, winner: decorated[0] ?? null, runnerUp: decorated[1] ?? null,
     terms: { tierOverflow, costComparable, freeLight, finishComparison, accountRotation:rotate,
+      normalCompanyOrder: normalOrder, normalCompanyFallback,
       personalLaunchWhy:personalLaunchExplanation(launch,launch.open.find(r=>r.id===decorated[0]?.candidate.accountId)??null),
       policyLock: adversarial(task) ? 'kimi-deepseek-scoped-opus' : null, background: task.background } });
 }
@@ -371,9 +379,16 @@ export function orderDispatch(task, snapshot, rows) {
     || task.selectionCause === 'quality-escalation' || task.background || flags.signing
     || task.deviceId || flags['device-lease'] || flags['shared-lock'] || flags.account
     || flags['allow-low-priority-queue'] || task.queueOwnerChoice || task.previousAttempts.at(-1)?.terminalProviderDenial
-    || normalCompanyOrder(task)
     || snapshot.personalPriority?.mode === 'prefer-first' && baseline.winner?.predicates.some(p =>
       p.personalFallback?.approvalRef === snapshot.personalPriority.userDecisionRef)) return baseline;
+
+  // NORMAL has already selected the company ladder. Retain its existing
+  // 15-minute no-work handoff annotation without running the older substitution.
+  if (normalCompanyOrder(task)) {
+    const row = baseline.winner;
+    const strong = row && company(candidateParts(snapshot, row.candidate).account);
+    return strong ? freeze({ ...baseline, terms: { ...baseline.terms, traeStrongDeadline: true } }) : baseline;
+  }
 
   const strong = rows.filter(r => {
     const c = r.candidate, { account, lane } = candidateParts(snapshot, c);
