@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Launcher regressions use only synthetic homes, public records, and an in-memory hub.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

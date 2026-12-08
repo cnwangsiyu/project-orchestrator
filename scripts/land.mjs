@@ -9,6 +9,7 @@ import { isMain } from './lib/is-main.mjs';
 import { acquireLock, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { acquireCheckoutUpdateLock, landingHoldFile } from './skill-autoupdate.mjs';
 import { parseOptions, publicId } from './lib/task-storage.mjs';
+import { devboxSuitePlan, openSuiteHosts, suiteTarget } from './lib/suite-placement.mjs';
 import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
@@ -19,7 +20,7 @@ Runs the kit landing flow against origin/main; the default gate is --changed.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
 const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete gitEnv[name];
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'KIT_LAND', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete gitEnv[name];
 const mainRef = 'refs/remotes/origin/main';
 const fetchMain = ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/main:${mainRef}`];
 const result = (step, state, detail = '') => console.log(`${step} ${state}${detail ? ` ${detail}` : ''}`);
@@ -50,7 +51,12 @@ function resolveTask(task) {
     const r = gitRun(candidate, ['rev-parse', '--show-toplevel']);
     return r.status === 0 && fs.realpathSync(r.stdout.trim()) === candidate;
   };
-  if (repo(dir)) return { tree: dir, task: path.basename(dir) === 'worktree' ? path.basename(path.dirname(dir)) : path.basename(dir) };
+  if (repo(dir)) {
+    const components = dir.split(path.sep);
+    const tasks = components.lastIndexOf('tasks');
+    const fromTaskRoot = tasks > 0 ? components[tasks + 1] : null;
+    return { tree: dir, task: fromTaskRoot ?? (path.basename(dir) === 'worktree' ? path.basename(path.dirname(dir)) : path.basename(dir)) };
+  }
   const candidates = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory())
     .map(e => path.join(dir, e.name)).filter(repo);
   const tree = candidates.find(p => path.basename(p) === 'worktree') ?? (candidates.length === 1 ? candidates[0] : null);
@@ -78,7 +84,7 @@ function cloneForLanding(source, target, useHooks) {
 function installPushHint(root) {
   fs.mkdirSync(root, { mode: 0o700 });
   fs.writeFileSync(path.join(root, 'pre-push'), `#!/bin/sh
-[ "$1" = origin ] && [ "$ORCH_LAND_PUSH" != 1 ] || exit 0
+[ "$1" = origin ] && [ "$KIT_LAND" != 1 ] || exit 0
 while read -r local_ref local_oid remote_ref remote_oid; do
   if [ "$remote_ref" = refs/heads/main ]; then
     printf '%s\\n' 'WARN: use scripts/land.mjs to land on main.' >&2
@@ -112,7 +118,7 @@ function auditAssertions(integration, base, tip) {
   for (const line of lines) console.log(line);
 }
 
-function runGate(root, run, base, tip, opts, round) {
+function runGate(root, live, run, base, tip, opts, round) {
   const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
   const defaults = registry.filter(s => !s.targeted).map(s => s.name);
@@ -121,10 +127,14 @@ function runGate(root, run, base, tip, opts, round) {
   const expected = list ?? defaults;
   for (const name of expected) if (!registry.some(s => s.name === name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
   const report = path.join(run, `suites-${round}.json`);
-  const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report];
+  const plan = devboxSuitePlan(expected.filter(name => suiteTarget(name) === 'devbox').length,
+    cores => openSuiteHosts(path.join(live, 'scripts/res/res'), cores));
+  const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
+    '--shards', String(plan.shards), '--parallel', String(plan.parallel)];
   if (list) argv.push('--files', list.join(','));
   result('SUITES', 'RUN', `node ${argv.join(' ')}`);
   const env = { ...process.env };
+  delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
   const r = spawnSync(process.execPath, argv, { cwd: root, env, timeout: 4 * 60 * 60 * 1000, killSignal: 'SIGTERM', stdio: 'inherit' });
   if (r.status !== 0) throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
@@ -204,7 +214,7 @@ function publishSkillsPin(parent, live, tip, integration, run, hooks, message) {
     if (pin === tip) break;
     git(tree, 'update-index', '--cacheinfo', `160000,${tip},${rel}`);
     git(tree, 'commit', '--quiet', '--no-gpg-sign', '-m', message);
-    const pushed = gitRun(tree, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { ORCH_LAND_PUSH: '1' });
+    const pushed = gitRun(tree, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
     if (pushed.status === 0) { base = head(tree); break; }
     git(tree, ...fetchMain);
     const fresh = head(tree, mainRef);
@@ -243,7 +253,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
   const mode = opts.suites ? `--files ${opts.suites}` : opts.all ? '(full gate)' : '(suites selected from the merged diff)';
   result('RESOLVE', 'OK', `${sha} ${tree}`);
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (strict remote receipts)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `switch ${live} to the tested SHA, smoke and restore on failure; then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `switch ${live} to the tested SHA, smoke and restore on failure; then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -268,7 +278,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     step = 'ASSERTIONS';
     auditAssertions(integration, comparisonBase, tip);
     step = 'GATE';
-    runGate(integration, run, comparisonBase, tip, opts, 1);
+    runGate(integration, live, run, comparisonBase, tip, opts, 1);
 
     const parent = git(live, 'rev-parse', '--show-superproject-working-tree');
     if (!opts['no-switch']) {
@@ -295,7 +305,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
         base = current;
         result(step, 'OK', `re-merged on ${base}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap; reusing suite receipts'}`);
         auditAssertions(integration, base, tip);
-        if (overlap.length) { step = 'GATE'; runGate(integration, run, base, tip, opts, round); continue; }
+        if (overlap.length) { step = 'GATE'; runGate(integration, live, run, base, tip, opts, round); continue; }
         git(integration, 'diff', '--check', base, tip, '--');
       } else {
         result(step, 'OK', base);
@@ -305,7 +315,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
         requireClean(live, previous);
         replaceRegularFile(hold, JSON.stringify({ task: taskId, previous, revision: tip, integration }) + '\n');
       }
-      const r = gitRun(integration, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { ORCH_LAND_PUSH: '1' });
+      const r = gitRun(integration, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
       pushAttempted = true;
       if (r.status === 0) { pushed = tip; result(step, 'OK', tip); break; }
       // Non-force push is still the final guard if main moved after the fetch.

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Real filesystem fixtures exercise only runner-owned temporary .data trees.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

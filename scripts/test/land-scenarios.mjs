@@ -1,10 +1,17 @@
+import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { land } from '../land.mjs';
+import { devboxSuitePlan } from '../lib/suite-placement.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
+
+assert.deepEqual(devboxSuitePlan(42, cores => cores <= 6 ? 2 : 0), { shards: 1, parallel: 6 });
+assert.deepEqual(devboxSuitePlan(42, cores => cores <= 3 ? 2 : cores <= 4 ? 1 : 0), { shards: 2, parallel: 3 });
+assert.deepEqual(devboxSuitePlan(42, cores => cores <= 2 ? 1 : 0), { shards: 1, parallel: 2 });
+assert.deepEqual(devboxSuitePlan(3, () => null), { shards: 1, parallel: 3 });
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'land-fixtures-')));
 const initial = Array.from({length: 20}, (_, i) => `line ${i}`).join('\n') + '\n';
@@ -35,7 +42,7 @@ function fixture(name, behavior = '', location = 'task.txt') {
 import { execFileSync } from 'node:child_process';
 const args=process.argv.slice(2), base=process.env.LAND_FIXTURE_ROOT;
 if (args.includes('--help')) { console.log('usage: run-all'); process.exit(0); }
-if (!args.includes('--no-local-retry') || args[args.indexOf('--on')+1] !== 'devbox') process.exit(4);
+if (process.env.KIT_LAND || !args.includes('--no-local-retry') || args[args.indexOf('--on')+1] !== 'devbox' || !args.includes('--shards') || !args.includes('--parallel')) process.exit(4);
 const marker=base+'/gate-log', first=!fs.existsSync(marker);
 fs.appendFileSync(marker, 'gate\\n');
 const behavior=fs.readFileSync(base+'/behavior','utf8');
@@ -59,12 +66,12 @@ fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names
     return commit(advance, 'upstream');
   };
   const remoteHead = () => g(remote, 'rev-parse', 'refs/heads/main');
-  const invoke = async (opts = {}) => {
+  const invoke = async (opts = {}, overrides = {}) => {
     process.env.LAND_FIXTURE_ROOT = dir;
     const lines = [], original = console.log;
     console.log = (...args) => lines.push(args.join(' '));
     try {
-      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {} });
+      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {}, ...overrides });
       return { published, lines: lines.join('\n') };
     } catch (error) { return { error, lines: lines.join('\n') }; }
     finally { console.log = original; delete process.env.LAND_FIXTURE_ROOT; }
@@ -77,15 +84,36 @@ try {
   const plan = await normal.invoke({'dry-run':true});
   assert.match(plan.lines, /GATE PLAN/);
   assert.equal(fs.existsSync(normal.shared), false);
+  const receiveHook = path.join(normal.dir, 'bare.git', 'hooks', 'pre-receive');
+  fs.writeFileSync(receiveHook, '#!/bin/sh\n[ "$KIT_LAND" = 1 ] || exit 1\nprintf "marked\\n" > kit-land-receipt\n', { mode: 0o755 });
   const done = await normal.invoke();
   assert.equal(done.error, undefined, done.lines);
   assert.match(done.lines, new RegExp(`RESOLVE OK ${normal.sha}`));
+  assert.match(done.lines, /--shards 1 --parallel 1/);
   assert.equal(normal.remoteHead(), normal.sha);
+  assert.equal(log(path.join(normal.dir, 'bare.git'), 'kit-land-receipt'), 'marked\n');
   assert.equal(g(normal.live, 'rev-parse', 'HEAD'), normal.sha);
   assert.match(log(normal.shared, 'rules-owner-ledger.md'), /landed [a-f0-9]+ \(R-short-sha\).*live smoke passed/);
   assert.match(log(normal.dir, 'board-log'), new RegExp(`set R-short-sha --project orchestrator --state done --note Landed ${normal.sha}`));
   assert.match(done.lines, /SMOKE OK scripts\/res\/res place-devboxes/);
   assert.match(done.lines, /HUBS SKIP not reloaded/);
+
+  const managed = fixture('R-managed');
+  const parentRemote = path.join(managed.dir, 'skills.git'), parent = path.join(managed.dir, 'skills');
+  g(managed.dir, 'init', '--bare', '--initial-branch=main', parentRemote);
+  g(managed.dir, 'clone', parentRemote, parent);
+  g(parent, 'config', 'user.name', 'fixture');
+  g(parent, 'config', 'user.email', 'fixture@example.invalid');
+  g(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', path.join(managed.dir, 'bare.git'), 'project-orchestrator');
+  g(parent, '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial skills pin');
+  g(parent, 'push', 'origin', 'main');
+  const installed = path.join(parent, 'project-orchestrator');
+  g(installed, 'checkout', '--detach', managed.previous);
+  const managedDone = await managed.invoke({}, { live: installed });
+  assert.equal(managedDone.error, undefined, managedDone.lines);
+  assert.match(managedDone.lines, /SKILLS_PIN OK/);
+  assert.equal(g(parent, 'rev-parse', 'HEAD'), g(parentRemote, 'rev-parse', 'refs/heads/main'));
+  assert.equal(g(parent, 'rev-parse', 'HEAD:project-orchestrator'), managed.sha);
 
   const conflict = fixture('R-conflict');
   const conflicting = conflict.move('conflict');
@@ -123,7 +151,7 @@ try {
   assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(broken.shared, broken.live))).revision, broken.sha);
   assert.equal(log(broken.dir, 'board-log'), '');
   const manual = spawnSync(path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings'))[0], 'hooks/pre-push'), ['origin'], {
-    input: 'HEAD abc refs/heads/main def\n', stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8',
+    input: 'HEAD abc refs/heads/main def\n', env: { ...process.env, KIT_LAND: '' }, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8',
   });
   assert.equal(manual.status, 0);
   assert.match(manual.stderr, /WARN: use scripts\/land\.mjs/);

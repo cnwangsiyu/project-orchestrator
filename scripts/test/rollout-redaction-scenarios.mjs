@@ -1,3 +1,4 @@
+import '../lib/suite-direct-hint.mjs';
 // Synthetic durable histories only; never inspect or launch a real worker.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

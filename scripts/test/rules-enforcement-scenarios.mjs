@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Real hook/launch/wrapper/review entry points; synthetic metadata and stub providers/res only.
 import fs from 'node:fs';
 import { WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';

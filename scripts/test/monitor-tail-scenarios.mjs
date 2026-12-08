@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Fixture-only monitoring scenarios. No live account, resident, install or registry mutations.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

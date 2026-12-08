@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Exercise the real CLI with isolated agents/transcripts; never write to the user's ~/.claude.
 //   node scripts/test/orch-usage-scenarios.mjs
 import assert from 'node:assert/strict';

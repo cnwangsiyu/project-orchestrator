@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // All launchers use an in-memory fixture transport and isolated homes/ledgers; no real hubs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

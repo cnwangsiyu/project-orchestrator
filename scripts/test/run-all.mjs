@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource, suiteParallelism } from '../lib/suite-placement.mjs';
+import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(path.dirname(base));
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
 const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,...] [--report FILE] [--shards N] [--parallel N]';
@@ -43,7 +43,7 @@ const fixtureEnv = directory => {
   return { ...env, HOME: home, TMPDIR: directory, TMP: directory, TEMP: directory,
     RULES_SHARED: path.join(home, '.claude/orchestrator/_shared') };
 };
-const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1',
+const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', SUITE_RUN_ALL_CHILD: '1',
   PATH: [process.env.PATH, ...(process.platform === 'darwin' ? ['/usr/sbin', '/sbin'] : [])].filter(Boolean).join(path.delimiter),
   ORCHESTRATOR_OWNER: '' };
 // Clear caller overrides rather than inventing a new default route-log name:
@@ -101,26 +101,10 @@ const execute = (exe, argv, options) => new Promise(resolve => {
 });
 
 function devboxLayout(count) {
+  if (!selected && !requestedShards && !requestedParallel) return devboxSuitePlan(count, cores => openSuiteHosts(res, cores));
   const workers = requestedParallel ?? (selected ? 1 : 6);
-  let shards = Math.min(requestedShards ?? 1, count);
-  let parallel = requestedParallel ?? Math.max(1, Math.ceil(workers / shards));
-  if (!selected && !requestedShards && !requestedParallel && workers > 1) {
-    // A single admitted host is preferable. Split only when the current
-    // placement snapshot can fit two smaller claims across eligible hosts.
-    const open = cores => {
-      const probe = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
-        '--cores', String(cores), '--mem-gib', String(2 * cores), '--disk-gib', '2',
-        '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
-      if (probe.status !== 0) return null;
-      try { return JSON.parse(probe.stdout).candidates.filter(row => row.eligible && row.reason === 'open').length; }
-      catch { return null; }
-    };
-    if (open(workers) === 0 && open(Math.ceil(workers / 2)) >= 2) {
-      shards = 2;
-      parallel = Math.ceil(workers / 2);
-    }
-  }
-  return { shards, parallel };
+  const shards = Math.min(requestedShards ?? 1, count);
+  return { shards, parallel: requestedParallel ?? Math.max(1, Math.ceil(workers / shards)) };
 }
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;

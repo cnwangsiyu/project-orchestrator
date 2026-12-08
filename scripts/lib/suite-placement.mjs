@@ -7,6 +7,36 @@ import { squashSnapshotCommit } from '../devbox-run.mjs';
 // This suite exercises sandbox-exec, TCP/DNS isolation and nested Darwin sandboxes.
 export const suiteTarget = name => name === 'mini2-scenarios.mjs' ? 'mini2' : 'devbox';
 
+// Pack the desired workers on one admitted host if possible. A second host
+// is useful only when smaller reservations buy more concurrent workers.
+export function devboxSuitePlan(count, openHosts) {
+  const desired = Math.max(1, Math.min(6, count));
+  if (desired === 1) return { shards: 1, parallel: 1 };
+  let best = null;
+  for (let cores = desired; cores >= 1; cores--) {
+    const open = openHosts(cores);
+    if (open === null) break; // Leave admission/queueing to the runner.
+    if (open > 0 && (!best || best.workers < cores || best.workers === cores && best.shards > 1)) {
+      best = { shards: 1, parallel: cores, workers: cores };
+    }
+    if (open >= 2 && cores * 2 <= desired && (!best || best.workers < cores * 2)) {
+      best = { shards: 2, parallel: cores, workers: cores * 2 };
+    }
+    if (best?.workers === desired && (best.shards === 1 || cores < desired)) break;
+  }
+  return best ? { shards: best.shards, parallel: best.parallel } : { shards: 1, parallel: desired };
+}
+
+export function openSuiteHosts(res, cores) {
+  const r = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
+    '--cores', String(cores), '--mem-gib', String(2 * cores), '--disk-gib', '2',
+    '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0) return null;
+  try {
+    return new Set(JSON.parse(r.stdout).candidates.filter(row => row.eligible && row.reason === 'open' && row.machine?.startsWith('devbox:')).map(row => row.machine)).size;
+  } catch { return null; }
+}
+
 export function suiteParallelism(requested, location, env=process.env) {
   if (location !== 'mini2') return requested;
   if (!/^[1-9]\d*$/.test(env.MINI2_JOBS ?? '')) throw Error('mini2 suite requires admitted MINI2_JOBS');

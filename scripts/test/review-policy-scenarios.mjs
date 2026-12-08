@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Approved review policy, using only synthetic dispatch and outcome metadata.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

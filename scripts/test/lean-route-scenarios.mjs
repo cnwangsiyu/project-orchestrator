@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../lib/suite-direct-hint.mjs';
 // Capture launch argv and RPC fixtures only; never contact providers or real workers.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

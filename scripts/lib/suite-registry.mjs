@@ -38,13 +38,13 @@ export function landingSuites(registry, files) {
     const exact = registry.find(s => s.source === file);
     if (exact) { named.add(exact.name); continue; }
     if (file.startsWith('scripts/res/test/')) {
-      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_'));
+      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_') || s.name === 'res:output-shapes.mjs');
       continue;
     }
     if (file.startsWith('scripts/test/') || file.startsWith('scripts/hooks/') || file.startsWith('templates/')) return null;
     if (file.startsWith('scripts/resource-cleanup/')) { named.add('cleanup-python'); continue; }
     if (file.startsWith('scripts/res/')) {
-      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_'));
+      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_') || s.name === 'res:output-shapes.mjs');
       const stem = path.basename(file).replace(/\.[^.]+$/, '');
       add(s => s.name.startsWith(`${stem}-`));
       continue;
