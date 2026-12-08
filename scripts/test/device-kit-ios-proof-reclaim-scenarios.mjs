@@ -79,6 +79,12 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   assert.match(direct.stderr, /unknown device-app action/);
   assert.equal(row().installProof, undefined);
   editRow(value => { value.installProof = proof; });
+  for (const fields of [{ cdhash: 'old-proof-cdhash' }, { container: 'relative/container' }]) {
+    editRow(value => { value.installProof.identity = { ...proof.identity, ...fields }; });
+    blocked('PROTECTED_APP', 'terminate', id, ...named('TikTok'), ...approval(borrowerCard));
+    assert.equal(read().iosPID, 200);
+  }
+  editRow(value => { value.installProof = proof; });
 
   const ownerPlist = originalPlist.replace('<string>322</string>', '<string>325</string>');
   const ownerArtifact = path.join(dir, 'owner.app');
@@ -103,8 +109,13 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   older[older.indexOf('0.1.0/321')] = '0.0.9/325';
   assert.notEqual(claim(...older, '--owner-attests-release', project).status, 0);
   const activeLoan = row();
-  const preparedReclaim = claim(...reclaimArgs, '--owner-attests-release', project);
+  const deprecated = 'res: --release-approved-by is deprecated; use --owner-attests-release';
+  const duplicate = claim(...reclaimArgs, '--owner-attests-release', project, '--release-approved-by', project);
+  assert.notEqual(duplicate.status, 0);
+  assert.match(duplicate.stderr, /duplicate --owner-attests-release/);
+  const preparedReclaim = claim(...reclaimArgs, '--release-approved-by', project);
   assert.equal(preparedReclaim.status, 0, preparedReclaim.stderr);
+  assert.equal(preparedReclaim.stderr.trim(), deprecated);
   assert.equal(row().reclaim.ownerAttestsRelease, project);
   context[3] = project;
   context[5] = task;
@@ -112,12 +123,24 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   blocked('TRANSFER_REQUIRED', 'cancel-reclaim', id, '--bundle', accountBundle);
   assert.equal(row().reclaim.project, owner);
   context[3] = owner;
+  context[5] = 'another-owner-task';
+  lease(id, { project: owner, task: context[5] });
+  const wrongTask = blocked('TRANSFER_REQUIRED', 'cancel-reclaim', id, '--bundle', accountBundle);
+  assert.match(wrongTask.stderr, /task that prepared the reclaim/);
+  assert.equal(row().reclaim.task, 'owner-reclaim-task');
   context[5] = 'owner-reclaim-task';
   lease(id, { project: owner, task: context[5] });
   const nativeCalls = calls().length;
   assert.equal(pass('cancel-reclaim', id, '--bundle', accountBundle).cancelled, true);
-  assert.equal(calls().length, nativeCalls, 'cancellation must not dispatch to device tools');
+  assert.deepEqual(calls().slice(nativeCalls).map(call => call.args[3]), ['apps'], 'cancellation should only read inventory');
   assert.deepEqual(row(), activeLoan);
+  const directArgs = reclaimArgs.map(value => value === '--prepare-reclaim' ? '--sha256' : value);
+  const directPrepare = spawnSync(res, ['device', 'prepare-reclaim', id, ...context, '--bundle', accountBundle,
+    ...directArgs, '--release-approved-by', project], { env, encoding: 'utf8' });
+  assert.equal(directPrepare.status, 0, directPrepare.stderr);
+  assert.equal(directPrepare.stderr.trim(), deprecated);
+  assert.equal(row().reclaim.ownerAttestsRelease, project);
+  assert.equal(pass('cancel-reclaim', id, '--bundle', accountBundle).cancelled, true);
   blocked('TRANSFER_REQUIRED', 'terminate', id, ...named('TikTok'), ...approval(ownerCard), '--reclaim-for', owner);
   const windowReclaim = claim(...reclaimArgs, '--loan-window-ended-at', '2020-01-01T19:00:00-05:00');
   assert.equal(windowReclaim.status, 0, windowReclaim.stderr);
@@ -137,8 +160,21 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   update({ candidateTeam: 'ZZZZZZZZZZ' });
   blocked('SIGNATURE_OR_VERSION', 'install', id, ...ownerInstall);
   update({ candidateTeam: null });
+  const preparedRow = row();
+  const registryLock = path.join(dir, 'device-apps.json.lock');
+  update({ lockRegistryOnInstall: true });
+  const installedButNotCommitted = blocked('INSTALL_UNVERIFIED', 'install', id, ...ownerInstall);
+  assert.match(installedButNotCommitted.stderr, /registry completion failed/);
+  assert.equal(read().coreVersion, '0.1.0/325');
+  assert.deepEqual(row(), preparedRow);
+  const cancel = blocked('CANCEL_UNVERIFIED', 'cancel-reclaim', id, '--bundle', accountBundle);
+  assert.match(cancel.stderr, /retry res device install.*--reclaim-for.*--approved-card/);
+  assert.deepEqual(row(), preparedRow);
+  fs.rmdirSync(registryLock);
+  update({ lockRegistryOnInstall: false });
   const reclaimed = pass('install', id, ...ownerInstall);
   assert.equal(reclaimed.version, '0.1.0/325');
+  assert.equal(reclaimed.replacement.previousVersion, '0.1.0/323');
   assert.equal(row().project, owner);
   assert.equal(row().task, 'owner-reclaim-task');
   assert.equal(row().replacement, undefined);
@@ -152,6 +188,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   assert.match(journal, /release=owner-attestation attested-borrower=fixture/);
   assert.match(journal, /action=cancel-reclaim .*owner=video-agent borrower=fixture/);
   assert.match(journal, /mode=owner-reclaim owner=video-agent borrower=fixture release=recorded-window-ended/);
+  assert.equal(calls().filter(call => call.tool === 'xcrun' && call.args[2] === 'install' && call.args.at(-1) === ownerArtifact).length, 2);
   assert.ok(!calls().some(call => call.args.includes('uninstall')));
   console.log('device-kit ios-proof-reclaim scenarios passed');
 });

@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidCommandRejected, androidResolvedComponent, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
@@ -76,12 +76,14 @@ class DeviceError extends Error {
 const fail = (kind, message, details) => { throw new DeviceError(kind, message, details); };
 const human = (action, details) => fail('NEEDS_HUMAN', `needs human: ${action}`, details);
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
+const releaseAlias = 'release-approved-by';
 
-function parse(verb, args, global = false) {
+function parse(verb, args, global = false, warn = console.error) {
   if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
   const parsed = {};
   for (let i = 0; i < args.length; i++) {
-    const name = args[i].slice(2);
+    const alias = verb === 'prepare-reclaim' && args[i] === '--' + releaseAlias;
+    const name = alias ? 'owner-attests-release' : args[i].slice(2);
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
@@ -104,6 +106,7 @@ function parse(verb, args, global = false) {
     else {
       if (parsed[name] !== undefined) fail('USAGE', `duplicate --${name}`);
       parsed[name] = value;
+      if (alias) warn('res: --release-approved-by is deprecated; use --owner-attests-release');
     }
   }
   return parsed;
@@ -126,7 +129,7 @@ function leaseReader(id, context, profile) {
   return () => {
     let observed;
     try { observed = JSON.parse(runLocal(res, ['device-lease', id, context.by])); }
-    catch (error) { fail('LEASE_REQUIRED', error.message); }
+    catch (error) { fail('LEASE_REQUIRED', error.message.replace(/^res: /, '')); }
     if (observed.project !== context.project || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
     if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
     const relative = observed.until?.match(/^\+(\d+)([mh])$/);
@@ -227,7 +230,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start (${caught.code || caught.name})`);
     });
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
-    const watcher = setInterval(() => {
+    const watcher = checkLease && setInterval(() => {
       try { checkLease(); } catch (caught) { error ??= caught; kill(); }
     }, 2000);
     const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
@@ -647,6 +650,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       && loan.project === context.project && loan.task === context.task ? loan : null;
   }
 
+  function reclaimArtifactObserved(app, bundle, reclaim) {
+    if (app?.bundle !== bundle) return false;
+    // iOS cannot rehash an installed app. Treat a matching identity as a
+    // possible completed install, then reapply the pinned artifact to finish.
+    return device.ios ? app.name === reclaim.name && app.version === reclaim.version
+      : !app.split && app.sha256 === reclaim.sha256;
+  }
+
   function replacementFor(opts) {
     const explicit = opts['replace-approved-by'], restoreFor = opts['restore-for'];
     if (opts['reclaim-for']) {
@@ -757,6 +768,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       '--project', guardProject, '--expect-name', guardName], { encoding: 'utf8', timeout: 10_000 });
     const line = registry.stdout?.trim();
     if (registry.status === 4 && line?.startsWith('OWNED-BY-OTHER')) fail('WRONG_OWNER', line + '; report to both orchestrators');
+    if (replacement?.reclaimFor && (registry.status !== 0 || line !== 'OWNED-BY-YOU')) {
+      fail('OWNER_UNVERIFIED', 'reclaim requires the recorded borrower registration');
+    }
     if (!(registry.status === 0 && line === 'OWNED-BY-YOU') && !(registry.status === 5 && line === 'UNREGISTERED')) {
       fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
     }
@@ -771,6 +785,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
     }
     const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion });
+    const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
     const verifiedPendingTest = pendingTest && app && !app.split && app.sha256 === pendingTest.sha256;
     const verifiedOriginal = stopTest && app && !app.split && app.sha256 === stopTest.original.sha256;
@@ -806,7 +821,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     try {
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
         '--project', guardProject, '--expect-name', guardName, '--actual-name', app ? actualName : '-',
-        '--actual-version', actualVersion, ...(verifiedPendingTest ? ['--pending-test-sha256', app.sha256] : [])],
+        '--actual-version', actualVersion, ...(verifiedPendingTest ? ['--pending-test-sha256', app.sha256] : []),
+        ...(retryReclaim ? ['--prepared-reclaim-sha256', replacement.reclaim.sha256,
+          '--reclaim-owner', context.project, '--reclaim-task', context.task] : [])],
       { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed',
@@ -1922,8 +1939,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const { bundle: _, ...expected } = registryRow(bundle) ?? {};
       const reclaim = expected.reclaim;
       if (expected.replacement?.phase !== 'active' || expected.replacement.owner !== context.project
-        || reclaim?.project !== context.project) {
-        fail('TRANSFER_REQUIRED', 'only the original owner can cancel a prepared reclaim under its current lease');
+        || reclaim?.project !== context.project || reclaim.task !== context.task) {
+        fail('TRANSFER_REQUIRED', 'cancel requires the original owner and the task that prepared the reclaim to hold the lease');
+      }
+      const app = await device.installed(bundle, { fresh: true });
+      if (reclaimArtifactObserved(app, bundle, reclaim)) {
+        fail('CANCEL_UNVERIFIED', 'the installed app matches the prepared reclaim; to finish, retry res device install with the same owner artifact, --sha256, --reclaim-for and --approved-card once the app is stopped');
+      }
+      const borrowerDigest = expected.replacement.sha256;
+      const borrowerLabel = profile.appRegistryNameAliases?.[bundle]?.[expected.name] ?? expected.name;
+      if (app?.bundle !== bundle || app.name !== borrowerLabel && app.name !== expected.name || app.version !== expected.version
+        || !device.ios && (app.split || !app.sha256 || borrowerDigest && app.sha256 !== borrowerDigest)) {
+        fail('CANCEL_UNVERIFIED', 'cancellation requires a fresh match to the recorded borrower app; reconcile the installed app and registry before continuing');
       }
       await updateDeviceApp(bundle, expected, current => { delete current.reclaim; });
       delete expected.reclaim;
@@ -1979,7 +2006,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       const sha256 = await device.hash(opts.artifact);
-      if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact SHA-256 mismatch');
+      if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', `artifact SHA-256 mismatch (computed ${sha256})`);
       const candidate = await device.artifact(opts.artifact, !!replacement);
       if (candidate.bundle !== opts.bundle || candidate.name !== opts.name) fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
       if (replacement?.reclaimFor && candidate.version !== replacement.reclaim.version) {
@@ -2020,19 +2047,25 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const { bundle, ...current } = registryRow(opts.bundle) ?? {};
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
-      if (device.ios) cache.drop(opts.bundle);
-      if (opts['approved-card']) {
-        const mode = replacement ? ` replacement=${replacement.reclaimFor ? 'reclaim' : replacement.restoreFor ? 'restore' : 'replace'}` : '';
-        logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
-      }
-      const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000, operation: true })
-        : device.legacy ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000, operation: true })
-          : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
-            { timeout: 240_000, stagger: true, contention: true, operation: true });
-      const output = requireResult(result, 'in-place install');
-      if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
-      if (device.legacy && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
-        fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
+      const finishInstalledReclaim = !device.ios && replacement?.reclaimFor
+        && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
+      if (finishInstalledReclaim) {
+        logAccountAction('finish-installed-reclaim', opts.bundle, opts['approved-card'], ` sha256=${sha256}`);
+      } else {
+        if (device.ios) cache.drop(opts.bundle);
+        if (opts['approved-card']) {
+          const mode = replacement ? ` replacement=${replacement.reclaimFor ? 'reclaim' : replacement.restoreFor ? 'restore' : 'replace'}` : '';
+          logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
+        }
+        const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000, operation: true })
+          : device.legacy ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000, operation: true })
+            : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
+              { timeout: 240_000, stagger: true, contention: true, operation: true });
+        const output = requireResult(result, 'in-place install');
+        if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
+        if (device.legacy && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
+          fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
+        }
       }
       const actual = await device.installed(opts.bundle, { fresh: true });
       if (!actual || actual.bundle !== candidate.bundle || actual.name !== candidate.name || actual.version !== candidate.version
@@ -2045,8 +2078,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const recipient = replacement?.reclaimFor ?? replacement?.restoreFor ?? context.project;
       const recipientTask = replacement?.restoreFor ? replacement.loan.task : context.task;
       if (replacement) {
-        receipt.replacement = { previousProject: replacement.row.project, previousName: app.name,
-          previousVersion: app.version, project: recipient, task: recipientTask,
+        receipt.replacement = { previousProject: replacement.row.project,
+          previousName: replacement.reclaimFor ? replacement.row.name : app.name,
+          previousVersion: replacement.reclaimFor ? replacement.row.version : app.version, project: recipient, task: recipientTask,
           approvedBy: replacement.loan.approvedBy };
         if (replacement.reclaimFor && !Object.hasOwn(replacement.loan, 'original')) {
           receipt.replacement.originalNote = legacyOriginalNote;
@@ -2214,11 +2248,17 @@ async function main() {
   const [verb, id, ...args] = process.argv.slice(2);
   if (!verb || verb === '--help' || id === '--help') {
     console.log('res device VERB ID --by HOLDER --project PROJECT --task TASK [options]');
+    console.log('  artifact-digest PATH (local artifact, no lease required)');
     for (const [action, names] of Object.entries(options)) console.log(`  ${action} ${names.map(name => '--' + name).join(' ')}`);
     console.log(doraUsage);
     console.log(doraIosUsage);
     console.log(leaseUsage);
     console.log(doraProjectUsage);
+    return;
+  }
+  if (verb === 'artifact-digest') {
+    if (!id || args.length || id.startsWith('--')) fail('USAGE', 'artifact-digest requires exactly one local artifact path');
+    console.log(await artifactDigest(path.resolve(id), (exe, args, options) => capture(...deviceInvocation(exe, args), options)));
     return;
   }
   if (routesDoraIos(verb, id)) {
@@ -2272,10 +2312,12 @@ async function main() {
   let plan;
   if (verb === 'run') {
     if (!Array.isArray(steps) || !steps.length || steps.length > 30) fail('USAGE', 'plan must be a non-empty array of up to 30 steps');
+    const warnings = new Set();
     plan = steps.map(step => {
       if (!Array.isArray(step) || !step.every(value => typeof value === 'string') || ['run', 'hand-back'].includes(step[0])) fail('USAGE', 'invalid plan step');
-      return [step[0], parse(step[0], step.slice(1))];
+      return [step[0], parse(step[0], step.slice(1), false, warning => warnings.add(warning))];
     });
+    for (const warning of warnings) console.error(warning);
   }
   const manualOnly = (plan ?? [[verb, opts]]).every(([action, params]) => action === 'safe-state' && params['manual-readback']);
   if (profile.platform === 'android' && !manualOnly) {

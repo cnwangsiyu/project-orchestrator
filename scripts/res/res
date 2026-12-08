@@ -761,13 +761,25 @@ def observation_main(root, action, id, by=''):
         if kind != 'device' or policy not in ('open', 'ask-user') or target == '-':
             raise ValueError('device operation forbidden by resource policy')
         value = read_hold(os.path.join(root, 'locks', id + '.d'))
+        if not value:
+            raise ValueError('no device lease for ' + id)
+        if value.get('_observation'):
+            raise ValueError('device lease publication is pending for ' + id)
+        if not by or value.get('by') != by:
+            raise ValueError('device lease holder mismatch for ' + id)
+        if value.get('host') != os.uname().nodename:
+            raise ValueError('device lease host mismatch for ' + id + '; run on the host that took the lease')
         pid = value.get('pid', '')
+        if not re.fullmatch(r'[0-9]{1,10}', pid) or not 2 <= int(pid) <= 2147483647:
+            raise ValueError('invalid device lease holder PID for ' + id)
+        if not observed_alive(pid):
+            raise ValueError('device lease holder pid ' + str(int(pid)) + ' not alive; take with --pid of a long-lived holder')
         start = value.get('start', '')
-        if (value.get('_observation') or value.get('by') != by or not by
-                or value.get('host') != os.uname().nodename or not pid.isdecimal()
-                or int(pid) < 2 or not observed_alive(pid) or not start.isdecimal()
-                or not 0 <= time.time() - int(start) < 7200):
-            raise ValueError('requires an active local device lease (at most two hours)')
+        now = time.time()
+        if not re.fullmatch(r'[0-9]{1,18}', start) or int(start) > now:
+            raise ValueError('invalid device lease start for ' + id)
+        if now - int(start) >= 7200:
+            raise ValueError('device lease for ' + id + ' is 2 h old or older')
         print(json.dumps(dict(id=id, target=target, policy=policy, holder=by,
                               project=value.get('project'), task=value.get('task'),
                               pid=int(pid), start=int(start), until=value.get('until'))))
@@ -1013,6 +1025,7 @@ res add <id> --device <udid|serial|-> --for "<description>" [--policy open|ask-u
 res note <id> --by <session> --note "<pitfall and workaround>"
                                       append a dated pitfall to notes/<id>.md (shown on every take)
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
+res device artifact-digest <path>    print the local artifact SHA-256; no lease required
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
 res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
 res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> --approved-card <card> --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
@@ -4879,6 +4892,8 @@ print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) els
       if { [ "$dev" != - ] && [ "$device_pid_dead" = 1 ]; } || { [ "$dev" = - ] && pid_dead "$PID"; }; then
         warn_holder; mark_holder_warning "$id"
       fi
+    elif [ "$REG_KIND" = device ]; then
+      printf 'res: warning: device take without --pid uses caller pid %s; pass --pid of a long-lived holder\n' "$PID" >&2
     fi
     if [ "$dev" != - ]; then
       printf '%s\n' "$device_evidence" >>"$LOCKS/$id.d/info" || true
@@ -4986,7 +5001,7 @@ cmd_note() {
 
 cmd_device_app() {
   local action="${1:-}"; shift || true
-  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= ended= window_end=
+  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= release_seen= ended= window_end=
   local -a schemes=()
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
@@ -5004,7 +5019,14 @@ cmd_device_app() {
       --reason) reason="$2" ;;
       --prepare-replacement) prepare="$2" ;;
       --prepare-reclaim) reclaim="$2" ;;
-      --owner-attests-release) release="$2" ;;
+      --owner-attests-release|--release-approved-by)
+        [ -z "$release_seen" ] || die 'duplicate --owner-attests-release'
+        [ -n "$2" ] || die "$1 needs a borrower"
+        release_seen=1
+        release="$2"
+        if [ "$1" = --release-approved-by ]; then
+          echo 'res: --release-approved-by is deprecated; use --owner-attests-release' >&2
+        fi ;;
       --loan-window-ended-at) ended="$2" ;;
       --loan-window-ends-at) [ -n "$2" ] || die '--loan-window-ends-at needs an ISO timestamp'; window_end="$2" ;;
       --finish-replacement) finish="$2" ;;

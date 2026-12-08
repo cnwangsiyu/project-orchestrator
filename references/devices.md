@@ -18,6 +18,8 @@ the registered serial or UDID.
 
 Use the project's guarded executor to verify continuous idle and affected project releases. Take the lease from its long-lived wrapper, with the holder PID and a deadline that leaves time for cleanup. Check the exit status before issuing actions. A toolkit command matches the active lease's holder, project, task, local host, PID and age. A hand-back receipt is separate from take admission.
 
+Device `res take` warns if `--pid` is omitted. The default caller PID can belong to a short-lived shell, making the lease unusable after that shell exits. Pass the long-lived wrapper's PID explicitly.
+
 ```sh
 res take "$device" --by "$holder" --project "$project" --task "$task" \
   --pid "$$" --until '+90m' --for 'own test app acceptance'
@@ -76,7 +78,7 @@ Under worker rule .24, use the signed-in app only as the approved target and fol
 
 ## Approved app replacement and restore
 
-For a transfer across projects, while the recipient holds the device lease, record the current owner's approval with `res device-app claim --transfer-approved-by OWNER --reason REASON --prepare-replacement SHA256`. The claim takes the recipient's project and task and the intended new name and version in `version/build` form. The registry retains the installed app's owner, name and version during preparation.
+For a transfer across projects, while the recipient holds the device lease, record the current owner's approval with `res device-app claim --transfer-approved-by OWNER --reason REASON --prepare-replacement SHA256`. If the projects agreed to a loan window, include `--loan-window-ends-at <ISO timestamp with timezone>` so reclaim can check the recorded end. The claim takes the recipient's project and task and the intended new name and version in `version/build` form. The registry retains the installed app's owner, name and version during preparation.
 
 Use `res device install --replace-approved-by OWNER` with the pinned artifact and its exact display name. Use `--restore-for OWNER` with the original owner's separately pinned artifact and its display name while holding the borrower project/task lease. Both operations require the installed app to be stopped. On iOS the signed team and application-identifier prefix must match. On Android the signer set must match and the version code must permit an in-place update. For iOS and Android, the answered `--approved-card` must cover the exact project, device, package and SHA-256 of a protected install or replacement: use `testArtifactSha256` for the candidate and `restoreArtifactSha256` for the original (each accepts a full digest or an array; `testApkSha256` and `restoreApkSha256` are accepted aliases). A hash-pinned test checks the installed APK or, on iOS, the verified kit install and matching app location, with persisted proof revalidated in later leases as described below.
 
@@ -92,6 +94,8 @@ The claim changes only after installed bundle, version and display name readback
 
 A card-approved iOS kit install records `installProof` in the app registry and receipt: artifact digest, card, project/task, time, bundle/name/version, live install URL, signing team and application identifier, plus an absolute container path when the installed query supplies it. In a later lease under the registered project/task, only `terminate` and app-scoped `screenshot` can use this proof, after an exact identity match and with the answered in-scope card. A changed build, location, container or signing identity is refused. This is not a fresh byte hash: do not rely on the install URL changing on every install. `wake`, `launch`, `open-url` and `logs` cannot use persisted proof to satisfy an installed-digest pin. Android continues to read and verify the installed APK SHA-256.
 
+Proofs written by the earlier kit with a `cdhash` field or a non-absolute `container` no longer match. Actions that depend on those proofs fail closed. Do not edit an old proof to make it match; use a new approved and verified kit install where permitted.
+
 Once a cross-project transfer is prepared, its borrower may stop the exact registered original app under the borrower project/task lease. The borrower's own answered card must name the same device and bundle and pin the prepared replacement digest:
 
 ```sh
@@ -102,7 +106,7 @@ The kit checks the prepared transfer, recorded approver, installed name/version 
 
 ### Original owner reclaim with a newer build
 
-The original owner takes the device lease under **its own project/task** after the borrower releases the slot or the agreed loan window ends. Preparation records that basis and a reason without changing the active loan or current registration. The owner's answered card pins the exact owner artifact for the device/package; it is independent of the borrower's test card. `--owner-attests-release BORROWER` is the owner's attestation about the currently registered borrower, not a borrower-side approval record.
+The original owner takes the device lease under **its own project/task** after the borrower releases the slot or the agreed loan window ends. Preparation records that basis and a reason without changing the active loan or current registration. The owner's answered card pins the exact owner artifact for the device/package; it is independent of the borrower's test card. `--owner-attests-release BORROWER` is the owner's attestation about the currently registered borrower, not a borrower-side approval record. `--release-approved-by BORROWER` still has the same meaning but is deprecated and prints one warning; use `--owner-attests-release` in new commands.
 
 ```sh
 res device-app claim --device ID --bundle BUNDLE --by OWNER_HOLDER --project OWNER --task OWNER_TASK --name OWNER_NAME --version OWNER_VERSION/BUILD --prepare-reclaim OWNER_SHA256 --approved-card OWNER_CARD --owner-attests-release BORROWER --reason "Borrower released the app slot to its original owner"
@@ -112,7 +116,7 @@ res device install ID --by OWNER_HOLDER --project OWNER --task OWNER_TASK --bund
 
 For an ended window, replace `--owner-attests-release BORROWER` with `--loan-window-ended-at <past ISO timestamp>` and a reason naming the agreed window. If `--loan-window-ends-at <ISO timestamp>` was recorded on the prepared replacement, reclaim requires the same instant. Without a stored window, the ledger labels the timestamp a legacy owner attestation, not verified borrower consent. Both reclaim evidence options together are refused.
 
-To discard a prepared reclaim, run `res device cancel-reclaim ID --by OWNER_HOLDER --project OWNER --task OWNER_TASK --bundle BUNDLE` under the original owner's current lease. Cancellation changes only the prepared reclaim record; the active loan, borrower registration and installed app stay in place.
+To discard a prepared reclaim, run `res device cancel-reclaim ID --by OWNER_HOLDER --project OWNER --task OWNER_TASK --bundle BUNDLE` under the original owner project and the exact task that prepared reclaim. Cancellation requires fresh readback of the borrower app and changes only the prepared reclaim record. If the owner build is already installed but the registry still shows the loan, do not cancel. Once the app is stopped, retry the same pinned `res device install ... --reclaim-for OWNER --approved-card OWNER_CARD` with a fresh receipt path. Android verifies the installed APK and finishes without reinstalling. iOS cannot rehash the installed app, so the retry reapplies the exact signed, pinned artifact in place before finishing.
 
 For the iphone11 case, use `OWNER=video-agent`, `BUNDLE=com.ss.iphone.ugc.TrillInhouse1`, `OWNER_NAME=VideoAgent`, owner version `0.1.0/325` and the kit digest of the owner's `.app`. The legacy loan does not record original version `0.1.0/322`. Use `.apk` and its file SHA-256 on Android. The owner reclaim stop is logged with both projects and the recorded release basis; when install proof exists it must match, and an older loan without proof can use this explicit owner stop after the installed app matches the registry and its public signing identity is verified.
 
@@ -264,7 +268,7 @@ Within one lease, commands can reuse verified base APK identity while the instal
 
 ## Evidence and hand-back
 
-Use `--sha256` to pin APK/IPA bytes. For .app directories, hash the UTF-8 canonical JSON array of entries sorted by relative path. Each regular-file entry is `[path,"file",sha256]`, and each symlink entry is `[path,"link",target]`. Use compact JSON and ASCII escapes for non-ASCII characters. `--signer` optionally pins the public SHA-256 signer fingerprint. `install --receipt FILE` records host, package, installed build, package hash and signer. Keep installed app builds and service build-info separately in the project receipt.
+Use `res device artifact-digest PATH` on the artifact's host to print the install kit's SHA-256 without a device lease. For APK/IPA files it hashes the file bytes. For `.app` directories it hashes a compact JSON array, sorted lexicographically by the sequence of relative path components, not by the slash-joined path string. Each regular-file entry is `[path,"file",sha256]`, and each symlink entry is `[path,"link",target]`. JSON uses ASCII escapes for non-ASCII characters. Pin the result with `--sha256`. `--signer` optionally pins the public SHA-256 signer fingerprint. `install --receipt FILE` records host, package, installed build, package hash and signer. Keep installed app builds and service build-info separately in the project receipt.
 
 `safe-state` requires `--reason "<test purpose>"` for a preset that changes a radio. `--restore` defaults to `restore declared baseline`; pass `--reason` to override it. The toolkit appends a durable note under `res`'s `notes/<device>.radio.jsonl` before dispatch (owner/holder, project, task, lease, time, reason and planned restore), then records changes and readback. Pending restore plans remain visible in `res device info`, `res status DEVICE` and the hand-back receipt until a later readback verifies the planned values. A preset is temporary and never updates the profile. An approved project-local/manual runner outside the toolkit must record its own radio changes and supply fresh readback.
 

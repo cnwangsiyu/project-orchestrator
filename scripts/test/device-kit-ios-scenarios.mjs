@@ -39,6 +39,8 @@ withDeviceFixture(({
   fs.appendFileSync(stderr, '\noutputVolume=0.25\n');
   assert.equal(pass('volume', 'iphone8', '--app-receipt', stderr).value, 0.25);
   pass('logs', 'iphone8', ...app, '--out', path.join(dir, 'legacy-syslog.log'));
+  const mismatch = blocked('ARTIFACT_MISMATCH', 'install', 'iphone8', ...app, '--artifact', packageDir, '--sha256', '0'.repeat(64));
+  assert.match(mismatch.stderr, new RegExp(`artifact SHA-256 mismatch \\(computed ${appPin}\\)`));
   const iosInstall = pass('install', 'iphone8', ...app, '--artifact', packageDir, '--sha256', appPin,
     '--signer', sha256('fake-cert'));
   assert.equal(iosInstall.version, '2.0/2');

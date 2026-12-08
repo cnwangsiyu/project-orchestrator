@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-withDeviceFixture(({ res, dir, env, context, project, lease, register, update, read, pass, blocked,
+withDeviceFixture(({ res, dir, env, context, project, lease, register, update, read, calls, pass, blocked,
   sha256, approval, addCard, card, appendCards, registryPath, setupAndroidAccount }) => {
   const { androidScopes } = setupAndroidAccount();
   const id = 's21', bundle = env.FIXTURE_BUNDLE, owner = 'previous-owner';
@@ -76,8 +76,22 @@ withDeviceFixture(({ res, dir, env, context, project, lease, register, update, r
   assert.equal(read().androidService, 0);
   update({ candidateSignerMismatch: true });
   blocked('SIGNATURE_OR_VERSION', 'install', id, ...install);
-  update({ candidateSignerMismatch: false });
+  const preparedRow = row();
+  update({ candidateSignerMismatch: false, lockRegistryOnInstall: true });
+  const unfinished = blocked('INSTALL_UNVERIFIED', 'install', id, ...install);
+  assert.match(unfinished.stderr, /registry completion failed/);
+  assert.deepEqual(row(), preparedRow);
+  assert.equal(read().androidAPK, fs.readFileSync(ownerAPK, 'utf8'));
+  const cancelled = blocked('CANCEL_UNVERIFIED', 'cancel-reclaim', id, '--bundle', bundle);
+  assert.match(cancelled.stderr, /retry res device install/);
+  assert.deepEqual(row(), preparedRow);
+  fs.rmdirSync(path.join(dir, 'device-apps.json.lock'));
+  update({ lockRegistryOnInstall: false });
+  const dispatches = calls().filter(call => call.tool === 'adb' && call.args[2] === 'install').length;
   const installed = pass('install', id, ...install);
+  assert.equal(installed.version, '3.0/3');
+  assert.equal(installed.replacement.previousName, 'TikTok Q2');
+  assert.equal(calls().filter(call => call.tool === 'adb' && call.args[2] === 'install').length, dispatches);
   assert.equal(installed.version, '3.0/3');
   assert.equal(row().project, owner);
   assert.equal(row().task, context[5]);

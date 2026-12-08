@@ -569,7 +569,7 @@ if p.is_symlink():
     raise ValueError('artifact root cannot be a symlink')
 if p.is_file():
     print(file_hash(p))
-else:
+elif p.is_dir():
     rows = []
     for f in sorted(p.rglob('*')):
         name = f.relative_to(p).as_posix()
@@ -578,7 +578,13 @@ else:
         elif f.is_file():
             rows.append([name, 'file', file_hash(f)])
     print(hashlib.sha256(json.dumps(rows, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest())
+else:
+    raise ValueError('expected an artifact file or directory')
 `;
+
+export async function artifactDigest(file, invoke) {
+  return requireResult(await invoke('python3', ['-B', '-c', artifactHash, file], { timeout: 90_000 }), 'artifact SHA-256');
+}
 
 // Only host-local scratch is used by native tools. Transfer the exact named
 // image or parsed metadata to the controller over stdout.
@@ -1065,7 +1071,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     artifact: async (file, identity = false) => ios
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
-    hash: file => execute('python3', ['-B', '-c', artifactHash, file], 'artifact SHA-256', { timeout: 90_000 }),
+    hash: file => artifactDigest(file, invoke),
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     screenrecord: (file, seconds, lifetime, options) => {
