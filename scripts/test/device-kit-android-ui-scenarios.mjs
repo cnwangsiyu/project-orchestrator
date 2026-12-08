@@ -76,9 +76,9 @@ withDeviceFixture(({
   fs.symlinkSync(dir, path.join(uiDir, 'escape'));
   blocked('EVIDENCE_PATH', 'ui-dump', 's21', ...uiApproved, '--out', path.join(uiDir, 'escape', 'outside.xml'));
   blocked('USAGE', 'tap', 's21', ...uiApproved, '--element-text', 'Add sound', '--element-desc', 'Search');
-  blocked('USAGE', 'tap', 's21', ...uiApproved, '--x', '10', '--y', '20');
-  blocked('IOS_TAP_UNAVAILABLE', 'tap', 'iphone11', ...uiApproved, '--element-text', 'Add sound');
-  blocked('USAGE', 'text', 'iphone11', ...uiApproved, '--value', searchText);
+  blocked('PROTECTED_APP', 'tap', 's21', ...uiApproved, '--x', '10', '--y', '20');
+  blocked('OWNER_UNVERIFIED', 'tap', 'iphone11', ...uiApproved, '--element-text', 'Add sound');
+  blocked('OWNER_UNVERIFIED', 'text', 'iphone11', ...uiApproved, '--value', searchText);
   assert.equal(calls().length, beforeUiCalls);
   update({ background: true });
   blocked('FOREGROUND_MISMATCH', 'tap', 's21', ...uiApproved, '--element-text', 'Add sound');

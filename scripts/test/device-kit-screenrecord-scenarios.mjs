@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, addCard, androidScopes,
-  digest, update, read, calls, pass, blocked, lease, short, project, register, readOnlyUrl, appendCards, card: cardRow }) => {
+  digest, update, read, calls, command, pass, blocked, lease, short, project, register, readOnlyUrl, appendCards, card: cardRow }) => {
   const { accountCard, androidAccount, androidScopes: scopes } = setupAndroidAccount();
   const pinned = { ...scopes, testApkSha256: digest(), deviceTestScreenRecord: true };
   const card = 'C-screenrecord';
@@ -92,7 +92,7 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
   update({ recordRecoveryFailure: false });
   for (const [fields, status] of [
     [{ recordExitCode: 1 }, 'RECORDING_FAILED'], [{ recordPullFailure: true }, 'RECORDING_PULL_FAILED'],
-    [{ recordNoFile: true }, 'RECORDING_PULL_FAILED'], [{ recordEmpty: true }, 'RECORDING_SIZE'],
+    [{ recordNoFile: true }, 'RECORDING_PULL_FAILED'],
     [{ recordCleanupFailure: true }, 'RECORDING_CLEANUP_UNVERIFIED'],
     [{ recordOversize: true }, 'OUTPUT_LIMIT'],
     [{ recordBackgroundAtEnd: true }, 'FOREGROUND_MISMATCH'],
@@ -101,10 +101,34 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     const file = next();
     const failure = JSON.parse(blocked(status, 'screenrecord', 's21', ...args(file)).stdout).details;
     assert.equal(fs.existsSync(file), false);
-    assert.equal(failure.deviceFileRemoved, fields.recordCleanupFailure ? false : true);
+    assert.equal(failure.deviceFileRemoved, !(fields.recordCleanupFailure || fields.recordPullFailure || fields.recordOversize));
+    if (failure.needsPull) assert.ok(fs.existsSync(path.join(dir, path.basename(failure.deviceFile))));
     if (fields.recordBackgroundAtEnd) assert.equal(failure.foregroundLost, true);
     update(Object.fromEntries(Object.keys(fields).map(key => [key, false]))); update({ recordExitCode: 0, background: false });
   }
+  for (const classification of ['empty', 'no-ftyp', 'not-finalized', 'truncated']) {
+    update({ recordEmpty: classification === 'empty', recordFormat: classification });
+    const file = next();
+    const result = JSON.parse(blocked('RECORDING_FORMAT', 'screenrecord', 's21', ...args(file)).stdout).details;
+    assert.ok(!fs.existsSync(file));
+    assert.equal(result.pullAttempts.length, 2);
+    assert.equal(result.recordingExitCode, 0);
+    assert.deepEqual(result.raw, { path: file + '.raw', size: fs.statSync(file + '.raw').size, classification });
+    assert.equal(fs.statSync(file + '.raw').mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file + '.receipt.json')).raw, result.raw);
+    assert.equal(result.deviceFileRemoved, true);
+    if (classification === 'not-finalized') assert.match(result.message, /ftyp but no moov.*not finalized/);
+  }
+  update({ recordFormat: null, recordEmpty: false, recordFirstPullShort: true, recordHoldMs: 100, recordSizeSequence: [8, 16, 32, 32] });
+  const retryRun = command('screenrecord', 's21', ...args(next(), card, '120'));
+  const retried = JSON.parse(retryRun.stdout);
+  assert.equal(retryRun.status, 0, JSON.stringify({ status: retried.status, attempts: retried.details?.pullAttempts,
+    exit: retried.details?.recordingExitCode, cleanup: retried.details?.deviceFileRemoved }));
+  assert.equal(retried.recordingExitCode, 0);
+  assert.equal(retried.pullAttempts[0].deviceSize, 32, 'wait for the first pair of equal sizes before pulling');
+  assert.deepEqual(retried.pullAttempts.map(p => p.classification), ['truncated', 'mp4']);
+  assert.ok(retried.recovery.preservedDeviceFiles?.length >= 1);
+  update({ recordHoldMs: undefined });
   addCard('C-keep', { ...pinned, deviceTestScreenRecordKeepOnForegroundLost: true });
   update({ recordBackgroundAtEnd: true });
   const keptFile = next();
@@ -129,7 +153,8 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     return child;
   };
   const waitStart = async (file, child) => {
-    const deadline = Date.now() + 10000;
+    // This bounds fixture startup only; cancellation and readback keep their own gates.
+    const deadline = Date.now() + 30_000;
     while (!fs.existsSync(file)) {
       if (child.exitCode !== null || child.signalCode !== null) assert.fail('recorder exited before start: ' + JSON.stringify(await child.finished));
       assert.ok(Date.now() < deadline, `recorder did not start: ${path.basename(file)}`);
@@ -217,7 +242,8 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
       deviceFile: receiptFailure.deviceFile, receiptPath: receiptFailure.receipt, receiptMissing: true, stageMissing: true,
     }]);
     assert.ok(!fs.existsSync(missingReceipt));
-    assert.deepEqual(fs.readdirSync(path.join(dir, 'locks', 'screenrecord-pending')), []);
+    assert.ok(fs.readdirSync(path.join(dir, 'locks', 'screenrecord-pending')).every(name =>
+      JSON.parse(fs.readFileSync(path.join(dir, 'locks', 'screenrecord-pending', name))).needsPull));
     update({ recordHold: true });
 
     const changedStart = path.join(dir, 'changed-start');

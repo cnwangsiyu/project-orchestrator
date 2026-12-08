@@ -8,7 +8,7 @@ if (!/^[0-2]$/.test(descriptorCount)) throw Error('invalid transport descriptor 
 // spawn. They remain open only in this supervisor, even if a tool forks into
 // a different session and outlives the controller's process group.
 const child = spawn(exe, args, {
-  stdio: ['ignore', 'inherit', 'inherit', ...Array(Number(descriptorCount)).fill('ignore')],
+  stdio: ['inherit', 'inherit', 'inherit', ...Array(Number(descriptorCount)).fill('ignore')],
 });
 const stop = () => {
   // This process and every native descendant belong to our detached group.

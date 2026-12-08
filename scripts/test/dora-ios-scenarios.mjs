@@ -351,7 +351,7 @@ if(verb==='install'){
   if(!args.includes('--resign')||path.dirname(args[1])!==home||fs.readFileSync(args[1],'utf8')!=='fixture test bytes')process.exit(3);
   if(fs.existsSync(${JSON.stringify(signalInstall)})){fs.writeSync(2,'install failed\\n');process.kill(process.pid,'SIGKILL');}
 }
-const data=verb==='check-process'?false:verb==='list-apps'?[trialApp]:verb==='get-appinfo'?trialApp:verb==='get-current-app'?trialApp.CFBundleIdentifier:value;
+const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='check-lock-status'?true:verb==='check-process'?false:verb==='list-apps'?[trialApp]:verb==='get-appinfo'?trialApp:verb==='get-current-app'?trialApp.CFBundleIdentifier:value;
 process.stdout.write(JSON.stringify({code:0,data}));
 `;
   fs.writeFileSync(executable, script, { mode: 0o700 });
@@ -384,6 +384,8 @@ process.stdout.write(JSON.stringify({code:0,data}));
   fs.unlinkSync(metadataExit);fs.unlinkSync(metadataReply);
   fs.writeFileSync(fail,'fixture'); await assert.rejects(client.devices(4000),/confirm success/); fs.unlinkSync(fail);
   assert.equal(await client.info('ProductType', 4000, undefined, true), 'iPhone18,3');
+  assert.equal(await client.bootTime(4000), 1800000000000); await client.reboot(4000);
+  assert.equal(await client.locked(4000), true);
   assert(await client.contains(trial.bundle, 4000));
   assert.deepEqual(await client.app(trial, 4000), verifyApp(app, trial));
   const staged = () => {

@@ -49,6 +49,14 @@ try {
   assert.equal(list().urlSchemes, undefined);
   const accepted = expect(0, '/bin/bash', guard, '--device', 'iphone11', '--bundle', 'com.example.app', '--project', 'vesdk-mainline', '--expect-name', 'TikTok', '--actual-name', 'TikTok', '--actual-version', '1');
   assert.match(accepted.stdout, /DEVICE-APP-GUARD PASS/);
+  const owned = ['--device', 'iphone11', '--bundle', 'com.example.app', '--expect-name', 'TikTok'];
+  const absent = ['--actual-name', '-', '--actual-version', '-'];
+  expect(3, '/bin/bash', guard, ...owned, '--project', 'vesdk-mainline', ...absent);
+  assert.match(expect(0, '/bin/bash', guard, ...owned, '--project', 'vesdk-mainline', ...absent,
+    '--operation', 'install').stdout, /owns the empty install slot/);
+  expect(3, '/bin/bash', guard, ...owned, '--project', 'video-agent', ...absent, '--operation', 'install');
+  expect(3, '/bin/bash', guard, ...owned, '--project', 'vesdk-mainline', '--operation', 'install',
+    '--actual-name', '-', '--actual-version', '1');
   const mismatch = expect(3, '/bin/bash', guard, '--device', 'iphone11', '--bundle', 'com.example.app', '--project', 'vesdk-mainline', '--expect-name', 'TikTok', '--actual-name', 'VideoAgent', '--actual-version', '0.1.0 (277)');
   assert.match(mismatch.stderr, /REFUSED/);
   const collision = expect(3, '/bin/bash', guard, '--device', 'iphone11', '--bundle', 'com.unknown.app', '--project', 'vesdk-mainline', '--expect-name', 'TikTok', '--actual-name', 'VideoAgent', '--actual-version', '0.1.0 (277)');

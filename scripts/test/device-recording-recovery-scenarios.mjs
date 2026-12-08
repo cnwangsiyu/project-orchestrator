@@ -151,11 +151,12 @@ try {
       onStdout(Buffer.from('START 42\nDONE 0\n'));
       return new Promise(resolve => { finish = () => { onStdout(Buffer.from('REMOVED\n')); resolve({ code: 0 }); }; });
     },
-    pullRecording: async (_file, { outputFd }) => { fs.writeSync(outputFd, '\x00\x00\x00\x0cftypisom'); return { code: 0 }; },
+    recordingSize: async () => 20,
+    pullRecording: async (_file, { outputFd }) => { fs.writeSync(outputFd, '\x00\x00\x00\x0cftypisom\x00\x00\x00\x08moov'); return { code: 0 }; },
     recordingControl: async (_file, suffix) => { if (suffix === 'finish') finish(); },
   };
   const capture = (out, withRecoveryLock = action => action()) => recordAndroidScreen({ device: captureDevice,
-    bundle: 'test.fixture', seconds: 1, out, deviceId: 's21', root, taskDir: dir.path, lease: { ...lease, deadline: Date.now() + 60000 },
+    bundle: 'test.fixture', seconds: 1, out, deviceId: 's21', root, taskDir: dir.path, lease: { ...lease, deadline: Date.now() + 120000 },
     card: 'C-record', project: 'fixture', withRecoveryLock, checkLease() {}, checkAppRunning() {}, screenIssue() {},
     fail: (kind, message, details) => { throw Object.assign(Error(message), { kind, details }); },
   });

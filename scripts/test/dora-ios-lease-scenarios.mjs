@@ -41,6 +41,10 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
   let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
+    async devices() { await gate(); },
+    async bootTime() { trace.push('boot-time'); return trace.includes('reboot') ? 1_800_000_000_000 : 1_799_999_000_000; },
+    async reboot() { trace.push('reboot'); if (badIdentity) live = false; },
+    async locked() { trace.push('lock-state'); return leaveForeground; },
     async alert() { return { text: '', buttons: [] }; },
     async point(_, opts) { return [opts.x, opts.y]; },
     async tap(_, point) { trace.push('tap'); assert.deepEqual(point, ['12', '34']); },
@@ -72,7 +76,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     async uninstall(id) { trace.push('uninstall'); installed.delete(id); },
   };
   const receipt = { cleanup: {} };
-  const io = { receipt, bdc, gate, budget: () => 20_000, deadline: () => deadlineAt,
+  const io = { receipt, bdc, gate, rebootSupported: true, rebootOnline: async () => { await gate(); return true; }, budget: () => 20_000, deadline: () => deadlineAt,
     phone: async (fn) => { await gate(); const result = await fn(20_000); await gate(); return result; },
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
     setCleanup: fn => { clean = fn; },
@@ -108,6 +112,16 @@ try {
   await assert.rejects(approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }), /protected/);
   await approve({ ...appOpts, sha256: 'f'.repeat(64) }); // staging still checks the artifact digest
 
+  for (const locked of [false, true]) {
+    const f = fixture({ denied: true, leaveForeground: locked });
+    const r = await f.actions.reboot();
+    assert.equal(r.restarted, true); assert.equal(r.ready, !locked); assert.equal(r.locked, locked);
+    if (locked) assert.equal(r.status, 'NEEDS_HUMAN');
+    assert.deepEqual(f.trace, ['boot-time', 'reboot', 'boot-time', 'lock-state']);
+  }
+  const lostReboot = fixture({ badIdentity: true });
+  await assert.rejects(lostReboot.actions.reboot(), /lease lost/);
+  assert.deepEqual(lostReboot.trace, ['boot-time', 'reboot']);
   for (const [options, message, stageCount] of [[{ denied: true }, /scope refused/, 0], [{ exists: true }, /already installed/, 1],
     [{ stageBundle: 'org.example.other' }, /does not match/, 1], [{ badIdentity: true }, /lease lost/, 0],
     [{ revokedAfterStage: true }, /scope refused/, 1]]) {

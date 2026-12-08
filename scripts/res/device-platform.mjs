@@ -723,7 +723,9 @@ export function platform(profile, target, invoke, cache) {
     if (!ios) {
       const probe = async () => {
         const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
-        if (!list.split(/\r?\n/).includes('package:' + bundle)) return null;
+        const packages = list.split(/\r?\n/).filter(Boolean);
+        if (packages.some(line => !/^package:[\w.]+$/.test(line))) throw Error('unknown Android app inventory shape');
+        if (!packages.includes('package:' + bundle)) return null;
         const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
         const paths = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+[.]apk)$/)?.[1]);
         const base = paths.filter(file => file?.endsWith('/base.apk'));
@@ -789,13 +791,16 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         reconcile ? { timeout: 12_000 } : { retry: true }), 'iOS app inventory');
       const apps = JSON.parse(output);
       if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw Error('unknown DVT app inventory shape');
+      if (Object.entries(apps).some(([id, item]) => !id.includes('.') || !item || typeof item !== 'object' || Array.isArray(item))) {
+        throw Error('invalid DVT app inventory entry');
+      }
       const app = apps[bundle];
       if (app?.CFBundleIdentifier && app.CFBundleIdentifier !== bundle) throw Error('installed app identity mismatch');
       return app ? appMetadata(bundle, app.CFBundleDisplayName || app.CFBundleName,
         app.CFBundleShortVersionString, app.CFBundleVersion, app.Path, allowMissingVersion) : null;
     }
     const { apps } = await coreInfo('apps', ['--filter', `bundleIdentifier == "${bundle}"`]);
-    if (!Array.isArray(apps)) throw Error('unknown CoreDevice app inventory shape');
+    if (!Array.isArray(apps) || apps.some(app => typeof app?.bundleIdentifier !== 'string')) throw Error('unknown CoreDevice app inventory shape');
     const matches = apps.filter(app => app.bundleIdentifier === bundle);
     if (matches.length > 1) throw Error('ambiguous installed app');
     const app = matches[0];
@@ -833,7 +838,12 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
   }
 
   async function hasUniqueIOSDisplayName(bundle, name) {
-    if (!ios || legacy) return false;
+    if (!ios) return false;
+    if (legacy) {
+      const all = JSON.parse(requireResult(await pmd(['apps', 'list']), 'iOS app names'));
+      return Object.entries(all).filter(([, app]) => (app.CFBundleDisplayName || app.CFBundleName) === name)
+        .map(([id]) => id).join() === bundle;
+    }
     const { apps } = await coreInfo('apps', ['--include-all-apps']);
     if (!Array.isArray(apps) || !apps.every(row => typeof row?.bundleIdentifier === 'string' && row.bundleIdentifier.trim()
         && typeof row.name === 'string' && row.name.trim())) return false;
@@ -904,6 +914,25 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
   }
 
   return {
+    reboot: () => !ios ? adb(['reboot'], { operation: true, timeout: 20_000 })
+      : legacy ? pmd(['diagnostics', 'restart'], { operation: true, timeout: 30_000 })
+        : devicectl(['reboot', '--device', target, '--timeout', '30'], { operation: true, timeout: 35_000 }),
+    bootObservation: async () => {
+      if (ios) {
+        // USBMux inventory works before first unlock and does not request pairing.
+        const r = await invoke('idevice_id', ['-l'], { timeout: 3000 });
+        return { reachable: r.code === 0 && !r.timedOut
+          ? r.stdout.toString().trim().split(/\s+/).some(serial => serial.toLowerCase() === target.toLowerCase()) : UNKNOWN };
+      }
+      const r = await shellResult(['sh', '-c', 'printf "%s\\n%s\\n" "$(cat /proc/sys/kernel/random/boot_id)" "$(getprop sys.boot_completed)"'], { timeout: 3500 });
+      if (r.code !== 0 || r.timedOut) return { reachable: /device (?:offline|not found)|device '[^']+' not found/i.test(r.stderr.toString()) ? false : UNKNOWN };
+      const [bootId, completed] = r.stdout.toString().trimEnd().split(/\r?\n/);
+      return { reachable: true, bootId: /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(bootId) ? bootId : null,
+        bootCompleted: completed === '1' ? true : !completed || completed === '0' ? false : UNKNOWN };
+    },
+    uninstall: bundle => !ios ? adb(['uninstall', '--user', '0', bundle], { operation: true })
+      : legacy ? invoke('pymobiledevice3', ['apps', 'uninstall', '--udid', target, bundle], { operation: true })
+        : devicectl(['uninstall', 'app', '--device', target, bundle], { operation: true }),
     ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
@@ -1090,9 +1119,15 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
       return shellResult(['sh', '-c', androidRecordingScript, 'res-screenrecord', file, String(seconds), String(lifetime)], options);
     },
     recordingControl: async (file, suffix) => {
-      if (ios || !recordingDevicePath.test(file) || !['stop', 'finish'].includes(suffix)) throw Error('invalid recording control');
-      return shell(['sh', '-c', 'if [ -e "$1" ] || [ -L "$1" ]; then [ -f "$1" ] && [ ! -L "$1" ]; else set -C; : > "${1:?}"; fi',
-        'res-screenrecord-control', file + '.' + suffix], 'screenrecord control', { timeout: 2500 });
+      if (ios || !recordingDevicePath.test(file) || !['stop', 'finish', 'keep'].includes(suffix)) throw Error('invalid recording control');
+      return shell(['sh', '-c', 'if [ -e "$1" ] || [ -L "$1" ]; then [ -f "$1" ] && [ ! -L "$1" ]; else set -C; printf "%s" "$2" > "${1:?}"; fi',
+        'res-screenrecord-control', file + '.' + (suffix === 'keep' ? 'finish' : suffix), suffix], 'screenrecord control', { timeout: 2500 });
+    },
+    recordingSize: async file => {
+      if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording path or platform');
+      const result = await shellResult(['stat', '-c', '%s', file], { timeout: 2500 });
+      const size = result.stdout.toString().trim();
+      return result.code === 0 && !result.timedOut && /^\d+$/.test(size) && Number.isSafeInteger(Number(size)) ? Number(size) : null;
     },
     pullRecording: (file, options) => {
       if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording path or platform');
