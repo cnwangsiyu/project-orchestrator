@@ -718,7 +718,7 @@ export function platform(profile, target, invoke, cache) {
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
 
-  async function installed(bundle, { fresh = false, allowMissingVersion = false } = {}) {
+  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false } = {}) {
     if (fresh) cache?.drop(bundle);
     if (!ios) {
       const probe = async () => {
@@ -785,7 +785,8 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
-      const output = requireResult(await pmd(['apps', 'list', '--type', 'User'], { retry: true }), 'iOS app inventory');
+      const output = requireResult(await pmd(['apps', 'list', '--type', 'User'],
+        reconcile ? { timeout: 12_000 } : { retry: true }), 'iOS app inventory');
       const apps = JSON.parse(output);
       if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw Error('unknown DVT app inventory shape');
       const app = apps[bundle];

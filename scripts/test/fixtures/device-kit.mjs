@@ -256,6 +256,8 @@ else if (tool === 'xcrun') {
   }
 } else if (tool === 'pymobiledevice3') {
   if (args[1] === 'list') {
+    if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
+    if (s.legacyInventoryAfterTimeout === 'absent') { json({}); process.exit(0); }
     const [short, build] = s.legacyVersion.split('/');
     json({ [bundle]: { CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } });
@@ -267,7 +269,26 @@ else if (tool === 'xcrun') {
       'get-task-allow': s.iosDeveloperSigned,
     } } });
   else if (args[1] === 'install') {
-    s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed');
+    const finish = () => { s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed'); };
+    if (!s.legacyInstallFlow) finish();
+    else {
+      const events = s.legacyInstallFlow;
+      let index = 0;
+      const next = () => {
+        if (index === events.length) {
+          if (s.legacyInstallHangs) {
+            if (s.legacyTimeoutVersion) s.legacyVersion = s.legacyTimeoutVersion;
+            s.legacyInventoryAfterTimeout = s.legacyTimeoutInventory;
+            save();
+            setInterval(() => {}, 1000);
+          } else finish();
+          return;
+        }
+        const [wait, message] = events[index++];
+        setTimeout(() => { process.stderr.write(message); next(); }, wait);
+      };
+      next();
+    }
   } else if (args[2] === 'launch') {
     s.legacyPID = 120; save(); console.error('legacy stderr receipt');
   } else if (args[2] === 'process-id-for-bundle-id') out(s.legacyPID);

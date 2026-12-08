@@ -22,6 +22,7 @@ import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion } from './res/device-app-history.mjs';
 import { deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
+import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -191,13 +192,14 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
   }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [], onStdout, onCancel, outputFd, outputLimit = nativeOutputLimit }) {
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [], onStdout, onCancel, outputFd,
+  outputLimit = nativeOutputLimit, progress, env }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
-      { detached: true, stdio: ['ignore', 'pipe', 'pipe', ...transportFds] });
+      { detached: true, stdio: ['ignore', 'pipe', 'pipe', ...transportFds], env: env && { ...process.env, ...env } });
     const stdout = [], stderr = [];
-    let size = 0, timedOut = false, error;
+    let size = 0, timeoutReason, idleTimer, error;
     const kill = () => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;
       try { process.kill(-child.pid, 'SIGKILL'); } catch (caught) { if (caught.code !== 'ESRCH') error ??= caught; }
@@ -206,9 +208,18 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       error = new DeviceError('CANCELLED', `device step interrupted by ${signal}`);
       if (!onCancel?.(signal)) kill();
     };
+    const expire = reason => {
+      timeoutReason ??= reason;
+      kill();
+    };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => expire('idle'), progress.idleMs());
+    };
     const finish = channel => chunk => {
       size += chunk.length;
       if (size <= outputLimit) {
+        if (progress?.ingest(channel === stdout ? 0 : 1, chunk) && !timeoutReason) armIdle();
         if (channel === stdout && outputFd !== undefined) {
           try {
             let offset = 0;
@@ -231,7 +242,8 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     child.on('error', caught => {
       error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start (${caught.code || caught.name})`);
     });
-    const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+    const timer = setTimeout(() => expire('total'), timeout);
+    if (progress) armIdle();
     const watcher = checkLease && setInterval(() => {
       try { checkLease(); } catch (caught) { error ??= caught; kill(); }
     }, 2000);
@@ -241,12 +253,13 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     child.on('close', code => {
       filtered?.end();
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       clearInterval(watcher);
       process.removeListener('SIGINT', interrupt);
       process.removeListener('SIGTERM', terminate);
       if (code === 127 && !error) error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start`);
       if (error) reject(error);
-      else resolve({ code, timedOut, executedAt, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      else resolve({ code, timedOut: !!timeoutReason, timeoutReason, executedAt, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
     });
   });
 }
@@ -714,6 +727,30 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       await delay(retryDelays[attempt]);
     }
+  }
+
+  async function reconcileDvtInstallTimeout(opts, previous, candidate, result, progress) {
+    let readback = { installedState: UNKNOWN };
+    try {
+      checkLease();
+      const first = await device.installed(opts.bundle, { reconcile: true });
+      await delay(1_000);
+      checkLease();
+      const second = await device.installed(opts.bundle, { reconcile: true });
+      readback = dvtTimeoutIdentity(previous, candidate, first, second);
+    } catch (error) {
+      readback.readbackError = error.kind ?? 'INVENTORY_UNVERIFIED';
+    }
+    const receipt = {
+      device: id, host: profile.host, bundle: opts.bundle, name: opts.name, ...timestamp(),
+      candidateVersion: candidate.version, previousVersion: previous?.version ?? null, expectedSha256: opts.sha256,
+      observedAt: new Date().toISOString(), timeoutReason: result.timeoutReason, ...progress.details(), ...readback,
+      registryUpdated: false, artifactVerified: false, mayStillComplete: true,
+      ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }),
+    };
+    if (opts.receipt) writeNew(opts.receipt, json(receipt));
+    fail('TIMEOUT', 'in-place install timed out; inventory readback is not an install receipt and later steps are cancelled',
+      { ...result.failureDetails(), ...receipt });
   }
 
   function logAccountAction(action, bundle, cardId, extras = '', requireLease = true) {
@@ -2217,8 +2254,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       await trustPreflight(candidate, 'install');
-      if (checkLease().deadline - Date.now() < 270_000) {
-        fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus cleanup time');
+      const dvt = device.ios && device.legacy;
+      const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
+      if (checkLease().deadline - Date.now() < 240_000 + cleanupMs) {
+        fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus readback and cleanup time');
       }
       if (replacement) {
         if ((await device.pids(opts.bundle, app, true)).length) fail('APP_RUNNING', 'replacement requires the identified app to be stopped');
@@ -2235,10 +2274,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           const mode = replacement ? ` replacement=${replacement.reclaimFor ? 'reclaim' : replacement.restoreFor ? 'restore' : 'replace'}` : '';
           logAccountAction('install', opts.bundle, opts['approved-card'], `${mode} sha256=${sha256}`);
         }
+        const dvtBudget = dvt && Math.min(dvtInstallTotalMs, checkLease().deadline - Date.now() - cleanupMs);
+        if (dvt && dvtBudget < 240_000) fail('LEASE_TOO_SHORT', 'remaining lease no longer covers DVT install and reconciliation');
+        const progress = dvt && dvtInstallProgress(path.basename(opts.artifact));
         const result = !device.ios ? await device.adb(['install', '-r', opts.artifact], { timeout: 240_000, operation: true })
-          : device.legacy ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact], { timeout: 240_000, operation: true })
+          : dvt ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact],
+            { timeout: dvtBudget, progress, operation: true,
+              env: { TTY_COMPATIBLE: '1', TTY_INTERACTIVE: '1', PYTHONUNBUFFERED: '1', COLUMNS: '360', NO_COLOR: '1' } })
             : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
               { timeout: 240_000, stagger: true, contention: true, operation: true });
+        if (dvt && result.timedOut) return reconcileDvtInstallTimeout(opts, app, candidate, result, progress);
         const output = requireResult(result, 'in-place install');
         if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
         if (device.legacy && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
