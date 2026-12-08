@@ -8,25 +8,15 @@ import { acquireLock } from './shared-file.mjs';
 import { boardFile, archiveFile } from './task-board.mjs';
 import { appendLogLocked, atomicJson, iso, jsonLines, oneLine, readJson, readText, sharedDir, timeOf } from './task-storage.mjs';
 import { foldQueue, queueOpen } from './user-queue.mjs';
+import { invalidBoardBlocker, typedBlocker } from './board-blocker.mjs';
+import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 export const CONTINUATION_POLL_MS = 25 * 60_000;
 const terminal = new Set(['done', 'cancelled']);
-const publicId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 const signature = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stateFile = (project, shared = sharedDir()) => readProjectAliases(shared).existing(project, slug => path.join(shared, 'board', 'continuation', `${slug}.json`));
-
-export function typedBlocker(value) {
-  const text = value?.trim() ?? '';
-  if (text === 'user') return { type: 'user' };
-  const [, type, detail] = /^(device|dep|external|time):(.+)$/.exec(text) ?? [];
-  const target = detail?.trim();
-  if (!target) return null;
-  if (type === 'time' && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(target) || !Number.isFinite(Date.parse(target)))) return null;
-  if (['device', 'dep'].includes(type) && !publicId.test(target)) return null;
-  return { type, target };
-}
 
 // Both logs are append-only. A native card can refer to the queue item by queueId or its id.
 // The two log records of a single send count once when associated within the same minute.
@@ -91,16 +81,14 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
   for (const task of board.tasks) {
     if (task.aliasOf || terminal.has(task.state)) continue;
     if (task.state === 'parked') {
-      if (!task.note?.trim()) issues.push({ task: task.id, items: [], parkedReasonMissing: true,
-        revision: signature([task.state, task.note?.trim()]) });
+      const parkedReasonMissing = !task.note?.trim(), invalidBlocker = invalidBoardBlocker(task);
+      if (parkedReasonMissing || invalidBlocker) issues.push({ task: task.id, items: [], parkedReasonMissing, invalidBlocker,
+        revision: signature([task.state, task.note?.trim(), task.blocker]) });
       continue;
     }
     const workers = task.auto?.workers ?? [];
     const active = workers.some(worker => worker.state === 'running');
-    const resultAt = Math.max(0, ...workers.filter(worker => ['finished', 'failed', 'blocked', 'interrupted'].includes(worker.state))
-      .map(worker => timeOf(worker.finishedAt)));
-    const pendingResult = resultAt > timeOf(task.orchestratorUpdatedAt);
-    const blocker = typedBlocker(task.blocker);
+    const blocker = typedBlocker(task.blocker, { legacy: true });
     const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
     const deps = task.deps ?? [];
     const missingDeps = deps.filter(id => !done(id));
@@ -112,13 +100,13 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
     const taskCards = waiting ? sent.filter(row => row.task === task.id) : [];
     const items = waiting ? dueCards(task, queue.filter(row => row.task === task.id), taskCards, now) : [];
     const incomplete = !next && !blocker && !waiting;
-    const invalidBlocker = !blocker && !waiting && (task.state === 'blocked' || Boolean(task.blocker?.trim()));
-    if (ready || pendingResult || items.length || incomplete || invalidBlocker) {
+    const invalidBlocker = invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim());
+    if (ready || items.length || incomplete || invalidBlocker) {
       const revision = signature([
-        task.state, task.next, task.blocker, deps, pendingResult, task.userWaitSince,
-        missingDeps, active, resultAt, released, items, Math.max(0, ...taskCards.map(row => row.at)),
+        task.state, task.next, task.blocker, deps, task.userWaitSince,
+        missingDeps, active, released, items, Math.max(0, ...taskCards.map(row => row.at)),
       ]);
-      issues.push({ task: task.id, ready, pendingResult, items, incomplete, revision, released,
+      issues.push({ task: task.id, ready, items, incomplete, revision, released,
         invalidBlocker });
     }
   }
@@ -129,11 +117,11 @@ const readOptional = async (file, signal) => {
   try { return await fs.readFile(file, { encoding: 'utf8', signal }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 };
 export async function readContinuation(project, { board, now = Date.now(), shared = sharedDir(),
-  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog } = {}) {
-  const [boardText, archive, nativeCards, queue, nudgeText] = await Promise.all([
+  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog, workerItems } = {}) {
+  const [boardText, archive, nativeCards, queue, nudgeText, results] = await Promise.all([
     board ? '' : readOptional(file, signal), readOptional(archiveFile(project, file), signal),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
-    readOptional(stateFile(project, shared), signal),
+    readOptional(stateFile(project, shared), signal), workerItems ?? readWorkerItems({ shared, signal }),
   ]);
   const aliases = readProjectAliases(shared);
   project = aliases.resolve(project);
@@ -141,17 +129,17 @@ export async function readContinuation(project, { board, now = Date.now(), share
   if (!aliases.same(board.project, project) || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
   board = { ...board, project };
   const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases });
-  return { issues, nudges: nudgeText ? JSON.parse(nudgeText) : {} };
+  return { issues, workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
-export function continuationCounts({ issues, nudges }) {
+export function continuationCounts({ issues, nudges, workerItems = [] }) {
   const nudged = issues.flatMap(({ task, revision }) => {
     const entry = nudges[task];
     return entry?.revision === revision && entry.count > 0 ? [{ task, count: entry.count }] : [];
   });
   return {
     readyNotStarted: issues.filter(issue => issue.ready).length,
-    resultsUnprocessed: issues.filter(issue => issue.pendingResult).length,
+    resultsUnprocessed: workerItems.length,
     waitingUserUncarded: issues.filter(issue => issue.items.length).length,
     nudgedWithoutProgress: nudged.reduce((sum, entry) => sum + entry.count, 0),
     nudged,
@@ -168,7 +156,6 @@ export function continuationReason(issues) {
   return ['Task board continuation. Handle results first and advance independent ready tasks in parallel.',
     ...issues.map(issue => {
       const actions = [];
-      if (issue.pendingResult) actions.push('process the finished worker result and update the task');
       if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now (dispatch a worker) or record a concrete typed blocker`);
       if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
       if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
@@ -180,8 +167,37 @@ export function continuationReason(issues) {
   ].join('\n');
 }
 
-export async function nudgeContinuation(project, now = Date.now(), { signal } = {}) {
-  const snapshot = await readContinuation(project, { now, signal });
+async function nudgeWorkerItems(owner, now, signal) {
+  const items = await readWorkerItems({ owner, signal });
+  signal?.throwIfAborted();
+  if (!items.length) return '';
+  const file = path.join(sharedDir(), 'board', 'disposition-nudges', `${signature(owner)}.json`);
+  const release = acquireLock(file, { timeoutMs: 0 });
+  if (!release) return '';
+  try {
+    const prior = readJson(file, {});
+    const eligible = items.filter(item => canNudge(prior[item.id], now)).slice(0, 8);
+    if (!eligible.length) return '';
+    const nudges = Object.fromEntries(items.filter(item => recentNudges(prior[item.id], now).length)
+      .map(item => [item.id, prior[item.id]]));
+    for (const item of eligible) nudges[item.id] = { recent: [...recentNudges(prior[item.id], now), now] };
+    atomicJson(file, nudges);
+    return ['Undisposed worker items (oldest first). Delivery or a board edit does not dispose of a result.',
+      ...eligible.map(item => `- ${workerItemLine(item, now)}`),
+      `Run codex-worker mine --owner ${owner} to read the items; record each outcome with codex-worker dispose.`,
+      eligible.some(item => now - item.at > AGED_RESULT_MS) ? 'Handle the items over two hours old first.' : '',
+    ].filter(Boolean).join('\n');
+  } finally { release(); }
+}
+
+export async function nudgeContinuation(project, now = Date.now(), { owner, signal } = {}) {
+  const ownerReason = owner ? await nudgeWorkerItems(owner, now, signal).catch(() => '') : '';
+  const boardReason = project ? await nudgeBoard(project, now, signal).catch(() => '') : '';
+  return [ownerReason, boardReason].filter(Boolean).join('\n\n');
+}
+
+async function nudgeBoard(project, now, signal) {
+  const snapshot = await readContinuation(project, { now, signal, workerItems: [] });
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
   if (!snapshot.issues.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';

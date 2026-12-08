@@ -1,15 +1,26 @@
 #!/usr/bin/env node
 import { isMain } from './lib/is-main.mjs';
 import { parseOptions, oneLine } from './lib/task-storage.mjs';
-import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoard, visibleBoard } from './lib/task-board.mjs';
+import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoard, visibleBoard, readBoard, boardProjects } from './lib/task-board.mjs';
+import { BLOCKER_FORMS, invalidBoardBlocker } from './lib/board-blocker.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 
 export async function main(argv = process.argv.slice(2)) {
-  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note] [--reask-hours N]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
+  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note] [--reask-hours N]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs lint [--project p] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
   const { opts, pos } = parseOptions(argv, { values: ['project', 'task', 'title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note',
     'done-older-than', 'thread', 'account', 'reask-hours'], booleans: ['json', 'force', 'background'] });
   const [cmd, id, ...extra] = pos;
-  if (extra.length || !['set', 'show', 'archive', 'link', 'remove', 'refresh'].includes(cmd)) throw Error('usage: board.mjs set|show|archive|link|remove|refresh [task] [--project p]');
+  if (extra.length || !['set', 'show', 'archive', 'link', 'remove', 'refresh', 'lint'].includes(cmd)) throw Error('usage: board.mjs set|show|archive|link|remove|refresh|lint [task] [--project p]');
+  if (cmd === 'lint') {
+    if (id) throw Error('usage: board.mjs lint [--project p] [--json]');
+    const projects = opts.project ? [resolveProject(opts.project)] : boardProjects();
+    const violations = projects.flatMap(project => visibleBoard(readBoard(project)).tasks.filter(invalidBoardBlocker)
+      .map(task => ({ project, task: task.id, state: task.state })));
+    if (opts.json) console.log(JSON.stringify(violations));
+    else if (!violations.length) console.log('no invalid typed blockers');
+    else for (const row of violations) console.log(`${row.project}/${row.task} (${row.state}): expected ${BLOCKER_FORMS}`);
+    return violations.length ? 1 : 0;
+  }
   const project = resolveProject(opts.project);
   if (cmd === 'set') {
     if (!id) throw Error('set needs a task');
@@ -45,4 +56,4 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 }
-if (isMain(import.meta.url)) main().catch(error => { console.error(`board: ${error.message}`); process.exitCode = 1; });
+if (isMain(import.meta.url)) main().then(code => { if (code) process.exitCode = code; }).catch(error => { console.error(`board: ${error.message}`); process.exitCode = 1; });

@@ -81,21 +81,20 @@ try {
       if (start || continuationDelivered) return Promise.resolve('');
       return continuation ??= (async () => {
         const project = continuationProject(input, seen);
-        if (!project) return '';
         // Reserve time for the inbox output and its acknowledgement. Slow board
         // I/O stays eligible for the next Stop without starving worker results.
         const budget = Math.min(40, deadlineAt - Date.now() - 40);
         if (budget <= 0) return '';
         const signal = AbortSignal.timeout(budget);
         return Promise.race([
-          nudgeContinuation(project, Date.now(), { signal }).catch(() => ''),
+          nudgeContinuation(project, Date.now(), { owner, signal }).catch(() => ''),
           new Promise(resolve => signal.addEventListener('abort', () => resolve(''), { once: true })),
         ]);
       })().catch(() => '');
     };
     const output = async (notice) => {
       const reminder = await boardReason();
-      const reason = [notice, reminder, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
+      const reason = [reminder, notice, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
       await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
         : { decision: 'block', reason });
       if (reminder) continuationDelivered = true;

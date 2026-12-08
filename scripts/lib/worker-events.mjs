@@ -7,6 +7,7 @@ import { rulesShared } from './global-rules.mjs';
 import { writeJson } from './shared-file.mjs';
 import { currentQueueNotice } from './worker-queue.mjs';
 import { processIdentity } from './process-identity.mjs';
+import { recordWorkerItem } from './worker-disposition.mjs';
 
 export const RETENTION_MS = 7 * 86400000;
 export const ROTATE_BYTES = 1024 * 1024;
@@ -327,6 +328,9 @@ const appendLocked = (row) => {
     state = compactLocked(state);
   const record = { ...row, id: randomUUID(), t: Date.now(), seq: state.nextSeq + 1 };
   for (const key of ['name', 'model', 'thread', 'finalLine']) if (typeof record[key] === 'string') record[key] = record[key].slice(0, 2000);
+  const dispositionId = recordWorkerItem(record);
+  if (dispositionId) record.dispositionId = dispositionId;
+  else delete record.dispositionId;
   // Reserve the sequence durably before appending; a crash can leave a gap, never a reused sequence.
   atomicSync(sequenceFile(), JSON.stringify({ ...state, nextSeq: record.seq }));
   const fd = fs.openSync(eventFile(), 'a+', 0o600);
