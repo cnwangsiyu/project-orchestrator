@@ -15,6 +15,7 @@ const SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', now = Date.now(), min = 60000;
 const transport = path.join(scripts, 'test/fixtures/reroute-transport.mjs');
 const OWNER = 'c2987dae-1fac-5a84-a312-a29117f1b8c7';
 const run = (label, config = {}, flags = [], options = {}) => {
+  const now = Date.now(); // Keep quota and queue evidence fresh for each full-suite case.
   const dir = path.join(tmp, label); fs.mkdirSync(dir);
   const home = path.join(dir, 'home'), traeHome = path.join(home, 'trae'), task = path.join(dir, 'task');
   fs.mkdirSync(traeHome, { recursive: true }); fs.mkdirSync(task);
@@ -155,6 +156,8 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.turn ? ['turn', '--thread', 'fixture'] : ['start']), '--cwd', dir, '--model', source,
     '--effort', 'high', '--sandbox', 'workspace-write', '--name', label,
     '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7',
+    // A template can omit the route flag; log/out paths are not task identity.
+    ...(options.template === true ? ['--task-dir', task] : []),
     ...(!options.turn && !options.omitRouteArgs ? ['--route-args', JSON.stringify(routeArgs)] : []),
     '--auto-reroute-depth', String(options.depth ?? 0), ...(!options.noRouteArgs?['--queue-patience-min', String(options.patience ?? 5)]:[]),
     ...(options.stallMin === undefined ? [] : ['--stall-min', String(options.stallMin)]),
@@ -166,7 +169,9 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.workerBackground ? ['--background'] : []),
     ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
     options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.'];
-  const childOptions = { env, encoding: 'utf8', timeout: options.timeoutMs ?? 30000 };
+  // This outer watchdog covers process startup and result cleanup as well as
+  // the fixture's own queue/settlement deadlines, which are asserted below.
+  const childOptions = { env, encoding: 'utf8', timeout: options.timeoutMs ?? 60000 };
   if (options.strong) {
     const routed = JSON.parse(execFileSync(process.execPath, [path.join(scripts, 'route.mjs'),
       ...routeArgs, '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7', '--json'], { env, encoding: 'utf8' }));
@@ -175,7 +180,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
   }
   const r = spawnSync(process.execPath, command, childOptions);
-  if(r.error && config.startTimeoutOnce) {
+  if(r.error && config.retryAfterRejection && fs.existsSync(path.join(task,'reroute.json'))) {
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const diagnostic=JSON.parse(fs.readFileSync(path.join(task,'reroute.json')));
     assert.fail(`${label}: ${r.error.message}; ${JSON.stringify(diagnostic.error)}; ${JSON.stringify(calls.filter(c=>/turn\/(start|interrupt)/.test(c.method)).map(c=>[c.method,c.account,c.params.threadId]))}\n${r.stderr}`);
@@ -202,7 +207,7 @@ const verifySecondQueue = companyNextOptions => {
 };
 const verifyStrongRetry = (options,timeout=false) => {
   const retried=run(timeout?'strong-timeout-then-retry':'strong-rejected-then-retry',{queueAgeMin:15,samples:[[0,100],[15*min,100]],
-    rejectReplacementOnce:!timeout,startTimeoutOnce:timeout,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:30000});
+    rejectReplacementOnce:!timeout,startTimeoutOnce:timeout,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:45000});
   assert.equal(retried.status,0,retried.stderr+retried.stdout);
   assert.equal(retried.calls.find(row=>row.method==='fixture/retry-before-backoff')?.count,1,'a one-minute tick cannot shorten the two-minute backoff');
   assert.equal(retried.calls.filter(row=>row.method==='turn/start'&&row.account==='main').length,2);
@@ -514,16 +519,23 @@ try {
     assert.equal(r.stdout.match(/added successor preamble/g)?.length, 1);
     assert.equal(r.calls.filter(c => c.method === 'turn/start').length, turn === 'guard' ? 1 : 2);
     assert.ok(!r.calls.some(c => c.method === 'thread/read' && c.params.threadId === 'fixture' && c.params.includeTurns));
+    const stateFiles = [path.join(r.task, 'reroute.json'), path.join(r.dir, 'worker-events.jsonl'),
+      path.join(r.dir, 'worker-launches', 'trae', 'fixture.json'), path.join(r.task, 'final.md')];
+    const firstState = stateFiles.map(file => fs.readFileSync(file));
     const repeated = r.repeat();
     assert.equal(repeated.status, 7, repeated.stderr + repeated.stdout);
     assert.match(repeated.stdout, /already claimed/);
     assert.deepEqual(repeated.calls, r.calls);
+    assert.deepEqual(stateFiles.map(file => fs.readFileSync(file)), firstState);
+    assert.doesNotMatch(repeated.stderr, /start a fresh thread|route\.mjs/);
     console.log('ok   ' + turn + ' size refusal routes a masked, bounded handoff and starts one successor');
   }
   for (const flags of [{ noAutoHandoff: true }, { noRouteArgs: true }, { workerBackground: true }]) {
     const r = run('size-' + Object.keys(flags)[0], { mode: 'size' }, [], { turn: 'guard', ...flags });
     assert.equal(r.status, 9, r.stderr + r.stdout);
-    assert.deepEqual(r.calls, []);
+    // An unclaimed source still needs an idle readback before manual guidance.
+    assert.deepEqual(r.calls.map(call => call.method), ['initialize', 'thread/list']);
+    assert.match(r.stderr, /start a fresh thread/);
     assert.equal(events(r).at(-1).event, 'needs-user');
     if (flags.noRouteArgs) assert.match(r.stderr, /No saved --route-args/);
     assert.ok(!fs.existsSync(path.join(r.task, 'reroute.json')));
@@ -597,6 +609,10 @@ try {
   assert.equal(template.status, 0, template.stderr + template.stdout);
   assert.ok(template.calls.filter((c) => c.method === 'thread/start').every((c) => c.params.cwd === template.dir));
   assert.ok(fs.existsSync(path.join(template.task, 'reroute.json')), 'runtime task directory survives an initially incomplete route template');
+  const bareTemplate = run('bare-template', {}, [], { template: 'bare' });
+  assert.equal(bareTemplate.status, 0, bareTemplate.stderr + bareTemplate.stdout);
+  assert.ok(fs.existsSync(path.join(bareTemplate.dir, '.reroute', 'bare-template', 'reroute.json')));
+  assert.ok(!fs.existsSync(path.join(bareTemplate.task, 'reroute.json')), 'logs alone do not declare a task directory');
   const earlier = run('earlier-alternative', {}, [], { patience: 30, altStart: 1 });
   assert.equal(earlier.status, 0, earlier.stderr + earlier.stdout); assert.match(earlier.stdout, /alternative start 1 \(patience 30\)/);
   const plateau = run('forty-minute-plateau', { samples: [[0, 100], [40 * min, 100]] });
@@ -671,10 +687,17 @@ try {
   assert.equal(urgent.status, 0); assert.equal(urgent.calls.filter((c) => c.method === 'thread/start').length, 1);
   const signing = run('no-signing-hop', {complete:true,completeDelayMs:5000}, ['--signing']);
   assert.equal(signing.status, 0); assert.equal(signing.calls.filter((c) => c.method === 'thread/start').length, 1);
-  const defer = run('deferred', {complete:true,completeDelayMs:5000}, [], { defer: true, source: ASTRA });
-  assert.equal(defer.status, 0, defer.stderr + defer.stdout);
-  assert.equal(events(defer).at(-1).event,'finished');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(defer.task, 'reroute.json'))).route.blocked,true,'Astra cannot defer down to Sol');
+  for (const [label, extra] of [['hard-sol-reset', {}], ['hard-sol-unservable', {ttModels:[]}]]) {
+    const defer = run(label, {complete:true,completeDelayMs:5000}, [], { defer: true, source: ASTRA, ...extra });
+    assert.equal(defer.status, 0, defer.stderr + defer.stdout);
+    assert.equal(events(defer).at(-1).event,'finished');
+    assert.equal(defer.calls.filter(call=>call.method==='turn/start').length,1);
+    assert.ok(!defer.calls.some(call=>call.method==='turn/interrupt'));
+    const route = recovery(defer).route;
+    assert.equal(route.pick,null);
+    if (extra.ttModels) assert.equal(route.blocked,true,'HARD Astra stays put when Sol is unservable');
+    else assert.equal(route.plan.trigger,'capacity-reset','a near reset is visible but never interrupts a live Astra source');
+  }
   const limited = run('depth-limit', {complete:true,completeDelayMs:5000}, [], { depth: 2 }); assert.equal(limited.status, 0);
   assert.equal(events(limited).at(-1).event,'finished');
   assert.equal(events(limited).at(-1).mayRun,false,'the follower stays until original completion at the hop limit');

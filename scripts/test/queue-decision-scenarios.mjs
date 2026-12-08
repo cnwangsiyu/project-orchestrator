@@ -450,7 +450,9 @@ try {
   // A follower can miss the queue event while another observer publishes the
   // current notice. Detaching that follower must leave the owner command usable.
   for(const reason of ['stall','disconnect']) {
-    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture();
+    const detachedAt=Date.now();
+    process.env.ROUTE_NOW=String(detachedAt);
+    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(undefined,undefined,undefined,undefined,detachedAt);
     saveQueue(f.profiles.trae.home,f.row.thread,{state:'ready',turnId:f.row.turn});
     const detachedRpc=path.join(tmp,`detached-${reason}.rpc.jsonl`);
     const detached=spawnSync(process.execPath,['--import',path.join(root,'scripts/test/fixtures/reroute-transport.mjs'),
@@ -474,6 +476,7 @@ try {
     assert.equal(requestQueueChoice(f.row,detachedNotice.noticeId,'wait').exitCode,0);
     settleQueueChoice(f.row,'waiting');
     const parkCommand=detachedNotice.options.find(o=>o.id==='park').command;
+    assert.equal(typeof parkCommand,'string',`${reason}: notice did not include an executable park command`);
     const parked=spawnSync('/bin/sh',['-c',parkCommand],
       {env:{...process.env,NODE_OPTIONS:`--import=${path.join(root,'scripts/test/fixtures/reroute-transport.mjs')}`,
         REROUTE_FIXTURE:JSON.stringify({source:SOL,rpc:detachedRpc})},encoding:'utf8',timeout:10000});
@@ -485,6 +488,7 @@ try {
     assert.equal(fs.readFileSync(detachedRpc,'utf8').trim().split('\n').map(JSON.parse).filter(c=>c.method==='turn/interrupt').length,1);
     console.log(`PASS watcher notice survives ${reason}; exact command reattaches and applies once`);
   }
+  process.env.ROUTE_NOW=String(now);
 
   // A confirmed terminal turn retires its notice, including historical wait
   // followers that never set activeTurn.
@@ -714,13 +718,13 @@ try {
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
     const expectInterrupt=label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
-    // Collecting a completed first turn adds a separate historical follower
-    // and its bounded result/redaction checks after the source settles.
-    const followerTimeoutMs=completedFirst?45000:20000;
+    // Overlap and late recovery include settlement and rollback waits, plus a
+    // second dispatch or historical follower when the source stops late.
+    const followerTimeoutMs=lateInterrupt||overlap?45000:20000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
-      complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:rejectedDispatch ? 8500 : label==='cancel-silent' ? 8500 : (overlapRetainsSource||['cancel-late-work','cancel-unverified-rollback'].includes(label)) ? 14500 : 3500,
+      complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
       workDuringSuccessorRead:label==='work-during-readback',rollbackUnconfirmed:label==='cancel-unverified-rollback',readyAfterNotice:label==='ready-notice-wait',acceptedReplacementFailure:label==='accepted-dispatch-rejected',childFails:label==='accepted-dispatch-rejected',rejectReplacementStart:label==='dispatch-rejected',rejectReplacementThread:label==='thread-dispatch-rejected',queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
       // Exercise an approval arriving after the passive completion deadline.

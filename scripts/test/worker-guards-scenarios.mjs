@@ -474,7 +474,7 @@ fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=
   });
   check('BC-75 buffer failure preserves partial final output and unrelated RPC errors retain their fallback', () => {
     const f = fixture('request-buffer-partial', 'ttadk'), out = path.join(f.dir, 'final.md');
-    const r = run(f, 'turn', { failure: { code: -4399 }, failureItems: [{ type: 'agentMessage', text: 'Partial work completed.' }] }, ['--out', out]);
+    const r = run(f, 'turn', { failure: { code: -4399 }, failureItems: [{ type: 'agentMessage', text: 'Partial work completed.' }] }, ['--cwd', f.dir, '--out', out]);
     assert.equal(r.status, 9, r.stderr + r.stdout); assert.equal(fs.readFileSync(out, 'utf8'), 'Partial work completed.\n');
     for (const cmd of ['start', 'turn']) {
       const other = fixture(`ordinary-rpc-${cmd}`, 'ttadk');

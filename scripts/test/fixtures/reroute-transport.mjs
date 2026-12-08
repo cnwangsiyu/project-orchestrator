@@ -3,6 +3,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendNote } from '../../lib/worker-events.mjs';
 import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mjs';
+import { readQueueCutover } from '../../lib/queue-cutover.mjs';
 import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
 import { savedLaunch, markOwnerInterrupt, recordTurnInterruptRequest } from '../../lib/worker-launch.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
@@ -19,7 +20,18 @@ if (setupBudget || config.startTimeoutOnce) {
   // Give the synthetic hub time to connect without changing the follow stall interval.
   const [setupMs, allowedMs] = setupBudget??[];
   const timeout = globalThis.setTimeout;
-  globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, config.startTimeoutOnce && ms===315000 ? 1000 : ms === setupMs ? allowedMs : ms, ...args);
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if(config.startTimeoutOnce && ms===315000 && !fs.existsSync(config.rpc+'.rejected')) {
+      // Accelerate the acceptance timeout only after the synthetic hub has
+      // stored the unacknowledged turn; host startup latency is not the test.
+      const timer=timeout(()=>{
+        if(fs.existsSync(config.rpc+'.rejected'))fn(...args);
+        else timer.refresh();
+      },50);
+      return timer;
+    }
+    return timeout(fn, ms === setupMs ? allowedMs : ms, ...args);
+  };
 }
 if (config.authGuard) {
   fs.appendFileSync(config.authGuard, JSON.stringify({ kind: 'guard-active', pid: process.pid }) + '\n');
@@ -372,25 +384,37 @@ globalThis.WebSocket = class {
         Date.now = realNow;
         }
         if(source&&config.retryAfterRejection) {
-          const clockBase=Date.now();
+          const realNow=Date.now;
+          const tick=at=>{
+            const offset=at-realNow();
+            Date.now=()=>realNow()+offset;
+            notify('queue/status',{state:'queued',position:100});
+          };
           const retry=setInterval(()=>{
             if(!fs.existsSync(config.rpc+'.rejected'))return;
-            if(config.startTimeoutOnce&&!savedLaunch(account,threadId)?.queueHandoffRetry?.retryAt)return;
+            // Anchor the samples to the persisted backoff, not to how long the
+            // rejected child took to exit and the controller took to roll back.
+            const retryAt=savedLaunch(account,threadId)?.queueHandoffRetry?.retryAt;
+            if(!Number.isFinite(retryAt))return;
             clearInterval(retry);
-            setTimeout(()=>{Date.now=()=>clockBase+60000;notify('queue/status',{state:'queued',position:100});
+            setTimeout(()=>{
+              tick(retryAt-60000);
               const count=fs.readFileSync(config.rpc,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.method==='turn/start'&&row.account!==account).length;
               fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/retry-before-backoff',count})+'\n');},500);
-            setTimeout(()=>{Date.now=()=>clockBase+125000;notify('queue/status',{state:'queued',position:100});},900);
+            setTimeout(()=>tick(retryAt+5000),900);
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if(config.complete && (config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
-          // Keep the source alive until the follower classifies the rejected
-          // successor; this fixture is not the concurrent-completion case.
+        if(config.complete && (config.overlap || config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
+          // Keep the source alive through the intended rollback. Natural
+          // completion is not supposed to win the cutover race in these cases.
           const decision=queueDecisionFile({account,thread:threadId,turn:'turn'});
           const timer=setInterval(()=>{
             let state;try{state=JSON.parse(fs.readFileSync(decision));}catch{}
-            if(!Object.values(state?.choiceResults??{}).some(receipt=>!receipt.applied&&!receipt.pending))return;
+            if(config.overlap) {
+              const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
+              if(cutover?.status!=='rolled-back-following')return;
+            } else if(!Object.values(state?.choiceResults??{}).some(receipt=>!receipt.applied&&!receipt.pending))return;
             clearInterval(timer);completeOriginal();
           },50);
           timer.unref();
