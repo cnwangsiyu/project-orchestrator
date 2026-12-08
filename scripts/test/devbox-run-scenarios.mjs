@@ -1378,6 +1378,11 @@ async function inputScenarios() {
   assert.ok(transfer.receiver.verifySec>0);assert.ok(transfer.receiver.extractSec>0);
   const stalled=fixture({seedStall:true});
   stalled.env.RES_COMMAND=f.env.RES_COMMAND;
+  // Prepare this fixture's source/cache before spending the three-second
+  // queue budget on the stalled seed. Cold source setup can consume that
+  // entire budget on a loaded host without reaching the receiver at all.
+  ok(await run(stalled)); returned(stalled);
+  fs.unlinkSync(path.join(stalled.dir,'events.jsonl'));
   const failed=await run(stalled,['--input',input,'--queue-timeout','0.05']);returned(stalled);
   assert.equal(failed.code,125,failed.stdout+failed.stderr);assert.equal(failed.summary.expiredBudget,'queue-transfer');
   const failedAttempt=failed.summary.shards[0].attempts[0];
