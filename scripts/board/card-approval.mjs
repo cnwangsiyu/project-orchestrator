@@ -80,7 +80,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
     requiresInstalledSha,
     evaluate(request = {}) {
       const matchesTransport = scope => scope.transport === request.transport;
-      const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore } = request;
+      const { url, key, selector, text, submit, testSha256, restoreSha256, installedSha256, allowInstalledRestore, requireTestPin } = request;
       const matchesUrl = scope => url === undefined || scope.urls?.includes(url);
       const matchesKey = scope => key === undefined || scope.keys?.includes(key);
       const matchesSelector = scope => selector === undefined || scope.uiTargets?.includes(selector);
@@ -92,7 +92,8 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
       const matchesText = scope => text === undefined || scope.textValues?.includes(text);
       const hasSha = (shas, sha) => shaPattern.test(sha ?? '') && shas?.includes(sha);
       const matchesShas = (scope, pinned) =>
-        (!Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, testSha256))
+        (!requireTestPin || scope.testShas?.length > 0)
+        && (!Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, testSha256))
         && (!Object.hasOwn(request, 'restoreSha256') || hasSha(scope.restoreShas, restoreSha256))
         && (!Object.hasOwn(request, 'installedSha256') || !pinned || hasSha(scope.testShas, installedSha256)
           || allowInstalledRestore && hasSha(scope.restoreShas, installedSha256));
@@ -120,6 +121,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle }
       if (!withField.length) return { error: 'text requires a field selector explicitly listed on the approval card' };
       if (!permitted.length) return { error: 'submit must be explicitly enabled on the approval card' };
       if (!recording.length) return { error: 'screenrecord requires deviceTestScreenRecord:true, an artifact SHA pin and seconds within the card cap (hard maximum 180)' };
+      if (requireTestPin && !recording.some(scope => scope.testShas?.length)) {
+        return { error: 'iOS tap requires a test artifact SHA-256 pin in the same card scope as the selector' };
+      }
       return { error: 'artifact SHA-256 is not approved or could not be verified for this device and package' };
     },
     refusal(request) { return this.evaluate(request).error ?? null; },

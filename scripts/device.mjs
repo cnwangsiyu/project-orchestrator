@@ -47,7 +47,7 @@ const options = {
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'wda-session', 'wda-bundle', 'wda-name'],
   text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir'],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
@@ -65,6 +65,7 @@ const androidCardActions = new Set([...androidAccountOnly, 'open-url', 'logs', '
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
+const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
 
 class DeviceError extends Error {
   constructor(kind, message, details) {
@@ -572,7 +573,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function accountApproval(opts, action, packageOperation, replacement) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
-    if ((!packageOperation && !allowed.has(action) && (device.ios || action !== 'preflight'))
+    const iosTap = device.ios && action === 'tap';
+    if ((!packageOperation && !iosTap && !allowed.has(action) && (device.ios || action !== 'preflight'))
       || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
@@ -594,6 +596,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       ...(action === 'open-url' && { url: opts.url }),
       ...(action === 'keyevent' && { key: opts.key }),
       ...(action === 'tap' && { selector: opts.uiSelector }),
+      ...(iosTap && { requireTestPin: true }),
       ...(action === 'text' && { text: opts.value, submit: opts.submit === true }),
       ...(action === 'screenrecord' && { screenRecordSeconds: Number(opts.seconds) }),
       ...(action === 'prepare-replacement' || action === 'install' && !replacement?.restoreFor
@@ -712,8 +715,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  function logAccountAction(action, bundle, cardId, extras = '') {
-    checkLease();
+  function logAccountAction(action, bundle, cardId, extras = '', requireLease = true) {
+    if (requireLease) checkLease();
     const at = runLocal('date', ['+%Y-%m-%d %H:%M']);
     const detail = `action=${action} project=${context.project} task=${context.task} bundle=${bundle} approved-card=${cardId}${extras}`;
     fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
@@ -727,12 +730,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const separatelyProtected = profile.protectedApps.includes(bundle)
       || profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
     const protectedApp = accountHost || separatelyProtected;
+    const iosTap = device.ios && action === 'tap';
+    const tapRunner = device.ios && action === 'ios-tap-runner';
+    if ((iosTap || tapRunner) && (protectedApp || /^com\.apple\./i.test(bundle))) {
+      fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
+    }
     const packageOperation = ['install', 'prepare-replacement', 'cancel-replacement'].includes(action);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
-    if (!device.ios && action === 'screenrecord' && (!protectedApp || accountHost)) {
+    if (iosTap || !device.ios && action === 'screenrecord' && (!protectedApp || accountHost)) {
       approval = await accountApproval(opts, action, false);
     } else if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
       approval = await accountApproval(opts, action, false);
@@ -754,7 +762,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = cardId || aliases || allowMissingVersion || ownedOpenUrl ? registryRow(bundle) : null;
+    const row = cardId || aliases || allowMissingVersion || ownedOpenUrl || tapRunner ? registryRow(bundle) : null;
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
@@ -781,8 +789,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (cardId && !replacement) {
       if (line !== 'OWNED-BY-YOU' || row?.name !== guardName
         || row.project !== context.project || row.task !== context.task) {
-        fail('OWNER_UNVERIFIED', 'approved account app must be registered to the current project and task');
+        fail('OWNER_UNVERIFIED', 'approved app must be registered to the current project and task');
       }
+    }
+    if ((iosTap || tapRunner) && (line !== 'OWNED-BY-YOU' || row?.replacement)) {
+      fail('OWNER_UNVERIFIED', 'iOS tap requires a project-owned app and runner without a replacement loan');
     }
     const app = await device.installed(bundle, { fresh: packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion });
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
@@ -846,6 +857,51 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     checkLease();
     if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.urlClaim)) {
       fail('OWNER_UNVERIFIED', 'open-url app registration changed before dispatch');
+    }
+  }
+
+  async function iosTap(opts, kind, value) {
+    const runner = { bundle: opts['wda-bundle'], name: opts['wda-name'] };
+    const session = opts['wda-session'];
+    if (opts['row-text'] || opts['task-dir']) fail('USAGE', 'iOS tap does not accept Android row anchors or evidence options');
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$/.test(session ?? '') || !bundlePattern.test(runner.bundle ?? '')
+      || !textLine(runner.name) || runner.bundle === opts.bundle) {
+      fail('IOS_TAP_UNAVAILABLE', 'provide the existing owned --wda-session, --wda-bundle and --wda-name');
+    }
+    const uiSelector = kind + ':' + value;
+    const app = await owned({ ...opts, uiSelector }, 'tap', undefined, () => {});
+    const wda = await owned(runner, 'ios-tap-runner');
+    if (!(await device.pids(wda.bundle, wda)).length) fail('IOS_TAP_UNAVAILABLE', 'owned WDA runner has no live process');
+    const pids = await device.pids(app.bundle, app);
+    if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+
+    const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    const cardId = opts['approved-card'];
+    const detail = ` target=${JSON.stringify(masked(uiSelector))}`;
+    logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
+    let outcome = UNKNOWN;
+    try {
+      const result = await invoke('python3', ['-B', '-c', source, lease.target, session,
+        JSON.stringify({ bundle: app.bundle, pid: pids[0], kind, value }), ...profile.wda.viewport.map(String), 'tap'],
+      { timeout: 55_000, operation: true });
+      if (result.code !== 0 || result.timedOut) {
+        fail('IOS_TAP_UNAVAILABLE', 'WDA tap helper did not return a verified result; do not retry blindly');
+      }
+      const view = JSON.parse(result.stdout);
+      if (view.status !== 'PASS') {
+        if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
+          'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
+        outcome = view.status + (view.tapped === true ? '_AFTER_TAP' : '');
+        fail(view.status, 'iOS tap stopped: ' + view.status, {
+          tapped: view.tapped === true ? true : view.status === 'TAP_UNVERIFIED' ? UNKNOWN : false,
+          ...(view.status === 'ALERT_PRESENT' && { alertTitle: masked(view.alertTitle) }),
+        });
+      }
+      outcome = 'PASS';
+      return { bundle: app.bundle, tapped: true, foreground: true, target: masked(uiSelector), approvedCard: cardId };
+    } finally {
+      // Retain the outcome even if the lease vanished during dispatch.
+      logAccountAction('tap', app.bundle, cardId, detail + ' result=' + outcome, false);
     }
   }
 
@@ -1759,11 +1815,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: opts.bundle, out, foreground: true };
     },
     tap: async opts => {
-      if (device.ios) fail('USAGE', 'tap is available only for approved Android tests');
+      if (device.ios && !profile.wda) fail('IOS_TAP_UNAVAILABLE', 'this device profile has no calibrated WDA backend');
+      if (!device.ios && wdaOptions.some(name => opts[name])) fail('USAGE', 'WDA options apply only to iOS tap');
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
       if (kinds.length !== 1) fail('USAGE', 'tap requires exactly one --element-text, --element-desc or --element-id');
       const [kind] = kinds, value = opts['element-' + kind], row = opts['row-text'];
       if (value.includes('@row:') || row?.includes('@row:')) fail('USAGE', 'use --row-text for the row anchor');
+      if (device.ios) return iosTap(opts, kind, value);
       const uiSelector = kind + ':' + value + (row === undefined ? '' : '@row:' + row);
       const dir = uiTaskDirectory(opts, context.task);
       const base = path.join(dir, 'device-tap-' + randomUUID());

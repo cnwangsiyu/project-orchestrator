@@ -20,6 +20,7 @@ export function withDeviceFixture(run) {
   const env = { HOME: dir, PATH: [bin, runtime, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
+    FIXTURE_WDA_HELPER: fileURLToPath(new URL('./device-kit-wda.cjs', import.meta.url)),
     FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
@@ -136,6 +137,12 @@ else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '1
 else if (tool === 'iproxy') {
   const http = require('node:http');
   const port = Number(args.at(-1).split(':')[0]);
+  if (s.wdaTap) {
+    if (args.slice(0, -1).join(' ') !== '-u FAKEIOS11 -l -s 127.0.0.1' || !args.at(-1).endsWith(':8100')) {
+      error('incorrect WDA USB binding');
+    }
+    return require(process.env.FIXTURE_WDA_HELPER)({ port, bundle, s });
+  }
   let page = 'root';
   const node = (type, name, x, y, width, height, value, label) =>
     '<x type="' + type + '" name="' + name + '" x="' + x + '" y="' + y + '" width="' + width +
@@ -214,9 +221,17 @@ else if (tool === 'xcrun') {
     } else if (args[3] === 'apps') {
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
-      json({ result: { apps: [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] } });
+      json({ result: { apps: [
+        ...(!s.coreMissing ? [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] : []),
+        ...(s.wdaTap ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
+          url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' }] : []),
+      ] } });
     } else if (args[3] === 'processes') {
-      json({ result: { runningProcesses: s.iosPID ? [{ processIdentifier: s.iosPID, executable: appURL + 'Fixture' }] : [] } });
+      json({ result: { runningProcesses: [
+        ...(s.iosPID ? [{ processIdentifier: s.iosPID, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
+        ...(s.wdaTap && s.wdaRunnerPid ? [{ processIdentifier: s.wdaRunnerPid,
+          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
+      ] } });
     } else if (args[3] === 'terminate') {
       s.iosPID = 0;
       save();
