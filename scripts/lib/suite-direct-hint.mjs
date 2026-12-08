@@ -6,6 +6,9 @@ import { spawnSync } from 'node:child_process';
 const fixturePath = /(?:^|\/)scripts\/(?:res\/)?test\/(?:[^/]+-scenarios\.mjs|pipeline-invariants\.mjs|run\.mjs)$/;
 const message = 'WARN: two or more kit suites are already running on the main mini; use node scripts/test/run-all.mjs --on devbox --files NAME,...';
 
+// Relative to the suite's checkout, including pinned retries and remote shards.
+export const suiteNodeArgs = entry => ['--import', './scripts/lib/suite-direct-hint.mjs', entry];
+
 export function directSuiteHint({ entry, managed, mainMini, pid, runningPids }) {
   if (!entry || managed || !fixturePath.test(entry) || !mainMini()) return '';
   const peers = new Set(runningPids().filter(other => Number.isInteger(other) && other > 1 && other !== pid));

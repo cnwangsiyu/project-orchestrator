@@ -171,8 +171,8 @@ async function waitFor(label, probe, pause = 5000, timeout = 30 * 60 * 1000) {
 
 function runnerIdle(live) {
   const escaped = live.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Match silently. Never print the command lines of other processes.
-  const r = spawnSync('pgrep', ['-q', '-f', `^([^ ]*/)?node[[:space:]].*${escaped}/scripts/(devbox-run|mini2-run)[.]mjs([[:space:]]|$)`], { stdio: 'ignore' });
+  // Discard the PID-only output. BSD pgrep's -q is not portable to procps.
+  const r = spawnSync('pgrep', ['-f', `^([^ ]*/)?node[[:space:]].*${escaped}/scripts/(devbox-run|mini2-run)[.]mjs([[:space:]]|$)`], { stdio: 'ignore' });
   if (r.status !== 0 && r.status !== 1) throw Error('could not check whether live runners are idle');
   return r.status === 1;
 }
@@ -241,7 +241,7 @@ function refreshDutyBoard() {
   }
 }
 
-export async function land(opts, { live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
+export async function land(opts, { live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard, runnersIdle = runnerIdle } = {}) {
   live = fs.realpathSync(live ?? path.join(os.homedir(), '.agents/skills/project-orchestrator'));
   const { tree, task } = resolveTask(opts.task);
   if (tree === live) throw Error('task cannot be the live kit checkout');
@@ -288,7 +288,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
       }
       requireClean(live, previous);
       if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
-      await waitFor('RUNNERS_IDLE', () => runnerIdle(live));
+      await waitFor('RUNNERS_IDLE', () => runnersIdle(live));
       result(step, 'OK', previous);
     }
     const hold = landingHoldFile(fs.realpathSync(shared), live);
@@ -328,7 +328,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     if (opts['no-switch']) result('SWITCH', 'SKIP', '--no-switch');
     else {
       step = 'SWITCH';
-      await waitFor('RUNNERS_IDLE', () => runnerIdle(live));
+      await waitFor('RUNNERS_IDLE', () => runnersIdle(live));
       requireClean(live, previous);
       git(live, ...fetchMain);
       if (!ancestor(live, pushed, head(live, mainRef)) || !ancestor(live, previous, pushed)) throw Error('refusing a live rewind or unpinned switch');

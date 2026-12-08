@@ -71,7 +71,7 @@ fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names
     const lines = [], original = console.log;
     console.log = (...args) => lines.push(args.join(' '));
     try {
-      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {}, ...overrides });
+      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {}, runnersIdle: () => true, ...overrides });
       return { published, lines: lines.join('\n') };
     } catch (error) { return { error, lines: lines.join('\n') }; }
     finally { console.log = original; delete process.env.LAND_FIXTURE_ROOT; }

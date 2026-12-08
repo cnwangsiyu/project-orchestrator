@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { suiteNodeArgs } from './suite-direct-hint.mjs';
 
 const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 
 export function suiteRegistry(root, resTimeouts = {}) {
-  const node = (name, source, extra) => ({ name, exe: process.execPath, args: [source], source, ...extra });
+  const node = (name, source, extra) => ({ name, exe: process.execPath, args: suiteNodeArgs(source), source, ...extra });
   const python = (name, source, dir, pattern) => ({ name, exe: 'python3', source,
     args: ['-I', '-B', '-m', 'unittest', 'discover', '-s', dir, '-p', pattern, '-v'] });
   const resDir = 'scripts/res/test';

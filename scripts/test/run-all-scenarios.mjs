@@ -209,7 +209,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 const original = cp.spawnSync;
 cp.spawnSync = (exe, args, options) => {
-  if (args[0] !== 'scripts/test/mini2-scenarios.mjs') return original(exe, args, options);
+  if (args.at(-1) !== 'scripts/test/mini2-scenarios.mjs') return original(exe, args, options);
   fs.writeFileSync(${JSON.stringify(localReceipt)}, JSON.stringify({ args, cwd: options.cwd }));
   return { status: 0, stdout: 'fixture local execution\\n', stderr: '' };
 };
@@ -218,7 +218,7 @@ syncBuiltinESMExports();
 result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAILABLE: '1' }, [localExecution]);
 assert.equal(result.status, 0, result.stderr + result.stdout);
 assert.match(result.stdout, /Full suite: 1\/1 passed/);
-assert.deepEqual(JSON.parse(fs.readFileSync(localReceipt, 'utf8')).args, ['scripts/test/mini2-scenarios.mjs']);
+assert.equal(JSON.parse(fs.readFileSync(localReceipt, 'utf8')).args.at(-1), 'scripts/test/mini2-scenarios.mjs');
 assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile light .*--cores 1 .*--mem-gib 2 .*--wrapper/);
 assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
 result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_UNAVAILABLE: '1' });
