@@ -133,6 +133,14 @@ class RemoteTests(unittest.TestCase):
             self.assertFalse(any((run/name).exists() for name in m.SCRATCH))
             self.assertTrue(json.loads((run/"clean.json").read_text())["neverLaunched"])
 
+    def test_idle_launch_rechecks_short_load_and_declared_cores(self):
+        data=dict(dynamic=True,limits=dict(loadLimit=10,memoryFloorGiB=4,diskFloorGiB=20),loadBasis="load1-idle",cores=4)
+        sample=dict(load5=110,load1=6,load1WindowSeconds=60,availableGiB=20,pressure=1)
+        m.launch_gate(sample,data)
+        for change in (dict(load1=6.01),dict(load1=None),dict(load1=True),dict(availableGiB=3.9),dict(pressure=2)):
+            with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate({**sample,**change},data)
+        with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate(sample,{**data,"loadBasis":"load5"})
+
     def test_concurrent_guards_isolate_runs_and_respect_legacy_lock(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             runs=[m.location(str(uuid.uuid4())) for _ in range(3)]
@@ -185,6 +193,10 @@ class RemoteTests(unittest.TestCase):
             for args in cases:
                 with self.subTest(args=args):
                     self.assertEqual(invoke(args), args)
+            explicit=["-scheme","Fixture App","build","OTHER_SWIFT_FLAGS=-DFIXTURE -j64"]
+            received=invoke(explicit)
+            self.assertIn("OTHER_SWIFT_FLAGS=-DFIXTURE -j64 -j1 -num-threads 1",received)
+            self.assertEqual(received[-1],"OTHER_SWIFT_FLAGS=-DFIXTURE -j64 -j1 -num-threads 1")
             # Build-settings queries keep the isolation flags so reported paths match the real build.
             for build in (["-scheme", "Fixture App", "build"],
                           ["-workspace", "Fixture App.xcworkspace", "-scheme", "Fixture App", "-showBuildSettings"],
@@ -196,6 +208,7 @@ class RemoteTests(unittest.TestCase):
                     self.assertEqual(invoke(build), [
                         *build, "-derivedDataPath", env["MINI2_DERIVED_DATA"], "-jobs", "4",
                         "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
+                        "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                     ])
 
             for action in ("-runFirstLaunch", "-license"):
@@ -230,6 +243,7 @@ class RemoteTests(unittest.TestCase):
                 *build, "GCC_TREAT_WARNINGS_AS_ERRORS=NO", f"OTHER_CFLAGS={flags}", "WARNING_CFLAGS=",
                 "-derivedDataPath", env["MINI2_DERIVED_DATA"], "-jobs", "4",
                 "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
+                        "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                 "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=",
                 "PROVISIONING_PROFILE=", "PROVISIONING_PROFILE_SPECIFIER=",
             ])
@@ -520,6 +534,29 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
                 processes.assert_not_called()
             self.assertEqual(checked,[False,True])
             self.assertFalse((run/"clean.json").exists())
+
+    def test_terminal_identity_retry_requires_absent_pids_and_original_boot(self):
+        for state in ("gone","live","reused","unknown","reboot"):
+            with self.subTest(state=state),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+                run,row,data=self.retained_run()
+                receipt=json.loads((run/"receipt.json").read_text())
+                m.atomic(run/"receipt.json",{**receipt,"exit":1,"failure":"process-identity-changed","remaining":[]})
+                m.atomic(run/"tracked.json",[row])
+                current={99:{**row,"pid":99,"version":99,"start":[20,0]}} if state=="unknown" else {}
+                identity=None if state in ("gone","unknown","reboot") else {**row,"version":43 if state=="reused" else 42}
+                with patch.object(m,"command",return_value="changed" if state=="reboot" else "fixture"),\
+                     patch.object(m,"stable_identity",return_value=identity),patch.object(m,"processes",return_value=current),\
+                     patch.object(m,"recorded_process_present",return_value=False),\
+                     patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],1,"","")),\
+                     patch.object(m.os,"kill") as kill,contextlib.redirect_stdout(io.StringIO()):
+                    if state=="gone":
+                        m.reconcile({**data,"retryTerminal":True})
+                        self.assertTrue((run/"clean.json").exists())
+                    else:
+                        with self.assertRaises(RuntimeError): m.reconcile({**data,"retryTerminal":True})
+                        self.assertTrue((run/"work").exists())
+                        self.assertFalse((run/"clean.json").exists())
+                    kill.assert_not_called()
 
     def test_automatic_reconcile_retains_double_fork_with_missing_parent(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):

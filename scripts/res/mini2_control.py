@@ -20,7 +20,7 @@ import time
 import uuid
 from host_records import decision, evidence, completion
 from host_samples import shared, basis
-from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp
+from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
 from xml.parsers.expat import ExpatError
 
 HOST = "Bytedances-Mac-mini.local"
@@ -271,12 +271,19 @@ def weights(args):
     if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in result):
         raise ValueError("invalid claim weight")
     if result[0] < 0.25 or result[1] < 0.25: raise ValueError("claim weight below minimum")
-    return result
+    # Account for the integer parallelism the remote runner will use.
+    return (math.ceil(result[0]), *result[1:])
 
 
 def reservation_leases(root):
     holds=lease_holds(root)+list((root/"mini2-pending").glob("*/hold"))
-    return [read(hold/"lease.json",{}) for hold in holds]
+    leases=[read(hold/"lease.json",{}) for hold in holds]
+    # Older fractional reservations also spawned at least one whole worker.
+    for lease in leases:
+        cost=lease.get("weights")
+        if isinstance(cost,list) and len(cost)==3 and numeric_metric(cost[0],True) is not None:
+            lease["weights"]=[math.ceil(cost[0]),*cost[1:]]
+    return leases
 
 
 def reserved(root):
@@ -374,7 +381,7 @@ def record_retry(root, candidate, reason, now=None):
                reason=recovery_reason(reason),failures=failures,at=now,nextAt=now+min(3600,300*2**(failures-1))))
 
 
-def pending_reconciles(root, now=None):
+def pending_reconciles(root, now=None, *, due_only=True):
     """Only a due, matching dispatched lease with a dead local holder can be retried."""
     now=time.time() if now is None else now
     with guard(root):
@@ -385,8 +392,10 @@ def pending_reconciles(root, now=None):
             try:
                 candidate=pending_candidate(root,file.parent.name)
                 retry_at=numeric_metric(retry_state(root,candidate).get("nextAt"))
-                if retry_at is None or now>=retry_at: candidates.append(candidate)
+                if not due_only or retry_at is None or now>=retry_at: candidates.append(candidate)
             except (KeyError, ValueError, OSError): continue
+        if not due_only:
+            candidates.sort(key=lambda candidate: numeric_metric(retry_state(root,candidate).get("at")) or 0)
         return candidates
 
 
@@ -438,6 +447,7 @@ def metrics(root, now):
 
 
 def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
+    if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
     if not cfg["enabled"] and not qualification: return "disabled"
     if cfg["maintenance"]: return "maintenance"
     link = read(root/"mini2-link.json", {})
@@ -454,7 +464,10 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
     limits = thresholds(cfg,sample)
     if limits is None: return "hardware-mismatch"
     if details is not None: details["limits"]=[*limits,cfg["minFreeGiB"]]
-    if sample["load5"] > limits[0]: return "load5"
+    idle_recovery = (cost is not None and decaying_load1(sample, limits[0])
+                     and not lease_holds(root) and not pending_cleanup(root)
+                     and not any((root/"mini2-pending").glob("*/pending.json")))
+    if sample["load5"] > limits[0] and not idle_recovery: return "load5"
     if sample["availableGiB"] < limits[1]: return "memory"
     if sample["freeGiB"]-disk < cfg["minFreeGiB"]: return "disk"
     if sample["pressure"] != 1: return "pressure"
@@ -471,8 +484,14 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
             reservations = reservation_totals(leases)
         except ValueError: return "legacy-or-incomplete-hold"
         charged, available, window = basis(root,HOST,sample,reservations,now,leases)
+        if idle_recovery:
+            # Only an empty pool may discard the historical CPU burst. Keep
+            # the existing conservative memory window and full task costs.
+            charged = sample["load1"]
+            window = {**window, "cpuBasis": "load1-idle", "load1": charged}
         if details is not None:
             details.update(evidence(sample,reservations,[*limits,cfg["minFreeGiB"]],window,charged,available))
+            if idle_recovery: details["loadBasis"] = "load1-idle"
         return headroom(charged,available,sample["freeGiB"],
                         (0,0,reservations[2]),cost,limits[0],limits[1],cfg["minFreeGiB"])
     return "open"
@@ -534,7 +553,7 @@ def capacity(root,cfg,sample,dynamic):
     try: amounts = reserved(root) if dynamic else (0,0,0)
     except ValueError: amounts = None
     return dict(cores=numeric_metric(sample.get("cores"),True),loadLimit=(thresholds(cfg,sample) or (None,None))[0],memoryFloorGiB=(thresholds(cfg,sample) or (None,None))[1],
-                diskFloorGiB=cfg["minFreeGiB"],load5=numeric_metric(sample.get("load5")),availableGiB=numeric_metric(sample.get("availableGiB")),
+                diskFloorGiB=cfg["minFreeGiB"],load5=numeric_metric(sample.get("load5")),load1=numeric_metric(sample.get("load1")),availableGiB=numeric_metric(sample.get("availableGiB")),
                 freeGiB=numeric_metric(sample.get("freeGiB")),reserved=amounts,swapGiB=numeric_metric(sample.get("swapGiB")),
                 compressorGiB=numeric_metric(sample.get("compressorGiB")),defaultLight=[1,1,8],defaultHeavy=[4,8,16],maxBypass=MAX_BYPASS)
 
@@ -653,6 +672,7 @@ def acquire(root, args):
                                     slot=resource,dynamic=dynamic,weights=cost,dispatch="unbound" if getattr(args,"resource",None)=="mini2" else "legacy",
                                     limits=dict(loadLimit=details["limits"][0],memoryFloorGiB=details["limits"][1],diskFloorGiB=cfg["minFreeGiB"]),
                                     generation=str(uuid.uuid4()), remote_host=HOST, remote_cleanup_required="1", purpose=args.purpose)
+                        if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
                         atomic(hold/"lease.json", values)
                         (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
                         for file,older in bypass:
@@ -758,7 +778,9 @@ def main():
             detail=value["capacity"]; remaining=detail["reserved"]
             count=0
             if value["reason"]=="open" and remaining is not None:
-                charged, available, _ = basis(root,HOST,metrics(root,time.time()),remaining,time.time(),reservation_leases(root))
+                sample = metrics(root,time.time())
+                charged, available, _ = basis(root,HOST,sample,remaining,time.time(),reservation_leases(root))
+                if not any(remaining) and decaying_load1(sample,detail["loadLimit"]): charged = sample["load1"]
                 count=max(0,min(math.floor(detail["loadLimit"]-charged),
                                 math.floor(available-detail["memoryFloorGiB"]),
                                 math.floor((detail["freeGiB"]-detail["diskFloorGiB"]-remaining[2])/8)))

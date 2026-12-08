@@ -68,6 +68,7 @@
   "masking-scope-scenarios.mjs": 2.1,
   "mcp-startup-scenarios.mjs": 0.1,
   "mini2-scenarios.mjs": 142.5,
+  "mini2-lease-sweep-scenarios.mjs": 0.4,
   "monitor-tail-scenarios.mjs": 0.6,
   "nightly-audit-scenarios.mjs": 2.2,
   "nightly-metrics-scenarios.mjs": 0.1,
