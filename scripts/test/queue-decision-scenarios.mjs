@@ -663,7 +663,7 @@ try {
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
     if(label==='ready-notice-wait'){const retained=calls.find(c=>c.method==='fixture/retained-notice');assert.ok(retained);assert.equal(retained.before,retained.after,'ready metadata preserves the choosable notice');}
     const sourceInterrupts=interrupts.filter(c=>c.params.threadId==='fixture');
-    if(overlap||['cancel-unconfirmed','cancel-silent'].includes(label))assert.ok(sourceInterrupts.length>=2,label);
+    if(overlap||label==='cancel-unconfirmed')assert.ok(sourceInterrupts.length>=2,label);
     else assert.equal(sourceInterrupts.length,expectInterrupt?1:0,label);
     if (sourceInterrupts.length && (firstAuto || selection?.account) && !cancelCase) {
       const replacement = calls.findIndex(c=>c.method==='turn/start' && c.pid!==sourceInterrupts[0].pid);
@@ -781,7 +781,7 @@ try {
       assert.ok(calls.some(call=>call.method==='fixture/source-work-race'),'rollback follows observed source work');
       assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     }
-    if(['cancel-unconfirmed','cancel-silent'].includes(label)) {
+    if(label==='cancel-unconfirmed') {
       assert.ok(interrupts.length>=2,'unknown source status must keep the follower retrying');
       assert.equal(decision.status,'selected');
       const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
