@@ -32,6 +32,7 @@ module.exports = ({ port, bundle, s }) => {
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/status') {
+      if (state.wdaXCTestUnavailable && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
     } else if (route === '/session' && request.method === 'POST') {

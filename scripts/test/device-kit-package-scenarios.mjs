@@ -33,9 +33,10 @@ withDeviceFixture(({ app, bundle, label, project, env, dir, update, read, pass, 
   update({ coreMissing: true });
   register(core, 'other');
   blocked('WRONG_OWNER', 'install', core, ...install);
-  register(core, project, '0.0/0', 'previous-task', { name: 'Old name' });
+  register(core, project, '0.0/0', 'previous-task', { name: 'Old name', urlSchemes: ['stale-fixture'] });
   assert.deepEqual(pass('install', core, '--bundle', bundle, '--artifact', packageDir).replacedStaleRow, { name: 'Old name', version: '0.0/0', project });
   assert.equal(row(core).name, label);
+  assert.deepEqual(row(core).urlSchemes, ['stale-fixture']);
   register(core, project, '2.0/2', 'previous-task', { name: 'Older display name' });
   update({ coreName: 'Older display name', iosTeam: 'BBBBBBBBBB', iosPrefix: 'BBBBBBBBBB' });
   blocked('ARTIFACT_MISMATCH', 'install', core, ...install, '--fresh-container', '--sha256', '0'.repeat(64));
@@ -76,15 +77,30 @@ withDeviceFixture(({ res, dir, env, by, project, task, bundle, label, packageDir
   const id = 'iphone11';
   lease(id); update({ coreMissing: true });
   const claim = spawnSync(res, ['device-app', 'claim', '--device', id, '--bundle', bundle, '--name', 'Reserved New Build',
-    '--version', '0.0/0', '--by', by, '--project', project, '--task', task], { cwd: dir, env, encoding: 'utf8' });
+    '--version', '0.0/0', '--by', by, '--project', project, '--task', task, '--url-scheme', 'fresh-fixture'], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(claim.status, 0, claim.stderr);
   const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
   assert.equal(row().name, 'Reserved New Build');
   const install = pass('install', id, '--bundle', bundle, '--artifact', packageDir);
   assert.deepEqual(install.replacedStaleRow, { project, name: 'Reserved New Build', version: '0.0/0' });
   assert.deepEqual([row().project, row().task, row().name, row().version], [project, task, label, '2.0/2']);
+  assert.deepEqual(row().urlSchemes, ['fresh-fixture']);
   assert.ok(!calls().some(({ args }) => args.includes('uninstall')));
 }, { bundle: 'com.example.new', label: 'New Build' });
+// A claim records ownership; it does not remove profile bundle-pattern protection.
+withDeviceFixture(({ res, dir, env, by, project, task, bundle, app, packageDir, lease, update, pass, blocked, calls }) => {
+  const id = 'iphone8';
+  lease(id);
+  update({ legacyVersion: '1.0/1', legacyUnlocked: true });
+  const claim = spawnSync(res, ['device-app', 'claim', '--device', id, ...app,
+    '--version', '1.0/1', '--by', by, '--project', project, '--task', task], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(claim.status, 0, claim.stderr);
+  blocked('PROTECTED_APP', 'uninstall', id, ...app);
+  blocked('PROTECTED_APP', 'install', id, ...app, '--artifact', packageDir);
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', id, ...app, '--artifact', packageDir, '--fresh-container');
+  assert.equal(pass('launch', id, ...app).bundle, bundle);
+  assert.ok(!calls().some(({ args }) => args.includes('uninstall') || args.includes('install')));
+}, { bundle: 'com.example.old.perf' });
 // T328: the bundle is a Lynx-owned test build on iOS, not a protected account identity.
 const staff = 'com.zhiliaoapp.musically.ep';
 withDeviceFixture(({ app, packageDir, label, project, register, lease, update, read, pass, command, registryPath }) => {

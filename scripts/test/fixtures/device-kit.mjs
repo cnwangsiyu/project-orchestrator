@@ -294,8 +294,12 @@ else if (tool === 'xcrun') {
     s.rebootDetach = 'FAKEIOS8'; save();
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
+    if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
     s.wdaRunnerPid = 201; save();
-    const stop = () => { fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 })); process.exit(0); };
+    const stop = () => {
+      if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 }));
+      process.exit(0);
+    };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);
   } else if (args[1] === 'list') {
     if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');

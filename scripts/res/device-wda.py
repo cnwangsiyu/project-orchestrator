@@ -598,6 +598,11 @@ if __name__ == '__main__':
         if sys.argv[-1] == 'session':
             manage_session(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
             sys.exit(0)
+        if sys.argv[-1] == 'runner-status':
+            target, runner, width, height = sys.argv[1:5]
+            with usb_wda(BoundWda, target, '', int(width), int(height), bootstrap=True) as client:
+                client.verify_runner(runner)
+            sys.exit(0)
         args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
         if sys.argv[6:] == ['tap']:
             print(json.dumps(run_tap(*args)))

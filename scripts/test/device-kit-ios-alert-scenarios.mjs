@@ -77,6 +77,19 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
     update({ wdaSystemAlerts: [scene] });
     blocked('ALERT_PRESENT', 'alert', id, ...base, '--button', 'Allow');
   }
+  for (const [kind, scene] of [
+    ['profile-install', { ...zh('Safari'), message: '此网站正尝试下载一个配置描述文件' }],
+    ['profile-install', { ...en('Safari'), message: 'This website is trying to download a configuration profile' }],
+    ['apple-id', zh('登录 Apple 账户', '继续', '取消')],
+  ]) {
+    update({ wdaSystemAlerts: [scene] });
+    for (const args of [['alert', id, ...base, '--button', scene.buttons[0]], ['launch', id, ...base]]) {
+      const prompt = evidence('ALERT_PRESENT', ...args);
+      assert.equal(prompt.alertKind, kind);
+      assert.equal(prompt.alertText, '[MASKED]');
+      assert.deepEqual(prompt.buttons, scene.buttons);
+    }
+  }
   assert.equal(clicks().length, 0);
   update({ wdaSystemAlerts: [en('Choose a layout', 'Large', 'Compact')] });
   const unknown = evidence('ALERT_PRESENT', 'launch', id, ...base, '--arg', 'fixture');

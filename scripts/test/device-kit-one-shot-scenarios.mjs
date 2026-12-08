@@ -6,7 +6,7 @@ import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const removals = [];
 withDeviceFixture(({ bundle, label, project, task, dir, update, calls, lease, pass, blocked,
-  register, registryPath, packageDir, apk, read, appPin, plist }) => {
+  register, registryPath, packageDir, apk, read, appPin, plist, commandWithEnv, expectBlocked, env }) => {
   const id = 'iphone11', input = ['--bundle', bundle, '--artifact', packageDir];
   const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
   const holds = device => fs.existsSync(path.join(dir, 'locks', device + '.d'));
@@ -15,6 +15,22 @@ withDeviceFixture(({ bundle, label, project, task, dir, update, calls, lease, pa
   assert.equal(JSON.parse(blocked('PREFLIGHT_FAILED', 'run-test', id, ...input).stdout).details.step, 'take');
   assert.ok(holds(id), 'do not return a pre-existing lease, even if its holder name matches');
   fs.rmSync(path.join(dir, 'locks', id + '.d'), { recursive: true });
+  // Simulate losing the take response after the real command published its lease.
+  const timeoutTake = path.join(dir, 'take-timeout.cjs');
+  fs.writeFileSync(timeoutTake, `const child = require('node:child_process');
+const spawnSync = child.spawnSync;
+child.spawnSync = (exe, args, opts) => {
+  const result = spawnSync(exe, args, opts);
+  return exe.endsWith('/res/res') && args?.[0] === 'take' && result.status === 0
+    ? { ...result, status: null, stderr: '', error: { code: 'ETIMEDOUT' } } : result;
+};
+require('node:module').syncBuiltinESMExports();`);
+  const timedOut = expectBlocked('PREFLIGHT_FAILED', commandWithEnv({ ...env, NODE_OPTIONS: `--require ${JSON.stringify(timeoutTake)}` },
+    'run-test', id, ...input));
+  const timedOutDetails = JSON.parse(timedOut.stdout).details;
+  assert.equal(timedOutDetails.step, 'take');
+  assert.equal(timedOutDetails.leaseReturned, true);
+  assert.equal(holds(id), false);
   const before = calls().length;
   let failure = JSON.parse(blocked('ARTIFACT_MISMATCH', 'run-test', id, ...input, '--sha256', '0'.repeat(64)).stdout);
   assert.equal(failure.details.step, 'artifact'); assert.equal(failure.details.leaseReturned, true);
@@ -77,4 +93,47 @@ withDeviceFixture(({ bundle, label, project, task, dir, update, calls, lease, pa
   assert.ok(calls().some(({ tool, args }) => tool === 'iproxy' && args.includes('FAKEIOS8') && args.at(-1).endsWith(':8100')));
   assert.equal(read().wdaRunnerPid, 0);
 }, { removals });
+withDeviceFixture(({ bundle, dir, update, calls, lease, pass, read, register, registryPath, packageDir }) => {
+  const id = 'iphone11', runner = 'org.example.active.wda', other = 'org.example.other.wda';
+  const input = ['--bundle', bundle, '--artifact', packageDir];
+  const wdaCalls = () => calls().filter(row => row.tool === 'wda');
+  const starts = () => calls().filter(row => row.tool === 'pymobiledevice3' && row.args.includes('xcuitest')).length;
+  register(id);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  const runners = registry.devices[id];
+  runners[runner] = { project: 'driver-owner', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ awake: true, locked: false, wdaTap: true, wdaBundle: runner, wdaRunnerPid: 0, wdaXCTestUnavailable: true });
+  const fallback = pass('run-test', id, ...input);
+  assert.equal(fallback.leaseReturned, true);
+  assert.deepEqual(fallback.completed.slice(1).map(step => step.result.alertsUnavailable), ['WDA_UNAVAILABLE', 'WDA_UNAVAILABLE']);
+
+  update({ wdaRunnerPid: 0, wdaCreated: false, wdaXCTestUnavailable: false });
+  const before = starts();
+  const normal = pass('run-test', id, ...input, '--tap', 'id:fixture.record', '--screenshot', path.join(dir, 'wda.png'));
+  assert.equal(normal.leaseReturned, true);
+  assert.deepEqual(normal.completed.slice(1, 3).map(step => step.result.foreground), [true, true]);
+  assert.equal(normal.completed[3].result.tapped, true);
+  assert.equal(starts(), before + 1, 'verify, launch and tap use a single cold start');
+  assert.equal(read().wdaRunnerPid, 0);
+
+  lease(id);
+  update({ wdaRunnerPid: 0, wdaCreated: false, wdaCleanupUnverified: true });
+  const tapped = pass('tap', id, '--bundle', bundle, '--element-id', 'fixture.record');
+  assert.equal(tapped.tapped, true);
+  assert.equal(tapped.runnerCleanupWarning, 'WDA_UNAVAILABLE');
+  update({ wdaCleanupUnverified: false });
+
+  // Put the non-answering registration first; only the matching live identity is eligible.
+  const current = JSON.parse(fs.readFileSync(registryPath));
+  current.devices[id] = { [other]: { ...runners[runner], name: 'Other WDA' }, ...current.devices[id] };
+  fs.writeFileSync(registryPath, JSON.stringify(current));
+  const statusBefore = wdaCalls().filter(row => row.args[1] === '/status').length;
+  assert.equal(pass('launch', id, '--bundle', bundle).foreground, true);
+  assert.ok(wdaCalls().filter(row => row.args[1] === '/status').length >= statusBefore + 2);
+  update({ wdaStatusBuild: { productBundleIdentifier: 'org.example.unregistered.wda' } });
+  assert.equal(pass('launch', id, '--bundle', bundle).alertsUnavailable, 'WDA_UNAVAILABLE');
+  update({ wdaStatusBuild: undefined, wdaDefaultAlert: 'accept' });
+  assert.equal(pass('verify-developer', id, '--bundle', bundle, '--wda-session', 'FWDA').alertsUnavailable, 'IOS_TAP_UNAVAILABLE');
+});
 console.log('device-kit one-shot scenarios passed');

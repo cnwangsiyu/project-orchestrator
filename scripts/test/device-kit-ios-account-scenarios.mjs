@@ -70,8 +70,12 @@ withDeviceFixture(({
   pass('terminate', 'iphone11', ...approved);
   const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
     .filter(line => line.includes('\tdevice-action\t'));
-  assert.deepEqual(journal.map(line => line.match(/action=([\w-]+)/)[1]), ['launch', 'open-url', 'screenshot', 'logs', 'terminate']);
-  assert.ok(journal.every(line => line.includes('approved-card=C-fixture-approved')));
+  const actions = entries => entries.map(line => line.match(/action=([\w-]+)/)[1]);
+  const leased = journal.filter(line => line.includes('lease-owned'));
+  assert.deepEqual(actions(leased), ['wake', 'wake', 'launch', 'open-url', 'screenshot']);
+  assert.ok(leased.every(line => line.includes(`bundle=${accountBundle}`)));
+  const approvedJournal = journal.filter(line => line.includes('approved-card=C-fixture-approved'));
+  assert.deepEqual(actions(approvedJournal), ['launch', 'open-url', 'screenshot', 'logs', 'terminate']);
 
   const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
   fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);

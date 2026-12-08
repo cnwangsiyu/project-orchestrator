@@ -775,10 +775,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     fs.appendFileSync(path.join(root, 'log.tsv'), [at, 'device-action', id, context.by, detail].join('\t') + '\n', { mode: 0o600 });
   }
 
+  const matchesProtectedBundle = bundle => profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
+
   function protectedIdentity(bundle, name, project = context.project) {
-    return !!(profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
+    return !!(profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle) || matchesProtectedBundle(bundle)
       || profile.accountBundleNames?.includes(bundle)
-        && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && project === 'video-agent' && name === 'VideoAgent'));
+        && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent'));
   }
 
   async function owned(opts, action, replacement, onApproval, stale) {
@@ -786,9 +788,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const accountHost = profile.accountBundleNames?.includes(bundle)
       && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(context.project, 'video-agent') && name === 'VideoAgent');
-    const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle);
-    const protectedApp = accountHost || separatelyProtected;
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
+    const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
+      || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
+    const protectedApp = accountHost || separatelyProtected;
     const leaseUi = interactive && accountHost && !opts['approved-card'];
     const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi);
     if (accountHost && interactive && (opts.activity || opts.arg || opts.env)) fail('PROTECTED_APP', 'account apps do not accept custom launch options');
@@ -920,7 +923,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
     if (cardId && (approvedUiActions.has(action) || ['alert', 'screenrecord'].includes(action))) onApproval?.(approval.decision);
-    else if (cardId && !packageOperation) logAccountAction(action, bundle, cardId);
+    else if (cardId && !packageOperation || leaseUi && ['wake', 'launch', 'open-url', 'screenshot'].includes(action)) {
+      logAccountAction(action, bundle, cardId);
+    }
     return ownedOpenUrl ? { ...app, urlClaim: row } : app;
   }
 
@@ -931,23 +936,32 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  let closeRunner;
+  let closeRunner, runnerBackend;
   const registeredRunners = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
 
-  async function iosWda(opts, targetBundle) {
+  async function iosWda(opts, targetBundle, registered) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
-    const rows = registeredRunners().filter(row => (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
+    if (runnerBackend) return runnerBackend;
+    const rows = (registered ?? registeredRunners()).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
       && (!opts['wda-name'] || row.name === opts['wda-name']));
-    if (rows.length !== 1 || rows[0].bundle === targetBundle) fail('OWNER_UNVERIFIED', 'expected one registered WDA runner distinct from the target');
-    const runner = rows[0];
+    if (!rows.length) fail('OWNER_UNVERIFIED', 'expected a registered WDA runner distinct from the target');
+    const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    let runner = rows.length === 1 ? rows[0] : undefined;
+    if (!runner) {
+      for (const row of rows) {
+        const status = await invoke('python3', ['-B', '-c', source, lease.target, row.bundle,
+          ...profile.wda.viewport.map(String), 'runner-status'], { timeout: 10_000 });
+        if (status.code === 0 && !status.timedOut) { runner = row; break; }
+      }
+      if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
+    }
     const wda = await device.installed(runner.bundle, { fresh: true });
     if (!wda || wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
     const cold = !(await device.pids(wda.bundle, wda)).length;
     let session = opts['wda-session'];
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
-    const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     if (!session || cold) {
       const ready = Promise.withResolvers();
@@ -971,7 +985,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!namePattern.test(response)) fail('WDA_UNAVAILABLE', 'could not start the registered XCTest runner or bind its session');
       session = response;
     }
-    return async (mode, request) => {
+    runnerBackend = async (mode, request) => {
       const result = await invoke('python3', ['-B', '-c', alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
       { timeout: 55_000, operation: mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
@@ -984,6 +998,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason);
       return view;
     };
+    return runnerBackend;
   }
 
   function iosAlerts(opts, app, pid, wda, verifyForeground = false) {
@@ -1505,18 +1520,29 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = await owned(opts, action);
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
-    const available = profile.wda && (wdaOptions.some(name => opts[name]) || registeredRunners().length);
-    if (!opts['no-auto-alerts'] && (available || opts['auto-alerts'])) {
-      const wda = await iosWda(opts, app.bundle);
-      const preflight = await wda('tap', { bundle: app.bundle, checkBinding: true });
-      if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings');
-      const launched = await launch(opts, app);
-      if (launched.pids.length !== 1) fail('FOREGROUND_MISMATCH', 'expected one owned app PID');
-      const alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
-      await alerts.drain();
-      return { ...launched, foreground: true, alerts: alerts.handled };
+    if (opts['no-auto-alerts']) return launch(opts, app);
+    let wda;
+    let alertsUnavailable = 'no registered WDA runner';
+    try {
+      const runners = profile.wda ? registeredRunners() : [];
+      if (runnerBackend || profile.wda && (runners.length || wdaOptions.some(name => opts[name])) || opts['auto-alerts']) {
+        const backend = await iosWda(opts, app.bundle, runners);
+        const preflight = await backend('tap', { bundle: app.bundle, checkBinding: true });
+        if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings');
+        wda = backend;
+      }
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      alertsUnavailable = error.kind ?? UNKNOWN;
+      runnerBackend = undefined;
     }
-    return { ...await launch(opts, app), ...(!opts['no-auto-alerts'] && { alertsUnavailable: 'no registered WDA runner' }) };
+    checkLease();
+    const launched = await launch(opts, app);
+    if (!wda) return { ...launched, alertsUnavailable };
+    if (launched.pids.length !== 1) fail('FOREGROUND_MISMATCH', 'expected one owned app PID');
+    const alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
+    await alerts.drain();
+    return { ...launched, foreground: true, alerts: alerts.handled };
   }
 
   async function wake(opts, unlock, guardedApp) {
@@ -1783,8 +1809,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const record = async (action, params) => {
       step = action;
       checkLease();
-      // Use the same action wrapper as standalone commands, including runner cleanup.
-      const result = await guarded[action](params);
+      // Keep one bound XCTest runner for the iOS sequence; the outer action closes it.
+      const result = await guarded[action](params, !reclaim && device.ios);
       completed.push({ action, result });
       return result;
     };
@@ -1869,9 +1895,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!row || !textLine(name) || row.name !== name) fail('OWNER_UNVERIFIED', 'uninstall requires the exact registered app');
       if (row.replacement || row.reclaim) fail('TRANSFER_REQUIRED', 'settle the registered replacement or use the owner reclaim path before uninstall');
       const account = profile.accountBundleNames?.includes(bundle) && protectedIdentity(bundle, name, row.project);
-      if (!account && protectedIdentity(bundle, name, row.project)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
+      if (!account && profile.protectedApps.includes(bundle)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
+      const protectedWipe = account || matchesProtectedBundle(bundle);
       const card = opts['approved-card'];
-      if (account || row.project !== context.project || card) {
+      if (protectedWipe || row.project !== context.project || card) {
         if (!namePattern.test(card ?? '')) fail('PROTECTED_APP', 'an answered deviceUninstall card is required');
         const approval = await readCardApproval(path.join(root, 'board'), { cardId: card, project: context.project, device: id, bundle });
         const error = approval.error || approval.refusal({ uninstall: true });
@@ -1883,7 +1910,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle, '--project', row.project,
         '--expect-name', row.name, '--actual-name', app.name === alias ? row.name : app.name, '--actual-version', app.version],
       { env: { ...process.env, DEVICE_APP_RES: res } });
-      if (account) {
+      if (protectedWipe) {
         const file = opts['backup-artifact'];
         if (!file || !path.isAbsolute(file) || path.extname(file) !== (device.ios ? '.ipa' : '.apk')) {
           fail('BACKUP_REQUIRED', 'account wipe requires the prior APK/IPA only, never app data');
@@ -2659,8 +2686,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         checkLease();
         if (stale) {
           const { bundle, ...expected } = stale;
-          await updateDeviceApp(bundle, expected, (row, rows) => { rows[bundle] = { project: context.project, task: context.task,
-            name: actual.name, version: actual.version, at: Math.floor(Date.now() / 1000) }; });
+          await updateDeviceApp(bundle, expected, row => {
+            delete row.installProof;
+            Object.assign(row, { task: context.task, name: actual.name, version: actual.version, at: Math.floor(Date.now() / 1000) });
+          });
           logDeviceAppVersion(root, id, bundle, context.project, actual.version);
         } else runLocal(res, claim);
         const registered = registryRow(actual.bundle);
@@ -2785,31 +2814,35 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { value: UNKNOWN, status: 'REMOTE_VOLUME_READ_UNSUPPORTED', source: profile.volume };
     },
   };
-  const guarded = Object.fromEntries(Object.entries(actions).map(([action, run]) => [action, async opts => {
+  const guarded = Object.fromEntries(Object.entries(actions).map(([action, run]) => [action, async (opts, deferRunnerCleanup = false) => {
     executedAt = firstDispatch = undefined;
-    let failed;
+    let failed, result;
     try {
       if (!['uninstall', 'install', 'reclaim-run', 'run-test'].includes(action) && !opts.name && bundlePattern.test(opts.bundle ?? '')) {
         const registered = registryRow(opts.bundle)?.name;
         opts.name = profile.appRegistryNameAliases?.[opts.bundle]?.[registered] ?? registered;
       }
-      const result = await run(opts);
-      return { ...timestamp(), ...result };
+      const output = await run(opts);
+      result = { ...timestamp(), ...output };
     } catch (error) {
       failed = error;
       if (executedAt) error.details = { ...error.details, ...timestamp() };
       throw error;
     } finally {
-      const close = closeRunner;
-      closeRunner = undefined;
-      if (close) {
-        try { await close(); }
-        catch (error) {
-          if (!failed) throw error;
-          failed.details = { ...failed.details, runnerCleanup: error.kind ?? UNKNOWN };
+      if (!deferRunnerCleanup || !runnerBackend) {
+        const close = closeRunner;
+        closeRunner = runnerBackend = undefined;
+        if (close) {
+          try { await close(); }
+          catch (error) {
+            if (failed) failed.details = { ...failed.details, runnerCleanup: error.kind ?? UNKNOWN };
+            else if (['launch', 'verify-developer', 'tap', 'run-test'].includes(action)) result.runnerCleanupWarning = error.kind ?? UNKNOWN;
+            else throw error;
+          }
         }
       }
     }
+    return result;
   }]));
   return guarded;
 }
@@ -2912,15 +2945,23 @@ async function main() {
   } catch (error) { issue = error; }
   finally {
     try {
-      if (taken) {
-        const current = fs.lstatSync(path.join(root, 'locks', id + '.d'), { bigint: true, throwIfNoEntry: false });
-        if (takenInstance && (!current || radioLeaseInstance(current) !== takenInstance)) fail('LEASE_CHANGED', 'one-shot lease was replaced before return');
+      const holdPath = path.join(root, 'locks', id + '.d');
+      const stat = () => fs.lstatSync(holdPath, { bigint: true, throwIfNoEntry: false });
+      const current = stat();
+      if (takenInstance && (!current || radioLeaseInstance(current) !== takenInstance)) fail('LEASE_CHANGED', 'one-shot lease was replaced before return');
+      // Take can time out after publishing the hold; never return a different PID's lease.
+      if (taken || current && JSON.parse(runLocal(res, ['holder', id, '--by', by])).mine === 'yes') {
         const hold = JSON.parse(runLocal(res, ['device-lease', id, by]));
-        if (Number(hold.pid) !== process.pid || !projectView().same(hold.project, context.project) || hold.task !== task) fail('LEASE_CHANGED', 'one-shot no longer owns this lease');
-        runLocal(res, ['return', id, '--by', by]);
-        const remaining = fs.lstatSync(path.join(root, 'locks', id + '.d'), { bigint: true, throwIfNoEntry: false });
-        returned = !remaining || radioLeaseInstance(remaining) !== takenInstance;
-        if (!returned) fail('RETURN_UNVERIFIED', 'lease return readback unavailable');
+        if (Number(hold.pid) === process.pid && projectView().same(hold.project, context.project) && hold.task === task) {
+          taken = true;
+          takenInstance ??= current && radioLeaseInstance(current);
+          const beforeReturn = stat();
+          if (!beforeReturn || radioLeaseInstance(beforeReturn) !== takenInstance) fail('LEASE_CHANGED', 'one-shot lease was replaced before return');
+          runLocal(res, ['return', id, '--by', by]);
+          const remaining = stat();
+          returned = !remaining || radioLeaseInstance(remaining) !== takenInstance;
+          if (!returned) fail('RETURN_UNVERIFIED', 'lease return readback unavailable');
+        } else if (taken) fail('LEASE_CHANGED', 'one-shot no longer owns this lease');
       }
     } catch (error) {
       if (!issue) { issue = error; step = 'return'; }

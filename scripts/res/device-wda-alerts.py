@@ -28,11 +28,11 @@ titles = {
 never = (
     ('trust-computer', r'trust this computer|信任此电脑'),
     ('passcode', r'passcode|password|密码|口令'),
-    ('apple-id', r'apple (?:id|account)|苹果账户'),
+    ('apple-id', r'apple\s*(?:id|account|账户)|苹果账户'),
     ('payment', r'payment|purchase|apple pay|付款|购买|支付'),
     ('software-update', r'software update|软件更新'),
     ('erase-reset', r'\berase\b|\breset\b|抹掉|还原|恢复出厂'),
-    ('profile-install', r'install.{0,40}profile|安装.{0,12}描述文件'),
+    ('profile-install', r'configuration profile|install.{0,40}profile|描述文件'),
 )
 
 # Most permissive first, independent of button order or locale.
