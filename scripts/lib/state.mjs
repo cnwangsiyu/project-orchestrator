@@ -601,7 +601,8 @@ export const readState = ({ fresh = false, profiles, registryError = null, readC
     || at - seenAt(data, reading(data, p)) >= TTL_MS || failure(data, p)));
   const failed = data && (data.errors?.claude || data.errors?.codex);
   const hubRecovered = data && (data.codexAccounts ?? []).some(account => {
-    if (account.live || recentFailure(account)) return false;
+    // An answering hub cannot resolve a login probe failure, even when its retry is due.
+    if (account.live || failure(data, account)) return false;
     if (recoveredHub?.(account, data.checkedAt)) return true;
     try { const supervisor = readHubState(os.homedir(), account.name);
       return supervisor?.mode === 'HEALTHY' && supervisor.t > data.checkedAt; } catch { return false; }

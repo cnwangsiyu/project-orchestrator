@@ -227,7 +227,7 @@ exit 127
   const retry = () => spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { readState } from ${JSON.stringify(new URL('../lib/state.mjs', import.meta.url).href)};
     for (let i = 0; i < 3; i++) {
-      const data = readState({ recoveredHub: account => i > 0 && account.name === 'ttadk' });
+      const data = readState({ recoveredHub: account => account.name === 'ttadk' });
       const lane = data.codexAccounts.find(a => a.name === 'ttadk');
       console.log(JSON.stringify([data.checkedAt, lane.companyLoginProblem ?? null, lane.companyLogin?.state ?? null]));
     }
