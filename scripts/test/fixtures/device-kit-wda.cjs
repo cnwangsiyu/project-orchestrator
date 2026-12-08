@@ -32,10 +32,11 @@ module.exports = ({ port, bundle, s }) => {
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/status') {
-      if (state.wdaXCTestUnavailable && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
+      if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
     } else if (route === '/session' && request.method === 'POST') {
+      if (state.wdaSessionRejected) return response.writeHead(500).end(JSON.stringify({ value: { error: 'session not created' } }));
       update({ wdaCreated: true, wdaStaleSession: false });
       value = { sessionId };
     } else if (route === '/wda/tap/0' || route === '/element/field/value') {
@@ -47,12 +48,14 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: s.wdaHeight ?? 896 };
     else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
-    } else if (route === '/appium/settings') value = {
-      defaultActiveApplication: s.wdaDefault ?? bundle,
-      autoClickAlertSelector: s.wdaAutoSelector ?? '',
-      defaultAlertAction: s.wdaDefaultAlert ?? '',
-    };
-    else if (route === '/wda/apps/list') {
+    } else if (route === '/appium/settings') {
+      if (request.method === 'POST') update({ wdaConfigured: true });
+      value = {
+        defaultActiveApplication: s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle),
+        autoClickAlertSelector: s.wdaAutoSelector ?? '',
+        defaultAlertAction: s.wdaDefaultAlert ?? '',
+      };
+    } else if (route === '/wda/apps/list') {
       guard++;
       const foreground = s.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
       value = [{ bundleId: foreground, pid: s.wdaForegroundPid ?? s.iosPID }];

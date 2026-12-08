@@ -23,6 +23,11 @@ class RunnerMismatch(WdaUnavailable):
     pass
 
 
+class SessionFailure(WdaUnavailable):
+    def __init__(self, status, stage, reason, **details):
+        self.result = dict(status=status, stage=stage, reason=reason, **details)
+
+
 class InvalidSession(ReadbackError):
     pass
 
@@ -533,27 +538,42 @@ def manage_session(tool, target, override, config, width, height):
     import os
     import signal
     runner = config['runner']
-    with usb_wda(BoundWda, target, '', width, height, bootstrap=True) as client:
+    import tempfile
+    with tempfile.TemporaryFile() as errors, usb_wda(BoundWda, target, '', width, height, bootstrap=True) as client:
         process = None
         try:
             if config['cold']:
-                transport = ['--udid', target, '--no-mobdev2'] if config['legacy'] else ['--tunnel', target]
+                transport = ['--udid', target, '--no-mobdev2']
+                if not config['legacy']:
+                    transport += ['--userspace']
                 env = {k: v for k, v in os.environ.items() if not k.startswith('PYMOBILEDEVICE3_') and k != 'USBMUXD_SOCKET_ADDRESS'}
                 process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
                                             '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
-                                            runner], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                                            runner], stdout=subprocess.DEVNULL, stderr=errors, env=env)
             deadline = time.monotonic() + 25
             while True:
                 if process and process.poll() is not None:
-                    raise WdaUnavailable('XCTest exited before WDA was ready')
+                    errors.seek(0)
+                    diagnostic = errors.read(65536).decode('utf-8', errors='replace')
+                    reason = 'XCTest exited before WDA was ready'
+                    if 'No such option' in diagnostic or 'Usage:' in diagnostic:
+                        reason = 'XCTest command rejected its arguments'
+                    elif 'Tunnel' in diagnostic or 'tunnel' in diagnostic:
+                        reason = 'XCTest device tunnel unavailable'
+                    elif 'trust' in diagnostic.lower() or 'provision' in diagnostic.lower():
+                        reason = 'XCTest developer trust or provisioning unavailable'
+                    safe = '\n'.join('[sensitive XCTest diagnostic omitted]' if re.search(
+                        r'password|passwd|secret|token|api_?key|access_?key|credential|auth|key|账号密码|密码|口令|密钥|令牌', line, re.I)
+                        else line for line in diagnostic.splitlines())[-2048:]
+                    raise SessionFailure('WDA_START_FAILED', 'xctest', reason, exitCode=process.returncode, diagnostic=safe)
                 try:
                     status = client.verify_runner(runner)
                     break
                 except RunnerMismatch:
-                    raise
+                    raise SessionFailure('RUNNER_IDENTITY_MISMATCH', 'runner-status', 'WDA status does not match the registered runner bundle') from None
                 except (WdaUnavailable, OSError, http.client.HTTPException):
                     if not process or time.monotonic() >= deadline:
-                        raise
+                        raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready') from None
                     time.sleep(0.25)
             def checked(session):
                 if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
@@ -569,18 +589,21 @@ def manage_session(tool, target, override, config, width, height):
                 client.request('/session/' + checked(session) + '/appium/settings', {'settings': {
                     'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}})
 
-            session = override or status.get('sessionId')
-            if override:
-                checked(session)
-            elif not session:
-                session = create()
-                configure(session)
-            else:
-                try:
-                    configure(session)
-                except InvalidSession:
+            try:
+                session = override or status.get('sessionId')
+                if override:
+                    checked(session)
+                elif not session:
                     session = create()
                     configure(session)
+                else:
+                    try:
+                        configure(session)
+                    except InvalidSession:
+                        session = create()
+                        configure(session)
+            except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session') from None
             print(session, flush=True)
             sys.stdin.read(1)
         finally:
@@ -610,5 +633,8 @@ if __name__ == '__main__':
             print(json.dumps(run_alert(*args)))
         else:
             run(*args)
+    except SessionFailure as error:
+        print(json.dumps(error.result), flush=True)
+        sys.exit(1)
     except (ReadbackError, OSError, ValueError, KeyError):
         sys.exit('bound WDA readback unavailable')

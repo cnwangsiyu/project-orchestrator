@@ -104,10 +104,11 @@ withDeviceFixture(({ bundle, dir, update, calls, lease, pass, read, register, re
   const runners = registry.devices[id];
   runners[runner] = { project: 'driver-owner', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
-  update({ awake: true, locked: false, wdaTap: true, wdaBundle: runner, wdaRunnerPid: 0, wdaXCTestUnavailable: true });
+  update({ awake: true, locked: false, wdaTap: true, wdaBundle: runner, wdaRunnerPid: 0,
+    wdaRequireUserspace: true, wdaXCTestUnavailable: true });
   const fallback = pass('run-test', id, ...input);
   assert.equal(fallback.leaseReturned, true);
-  assert.deepEqual(fallback.completed.slice(1).map(step => step.result.alertsUnavailable), ['WDA_UNAVAILABLE', 'WDA_UNAVAILABLE']);
+  assert.deepEqual(fallback.completed.slice(1).map(step => step.result.alertsUnavailable), ['WDA_START_FAILED', 'WDA_START_FAILED']);
 
   update({ wdaRunnerPid: 0, wdaCreated: false, wdaXCTestUnavailable: false });
   const before = starts();
