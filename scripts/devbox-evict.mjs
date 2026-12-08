@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { execute, readRegistry } from './devbox-run.mjs';
+import { execute, readRegistry, runnerRes } from './devbox-run.mjs';
 import { treeSettings, treePython } from './lib/devbox-trees.mjs';
 
 const shared = () => process.env.RES_DIR || process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
@@ -22,7 +22,7 @@ export async function evict(target, root, primaryTarget = 73) {
   if (facts?.user !== match[1] || facts.root !== root) throw Error('primary root differs from registered runner facts');
   const rows = [...readRegistry(shared(), 'devbox-cn'), ...readRegistry(shared(), 'devbox-cn-light')].filter(row => row.target === target);
   if (!rows.length) throw Error('host has no open registered slots');
-  const controller = process.env.RES_COMMAND || path.join(shared(), 'res');
+  const controller = runnerRes();
   const state = { children: new Set(), cancel: 0, values: [] };
   const stop = () => { state.cancel = 143; for (const child of state.children) child('SIGTERM'); };
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);

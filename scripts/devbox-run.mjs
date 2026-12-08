@@ -41,7 +41,10 @@ const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cacheDir = () => process.env.DEVBOX_CACHE_DIR || sharedDir();
 const sharedDir = () => process.env.RES_DIR || process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
-const resCommand = () => process.env.RES_COMMAND || (fs.existsSync(path.join(sharedDir(), 'res')) ? path.join(sharedDir(), 'res') : 'res');
+// Code follows the runner, not the mutable public res link. RES_DIR still selects state.
+const bundledRes = fileURLToPath(new URL('./res/res', import.meta.url));
+export const runnerRes = () => !process.env.RES_COMMAND || process.env.RES_COMMAND === path.join(sharedDir(), 'res')
+  ? bundledRes : process.env.RES_COMMAND;
 
 export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
@@ -481,7 +484,7 @@ export function execute(file, args, { input, inputFile, outputFile, outputScope,
 
 function executeRes(args, options) {
   // Local res diagnostics still get value masking, but keep their surrounding text.
-  const operation = () => execute(resCommand(), args, { ...options, strictOutput: false });
+  const operation = () => execute(runnerRes(), args, { ...options, env: { ...process.env, RES_DIR: sharedDir(), ...options?.env }, strictOutput: false });
   return options?.state?.currentAttemptTiming?.measure('res.' + args[0], operation) || operation();
 }
 

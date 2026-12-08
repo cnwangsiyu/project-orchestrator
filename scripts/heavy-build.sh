@@ -13,14 +13,14 @@ set -u
 set -m
 # Stock CocoaPods otherwise searches public GitHub with the failing (possibly internal) dependency text.
 export COCOA_PODS_ENV=development
-res="${RES_COMMAND:-$HOME/.claude/orchestrator/_shared/res}"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+res="${RES_COMMAND:-$script_dir/res/res}"
 by="${HEAVY_BUILD_BY:?set HEAVY_BUILD_BY to a unique session holder name}"
 project="${HEAVY_BUILD_PROJECT:?set HEAVY_BUILD_PROJECT}"
 task="${HEAVY_BUILD_TASK:?set HEAVY_BUILD_TASK}"
 timeout="${HEAVY_BUILD_TIMEOUT:-60}"
 preferred_lane="${HEAVY_BUILD_LANE:-}"
 build_log="${HEAVY_BUILD_LOG:-}"
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 watch_pid=''
 if [ "${1:-}" = --watch-pid ]; then
   [ "$#" -ge 2 ] || { echo 'heavy-build: --watch-pid needs a PID' >&2; exit 2; }

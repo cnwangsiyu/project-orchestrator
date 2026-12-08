@@ -18,6 +18,11 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 RES_PYTHON=python3
+# Keep every late helper/recursive call on the same physical installation.
+export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
+if [ -n "$RES_SELF_COMMAND" ]; then
+  RES_SELF_COMMAND=$(realpath "$RES_SELF_COMMAND")
+fi
 
 # A bounded worker's query scratch is also its working directory on macOS:
 # the system Bash creates here-document files in the working directory.
@@ -26,7 +31,7 @@ if [ -n "${RES_QUERY_SCRATCH:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
     status:*|holder:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
       RES_PYTHON="${RES_QUERY_PYTHON:-python3}"
       if [ "$PWD" != "$RES_QUERY_SCRATCH" ]; then
-        case "$0" in /*) query_res="$0" ;; *) query_res="$PWD/$0" ;; esac
+        query_res="$RES_SELF_COMMAND"
         cd -P -- "$RES_QUERY_SCRATCH"
         exec /bin/bash "$query_res" "$@"
       fi ;;
@@ -51,7 +56,7 @@ fi
 # waits and returns on that same guard instead of treating the row as generic.
 mini2_controller() {
   local resolved
-  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"mini2_control.py"))' "${BASH_SOURCE[0]}")
+  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"mini2_control.py"))' "$RES_SELF_COMMAND")
   [ -f "$resolved" ] || { echo 'res: mini2 controller unavailable' >&2; return 2; }
   "$RES_PYTHON" -B "$resolved" "$@"
 }
@@ -884,7 +889,6 @@ WAITER_STALE_SECONDS="${RES_WAITER_STALE_SECONDS:-300}"  # 45 s expired the FIFO
 
 # Polling guards need neither the admission parser nor its large controller.
 # Exec also removes a shell/process wait from the single-resource path.
-export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
 # A single validated snapshot per process; do not invoke Node inside wait loops.
 export PROJECT_ALIASES=
 if [ -e "$RES_DIR/project-aliases.json" ] || [ -L "$RES_DIR/project-aliases.json" ]; then
@@ -917,7 +921,7 @@ load_device_tools() {
 }
 local_controller() {
   local resolved
-  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"local_control.py"))' "${BASH_SOURCE[0]}")
+  resolved=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"local_control.py"))' "$RES_SELF_COMMAND")
   [ -f "$resolved" ] || return 1
   if [ "${LOCAL_EXEC_CHILD:-0}" = 1 ]; then exec "$RES_PYTHON" -B "$resolved" "$@"; fi
   "$RES_PYTHON" -B "$resolved" "$@"
@@ -3171,7 +3175,7 @@ try:
     def pending_ready(id):
         if not os.path.lexists(pending_file(id)): return True
         if id in pending_checks: return pending_checks[id]
-        runner = os.environ.get('RES_DEVBOX_RUNNER') or os.path.expanduser('~/.agents/skills/project-orchestrator/scripts/devbox-run.mjs')
+        runner = os.environ.get('RES_DEVBOX_RUNNER') or os.path.join(os.path.dirname(os.environ['RES_SELF_COMMAND']), '..', 'devbox-run.mjs')
         try:
             result = subprocess.run(['node', runner, 'check-cleanup-pending', '--slot', id], capture_output=True, text=True, timeout=18)
             ready = result.returncode == 0 and not os.path.lexists(pending_file(id))
@@ -5022,7 +5026,7 @@ cmd_note() {
   local id="${1:-}"; shift || true; need_id "$id"; parse "$@"
   [ -n "$BY" ] && [ -n "$NOTE" ] || die "note needs --by and --note"
   local masker
-  masker=$(python3 -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"note-mask.mjs"))' "${BASH_SOURCE[0]}") || die 'could not locate note masker'
+  masker=$(python3 -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])),"note-mask.mjs"))' "$RES_SELF_COMMAND") || die 'could not locate note masker'
   # Keep the note off the child argv; a sentinel protects trailing newlines.
   NOTE=$(printf '%s' "$NOTE" | node "$masker" 2>/dev/null && printf '.') || die 'could not mask note; nothing written'
   NOTE=${NOTE%.}
