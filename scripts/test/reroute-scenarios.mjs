@@ -667,7 +667,7 @@ try {
     const r = run(label, config, flags); assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.ok(!r.calls.some((c) => c.method === 'turn/interrupt'), label); assert.ok(!r.rows.some((r) => r.kind === 'reroute'), label);
   }
-  const readyWithoutWork=run('ready-without-work-then-requeued',{ready:true,complete:true});
+  const readyWithoutWork=run('ready-without-work-then-requeued',{ready:true,complete:true,completeDelayMs:3500});
   assert.equal(readyWithoutWork.status,0,readyWithoutWork.stderr+readyWithoutWork.stdout);
   assert.equal(readyWithoutWork.calls.filter(c=>c.method==='turn/interrupt').length,1);
   assert.equal(readyWithoutWork.rows.filter(r=>r.kind==='reroute').length,1);
