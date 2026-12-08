@@ -1,5 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { androidRecordingScript } from './device-screenrecord.mjs';
 import { recordingDevicePath } from './device-recording-recovery.mjs';
 import { createHash } from 'node:crypto';
@@ -582,8 +583,8 @@ else:
     raise ValueError('expected an artifact file or directory')
 `;
 
-export async function artifactDigest(file, invoke) {
-  return requireResult(await invoke('python3', ['-B', '-c', artifactHash, file], { timeout: 90_000 }), 'artifact SHA-256');
+export async function artifactDigest(file, invoke, timeout = 90_000) {
+  return requireResult(await invoke('python3', ['-B', '-c', artifactHash, file], { timeout }), 'artifact SHA-256');
 }
 
 // Only host-local scratch is used by native tools. Transfer the exact named
@@ -629,14 +630,92 @@ jdk17() {
   done
   return 1
 }
-mode=\${2:-strict}
-tools=$(sdk_tools) || { [ "$mode" = installed ] && exit 0; exit 1; }
-"$tools/aapt2" dump badging "$1" || [ "$mode" = installed ] || exit 1
-JAVA_HOME=$(jdk17) || { [ "$mode" = installed ] && exit 0; exit 1; }
-export JAVA_HOME
-certs=$("$tools/apksigner" verify --print-certs "$1") || { [ "$mode" = installed ] && exit 0; exit 1; }
-printf '%s\\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print }'
+set -e
+tools=$(sdk_tools)
+if [ "\${2:-}" != signer ]; then
+  "$tools/aapt2" dump badging "$1"
+fi
+if [ "\${2:-}" != badging ]; then
+  JAVA_HOME=$(jdk17)
+  export JAVA_HOME
+  certs=$("$tools/apksigner" verify --print-certs "$1")
+  printf '%s\\n' "$certs" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print }'
+fi
 `;
+
+const sha256Pattern = /^[a-f0-9]{64}$/;
+const maxApkInspectionMs = 600_000;
+const apkUnits = bytes => Math.ceil((bytes ?? 0) / 100_000_000);
+// Leave time for a post-pull retry even at the size ceiling.
+const apkInspectionMs = bytes => Math.min(maxApkInspectionMs - 90_000, 90_000 + apkUnits(bytes) * 30_000);
+const apkHashOutput = (output, file) => {
+  const match = output.toString().trim().match(/^([a-f0-9]{64}) [ *](\/[^\r\n]+)$/i);
+  return match?.[2] === file ? match[1].toLowerCase() : undefined;
+};
+
+async function inspectPulledApk(observed, adb, invoke, findBySha, inspection) {
+  // Android's registered transport runs adb locally. Own the scratch directory
+  // in the controller so a killed pull or SDK tool cannot skip its cleanup trap.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-installed-apk-'));
+  try {
+    const file = path.join(scratch, 'base.apk');
+    const started = performance.now();
+    let timeoutMs, totalDeadline, deadline, retried = false;
+    const setBudget = bytes => {
+      timeoutMs = apkInspectionMs(bytes);
+      const totalTimeoutMs = Math.min(maxApkInspectionMs, 2 * timeoutMs);
+      totalDeadline = started + totalTimeoutMs;
+      deadline = started + timeoutMs;
+      Object.assign(inspection, { source: 'host-pull', apkSizeBytes: bytes, timeoutMs, totalTimeoutMs });
+    };
+    setBudget(inspection.apkSizeBytes);
+    const stages = inspection.stages;
+    const run = async (stage, command) => {
+      for (;;) {
+        const start = performance.now();
+        const budget = Math.floor(deadline - start);
+        const result = budget > 0 ? await command(budget) : { timedOut: true, timeoutReason: 'total' };
+        stages.push({ stage, attempt: retried ? 2 : 1, elapsedMs: Math.round(performance.now() - start),
+          status: result.timedOut ? 'TIMEOUT' : result.code === 0 ? 'PASS' : 'FAILED' });
+        if (!result.timedOut) {
+          if (result.code !== 0 && diagnose(result) === 'COMMAND_FAILED') return '';
+          return requireResult(result, `installed APK ${stage}`);
+        }
+        if (!retried && stage !== 'pull' && totalDeadline - performance.now() > 0) {
+          retried = true;
+          deadline = Math.min(totalDeadline, performance.now() + timeoutMs);
+          continue;
+        }
+        const error = Error(`installed APK inspection timed out during ${stage}`);
+        error.kind = 'TIMEOUT';
+        error.details = { stage, timeoutReason: result.timeoutReason, inspection };
+        throw error;
+      }
+    };
+    let pulled = false;
+    await run('pull', async timeout => {
+      const result = await adb(['pull', observed.base, file], { timeout });
+      pulled = result.code === 0 && !result.timedOut;
+      return result;
+    });
+    if (!pulled) return {};
+    if (inspection.apkSizeBytes === null) setBudget(fs.statSync(file).size);
+    const sha256 = apkHashOutput(await run('hash', timeout => invoke('shasum', ['-a', '256', file], { timeout })), file);
+    if (!sha256 || observed.deviceSha256 && sha256 !== observed.deviceSha256) {
+      throw Error('pulled APK SHA-256 could not be verified against the installed APK');
+    }
+    const known = findBySha(sha256);
+    if (known) return { metadata: known, sha256, signers: known.signers };
+    const sdk = (stage, timeout) => invoke('sh', ['-c', inspectApk, 'inspect-apk', file, stage], { timeout });
+    const badging = await run('badging', timeout => sdk('badging', timeout));
+    const signer = await run('signer', timeout => sdk('signer', timeout));
+    let metadata;
+    try { metadata = androidPackage(badging); } catch { /* Try the package manager's metadata. */ }
+    return { metadata, sha256, signers: apkProvenance(signer).signers };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
 
 function androidPackageDetails(output, bundle) {
   const lines = output.split(/\r?\n/);
@@ -718,52 +797,88 @@ export function platform(profile, target, invoke, cache) {
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
 
-  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false } = {}) {
-    if (fresh) cache?.drop(bundle);
+  async function androidProbe(bundle, timeout) {
+    const query = (args, label) => shell(args, label, { timeout });
+    const list = await query(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
+    const packages = list.split(/\r?\n/).filter(Boolean);
+    if (packages.some(line => !/^package:[\w.]+$/.test(line))) throw Error('unknown Android app inventory shape');
+    if (!packages.includes('package:' + bundle)) return null;
+    const found = await query(['pm', 'path', '--user', '0', bundle], 'Android APK path');
+    const paths = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+[.]apk)$/)?.[1]);
+    const base = paths.filter(file => file?.endsWith('/base.apk'));
+    if (base.length !== 1 || paths.some(file => !file)) throw Error('installed base APK path could not be verified');
+    let details;
+    try {
+      details = androidPackageDetails(await query(['dumpsys', 'package', bundle], 'Android package generation'), bundle);
+    } catch (error) {
+      if (error.kind && error.kind !== 'COMMAND_FAILED') throw error;
+    }
+    const code = details?.match(/^\s*versionCode=(\d+)(?:[ \t]|$)/m)?.[1];
+    const updated = details?.match(/^\s*lastUpdateTime=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)[ \t]*$/m)?.[1];
+    paths.sort();
+    const fingerprint = code && updated && createHash('sha256')
+      .update(JSON.stringify([code, updated, paths])).digest('hex');
+    return { base: base[0], paths, code, fingerprint, split: paths.length > 1 };
+  }
+
+  async function androidUnchanged(bundle, before, timeout) {
+    const after = await androidProbe(bundle, timeout);
+    if (!after || before.fingerprint !== after.fingerprint || before.code !== after.code
+      || JSON.stringify(before.paths) !== JSON.stringify(after.paths)) {
+      throw Error('installed package changed during verification');
+    }
+  }
+
+  async function androidHash(observed, inspection) {
+    const size = await shellResult(['stat', '-c', '%s', observed.base], { timeout: 3000 });
+    const raw = size.stdout.toString().trim();
+    const bytes = Number(raw);
+    const apkSizeBytes = size.code === 0 && !size.timedOut && /^\d+$/.test(raw) && Number.isSafeInteger(bytes) ? bytes : null;
+    const deviceHashTimeoutMs = Math.min(75_000, 30_000 + apkUnits(apkSizeBytes) * 5000);
+    const start = performance.now();
+    const result = await shellResult(['sh', '-c', 'sha256sum "$1" 2>/dev/null || toybox sha256sum "$1"',
+      'res-installed-sha256', observed.base], { timeout: deviceHashTimeoutMs });
+    const digest = result.code === 0 && !result.timedOut && apkHashOutput(result.stdout, observed.base);
+    Object.assign(inspection, { apkSizeBytes, timeoutMs: apkInspectionMs(apkSizeBytes), deviceHashTimeoutMs });
+    inspection.stages.push({ stage: 'device-hash', elapsedMs: Math.round(performance.now() - start),
+      status: result.timedOut ? 'TIMEOUT' : digest ? 'PASS' : 'UNAVAILABLE' });
+    return digest || undefined;
+  }
+
+  async function androidInstalledIdentity(bundle) {
+    // Read-only and bounded: no host pull, SDK tools, or cache writes.
+    const timeout = 6000;
+    const observed = await androidProbe(bundle, timeout);
+    if (!observed) return { present: false };
+    const inspection = { stages: [] };
+    const deviceSha256 = await androidHash(observed, inspection);
+    await androidUnchanged(bundle, observed, timeout);
+    const cached = !deviceSha256 && observed.fingerprint && cache?.get(bundle, observed.fingerprint);
+    const sha256 = deviceSha256 ?? (cached ? cached.sha256 : undefined);
+    return { present: true, split: observed.split, deviceSha256, sha256,
+      source: deviceSha256 ? 'device-sha256' : cached ? 'fingerprint' : 'unverified', inspection };
+  }
+
+  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false,
+    knownApks = [], requireSigners = true, includeInspection = false } = {}) {
+    if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
-      const probe = async () => {
-        const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'Android package inventory');
-        const packages = list.split(/\r?\n/).filter(Boolean);
-        if (packages.some(line => !/^package:[\w.]+$/.test(line))) throw Error('unknown Android app inventory shape');
-        if (!packages.includes('package:' + bundle)) return null;
-        const found = await shell(['pm', 'path', '--user', '0', bundle], 'Android APK path');
-        const paths = found.split(/\r?\n/).map(line => line.match(/^package:(\/[^\r\n]+[.]apk)$/)?.[1]);
-        const base = paths.filter(file => file?.endsWith('/base.apk'));
-        if (base.length !== 1 || paths.some(file => !file)) throw Error('installed base APK path could not be verified');
-        let details;
-        if (cache && !fresh) {
-          try {
-            details = androidPackageDetails(await shell(['dumpsys', 'package', bundle], 'Android package generation'), bundle);
-          } catch (error) {
-            if (error.kind && error.kind !== 'COMMAND_FAILED') throw error;
-          }
-        }
-        const code = details?.match(/^\s*versionCode=(\d+)(?:[ \t]|$)/m)?.[1];
-        const updated = details?.match(/^\s*lastUpdateTime=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)[ \t]*$/m)?.[1];
-        const fingerprint = code && updated && createHash('sha256')
-          .update(JSON.stringify([code, updated, paths.sort()])).digest('hex');
-        return { base: base[0], code, fingerprint, split: paths.length > 1 };
-      };
-      const observed = await probe();
+      const observed = await androidProbe(bundle);
       if (!observed) { cache?.drop(bundle); return null; }
-      const cached = observed.fingerprint && cache?.get(bundle, observed.fingerprint);
-      if (cached) return cached;
-      cache?.drop(bundle);
-      let output = '';
-      let metadata;
-      try {
-        output = await execute('sh', ['-c', `
-set -e
-d=$(mktemp -d)
-trap 'rm -rf "$d"' EXIT
-"$device_tool" -s "$1" pull "$2" "$d/base.apk" >&2
-set -- "$d/base.apk" installed
-shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
-` + inspectApk, 'inspect-installed', target, observed.base], 'installed APK metadata', { timeout: 90_000, retry: true, deviceTool: 'adb' });
-        try { metadata = androidPackage(output); } catch { /* Try the package manager's metadata. */ }
-      } catch (error) {
-        if (error.kind !== 'COMMAND_FAILED') throw error;
-      }
+      const cached = !fresh && observed.fingerprint && cache?.get(bundle, observed.fingerprint);
+      if (cached) return includeInspection ? { ...cached, inspection: { source: 'fingerprint' } } : cached;
+      const inspection = { stages: [] };
+      const findBySha = sha256 => {
+        if (!sha256Pattern.test(sha256 ?? '')) return;
+        return cache?.getBySha(bundle, sha256) ?? knownApks.find(app => app?.bundle === bundle && app.sha256 === sha256
+          && Array.isArray(app.signers) && (!requireSigners || app.signers.length)
+          && app.signers.every(signer => sha256Pattern.test(signer)));
+      };
+      observed.deviceSha256 = await androidHash(observed, inspection);
+      const known = findBySha(observed.deviceSha256);
+      if (known) inspection.source = 'device-sha256';
+      let { metadata, sha256, signers } = known ? { metadata: known, sha256: known.sha256, signers: known.signers }
+        : await inspectPulledApk(observed, adb, invoke, findBySha, inspection);
       if (!metadata) {
         for (const args of [['cmd', 'package', 'dump', bundle], ['dumpsys', 'package', bundle]]) {
           try {
@@ -776,14 +891,15 @@ shasum -a 256 "$1" | awk '{print "base-apk-sha256: " $1}'
         if (!metadata) throw Error('installed package label and version could not be verified');
       }
       if (metadata.bundle !== bundle) throw Error('installed APK identity mismatch');
-      const app = { ...metadata, ...apkProvenance(output), split: observed.split };
-      if (observed.fingerprint) {
-        if (app.code !== observed.code || (await probe())?.fingerprint !== observed.fingerprint) {
-          throw Error('installed package changed during verification');
-        }
-        if (app.sha256 && app.signers.length) cache.put(bundle, observed.fingerprint, app);
+      await androidUnchanged(bundle, observed);
+      if (observed.code && metadata.code !== observed.code) throw Error('installed versionCode does not match APK');
+      const app = { bundle, name: metadata.name, version: metadata.version, code: metadata.code,
+        sha256: sha256 ?? observed.deviceSha256, signers: signers ?? [], split: observed.split };
+      if (app.sha256 && app.signers.length) {
+        if (observed.fingerprint) cache?.put(bundle, observed.fingerprint, app);
+        else cache?.remember(app);
       }
-      return app;
+      return includeInspection ? { ...app, inspection } : app;
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
@@ -933,7 +1049,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     uninstall: bundle => !ios ? adb(['uninstall', '--user', '0', bundle], { operation: true })
       : legacy ? invoke('pymobiledevice3', ['apps', 'uninstall', '--udid', target, bundle], { operation: true })
         : devicectl(['uninstall', 'app', '--device', target, bundle], { operation: true }),
-    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, androidInstalledIdentity, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
       let attempts = 0, observed, previousActivity, lastCompleteFocus;
@@ -1110,8 +1226,8 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     },
     artifact: async (file, identity = false) => ios
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
-      : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: 90_000 })),
-    hash: file => artifactDigest(file, invoke),
+      : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: apkInspectionMs(fs.statSync(file).size) })),
+    hash: file => artifactDigest(file, invoke, ios ? undefined : apkInspectionMs(fs.statSync(file).size)),
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     screenrecord: (file, seconds, lifetime, options) => {

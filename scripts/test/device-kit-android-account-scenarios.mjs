@@ -78,7 +78,7 @@ withDeviceFixture(({
 
   update({ apkSignerFailure: true });
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
-  update({ apkSignerFailure: false, pullFailure: true });
+  update({ apkSignerFailure: false, pullFailure: true, androidHashUnavailable: true });
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
   update({ cmdDumpFailure: true });
   assert.equal(pass('preflight', 's21', ...androidAccount).ownership.version, '2.0/2');
@@ -89,7 +89,7 @@ withDeviceFixture(({
   const splashWindow = openWindow(env.FIXTURE_BUNDLE, '.SplashActivity');
   const splashResumed = openResumed('.SplashActivity');
 
-  update({ pullFailure: false, cmdDumpFailure: false, androidPID: 330, awake: true, locked: false,
+  update({ pullFailure: false, androidHashUnavailable: false, cmdDumpFailure: false, androidPID: 330, awake: true, locked: false,
     launchWindow: splashWindow, launchActivities: splashResumed });
   const warmOpenStart = calls().length;
   assert.equal(pass('open-url', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--url', readOnlyUrl).foreground, true);
@@ -144,6 +144,7 @@ withDeviceFixture(({
   assert.match(fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /active-track/);
   assert.doesNotMatch(fs.readFileSync(androidEvidence('audio'), 'utf8') + fs.readFileSync(androidEvidence('media.audio_flinger'), 'utf8'), /unrelated/);
   const pulls = () => calls().filter(row => row.tool === 'adb' && row.args[2] === 'pull').length;
+  const deviceHashes = () => calls().filter(row => row.tool === 'adb' && row.args[3]?.includes("'res-installed-sha256'")).length;
   function sample(name) {
     const before = calls().length;
     const start = performance.now();
@@ -155,26 +156,30 @@ withDeviceFixture(({
     return elapsed;
   }
   update({ pullDelay: 500, androidUpdate: '2026-12-03 10:05:08' });
-  const beforeSamples = pulls();
+  const beforeSamples = pulls(), beforeHashes = deviceHashes();
   const cold = sample('cache-cold');
-  assert.equal(pulls(), beforeSamples + 1);
+  assert.equal(pulls(), beforeSamples);
+  assert.equal(deviceHashes(), beforeHashes + 1);
   const warm = sample('cache-hit');
-  assert.equal(pulls(), beforeSamples + 1);
+  assert.equal(pulls(), beforeSamples);
+  assert.equal(deviceHashes(), beforeHashes + 1);
   update({ pullDelay: 0, apkPath: 'replaced' });
   sample('cache-path');
-  assert.equal(pulls(), beforeSamples + 2);
+  assert.equal(pulls(), beforeSamples);
+  assert.equal(deviceHashes(), beforeHashes + 2);
   update({ androidCode: '3', androidAPK: 'version-three' });
   register('s21', project, '3.0/3');
   sample('cache-code');
-  assert.equal(pulls(), beforeSamples + 3);
+  assert.equal(pulls(), beforeSamples + 1); // New digest needs SDK metadata.
   update({ androidCode: '2', androidAPK: 'version-two', noUpdateTime: true });
   register('s21', project, '2.0/2');
   sample('cache-missing-marker');
   sample('cache-missing-marker-again');
-  assert.equal(pulls(), beforeSamples + 5);
+  assert.equal(pulls(), beforeSamples + 1);
+  assert.equal(deviceHashes(), beforeHashes + 5);
   update({ noUpdateTime: false });
   sample('cache-repopulate');
-  assert.equal(pulls(), beforeSamples + 6);
+  assert.equal(pulls(), beforeSamples + 1);
   // Even a same-second take with the same owner and PID gets a new hold directory.
   const hold = path.join(dir, 'locks', 's21.d');
   const old = fs.readFileSync(path.join(hold, 'info'));
@@ -182,11 +187,12 @@ withDeviceFixture(({
   fs.mkdirSync(hold);
   fs.writeFileSync(path.join(hold, 'info'), old);
   sample('cache-new-lease');
-  assert.equal(pulls(), beforeSamples + 7);
+  assert.equal(pulls(), beforeSamples + 1);
+  assert.equal(deviceHashes(), beforeHashes + 7);
   const runReceipt = JSON.parse(fs.readFileSync(androidRun));
   assert.ok(Date.parse(runReceipt.executedAt) <= calls().findLast(row => row.tool === 'adb'
     && row.args.at(-1).includes("'android.intent.action.VIEW'")).at);
-  console.log(`device-kit audio timing: cold=${Math.round(cold)}ms warm=${Math.round(warm)}ms (fixture pull delay=500ms)`);
+  console.log(`device-kit audio timing: known SHA=${Math.round(cold)}ms fingerprint=${Math.round(warm)}ms (fixture pull delay=500ms)`);
   update({ awake: true, locked: false });
   const pinnedAndroid = [...androidAccount, ...approval(androidInstallCard)];
   const beforeBack = calls().length;

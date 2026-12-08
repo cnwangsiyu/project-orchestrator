@@ -125,7 +125,7 @@ const logOutput = fallback => {
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
 const packageDump = () => {
-  const version = s.androidCode ?? (s.androidAPK?.startsWith('version-two') ? '2' : '1');
+  const version = s.androidCode ?? (s.androidAPK?.startsWith('version-three') ? '3' : s.androidAPK?.startsWith('version-two') ? '2' : '1');
   if (s.runtimeDump) return s.runtimeDump.replace('granted=false', 'granted=' + !!s.pmGranted);
   return 'Packages:\n  Package [' + bundle + '] (abcd):\n    versionCode=' + version + ' minSdk=21\n' +
     '    versionName=' + version + '.0\n    label=' + label + '\n' +
@@ -214,12 +214,14 @@ else if (tool === 'iproxy') {
       '</string><key>com.apple.developer.team-identifier</key><string>' + team + '</string></dict>'));
   }
 } else if (tool === 'aapt2') {
+  if (s.installedToolDelay && path.basename(args.at(-1)) === 'base.apk') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installedToolDelay);
   if (s.apkMetadataFailure) error('fixture badging unavailable');
   const [contents, display = label] = fs.readFileSync(args.at(-1), 'utf8').split('|');
   const v = contents === 'version-three' ? '3' : contents === 'version-two' ? '2' : '1';
   out("package: name='" + bundle + "' versionCode='" + v + "' versionName='" + v + ".0'");
   out("application-label:'" + display + "'");
 } else if (tool === 'apksigner') {
+  if (s.installedToolDelay && path.basename(args.at(-1)) === 'base.apk') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installedToolDelay);
   if (process.env.JAVA_HOME !== process.env.RES_ANDROID_JAVA_HOME || s.apkSignerFailure) error('fixture JDK or signer failure');
   const signer = s.candidateSignerMismatch && path.basename(args.at(-1)) !== 'base.apk' ? 'cd' : 'ab';
   out('Signer #1 certificate SHA-256 digest: ' + signer.repeat(32));
@@ -423,7 +425,8 @@ else if (tool === 'xcrun') {
     if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
     if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
     s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
-    if (s.failInstallReadback) s.pullFailure = true;
+    delete s.androidCode;
+    if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
     if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
     save(); out('Success');
   } else if (action === 'pull') {
@@ -515,6 +518,13 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'pm' && words[1] === 'path') {
     const appDir = 'package:/data/app/' + (s.apkPath ?? 'fixture');
     out(appDir + '/base.apk' + (s.splitApk ? '\n' + appDir + '/split_config.apk' : ''));
+  }
+  else if (words[0] === 'stat' && words[1] === '-c' && words[2] === '%s') {
+    out(s.androidApkSize ?? Buffer.byteLength(s.androidAPK));
+  }
+  else if (words[0] === 'sh' && words[3] === 'res-installed-sha256') {
+    if (s.androidHashUnavailable) error('fixture on-device SHA unavailable');
+    out(require('node:crypto').createHash('sha256').update(s.androidAPK).digest('hex') + '  ' + words[4]);
   }
   else if (words[0] === 'pidof') {
     if (!s.androidPID) process.exit(1);
