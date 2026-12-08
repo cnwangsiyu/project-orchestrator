@@ -145,6 +145,7 @@ else if (tool === 'idevice_id') {
   if (absent && args.includes('-l')) { delete s.rebootDetach; save(); }
   out(['FAKEIOS8', 'FAKEIOS11'].filter(id => id !== absent).join('\n'));
 }
+else if (tool === 'ideviceinfo' && args.includes('com.apple.disk_usage')) out('TotalDataAvailable: ' + (s.freeBytes ?? 2**33) + '\nTotalDataCapacity: ' + 2**36);
 else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
 else if (tool === 'iproxy') {
   const http = require('node:http');
@@ -303,6 +304,8 @@ else if (tool === 'xcrun') {
       process.exit(0);
     };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);
+  } else if (args.includes('--calculate-sizes')) {
+    json({ [bundle]: { StaticDiskUsage: 100, DynamicDiskUsage: 20 }, 'org.example.large': { StaticDiskUsage: 1000, DynamicDiskUsage: 0 } });
   } else if (args[1] === 'list') {
     if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
     const [short, build] = s.legacyVersion.split('/');
@@ -490,6 +493,8 @@ else if (tool === 'xcrun') {
       + 'UI hierchary dumped to: /dev/tty');
   }
   else if (action === 'logcat') { logOutput('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
+  else if (words.join(' ') === 'df -k /data') out('/dev/block/test 67108864 100 ' + Math.floor((s.freeBytes ?? 2**33) / 1024) + ' 1% /data');
+  else if (words[0] === 'stat' && words.at(-1).endsWith('.apk')) out(words.slice(3).map(() => 75).join('\n'));
   else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
       (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
     const user = words[words.indexOf('--user') + 1];

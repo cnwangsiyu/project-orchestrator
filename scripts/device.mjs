@@ -42,7 +42,7 @@ const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-containe
 const options = {
   'run-test': [...runOptions, 'tap', 'screenshot'],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
-  info: [], reboot: [],
+  info: [], apps: ['by-size'], reboot: [],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
@@ -104,7 +104,7 @@ function parse(verb, args, global = false, warn = console.error) {
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -663,8 +663,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { cardId, check, decision, requiresInstalledSha: approval.requiresInstalledSha };
   }
 
-  const registryRow = bundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
-    .find(row => row.bundle === bundle);
+  const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
+  const registryRow = bundle => registryRows().find(row => row.bundle === bundle);
 
   async function updateDeviceApp(bundle, expected, update) {
     const { readState, withLock, writeState } = deviceAppState(root,
@@ -1869,6 +1869,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       previous: { project: row.project, name: app.name, version: app.version } };
   }
 
+  async function storageView() {
+    try { return await device.storage(); }
+    catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      return { freeBytes: UNKNOWN, totalBytes: UNKNOWN };
+    }
+  }
+
   async function testRun(opts, reclaim) {
     const completed = [];
     let step = 'artifact';
@@ -1993,10 +2001,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     'run-test': opts => testRun(opts, false),
     'reclaim-run': opts => testRun(opts, true),
+    apps: async opts => {
+      if (!opts['by-size']) fail('USAGE', 'use apps --by-size');
+      const owners = new Map(registryRows().map(row => [row.bundle, row.project]));
+      const apps = (await device.appsBySize()).sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1) || a.bundle.localeCompare(b.bundle));
+      return { device: id, sizeBasis: device.ios ? 'static + dynamic' : 'installed APKs',
+        apps: apps.map(row => ({ ...row, sizeBytes: row.sizeBytes ?? UNKNOWN, project: owners.get(row.bundle) ?? null })) };
+    },
     info: async () => {
       const radio = radioView(radios.state(), expectedRadios);
       if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
-      return { device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(), radio };
+      return { device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(), storage: await storageView(), radio };
     },
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
@@ -2008,6 +2023,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (opts['offline-ok'] && !opts.wake) fail('USAGE', 'preflight --offline-ok requires --wake');
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
+        view.storage = await storageView();
         if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
         const evidence = observed(opts.observe, device.ios);
         if (device.ios && Object.keys(radioEvidence(evidence.fields)).length) {
@@ -2713,6 +2729,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('SIGNATURE_OR_VERSION', 'installed and candidate iOS team or application-identifier prefix differ');
         }
       }
+      const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
+        && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
+      if (!finishInstalledReclaim) {
+        const needed = await device.neededBytes(opts.artifact);
+        const { freeBytes: free } = await storageView();
+        if (free === UNKNOWN) console.error('res device: install space UNVERIFIED; native installer will check');
+        else if (free < needed) {
+          const next = `res device apps ${id} --by-size`;
+          fail('INSUFFICIENT_STORAGE', `INSUFFICIENT_STORAGE needed=${needed} free=${free}; next: ${next}`, { needed, free, next });
+        }
+      }
       await trustPreflight(candidate, 'install');
       const dvt = device.ios && device.legacy;
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
@@ -2725,8 +2752,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
       const pregrant = !device.ios && !opts['no-auto-alerts'] && !replacement?.restoreFor;
-      const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
-        && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
       if (previous) {
         if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(previous)
           || JSON.stringify(await device.installed(opts.bundle, { fresh: true })) !== JSON.stringify(app)) {

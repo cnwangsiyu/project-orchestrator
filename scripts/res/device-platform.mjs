@@ -8,6 +8,8 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { normalizeUrlScheme } from './device-url.mjs';
 
+import { deviceStorage } from './device-storage.mjs';
+
 export const UNKNOWN = 'UNVERIFIED';
 export const fields = ['airplane', 'wifi', 'bluetooth', 'cellular', 'volume', 'screen'];
 export const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
@@ -1033,6 +1035,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
     reboot: () => !ios ? adb(['reboot'], { operation: true, timeout: 20_000 })
       : legacy ? pmd(['diagnostics', 'restart'], { operation: true, timeout: 30_000 })
         : devicectl(['reboot', '--device', target, '--timeout', '30'], { operation: true, timeout: 35_000 }),
+    ...deviceStorage({ ios, target, execute, shell }),
     bootObservation: async () => {
       if (ios) {
         // USBMux inventory works before first unlock and does not request pairing.
