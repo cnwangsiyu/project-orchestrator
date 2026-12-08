@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { reconcileQueueCutover, resolveQueueOverlap, writeQueueCutover, readQueueCutover } from '../lib/queue-cutover.mjs';
+import { reconcileQueueCutover, resolveQueueOverlap, writeQueueCutover, readQueueCutover, armQueueSourceInterrupt, queueLateInterruptRefusal } from '../lib/queue-cutover.mjs';
 import { queueDecisionFile } from '../lib/worker-queue.mjs';
-import { saveLaunch, savedLaunch, claimWorkerHandoff, releaseWorkerHandoff } from '../lib/worker-launch.mjs';
+import { saveLaunch, savedLaunch, claimWorkerHandoff, releaseWorkerHandoff, markOwnerInterrupt, recordTurnInterruptRequest } from '../lib/worker-launch.mjs';
+import { acquireQueueDispatch, verifyQueueDispatch } from '../lib/queue-dispatch.mjs';
 
 const source={account:'trae',thread:'source',turn:'original-turn'};
 const successor={account:'ttadk',thread:'replacement',turn:'replacement-turn'};
@@ -64,6 +65,33 @@ for (const landsDuringStop of [false,true]) {
 }
 console.log('PASS overlap rollback detects source interrupts landing during or after successor stop');
 
+const guardTmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-recovery-guards-')),guardShared=process.env.RULES_SHARED;
+try {
+  process.env.RULES_SHARED=guardTmp;
+  const attempt={...record,owner:'fixture-owner',id:randomUUID(),rollbackAt:Date.now(),rollbackCompletedItems:[]};
+  armQueueSourceInterrupt(attempt);
+  assert.equal(queueLateInterruptRefusal(attempt,idle,attempt.rollbackAt+119999),null);
+  assert.match(queueLateInterruptRefusal(attempt,idle,attempt.rollbackAt+130000),/120-second/);
+  assert.match(queueLateInterruptRefusal(attempt,{...idle,items:[{id:'new-tool',type:'commandExecution',status:'completed'}]}),/completed non-message/);
+  recordTurnInterruptRequest(source.account,source.thread,source.turn,{kind:'foreign',at:Date.now()});
+  assert.match(queueLateInterruptRefusal(attempt,idle),/does not belong/);
+  armQueueSourceInterrupt(attempt);markOwnerInterrupt(source.account,source.thread,source.turn);
+  assert.match(queueLateInterruptRefusal(attempt,idle),/owner requested/);
+  const scope={owner:'fixture-owner',project:'fixture',taskDir:guardTmp,name:'fixture'};
+  const hold=acquireQueueDispatch(scope),borrow=acquireQueueDispatch(scope);
+  assert.ok(hold&&borrow&&verifyQueueDispatch(borrow.receipt));
+  const script=`import {acquireQueueDispatch} from ${JSON.stringify(new URL('../lib/queue-dispatch.mjs',import.meta.url).href)};
+    const hold=acquireQueueDispatch(${JSON.stringify(scope)}); if(hold)hold.release(); process.exit(hold?17:0);`;
+  const rival=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',env:{...process.env,WORKER_TASK_DISPATCH:''}});
+  assert.equal(rival.status,0,'another controller/manual relaunch cannot acquire the active cutover claim');
+  borrow.release();hold.release();
+  assert.equal(spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8'}).status,17,'claim is returned after all followers finish');
+  console.log('PASS recovery requires cutover ownership, bounded no-work evidence and the shared dispatch claim');
+} finally {
+  if(guardShared===undefined)delete process.env.RULES_SHARED;else process.env.RULES_SHARED=guardShared;
+  fs.rmSync(guardTmp,{recursive:true,force:true});
+}
+
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-claude-rollback-'));
 try {
   const thread=randomUUID(), other=randomUUID(), agent='abc01234';
@@ -106,7 +134,10 @@ try {
     env.REROUTE_FIXTURE=JSON.stringify({cutoverStore:store,rpc,cutoverRefuseThread:refuseThread});
     fs.writeFileSync(store,JSON.stringify({[source.thread]:{id:source.turn,...original},[next.thread]:{id:next.turn,...replacement}}));
     fs.rmSync(rpc,{force:true});
-    writeQueueCutover({owner,id,name:'fixture-recovery',project:'fixture',pid:99999999,noticeId,status:'accepted',source,successor:next,...cutoverProps});
+    const cutover={owner,id,name:'fixture-recovery',project:'fixture',pid:99999999,noticeId,status:'accepted',source,successor:next,...cutoverProps};
+    if(cutover.sourceInterruptOutstanding){armQueueSourceInterrupt(cutover);cutover.rollbackAt=Date.now();cutover.rollbackCompletedItems=[];}
+    if(cutoverProps.followerStopped)recordTurnInterruptRequest(source.account,source.thread,source.turn,{kind:'follower-stop',at:Date.now(),signal:'SIGTERM'});
+    writeQueueCutover(cutover);
     const decision=queueDecisionFile(source);fs.mkdirSync(path.dirname(decision),{recursive:true});
     fs.writeFileSync(decision,JSON.stringify({row:{...source,owner,name:'fixture-recovery'},noticeId,status:'choosing',choicePid:99999999,
       choice:{id:randomUUID(),owner,decidedBy:'auto',option:{id:'replacement',type:'switch'}},since:Date.now()-900000}));
@@ -153,6 +184,12 @@ try {
    assert.equal(Object.values(result.notice.choiceResults).at(-1).exitCode,7);
    assert.ok(fs.readFileSync(path.join(recovery,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse)
      .some(row=>row.kind==='queue-late-interrupt'&&row.text.includes('node fixture-relaunch.mjs')));
+   result=run({status:'interrupted',items:[]},{status:'interrupted',items:[]},successor,
+     {status:'rolled-back-following',sourceInterruptOutstanding:true,relaunchCommand:'node fixture-relaunch.mjs',followerStopped:true});
+   assert.equal(result.receipt.sourceInterruptOutstanding,false);assert.equal(result.receipt.delivery.source,'interrupted');
+   const signalAlerts=fs.readFileSync(path.join(recovery,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+   assert.ok(signalAlerts.some(row=>row.kind==='queue-late-interrupt'&&row.text.includes('Automatic recovery disabled:')));
+   assert.ok(!signalAlerts.some(row=>row.text?.includes('interrupt landed after rollback')),'follower SIGTERM is never labelled as our late cutover interrupt');
    result=run({status:'completed',items:[{type:'agentMessage',text:'DONE original after rollback'}]},{status:'interrupted',items:[]},successor,
      {status:'rolled-back-following',sourceInterruptOutstanding:true});
    assert.equal(result.receipt.status,'rolled-back');assert.equal(result.notice.status,'ended');

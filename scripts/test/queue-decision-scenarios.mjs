@@ -32,7 +32,8 @@ const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fal
 const {readEvents,eventLine,hookEventLine}=await import('../lib/worker-events.mjs');
 const {linkTask,readBoard}=await import('../lib/task-board.mjs');
 fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));fs.writeFileSync(process.env.QUOTA_CACHE,'{}');
-function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false) {
+function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false,fixtureAt=now) {
+  const now=fixtureAt;
   const caps={search:true,vision:true},accounts=[['trae','trae',[SOL,TERRA]],['ttadk','ttadk',[SOL]],['main','chatgpt',models],...(bothPersonal ? [['b','chatgpt',models]] : []),['claude','claude',['opus','fable']]];
   const raw={schemaVersion:'pipeline-v1',collectedFrom:now,collectedThrough:now,decisionAt:now,personalFallback:policy,
     resources:{held:false,ownedReturned:true},health:[],approvals:[],dependencies:[],
@@ -588,7 +589,7 @@ try {
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
-    ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
+    ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
@@ -599,7 +600,12 @@ try {
     ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
     if (handoffOnly && !/^(work-then-interrupt|overlap-|late-interrupt)/.test(label) && !['dispatch-rejected','accepted-dispatch-rejected','thread-dispatch-rejected','work-during-readback','ready-notice-wait','cancel-delayed','cancel-late-work','cancel-failed','cancel-unverified-rollback','cancel-unconfirmed','deadline-first-auto','ttadk'].includes(label)) continue;
-    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady);
+    const episodeNow=Date.now();
+    process.env.ROUTE_NOW=String(episodeNow);
+    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady,undefined,undefined,undefined,episodeNow);
+    // These independent scenarios reuse one public fixture turn ID. Do not
+    // inherit an earlier scenario's durable owner-interrupt evidence.
+    if(label.startsWith('late-interrupt'))fs.rmSync(path.join(tmp,'worker-launches','trae','fixture.json'),{force:true});
     fs.writeFileSync(process.env.ROUTE_LOG_FILE,'');
     const log=path.join(tmp,`${label}.log`),rpc=path.join(tmp,`${label}.rpc.jsonl`),out=path.join(tmp,`${label}.md`);
     if (label==='claude-approved') {
@@ -612,7 +618,9 @@ try {
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
     const age=rejectedDispatch||firstAuto&&label!=='depleted-first-auto' ? 15 : mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
       : firstAuto ? 5 : ['no-switch','continued'].includes(label) ? 40 : 6;
-    saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:now-age*min});
+    // Each integration episode starts with the requested age, independently
+    // of how long the preceding scenarios took to run.
+    saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:episodeNow-age*min,lastAdvanceAt:episodeNow-age*min});
     fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:['deadline-first-auto','depleted-first-auto','dispatch-rejected','thread-dispatch-rejected','accepted-dispatch-rejected'].includes(label)?{...policy,queueAutoChoiceAfterNotices:99}:!firstAuto&&!midAuto?{...policy,queueAutoChoiceAfterNotices:0}:policy));
     const depletedBucket={used:100,limit:100,remaining:0,depleted:true,resetsAt:now+60*min};
     if(label==='depleted-first-auto') {
@@ -629,12 +637,16 @@ try {
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const lateInterrupt=label.startsWith('late-interrupt'), workRace=label.startsWith('work-then-interrupt-'), overlap=label.startsWith('overlap-');
     const overlapRetainsSource=overlap && !label.endsWith('source-stops');
+    const noRecovery=['late-interrupt-owner','late-interrupt-130000','late-interrupt-tool','late-interrupt-foreign'].includes(label);
+    const completedFirst=label==='late-interrupt-completed-first';
     const cancelCase=label.startsWith('cancel-')||overlap||lateInterrupt;
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
     const isolationRejected=['mid-resume','mid-fresh'].includes(label);
     const expectInterrupt=label!=='work-during-readback'&&!isolationRejected&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
-    const followerTimeoutMs=20000;
+    // Collecting a completed first turn adds a separate historical follower
+    // and its bounded result/redaction checks after the source settles.
+    const followerTimeoutMs=completedFirst?45000:20000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
@@ -648,7 +660,12 @@ try {
         midWithoutReady:['mid-items-only','mid-server-request'].includes(label),midServerRequest:label==='mid-server-request',
         midSamples:strongQueue ? [5,15,16] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
       ...(fixtureCancel?{cancel:fixtureCancel}:{})};
-    if(lateInterrupt)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:4600,lateInterruptRecovery:true,rejectRecoveryLane:label.endsWith('unavailable')});
+    if(lateInterrupt)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:label==='late-interrupt-4600'||label.endsWith('unavailable')?4600:8000,
+      lateInterruptRecovery:true,rejectRecoveryLane:label.endsWith('unavailable'),completedFirstSuccessor:completedFirst,
+      manualRelaunchAtMs:label==='late-interrupt-owner'?7000:null,
+      lateGuard:({'late-interrupt-owner':'owner','late-interrupt-tool':'completed-work','late-interrupt-foreign':'foreign','late-interrupt-130000':'expired'})[label],
+      virtualLateMs:label==='late-interrupt-130000'?130000:label==='late-interrupt-30000'||label==='late-interrupt-tool'?30000:null,
+      idleLookingSource:['late-interrupt-8000','late-interrupt-30000'].includes(label)});
     if(workRace)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:Number(label.split('-').at(-1))});
     if(overlap)Object.assign(config,{cancel:'overlap',overlap:label.slice('overlap-'.length)});
     if (label==='mid-note') config.midNote=true;
@@ -660,7 +677,7 @@ try {
     if(label==='dispatch-filter-rejected')config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
-    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'?1:0,r.stderr+r.stdout);
+    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery?1:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
@@ -798,15 +815,23 @@ try {
       const inProgress=Object.values(turns).filter(turn=>turn.status==='inProgress');
       assert.equal(inProgress.length,0,'fixture finishes without overlapping live turns');
       const unavailable=label.endsWith('unavailable');
-      assert.equal(completed.length,unavailable?0:1,'exactly one recovered worker finishes');
+      assert.equal(completed.length,unavailable||noRecovery?0:1,'at most one replacement result is delivered');
+      assert.equal(calls.filter(c=>c.method==='turn/start').length,noRecovery||completedFirst||unavailable?2:3,'ineligible or completed attempts are never re-dispatched');
       assert.equal(diagnostic.depth,1,'late recovery counts as the original hop');
       const receipts=Object.values(decision.choiceResults);
-      assert.equal(receipts.length,1);assert.equal(receipts[0].applied,!unavailable);
-      if(!unavailable) {
-        assert.equal(receipts[0].successorThread,'fresh-successor-ttadk-recovery-2');
+      assert.equal(receipts.length,1);assert.equal(receipts[0].applied,!unavailable&&!noRecovery);
+      if(unavailable)assert.equal(receipts[0].exitCode,8,'current dispatchability refusal preserves the approval/unavailable exit');
+      if(!unavailable&&!noRecovery) {
+        assert.equal(receipts[0].successorThread,completedFirst?'fresh-successor-ttadk':'fresh-successor-ttadk-recovery-2');
         assert.match(fs.readFileSync(out,'utf8'),/DONE automatic replacement/);
       }
-      assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.wake&&e.text.includes('fixture/turn')&&e.text.includes('fresh-successor-ttadk/turn')));
+      if(!completedFirst)assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.wake&&e.text.includes('fixture/turn')&&e.text.includes('fresh-successor-ttadk/turn')));
+      if(label==='late-interrupt-owner') {const manual=calls.find(c=>c.method==='fixture/manual-relaunch');assert.ok(manual&&manual.status!==0);assert.match(manual.stderr,/task dispatch is already claimed/);assert.equal(calls.filter(c=>c.pid===manual.pid&&c.method==='thread/start').length,0);}
+      if(noRecovery) {assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.text.includes('Automatic recovery disabled:')&&e.text.includes('codex-worker.mjs')));
+        const {readQueueCutover}=await import('../lib/queue-cutover.mjs');const record=readQueueCutover(owner,diagnostic.queueCutoverId);assert.equal(record.sourceInterruptOutstanding,false);
+        const reasons={'late-interrupt-owner':/owner requested/,'late-interrupt-130000':/120-second/,'late-interrupt-tool':/completed non-message/,'late-interrupt-foreign':/does not belong/};
+        assert.match(record.recoveryError,reasons[label],label);}
+
       if(unavailable)assert.ok(readEvents().some(e=>e.kind==='queue-late-interrupt'&&e.text.includes('Automatic re-dispatch is unavailable')&&e.text.includes('codex-worker.mjs')));
       const ownerReceipt=calls.find(c=>c.method==='fixture/choice-result');
       if(ownerReceipt) {
@@ -815,8 +840,8 @@ try {
           assert.equal(result.exitCode,3);assert.equal(result.resultFile,decisionFile);
           assert.ok(result.resultCommand.includes(decisionFile));
           const readback=spawnSync('/bin/sh',['-c',result.resultCommand],{encoding:'utf8'});
-          assert.equal(readback.status,0);assert.equal(JSON.parse(readback.stdout).applied,!unavailable);
-        } else assert.equal(result.applied,!unavailable);
+          assert.equal(readback.status,0);assert.equal(JSON.parse(readback.stdout).applied,!unavailable&&!noRecovery);
+        } else assert.equal(result.applied,!unavailable&&!noRecovery);
       }
     }
     if(workRace || overlap) {

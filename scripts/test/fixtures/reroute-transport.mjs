@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendNote } from '../../lib/worker-events.mjs';
 import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mjs';
 import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
-import { savedLaunch } from '../../lib/worker-launch.mjs';
+import { savedLaunch, markOwnerInterrupt, recordTurnInterruptRequest } from '../../lib/worker-launch.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
@@ -68,10 +68,24 @@ globalThis.WebSocket = class {
     if (m.method === 'turn/interrupt') {
       if(sourceInterrupt&&['work-then-interrupt','overlap'].includes(config.cancel)) {
         if(this.sourceInterrupts===1) {
+          if(config.manualRelaunchAtMs)setTimeout(()=>{
+            const args=process.argv.slice(1),log=args.indexOf('--log'),out=args.indexOf('--out');
+            if(log>=0)args[log+1]+='.manual';if(out>=0)args[out+1]+='.manual';
+            const probe=spawn(process.execPath,[...process.execArgv,...args],{stdio:['ignore','pipe','pipe'],env:{...process.env,
+              WORKER_TASK_DISPATCH:'',WORKER_QUEUE_SUCCESSOR:'',REROUTE_FIXTURE:JSON.stringify({...config,source:'manual-probe',quiet:false,complete:true,manualRelaunchAtMs:null})}});
+            let stderr='';probe.stderr.on('data',chunk=>{stderr+=chunk;});probe.stdout.resume();
+            probe.on('close',status=>fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/manual-relaunch',pid:probe.pid,status,stderr})+'\n'));
+            process.once('exit',()=>{if(probe.exitCode===null)probe.kill('SIGTERM');});
+          },config.manualRelaunchAtMs);
           const work=()=>{this.working=true;this.onmessage?.({data:JSON.stringify({method:'item/started',params:{threadId,turnId:'turn',item:{id:'race-tool',type:'commandExecution',status:'inProgress'}}})});};
           if(config.cancel==='work-then-interrupt') {work();setTimeout(()=>{
             this.interrupted=true;
+            if(config.virtualLateMs) {const realNow=Date.now;Date.now=()=>realNow()+config.virtualLateMs-config.sourceWorkInterruptDelayMs;}
+            if(config.lateGuard==='owner')markOwnerInterrupt(account,threadId,'turn');
+            if(config.lateGuard==='foreign')recordTurnInterruptRequest(account,threadId,'turn',{kind:'foreign-fixture',at:Date.now()});
             if(config.lateInterruptRecovery)saveFixtureTurn(threadId,{...readFixtureTurn(threadId),id:'turn',status:'interrupted'});
+            if(config.lateGuard)this.onmessage?.({data:JSON.stringify({method:'turn/completed',params:{threadId,turnId:'turn',
+              turn:{...readFixtureTurn(threadId),id:'turn',status:'interrupted'}}})});
             if(config.rejectRecoveryLane) {
               const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
               snapshot.lanes.filter(lane=>lane.accountId!==account).forEach(lane=>{lane.selectable=false;});
@@ -80,6 +94,11 @@ globalThis.WebSocket = class {
           },config.sourceWorkInterruptDelayMs);}
           else setTimeout(work,4400);
         } else if(config.overlap==='productive-source-stops'&&this.working) this.interrupted=true;
+        if(config.lateGuard==='completed-work'&&this.sourceInterrupts===1)setTimeout(()=>{
+          this.completedWork={id:'post-rollback-tool',type:'commandExecution',status:'completed'};
+          const turn=readFixtureTurn(threadId);saveFixtureTurn(threadId,{...turn,items:[...(turn?.items??[]),this.completedWork]});
+          this.onmessage?.({data:JSON.stringify({method:'item/completed',params:{threadId,turnId:'turn',item:this.completedWork}})});
+        },6000);
       } else if (sourceInterrupt && config.cancel==='unconfirmed' && this.sourceInterrupts===1) { /* ack without readback */ }
       else if (sourceInterrupt && config.cancel==='delayed') setTimeout(()=>{this.interrupted=true;},450);
       else this.interrupted=true;
@@ -142,6 +161,10 @@ globalThis.WebSocket = class {
         items: config.midTurn && fail && this.midWorked ? [{id:'mid-tool',type:config.midToolType??'commandExecution',status:this.toolLive||config.midReadRunning?'inProgress':'completed'}]
           : config.readWork && fail ? [{ type: 'commandExecution' }] : [] };
       if(this.working)turn.items.push({id:'race-tool',type:'commandExecution',status:'inProgress'});
+      if(this.completedWork)turn.items.push(this.completedWork);
+      if(source&&config.idleLookingSource&&!this.completedWork)turn.items=[];
+      const completedFixture=!source&&readFixtureTurn(m.params.threadId??threadId);
+      if(completedFixture?.status==='completed'){turn.status='completed';turn.items=completedFixture.items;}
       if(source&&config.workDuringSuccessorRead&&this.ownedThread&&fs.existsSync(config.rpc+'.source-work'))turn.items.push({type:'commandExecution',status:'completed'});
       if (this.interrupted && this.ownedThread===threadId && source && config.cancel==='work-race') {
         turn.status='inProgress';turn.items.push({type:'commandExecution',status:'completed'});
@@ -186,7 +209,7 @@ globalThis.WebSocket = class {
             saveFixtureTurn(threadId,{id:'turn',status:'inProgress',items:[item]});
             notify('item/started',{item});
           }
-          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)&&fixtureQueueSuccessor) {
+          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)&&fixtureQueueSuccessor&&!config.completedFirstSuccessor) {
             emitAfterCutover=emit;if(cutoverAcknowledged)setImmediate(emit);
           } else emit();
           return;
@@ -279,7 +302,7 @@ globalThis.WebSocket = class {
               const grant=option.approvalCommand.replace('<actual user decision reference>','fixture-explicit-user-decision')
                 .replace('<approval expiry ISO>',new Date(Date.now()+3600000).toISOString());
               const granted=spawnSync('/bin/sh',['-c',grant],{env:process.env,encoding:'utf8',timeout:5000});
-              if(granted.status!==0){console.error('fixture scoped approval failed');return;}
+              if(granted.status!==0){console.error('fixture scoped approval failed: '+granted.status+' '+granted.stderr);return;}
               const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
               snapshot.approvals=JSON.parse(fs.readFileSync(`${process.env.RULES_SHARED}/route-approvals.json`));
               fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
