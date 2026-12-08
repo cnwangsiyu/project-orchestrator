@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
+import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
@@ -40,7 +41,8 @@ const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
 const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
 const options = {
-  'run-test': [...runOptions, 'tap', 'screenshot'],
+  ...interactionOptions(wdaOptions),
+  'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   info: [], apps: ['by-size'], reboot: [],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
@@ -62,7 +64,7 @@ const options = {
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
-  text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir', ...wdaOptions],
+  text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
@@ -836,17 +838,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const matchesProtectedBundle = bundle => profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
 
+  function isAccountHost(bundle, name, project = context.project) {
+    return profile.accountBundleNames?.includes(bundle)
+      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent');
+  }
+
   function protectedIdentity(bundle, name, project = context.project) {
     return !!(profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle) || matchesProtectedBundle(bundle)
-      || profile.accountBundleNames?.includes(bundle)
-        && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent'));
+      || isAccountHost(bundle, name, project));
   }
 
   async function owned(opts, action, replacement, onApproval, stale) {
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
-    const accountHost = profile.accountBundleNames?.includes(bundle)
-      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(context.project, 'video-agent') && name === 'VideoAgent');
+    const accountHost = isAccountHost(bundle, name);
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
     const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
       || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
@@ -1047,11 +1052,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       session = response;
     }
     runnerBackend = async (mode, request) => {
-      const result = await invoke('python3', ['-B', '-c', alerts + '\n' + source,
+      const extra = mode === 'interaction' ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
+      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
-      { timeout: 55_000, operation: mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { timeout: 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (result.code !== 0 || result.timedOut) {
-        fail(mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
+        fail(mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
       }
       let view;
       try { view = JSON.parse(result.stdout); }
@@ -1900,6 +1906,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const app = { bundle, name: candidate.name };
       const card = opts['approved-card'] && { 'approved-card': opts['approved-card'] };
       const alerts = Object.fromEntries(alertOptions.filter(k => opts[k]).map(k => [k, opts[k]]));
+      const checks = runChecks.filter(k => opts[k]).map(k => [k, interactionCheck(k, opts[k])]);
       let tap;
       if (opts.tap) {
         const xy = /^(\d{1,5}),(\d{1,5})$/.exec(opts.tap), selector = /^(text|desc|id):(.+)$/.exec(opts.tap);
@@ -1920,13 +1927,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (device.ios) await record('verify-developer', { ...app, ...alerts });
       await record('launch', { ...app, ...alerts });
       if (tap) await record('tap', { ...app, ...alerts, ...tap });
+      for (const [action, params] of checks) await record(action, { ...app, ...alerts, ...params });
       if (opts.screenshot) await record('screenshot', { ...app, out: opts.screenshot });
       if (opts.terminate) await record('terminate', app);
       return { device: id, bundle, sha256, completed };
     } catch (error) { fail(error.kind ?? 'STEP_FAILED', error.message, { step, completed, evidence: error.details }); }
   }
 
+  const interactions = interactionActions({ id, device, owned, isAccountHost, iosWda, approvedUiRead, approvedUiFocus, approvedUiInput,
+    fail, outputAvailable, checkLease, unicodeText: device.unicodeText, capture: async (out, verify) => {
+      const result = await device.screenshot(false, { retry: false });
+      requireResult(result, 'interaction screenshot');
+      await verify();
+      screenCapture(result.stdout); writeNew(out, result.stdout);
+      return path.resolve(out);
+    } });
   const actions = {
+    ...interactions,
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
       if (!['iphone11', 'iphone8', 's21'].includes(id) || profile.forbiddenActions?.includes('reboot')) fail('DEVICE_FORBIDDEN', 'reboot unavailable on this device');
@@ -2395,6 +2412,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
     },
     text: async opts => {
+      if (opts.selector) {
+        if (opts.submit) fail('USAGE', 'use press --key enter after selector-based text');
+        return interactions.text(opts);
+      }
       if (!opts.value) fail('USAGE', 'text requires --value');
       if (device.ios) {
         if (opts.submit) fail('USAGE', 'iOS text does not submit');

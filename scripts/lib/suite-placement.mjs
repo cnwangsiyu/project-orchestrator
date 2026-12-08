@@ -5,7 +5,8 @@ import { checkAllowlist, sourceTreeRows } from './mini2-source.mjs';
 import { squashSnapshotCommit } from '../devbox-run.mjs';
 
 // This suite exercises sandbox-exec, TCP/DNS isolation and nested Darwin sandboxes.
-export const suiteTarget = name => name === 'mini2-scenarios.mjs' ? 'mini2' : 'devbox';
+const darwinSuites = new Set(['mini2-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs']);
+export const suiteTarget = name => darwinSuites.has(name) ? 'mini2' : 'devbox';
 
 export function suiteParallelism(requested, location, env=process.env) {
   if (location !== 'mini2') return requested;

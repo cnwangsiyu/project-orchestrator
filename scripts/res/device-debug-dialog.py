@@ -395,6 +395,8 @@ if __name__ == '__main__':
         mode = sys.argv[2]
         if mode in ('ui-dump', 'ui-owned-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
             print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
+        elif mode == 'owned-tree':
+            print(json.dumps(owned_tree(root, package)))
         elif mode == 'post-install':
             print(post_install_marker(root, package))
         elif mode == 'permission-controls':

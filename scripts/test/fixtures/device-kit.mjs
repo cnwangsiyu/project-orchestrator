@@ -403,6 +403,11 @@ else if (tool === 'xcrun') {
     if (s.recordSizeSequence?.length) { const size = s.recordSizeSequence.shift(); save(); out(size); }
     else out(fs.statSync(path.join(process.env.RES_DIR, name)).size);
   }
+  else if (action === 'shell' && args[3] === '-T' && args[4].includes("'res-field'")) {
+    const scratch = path.join(process.env.RES_DIR, 'device-tmp'); fs.mkdirSync(scratch, { recursive: true });
+    const result = require('node:child_process').spawnSync('sh', ['-c', args[4].replace('/data/local/tmp', scratch)], { stdio: 'inherit' });
+    process.exit(result.status ?? 1);
+  }
   else if (action === 'exec-out' && args[3] === 'cat') {
     if (s.recordFirstPullShort) { s.recordFirstPullShort = false; save(); process.stdout.write('short'); process.exit(0); }
     if (!/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(args[4])) error('unexpected recording pull');
@@ -565,6 +570,10 @@ else if (tool === 'xcrun') {
     if (s.uiXmlAfterText) { s.uiXml = s.uiXmlAfterText; save(); }
   } else if (words[0] === 'input' && words[1] === 'keyevent' && words[2] === 'KEYCODE_ENTER' && s.uiXml) {
     if (words.length !== 3) error('unexpected submit arguments');
+  } else if (words[0] === 'input' && words[1] === 'swipe' && s.afterSwipeXml) {
+    s.uiXml = s.afterSwipeXml; save();
+  } else if (words[0] === 'input' && words[1] === 'keyevent' && words[2] === 'KEYCODE_DEL' && s.uiXmlAfterClear) {
+    s.uiXml = s.uiXmlAfterClear; save();
   } else if (words[0] === 'input' && words[1] === 'tap') {
     if (s.permissionXml && s.permissionPoint && words.slice(2).join(',') === s.permissionPoint) {
       s.launchWindow = null; s.launchWindowDisplays = null; s.launchActivities = null; s.permissionXml = null;
