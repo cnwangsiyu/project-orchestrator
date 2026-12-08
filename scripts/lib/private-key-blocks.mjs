@@ -22,6 +22,56 @@ export function maskPrivateKeyBlocks(text) {
   return { text: parts.join(''), masked };
 }
 
+// Cheap pass for capped logs: fixed BEGIN/END prefixes delimit candidates. The
+// existing marker grammar runs on at most 1 KiB, never on a compiler command line.
+export function fixedMarkerStream(write) {
+  const decoder = new StringDecoder('utf8');
+  const limit = 1024;
+  const prefixes = [/-----BEGIN/gi, /-----END/gi];
+  const markers = ['BEGIN', 'END'].map(kind => new RegExp(marker(kind).source, 'iy'));
+  let pending = '', activeLabel = '', masked = 0;
+  function consume(chunk, final) {
+    const text = pending + chunk;
+    pending = '';
+    let offset = 0;
+    while (offset < text.length) {
+      const index = Number(Boolean(activeLabel)), prefix = prefixes[index], complete = markers[index];
+      prefix.lastIndex = offset;
+      const next = prefix.exec(text);
+      if (!next) {
+        const end = final ? text.length : Math.max(offset, text.length - 9);
+        if (!activeLabel) write(text.slice(offset, end));
+        pending = text.slice(end);
+        return;
+      }
+      if (!activeLabel) write(text.slice(offset, next.index));
+      const candidate = text.slice(next.index, next.index + limit);
+      complete.lastIndex = 0;
+      const match = complete.exec(candidate);
+      if (!match && !final && candidate.length < limit) {
+        pending = text.slice(next.index);
+        return;
+      }
+      if (match) {
+        if (!activeLabel) {
+          activeLabel = label(match[1]);
+          write(PRIVATE_KEY_PLACEHOLDER);
+          masked++;
+        } else if (label(match[1]) === activeLabel) activeLabel = '';
+        offset = next.index + match[0].length;
+      } else {
+        if (!activeLabel) write(text[next.index]);
+        offset = next.index + 1;
+      }
+    }
+  }
+  return {
+    push(chunk) { consume(typeof chunk === 'string' ? chunk : decoder.write(chunk), false); },
+    end() { consume(decoder.end(), true); },
+    get masked() { return masked; },
+  };
+}
+
 // Buffer physical lines so BEGIN/END markers split at any byte boundary cannot
 // escape. Once BEGIN is seen, suppress all body lines until END or stream end.
 export function privateKeyBlockStream(write, { initialActive = false, initialLabel = null } = {}) {

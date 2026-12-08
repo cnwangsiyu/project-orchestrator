@@ -3,8 +3,7 @@ import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { checkedLogStat, readLogText, redactLogFile } from './lib/log-redaction.mjs';
-import { maskLogText } from './lib/nightly-audit.mjs';
+import { checkedLogStat, inspectLogMask, redactLogFile } from './lib/log-redaction.mjs';
 import { assertMaskTarget, scopeForDirectory, checkedMaskPath, worktreeFor, markedFileScope, safeTempRoot } from './lib/masking-scope.mjs';
 
 const extensions = /\.(?:log|txt|out)$/i;
@@ -92,10 +91,9 @@ export function maskLogs(inputs, { dryRun = false, force = false, scope, taskDir
       try {
         if (dryRun) {
           const stat = checkedLogStat(file);
-          const result = maskLogText(readLogText(file, stat));
-          results.push({ file, masked: result.masked, lines: result.lines });
+          results.push(inspectLogMask(file, stat));
         } else {
-          const result = redactLogFile(file, { force, scope: targets.get(file) });
+          const result = redactLogFile(file, { force, scope: targets.get(file), bounded: true });
           results.push(result);
           if (result.masked) {
             fs.writeSync(fd, JSON.stringify(file) + '\n');
@@ -144,7 +142,11 @@ if (isMain(import.meta.url)) {
         const scope = runDirectory ? scopeForDirectory(runDirectory, runId) : undefined;
         const results = maskLogs(args, { dryRun, force, scope, taskDirectory,
           onRewritten: file => console.log(file), onManifest: file => console.error(`mask-logs: rewrite manifest=${file}`) });
-        if (dryRun) for (const result of results.filter(item => item.masked)) console.log(`${result.file}\t${result.masked}`);
+        for (const result of results) {
+          if (result.fixedOnly) console.error(`mask-logs: ${result.file}: fixed-string pass only (over 64 MiB); not fully masked`);
+          else if (result.lineCapped) console.error(`mask-logs: ${result.file}: fixed-string pass only on ${result.lineCapped} overlong line(s); not fully masked`);
+          if (dryRun && result.masked) console.log(`${result.file}\t${result.masked}`);
+        }
       } catch (error) {
         console.error(`mask-logs: ${error.message}`); process.exitCode = 1;
       }
