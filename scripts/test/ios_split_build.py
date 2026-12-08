@@ -33,9 +33,12 @@ class SplitBuild(unittest.TestCase):
         res.write_text('''#!/bin/sh
 echo "$@" >> "$JOURNAL"
 case "$1" in
-wait-build) echo paired ;;
-claim-any) echo machine=main; echo build-lane=heavy-lane-1 ;;
-return-build|mini2) exit 0 ;;
+wait-build)
+  if [ "$2" = --help ]; then echo dynamic-local
+  else echo build-id=heavy-build; echo build-lane=heavy-lane-1
+  fi ;;
+claim-any) echo machine=main; echo build-id=heavy-build; echo build-lane=heavy-lane-1 ;;
+return-build|mini2|bind) exit 0 ;;
 *) exit 2 ;;
 esac
 ''')
@@ -71,7 +74,7 @@ esac
             self.assertEqual("awaiting-registered-signer", split.finish(args, build)["status"])
 
     def test_remote_bad_digest(self):
-        def transfer(*_):
+        def transfer(*_, needs=None):
             remote = self.args.out / "mini2"
             (remote/"artifacts").mkdir(parents=True)
             (remote/"artifacts"/split.ARCHIVE).write_bytes(b"damaged")
@@ -155,7 +158,7 @@ esac
         calls = self.journal.read_text()
         self.assertIn("--need ios-sign", calls)
         self.assertIn("--profile light", calls)
-        self.assertIn("--pin main", calls)
+        self.assertIn("--for full-package build needs=signing", calls)
         self.assertIn("return-build", calls)
 
     def test_refuses_unapproved_identity(self):
