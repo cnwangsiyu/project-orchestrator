@@ -335,12 +335,14 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       if (worker.state === 'interrupted') worker.finishedAt = iso(worker.eventAt);
       if (['finished', 'failed', 'stalled', 'blocked'].includes(worker.state)) {
         worker.finishedAt = worker.state === 'stalled' ? null : iso(worker.eventAt);
-        const result = tail(output, prior?._result);
+        const result = stateRow?.reportStatus === 'INCOMPLETE-REPORT' ? null
+          : tail(stateRow?.reportStatus ? stateRow.reportFile : output, prior?._result);
         if (result && result.mtimeMs >= startedAt) {
           const parsed = result.unchanged ? prior._result.fields : resultFields(result.text);
           worker._result = { file: result.file, mtimeMs: result.mtimeMs, size: result.size, fields: parsed };
           worker.result = parsed;
-        } else if (!worker.result && latest?.finalLine) worker.result = resultFields(latest.finalLine);
+        } else if (stateRow?.reportStatus === 'INCOMPLETE-REPORT') worker.result = resultFields(stateRow.finalLine);
+        else if (!worker.result && latest?.finalLine) worker.result = resultFields(latest.finalLine);
       }
       if (JSON.stringify({ ...worker, updatedAt: null }) !== JSON.stringify({ ...prior, updatedAt: null })) worker.updatedAt = iso(now);
       task.auto.workers = task.auto.workers.filter(row => workerKey(row) !== key && !(base.runId && row.runId === base.runId));

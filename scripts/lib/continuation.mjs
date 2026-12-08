@@ -191,8 +191,11 @@ async function nudgeWorkerItems(owner, now, signal) {
 }
 
 export async function nudgeContinuation(project, now = Date.now(), { owner, signal } = {}) {
-  const ownerReason = owner ? await nudgeWorkerItems(owner, now, signal).catch(() => '') : '';
-  const boardReason = project ? await nudgeBoard(project, now, signal).catch(() => '') : '';
+  signal?.throwIfAborted();
+  if (!owner) return project ? nudgeBoard(project, now, signal) : '';
+  const [ownerReason, boardReason] = await Promise.all([
+    nudgeWorkerItems(owner, now, signal).catch(() => ''), project ? nudgeBoard(project, now, signal).catch(() => '') : '',
+  ]);
   return [ownerReason, boardReason].filter(Boolean).join('\n\n');
 }
 

@@ -32,13 +32,12 @@ try {
     if (!validOwner(owner) || !validRulesSession(owner)) return;
     // Activity is evidence that the hook received input, never an identity decision.
     // Record it before history I/O; canonical heartbeats and delivery still require verified identity below.
-    await writeHookHeartbeat(owner, 'Input', startedAt, { identityVerified: false });
+    await writeHookHeartbeat(owner, 'Input', startedAt);
   });
   if (!input || !validOwner(input.session_id) || !validRulesSession(input.session_id) || !['Stop', 'SessionStart'].includes(input.hook_event_name)
     || (input.hook_event_name === 'SessionStart' && !['startup', 'resume', 'compact', 'fork', 'clear'].includes(input.source))) process.exit(0);
   const archived = await readHookSession(input.session_id);
   if (!archived || !await orchestrator(input, archived)) process.exit(0);
-  await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
   // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
   let rulesAvailable = false, rulesTimer;
   const seen = await Promise.race([
@@ -54,12 +53,14 @@ try {
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
     await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
+    await writeHookHeartbeat(owner, input.hook_event_name, startedAt);
     process.exit(0);
   }
   if (start && process.env.CLAUDE_ENV_FILE) {
     // Append only the public owner ID; never read or copy the environment file.
     await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${owner}'\n`);
   }
+  let deliveryFailed = false;
   const deliveryAction = async (rules) => {
     let rulesReason = rules?.reason;
     if (rules) {
@@ -80,16 +81,22 @@ try {
     const boardReason = () => {
       if (start || continuationDelivered) return Promise.resolve('');
       return continuation ??= (async () => {
-        const project = continuationProject(input, seen);
+        let project;
+        try { project = continuationProject(input, seen); } catch {}
         // Reserve time for the inbox output and its acknowledgement. Slow board
         // I/O stays eligible for the next Stop without starving worker results.
         const budget = Math.min(40, deadlineAt - Date.now() - 40);
         if (budget <= 0) return '';
         const signal = AbortSignal.timeout(budget);
-        return Promise.race([
-          nudgeContinuation(project, Date.now(), { owner, signal }).catch(() => ''),
-          new Promise(resolve => signal.addEventListener('abort', () => resolve(''), { once: true })),
+        let ownerReason, projectReason;
+        await Promise.race([
+          Promise.all([
+            nudgeContinuation(null, Date.now(), { owner, signal }).then(reason => { ownerReason = reason; }).catch(() => {}),
+            nudgeContinuation(project, Date.now(), { signal }).then(reason => { projectReason = reason; }).catch(() => {}),
+          ]),
+          new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })),
         ]);
+        return [ownerReason, projectReason].filter(Boolean).join('\n\n');
       })().catch(() => '');
     };
     const output = async (notice) => {
@@ -116,6 +123,7 @@ try {
         + '\nAnswer open questions promptly with codex-worker reply; after its timeout the worker proceeds with its stated default (or ends BLOCKED without one). Handle finished workers first; use codex-worker watch as a run_in_background task for asks/risk notes; live tracked start/turn/exec followers cover completion wakes.';
       await outputWithAnswers(reason);
     }, 10, { rows: scanned.rows }) : { failed: false };
+    deliveryFailed = delivery.failed;
     if (delivery.failed || visible) return;
     if (await outputWithAnswers('', true)) return;
     if (rules) { await output(rulesReason); return; }
@@ -153,6 +161,7 @@ try {
   };
   if (useRules) await withRulesDelivery(input, seen, {}, deliveryAction);
   else await deliveryAction(null);
+  if (!deliveryFailed) await writeHookHeartbeat(owner, input.hook_event_name, startedAt);
 } catch {} finally {
   // Let a completed hook exit naturally, while keeping the deadline armed if
   // an abandoned heartbeat filesystem request is still holding the event loop.

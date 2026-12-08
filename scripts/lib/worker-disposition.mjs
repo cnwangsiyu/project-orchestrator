@@ -26,11 +26,12 @@ export function recordWorkerItem(row) {
     if (!Object.hasOwn(rows, id)) {
       rows[id] = { id, owner, event, account, thread, turn, runId, questionId, at: row.t,
         project: row.project ?? null, task: row.task ?? row.name ?? null, name: row.name ?? thread ?? runId,
-        resultFile: row.reportFile ?? row.outFile ?? row.logFile ?? null };
+        resultFile: row.reportStatus ? row.reportFile : row.outFile ?? row.logFile ?? null,
+        ...(event === 'incomplete-report' && { problem: row.reason }) };
       atomicJson(file, rows);
     }
     return id;
-  });
+  }, { ownerPid: true });
 }
 
 const read = async (file, signal) => {
@@ -45,12 +46,12 @@ export async function readWorkerItems({ owner, shared = sharedDir(), signal } = 
     .map(async name => Object.values(await read(path.join(dir, name), signal))))).flat());
 }
 
-const usage = 'codex-worker dispose <item-id> --owner <session-id> --as landed --sha <git-sha> | --as sent-back|cancelled|parked --reason "<reason>"';
+const usage = 'codex-worker dispose <item-id> --owner <session-id> --as landed --sha <git-sha> | --as sent-back|cancelled|parked [--reason "<reason>"; required for parked]';
 export function disposeWorkerItem(owner, id, { as, sha, reason } = {}) {
   publicId(owner, 'owner');
   const why = typeof reason === 'string' ? reason.trim() : '';
   if (!/^[a-f0-9]{64}$/.test(id ?? '') || (as === 'landed' ? !/^[a-f0-9]{7,64}$/i.test(sha ?? '') || reason !== undefined
-    : !['sent-back', 'cancelled', 'parked'].includes(as) || as === 'parked' && !why || sha !== undefined)) throw Error(`usage: ${usage}`);
+    : !['sent-back', 'cancelled', 'parked'].includes(as) || (as === 'parked' && !why) || sha !== undefined)) throw Error(`usage: ${usage}`);
   const decision = as === 'landed' ? { as, sha: sha.toLowerCase() } : { as, reason: oneLine(why, 1000) };
   const file = ownerFile(owner, sharedDir());
   return withLock(file, () => {
@@ -63,11 +64,11 @@ export function disposeWorkerItem(owner, id, { as, sha, reason } = {}) {
     row.disposition = { ...decision, at: Date.now() };
     atomicJson(file, rows);
     return row;
-  });
+  }, { ownerPid: true });
 }
 
 export function workerItemLine(row, now = Date.now()) {
   const age = now - row.at > AGED_RESULT_MS ? ' (>2h)' : '';
   const result = row.resultFile ? `; report ${JSON.stringify(oneLine(row.resultFile, 500))}` : '';
-  return `${oneLine(row.name, 120)} — ${row.event === 'incomplete-report' ? 'INCOMPLETE-REPORT' : row.event}${age} (account=${row.account}, thread=${row.thread ?? '-'}${row.questionId ? `, question=${row.questionId}` : ''})${result}; item ${row.id}`;
+  return `${oneLine(row.name, 120)} — ${row.event === 'incomplete-report' ? 'INCOMPLETE-REPORT' : row.event}${age}${row.problem ? `: ${oneLine(row.problem, 120)}` : ''} (account=${row.account}, thread=${row.thread ?? '-'}${row.questionId ? `, question=${row.questionId}` : ''})${result}; item ${row.id}`;
 }

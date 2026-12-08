@@ -119,6 +119,7 @@ import { readQuotaCache } from './lib/routing-observations.mjs';
 import { completionEvidence, classifyCompletion, completionLeases, continuationCommand, TRUNCATED_EXIT, isCompletedFinalItem } from './lib/worker-completion.mjs';
 import { appendWorkerAlert } from './lib/worker-events.mjs';
 import { disposeWorkerItem, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
+import { reportInstruction } from './lib/worker-report.mjs';
 setEventObserver(requestBoardRefresh);
 // What a TRAE pause covers: one model family (route.mjs moves to the next family) or the whole account.
 const pausedWhat = (p) => (p.pool ? `TRAE's ${p.pool} models are paused` : 'TRAE is paused');
@@ -272,6 +273,7 @@ try {
   if (earlyOpts.owner !== undefined) earlyOpts.owner = resolveOwner(earlyOpts.owner);
   let routeArgs = []; try { routeArgs = JSON.parse(earlyOpts['route-args'] ?? '[]'); } catch {}
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
+  if (earlyOpts['report-file'] !== undefined && typeof earlyOpts['report-file'] !== 'string') throw Error('--report-file needs a report path');
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
   tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: account === 'cursor' ? 'cursor' : argv[0],
     project: earlyOpts.project ?? null, task: earlyOpts.task ?? earlyOpts.name ?? null,
@@ -279,6 +281,8 @@ try {
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
     mayRun: argv[0] === 'wait' && typeof earlyOpts.thread === 'string',
     outFile: typeof earlyOpts.out === 'string' ? path.resolve(earlyOpts.out) : null,
+    reportFile: earlyOpts['report-file'] ?? null,
+    reportSince: argv[0] === 'wait' ? undefined : followerStartedAt,
     logFile: typeof earlyOpts.log === 'string' ? path.resolve(earlyOpts.log) : null }, {staged:stagedQueueSuccessor}) : null;
 }
 catch (e) { process.stderr.write(`codex-worker: ${e.message}\n`); process.exit(e.exitCode ?? 2); }
@@ -333,7 +337,7 @@ const recordOutcome = exit => {
       account: account ?? 'main', model: state.model, effort: state.effort, actualModel: state.actualModel,
       startedAt: followerStartedAt, command: argv[0], thread: state.thread, turn: outcomeTurn?.id ?? state.turn,
       exit, final: outcomeFinal, terminal: !!outcomeTurn, status: outcomeTurn?.status, error: outcomeTurn?.error,
-      cumulativeInput: outcomeInput, skip: outcomeSkip || state.signal });
+      cumulativeInput: outcomeInput, reportStatus: tracker.terminal()?.reportStatus, skip: outcomeSkip || state.signal });
   } catch (e) { process.stderr.write(`auto-outcome: NOT RECORDED: ${e.message}\n`); }
 };
 if (tracker) process.on('exit', recordOutcome);
@@ -397,7 +401,9 @@ if (['start', 'turn', 'wait'].includes(cmd)) {
 const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '), opts.cwd) : pos.join(' ');
 const freshReroute = cmd === 'start' && opts['reroute-hop-at'];
 const preamble = freshReroute && typeof opts['reroute-preamble'] === 'string' ? opts['reroute-preamble'] : null;
-const initialPrompt = preamble ? `${preamble}\n\n${text}` : text;
+const reportHowTo = opts['report-file'] && reportInstruction(opts['report-file'], opts['report-file'] === opts.out);
+const turnPrompt = [text, reportHowTo].filter(Boolean).join('\n\n');
+const initialPrompt = [preamble, turnPrompt].filter(Boolean).join('\n\n');
 const announceSuccessor = thread => {
   if (freshReroute && process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
 };
@@ -710,6 +716,7 @@ const talkbackContext = (thread) => {
   const metadata = { account: account ?? 'main', thread, owner: tracker.owner, name: opts.name ?? prior?.name ?? state.name,
     project: opts.project ?? prior?.project ?? state.project, task: opts.task ?? prior?.task ?? state.task,
     runId: state.runId, pid: state.pid, model: state.model, effort: state.effort, turn: state.turn ?? null,
+    reportFile: state.reportFile, reportSince: state.reportSince,
     cwd: path.resolve(opts.cwd ?? prior?.cwd ?? process.cwd()), startedAt: followerStartedAt,
     taskDir: opts['task-dir'] ?? prior?.taskDir ?? state.taskDir ?? (opts.log || opts.out ? path.dirname(opts.log || opts.out) : null),
     maskAuditStartedAt: maskAudit?.startedAt ?? followerStartedAt };
@@ -2900,7 +2907,7 @@ try {
     markOutputStart();
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId: opts.thread, input: textInput(resumed ? text : `${talkback.instructions}\n\n${text}`), effort: opts.effort, model: opts.model,
+      threadId: opts.thread, input: textInput(resumed ? turnPrompt : `${talkback.instructions}\n\n${turnPrompt}`), effort: opts.effort, model: opts.model,
       sandboxPolicy: turnSandbox(), approvalPolicy: CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined,
     });
     if (PROF?.kind === 'trae' && opts.model) rememberThreadModel(PROF.home, opts.thread, opts.model);

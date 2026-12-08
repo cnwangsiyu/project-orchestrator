@@ -8,6 +8,7 @@ import { writeJson } from './shared-file.mjs';
 import { currentQueueNotice } from './worker-queue.mjs';
 import { processIdentity } from './process-identity.mjs';
 import { recordWorkerItem } from './worker-disposition.mjs';
+import { classifyWorkerReport } from './worker-report.mjs';
 
 export const RETENTION_MS = 7 * 86400000;
 export const ROTATE_BYTES = 1024 * 1024;
@@ -326,7 +327,7 @@ const appendLocked = (row) => {
   const size = fs.existsSync(eventFile()) ? fs.statSync(eventFile()).size : 0;
   if (state.version !== 2 || size - (state.compactedSize ?? 0) > ROTATE_BYTES || Date.now() - state.compactedAt > 60000)
     state = compactLocked(state);
-  const record = { ...row, id: randomUUID(), t: Date.now(), seq: state.nextSeq + 1 };
+  const record = classifyWorkerReport({ ...row, id: randomUUID(), t: Date.now(), seq: state.nextSeq + 1 });
   for (const key of ['name', 'model', 'thread', 'finalLine']) if (typeof record[key] === 'string') record[key] = record[key].slice(0, 2000);
   const dispositionId = recordWorkerItem(record);
   if (dispositionId) record.dispositionId = dispositionId;
@@ -449,11 +450,12 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
     + (row.event === 'failed' ? `\t${eventIdentity(row)}` : '');
 };
 const readResultInstruction = row =>
-  `read ${JSON.stringify(String(row.outFile ?? row.logFile ?? 'the worker log').slice(0, 500))} and act`;
+  `read ${JSON.stringify(String((row.reportStatus && row.reportFile) || row.outFile || row.logFile || 'the worker log').slice(0, 500))} and act`;
 export const hookEventLine = row => row.event === 'owner-interrupted' ? ownerInterruptLine(row)
   : ['queue-stalled','queue-waiting'].includes(row.kind) && row.choiceCommand
   ? `[${row.kind}] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
   : ['message', 'question', 'answered'].includes(row.event) ? eventLine(row)
+  : row.event === 'incomplete-report' ? `worker ${clean(row.name ?? row.thread)}: ${clean(row.finalLine)} (${eventIdentity(row)})`
   : row.event === 'truncated' ? `${eventLine({ ...row, outFile: '' }, '')}: read the recorded output and act`
   : row.event === 'failed' ? `worker ${clean(row.name ?? row.thread ?? '-', 120).trim()} failed: ${row.reason === 'incoherent-final' ? 'incoherent-final; ' : ''}${readResultInstruction(row)} (${eventIdentity(row)})`
   : `worker ${eventLine({ ...row, name: String(row.name ?? row.thread ?? '-').slice(0, 120), outFile: '' }, '').replaceAll('\t', ' ').trim()}: ${readResultInstruction(row)}`;
@@ -787,7 +789,7 @@ export const lifecycle = (metadata, { staged = false } = {}) => {
   const launcher = launcherIdentity(metadata.owner), owner = resolveOwner(metadata.owner);
   const state = { name: null, thread: null, account: 'main', model: null, exit: null, outFile: null, logFile: null, finalLine: '',
     startedAt: Date.now(), ...metadata, launcher, owner, runId: randomUUID(), pid: process.pid, pidIdentity: processIdentity(process.pid), parentPid: process.ppid };
-  let ended = false, result = null, mayRun = false;
+  let ended = false, result = null, mayRun = false, terminalRecord;
   let visible = !staged;
   const emit = (event, extra = {}) => {
     if (!visible) return null;
@@ -804,12 +806,15 @@ export const lifecycle = (metadata, { staged = false } = {}) => {
     owner, sessionId: launcher.sessionId,
     activate: () => { if (!visible) { visible = true; emit('running'); } },
     metadata: () => ({ ...state }),
+    terminal: () => terminalRecord,
     set: (extra) => Object.assign(state, extra),
     update: (extra) => { Object.assign(state, extra); emit('running'); },
     result: (event, extra = {}) => { result = event; Object.assign(state, extra); },
     end: (code) => { if (ended) return; ended = true;
-      emit(result ?? (code === 0 ? 'finished' : code === 4 ? 'stalled' : code === 8 || code === 9 ? 'needs-user' : 'failed'),
-        { exit: code, mayRun: !state.settled && (mayRun || !!state.mayRun || code === 4) }); },
+      terminalRecord = emit(result ?? (code === 0 ? 'finished' : code === 4 ? 'stalled' : code === 8 || code === 9 ? 'needs-user' : 'failed'),
+        { exit: code, mayRun: !state.settled && (mayRun || !!state.mayRun || code === 4) });
+      if (terminalRecord?.event === 'incomplete-report') process.stderr.write(`${terminalRecord.finalLine}\n`);
+    },
     signal: (signal) => { result = 'follower-ended'; mayRun = !!state.thread; Object.assign(state, { signal }); },
     warning: () => {
       let hint = false; try { const s = fs.fstatSync(1); hint = (s.isFIFO() || s.isFile()) && !!process.env.CLAUDECODE && !!owner; } catch {}

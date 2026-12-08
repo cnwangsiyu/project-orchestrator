@@ -18,7 +18,7 @@ export function canonicalPath(value, cwd = process.cwd()) {
   }
 }
 
-const optionKeys = ['cwd', 'task-dir', 'out', 'log', 'brief', 'trusted-cwd'];
+const optionKeys = ['cwd', 'task-dir', 'out', 'log', 'brief', 'report-file', 'trusted-cwd'];
 export function canonicalPathOptions(opts, boundedRes = opts['needs-res'] && opts.sandbox !== 'danger-full-access') {
   for (const key of optionKeys) {
     // The bounded launcher must validate these inputs before resolving aliases.
@@ -32,7 +32,7 @@ export function canonicalPathOptions(opts, boundedRes = opts['needs-res'] && opt
 export const canonicalBriefPrompt = (prompt, cwd = process.cwd()) => prompt.replace(/\bRead ([^\n]*?brief\.md) and follow it\./g,
   (_, brief) => `Read ${canonicalPath(brief, cwd)} and follow it.`);
 
-const pathFlags = new Set(['--cwd', '--task-dir', '--out', '--log', '--brief', '-C', '--cd', '-o', '--output-last-message']);
+const pathFlags = new Set(['--cwd', '--task-dir', '--out', '--log', '--brief', '--report-file', '-C', '--cd', '-o', '--output-last-message']);
 export function canonicalLaunchArgv(args, cwd = process.cwd()) {
   const next = [...args];
   let promptCwd = cwd;

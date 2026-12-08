@@ -384,6 +384,7 @@ async function activityState(shared, rulesFile, signal, now) {
     if (!at || Date.parse(at) < cutoff || !row.project || !(row.task || row.name)) return;
     const task = string(row.task) || string(row.name);
     if (row.event === 'finished') events.push({ at, project: resolve(string(row.project)), text: `${task} 已完成`, tone: 'ok' });
+    else if (row.event === 'incomplete-report') events.push({ at, project: resolve(string(row.project)), text: `${task} 报告不完整（INCOMPLETE-REPORT）`, tone: 'warn' });
     else if (row.event === 'failed') events.push({ at, project: resolve(string(row.project)),
       text: row.status === 'interrupted' ? `${task} 已中断` : `${task} 失败`, tone: row.status === 'interrupted' ? 'warn' : 'bad' });
     else if (row.event === 're-routed') {
@@ -451,7 +452,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const workerItems = await readWorkerItems({ shared, signal });
       for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
-      const summarize = items => items.map(item => ({ at: item.at, label: workerItemLine({ ...item, resultFile: null }, now) }));
+      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now)}; owner ${item.owner}` }));
       const rows = await Promise.all([...ids].map(async project => {
         const items = workerItems.filter(item => aliases.same(item.project, project));
         const results = items.length ? { workerItems: summarize(items) } : {};

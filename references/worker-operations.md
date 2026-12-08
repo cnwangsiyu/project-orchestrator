@@ -91,7 +91,7 @@ only when the prior follower is gone and the hub evidence calls for it. An armed
 finished workers first. Info/progress notes do not wake, risk/scope/ask do; default debounce is 45 s.
 Use [worker inbox](worker-inbox.md) for identity, `mine`, reply and durable recovery.
 
-A report opens with `## Summary` (<=20 lines); `report-summary.mjs <task dir>` prints <=3 KB. Delegate
+A report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines); `report-summary.mjs <task dir>` prints <=3 KB. Delegate
 full transcripts, multi-file evidence and long reports to a worker. The nightly `orch-usage.mjs`
 measures own output, edits, tests/builds, browser/screenshots, polling and compactions. No foreground
 sleep loops. A tracked exit watcher is notification, not an excuse to poll from the main session.
@@ -204,7 +204,7 @@ Standard full-suite brief sentence: `Run node scripts/test/run-all.mjs; it sched
 CN-devbox/local split and prints one combined result. Use --on local only when the brief requires
 the whole suite on this machine; never add --no-claim without recording SUITE_NO_CLAIM_REASON.`
 
-A task keeps brief.md/report.md; report starts with <=20-line Summary: outcome, changes/commits,
+A task keeps brief.md/report.md; the report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines): outcome, changes/commits,
 verification, user decisions and risks. Final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED`,
 with concrete model/effort/account. --out is separate from requested deliverables. A QUESTION or
 BLOCKED report is not an accepted result; resume eligible context with the resolved answer.
