@@ -188,12 +188,12 @@ export async function main(argv) {
     return reconcileRun(candidate.out,by,{candidate,manual:true,noArtifacts:flags.length===1});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
   const state = { cancel: 0, children: new Set(), values: [] }, runId = maskScope.runId;
-  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch;
+  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch, resourceYield = false;
   const requestCancel = () => cancelRequest ??= remote('request_cancel', { runId, slot: lease.slot }).catch(error => ({ error: error.message }));
   const stop = () => {
     state.cancel = 143;
@@ -285,7 +285,7 @@ export async function main(argv) {
     await operation('prepare', data, { state });
     if (opts.idleOnly) {
       const marker = path.join(shared(), 'locks', `${lease.slot}.d`, 'yield-requested');
-      yieldWatch = setInterval(() => { if (fs.existsSync(marker)) stop(); }, 250);
+      yieldWatch = setInterval(() => { if (fs.existsSync(marker)) { resourceYield = true; stop(); } }, 250);
     }
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
@@ -360,9 +360,14 @@ export async function main(argv) {
       // Even a missing launch/receipt remains owned. No timeout reclaims it.
       await ctl(['retain-remote', lease.slot, '--by', opts.by, '--note', evidence.recoveryReason || 'cleanup-unconfirmed']).catch(() => {});
     }
-    evidence.clean = clean; write(path.join(opts.out, 'summary.json'), evidence);
+    evidence.clean = clean; evidence.resourceYield = resourceYield; write(path.join(opts.out, 'summary.json'), evidence);
     clearInterval(watch); clearInterval(yieldWatch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
     fs.rmSync(temp, { recursive: true, force: true });
+    if (resourceYield) {
+      if (clean) { console.error('mini2-run: NOT RUN reason=resource-busy'); return 75; }
+      console.error('mini2-run: resource yield cleanup UNVERIFIED; reservation retained');
+      return 1;
+    }
   }
 }
 

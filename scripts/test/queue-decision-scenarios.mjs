@@ -629,7 +629,7 @@ try {
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
   const contractShared=process.env.RULES_SHARED;
-  let episodeIndex=0;
+  let episodeIndex=0, queueWakeObserved=false;
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
     ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
@@ -909,11 +909,13 @@ try {
       if(overlap)assert.ok(readEvents().some(e=>e.kind==='queue-cutover-resolved'&&e.text.includes(tmp)));
     }
     if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
+    queueWakeObserved ||= readEvents().some(e=>e.kind==='queue-stalled'&&e.wake);
     console.log(`PASS one-step queue choice ${label}`);
   }
+  if(!contractsOnly&&!handoffOnly&&!process.argv.includes('--case')) assert.ok(queueWakeObserved,
+    'integration episodes retain the original stalled-queue wake assertion across isolated stores');
   process.env.RULES_SHARED=contractShared;
   if (contracts) {
-  assert.ok(readEvents().some(e=>e.kind==='queue-stalled'&&e.wake));
   process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
   f=fixture();
   fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify({...policy,queueAutoChoiceAfterNotices:2}));

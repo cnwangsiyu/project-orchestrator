@@ -84,6 +84,7 @@ assert.ok(!fs.existsSync(path.join(repo, 'scripts/test/devbox-run-scenarios.mjs'
 assert.equal(spawnSync('git', ['-C', repo, 'rev-list', '--count', ref], { encoding: 'utf8' }).stdout.trim(), '1');
 fs.appendFileSync(${JSON.stringify(mini2Calls)}, JSON.stringify({ args, allowed: allowed.length }) + '\\n');
 if (process.env.FAKE_MINI2_UNAVAILABLE) process.exit(2);
+if (process.env.FAKE_MINI2_BUSY) { console.error('mini2-run: NOT RUN reason=resource-busy'); process.exit(75); }
 fs.mkdirSync(out);
 const results = JSON.parse(process.env.FAKE_MINI2_RESULTS || '[{"file":"mini2-scenarios.mjs","pass":true,"exit":0,"error":null,"durationSec":0.1,"log":"/remote/fixture.log"}]');
 fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs: duration=0.100s exit=0\\nSUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
@@ -302,6 +303,11 @@ for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:
   assert.equal(row.status,'NOT RUN'); assert.equal(row.reason,'resource-busy'); assert.equal(row.pass,false);
 }
 const failFast = path.join(tmp, 'fail-fast.mjs'), firstFile = 'pipeline-invariants.mjs', laterFile = 'resource-scenarios.mjs';
+const raceReport=path.join(tmp,'busy-race.json');
+result=run(['--on','devbox','--files','mini2-scenarios.mjs','--no-local-retry','--report',raceReport],{FAKE_MINI2_BUSY:'1'});
+assert.equal(result.status,0,result.stderr);
+assert.match(result.stdout,/PASS with NOT RUN: mini2-scenarios.mjs/);
+assert.equal(JSON.parse(fs.readFileSync(raceReport)).results[0].reason,'resource-busy');
 fs.writeFileSync(failFast, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
 const original=cp.spawnSync; cp.spawnSync=(exe,args,opts)=>{
  if(args.at(-1)?.endsWith('/${firstFile}'))return{status:1,stdout:'first fixture failed',stderr:''};
