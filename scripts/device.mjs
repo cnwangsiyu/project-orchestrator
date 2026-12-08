@@ -19,6 +19,7 @@ import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 import { recordAndroidScreen } from './res/device-screenrecord.mjs';
+import { observabilityActions, observabilityOptions } from './lib/device-observe.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion } from './res/device-app-history.mjs';
 import { deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
@@ -55,6 +56,7 @@ const options = {
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
+  ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
   'verify-developer': ['bundle', 'name', 'out', 'manual'],
   volume: ['set', 'observe', 'app-receipt'],
@@ -91,7 +93,7 @@ function parse(verb, args, global = false, warn = console.error) {
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts'].includes(name)) {
+    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'audio', 'perfetto'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -518,7 +520,7 @@ function audioEvidence(output, bundle, pids) {
   return matches.join('\n');
 }
 
-function controller(id, profile, context, lease, checkLease, native, sharedRead = false) {
+function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = []) {
   let executedAt, firstDispatch;
   const invoke = async (exe, args, config) => {
     const result = await native(exe, args, config);
@@ -1658,6 +1660,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const actions = {
+    ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     info: async () => {
       const radio = radioView(radios.state(), expectedRadios);
       if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
@@ -2577,7 +2580,7 @@ async function main() {
     requireResult(start, 'ADB server startup');
   }
   const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fds) => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared');
+    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared', fds);
     if (!plan) { emit(await actions[verb](opts)); return; }
     const completed = [];
     for (const [action, arguments_] of plan) {
@@ -2594,7 +2597,7 @@ async function main() {
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
   if (profile.platform === 'android' && !plan) {
-    if (['logs', 'screenrecord'].includes(verb)) mode = 'passive';
+    if (['logs', 'screenrecord', 'record', 'perf'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';
     // App mutations still perform all existing ownership and approval checks.
     // Lease/ownership handoffs and plans always take the full exclusive lock.
