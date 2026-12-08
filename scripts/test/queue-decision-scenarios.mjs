@@ -4,23 +4,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {createSnapshot,parseTaskSpec,createTaskSpec} from '../lib/pipeline/index.mjs';
-import {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue} from '../lib/queue-decision.mjs';
-import {queueStallLabel} from '../lib/queue-stall-watch.mjs';
-import {saveQueue} from '../lib/worker-queue.mjs';
-import {companyCannotServeApprovalRef} from '../lib/pipeline/personal-fallback.mjs';
-import {readEvents,eventLine,hookEventLine} from '../lib/worker-events.mjs';
 const root=new URL('../../',import.meta.url).pathname.replace(/\/$/,''),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'queue-decisions-'));
 const now=Date.now(),min=60000,owner='c2987dae-1fac-5a84-a312-a29117f1b8c7',SOL='gpt-6.1-sol',TERRA='gpt-5.6-terra',ASTRA='gpt-6-astra';
 const policy=JSON.parse(fs.readFileSync(path.join(root,'references/personal-fallback.json')));
-const callerPath=process.env.PATH;
-const fixtureEnv={PATH:callerPath,HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',
+const bin=path.join(tmp,'bin');fs.mkdirSync(bin);
+fs.writeFileSync(path.join(bin,'claude'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$QUEUE_CLAUDE_ARGS"\nexit 0\n',{mode:0o755});
+const fixtureEnv={PATH:[bin,path.dirname(process.execPath),'/usr/bin','/bin','/usr/sbin','/sbin'].join(path.delimiter),
+  HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',QUEUE_CLAUDE_ARGS:path.join(tmp,'claude-args.log'),
   ROUTE_APPROVAL_FILE:path.join(tmp,'route-approvals.json'),RULES_SHARED:tmp,RES_DIR:tmp,CODEX_ACCOUNTS:path.join(tmp,'accounts.json'),
   QUOTA_CACHE:path.join(tmp,'quota.json'),ROUTE_SNAPSHOT_FILE:path.join(tmp,'snapshot.json'),ROUTE_LOG_FILE:path.join(tmp,'routes.jsonl'),
   PERSONAL_FALLBACK_FILE:path.join(tmp,'policy.json'),ROUTE_NOW:String(now),TRAE_PROBE:'0',QUOTA_LOG:'0'};
-const envBefore=new Map();
-for (const k of Object.keys(process.env)) {envBefore.set(k,process.env[k]);delete process.env[k];}
+// Some routing modules capture HOME and cache paths when imported.
+for (const k of Object.keys(process.env)) delete process.env[k];
 Object.assign(process.env,fixtureEnv);
+const {createSnapshot,parseTaskSpec,createTaskSpec}=await import('../lib/pipeline/index.mjs');
+const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue}=await import('../lib/queue-decision.mjs');
+const {queueStallLabel}=await import('../lib/queue-stall-watch.mjs');
+const {saveQueue}=await import('../lib/worker-queue.mjs');
+const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fallback.mjs');
+const {readEvents,eventLine,hookEventLine}=await import('../lib/worker-events.mjs');
 fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));fs.writeFileSync(process.env.QUOTA_CACHE,'{}');
 function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false) {
   const caps={search:true,vision:true},accounts=[['trae','trae',[SOL,TERRA]],['ttadk','ttadk',[SOL]],['main','chatgpt',models],...(bothPersonal ? [['b','chatgpt',models]] : []),['claude','claude',['opus','fable']]];
@@ -384,7 +386,8 @@ try {
       '--sandbox','workspace-write','--name',f.row.name,'--owner',owner,'--project','fixture',
       '--route-args',f.launch.defaults['route-args'],'--stall-min',reason==='disconnect'?'0.1':'0.01',
       '--log',path.join(tmp,`detached-${reason}.log`),'--out',path.join(tmp,`detached-${reason}.md`),'Read the same brief.'],
-      {env:{...process.env,REROUTE_FIXTURE:JSON.stringify({source:SOL,rpc:detachedRpc,watcherOnlyQueue:true,disconnect:reason==='disconnect'})},encoding:'utf8',timeout:10000});
+      {env:{...process.env,REROUTE_FIXTURE:JSON.stringify({source:SOL,rpc:detachedRpc,watcherOnlyQueue:true,
+        ...(reason==='stall'?{functionalSetupBudget:[600,8000]}:{disconnect:true})})},encoding:'utf8',timeout:15000});
     assert.equal(detached.error,undefined);assert.equal(detached.status,reason==='stall'?4:11,detached.stdout+detached.stderr);
     if(reason==='stall')assert.match(detached.stdout,/stalled: no events/);
     const detachedNotice=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));
@@ -452,11 +455,6 @@ try {
     fs.writeFileSync(process.env.ROUTE_LOG_FILE,'');
     const log=path.join(tmp,`${label}.log`),rpc=path.join(tmp,`${label}.rpc.jsonl`),out=path.join(tmp,`${label}.md`);
     const transport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
-    if(label==='claude-approved') {
-      const bin=path.join(tmp,'bin');fs.mkdirSync(bin,{recursive:true});
-      fs.writeFileSync(path.join(bin,'claude'),'#!/bin/sh\nprintf "%s\\n" "$@" > "$QUEUE_CLAUDE_ARGS"\nexit 0\n',{mode:0o755});
-      process.env.PATH=`${bin}:${callerPath}`;process.env.QUEUE_CLAUDE_ARGS=path.join(tmp,'claude-args.log');
-    }
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
     const age=label==='deadline-first-auto' ? 15 : mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
@@ -477,8 +475,17 @@ try {
         : ['--route-args',f.launch.defaults['route-args']]),'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30',
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const cancelCase=label.startsWith('cancel-');
-    const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:10000,queueAgeMin:age,complete:!cancelCase,completeDelayMs:3500,
+    const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
+    const expectInterrupt=firstAuto||label==='legacy-disabled'||manualInterrupt;
+    const followerTimeoutMs=20000;
+    // Don't let a fake natural completion race the approval/choice subprocesses
+    // or the follower's next queue poll. Only passive cases complete on a timer.
+    const config={source:SOL,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
+      complete:!cancelCase&&!selection&&!expectInterrupt,completeDelayMs:3500,
+      completeAfterOwnerChoice:!!selection&&!expectInterrupt,
       queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
+      // Exercise an approval arriving after the passive completion deadline.
+      ...(label==='claude-approved'?{queueOwnerDelayMs:4000}:{}),
       ...(mid?{midTurn:true,midWorkMinutes:24,midToolRunning:label==='mid-tool-running',midToolType:'mcpToolCall',
         midReadRunning:label==='mid-tool-race',queueWhileReporting:label==='mid-reporting',
         midWithoutReady:['mid-items-only','mid-server-request'].includes(label),midServerRequest:label==='mid-server-request',
@@ -490,14 +497,13 @@ try {
     if (label==='mid-no-fresh') config.noFreshQueue=true;
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
-    const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:15000});
+    const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
-    assert.equal(r.error,undefined,label);assert.equal(r.status,cancelCase?7:0,r.stderr+r.stdout);
+    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}`);assert.equal(r.status,cancelCase?7:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
-    const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
-    assert.equal(interrupts.length,firstAuto||label==='legacy-disabled'||manualInterrupt?1:0,label);
+    assert.equal(interrupts.length,expectInterrupt?1:0,label);
     const decisionFile=queueDecisionFile(f.row);
     assert.equal(fs.existsSync(decisionFile),!suppressed,`${label}: queue notice state`);
     const decision=suppressed?null:JSON.parse(fs.readFileSync(decisionFile));
@@ -559,7 +565,10 @@ try {
       assert.ok(reroute.route.pick.approvalRef?.startsWith('standing:'));assert.equal(reroute.route.needsUserOK.length,0);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
-    if(label==='claude-approved')assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');
+    if(label==='claude-approved') {
+      assert.equal(decision.status,'selected');
+      assert.ok(fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8').includes('--model\nopus\n'),'the approved option uses the tracked Claude launcher');
+    }
     if(cancelCase)assert.equal(calls.filter(c=>c.method==='thread/start').length,1,'unconfirmed cancellation cannot launch a replacement');
     if((!selection&&!firstAuto&&label!=='legacy-disabled')||selection?.id==='wait')assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     console.log(`PASS one-step queue choice ${label}`);
@@ -606,4 +615,4 @@ try {
     else assert.doesNotMatch(r.stdout,/delivered only when/);
     assert.ok(!fs.readFileSync(rpc,'utf8').includes('turn/interrupt'));
   }
-} finally {for (const k of Object.keys(process.env)) delete process.env[k];for (const [k,v] of envBefore)process.env[k]=v;fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}
+} finally {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:3});}

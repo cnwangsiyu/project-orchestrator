@@ -282,7 +282,9 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
 }
 const runSuite = async (suite, cwd = root) => {
   const timeout = suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
-    : suite.name === 'devbox-run-scenarios.mjs' ? 3600000 : 300000;
+    : suite.name === 'devbox-run-scenarios.mjs' ? 3600000
+    // This suite starts a real follower per case; concurrent runs can take over five minutes.
+    : suite.name === 'queue-decision-scenarios.mjs' ? 600000 : 300000;
   const started = performance.now();
   const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
   const options = { cwd, env: { ...fixtureEnv(directory), ...suite.overrides }, encoding: 'utf8', timeout, maxBuffer: 16 * 2 ** 20 };

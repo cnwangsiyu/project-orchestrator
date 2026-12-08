@@ -5,10 +5,12 @@ import { appendNote } from '../../lib/worker-events.mjs';
 import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mjs';
 import { saveQueue } from '../../lib/worker-queue.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
-if (config.functionalSetupBudget) {
-  // This case tests the 60 ms follow stall against queue patience, not cold startup/fsync timing.
+const setupBudget = config.functionalSetupBudget === true ? [60, 1000] : config.functionalSetupBudget;
+if (setupBudget) {
+  // Give the synthetic hub time to connect without changing the follow stall interval.
+  const [setupMs, allowedMs] = setupBudget;
   const timeout = globalThis.setTimeout;
-  globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 60 ? 1000 : ms, ...args);
+  globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === setupMs ? allowedMs : ms, ...args);
 }
 if (config.authGuard) {
   fs.appendFileSync(config.authGuard, JSON.stringify({ kind: 'guard-active', pid: process.pid }) + '\n');
@@ -138,8 +140,19 @@ globalThis.WebSocket = class {
           void replay().finally(()=>{Date.now=realNow;});
           return;
         }
+        const completeOriginal = () => {
+          notify('turn/completed', {turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE original completed'}]}});
+          if(config.queueWhileReporting) {
+            const realNow=Date.now;
+            notify('queue/status',{state:'queued',position:501});
+            const later=realNow()+6*60000;Date.now=()=>later;
+            notify('queue/status',{state:'queued',position:501});Date.now=realNow;
+          }
+        };
         if(config.queueOwnerSelect) {
+          const chooseAfter=performance.now()+(config.queueOwnerDelayMs??0);
           const timer=setInterval(()=>{
+            if(performance.now()<chooseAfter)return;
             let state;try{state=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'})));}catch{return;}
             if(state.status!=='waiting'||!state.options||config.chooseDuringTool&&!this.toolLive)return;
             const option=state.options.find(o=>Object.entries(config.queueOwnerSelect).every(([k,v])=>o[k]===v));
@@ -171,6 +184,7 @@ globalThis.WebSocket = class {
                 Date.now=realNow;
                 if(!config.noFreshQueue)notify('queue/status',{state:'queued',position:490});
               }
+              if(config.completeAfterOwnerChoice) completeOriginal();
             });
           },50);timer.unref();
         }
@@ -213,15 +227,7 @@ globalThis.WebSocket = class {
         Date.now = realNow;
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if (config.complete) setTimeout(() => {
-          notify('turn/completed', {turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE original completed'}]}});
-          if(config.queueWhileReporting) {
-            const realNow=Date.now;
-            notify('queue/status',{state:'queued',position:501});
-            const later=realNow()+6*60000;Date.now=()=>later;
-            notify('queue/status',{state:'queued',position:501});Date.now=realNow;
-          }
-        },config.completeDelayMs??30);
+        if (config.complete) setTimeout(completeOriginal,config.completeDelayMs??30);
       }, 15);
     });
   }
