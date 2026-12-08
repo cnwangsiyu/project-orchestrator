@@ -91,8 +91,9 @@ try {
   fs.writeFileSync(cached,fs.readFileSync(cached,'utf8').replace('"freeGiB":200','"freeGiB":NaN'));
   const invalid=JSON.parse(run('pool-capacity','mini2'))[mini];
   assert.equal(invalid.claims,0); assert.equal(invalid.gate,'invalid-metrics');
+  write('local-sample.json',{...localSample,at:Date.now()/1000});
   const localCached=path.join(root,'local-sample.json');
-  fs.writeFileSync(localCached,JSON.stringify({...localSample,at:Date.now()/1000}).replace('"load5":0','"load5":NaN'));
+  fs.writeFileSync(localCached,fs.readFileSync(localCached,'utf8').replace('"load5":0','"load5":NaN'));
   const invalidLocal=JSON.parse(run('pool-capacity','local'))[os.hostname()];
   assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'METRICS_UNAVAILABLE');
   assert.match(invalidLocal.reason,/load5; refresh:/);
