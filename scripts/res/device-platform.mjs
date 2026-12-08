@@ -1024,15 +1024,30 @@ export function platform(profile, target, invoke, cache) {
     return { state, ready: state === UNKNOWN ? UNKNOWN : state < profile.thermal.stateBelow, source: 'xctrace thermal intervals' };
   }
 
-  function androidUiDump(bundle, timeout, mode = 'debug-dialog', selection = null) {
+  function androidUiDump(bundle, timeout, mode = 'debug-dialog', selection = null, source = '', activity = '') {
     const extra = mode === 'owned-tree' ? fs.readFileSync(new URL('./device-interaction.py', import.meta.url), 'utf8') : '';
-    const parser = extra + '\n' + fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
-    // Use a PTY for /dev/tty; do not leave a raw UI dump on the device or host.
-    return invoke('sh', ['-c', `
-set -e
+    const fallback = source === 'activity-view' ? fs.readFileSync(new URL('./device-activity-tree.py', import.meta.url), 'utf8') : '';
+    const parser = extra + '\n' + fallback + '\n' + fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
+    // Keep native output in the pipe; return only the scoped parser's result.
+    const args = [target, bundle, parser, mode, JSON.stringify(selection), source, activity];
+    if (source === 'activity-view') {
+      // The exact component form of dumpsys activity uses the same Activity.dump()
+      // View Hierarchy as `top`, without requesting other foreground apps' state.
+      return invoke('sh', ['-c', `"$device_tool" -s "$1" shell "dumpsys activity '$2/$7'" | python3 -B -c "$3" "$2" "$4" "$5" "$6" "$7"`,
+        mode, ...args], { timeout, deviceTool: 'adb' });
+    }
+    if (!source) return invoke('sh', ['-c', `
 xml=$("$device_tool" -s "$1" shell -tt 'uiautomator dump /dev/tty') || exit 43
 printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
-`, mode, target, bundle, parser, mode, JSON.stringify(selection)], { timeout, deviceTool: 'adb' });
+`, mode, ...args], { timeout, deviceTool: 'adb' });
+    return invoke('sh', ['-c', `
+cmd='uiautomator dump /dev/tty'
+[ "$6" != uiautomator-compressed ] || cmd='uiautomator dump --compressed /dev/tty'
+xml=$("$device_tool" -s "$1" shell -tt "$cmd" 2>&1); rc=$?
+case "$xml" in *'<hierarchy'*) ;; *'could not get idle state'*|*'Timed out waiting for idle'*) exit 44;; esac
+[ "$rc" -eq 0 ] || exit 43
+printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
+`, mode, ...args], { timeout, deviceTool: 'adb' });
   }
 
   return {
@@ -1190,9 +1205,24 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
           windows: safeWindowRows(androidWindowGeometry(windowsSections(windowSections(windows))[0] ?? ''), window),
         } } };
     },
-    approvedUi: async (bundle, mode, selection) => {
-      const result = await androidUiDump(bundle, 8000, mode, selection);
+    approvedUi: async (bundle, mode, selection, inspectFocus) => {
+      const result = await androidUiDump(bundle, 8000, mode, selection, inspectFocus ? 'uiautomator' : '');
       if (result.code === 0 && !result.timedOut) return JSON.parse(result.stdout);
+      if (inspectFocus) {
+        const activity = await inspectFocus();
+        if (result.timedOut || result.code === 44) {
+          const compressed = await androidUiDump(bundle, 8000, mode, selection, 'uiautomator-compressed');
+          if (compressed.code === 0 && !compressed.timedOut) return JSON.parse(compressed.stdout);
+          const current = await inspectFocus();
+          if (activity && activity === current) {
+            const views = await androidUiDump(bundle, 8000, mode, selection, 'activity-view', current);
+            if (views.code === 0 && !views.timedOut) return JSON.parse(views.stdout);
+            await inspectFocus();
+          }
+          throw Object.assign(Error('Android UI did not reach idle and no focused activity view hierarchy was available; use a screenshot for coordinates'), { kind: 'NOT_IDLE' });
+        }
+        throw Object.assign(Error('Android did not return a valid accessibility hierarchy'), { kind: result.code === 42 ? 'HIERARCHY_INVALID' : 'UI_DUMP_FAILED' });
+      }
       // Never include native output from an unsuccessful hierarchy dump.
       const error = Error('Android UIAutomator dump unavailable');
       error.kind = 'UI_DUMP_UNAVAILABLE';

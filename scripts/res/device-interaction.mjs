@@ -57,12 +57,13 @@ export function interactionActions(api) {
       if (result.status !== 'PASS') fail(result.status, `iOS ${op}: ${result.status}`);
       return result;
     }
-    const read = async same => ios ? wda('tree') : approvedUiRead(bundle, 'owned-tree', {}, same);
-    const focus = window => ios ? wda('focus') : approvedUiFocus(bundle, window);
+    const read = async same => ios ? wda('tree') : approvedUiRead(bundle, 'owned-tree', {}, same, action === 'snapshot');
+    const focus = window => ios ? wda('focus') : approvedUiFocus(bundle, window, false, action === 'snapshot');
     const snapshot = async view => {
       await focus(view.window);
       const screenshot = await capture(out, () => focus(view.window));
-      return { device: id, focus: { bundle, window: view.window }, hierarchy: view.hierarchy, screenshot };
+      return { device: id, focus: { bundle, window: view.window }, hierarchy: view.hierarchy, screenshot,
+        ...(view.hierarchyInfo && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     };
     const failedCheck = async (kind, view) => {
       const { screenshot } = await snapshot(view);

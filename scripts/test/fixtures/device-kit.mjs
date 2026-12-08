@@ -442,7 +442,21 @@ else if (tool === 'xcrun') {
     if (s.pullDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.pullDelay);
     fs.writeFileSync(args[4], s.androidAPK);
   }
-  else if (action === 'shell' && args[3] === '-tt' && args[4] === 'uiautomator dump /dev/tty') {
+  else if (action === 'shell' && args[3] === 'dumpsys activity ' + "'" + bundle + "/.FixtureActivity'") {
+    if (s.activityViewChangesFocus) { s.background = true; save(); }
+    out(s.activityView ?? 'No activities match');
+  }
+  else if (action === 'shell' && args[3] === '-tt' && ['uiautomator dump /dev/tty', 'uiautomator dump --compressed /dev/tty'].includes(args[4])) {
+    // Virtual clock: an animated fixture view changes every frame. The stock dumper
+    // needs one quiet second; compression ignores unimportant-only changes.
+    if (s.framePeriodMs && !(args[4].includes('--compressed') && s.unimportantFrames)) {
+      let lastChange = 0;
+      for (let t = s.framePeriodMs; t <= 10000 && t - lastChange < 1000; t += s.framePeriodMs) {
+        s.animationFrame = (s.animationFrame ?? 0) + 1; lastChange = t;
+      }
+      save();
+      if (10000 - lastChange < 1000) { out('ERROR: could not get idle state.'); process.exit(0); }
+    }
     const mode = s.dumpSequence?.shift() ?? s.dumpMode;
     save();
     if (mode === 'empty') process.exit(0);

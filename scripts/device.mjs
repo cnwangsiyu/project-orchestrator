@@ -60,11 +60,11 @@ const options = {
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
-  keyevent: ['bundle', 'name', 'key', 'approved-card'],
+  keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
-  text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', ...wdaOptions],
+  text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
@@ -104,7 +104,8 @@ function parse(verb, args, global = false, warn = console.error) {
     const alias = verb === 'prepare-reclaim' && args[i] === '--' + releaseAlias;
     const name = alias ? 'owner-attests-release' : args[i].slice(2);
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
-      fail('USAGE', `unknown option for ${verb}`);
+      const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
+      fail('USAGE', `unknown option${flag} for ${verb}`);
     }
     if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
@@ -331,6 +332,7 @@ function writeNew(file, value) {
 }
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const emit = value => process.stdout.write(json(value));
+const failureReceipt = error => ({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
 
 // Android can re-read the APK. On iOS a pinned test needs provenance from an
 // install we verified during this lease, tied to the live install location.
@@ -1303,11 +1305,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return null;
   }
 
-  async function approvedUiFocus(bundle, sameWindow, reportForeign = false) {
+  function inspectionError(error) {
+    if (['SCREEN_LOCKED_SECURE', 'SCREEN_LOCKED', 'SCREEN_LOCK_UNVERIFIED'].includes(error.kind)) {
+      fail('KEYGUARD', error.message, { ...error.details, screenStatus: error.kind });
+    }
+    throw error;
+  }
+
+  async function approvedUiFocus(bundle, sameWindow, reportForeign = false, inspect = false) {
     const issue = androidScreenIssue(await readAndroidScreen());
-    if (issue) throw issue;
+    if (issue) { if (inspect) inspectionError(issue); throw issue; }
     const { foreground, focus } = await device.launchForeground(bundle, { wait: false });
     const current = focus.mCurrentFocus, resumed = focus.topResumedActivity;
+    if (inspect && current?.dialog === 'KEYGUARD') fail('KEYGUARD', 'Android keyguard owns the focused window');
     if (reportForeign && current?.packageName && current.packageName !== bundle) {
       fail('FOREIGN_FOCUS', `focused Android package is ${current.packageName}, not ${bundle}`,
         { focusedPackage: current.packageName });
@@ -1317,16 +1327,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || (sameWindow && sameWindow !== current.window.id)) {
       fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focused window');
     }
-    return current.window.id;
+    return inspect ? current : current.window.id;
   }
 
-  async function approvedUiRead(bundle, mode, selection, sameWindow) {
+  async function approvedUiRead(bundle, mode, selection, sameWindow, inspect = false) {
     const reportForeign = mode === 'ui-owned-dump';
-    const window = await approvedUiFocus(bundle, sameWindow, reportForeign);
-    const view = await device.approvedUi(bundle, mode, selection);
-    await approvedUiFocus(bundle, window, reportForeign);
+    const screenReadiness = inspect && await androidScreenReady().catch(inspectionError);
+    const owner = await approvedUiFocus(bundle, sameWindow, reportForeign, inspect);
+    const window = inspect ? owner.window.id : owner;
+    const inspectFocus = inspect && (async () => (await approvedUiFocus(bundle, window, reportForeign, true)).activity);
+    const view = await device.approvedUi(bundle, mode, selection, inspectFocus);
+    await approvedUiFocus(bundle, window, reportForeign, inspect);
     if (!view.ownedRoot) fail('FOREGROUND_MISMATCH', 'the Android UI hierarchy does not belong to the approved app');
-    return { window, ...view };
+    return { window, ...view, ...(inspect && { screenReadiness }) };
   }
 
   const approvedUiGrant = async (opts, action) => {
@@ -2327,10 +2340,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (device.ios) fail('USAGE', 'ui-dump is Android-only');
       const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
       const { labels, approved } = await approvedUiGrant(opts, 'ui-dump');
-      const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels });
+      const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels }, undefined, !approved);
       logAccountAction('ui-dump', opts.bundle, approved ? opts['approved-card'] : undefined);
       writeNew(out, view.dump + '\n');
-      return { bundle: opts.bundle, out, foreground: true };
+      return { bundle: opts.bundle, out, foreground: true, ...(!approved && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     },
     tap: async opts => {
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
@@ -2341,7 +2354,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const kind = pointTap ? 'point' : kinds[0], value = pointTap ? opts.x + ',' + opts.y : opts['element-' + kind], row = opts['row-text'];
       if (value.includes('@row:') || row?.includes('@row:')) fail('USAGE', 'use --row-text for the row anchor');
       if (device.ios) return iosTap(opts, kind, value);
-      if (opts.out || wdaOptions.some(name => opts[name])) fail('USAGE', 'WDA options apply only to iOS');
       const account = !!opts['approved-card'] && protectedIdentity(opts.bundle, opts.name);
       if (account && pointTap) fail('PROTECTED_APP', 'account apps require card-scoped element selectors');
       const uiSelector = kind + ':' + value + (row === undefined ? '' : '@row:' + row);
@@ -2988,19 +3000,33 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   };
   const guarded = Object.fromEntries(Object.entries(actions).map(([action, run]) => [action, async (opts, deferRunnerCleanup = false) => {
     executedAt = firstDispatch = undefined;
-    let failed, result;
+    let failed, result, receiptFd;
     try {
+      if (!device.ios && ['tap', 'text', 'keyevent'].includes(action)) {
+        const unsupported = wdaOptions.find(name => opts[name] !== undefined);
+        if (unsupported) fail('USAGE', `--${unsupported} applies only to iOS`);
+        if (opts.out) {
+          (opts['approved-card'] ? taskOutputAvailable : outputAvailable)(opts.out);
+          // Reserve before sending input, not after an irreversible tap or key.
+          receiptFd = fs.openSync(path.resolve(opts.out), 'wx', 0o600);
+        }
+      } else if (device.ios && action === 'text' && opts.out) {
+        fail('USAGE', '--out on text applies only to Android');
+      }
       if (!['uninstall', 'install', 'reclaim-run', 'run-test'].includes(action) && !opts.name && bundlePattern.test(opts.bundle ?? '')) {
         const registered = registryRow(opts.bundle)?.name;
         opts.name = profile.appRegistryNameAliases?.[opts.bundle]?.[registered] ?? registered;
       }
       const output = await run(opts);
       result = { ...timestamp(), ...output };
+      if (receiptFd !== undefined) fs.writeFileSync(receiptFd, json(result));
     } catch (error) {
       failed = error;
       if (executedAt) error.details = { ...error.details, ...timestamp() };
+      if (receiptFd !== undefined && !result) fs.writeFileSync(receiptFd, json(failureReceipt(error)));
       throw error;
     } finally {
+      if (receiptFd !== undefined) fs.closeSync(receiptFd);
       if (!deferRunnerCleanup || !runnerBackend) {
         const close = closeRunner;
         closeRunner = runnerBackend = undefined;
@@ -3222,6 +3248,6 @@ async function operate(verb, id, opts, profile, context, leased) {
 
 main().catch(error => {
   console.error(error.message.startsWith('needs human:') ? error.message : `res device: ${error.message}`);
-  emit({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
+  emit(failureReceipt(error));
   process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : 1;
 });
