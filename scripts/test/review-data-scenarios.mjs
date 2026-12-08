@@ -15,7 +15,7 @@ const routeLog = path.join(tmp, 'routes.jsonl'), quotaLog = path.join(tmp, 'quot
 const now = Date.now(), h = 3600000, reset = now + h, start = reset - 24 * h;
 for (const dir of [home, bin, sessions]) fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
-if (process.argv[2] === '--help') console.log("  --model 'fixture-model'");
+if (process.argv[2] === '--help') console.log("  --model <model> 'fixture-model'\n  --help Show help");
 else if (process.argv[2] === '--version') console.log('fixture-version');
 else process.exitCode = 8;
 `, { mode: 0o755 });
