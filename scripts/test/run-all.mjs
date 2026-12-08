@@ -275,8 +275,9 @@ if ((fullRun || darwinFallback) && (suites.length || shardFailures.length)) {
         process.once('exit', releaseClaim);
         for (const [signal, code] of [['SIGINT', 130], ['SIGHUP', 129], ['SIGTERM', 143]]) process.once(signal, () => { releaseClaim(); process.exit(code); });
       } else {
-        const after = capacity();
-        throw Error(`suite slot unavailable after ${claimTimeout} minutes (${after.row?.gate ?? 'unknown'}); refusing unguarded fallback`);
+        const after = capacity(claimProfile);
+        const verdict = acquired.stderr?.split('\n').findLast(line => /^res local: (?:local admission busy|METRICS_UNAVAILABLE|invalid-config): /.test(line));
+        throw Error(`suite slot refused (${verdict ?? after.row?.gate ?? 'unknown'}; timeout ${claimTimeout} min); refusing unguarded fallback`);
       }
     }
   }
