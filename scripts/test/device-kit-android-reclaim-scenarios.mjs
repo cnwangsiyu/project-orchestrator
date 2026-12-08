@@ -83,6 +83,7 @@ withDeviceFixture(({ res, dir, env, context, project, lease, register, update, r
   assert.equal(row().task, context[5]);
   assert.equal(row().replacement, undefined);
   assert.equal(row().reclaim, undefined);
-  assert.match(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'), /mode=owner-reclaim owner=previous-owner borrower=fixture approver=loan-window-ended/);
+  assert.match(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'),
+    /mode=owner-reclaim owner=previous-owner borrower=fixture release=legacy-window-attestation ended-at=2020-01-01T00:00:00.000Z/);
   console.log('device-kit android-reclaim scenarios passed');
 });

@@ -1056,8 +1056,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5"
       return {
         team: row.Entitlements?.['com.apple.developer.team-identifier'] ?? row.TeamIdentifier,
         applicationId: row.Entitlements?.['application-identifier'] ?? row.ApplicationIdentifier,
-        ...(row.Container && { container: row.Container }),
-        ...((row.CDHash ?? row.CodeDirectoryHash ?? row.cdhash) && { cdhash: row.CDHash ?? row.CodeDirectoryHash ?? row.cdhash }),
+        ...(typeof row.Container === 'string' && row.Container.startsWith('/') && { container: row.Container }),
         developerSigned: row.Entitlements?.['get-task-allow'] === true
           || /^(?:Apple Development|iPhone Developer)(?::|$)/.test(row.SignerIdentity ?? '') ? true
           : row.Entitlements?.['get-task-allow'] === false ? false : undefined,

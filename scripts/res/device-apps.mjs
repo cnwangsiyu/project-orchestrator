@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Private storage helper for `res device-app`.  The public interface and lease
 // check live in res; keeping JSON I/O here makes updates atomic and testable.
-import fs from 'node:fs';
-import path from 'node:path';
 import { normalizeUrlScheme } from './device-url.mjs';
-import { matchesInstallProof } from './device-install-proof.mjs';
 import { logDeviceAppVersion } from './device-app-history.mjs';
+import { deviceAppState, loanWindowInstant } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
+if (!root) fail('device-app registry root required');
+const { readState, withLock, writeState } = deviceAppState(root, fail);
 const text = (value, label) => {
   if (typeof value !== 'string' || !value || value.length > 240 || /[\n\r\0]/.test(value)) fail(`invalid ${label}`);
   return value;
@@ -16,19 +16,6 @@ const text = (value, label) => {
 const deviceId = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? value : fail('invalid device id');
 const project = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? value : fail('invalid project');
 const bundle = value => /^[A-Za-z0-9._-]{1,255}$/.test(value ?? '') && value.includes('.') ? value : fail('invalid bundle id');
-const statePath = path.join(path.resolve(root), 'device-apps.json');
-const lockPath = `${statePath}.lock`;
-
-function readState() {
-  try {
-    const value = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    if (value?.schema !== 1 || typeof value.devices !== 'object' || !value.devices || Array.isArray(value.devices)) throw Error('schema');
-    return value;
-  } catch (error) {
-    if (error.code === 'ENOENT') return { schema: 1, devices: {} };
-    fail('device-app registry is invalid; refusing to use it');
-  }
-}
 function record(state, device, id) {
   const byDevice = state.devices[device];
   const value = byDevice?.[id];
@@ -39,23 +26,6 @@ function record(state, device, id) {
     fail('device-app registry has invalid URL schemes; refusing to use it');
   }
   return value;
-}
-function withLock(fn) {
-  const until = Date.now() + 3000;
-  for (;;) {
-    try { fs.mkdirSync(lockPath, { mode: 0o700 }); break; }
-    catch (error) {
-      if (error.code !== 'EEXIST' || Date.now() >= until) fail('device-app registry is busy; retry', 2);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
-  const release = () => fs.rmdirSync(lockPath);
-  // Validation may exit the process directly; in that case `finally` does not run.
-  process.once('exit', release);
-  try { return fn(); } finally {
-    process.removeListener('exit', release);
-    release();
-  }
 }
 function outputCheck(value, caller, expected) {
   if (!value) { console.log('UNREGISTERED'); process.exitCode = 5; return; }
@@ -83,26 +53,6 @@ if (action === 'check') {
     || old.reclaim?.project === leaseProject && old.reclaim.task === leaseTask && loan.owner === leaseProject)) {
     fail('replacement does not belong to the lease project/task');
   }
-} else if (action === 'bind-install-proof' || action === 'prepare-reclaim') {
-  const [deviceValue, idValue, expectedValue, detailValue] = args;
-  if (args.length !== 4) fail('device-app proof/reclaim arguments invalid');
-  const device = deviceId(deviceValue), id = bundle(idValue);
-  const expected = JSON.parse(expectedValue), detail = JSON.parse(detailValue);
-  withLock(() => {
-    const state = readState(), old = record(state, device, id);
-    if (!old || JSON.stringify(old) !== JSON.stringify(expected)) fail('device-app registry changed before proof/reclaim binding');
-    if (action === 'bind-install-proof') {
-      if (detail.project !== old.project || detail.task !== old.task || detail.identity?.bundle !== id
-        || detail.identity.name !== old.name || detail.identity.version !== old.version
-        || !matchesInstallProof(detail, detail.identity)) fail('invalid install proof');
-      old.installProof = detail;
-    } else {
-      if (old.replacement?.phase !== 'active' || old.replacement.owner !== detail.project
-        || old.project !== detail.borrower || old.task !== detail.borrowerTask || old.reclaim) fail('invalid owner reclaim');
-      old.reclaim = detail;
-    }
-    writeState(state);
-  });
 } else if (action === 'prepare-self') {
   const [deviceValue, idValue, expectedValue, loanValue] = args;
   if (args.length !== 4) fail('device-app preparation arguments invalid');
@@ -143,13 +93,14 @@ if (action === 'check') {
     writeState(state);
   });
 } else if (action === 'claim') {
-  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = '', ...schemes] = args;
+  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = '', windowEnd = '', ...schemes] = args;
   if (args.length < 6 || schemes.length > 16) fail('device-app claim internal arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue), caller = project(projectValue);
   const name = text(nameValue, 'app name'), version = text(versionValue, 'app version'), task = text(taskValue, 'task');
   const transfer = transferValue && text(transferValue, 'transfer approver');
   const reason = reasonValue && text(reasonValue, 'transfer reason');
   if ((transfer && !reason) || (!transfer && reason)) fail('transfer needs approver and reason');
+  if (windowEnd && (!prepareHash || !Number.isFinite(loanWindowInstant(windowEnd)))) fail('invalid prepared loan window end');
   const urlSchemes = [...new Set(schemes.map(normalizeUrlScheme))];
   if (urlSchemes.includes(null) || (urlSchemes.length && (transfer || prepareHash || finishValue))) {
     fail('URL schemes must be valid and registered on an ordinary claim');
@@ -164,7 +115,7 @@ if (action === 'check') {
         fail('replacement preparation requires the current owner, recipient, reason and SHA-256');
       }
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
-        approvedBy: transfer, reason };
+        approvedBy: transfer, reason, ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
     } else if (finishValue) {
       const { expected, previousName, reclaiming, approvedCard, sha256, original } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(expected)) {
@@ -179,6 +130,7 @@ if (action === 'check') {
         && loan.name === name && loan.version === version) {
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason,
+          ...(loan.loanWindowEndsAt && { loanWindowEndsAt: loan.loanWindowEndsAt }),
           ...(original && { original: loan.original ?? original }), ...(sha256 && { sha256 }),
           ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }),
           ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }) };
@@ -211,10 +163,4 @@ if (action === 'check') {
   console.log(`${prepareHash ? 'PREPARED' : 'CLAIMED'} ${device} ${id}`);
 } else {
   fail('unknown device-app action');
-}
-
-function writeState(state) {
-  const temporary = `${statePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(temporary, statePath);
 }

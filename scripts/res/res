@@ -1014,8 +1014,8 @@ res note <id> --by <session> --note "<pitfall and workaround>"
                                       append a dated pitfall to notes/<id>.md (shown on every take)
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
-res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256>] | --prepare-replacement <sha256> --approved-card <card>]
-res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> --approved-card <card> --reason <release reason> (--release-approved-by <borrower> | --loan-window-ended-at <past ISO time>)
+res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
+res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> --approved-card <card> --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
 Devices show their live link (usbmux / devicectl / adb). take refuses a device that is not connected
@@ -4986,7 +4986,7 @@ cmd_note() {
 
 cmd_device_app() {
   local action="${1:-}"; shift || true
-  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= ended=
+  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= ended= window_end=
   local -a schemes=()
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
@@ -5004,8 +5004,9 @@ cmd_device_app() {
       --reason) reason="$2" ;;
       --prepare-replacement) prepare="$2" ;;
       --prepare-reclaim) reclaim="$2" ;;
-      --release-approved-by) release="$2" ;;
+      --owner-attests-release) release="$2" ;;
       --loan-window-ended-at) ended="$2" ;;
+      --loan-window-ends-at) [ -n "$2" ] || die '--loan-window-ends-at needs an ISO timestamp'; window_end="$2" ;;
       --finish-replacement) finish="$2" ;;
       --approved-card) [ -n "$2" ] || die 'device-app claim needs a card ID'; card="$2" ;;
       --url-scheme) [ "$action" = claim ] || die '--url-scheme requires device-app claim'; schemes+=("$2") ;;
@@ -5014,8 +5015,12 @@ cmd_device_app() {
     shift 2
   done
   if [ -n "$reclaim$release$ended" ]; then
-    [ "$action" = claim ] && [ -n "$reclaim" ] && [ -n "$card" ] && [ -n "$reason" ] && [ -z "$transfer$prepare$finish" ] && [ ${#schemes[@]} -eq 0 ] ||
+    [ "$action" = claim ] && [ -n "$reclaim" ] && [ -n "$card" ] && [ -n "$reason" ] && [ -z "$transfer$prepare$finish$window_end" ] && [ ${#schemes[@]} -eq 0 ] ||
       die 'owner reclaim needs claim, --prepare-reclaim, --approved-card, --reason and release/window evidence'
+  fi
+  if [ -n "$window_end" ]; then
+    [ "$action" = claim ] && [ -n "$transfer" ] && [ -n "$prepare" ] && [ -z "$finish$card" ] && [ ${#schemes[@]} -eq 0 ] ||
+      die '--loan-window-ends-at requires cross-project replacement preparation'
   fi
   registry_record "$device_id" || die "unknown resource '$device_id'"
   [ "$REG_KIND" = device ] || die "'$device_id' is not a shared device"
@@ -5039,7 +5044,7 @@ cmd_device_app() {
       [ "$(field "$device_id" by)" = "$holder" ] || die "device-app claim requires '$holder' to hold '$device_id'"
       if [ -n "$reclaim" ]; then
         local -a reclaim_evidence=()
-        [ -z "$release" ] || reclaim_evidence+=(--release-approved-by "$release")
+        [ -z "$release" ] || reclaim_evidence+=(--owner-attests-release "$release")
         [ -z "$ended" ] || reclaim_evidence+=(--loan-window-ended-at "$ended")
         exec node "$(dirname "$helper")/../device.mjs" prepare-reclaim "$device_id" \
           --by "$holder" --project "$app_project" --task "$app_task" --bundle "$bundle_id" \
@@ -5071,7 +5076,7 @@ cmd_device_app() {
             die 'replacement completion does not match the project/task lease'
         fi
       fi
-      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish" ${schemes[@]+"${schemes[@]}"}
+      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish" "$window_end" ${schemes[@]+"${schemes[@]}"}
       ;;
   esac
 }

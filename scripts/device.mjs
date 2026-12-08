@@ -21,6 +21,7 @@ import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion } from './res/device-app-history.mjs';
+import { deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -36,7 +37,8 @@ const options = {
   'screen-state': ['out'],
   'ensure-unlocked': ['bundle', 'name', 'out', 'offline-ok'],
   'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card'],
-  'prepare-reclaim': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'release-approved-by', 'loan-window-ended-at', 'reason'],
+  'prepare-reclaim': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'owner-attests-release', 'loan-window-ended-at', 'reason'],
+  'cancel-reclaim': ['bundle'],
   'cancel-replacement': ['bundle', 'approved-card'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok'],
@@ -607,6 +609,28 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const registryRow = bundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .find(row => row.bundle === bundle);
 
+  async function updateDeviceApp(bundle, expected, update) {
+    const { readState, withLock, writeState } = deviceAppState(root,
+      (message, code) => fail(code === 2 ? 'REGISTRY_BUSY' : 'TRANSFER_REQUIRED', message));
+    for (let attempt = 0; ; attempt++) {
+      checkLease();
+      try {
+        return withLock(() => {
+          checkLease();
+          const state = readState(), current = state.devices[id]?.[bundle];
+          if (!current || JSON.stringify(current) !== JSON.stringify(expected)) {
+            fail('TRANSFER_REQUIRED', 'device-app registry changed before update');
+          }
+          update(current);
+          writeState(state);
+        });
+      } catch (error) {
+        if (error.kind !== 'REGISTRY_BUSY' || attempt === 2) throw error;
+        await delay(250 * (attempt + 1));
+      }
+    }
+  }
+
   async function persistedIOSProof(opts, app, row = registryRow(app.bundle)) {
     const proof = row?.installProof;
     if (!proof || proof.project !== row.project || proof.task !== row.task
@@ -791,7 +815,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
       const installedSha256 = device.ios ? identity && (cache.get(bundle, identity)?.sha256
-        ?? (await persistedIOSProof(opts, app, row))?.sha256) : !app.split && app.sha256;
+        ?? (['terminate', 'screenshot'].includes(action) ? (await persistedIOSProof(opts, app, row))?.sha256 : undefined))
+        : !app.split && app.sha256;
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
@@ -864,10 +889,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const { bundle: _current, ...current } = registryRow(bundle) ?? {};
     if (JSON.stringify(current) !== JSON.stringify(row)) fail('TRANSFER_REQUIRED', 'loan registry changed before stop');
-    logAccountAction('loan-stop', bundle, opts['approved-card'] ?? '-',
-      ` mode=${prepared ? 'prepared-transfer' : 'owner-reclaim'} owner=${prepared ? row.project : loan.owner} borrower=${prepared ? context.project : row.project} approver=${prepared ? loan.approvedBy : reclaim.releaseApprovedBy ?? 'loan-window-ended'} reason=${masked(prepared ? loan.reason : reclaim.reason)}`);
+    logAccountAction('loan-stop', bundle, opts['approved-card'],
+      ` mode=${prepared ? 'prepared-transfer' : 'owner-reclaim'} owner=${prepared ? row.project : loan.owner} borrower=${prepared ? context.project : row.project}`
+      + (prepared ? ` approver=${loan.approvedBy}` : reclaimEvidence(reclaim, loan))
+      + ` reason=${masked(prepared ? loan.reason : reclaim.reason)}`);
     return { ...await stop(opts, app, !device.ios), owner: prepared ? row.project : loan.owner,
       borrower: prepared ? context.project : row.project, mode: prepared ? 'prepared-transfer' : 'owner-reclaim' };
+  }
+
+  function reclaimEvidence(reclaim, loan) {
+    const borrower = reclaim.ownerAttestsRelease ?? reclaim.releaseApprovedBy;
+    if (borrower) return ` release=owner-attestation attested-borrower=${borrower}`;
+    return ` release=${loan.loanWindowEndsAt ? 'recorded-window-ended' : 'legacy-window-attestation'} ended-at=${reclaim.loanWindowEndedAt}`;
   }
 
   function androidFocusSummary(focus) {
@@ -1842,17 +1875,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     'prepare-reclaim': async opts => {
       const { bundle, name, version, sha256, reason } = opts;
-      const releaseApprovedBy = opts['release-approved-by'], endedAt = opts['loan-window-ended-at'];
+      const ownerAttestsRelease = opts['owner-attests-release'], endedAt = opts['loan-window-ended-at'];
+      const end = loanWindowInstant(endedAt);
       if (!bundlePattern.test(bundle ?? '') || !textLine(name) || !/^.+\/\d+$/.test(version ?? '')
         || !provenancePattern.test(sha256 ?? '') || !textLine(reason) || reason.trim().length < 12
-        || !!releaseApprovedBy === !!endedAt || endedAt && (!Number.isFinite(Date.parse(endedAt)) || Date.parse(endedAt) > Date.now())) {
-        fail('USAGE', 'reclaim preparation needs name/version, pinned SHA, card, reason and borrower release or a past loan-window-ended-at');
+        || !!ownerAttestsRelease === !!endedAt || endedAt && (!Number.isFinite(end) || end > Date.now())) {
+        fail('USAGE', 'reclaim preparation needs name/version, pinned SHA, card, reason and --owner-attests-release BORROWER or a past --loan-window-ended-at');
       }
       const { bundle: _, ...row } = registryRow(bundle) ?? {};
       const loan = row.replacement;
       if (loan?.phase !== 'active' || loan.owner !== context.project || row.project === context.project
-        || row.reclaim || releaseApprovedBy && releaseApprovedBy !== row.project) {
-        fail('TRANSFER_REQUIRED', 'only the recorded original owner can prepare reclaim of an active loan with the borrower release');
+        || row.reclaim || ownerAttestsRelease && ownerAttestsRelease !== row.project) {
+        fail('TRANSFER_REQUIRED', 'only the recorded original owner can prepare reclaim of an active loan; name the current borrower for a release attestation');
+      }
+      if (endedAt && Object.hasOwn(loan, 'loanWindowEndsAt') && loanWindowInstant(loan.loanWindowEndsAt) !== end) {
+        fail('TRANSFER_REQUIRED', 'loan-window-ended-at must match the loan\'s recorded window end');
       }
       if (!profile.inPlaceOnlyApps?.includes(bundle)) fail('PROTECTED_APP', 'reclaim requires an in-place app slot');
       await accountApproval(opts, 'install', true);
@@ -1868,15 +1905,34 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const reclaim = { project: context.project, task: context.task, borrower: row.project, borrowerTask: row.task,
         name, version, sha256, approvedCard: opts['approved-card'], reason,
         ...(originalNotRecorded && { originalNote: legacyOriginalNote, originalVersionFloor: versionFloor ?? null }),
-        ...(releaseApprovedBy ? { releaseApprovedBy } : { loanWindowEndedAt: new Date(endedAt).toISOString() }),
+        ...(ownerAttestsRelease ? { ownerAttestsRelease } : { loanWindowEndedAt: new Date(end).toISOString() }),
         preparedAt: new Date().toISOString() };
-      checkLease();
-      runLocal(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'prepare-reclaim', root,
-        id, bundle, JSON.stringify(row), JSON.stringify(reclaim)]);
+      await updateDeviceApp(bundle, row, current => { current.reclaim = reclaim; });
+      if (JSON.stringify(registryRow(bundle)?.reclaim) !== JSON.stringify(reclaim)) {
+        fail('TRANSFER_REQUIRED', 'reclaim preparation registry readback failed');
+      }
       logAccountAction('prepare-reclaim', bundle, reclaim.approvedCard,
-        ` owner=${context.project} borrower=${row.project} release=${releaseApprovedBy ?? 'loan-window-ended'} reason=${masked(reason)}`
+        ` owner=${context.project} borrower=${row.project}${reclaimEvidence(reclaim, loan)} reason=${masked(reason)}`
         + (originalNotRecorded ? ` ${legacyOriginalNote}; version-floor=${versionFloor ?? 'none'}` : ''));
       return { device: id, bundle, reclaim };
+    },
+    'cancel-reclaim': async opts => {
+      const { bundle } = opts;
+      if (!bundlePattern.test(bundle ?? '')) fail('USAGE', 'cancellation requires an exact bundle');
+      const { bundle: _, ...expected } = registryRow(bundle) ?? {};
+      const reclaim = expected.reclaim;
+      if (expected.replacement?.phase !== 'active' || expected.replacement.owner !== context.project
+        || reclaim?.project !== context.project) {
+        fail('TRANSFER_REQUIRED', 'only the original owner can cancel a prepared reclaim under its current lease');
+      }
+      await updateDeviceApp(bundle, expected, current => { delete current.reclaim; });
+      delete expected.reclaim;
+      const { bundle: _currentBundle, ...current } = registryRow(bundle) ?? {};
+      if (JSON.stringify(current) !== JSON.stringify(expected)) {
+        fail('CANCEL_UNVERIFIED', 'reclaim cancellation registry readback failed');
+      }
+      logAccountAction('cancel-reclaim', bundle, reclaim.approvedCard, ` owner=${context.project} borrower=${expected.project}`);
+      return { device: id, bundle, cancelled: true };
     },
     'cancel-replacement': async opts => {
       const { bundle } = opts;
@@ -2028,8 +2084,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (expected.project !== recipient || expected.task !== recipientTask || expected.name !== actual.name || expected.version !== actual.version) {
           fail('INSTALL_UNVERIFIED', 'registry changed before install proof binding', receipt);
         }
-        await finishReplacement(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'bind-install-proof', root,
-          id, actual.bundle, JSON.stringify(expected), JSON.stringify(proof)], receipt);
+        try { await updateDeviceApp(actual.bundle, expected, current => { current.installProof = proof; }); }
+        catch (error) { fail('INSTALL_UNVERIFIED', `install proof binding failed: ${error.message}`, receipt); }
         if (JSON.stringify(registryRow(actual.bundle)?.installProof) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'install proof registry readback failed', receipt);
         receipt.installProof = proof;
       }

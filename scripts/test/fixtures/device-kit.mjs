@@ -246,7 +246,7 @@ else if (tool === 'xcrun') {
   }
   else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
     CFBundleVersion: (after('--udid') === 'FAKEIOS8' ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/')[1],
-    Container: s.iosContainer, CDHash: s.iosCDHash, CFBundleURLTypes: s.iosURLTypes, Entitlements: {
+    Container: s.iosContainer, CFBundleURLTypes: s.iosURLTypes, Entitlements: {
       'com.apple.developer.team-identifier': s.iosTeam ?? 'ABCDEFGHIJ', 'application-identifier': (s.iosPrefix ?? 'ABCDEFGHIJ') + '.' + bundle,
       'get-task-allow': s.iosDeveloperSigned,
     } } });

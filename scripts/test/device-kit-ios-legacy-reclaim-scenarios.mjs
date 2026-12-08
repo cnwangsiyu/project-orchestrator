@@ -29,7 +29,7 @@ withDeviceFixture(({ res, dir, env, context, bundle, label, lease, update, read,
   const named = name => ['--bundle', accountBundle, '--name', name];
   const cardArgs = approval(ownerCard);
   const prepare = () => spawnSync(res, ['device-app', 'claim', '--device', id, ...context, ...named(ownerName),
-    '--version', version, '--prepare-reclaim', pin, ...cardArgs, '--release-approved-by', borrower,
+    '--version', version, '--prepare-reclaim', pin, ...cardArgs, '--owner-attests-release', borrower,
     '--reason', 'Fixture borrower released its active loan'], { env, encoding: 'utf8' });
   const journal = path.join(dir, 'log.tsv');
   const ledgerLine = (device, project, bundle, version) =>
