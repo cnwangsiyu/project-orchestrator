@@ -10,7 +10,7 @@ import { sharedCliEnv } from '../lib/worker-launch.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-guard-'))), home = path.join(temp, 'home'), shared = path.join(home, '_shared');
 const cli = path.join(root, 'scripts/hooks/tool-guard.mjs'), shims = path.join(root, 'scripts/hooks/shims');
-const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
+const env = { PATH: process.env.PATH, TMPDIR: temp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
 const config = { ...defaults, H2: true };
 const input = { tool: 'Bash', host: 'Bytedances-Mac-mini-main.local', cwd: root, background: false };
 const bash = (cmd, action, rule, extra = {}, cfg = config) => {
@@ -107,6 +107,9 @@ try {
   const sf = path.join(home, '.claude/settings.json'); fs.mkdirSync(path.dirname(sf), { recursive: true });
   const existing = { permissions: { allow: ['Read'] }, hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other' }] }] } };
   fs.writeFileSync(sf, JSON.stringify(existing));
+  git(other, 'config', '--local', 'core.hooksPath', path.join(temp, 'unrelated-hooks'));
+  assert.equal(install().status, 1); assert.deepEqual(JSON.parse(fs.readFileSync(sf)), existing);
+  git(other, 'config', '--local', '--unset', 'core.hooksPath');
   const hook = path.join(other,'.git/hooks/pre-push'); fs.writeFileSync(hook, 'existing');
   assert.equal(install().status, 1); assert.deepEqual(JSON.parse(fs.readFileSync(sf)), existing); fs.unlinkSync(hook);
   const installed = install(); assert.equal(installed.status, 0, installed.stderr); const once = fs.readFileSync(sf,'utf8'); assert.equal(install().status, 0); assert.equal(fs.readFileSync(sf,'utf8'), once);

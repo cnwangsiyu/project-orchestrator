@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readRegularFile, withLock } from '../lib/shared-file.mjs';
@@ -42,8 +42,13 @@ function merge(settings, uninstall) {
   return changed;
 }
 function install(uninstall) {
-  const common = gitPath(['--git-common-dir']), prePush = gitPath(['--git-path', 'hooks/pre-push']);
-  if (prePush !== path.join(common, 'hooks/pre-push')) throw Error('Custom core.hooksPath; no changes. Owner: chain the --pre-push adapter in the kit-only hook.');
+  const common = fs.realpathSync(gitPath(['--git-common-dir'])), prePush = path.join(common, 'hooks/pre-push');
+  const configured = spawnSync('git', ['-C', root, 'config', '--get', 'core.hooksPath'], { stdio: 'ignore' });
+  if (configured.status !== 1) {
+    const actual = path.dirname(gitPath(['--git-path', 'hooks/pre-push']));
+    if (configured.status !== 0 || !fs.existsSync(actual) || fs.realpathSync(actual) !== path.dirname(prePush))
+      throw Error('Custom core.hooksPath; no changes. Owner: chain the --pre-push adapter in the kit-only hook.');
+  }
   withLock(settingsFile, () => {
     const prior = readOptional(settingsFile), parsed = JSON.parse(prior ?? '{}');
     const changed = merge(parsed, uninstall), existing = readOptional(prePush);
