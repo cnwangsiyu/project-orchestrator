@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
 const lookup = fs.readFileSync(new URL('./device-tools.sh', import.meta.url), 'utf8');
-const tools = new Set(['adb', 'ideviceinfo', 'pymobiledevice3']);
+const tools = new Set(['adb', 'idevice_id', 'ideviceinfo', 'pymobiledevice3']);
 const resolved = new Map();
 
 export function deviceTool(name) {

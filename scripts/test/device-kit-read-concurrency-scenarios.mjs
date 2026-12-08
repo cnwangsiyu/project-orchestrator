@@ -22,9 +22,13 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     child.finished = result;
     return result;
   };
-  const waitFile = async file => {
-    const deadline = Date.now() + 10000;
+  const waitFile = async (file, running) => {
+    // Startup includes the controller and fake transport; lock timing is tested after the marker.
+    const deadline = Date.now() + 30_000;
+    let finished;
+    running.then(result => { finished = result; }, error => { finished = { stderr: error.message }; });
     while (!fs.existsSync(file)) {
+      assert.ok(!finished, finished?.stderr || finished?.stdout || 'fixture capture exited before starting');
       assert.ok(Date.now() < deadline, 'fixture log capture did not start');
       await delay(50);
     }
@@ -44,10 +48,10 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
   try {
     const first = configure('passive-first');
     const logs = command('logs', 's21', ...androidApproved, '--seconds', '60', '--out', path.join(dir, 'logs.log'));
-    await waitFile(first.start);
+    await waitFile(first.start, logs);
     const second = configure('passive-second');
     const otherLogs = command('logs', 's21', ...androidApproved, '--seconds', '60', '--out', path.join(dir, 'other.log'));
-    await waitFile(second.start);
+    await waitFile(second.start, otherLogs);
     // Another command cannot impersonate the lease holder.
     const foreign = await command('screenshot', 's21', '--by', 'another-holder', '--out', path.join(dir, 'foreign.png'));
     assert.notEqual(foreign.status, 0);
@@ -69,19 +73,18 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     const planFile = path.join(dir, 'plan.json');
     fs.writeFileSync(planFile, JSON.stringify([['logs', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'planned.log')]]));
     const plan = command('run', 's21', '--plan', planFile);
-    await waitFile(planned.start);
+    await waitFile(planned.start, plan);
     const plannedShot = command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'planned.png'));
     pass(await plan); pass(await plannedShot);
     assert.ok(calls().findLast(row => row.tool === 'adb' && row.args[2] === 'exec-out').at >= Number(fs.readFileSync(planned.end)));
 
     // Screenshot readiness fails fast when the needed exclusive lock is busy.
     setupAndroid();
-    const dark = configure('dark', 4000);
+    const dark = configure('dark');
     const darkLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'dark.log'));
-    await waitFile(dark.start);
+    await waitFile(dark.start, darkLogs);
     update({ awake: false, locked: false });
     const darkBefore = calls().length;
-    const darkAt = Date.now();
     const darkShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png'));
     assert.notEqual(darkShot.status, 0);
     const darkReceipt = JSON.parse(darkShot.stdout);
@@ -91,8 +94,9 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     assert.equal(darkReceipt.details.mode, 'passive');
     assert.ok(Date.parse(darkReceipt.details.since));
     assert.match(darkShot.stderr, /held by logs \(passive\) since/);
-    assert.ok(Date.now() - darkAt < 3000, 'readiness contention waited for the 15-second lock deadline');
+    assert.ok(Date.now() - calls().at(-1).at < 3000, 'lock upgrade waited after the final readiness readback');
     assert.ok(!calls().slice(darkBefore).some(isMutation));
+    fs.writeFileSync(dark.release, '');
     pass(await darkLogs);
     pass(await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'dark.png')));
     const darkMutations = calls().slice(darkBefore).filter(isMutation);
@@ -103,7 +107,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     setupAndroid();
     const keyguard = configure('keyguard');
     const keyguardLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'keyguard.log'));
-    await waitFile(keyguard.start);
+    await waitFile(keyguard.start, keyguardLogs);
     update({ awake: true, locked: true, androidSecure: false });
     const keyguardBefore = calls().length;
     const lockedShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'keyguard.png'));
@@ -120,7 +124,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     setupAndroid();
     const changed = configure('changed', 30000);
     const changedLogs = command('logs', 's21', ...androidApproved, '--seconds', '30', '--out', path.join(dir, 'changed.log'));
-    await waitFile(changed.start);
+    await waitFile(changed.start, changedLogs);
     lease('s21', { by: 'new-holder', start: short() });
     const changedBefore = calls().length;
     const changedShot = await command('screenshot', 's21', ...androidApproved, '--out', path.join(dir, 'changed.png'));
@@ -141,7 +145,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     update({ legacyPID: 330, legacyBlack: false });
     const ios = configure('ios', 3000);
     const iosLogs = command('logs', 'iphone8', ...app, '--seconds', '30', '--out', path.join(dir, 'ios.log'));
-    await waitFile(ios.start);
+    await waitFile(ios.start, iosLogs);
     const iosShot = command('screenshot', 'iphone8', '--out', path.join(dir, 'ios.png'));
     pass(await iosLogs); pass(await iosShot);
     const iosCapture = calls().findLast(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot'));

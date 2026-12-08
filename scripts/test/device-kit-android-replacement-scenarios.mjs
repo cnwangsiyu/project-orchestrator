@@ -121,7 +121,7 @@ withDeviceFixture(({
   assert.equal(selfClaim().replacement, undefined);
   blocked('TRANSFER_REQUIRED', 'install', 's21', ...selfRestore, ...approval(selfCard));
   assert.deepEqual(androidWrites().slice(preSelfWrites).map(row => row.args.slice(2)),
-    [['install', '-r', androidLoan], ['install', '-r', apk]]);
+    [['install', '-r', '-g', '--user', '0', androidLoan], ['install', '-r', apk]]);
   assert.deepEqual(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
     .filter(line => line.includes(`approved-card=${selfCard} `))
     .map(line => line.match(/action=(\S+).*replacement=(\S+)/)?.slice(1)), [['install', 'replace'], ['install', 'restore']]);
@@ -181,7 +181,7 @@ withDeviceFixture(({
   assert.equal(pass('install', 's21', ...selfRestore, ...approval(selfCard)).sha256, original.sha256);
   assert.equal(selfClaim().replacement, undefined);
   assert.deepEqual(androidWrites().slice(beforeCancel).map(row => row.args.slice(2)),
-    [['install', '-r', androidLoan], ['shell', "'am' 'force-stop' '--user' '0' 'com.zhiliaoapp.musically'"], ['install', '-r', apk]]);
+    [['install', '-r', '-g', '--user', '0', androidLoan], ['shell', "'am' 'force-stop' '--user' '0' 'com.zhiliaoapp.musically'"], ['install', '-r', apk]]);
 
   preparePending();
   const beforeContention = androidWrites().length;
@@ -216,7 +216,7 @@ withDeviceFixture(({
   assert.equal(pass('install', 's21', ...selfRestore, ...approval(selfCard)).sha256, original.sha256);
   assert.equal(selfClaim().replacement, undefined);
   assert.deepEqual(androidWrites().slice(beforeContention).map(row => row.args.slice(2)),
-    [['install', '-r', androidLoan], ['install', '-r', apk], ['install', '-r', androidLoan], ['install', '-r', apk]]);
+    [['install', '-r', '-g', '--user', '0', androidLoan], ['install', '-r', apk], ['install', '-r', '-g', '--user', '0', androidLoan], ['install', '-r', apk]]);
 
   update({ awake: true, locked: false });
   assert.equal(pass('preflight', 's21', ...legacyApproved).ready, true);

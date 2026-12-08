@@ -1,4 +1,4 @@
-"""Narrow, USB-bound adapter for an already owned, calibrated WDA session."""
+"""Narrow, USB-bound adapter for a registered WDA runner and calibrated display."""
 from contextlib import contextmanager
 import hashlib
 import http.client
@@ -16,6 +16,14 @@ class ReadbackError(Exception):
 
 
 class WdaUnavailable(ReadbackError):
+    pass
+
+
+class RunnerMismatch(WdaUnavailable):
+    pass
+
+
+class InvalidSession(ReadbackError):
     pass
 
 
@@ -41,7 +49,7 @@ class BoundWda:
     def call(self, route, data=None, *, no_alert_ok=False):
         return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
 
-    def request(self, route, data=None, *, bound=False, no_alert_ok=False):
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
         try:
             conn.connect()
@@ -54,27 +62,31 @@ class BoundWda:
             if len(raw) > 4 * 1024 * 1024:
                 raise ReadbackError('WDA response unavailable')
             payload = json.loads(raw)
-            if bound and payload.get('sessionId') != self.session_id:
-                raise ReadbackError('WDA session changed')
             value = payload['value']
             error = value.get('error') if isinstance(value, dict) else None
+            if error == 'invalid session id':
+                raise InvalidSession('WDA session is no longer active')
+            if bound and payload.get('sessionId') != self.session_id:
+                raise ReadbackError('WDA session changed')
             if no_alert_ok and response.status == 404 and error == 'no such alert':
                 return no_alert
             if response.status != 200 or error:
                 raise ReadbackError('WDA rejected action')
-            return value
+            return payload if envelope else value
         finally:
             conn.close()
 
     def verify_runner(self, bundle):
         try:
-            build = self.request('/status')['build']
+            status = self.request('/status', envelope=True)
+            build = status['value']['build']
             identifiers = [build[field] for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
                            if field in build] if isinstance(build, dict) else []
         except (ReadbackError, ValueError, KeyError, TypeError):
             raise WdaUnavailable('WDA runner identity unavailable') from None
         if not identifiers or any(identifier != bundle for identifier in identifiers):
-            raise WdaUnavailable('WDA status does not match the registered runner bundle')
+            raise RunnerMismatch('WDA status does not match the registered runner bundle')
+        return status
 
 
 class Settings(BoundWda):
@@ -206,7 +218,7 @@ def owns_listener(proxy, port):
 
 
 @contextmanager
-def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None):
+def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, bootstrap=False):
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
@@ -223,6 +235,8 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                 if not bound:
                     time.sleep(0.2)
                     continue
+            if bootstrap:
+                break
             try:
                 if runner is not None:
                     client.verify_runner(runner)
@@ -232,7 +246,7 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                 time.sleep(0.2)
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
-        if (calibrate and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
+        if (calibrate and not bootstrap and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
             raise ReadbackError('WDA display differs from calibrated profile')
         yield client
     finally:
@@ -244,8 +258,9 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
             proxy.wait()
 
 
-def run(target, session, desired, width, height):
-    with usb_wda(Settings, target, session, width, height) as client:
+def run(target, session, request, width, height):
+    desired = request['desired']
+    with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle']) as client:
         before = client.read_radios()
         final = dict(before)
         changed = []
@@ -290,8 +305,10 @@ def element_id(row):
 
 def alert_summary(lines, app):
     title, *body = lines or ['']
-    kind, _ = classify_alert(title, (), app, False, False, body)
-    return dict(alertKind=kind, alertTitle=title[:256] if kind in titles else '[MASKED]')
+    kind, _ = classify_alert(title, [], app, body=body)
+    private = blocked_kind(' '.join(lines))
+    return dict(alertKind=kind, alertTitle='[MASKED]' if private else title[:256],
+                alertText='[MASKED]' if private else '\n'.join(lines)[:1200])
 
 
 class TestTap(BoundWda):
@@ -299,10 +316,17 @@ class TestTap(BoundWda):
 
     def binding(self, bundle):
         conf = self.call('/appium/settings')
-        if (conf.get('defaultActiveApplication') != bundle
+        if (conf.get('defaultActiveApplication') not in (bundle, 'auto')
                 or conf.get('autoClickAlertSelector') != ''
                 or conf.get('defaultAlertAction') != ''):
             raise TapRefused('IOS_TAP_UNAVAILABLE')
+
+    def buttons(self):
+        try:
+            labels = self.call('/wda/alert/buttons')
+            return labels if isinstance(labels, list) and all(isinstance(label, str) for label in labels) else []
+        except ReadbackError:
+            return []  # Older WDA: use verified SpringBoard source for the actual decision.
 
     def guard(self, bundle, pid, name):
         self.binding(bundle)
@@ -310,7 +334,8 @@ class TestTap(BoundWda):
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is not no_alert:
-            raise TapRefused('ALERT_PRESENT', **alert_summary(alert.splitlines() if isinstance(alert, str) else [], name))
+            summary = alert_summary(alert.splitlines() if isinstance(alert, str) else [], name)
+            raise TapRefused('ALERT_PRESENT', buttons=self.buttons(), **summary)
         if (not isinstance(on_screen, list) or len(on_screen) != 1
                 or on_screen[0].get('bundleId') != bundle or on_screen[0].get('pid') != pid
                 or locked is not False):
@@ -361,15 +386,33 @@ def run_tap(target, session, request, width, height):
             client.guard(bundle, pid, name)
             if request.get('readOnly') is True:
                 return dict(status='PASS')
-            first = client.sample(kind, value)
-            time.sleep(0.3)
-            client.guard(bundle, pid, name)
-            second = client.sample(kind, value)
-            if first != second:
-                raise TapRefused('UI_TARGET_CHANGED')
+            if kind == 'point':
+                x, y = map(int, value.split(','))
+                if not (0 <= x < width and 0 <= y < height):
+                    raise TapRefused('UI_TARGET_UNRESOLVED')
+                route, payload = '/wda/tap/0', dict(x=x, y=y)
+            elif kind == 'type':
+                field = element_id(client.call('/element/active'))
+                base = '/element/' + field
+                if client.call(base + '/attribute/type') not in ('XCUIElementTypeTextField', 'XCUIElementTypeTextView'):
+                    raise TapRefused('UI_TARGET_UNRESOLVED')
+                labels = ' '.join(str(client.call(base + '/attribute/' + attr) or '') for attr in ('name', 'label'))
+                if re.search(r'password|passcode|one[ -]?time|verification.?code|security.?code|\botp\b|密码|口令|验证码', labels, re.I):
+                    raise TapRefused('UI_TARGET_UNRESOLVED')
+                if element_id(client.call('/element/active')) != field:
+                    raise TapRefused('UI_TARGET_CHANGED')
+                route, payload = base + '/value', {'value': list(value)}
+            else:
+                first = client.sample(kind, value)
+                time.sleep(0.3)
+                client.guard(bundle, pid, name)
+                second = client.sample(kind, value)
+                if first != second:
+                    raise TapRefused('UI_TARGET_CHANGED')
+                route, payload = '/element/' + second[1] + '/click', {}
             client.guard(bundle, pid, name)
             status = 'TAP_UNVERIFIED'
-            client.call('/element/' + second[1] + '/click', {})
+            client.call(route, payload)
             tapped = True
             client.guard(bundle, pid, name)
         return dict(status='PASS')
@@ -386,6 +429,8 @@ class SystemAlert(TestTap):
         self.binding(req['bundle'])
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
+            if req.get('verifyForeground'):
+                self.guard(req['bundle'], req['pid'], req['name'])
             return None
         lines = alert.splitlines() if isinstance(alert, str) else []
         try:
@@ -398,8 +443,9 @@ class SystemAlert(TestTap):
     def verified_alert(self, req, lines):
         bundle, pid, name = req['bundle'], req['pid'], req['name']
         summary = alert_summary(lines, name)
+        labels = self.buttons()
         def refuse(kind='unverified-owner', **details):
-            raise TapRefused('ALERT_PRESENT', alertKind=kind, alertTitle=summary['alertTitle'], **details)
+            raise TapRefused('ALERT_PRESENT', alertKind=kind, alertTitle=summary['alertTitle'], alertText=summary['alertText'], buttons=labels, **details)
 
         apps = self.call('/wda/apps/list')
         springboard = 'com.apple.springboard'
@@ -428,16 +474,23 @@ class SystemAlert(TestTap):
         if not lines or not lines[0] or text != lines or text.count(lines[0]) != 1:
             refuse(summary['alertKind'])
         title, *body = lines
-        kind, button = classify_alert(title, labels, name, req['grant'], req['dismiss'], body)
+        precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
+                   and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
+        kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
+        control = 'XCUIElementTypeButton'
+        if kind == 'location' and precise and not req.get('button') and not req['dismiss']:
+            if len(precise) != 1:
+                refuse(kind)
+            control, button = precise[0].tag, precise[0].get('label')
         if not button or any(node.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
                                          'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for node in alerts[0].iter()):
             refuse(kind)
-        if kind == 'open-in' and req.get('openInTargetVerified') is not True:
+        if kind == 'open-in' and req.get('proof') and req.get('openInTargetVerified') is not True:
             refuse(kind, reason='open-in destination not verified by installed-app inventory')
         app_name = literal(root_apps[0].get('name'))
         expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
                 f'//XCUIElementTypeAlert[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
-                f'//XCUIElementTypeButton[@label={literal(button)} and @visible="true" and @enabled="true"]')
+                f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
         matches = self.call('/elements', {'using': 'xpath', 'value': expr})
         if not isinstance(matches, list) or len(matches) != 1:
             refuse(kind)
@@ -445,7 +498,7 @@ class SystemAlert(TestTap):
         if self.call('/element/' + handle + '/attribute/hittable') is not True:
             refuse(kind)
         proof = hashlib.sha256(json.dumps([apps, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
-        return dict(proof=proof, handle=handle, kind=kind, button=button, alertTitle=title[:256])
+        return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, alertText=summary['alertText'], alertTitle=title[:256])
 
 
 def run_alert(target, session, request, width, height):
@@ -458,12 +511,13 @@ def run_alert(target, session, request, width, height):
             time.sleep(0.3)
             second = client.sample_alert(request)
             if first != second or request.get('proof', first['proof']) != first['proof']:
-                raise TapRefused('ALERT_PRESENT', alertKind=first['kind'], alertTitle=first['alertTitle'])
+                raise TapRefused('ALERT_PRESENT', alertKind=first['kind'], alertTitle=first['alertTitle'],
+                                 alertText=first['alertText'], buttons=first['buttons'])
             receipt = {name: first[name] for name in ('proof', 'kind', 'button')}
             if not request.get('proof'):
                 if request.get('screenshot'):
                     receipt['png'] = client.call('/screenshot')
-                return dict(status='READY', alertTitle=first['alertTitle'], **receipt)
+                return dict(status='READY', alertTitle=first['alertTitle'], alertText=first['alertText'], buttons=first['buttons'], **receipt)
             status = 'ALERT_UNVERIFIED'
             client.call('/element/' + first['handle'] + '/click', {})
             return dict(status='HANDLED', **receipt)
@@ -475,8 +529,75 @@ def run_alert(target, session, request, width, height):
         return dict(status=status)
 
 
+def manage_session(tool, target, override, config, width, height):
+    import os
+    import signal
+    runner = config['runner']
+    with usb_wda(BoundWda, target, '', width, height, bootstrap=True) as client:
+        process = None
+        try:
+            if config['cold']:
+                transport = ['--udid', target, '--no-mobdev2'] if config['legacy'] else ['--tunnel', target]
+                env = {k: v for k, v in os.environ.items() if not k.startswith('PYMOBILEDEVICE3_') and k != 'USBMUXD_SOCKET_ADDRESS'}
+                process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
+                                            '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
+                                            runner], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+            deadline = time.monotonic() + 25
+            while True:
+                if process and process.poll() is not None:
+                    raise WdaUnavailable('XCTest exited before WDA was ready')
+                try:
+                    status = client.verify_runner(runner)
+                    break
+                except RunnerMismatch:
+                    raise
+                except (WdaUnavailable, OSError, http.client.HTTPException):
+                    if not process or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.25)
+            def checked(session):
+                if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
+                    raise WdaUnavailable('WDA session unavailable')
+                return session
+
+            def create():
+                response = client.request('/session', {'capabilities': {'alwaysMatch': {
+                    'shouldTerminateApp': False, 'forceAppLaunch': False}}}, envelope=True)
+                return checked(response.get('sessionId') or response['value'].get('sessionId'))
+
+            def configure(session):
+                client.request('/session/' + checked(session) + '/appium/settings', {'settings': {
+                    'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}})
+
+            session = override or status.get('sessionId')
+            if override:
+                checked(session)
+            elif not session:
+                session = create()
+                configure(session)
+            else:
+                try:
+                    configure(session)
+                except InvalidSession:
+                    session = create()
+                    configure(session)
+            print(session, flush=True)
+            sys.stdin.read(1)
+        finally:
+            if process and process.poll() is None:
+                process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
 if __name__ == '__main__':
     try:
+        if sys.argv[-1] == 'session':
+            manage_session(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
+            sys.exit(0)
         args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
         if sys.argv[6:] == ['tap']:
             print(json.dumps(run_tap(*args)))

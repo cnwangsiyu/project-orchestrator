@@ -45,9 +45,9 @@ withDeviceFixture(({
   assert.deepEqual(radioNotes.find(note => note.event === 'radio-change-result').changed, ['airplane', 'wifi', 'bluetooth', 'cellular']);
   pass('screenshot', 's21', '--out', path.join(dir, 'android.png'));
   blocked('EVIDENCE_PATH', 'screenshot', 's21', '--out', path.join(dir, 'android.png'));
-  blocked('USAGE', 'uninstall', 's21');
+  blocked('UNINSTALL_FORBIDDEN', 'uninstall', 's21');
   blocked('USAGE', 'clear-data', 's21');
-  blocked('PROTECTED_APP', 'launch', 's21', '--bundle', 'com.ss.android.ugc.trill', '--name', 'TikTok');
+  blocked('OWNER_UNVERIFIED', 'launch', 's21', '--bundle', 'com.ss.android.ugc.trill', '--name', 'TikTok');
   fs.writeFileSync(apk, 'version-one');
   update({ installPolicy: true });
   blocked('INSTALL_POLICY', 'install', 's21', ...packageArgs());

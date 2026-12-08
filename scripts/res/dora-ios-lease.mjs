@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { profiles } from './device-host.mjs';
@@ -14,7 +15,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --approved-card CARD
   launch | terminate | get-current-app --bundle BUNDLE
   screenshot --bundle BUNDLE --out /task/screen.png
-  renew --minutes 6..30 | release`;
+  reboot | renew --minutes 6..30 | release`;
 const unknown = 'UNVERIFIED';
 const modelPattern = /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/;
 const validModel = model => modelPattern.test(model ?? '') && model !== 'iPhone 15 Pro Max';
@@ -30,7 +31,7 @@ const unsupported = {
 const actionOptions = {
   install: ['bundle', 'artifact', 'sha256', 'approved-card'],
   launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'],
-  screenshot: ['bundle', 'out'], renew: ['minutes'], release: [],
+  screenshot: ['bundle', 'out'], reboot: [], renew: ['minutes'], release: [],
 };
 const requiredOptions = {
   ...actionOptions,
@@ -178,6 +179,36 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     if (installed.size) receipt.cleanup.apps = [...installed.values()].some(app => app.cleanup === unknown) ? unknown : 'verified';
   });
   const actions = {
+    async reboot() {
+      need(io.rebootSupported, 'pinned Dora iOS transport has no reboot capability');
+      timeFor(210_000);
+      const before = await observe(timeout => bdc.bootTime(timeout));
+      await gate(); await bdc.devices(budget()); await gate(); stop.check();
+      const start = now();
+      await bdc.reboot(budget(20_000)); // No retry after dispatch, even on a lost reply.
+      let bootTime;
+      while (now() - start < 180_000) {
+        // While offline, check only the provider generation. Never select a new
+        // serial/companion or issue BDC commands against an unverified route.
+        if (await io.rebootOnline()) {
+          try { await bdc.devices(budget()); } catch { await delay(1000); continue; }
+          await gate();
+          try { bootTime = await bdc.bootTime(budget()); } catch { bootTime = undefined; }
+          await gate();
+          if (bootTime > before) break;
+        }
+        await delay(1000);
+      }
+      const result = { device: 'dora-ios', restarted: unknown, ready: false, elapsedMs: now() - start,
+        radios: { airplane: unknown, wifi: unknown, bluetooth: unknown, cellular: unknown } };
+      if (!(bootTime > before)) return { ...result, status: 'REBOOT_UNVERIFIED', message: 'New boot not verified; do not resend reboot. A human may need to enter the first-unlock passcode.' };
+      result.restarted = true; result.reachableAt = new Date(now()).toISOString();
+      result.locked = await observe(async timeout => { try { return await bdc.locked(timeout); } catch { return unknown; } });
+      if (result.locked !== false) return { ...result, status: result.locked === true ? 'NEEDS_HUMAN' : 'READINESS_UNVERIFIED',
+        message: result.locked === true ? 'Enter the first-unlock passcode on the iPhone in person.'
+          : 'First unlock unverified; a human must check the iPhone and enter its passcode if prompted.' };
+      return { ...result, ready: true };
+    },
     async install(opts) {
       const { bundle, artifact, sha256, 'approved-card': card } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');

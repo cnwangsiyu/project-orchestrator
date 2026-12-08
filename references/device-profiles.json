@@ -9,6 +9,7 @@
       "maxLeaseSec": 1800,
       "minOsMajor": 17,
       "screenshot": "bdc-screenshot",
+      "reboot": "bdc-reboot",
       "scope": "card-scoped",
       "historicalReconciliation": {
         "card": "C-20261205-dora-ios-install",
@@ -66,7 +67,8 @@
       "volume": "test-app-readback",
       "thermal": { "stateBelow": 2 },
       "safeState": "runner-readback",
-      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot"],
+      "wda": { "viewport": [375, 667], "settings": false },
+      "forbiddenActions": ["clear-data", "backup"],
       "protectedApps": ["com.apple.Preferences"],
       "protectedBundlePatterns": ["[.](perf|lynx)([.]|$)"],
       "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
@@ -92,9 +94,9 @@
         "webview-silent": { "airplane": true, "wifi": false, "bluetooth": true, "volume": 0 },
         "vak-offline": { "airplane": true, "wifi": false, "bluetooth": true }
       },
-      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot"],
+      "forbiddenActions": ["clear-data", "backup"],
       "protectedApps": ["com.apple.Preferences"],
-      "quirks": ["Use the ownership registry for the borrowed TrillInhouse1 bundle. Bundle text alone does not identify VAK or TikTok.", "Use WDA only through an approved, bound session. Unique Adjustable Volume is a readback, not a calibrated write target.", "10002 needs accompanying evidence to distinguish lock, trust, signing and transport."],
+      "quirks": ["Use the ownership registry for the borrowed TrillInhouse1 bundle. Bundle text alone does not identify VAK or TikTok.", "Use the registered shared WDA runner through a serial-bound session. Unique Adjustable Volume is a readback, not a calibrated write target.", "10002 needs accompanying evidence to distinguish lock, trust, signing and transport."],
       "sources": ["inputs/lynx.md §§1,4–8", "inputs/webview.md §§5–14", "inputs/vak.md", "Webview T380", "VAK W1250"]
     },
     "s21": {
@@ -108,7 +110,7 @@
       "volume": "media-session",
       "thermal": { "batteryDecicAtMost": 295 },
       "safeState": "snapshot",
-      "forbiddenActions": ["uninstall", "clear-data", "backup", "reboot", "security-policy-change"],
+      "forbiddenActions": ["uninstall", "clear-data", "backup", "security-policy-change"],
       "protectedApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically", "com.zhiliaoapp.musically.ep", "com.airwatch.androidagent"],
       "inPlaceOnlyApps": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically"],
       "accountBundleNames": ["com.ss.android.ugc.trill", "com.zhiliaoapp.musically", "com.zhiliaoapp.musically.ep"],
