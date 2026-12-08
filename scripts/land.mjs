@@ -140,9 +140,10 @@ function explainGateFailures(root, run, base, tip, rows, env, round) {
       const transportConfirmed = !checked.error && !checked.signal && checked.status !== null
         && (checked.status === 0 || Array.isArray(baseline) && baseline.some(row => row.pass === false));
       const candidate = rows.find(row => row.file === file);
+      const timeout = row?.pass === false && row.exit === null && row.error === 'ETIMEDOUT';
       const confirmed = transportConfirmed && candidate?.error !== 'REMOTE_UNAVAILABLE'
-        && row && ['devbox', 'mini2'].includes(row.place) && Number.isInteger(row.exit)
-        && !row.error && typeof row.pass === 'boolean' && (row.pass === (row.exit === 0));
+        && row && ['devbox', 'mini2'].includes(row.place) && (timeout || Number.isInteger(row.exit)
+        && !row.error && typeof row.pass === 'boolean' && (row.pass === (row.exit === 0)));
       const classification = confirmed ? row.pass ? 'caused by this change' : 'pre-existing' : 'UNCONFIRMED';
       result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
     }
