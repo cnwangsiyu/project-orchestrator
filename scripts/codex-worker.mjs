@@ -2422,7 +2422,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       console.error(`queue-choice-blocked: ${e.message}`);
       settleQueueChoice(ownerRow,e.rollbackUnconfirmed?'blocked':ended?'ended':'waiting',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
       if (e.rollbackUnconfirmed) tracker?.update({status:'blocked',reason:e.message,mayRun:true});
-      if(cancelSent&&ended){preserveQueueNotice=true;finish(7);return;}handingOff=false;
+      // Work may have ended the queue episode, not the source turn. Keep the
+      // retained original followed so its actual result still gets delivered.
+      handingOff=false;
     }
   };
   const withQueueDrain = (queue,t) => {
@@ -2585,8 +2587,8 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if(cancellationSent&&!cancellationConfirmed) {
           recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
           console.error(`queue-cancel-unconfirmed: ${e.message}; check the original turn`);
-          const live = (await rpc(() => readTurns(threadId)).catch(()=>[])).some(turn=>turn.id===turnId && turn.status==='inProgress');
-          if(!live&&!deferredCompletion){await finish(7);return;}
+          const after=await readSourceTurn().catch(()=>null);
+          if(['completed','failed','interrupted','cancelled'].includes(after?.status)) deferredCompletion??={turn:after};
         } else console.error(`queue-replacement-failed: ${e.message}; source retained`);
         if(e.rollbackUnconfirmed){tracker?.update({status:'blocked',mayRun:true,reason:e.message});legacyRetryAt=Infinity;}
         if(replacementRollbackVerified&&!cancellationSent&&claimAt!=null){

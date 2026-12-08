@@ -160,6 +160,11 @@ const run = (label, config = {}, flags = [], options = {}) => {
     command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
   }
   const r = spawnSync(process.execPath, command, childOptions);
+  if(r.error && config.startTimeoutOnce) {
+    const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
+    const diagnostic=JSON.parse(fs.readFileSync(path.join(task,'reroute.json')));
+    assert.fail(`${label}: ${r.error.message}; ${JSON.stringify(diagnostic.error)}; ${JSON.stringify(calls.filter(c=>/turn\/(start|interrupt)/.test(c.method)).map(c=>[c.method,c.account,c.params.threadId]))}\n${r.stderr}`);
+  }
   assert.equal(r.error, undefined, `${label}: ${r.error?.message}\n${r.stderr}\n${r.stdout?.slice(-6000)}`);
   const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   const readCalls = () => fs.existsSync(rpc) ? fs.readFileSync(rpc, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -186,7 +191,7 @@ const verifyStrongRetry = (options,timeout=false) => {
   assert.equal(retried.status,0,retried.stderr+retried.stdout);
   assert.equal(retried.calls.find(row=>row.method==='fixture/retry-before-backoff')?.count,1,'a one-minute tick cannot shorten the two-minute backoff');
   assert.equal(retried.calls.filter(row=>row.method==='turn/start'&&row.account==='main').length,2);
-  assert.equal(retried.calls.filter(row=>row.method==='turn/interrupt'&&row.account==='trae').length,1);
+  assert.equal(retried.calls.filter(row=>row.method==='turn/interrupt'&&row.params.threadId==='fixture').length,1);
   if(timeout) {
     assert.match(retried.stderr,/replacement hub acceptance timed out/);
     assert.ok(retried.calls.some(c=>c.method==='turn/interrupt'&&c.params.threadId==='fresh-successor-main'));

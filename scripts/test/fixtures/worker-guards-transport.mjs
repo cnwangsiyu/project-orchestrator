@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 const config = JSON.parse(process.env.WORKER_GUARDS_FIXTURE);
+if (config.quiet) {
+  // Quiet-follow cases test the post-start timer, not startup latency.
+  const timeout=globalThis.setTimeout;
+  globalThis.setTimeout=(fn,ms,...args)=>timeout(fn,ms===180?1200:ms,...args);
+}
 globalThis.WebSocket = class {
   constructor() { if (config.hang !== 'websocket/open') setImmediate(() => this.onopen?.()); }
   close() { clearInterval(this.chatter); }

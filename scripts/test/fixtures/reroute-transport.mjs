@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendNote } from '../../lib/worker-events.mjs';
 import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mjs';
 import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
+import { savedLaunch } from '../../lib/worker-launch.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
@@ -332,11 +333,13 @@ globalThis.WebSocket = class {
         if(source&&config.retryAfterRejection) {
           const clockBase=Date.now();
           const retry=setInterval(()=>{
-            if(!fs.existsSync(config.rpc+'.rejected'))return;clearInterval(retry);
+            if(!fs.existsSync(config.rpc+'.rejected'))return;
+            if(config.startTimeoutOnce&&!savedLaunch(account,threadId)?.queueHandoffRetry?.retryAt)return;
+            clearInterval(retry);
             setTimeout(()=>{Date.now=()=>clockBase+60000;notify('queue/status',{state:'queued',position:100});
               const count=fs.readFileSync(config.rpc,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.method==='turn/start'&&row.account!==account).length;
-              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/retry-before-backoff',count})+'\n');},config.startTimeoutOnce?1500:500);
-            setTimeout(()=>{Date.now=()=>clockBase+125000;notify('queue/status',{state:'queued',position:100});},config.startTimeoutOnce?2600:900);
+              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/retry-before-backoff',count})+'\n');},500);
+            setTimeout(()=>{Date.now=()=>clockBase+125000;notify('queue/status',{state:'queued',position:100});},900);
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);

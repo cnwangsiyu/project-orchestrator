@@ -484,7 +484,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.
     let reviewArgs = [...route.secondOpinion.workerArgs];
-    for (const key of ['route-args', 'auto-reroute-depth']) reviewArgs = setRouteFlag(reviewArgs, key, null);
+    for (const key of ['route-args', 'auto-reroute-depth', 'queue-patience-min', 'queue-alternative', 'queue-alt-start-min', 'alt']) reviewArgs = setRouteFlag(reviewArgs, key, null);
     if (!routeFlag(reviewArgs, 'needs-res')) reviewArgs = setRouteFlag(reviewArgs, 'name', `${opts.name}-R${depth + 1}`);
     const bounded = opts['needs-res'] && opts['task-dir'];
     const reviewDir = bounded ? resLaunchOutputDir(taskDir) : taskDir;
