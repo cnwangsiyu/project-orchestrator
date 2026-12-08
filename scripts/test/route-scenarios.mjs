@@ -576,9 +576,9 @@ for (const [sc, args] of [['quiet', ['lookup']], ['ttSearch', ['lookup']], ['qui
   let ok = false;
   try {
     const printed = parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).pick?.command;
-    if(!printed.includes('-- sh -c')) {assert.ok(parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).allNotes.some(n=>n===`Global worker rules ${loadDigest().version}: ${loadDigest().coreWorker}`));ok=true;continue;}
-    const inner = printed.match(/-- sh -c (.*)$/);
-    const command = inner ? execFileSync('/bin/sh', ['-c', `printf '%s' ${inner[1]}`], { encoding: 'utf8' }) : printed;
+    const inner = printed.match(/-- (?:\/bin\/)?sh -c (.*)$/);
+    if(!inner) {assert.ok(parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).allNotes.some(n=>n===`Global worker rules ${loadDigest().version}: ${loadDigest().coreWorker}`));ok=true;continue;}
+    const command = execFileSync('/bin/sh', ['-c', `printf '%s' ${inner[1]}`], { encoding: 'utf8' });
     assert.match(printed, /--inject-rules on /);
     const quoted = command.match(/ -c ("\$ORCHESTRATOR_WORKER_RULES_CONFIG") --json/)[1];
     const config = execFileSync(process.execPath, [path.join(path.dirname(ROUTE), 'run-tracked.mjs'), '--inject-rules', 'on',
