@@ -45,6 +45,22 @@ cache data never supplies ownership evidence. Normal fast-path targets are <1 se
 for a device and <0.3 seconds for a non-device/holder; OS scheduling stalls remain
 outside the subprocess timeout. Full `res status` still enumerates all transports.
 
+## Review dates for temporary limits
+
+For a temporary `machine.conf` setting or `resources.tsv` row, put an annotation
+on the immediately preceding line (no blank line or intervening comment):
+
+```text
+# review-by=2026-12-15 reason=single-worker storage canary
+DEVBOX_MAX_CLAIMS.192.0.2.1=1
+```
+
+Unfiltered `res status` prints `OVERDUE-LIMIT <file>:<setting-or-resource-id>
+review-by=<date> reason=<reason>` once the date has passed (UTC; the review day
+itself is not overdue). The reason is displayed as written; use only non-secret
+operational text. The notice reads the on-disk files and is advisory: it does not
+change policy, remove the setting, clear quarantine or validate the configuration.
+
 ## Scheduler Audit (2026-11-18)
 
 `DEVBOX_RANK_BY_SPARE=1` is the default; `0` restores slot-count ranking.

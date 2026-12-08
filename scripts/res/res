@@ -279,6 +279,25 @@ def read_json(file, default):
     try: return json.loads(regular_config(file, maximum=1048576))
     except (OSError, ValueError): return default
 
+def overdue_limits(root, today):
+    marker = re.compile(r'#\s*review-by=([0-9]{4}-[0-9]{2}-[0-9]{2})\s+reason=(.+)')
+    for name, entry, maximum in (
+        ('machine.conf', r'([A-Z][A-Z0-9_]*(?:\.[A-Za-z0-9_.-]+)?)\s*=', 65536),
+        ('resources.tsv', r'([A-Za-z0-9_.-]+)\t(?:device|remote|slot|checkout)\t(?:open|ask-user|never)\t[^\t]+\t', 1048576),
+    ):
+        try: lines = regular_config(os.path.join(root, name), maximum).splitlines()
+        except (OSError, ValueError): continue
+        for comment, setting in zip(lines, lines[1:]):
+            annotation = marker.fullmatch(comment.strip())
+            if not annotation: continue
+            item = re.match(entry, setting.lstrip() if name == 'machine.conf' else setting)
+            if not item: continue
+            try: review = datetime.date.fromisoformat(annotation[1])
+            except ValueError: continue
+            if review < today:
+                print('OVERDUE-LIMIT %s:%s review-by=%s reason=%s' % (name, item[1], review, annotation[2]))
+
+
 def journal(root, event, resource, holder, detail):
     with open(os.path.join(root, 'log.tsv'), 'a') as stream:
         stream.write(datetime.datetime.now().strftime('%Y-%m-%d %H:%M') + '\t' + event + '\t' + resource + '\t' + holder + '\t' + detail + '\n')
@@ -3454,11 +3473,14 @@ try:
             warm[slot] = max(warm.get(slot, 0), used)
         return warm
     hosts = {value[1] for value in remote.values()}
+    def active_host_row(box):
+        return box in host_rows and 'leases-only' not in rows[host_rows[box]][3].split()
     def score_line(value):
-        return ('heldSlots=%d cores=%s score=%.4f nextScore=%.4f cores_source=%s probe_age_seconds=%s facts=%s spare_cores=%s' %
+        return ('heldSlots=%d cores=%s score=%.4f nextScore=%.4f cores_source=%s probe_age_seconds=%s facts=%s metrics=%s spare_cores=%s' %
                 (value['heldSlots'], value['cores'] if value['cores'] is not None else '?', value['score'], value['nextScore'],
                  value['coresSource'], int(value['probeAgeSec']) if value['probeAgeSec'] is not None else '?',
-                 'STALE-PROBE' if value['probeStale'] else 'fresh', value['spareCores'] if value['spareCores'] is not None else '?'))
+                 'STALE-PROBE' if value['probeStale'] else 'fresh',
+                 'fresh' if value['metricsFresh'] else 'STALE-OR-MISSING', value['spareCores'] if value['spareCores'] is not None else '?'))
     if action == 'audit':
         counts, ever, mini, denials = {}, set(), {}, {}
         try:
@@ -3502,7 +3524,9 @@ try:
             takes = sum(counts.get(id, 0) for id in ids)
             warnings = []
             if value['probeStale']: warnings.append('stale or missing host probe; refresh through runner')
-            if not value['metricsFresh']: warnings.append('stale or missing admission metrics; static rows only')
+            if not value['metricsFresh']:
+                warnings.append('stale or missing admission metrics; ' +
+                                ('host admission closed' if active_host_row(box) else 'static rows only'))
             if value['cores'] is None: warnings.append('unknown cores; slot-count ranking fallback')
             shown[box] = dict(**value, pools=pools, caps=dict(sorted(caps.items())), prefer=dict(sorted(prefs.items())),
                 takes24h=takes, takeShare=takes / total_takes if total_takes else 0,
@@ -3549,13 +3573,13 @@ try:
             measured = settings and sample(box, current)
             for kind in ('HEAVY', 'LIGHT'):
                 slots = host_slots(box, kind)
-                reason, detail, _, _ = gate(box, kind, settings, current)
+                reason, detail, _, _ = gate(box, kind, settings, current, only_dynamic=active_host_row(box))
                 members = {id for id, policy in slots.items() if policy == 'open' and (measured or not floating(id))}
                 admitted = sum(os.path.isdir(os.path.join(locks, id + '.d')) for id in slots)
                 free = (not (reason.startswith('static-') and static_full(box, kind))
                         and any(not os.path.isdir(os.path.join(locks, id + '.d')) for id in members))
                 why = reason if not gate_open(reason) or free else 'slots-full'
-                if box in host_rows:
+                if active_host_row(box):
                     free = any(not os.path.isdir(os.path.join(locks,slot+'.d')) for slot in dynamic_ids if dynamic_ids[slot] == box and remote[slot][0] == 'open')
                     why = reason if not gate_open(reason) or free else 'claims-full'
                     total = sum(os.path.isdir(os.path.join(locks, slot+'.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-'))
@@ -5005,8 +5029,13 @@ cmd_log() { [ -f "$LOG" ] && tail -n "${1:-20}" "$LOG" || true; }
 case "${1:-}" in
   status)
     shift; cmd_status "$@"
-    if [ "$#" -eq 0 ] && local_registry_dynamic; then
-      local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
+    if [ "$#" -eq 0 ]; then
+      if local_registry_dynamic; then
+        local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
+      fi
+      "$RES_PYTHON" -B -c "$RES_MACHINE_SOURCE
+import sys
+overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())" "$RES_DIR"
     fi
     if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
   place-hint) shift; python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from placement import local_hint, mini; local_hint(mini.root_dir(), *sys.argv[2:])' "$(dirname "$(realpath "$RES_SELF_COMMAND")")" "$@" ;;

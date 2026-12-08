@@ -220,7 +220,30 @@ const pendingSlot = run(['status', 'devbox-cn-1']);
 eq(pendingSlot.code, 0, pendingSlot.err); ok(pendingSlot.out.includes('CLEANUP PENDING')); eq(probes(), []);
 const isolatedDevice = run(['status', 's21']); eq(isolatedDevice.code, 0);
 ok(!isolatedDevice.out.includes('cleanup pending slot=devbox-cn-1'), 'device status must not inspect another slot marker');
+const config = path.join(state, 'machine.conf');
+const date = n => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const today = date(0), past = date(-1), future = date(1);
+const limits = [
+  `# review-by=${past} reason=single-worker canary\nDEVBOX_MAX_CLAIMS.192.0.2.1=1`,
+  `# review-by=${today} reason=due today\nLOAD_LIMIT=12`,
+  `# review-by=${future} reason=still active\nMIN_AVAIL_GIB=24`,
+  '# review-by=2025-02-29 reason=invalid date\nBUILD_MAX_CONCURRENCY=1',
+  `# review-by=${past} reason=detached\n# ordinary comment\nDEVBOX_LIGHT_DISK_GIB=1`,
+  `# review-by=${past} reason=separated\n\nDEVBOX_HEAVY_DISK_GIB=4`,
+  `# review-by=${past} reason=`,
+].join('\n') + '\n';
+fs.writeFileSync(config, limits);
+const registryText = fs.readFileSync(registry, 'utf8').replace('devbox-cn-1\t',
+  `# review-by=${past} reason=host setup\ndevbox-cn-1\t`);
+fs.writeFileSync(registry, registryText);
 const allResources = run(['status']); eq(allResources.code, 0, allResources.err);
+eq(allResources.out.split('\n').filter(line => line.startsWith('OVERDUE-LIMIT')), [
+  `OVERDUE-LIMIT machine.conf:DEVBOX_MAX_CLAIMS.192.0.2.1 review-by=${past} reason=single-worker canary`,
+  `OVERDUE-LIMIT resources.tsv:devbox-cn-1 review-by=${past} reason=host setup`,
+]);
+eq(fs.readFileSync(config, 'utf8'), limits);
+eq(fs.readFileSync(registry, 'utf8'), registryText);
+ok(!run(['status', 'devbox-cn-1']).out.includes('OVERDUE-LIMIT'));
 ok(allResources.out.includes('cleanup pending slot=devbox-cn-1'), allResources.out);
 eq(fs.readFileSync(pendingFile, 'utf8'), pendingText, 'status never clears a cleanup marker');
 

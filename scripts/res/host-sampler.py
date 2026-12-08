@@ -90,7 +90,10 @@ def cycle(root, data, stop, probe=collect):
             break
         previous = updated.get(host, {})
         now = time.time()
-        if previous.get("ok") is False and 0 <= now-previous["at"] < 300:
+        # A single Linux SSH timeout should not skip several healthy cycles.
+        # Keep the longer quiet period for other failures and for mini2.
+        backoff = 45 if args[0] == "linux" and previous.get("errorClass") == "timeout" else 300
+        if previous.get("ok") is False and 0 <= now-previous["at"] < backoff:
             continue
         started = time.monotonic()
         try:

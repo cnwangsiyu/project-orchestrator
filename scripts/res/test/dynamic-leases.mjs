@@ -96,7 +96,19 @@ try {
     assert.match(fs.readFileSync(path.join(root,'log.tsv'),'utf8'),new RegExp('reason='+reason));
   }
   sample();const recovered=wait('io-recover');assert.equal(recovered.status,0,recovered.stderr);release(slot(recovered),'io-recover');
-  sample({at:Date.now()/1000-301});assert.equal(wait('stale').status,2);
+  const probeAt = new Date(Date.now() - 40 * 60_000).toISOString();
+  fs.writeFileSync(path.join(root, 'devbox-hosts.json'), JSON.stringify({ [host]: { cores: 64, probedAt: probeAt } }));
+  for (const value of [{ at: Date.now()/1000 - 301 }, null]) {
+    if (value) sample(value); else fs.unlinkSync(path.join(root, 'devbox-metrics', host + '.json'));
+    const stale = run('status', 'devbox-cn'); assert.equal(stale.status, 0, stale.stderr);
+    assert.match(stale.stdout, /cores_source=probe .*facts=fresh metrics=STALE-OR-MISSING/);
+    for (const kind of ['heavy', 'light']) {
+      assert.match(stale.stdout, new RegExp(`${kind} .*gate=CLOSED reason=closed-stale-or-missing-metrics`));
+    }
+    assert.equal(wait('stale').status, 2);
+  }
+  const audit = run('audit', '--json'); assert.equal(audit.status, 0, audit.stderr);
+  assert.deepEqual(JSON.parse(audit.stdout).hosts[host].warnings, ['stale or missing admission metrics; host admission closed']);
   sample({cores:8});
   const q=path.join(root,'pool-waiters','devbox-cn','waiter.older');fs.mkdirSync(q,{recursive:true});
   const waiter={holder:'large',pid:String(process.pid),host:os.hostname(),order:'00000000000000000001',heartbeat:String(Math.floor(Date.now()/1000)),claim_kind:'HEAVY',claim_cores:'9',claim_mem:'8',claim_disk:'2',need:'node'};
@@ -197,6 +209,10 @@ try {
   assert.equal(cli().status,0);assert.equal(fs.readFileSync(registry,'utf8'),old);
   assert.equal(cli('--apply').status,0);assert.equal(fs.readFileSync(registry+'.pre-dynamic','utf8'),old);
   assert.equal(cli('--rollback').status,0);assert.ok(fs.readFileSync(registry,'utf8').startsWith(old.trimEnd()));assert.match(fs.readFileSync(registry,'utf8'),/leases-only/);
+  fs.copyFileSync(registry, path.join(root, 'resources.tsv'));
+  sample({ at: Date.now()/1000 - 301 });
+  const legacyStatus = run('status', 'devbox-cn-1'); assert.equal(legacyStatus.status, 0, legacyStatus.stderr);
+  assert.match(legacyStatus.stdout, /heavy admitted=0\/1 gate=OPEN reason=static-stale-or-missing-metrics/);
   console.log('PASS dynamic leases: concurrent weights, gates, combined bounded FIFO, persistent reservations, aliases, pending cleanup, stale reclaim, migration/rollback');
   console.log(`ALL ${assertionCount} ASSERTIONS PASSED`);
 } finally {

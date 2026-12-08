@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DIR))
@@ -167,6 +168,36 @@ class SamplerTests(unittest.TestCase):
             for setting in ("SAMPLE_TTL=100","SHARED_SAMPLES=0"):
                 (root/"machine.conf").write_text(setting+"\n")
                 self.assertFalse(shared(root,"box",now))
+
+    def test_linux_timeout_retries_next_cycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root/"host-samples"
+            stop = threading.Event()
+            host = "192.0.2.1"
+            def fail(*args):
+                raise sampler.subprocess.TimeoutExpired("probe", 8)
+            def latest():
+                return json.loads((data/"latest.json").read_text())["hosts"][host]
+            with patch.object(sampler, "targets", return_value={host: ("linux", "fixture", "/tmp")}), \
+                    patch.object(sampler.time, "time") as now:
+                now.return_value = 1000
+                sampler.cycle(root, data, stop, lambda *_: {"load5": 2})
+                now.return_value = 1060
+                sampler.cycle(root, data, stop, fail)
+                self.assertEqual((latest()["ok"], latest()["lastGood"]["at"]), (False, 1000))
+                now.return_value = 1080
+                sampler.cycle(root, data, stop, lambda *_: self.fail("retried too quickly"))
+                now.return_value = 1119
+                sampler.cycle(root, data, stop, lambda *_: {"load5": 1})
+                self.assertEqual((latest()["ok"], latest()["at"]), (True, 1119))
+                def refused(*args):
+                    raise sampler.subprocess.CalledProcessError(255, "probe", stderr=b"connection refused")
+                now.return_value = 1179
+                sampler.cycle(root, data, stop, refused)
+                now.return_value = 1239
+                sampler.cycle(root, data, stop, lambda *_: self.fail("non-timeout backoff"))
+                self.assertEqual(latest()["errorClass"], "refused")
 
     def test_history_failure_backoff_and_pruning(self):
         with tempfile.TemporaryDirectory() as directory:

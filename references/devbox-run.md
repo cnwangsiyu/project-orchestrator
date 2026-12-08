@@ -350,8 +350,15 @@ The probe reads field 2 of Linux `/proc/loadavg` (the five-minute average), the
 CPU count, `MemAvailable` and available GiB on the workspace-root filesystem. Samples are atomically published to
 `<RES_DIR>/devbox-metrics/<host>.json` with a local Unix timestamp in seconds.
 Migrated host rows require a sample under five minutes old and close admission
-when metrics are unavailable. Unmigrated numbered registries retain their baseline
-static fallback and leave `dynamic-only` rows closed. Existing workspace disk checks still run before the job.
+when metrics are unavailable. `res status` reports those migrated gates as closed;
+unmigrated numbered registries retain their baseline static fallback and leave
+`dynamic-only` rows closed. `probe_age_seconds` and `facts` describe the separate
+hourly hardware/root probe, not admission telemetry. The shared sampler normally
+runs once per minute (default admission freshness under 180 seconds); its failed
+sample is not used for admission. On Linux SSH timeouts it retries at its normal
+cadence (at least 45 seconds between attempts), rather than waiting five minutes.
+The runner's separate local metrics cache is usable for under 300 seconds.
+Existing workspace disk checks still run before the job.
 With light reclaim enabled, a light-pool FIFO head can recover a hold older than
 15 minutes when `res` can prove the recorded local holder PID is dead.
 
