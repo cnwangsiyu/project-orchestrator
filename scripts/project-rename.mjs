@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { aliasFile, projectAliases, projectDataRoot, projectMutationGate, readProjectAliases, validProjectSlug } from './lib/project-aliases.mjs';
+import { aliasFile, projectAliases, projectDataRoot, projectMutationGate, projectRenameMarker, readProjectAliases, validProjectSlug } from './lib/project-aliases.mjs';
 import { atomicText, orchRoot, parseOptions, sharedDir } from './lib/task-storage.mjs';
 import { acquireLock, readRegularFile } from './lib/shared-file.mjs';
 import { followerAlive, readEvents, workerRunStates } from './lib/worker-events.mjs';
@@ -45,7 +45,7 @@ async function main() {
   const shared = fs.realpathSync(sharedDir());
   const roots = [...new Set([orchRoot(), projectDataRoot()]
     .filter(root => fs.existsSync(root)).map(root => fs.realpathSync(root)))];
-  const aliasesPath = aliasFile(shared), gate = projectMutationGate(shared);
+  const aliasesPath = aliasFile(shared), gate = projectMutationGate(shared), marker = projectRenameMarker(shared);
   const journalFile = path.join(shared, `.project-rename-${from}-to-${to}.json`);
   const pathPairs = roots.map(root => [path.join(root, from), path.join(root, to)]);
   const renamePath = value => {
@@ -80,7 +80,7 @@ async function main() {
   const boardSpec = file => ({ file, format: 'json', transform: data => mapFields(data, projectFields) });
   function plan() {
     const filesForPlan = [...files];
-    const { table, resolve } = readProjectAliases(shared);
+    const { table, resolve } = readProjectAliases(shared, { strict: true });
     if (Object.hasOwn(table, from) && table[from] !== to || resolve(to) !== to) fail('conflicting existing project alias');
     if (!Object.hasOwn(table, from) && Object.values(table).includes(to)) fail('destination already has a project alias');
     const next = { ...table, [from]: to };
@@ -149,7 +149,7 @@ async function main() {
   };
   const checkWorkers = async () => {
     const rows = readEvents(path.join(shared, 'worker-events.jsonl'));
-    const { table } = readProjectAliases(shared);
+    const { table } = readProjectAliases(shared, { strict: true });
     const names = projectAliases({ ...table, [from]: to });
     const launches = new Map(readLaunches().map(row => [`${row.account}:${row.thread}`, row]));
     const candidates = [...new Set([...trackedWorkers(rows), ...[...workerRunStates(rows).values()]
@@ -214,16 +214,26 @@ async function main() {
     fs.renameSync(journalFile, archived);
     console.log(`Phase B rolled back; alias retained. Journal: ${archived}`);
   }
+  let marked = false;
   try {
     // Writers of the user queue can update a task board while holding the queue lock.
     if (opts.apply || opts.rollback) {
       if (!aliasOnly) lock(path.join(shared, 'user-queue.jsonl'), { timeoutMs: 0 });
       lock(gate);
+      atomicText(marker, json({ from, to, pid: process.pid }));
+      marked = true;
       if (!aliasOnly) for (const { file } of files.filter(item => !item.file.endsWith('/user-queue.jsonl'))) {
         if (stat(file)) lock(file, { timeoutMs: 0 });
       }
     }
     const workers = await checkWorkers();
+    if ((opts.apply || opts.rollback) && !aliasOnly) {
+      // Writers take their own lock and check the marker again once holding it.
+      const boards = pathPairs.flat().flatMap(dir => [`${dir}/board.json.lock`, `${dir}/board.json.refresh.lock`]);
+      const nudges = [from, to].map(slug => path.join(shared, 'board', 'continuation', `${slug}.json.lock`));
+      const busy = [...boards, ...nudges].find(stat);
+      if (busy) fail(`project state is busy: ${busy}`);
+    }
     if (opts.rollback) {
       if (workers.length) fail('workers are active or unresolved; stop dispatch and wait before rollback');
       return rollback();
@@ -236,11 +246,6 @@ async function main() {
     if (!opts.apply) return;
     if (workers.length && !aliasOnly) fail('workers are active or unresolved; stop dispatch and wait, or use --allow-running for alias only');
     if (!aliasOnly) {
-      for (const move of moves) {
-        const base = move.state === 'move' ? move.source : move.destination;
-        const busy = stat(base)?.isDirectory() ? [`${base}/board.json.lock`, `${base}/board.json.refresh.lock`] : [`${base}.lock`];
-        if (busy.some(stat)) fail(`project state is busy: ${base}`);
-      }
       const originalPath = file => moves.reduce((value, move) => value === path.join(move.destination, 'board.json')
         ? path.join(move.source, 'board.json') : value, file);
       const names = rewrites.filter(row => row.file !== aliasesPath).map(row => originalPath(row.file));
@@ -273,7 +278,8 @@ async function main() {
     }
     console.log(aliasOnly ? 'Alias verified; project data and key rewrites were not changed.' : 'Alias, rewrites and compatibility links verified.');
   } finally {
-    for (const release of releases.reverse()) release();
+    try { if (marked) fs.unlinkSync(marker); }
+    finally { for (const release of releases.reverse()) release(); }
   }
 }
 

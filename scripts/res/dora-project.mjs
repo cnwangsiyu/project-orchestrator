@@ -64,12 +64,24 @@ export function taskDirectory(root, { project, task }, { shared = false,
   const dir = supplied || path.join(root, 'tasks', task);
   const canonicalRoot = fs.realpathSync(root);
   const alternateRoot = path.join(os.homedir(), 'code/.claude-data/orchestrator');
-  const dirs = [path.dirname(canonicalRoot), fs.existsSync(alternateRoot) ? fs.realpathSync(alternateRoot) : alternateRoot]
-    .map(parent => readProjectAliases(root).existing(project, slug => path.join(parent, slug, 'tasks', task)));
-  if (shared || project === 'orchestrator') dirs.push(path.join(canonicalRoot, 'tasks', task));
+  const aliases = readProjectAliases(root), input = path.resolve(dir);
   const resolved = fs.realpathSync(dir);
-  need(dirs.includes(resolved) && path.resolve(dir) === resolved && fs.statSync(resolved).isDirectory(),
-    'worker task directory does not match the lease project and task');
+  const matches = [path.dirname(canonicalRoot), fs.existsSync(alternateRoot) ? fs.realpathSync(alternateRoot) : alternateRoot].some(parent => {
+    const projectDir = aliases.directory(project, slug => path.join(parent, slug));
+    if (resolved !== path.join(projectDir, 'tasks', task)) return false;
+    if (input === resolved) return true;
+    // Allow only the old project-root link created by the rename, not a
+    // symlink at the task level or a link from an unrelated project/root.
+    return aliases.names(project).some(slug => {
+      const oldDir = path.join(parent, slug);
+      return slug !== aliases.resolve(project) && path.basename(projectDir) === aliases.resolve(project)
+        && input === path.join(oldDir, 'tasks', task)
+        && fs.lstatSync(oldDir, { throwIfNoEntry: false })?.isSymbolicLink()
+        && fs.readlinkSync(oldDir) === path.basename(projectDir);
+    });
+  });
+  const sharedMatch = (shared || project === 'orchestrator') && input === resolved && resolved === path.join(canonicalRoot, 'tasks', task);
+  need((matches || sharedMatch) && fs.statSync(resolved).isDirectory(), 'worker task directory does not match the lease project and task');
   return resolved;
 }
 

@@ -164,7 +164,7 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
     for (const project of new Set(fs.readdirSync(root).filter(p => p !== '_shared' && safeId(p)).map(aliases.resolve))) {
-      const dir = aliases.existing(project, slug => path.join(root, slug)), ledger = path.join(dir, 'ledger.md');
+      const dir = aliases.directory(project, slug => path.join(root, slug)), ledger = path.join(dir, 'ledger.md');
       if (!fs.existsSync(ledger)) continue;
       const real = fs.realpathSync(ledger); if (seen.has(real)) continue; seen.add(real);
       try {

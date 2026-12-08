@@ -36,9 +36,9 @@ export function replaceRegularFile(file, data, { append = false, exclusive = fal
 }
 
 // mkdir serializes shared read-modify-write operations; recover locks left by a dead writer.
-export const acquireLock = (file, { timeoutMs = 10000, retryMs = 100, ownerPid = false } = {}) => {
+export const acquireLock = (file, { timeoutMs = 10000, retryMs = 100, ownerPid = false, createParent = true } = {}) => {
   const lock = `${file}.lock`, until = Date.now() + timeoutMs;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (createParent) fs.mkdirSync(path.dirname(file), { recursive: true });
   for (;;) {
     try { fs.mkdirSync(lock); break; } catch (error) {
       if (error.code !== 'EEXIST') throw error;

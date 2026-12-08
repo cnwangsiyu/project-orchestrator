@@ -35,8 +35,9 @@ const boardError = (message) => Object.assign(new Error(message), { boardMessage
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
 const number = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const string = (value) => typeof value === 'string' ? value : '';
-const taskKey = ({ project, task }, aliases) => key(aliases.resolve(project), aliases.bareTask(project, task));
-const nameKey = ({ project, name }, aliases) => key(aliases.resolve(project), aliases.bareTask(project, name));
+const projectKey = (project, name, aliases) => key(aliases.resolve(project), aliases.hasAlias(project) ? aliases.bareTask(project, name) : name);
+const taskKey = ({ project, task }, aliases) => projectKey(project, task, aliases);
+const nameKey = ({ project, name }, aliases) => projectKey(project, name, aliases);
 const episodeRef = (row, since) => row.account && row.thread && row.turn && Number.isFinite(since)
   ? key(row.owner, row.account, row.thread, row.turn, since) : null;
 export const ticket = (value) => /^([WT]\d+[a-z]?)(?=$|[-_\s])/.exec(value ?? '')?.[1];
@@ -448,8 +449,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => aliases.resolve(entry.name))]);
       let cardLog;
       const rows = await Promise.all([...ids].map(async project => {
-        const file = aliases.existing(project, slug => path.join(root, slug, 'board.json'));
         try {
+          const file = path.join(aliases.directory(project, slug => path.join(root, slug)), 'board.json');
           await fs.access(file);
           cardLog ??= readCardLog(data, now, signal);
           return { project, ...continuationCounts(await readContinuation(project, { shared, now, file, signal, cardLog })) };
@@ -604,10 +605,10 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   for (const project of idsForTabs) sources[`tasks:${project}`] = async (signal, workers) => {
     const target = workers.filter((w) => w.project === project);
     if (!target.length) return {};
-    const dir = aliases.existing(project, slug => path.join(home, '.claude/orchestrator', slug));
+    const dir = aliases.directory(project, slug => path.join(home, '.claude/orchestrator', slug));
     const board = await jsonFile(path.join(dir, 'board.json'), signal, { optional: true });
     const entries = new Map((board ? rows(board.tasks, '项目任务板') : []).map((r) => [r.id, r]));
-    const briefRoot = aliases.existing(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug, 'tasks'));
+    const briefRoot = path.join(aliases.directory(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug)), 'tasks');
     return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef }) => {
       const item = entries.get(task) ?? entries.get(ticket(task));
       let title = string(item?.title);

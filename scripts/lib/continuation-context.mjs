@@ -2,7 +2,7 @@ import { canonicalProject, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { boardProjects, projectForOwner } from './task-board.mjs';
-import { projectDir, publicId } from './task-storage.mjs';
+import { orchRoot, publicId } from './task-storage.mjs';
 
 const projects = JSON.parse(fs.readFileSync(new URL('../board/projects.json', import.meta.url), 'utf8'));
 
@@ -28,7 +28,7 @@ export function continuationProject(input, seen) {
   if (namedProject) return namedProject;
   if (typeof input.cwd === 'string') {
     const { samePath } = readProjectAliases();
-    const project = boards.find(project => samePath(path.resolve(input.cwd), path.resolve(projectDir(project))));
+    const project = boards.find(project => samePath(path.resolve(input.cwd), path.resolve(orchRoot(), project)));
     if (project) return project;
   }
   return boards.length ? projectForOwner(owner) : null;

@@ -888,7 +888,10 @@ export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
 # A single validated snapshot per process; do not invoke Node inside wait loops.
 export PROJECT_ALIASES=
 if [ -e "$RES_DIR/project-aliases.json" ] || [ -L "$RES_DIR/project-aliases.json" ]; then
-  PROJECT_ALIASES=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../project-alias.mjs" table "$RES_DIR") || exit 2
+  if ! PROJECT_ALIASES=$(node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../project-alias.mjs" table "$RES_DIR"); then
+    printf '%s\n' 'WARNING: project aliases disabled; unable to load the alias table' >&2
+    PROJECT_ALIASES=
+  fi
 fi
 canonical_project() {
   local old new

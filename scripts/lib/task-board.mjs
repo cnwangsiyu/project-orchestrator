@@ -1,4 +1,4 @@
-import { canonicalProject, projectMutationGate, sameProject } from './project-aliases.mjs';
+import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readEvents, workerKey } from './worker-events.mjs';
@@ -6,32 +6,51 @@ import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
 import { orchRoot, sharedDir, projectDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
-  jsonLines, atomicJson, appendLogLocked, withLock } from './task-storage.mjs';
+  jsonLines, atomicJson, appendLogLocked } from './task-storage.mjs';
 
 export const BOARD_VERSION = 1;
 export const TASK_STATES = ['queued', 'running', 'blocked', 'waiting-user', 'review', 'done', 'parked', 'cancelled'];
 export const boardFile = project => path.join(projectDir(project), 'board.json');
 export const archiveFile = (project, file = boardFile(project)) => path.join(path.dirname(file), 'board-archive.jsonl');
 const emptyBoard = project => ({ schemaVersion: BOARD_VERSION, project, tasks: [], updatedAt: null });
-export const readBoard = project => {
-  const board = readJson(boardFile(project), emptyBoard(project));
+export const readBoard = (project, file = boardFile(project)) => {
+  const board = readJson(file, emptyBoard(project));
   if (board.schemaVersion !== BOARD_VERSION || !sameProject(board.project, project) || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
   return { ...board, project: canonicalProject(board.project) };
 };
-const writeBoard = (project, board) => {
-  const file = boardFile(project);
+const writeBoard = (file, board) => {
   // Alias-only deployment must not change the on-disk board header on an
   // ordinary write; old long-running readers still open this directory.
   const spelling = readJson(file, null)?.project ?? board.project;
   atomicJson(file, { ...board, project: spelling });
 };
 export const visibleBoard = board => ({ ...board, tasks: board.tasks.filter(task => !task.aliasOf) });
-export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => withLock(projectMutationGate(), () => withLock(boardFile(project), () => {
-  const board = readBoard(project), before = JSON.stringify(board);
-  const result = fn(board);
-  if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(project, board); }
-  return result ?? board;
-}, options), { ...options, ownerPid: true });
+// Check before and after acquiring the project's normal lock. The rename
+// publishes the marker first, then refuses any board lock in either spelling.
+const acquireBoardLock = (project, file, suffix, options) => {
+  const createParent = !fs.existsSync(path.dirname(file));
+  if (projectRenameInProgress(project) || createParent && file !== boardFile(project)) return null;
+  let release;
+  try { release = acquireLock(file + suffix, { ...options, createParent }); }
+  catch (error) { if (!createParent && error.code === 'ENOENT') return null; throw error; }
+  if (!release) return null;
+  try {
+    if (!projectRenameInProgress(project) && file === boardFile(project)) return release;
+  } catch (error) { release(); throw error; }
+  release();
+  return null;
+};
+export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => {
+  if (projectRenameInProgress(project)) throw Error(`project rename in progress: ${project}`);
+  const file = boardFile(project), release = acquireBoardLock(project, file, '', options);
+  if (!release) throw Error(projectRenameInProgress(project) ? `project rename in progress: ${project}` : `lock busy: ${file}.lock`);
+  try {
+    const board = readBoard(project, file), before = JSON.stringify(board);
+    const result = fn(board);
+    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board); }
+    return result ?? board;
+  } finally { release(); }
+};
 const authored = task => Boolean(task.orchestratorUpdatedAt);
 const canonicalTask = (board, id) => {
   const seen = new Set();
@@ -344,36 +363,38 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   // Rollout/result I/O and parsing must never hold the board lock. Compare-and-swap
   // against a fresh snapshot so concurrent set/link/remove edits are not overwritten.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const snapshot = readBoard(project), before = JSON.stringify(snapshot);
+    const file = boardFile(project), snapshot = readBoard(project, file), before = JSON.stringify(snapshot);
     const candidate = update(structuredClone(snapshot));
-    const gate = acquireLock(projectMutationGate(), { timeoutMs: 0, ownerPid: true });
-    if (!gate) return readBoard(project);
-    const release = acquireLock(boardFile(project), { timeoutMs: 0 });
-    if (!release) { gate(); return readBoard(project); }
+    const release = acquireBoardLock(project, file, '', { timeoutMs: 0 });
+    if (!release) return readBoard(project);
     try {
-      const current = readBoard(project);
+      const current = readBoard(project, file);
       if (JSON.stringify(current) !== before) continue;
       if (JSON.stringify(candidate) !== before) {
-        candidate.updatedAt = iso(now); writeBoard(project, candidate);
+        candidate.updatedAt = iso(now); writeBoard(file, candidate);
       }
       return candidate;
-    } finally { release(); gate(); }
+    } finally { release(); }
   }
   return readBoard(project);
 };
 export const refreshBoard = async (project, options = {}) => {
   project = resolveProject(project, options.facts?.launches);
-  const marker = `${boardFile(project)}.refresh`, pending = `${marker}.pending`;
-  let release = acquireLock(marker, { timeoutMs: 0, ownerPid: true });
+  if (projectRenameInProgress(project)) return readBoard(project);
+  const file = boardFile(project), pending = `${file}.refresh.pending`;
+  const acquire = () => acquireBoardLock(project, file, '.refresh', { timeoutMs: 0, ownerPid: true });
+  let release = acquire();
   if (!release) {
-    fs.writeFileSync(pending, '');
+    if (projectRenameInProgress(project) || file !== boardFile(project)) return readBoard(project);
+    try { fs.writeFileSync(pending, ''); }
+    catch (error) { if (error.code === 'ENOENT') return readBoard(project); throw error; }
     // Close the final-check/release race: either the owner sees pending, or we take over.
-    release = acquireLock(marker, { timeoutMs: 0, ownerPid: true });
+    release = acquire();
     if (!release && !options.nonBlocking) {
       const until = Date.now() + 5000;
       while (!release && Date.now() < until) {
         await new Promise(resolve => setTimeout(resolve, 20));
-        release = acquireLock(marker, { timeoutMs: 0, ownerPid: true });
+        release = acquire();
       }
     }
     if (!release) return readBoard(project);

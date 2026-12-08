@@ -206,7 +206,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const injectedSnapshot=env.ROUTE_SNAPSHOT_FILE ? read(env.ROUTE_SNAPSHOT_FILE) : null;
   const retryHistory = parsed.failures > 0;
   const ownedDir = flags['task-dir'] ?? (flags.name && flags.project && !['.','..'].includes(flags.project) && /^[\w.-]+$/.test(flags.project)
-    ? aliases.existing(flags.project, project => path.join(shared, '..', project, 'tasks', id)) : null);
+    ? path.join(aliases.directory(flags.project, project => path.join(shared, '..', project)), 'tasks', id) : null);
   const metadata = file => { try { return fs.lstatSync(file).isSymbolicLink() ? null : read(file); } catch { return null; } };
   const sameId = (project, name) => name === id || aliases.names(parsed.project).length > 1
     && aliases.bareTask(project, name) === aliases.bareTask(parsed.project, id);

@@ -14,7 +14,7 @@ import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { policyModel } from './lib/pipeline/common.mjs';
-import { CACHE, SHARED, ROUTE_LOG, QUOTA_LOG, readState, analyze, leanLines, fmt, outcomeOwns, isReviewDecision, dedupeOutcomes, codexCatalog, readProfiles, compareHarness, harnessDrift, modelView, effectiveFirst, OUTCOME_OVERRIDES } from './lib/state.mjs';
+import { CACHE, SHARED, ROUTE_LOG, QUOTA_LOG, readState, analyze, leanLines, fmt, outcomeOwns as ownsOutcome, isReviewDecision, dedupeOutcomes, codexCatalog, readProfiles, compareHarness, harnessDrift, modelView, effectiveFirst, OUTCOME_OVERRIDES } from './lib/state.mjs';
 import { loadDigest, isRouteDecision, rulesShared } from './lib/global-rules.mjs';
 import { auditGlobalRules } from './lib/global-rules-audit.mjs';
 import { LOG as RESOURCE_LOG, readJsonl } from './lib/resource-data.mjs';
@@ -32,6 +32,8 @@ const count = (xs, key) => xs.reduce((m, x) => { const k = key(x); m[k] = (m[k] 
 const pct = (n, d) => d ? Math.round(n / d * 1000) / 10 : null;
 const aliases = readProjectAliases();
 const bareName = (project, name = '') => aliases.bareTask(project, name);
+// Use one validated snapshot through the nested route/outcome joins.
+const outcomeOwns = (project, name, route) => ownsOutcome(project, name, route, aliases);
 const reviewBase = (r) => bareName(r.project ?? '', r.name ?? '')
   .replace(/-(?:re-?review|rereview)(?:-?\d+)?$/i, '')
   .replace(/-(?:review|r)(?:-?\d+)?$/i, '');
@@ -43,7 +45,11 @@ const recordedYield = (outcomes, evidence) => outcomes.some(o => o.autoRecords >
 const reviewProfiles=JSON.parse(fs.readFileSync(new URL('../references/project-risk-profiles.json',import.meta.url),'utf8'));
 
 // ---- routing ----
-const all = lines(ROUTE_LOG).map(row => row.project ? { ...row, project: aliases.resolve(row.project) } : row);
+const rawRoutes = lines(ROUTE_LOG);
+const all = rawRoutes.map(row => {
+  const project = aliases.resolve(row.project);
+  return row.project === project ? row : { ...row, project };
+});
 const routes = all.filter((r) => r.t >= since && isRouteDecision(r));
 // Outcomes (outcome.mjs): first-pass rate, rework rounds and time per vendor / model / category of the first attempt.
 // Older records said `pass` with fix rounds; outcome.mjs now records those as rework, so read them the same way.
@@ -431,7 +437,7 @@ const catalog = {
 if (opt('save-catalog')) fs.writeFileSync(CATALOG, JSON.stringify({ ...catalogNow, savedAt: Date.now() }, null, 1));
 
 catalog.harnessDrift = harnessDrift();
-const globalRules = auditGlobalRules({ records: all, version: loadDigest().version, since, profiles: readProfiles(),
+const globalRules = auditGlobalRules({ records: rawRoutes, version: loadDigest().version, since, profiles: readProfiles(),
   ledgerRoot: process.env.RULES_LEDGER_ROOT || path.dirname(SHARED) });
 const resourceFiles = [RESOURCE_LOG, ...Array.from({ length: 6 }, (_, i) => `${RESOURCE_LOG}.${i + 1}`)].filter((f) => fs.existsSync(f));
 const resourceRows = await readJsonl(resourceFiles, since - 600000);

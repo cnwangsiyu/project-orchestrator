@@ -1,4 +1,4 @@
-import { projectMutationGate, readProjectAliases } from './project-aliases.mjs';
+import { projectRenameInProgress, readProjectAliases } from './project-aliases.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -185,13 +185,12 @@ export async function nudgeContinuation(project, now = Date.now(), { signal } = 
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
   if (!snapshot.issues.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';
-  const gate = acquireLock(projectMutationGate(), { timeoutMs: 0, ownerPid: true });
-  if (!gate) return '';
-  let release;
+  if (projectRenameInProgress(project)) return '';
+  const file = stateFile(project);
+  const release = acquireLock(file, { timeoutMs: 0 });
+  if (!release) return '';
   try {
-    const file = stateFile(project);
-    release = acquireLock(file, { timeoutMs: 0 });
-    if (!release) return '';
+    if (projectRenameInProgress(project) || file !== stateFile(project)) return '';
     const prior = readJson(file, {});
     const eligible = snapshot.issues.filter(issue => canNudge(prior[issue.task], now))
       .sort((a, b) => (prior[a.task]?.recent?.at(-1) ?? 0) - (prior[b.task]?.recent?.at(-1) ?? 0)).slice(0, 12);
@@ -224,7 +223,7 @@ export async function nudgeContinuation(project, now = Date.now(), { signal } = 
     }
     atomicJson(file, current);
     return continuationReason(eligible);
-  } finally { release?.(); gate(); }
+  } finally { release(); }
 }
 
 // Queue notices keep their fast cadence while a worker is active. Board checks

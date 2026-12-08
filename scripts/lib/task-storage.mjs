@@ -13,7 +13,7 @@ export const publicId = (value, label = 'id') => {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(value)) throw Error(`invalid ${label}`);
   return value;
 };
-export const projectDir = project => readProjectAliases().existing(publicId(project, 'project'), slug => path.join(orchRoot(), slug));
+export const projectDir = project => readProjectAliases().directory(publicId(project, 'project'), slug => path.join(orchRoot(), slug));
 export const iso = time => new Date(time).toISOString();
 export const timeOf = value => typeof value === 'number' ? value : Date.parse(value) || 0;
 export const maskSecrets = value => maskPasswordStyleValues(String(value ?? '')).text;

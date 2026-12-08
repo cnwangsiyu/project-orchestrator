@@ -35,20 +35,20 @@ export const readRecords = (file) => {
   }); } catch { return []; }
 };
 export const isRouteDecision = (row) => row && (!row.kind || row.kind === 'route') && typeof row.category === 'string';
-const projectNames = (project, name) => {
-  const aliases = readProjectAliases();
-  if (aliases.names(project).length < 2) return [name, project && `${project}-${name}`].filter(Boolean);
+const projectNames = (project, name, scope, aliases) => {
+  const original = [name, project && `${project}-${name}`].filter(Boolean);
+  if (!scope || !aliases.hasAlias(project) || !aliases.same(scope, project)) return original;
   const bare = aliases.bareTask(project, name);
-  return [name, bare, ...aliases.names(project).filter(Boolean).map(slug => `${slug}-${bare}`)];
+  return [...original, bare, ...aliases.names(project).map(slug => `${slug}-${bare}`)];
 };
-export const nameMatches = (name, row) => typeof name === 'string' && typeof row.name === 'string'
-  && projectNames(row.project, row.name).some(base => name === base || name.startsWith(`${base}-`));
-export const findDecision = (records, name, time = Date.now(), project) => records.filter((row) => isRouteDecision(row)
-  && (project===undefined||sameProject(row.project, project))
-  && Number.isFinite(row.t) && row.t <= time && row.t >= time - 86400000 && nameMatches(name, row))
+export const nameMatches = (name, row, project, aliases = project ? readProjectAliases() : null) => typeof name === 'string' && typeof row.name === 'string'
+  && projectNames(row.project, row.name, project, aliases).some(base => name === base || name.startsWith(`${base}-`));
+export const findDecision = (records, name, time = Date.now(), project, aliases = readProjectAliases()) => records.filter((row) => isRouteDecision(row)
+  && (project===undefined||aliases.same(row.project, project))
+  && Number.isFinite(row.t) && row.t <= time && row.t >= time - 86400000 && nameMatches(name, row, project, aliases))
   .sort((a, b) => b.t - a.t)[0] ?? null;
-export const routedSeat = (decision, name, role='primary') => {
-  const second=role==='second'||projectNames(decision?.project, decision?.name).filter(Boolean).some(base=>name===`${base}-second`);
+export const routedSeat = (decision, name, role='primary', project, aliases = project ? readProjectAliases() : null) => {
+  const second=role==='second'||projectNames(decision?.project, decision?.name, project, aliases).some(base=>name===`${base}-second`);
   return second?decision?.second:decision?.pick;
 };
 export const companyAccount = (account, profiles={}) => ['ttadk','trae','cursor'].includes(account)||company(profiles[account]);
@@ -76,7 +76,7 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
   let profiles={};try { profiles=JSON.parse(fs.readFileSync(process.env.CODEX_ACCOUNTS||path.join(rulesShared(),'codex-accounts.json'),'utf8'))??{}; } catch {}
   const decision = findDecision(readRecords(log), name, time, project);
   const supplied=seat&&seat.name===name&&(project===undefined||sameProject(seat.project, project))?seat:null;
-  const recorded=routedSeat(decision,name,role);
+  const recorded=routedSeat(decision,name,role,project);
   const expected=recorded?{...recorded,sandbox:recorded.sandbox??supplied?.sandbox,
     company:recorded.company??(decision.company===recorded.account||supplied?.account===recorded.account&&supplied?.company===true)}:supplied;
   const approvalRef=decision?decision.approvalRef:supplied?.approvalRef;

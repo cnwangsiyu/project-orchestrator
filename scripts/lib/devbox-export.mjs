@@ -21,10 +21,12 @@ function git(repo, args, input, env = gitEnv()) {
 }
 export function loadProfile(name) {
   if (!/^[a-z][a-z0-9-]*$/.test(name)) throw Error('invalid profile name');
+  const aliases = readProjectAliases();
+  const file = aliases.existing(name, slug => path.join(profilesDir, slug + '.json'));
   let profile;
-  try { profile = JSON.parse(fs.readFileSync(readProjectAliases().existing(name, slug => path.join(profilesDir, slug + '.json')), 'utf8')); }
+  try { profile = JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch { throw Error('unknown exporter profile'); }
-  if (profile.name !== name) throw Error('profile identity mismatch');
+  if (profile.name !== path.basename(file, '.json')) throw Error('profile identity mismatch');
   return validateProfile(profile);
 }
 export function forbiddenPath(file, profile) {

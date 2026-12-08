@@ -1,8 +1,9 @@
-import { sameProject } from './project-aliases.mjs';
+import { readProjectAliases } from './project-aliases.mjs';
 import { findDecision, isRouteDecision, nameMatches, routedSeat, compareLaunch } from './global-rules.mjs';
 import { rulesAcknowledgements } from './rules-acknowledgements.mjs';
 
 export const auditGlobalRules = ({ records, version, since, profiles = {}, ledgerRoot, shared }) => {
+  const aliases = readProjectAliases(shared);
   const recent = records.filter((row) => row.t >= since && row.t <= Date.now());
   const launches = recent.filter((row) => row.kind === 'launch');
   const attributions = records.filter(row => row.kind === 'launch-attribution');
@@ -15,15 +16,15 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   const personalQuotaWithoutOK = [], traeGPTOnSecurity = [];
   for (const launch of launches) {
     const route = Number.isFinite(launch.routeAt)
-      ? records.find((row) => isRouteDecision(row) && row.t === launch.routeAt && nameMatches(launch.name, row)&&(!launch.project||sameProject(row.project,launch.project)))
-      : findDecision(records, launch.name, launch.t,launch.project??undefined);
-    const mismatch=compareLaunch(launch.routed??routedSeat(route,launch.name,launch.role),launch,profiles);
+      ? records.find((row) => isRouteDecision(row) && row.t === launch.routeAt && (!launch.project||aliases.same(row.project,launch.project)) && nameMatches(launch.name, row, launch.project, aliases))
+      : findDecision(records, launch.name, launch.t,launch.project??undefined,aliases);
+    const mismatch=compareLaunch(launch.routed??routedSeat(route,launch.name,launch.role,launch.project,aliases),launch,profiles);
     if(mismatch&&!launchMismatches.some(r=>r.auditId?r.auditId===launch.auditId:r.t===launch.t&&r.name===launch.name))
       launchMismatches.push({...launch,kind:'launch-mismatch',...mismatch});
     if (!route&&!launch.routed) continue;
     const replacementOK=route?.approvalRef??launch.routeApprovalRef;
     const recordedOK = mismatch?.companyToPersonal?replacementOK:launch.userOK || route?.personalApproved || route?.approvalRef || records.some((row) =>
-      row.kind === 'approval' && row.userOK === true && row.t <= launch.t && row.t >= route?.t && nameMatches(launch.name, row));
+      row.kind === 'approval' && row.userOK === true && row.t <= launch.t && row.t >= route?.t && nameMatches(launch.name, row, launch.project, aliases));
     const needsPersonal = mismatch?.companyToPersonal||(route?.needsOK ?? []).some((line) => /^personal quota:/i.test(line));
     const company = launch.vendor !== 'claude' && (['ttadk', 'trae'].includes(launch.account)
       || ['ttadk', 'trae'].includes(profiles[launch.account]?.kind));
@@ -34,7 +35,7 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   const acknowledgements = rulesAcknowledgements({ version, ledgerRoot, shared });
   const byOrchestrator = {};
   const add = (row, violation) => {
-    const owner = row.attributedOwner ?? row.orchestrator ?? acknowledgements.find((ack) => sameProject(ack.project, row.project)
+    const owner = row.attributedOwner ?? row.orchestrator ?? acknowledgements.find((ack) => aliases.same(ack.project, row.project)
       || (!row.project && typeof row.name === 'string' && row.name.startsWith(`${ack.project}-`)))?.orchestrator
       ?? row.project ?? '(unknown owner)';
     (byOrchestrator[owner] ??= []).push({ violation, name: row.name ?? null, account: row.account ?? null, model: row.model ?? null });
