@@ -17,6 +17,7 @@ import { candidateParts } from './pipeline/candidates.mjs';
 import { pAvailable } from './pipeline/filters.mjs';
 import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource,
   traeSolPreferredModel, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
+import { normalCompanyOrder, normalCompanyCanServe } from './pipeline/company-service.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
@@ -129,14 +130,16 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
     ...(!requireFloor && isAstra(c.modelId)?{selectionCause:'quality-escalation',qualityEscalation:{modelId:c.modelId,policyVersion:snapshot.policyVersion,evidenceId:decisionId}}:{})});
   const base = routePure(task,snapshot), r = base.trace?.candidates.find(r=>r.candidate.id===candidateId);
   if (!r) throw Error('selected tuple has no evaluated predicates');
-  const belowTier = (task.tier === 'normal' && normalTierOverflow(task) && company(account) && companyDowngrade(c.modelId))
+  const belowTier = (task.tier === 'normal' && normalTierOverflow(task) && company(account) && companyDowngrade(c.modelId)
+    && !(normalCompanyOrder(task) && c.modelId === 'gpt-5.6-sol'))
     || r.predicates.some(p => !p.ok && (p.ruleId === 'pTierFloor'
       || ['RETRY_BELOW_ACTUAL_FLOOR', 'RETRY_LIGHT_REQUIRES_SOL'].includes(p.reason?.code)));
   const failed = r.predicates.filter(p=>!p.ok), gates=failed.flatMap(p=>p.gates??(p.gate?[p.gate]:[]));
   const seat={role:task.role,task,candidate:c,estimate:r.estimate,dependsOnRoles:[],
     personalFallback:r.predicates.find(p=>p.ruleId==='pScopedApproval')?.personalFallback??null};
   const reviewGates=base.gates.filter(g=>['independent-review','review-decision'].includes(g.kind));
-  const blocked = failed.length || requireFloor && (belowTier || r.estimate.stalled);
+  const cannotServe = normalCompanyOrder(task) && company(account) && !normalCompanyCanServe(task, snapshot, r);
+  const blocked = failed.length || cannotServe || requireFloor && (belowTier || r.estimate.stalled);
   const plan=makePlan(blocked?'blocked':'launch',task,snapshot,{trace:base.trace,rejected:base.rejected,
     ...(blocked?{primaryProposal:seat,reasons:failed.map(p=>p.reason)}:{primary:seat}),
     reviewers:base.reviewers,gates:[...gates,...reviewGates]});

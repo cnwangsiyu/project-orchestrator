@@ -641,3 +641,27 @@ front-loaded while cards are in hand.
   44% at `high` on AA; AA's Fable row is labeled "with fallback"). OpenAI's own launch benchmarks weren't reachable.
   Anthropic publishes no per-model plan multipliers; Codex credits per MTok are Astra 5x, Sol 1x, Terra 0.5x and
   Luna 0.05x of Sol (cached input: Astra 10x, Luna 0.1x).
+
+### NORMAL company capacity order — 2026-12-07
+
+The user said “5.6-Sol 排到有优先额度的 Astra 之前吧” and confirmed that
+exhausted Sol facing a long low-priority queue is unavailable: “1. 算服务不了”.
+He then corrected the queue placement: “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
+Thus serving TRAE Sol (6.2 then 6.1) precedes TTADK Sol, scoped Cursor Sol,
+priority TRAE 5.6-Sol, priority TRAE Astra (6.2 then 6), then eligible personal.
+Serving means enough priority headroom or fresh exact-model evidence of a
+start/restart within 15 minutes; short headroom follows the exhausted path.
+There is no later low-priority Sol rung. HARD order remains unchanged.
+The owner interprets 5.6-Sol before personal from company-first and the
+user's 5.6-Sol-before-Astra decision; Astra already precedes personal.
+
+Tonight's fixture has modern Sol at 80/80, queue position 900 draining at
+30/min (30-minute wait), TTADK unavailable, 5.6-Sol at 0/80 and 6.2-Astra
+at 20/58 while 6-Astra is 58/58. It picks company 5.6-Sol; short 5.6
+headroom picks 6.2-Astra; both short reach personal only under existing
+approval rules. Fresh <=15-minute Sol evidence picks 6.2 before TTADK
+and priority 6.1. Missing, stale or >15-minute evidence moves to the next
+company lane. `normal-company-order-scenarios.mjs` also checks queue-option
+qualification against the shared service predicate, early-day quota and HARD
+order. Explicit negative login/transport evidence is unavailable capacity;
+unknown status still cannot establish a personal fallback grant.

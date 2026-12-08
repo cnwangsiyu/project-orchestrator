@@ -2,6 +2,8 @@ import { isAstra, array, object, finite, nonnegative, company, freeze, matchesMo
 import { ASTRA, SOL, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
+import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
+export { companyRowCanServe } from './company-service.mjs';
 import { traeQueueValue } from '../trae-queue-evidence.mjs';
 
 export function personalFallbackPolicy(raw, now) {
@@ -134,12 +136,6 @@ export const companyUnavailableQueueGrant = (pick, policy, waitedMin) => policy?
   && waitedMin >= TRAE_QUEUE_SKIP_MIN && pick?.approvalRef === companyCannotServeApprovalRef
   && pick.personalFallback?.quotaApproved === true && pick.personalFallback.approvalRef === pick.approvalRef;
 
-export function companyRowCanServe(snapshot, row) {
-  const account = candidateParts(snapshot, row.candidate).account;
-  return company(account) && row.predicates.every(p => p.ok) && !row.estimate.capacityReset && !row.estimate.stalled
-    && (row.estimate.startDelayMin === null || row.estimate.startDelayMin <= TRAE_QUEUE_SKIP_MIN)
-    && (account.kind !== 'trae' || row.estimate.balance?.admission?.allowed === true);
-}
 
 const hardCompanyCanServe = (snapshot, row) => [ASTRA, SOL].includes(policyModel(row.candidate.modelId))
   && companyRowCanServe(snapshot, row);
@@ -175,12 +171,16 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
         continue;
       }
       if (failures.length) {
-        if (failures.some(p => !['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'].includes(p.reason?.code))) return null;
+        const unavailable = p => ['DAY_QUOTA_EXHAUSTED', 'QUOTA_HEADROOM', 'PROVIDER_QUOTA_DENIED', 'ACTIVE_RESTRICTION'].includes(p.reason?.code)
+          || p.reason?.code === 'AUTH_UNKNOWN_OR_DENIED' && known(a.auth) === false
+          || p.reason?.code === 'TRANSPORT_UNKNOWN_OR_DENIED' && known(a.transport) === false
+          || p.reason?.code === 'HEALTH_UNKNOWN' && known(a.health) === false;
+        if (failures.some(p => !unavailable(p))) return null;
         failures.forEach(p => accountReasons.add(p.reason.code));
         continue;
       }
       const admission = row.estimate.balance?.admission;
-      if (companyRowCanServe(snapshot, row)) return null;
+      if (normalCompanyCanServe(task, snapshot, row)) return null;
       accountReasons.add(row.estimate.capacityReset ? 'capacity reset pending'
         : row.estimate.stalled ? 'stalled' : row.estimate.startDelayMin > TRAE_QUEUE_SKIP_MIN
           ? `predicted start ${row.estimate.startDelayMin} min > ${TRAE_QUEUE_SKIP_MIN} min`
@@ -201,7 +201,7 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
     && snapshot.accounts.some(a => company(a) || a.kind === 'UNKNOWN')) {
     const grant = companyCannotServeFallback(task, snapshot, candidate, rows);
     if (grant) return grant;
-    if (!hardAstra && rows.some(r => companyRowCanServe(snapshot, r))) return null;
+    if (!hardAstra && rows.some(r => normalCompanyCanServe(task, snapshot, r))) return null;
   }
   const astra = isAstra(candidate.modelId);
   if (!policy?.enabled || account?.kind !== 'chatgpt' || candidate.family !== 'gpt'

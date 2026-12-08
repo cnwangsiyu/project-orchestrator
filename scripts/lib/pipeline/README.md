@@ -117,3 +117,11 @@ and the low-priority reason. Release, company and personal capacity decisions us
 that same result. Text distinguishes low-priority admission from remaining units;
 reset deferrals show one relevant effort per lane rather than repeating all stages.
 TTADK's account-unit capacity and personal approval policies remain independent.
+
+NORMAL uses `company-service.mjs` for dispatch, Astra's Sol guard, queue-option
+qualification and personal fallback. Serving modern TRAE Sol ranks 6.2 before
+6.1, including fresh <=15-minute low-priority starts after exhaustion or a
+headroom miss. Then TTADK Sol, scoped Cursor Sol, priority 5.6-Sol, priority
+Astra and eligible personal. 5.6-Sol is a qualified NORMAL company rung; it
+does not justify personal quota as a company downgrade. HARD keeps its prior
+order. Unknown company status still cannot establish personal permission.

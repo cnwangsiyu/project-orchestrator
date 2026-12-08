@@ -5,7 +5,7 @@ import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
 import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
-import { companyRowCanServe } from './personal-fallback.mjs';
+import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
 // Use the existing company ladder to scope the new grant. A Flash entry in the
@@ -20,7 +20,8 @@ export function companyWouldDowngrade(task, snapshot, companyRows) {
       && predicate.reason?.code === 'RETRY_BELOW_ACTUAL_FLOOR'));
   if (!eligible.some(row => companyDowngrade(row.candidate.modelId))) return false;
   const best = orderCandidates(task, snapshot, eligible.map(row => ({ ...row, ok: true }))).winner;
-  return !!best && companyDowngrade(best.candidate.modelId);
+  return !!best && companyDowngrade(best.candidate.modelId)
+    && !(normalCompanyOrder(task) && best.candidate.modelId === 'gpt-5.6-sol');
 }
 
 const start = r => r.estimate.routingStartDelayMin ?? r.estimate.startDelayMin;
@@ -82,6 +83,7 @@ export function orderCandidates(task, snapshot, rows) {
   }
   const ready=r=>!stalled(r)&&!r.estimate.capacityReset
     &&(parts(r).account.kind==='trae'?r.estimate.balance?.admission?.allowed===true:r.estimate.startDelayMin===0);
+  const normalOrder = normalCompanyOrder(task);
   const browser = ['browser', 'ui-browser'].includes(task.category);
   const interactive = browser || task.category === 'computer-use';
   // Queue handoffs spend company capacity before an approved personal window.
@@ -95,7 +97,7 @@ export function orderCandidates(task, snapshot, rows) {
   // An admitted short queue still serves; a usable priority bucket beats low priority.
   const traePool = model => cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && r.candidate.modelId === model);
   const currentSol = traePool(traeSolPreferredModel), previousSol = traePool(traeStrongFallbackModel);
-  if (currentSol.length && previousSol.length) {
+  if (!normalOrder && currentSol.length && previousSol.length) {
     const capacity = rows => rows.some(r => ready(r) && r.estimate.balance.admission.highPriority) ? 0
       : rows.some(ready) ? 1 : 2;
     const newest = capacity(currentSol), older = capacity(previousSol);
@@ -106,7 +108,7 @@ export function orderCandidates(task, snapshot, rows) {
   }
   // A free high-priority pool precedes a depleted pool's low-priority queue,
   // even when that depleted pool belongs to the newer release.
-  for (const rung of ['sol', 'astra']) {
+  for (const rung of normalOrder ? [] : ['sol', 'astra']) {
     const poolRows = cohort.filter(r => r.ok && parts(r).account.kind === 'trae' && policyModel(r.candidate.modelId) === rung);
     const immediatePriority = poolRows.filter(r => ready(r) && r.estimate.startDelayMin === 0 && r.estimate.balance?.admission?.highPriority === true);
     if (immediatePriority.length) cohort = cohort.filter(r => !poolRows.includes(r) || immediatePriority.includes(r));
@@ -139,37 +141,36 @@ export function orderCandidates(task, snapshot, rows) {
   // Remove light fallback rungs before computing the fastest finish and company tie band.
   const readyPersonal = r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'
     && snapshot.personalAccounts.includes(r.candidate.accountId) && ['sol', 'astra'].includes(policyModel(r.candidate.modelId));
-  const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId);
+  const belowTier = r => company(parts(r).account) && companyDowngrade(r.candidate.modelId)
+    && !(normalOrder && r.candidate.modelId === 'gpt-5.6-sol');
   const admittedTierPool = cohort.some(r => r.ok && ready(r) && parts(r).account.kind==='trae'
     && r.estimate.balance?.admission?.highPriority===true
     && ['sol','astra'].includes(policyModel(r.candidate.modelId)));
   if (normalTierOverflow(task) && admittedTierPool) cohort=cohort.filter(r=>!belowTier(r));
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
-  // Normal work spends scarce Astra priority only after every qualified company
-  // Sol pool fails admission. Keep personal contenders in the existing ETA race.
-  if (task.tier === 'normal' && task.category !== 'image-read' && !interactive && !adversarial(task) && !backgroundChoice) {
-    const solOrder = ['trae', 'ttadk', 'cursor'];
-    const sol = cohort.filter(r => r.ok && !stalled(r) && policyModel(r.candidate.modelId) === SOL
-      && solOrder.includes(parts(r).account.kind) && companyRowCanServe(snapshot, r));
-    const provider = solOrder.find(kind => sol.some(r => parts(r).account.kind === kind));
-    if (provider) {
-      const preferred = sol.filter(r => parts(r).account.kind === provider || (provider === 'trae'
-        && parts(r).account.kind === 'ttadk' && ready(r) && r.estimate.expiryOpportunity === true));
-      cohort = cohort.filter(r => !company(parts(r).account) || preferred.includes(r));
+  // Apply the confirmed NORMAL company ladder before ETA and personal spend.
+  // Admission already includes headroom or a fresh <=15-minute low-priority start.
+  if (normalOrder && !mandatoryClaude.length) {
+    const serving = cohort.filter(r => r.ok && !stalled(r) && normalCompanyCanServe(task, snapshot, r)
+      && Number.isFinite(normalCompanyRank(snapshot, r)));
+    if (serving.length) {
+      const firstRank = Math.min(...serving.map(r => normalCompanyRank(snapshot, r)));
+      cohort = serving.filter(r => normalCompanyRank(snapshot, r) === firstRank);
+    } else if (!task.flags['allow-low-priority-queue']) {
+      cohort = cohort.filter(r => !Number.isFinite(normalCompanyRank(snapshot, r))
+        || normalCompanyCanServe(task, snapshot, r));
     }
   }
-  // Tier filtering must happen before a lower-tier hub can displace Cursor.
+  // Other tiers and special channels retain their existing Cursor preference.
   const readyCursor = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'cursor');
-  if (readyCursor.length) {
+  if (!normalOrder && readyCursor.length) {
     const readyHubs = cohort.filter(r => r.ok && ready(r) && ['trae', 'ttadk'].includes(parts(r).account.kind)
       && (!normalTierOverflow(task) || !belowTier(r)));
     if (readyHubs.length) cohort = cohort.filter(r => parts(r).account.kind !== 'cursor');
     else if (!mandatoryClaude.length) cohort = readyCursor;
   }
-  // C-20261204-astra-normal: qualification has already established that Sol
-  // cannot serve and this TRAE Astra has high-priority quota.
-  const normalAstra = task.tier === 'normal' && task.category !== 'image-read' ? cohort.filter(r => r.ok && ready(r)
+  const normalAstra = !normalOrder && task.tier === 'normal' && task.category !== 'image-read' ? cohort.filter(r => r.ok && ready(r)
     && parts(r).account.kind === 'trae' && isAstra(r.candidate.modelId)
     && r.estimate.balance?.admission?.highPriority === true) : [];
   if (normalAstra.length) cohort = normalAstra;
@@ -370,6 +371,7 @@ export function orderDispatch(task, snapshot, rows) {
     || task.selectionCause === 'quality-escalation' || task.background || flags.signing
     || task.deviceId || flags['device-lease'] || flags['shared-lock'] || flags.account
     || flags['allow-low-priority-queue'] || task.queueOwnerChoice || task.previousAttempts.at(-1)?.terminalProviderDenial
+    || normalCompanyOrder(task)
     || snapshot.personalPriority?.mode === 'prefer-first' && baseline.winner?.predicates.some(p =>
       p.personalFallback?.approvalRef === snapshot.personalPriority.userDecisionRef)) return baseline;
 

@@ -181,14 +181,13 @@ TRAE foreground tier lists are:
 | Tier | Qualified preference |
 |---|---|
 | Light | GPT-5.6-Terra, GPT-5.5, DeepSeek-V4.1-Flash |
-| Normal | TRAE Sol (6.2 and 6.1), TTADK Sol, scoped Cursor Sol, then high-priority TRAE Astra; eligible personal Sol precedes GPT-5.6-Sol/Terra/Flash |
+| Normal | Serving TRAE Sol (6.2 then 6.1), TTADK Sol, scoped Cursor Sol, priority TRAE GPT-5.6-Sol, priority TRAE Astra (6.2 then 6), eligible personal Sol, then Terra/Flash |
 | Hard | Admitted TRAE Astra (6.2 and 6), admitted TRAE Sol (6.2 and 6.1), TTADK Sol, scoped Cursor Astra/Sol, eligible personal Astra/Sol, then qualified downgrades |
 
-For ordinary normal and hard work, rank a ready proper-tier personal Codex lane ahead of light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. The three-minute company finish tie still applies outside the hard-tier order. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
+For ordinary normal work, the company ladder above precedes personal Sol; personal Sol still precedes Terra/Flash. For hard work, rank a ready proper-tier personal Codex lane ahead of qualified light company fallback models. The standing decision of 2026-11-24 (“可以按照路由规则走个人的几个模型，不需要授权”) covers personal quota for this choice. The three-minute company finish tie still applies outside the hard-tier order. When both personal accounts are unavailable, the company fallback order applies. Personal max, Astra and Fable retain their separate approval rules.
 
 Use the tier preference table to resolve equivalent qualified lanes. An admitted
-same-tier TRAE lane precedes TTADK even with a slower finish estimate, except
-when TTADK quota is projected to expire unused on the normal tier. Actual retry
+same-tier TRAE lane precedes TTADK even with a slower finish estimate, including when TTADK quota is projected to expire unused on the normal tier. Actual retry
 floors still apply to the hard-tier order. Admission is per TRAE model. With high-priority quota, ignore
 load; only a measured/estimated queue strictly above 15 minutes or an observed
 stall excludes the lane. With depleted, absent or unknown priority, a start
@@ -207,9 +206,25 @@ The route explanation records the priority state, load, queue and threshold.
 Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the user on
 2026-12-04: “另外，普通任务中，优先 trae 的 sol 模型，然后 ttadk 的 sol 模型，没有其他模型可用再考虑用 astra 吧，因为 trae 的 astra 高优额度更稀缺一些，长时间都处于满负载状态”. For normal-tier work,
 TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
-only when no qualified TRAE, TTADK or scoped Cursor Sol can serve, before
-GPT-5.6-Sol/Terra/Flash or personal. Cursor is not eligible for `implement`,
+only when no qualified modern TRAE, TTADK or scoped Cursor Sol, or priority
+TRAE GPT-5.6-Sol, can serve. Priority GPT-5.6-Sol precedes priority Astra;
+both precede personal. Headroom applies to both priority buckets. Cursor is not eligible for `implement`,
 `implement-hard` or any route with `--needs-git-write` (commits or worktrees).
+User decisions, 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”;
+“1. 算服务不了” (exhausted Sol with a long low-priority queue); and
+“优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
+A modern TRAE Sol lane serves when priority quota covers task headroom, or
+fresh exact-model probe/queue evidence confirms a start within 15 minutes.
+The same rule applies to a short-headroom lane that would be re-queued
+mid-turn: its low-priority restart must be confirmed within 15 minutes.
+Serving Sol ranks 6.2 before 6.1 regardless of priority class; there is no
+separate late low-priority Sol rung. Unknown or longer waits mean cannot serve.
+The owner interprets GPT-5.6-Sol before personal from company-first and the
+user's placement of 5.6-Sol before Astra, which already precedes personal.
+This last placement is an owner interpretation, not a separate user quote.
+Explicit queue choices, scoped personal windows, capability gates and actual
+quality floors still apply; HARD order is unchanged.
+
 Astra remains outside light-tier work. Astra's
 fresh high-priority units plus healthy, non-stalled queue evidence can qualify it
 without a load reading. Recent queue and worker-health records keep model

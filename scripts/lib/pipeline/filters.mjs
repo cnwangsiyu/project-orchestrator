@@ -7,7 +7,8 @@ import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, ti
   mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, traeStrongDecision } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { quotaHeadroomText } from './quota-headroom.mjs';
-import { standingPersonalFallback, hardPersonalXhighFallback, companyRowCanServe } from './personal-fallback.mjs';
+import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
+import { normalCompanyCanServe } from './company-service.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
 import { unavailableDayQuota, previousReleaseFallback, independentReleasePool } from './release-fallback.mjs';
@@ -146,10 +147,10 @@ export function pTierFloor(t, s, c, context = {}) {
     if (!estimateCandidate(t, s, c).balance?.admission?.highPriority)
       return deny('pTierFloor', 'NORMAL_ASTRA_PRIORITY_REQUIRED', 'C-20261204-astra-normal requires high-priority TRAE Astra quota.', c);
     const solRows = context.companyRows?.length ? context.companyRows : enumerateCandidates(t, s).candidates
-      .filter(candidate => company(candidateParts(s, candidate).account) && policyModel(candidate.modelId) === 'sol')
+      .filter(candidate => company(candidateParts(s, candidate).account) && ['sol', 'gpt-5.6-sol'].includes(policyModel(candidate.modelId)))
       .map(candidate => ({ candidate, predicates: evaluateCandidate(t, s, candidate, { ...context, companyRows: [] }), estimate: estimateCandidate(t, s, candidate) }));
-    if (solRows.some(row => policyModel(row.candidate.modelId) === 'sol' && companyRowCanServe(s, row)))
-      return deny('pTierFloor', 'NORMAL_ASTRA_SOL_SERVING', 'C-20261204-astra-normal uses TRAE Astra only after qualified Sol pools cannot serve.', c);
+    if (solRows.some(row => ['sol', 'gpt-5.6-sol'].includes(policyModel(row.candidate.modelId)) && normalCompanyCanServe(t, s, row)))
+      return deny('pTierFloor', 'NORMAL_ASTRA_SOL_SERVING', 'C-20261204-astra-normal uses TRAE Astra only after qualified company Sol pools, including 5.6-Sol, cannot serve.', c);
   }
   if (rung === 'astra' && t.tier !== 'hard' && !normalAstra && t.category !== 'image-read' && !explicitEscalation) return deny('pTierFloor', 'ASTRA_SUBSTITUTION_HARD_ONLY', 'Astra substitutions require hard work or the scoped normal TRAE overflow.', c);
   const hardNonGPT = adversarial(t) && isReview(t) && !t.writes && !t.runsTests && ['kimi', 'deepseek'].includes(c.family);

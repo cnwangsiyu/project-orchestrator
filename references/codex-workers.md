@@ -660,8 +660,15 @@ facts behind it (2026-11-03):
   frontier model at 5x; `gpt-6.1-terra` is positioned for writing and visual understanding, not coding (its
   computer-use strength is not what the Codex computer-use plugin relies on); personal `gpt-6-luna` remains the first lookup (`low`), extract (`medium`) and image-generation (`low`) choice. Only TRAE `gpt-5.6-luna` is unused (slow, about 3x tokens). Don't pick `gpt-6-sol` or the
   `gpt-5.6-*` models on personal ChatGPT accounts: they're older at the same or higher cost. TRAE's approved company-quota
-  choices are separate: hard work uses Sol then Astra; normal work uses Sol, 5.6-Sol, 5.6-Terra then Flash;
-  light/background work walks 5.6-Terra, 5.5 then Flash unless a hard rule applies
+  choices are separate: hard work retains its admitted Astra → Sol company ladder; normal work uses serving
+  TRAE Sol (6.2 then 6.1) → TTADK Sol → scoped Cursor Sol → priority TRAE 5.6-Sol → priority
+  TRAE Astra (6.2 then 6) → eligible personal Sol → Terra/Flash;
+  User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”, “1. 算服务不了” for exhausted Sol
+  with a long queue, and “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
+  Sol serves with priority headroom or fresh <=15-minute low-priority start/restart evidence, in the same
+  first group. The owner interprets 5.6-Sol before personal from company-first and Astra already preceding
+  personal; this is not a separate user quote. Capability, actual-floor and approval gates remain.
+  Light/background work walks 5.6-Terra, 5.5 then Flash unless a hard rule applies
   (2026-11-13; references/model-routing.md). Same-task rework may reuse the author thread only under SKILL.md's
   "Rework thread choice" rule; keep the reason in the ledger. The follower records actual model/account/effort
   and provisional task outcomes automatically; `outcome.mjs` is only for acceptance, cause, scope or cancellation
