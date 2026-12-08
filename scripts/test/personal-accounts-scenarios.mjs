@@ -128,7 +128,7 @@ try {
     action: 'reset-redemption', scope: { account, cardId } });
   const answer = (id, choice = '同意', delta = -1000) => ({ id, event: 'answered', at: at(delta), answer: choice });
   const boardRows = [ask('C-fixture'), answer('C-fixture'), ask('C-unanswered'), ask('C-declined'), answer('C-declined', '不同意'),
-    ask('C-old', 'c', -90_000_000), answer('C-old', '同意', -89_000_000), ask('C-future'), answer('C-future', '同意', 60_000),
+    ask('C-conflict'), { ...answer('C-conflict', '不同意'), approved: true }, ask('C-old', 'c', -90_000_000), answer('C-old', '同意', -89_000_000), ask('C-future'), answer('C-future', '同意', 60_000),
     ask('C-wrong-account', 'b'), answer('C-wrong-account'), ask('C-withdrawn'), answer('C-withdrawn'),
     { id: 'C-withdrawn', event: 'withdrawn', at: at(-500) }, ask('C-direct', 'main', -60_000, 'fixture-card-main'), answer('C-direct')];
   fs.writeFileSync(path.join(board, 'cards.ndjson'), boardRows.map(row => JSON.stringify(row)).join('\n') + '\n');
@@ -147,7 +147,7 @@ try {
   const key = '00000000-0000-4000-8000-000000000001';
   const withApproval = ['--user-ok', 'C-fixture'];
   assert.match(consume('c', cCard, key).stderr, /send the card first:/);
-  for (const ref of ['arbitrary free text', approvalRef, 'standing:old-reset', 'C-unanswered', 'C-declined',
+  for (const ref of ['arbitrary free text', approvalRef, 'standing:old-reset', 'C-unanswered', 'C-declined', 'C-conflict',
     'C-old', 'C-future', 'C-wrong-account', 'C-withdrawn']) {
     const result = consume('c', cCard, key, '--user-ok', ref);
     assert.equal(result.status, 2, ref);
