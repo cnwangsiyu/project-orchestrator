@@ -24,7 +24,7 @@ const signalGroup = (pid, signal) => {
   try { process.kill(-pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
 };
 
-export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, stallMin }) {
+export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, onAccepted, beforePublish, stallMin }) {
   const args = ['-p', '--workspace', opts.cwd, '--model', `${opts.model}-${opts.effort}`,
     '--output-format', 'stream-json', '--trust', '--sandbox', 'enabled'];
   if (opts.sandbox === 'read-only') args.push('--mode', 'ask');
@@ -35,7 +35,13 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, s
     | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
   let child, timedOut = false, signal, watchdog, escalation;
   let thread = opts.thread, actualModel, result, stderr = '', observedWork = false, parseError;
-  let cleanupConfirmed = true;
+  let cleanupConfirmed = true, accepted = false;
+  const accept = () => {
+    if (!accepted && thread && actualModel) {
+      accepted = true;
+      onAccepted?.(thread);
+    }
+  };
   const stop = () => {
     signalGroup(child?.pid, 'SIGTERM');
     escalation ??= setTimeout(() => signalGroup(child?.pid, 'SIGKILL'), 1000);
@@ -83,7 +89,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, s
           if (!thread) claim.thread(row.session_id);
           thread = row.session_id;
           onThread(thread, actualModel);
-        } else if (row.type === 'tool_call' || row.type === 'assistant') observedWork = true;
+        } else if (row.type === 'tool_call' || row.type === 'assistant') { observedWork = true; accept(); }
         else if (row.type === 'result') result = row;
       } catch (error) { parseError = error; stop(); }
     });
@@ -117,7 +123,9 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, s
   if (!cleanupConfirmed) final += '\nCursor process group cleanup is unverified.';
   const maskedFinal = maskLogText(final);
   final = maskedFinal.text;
-  replaceRegularFile(opts.out, final.trimEnd() + '\n');
+  if (success) accept();
+  if ((!onAccepted || accepted) && (!beforePublish || await beforePublish({success:!!success,accepted})))
+    replaceRegularFile(opts.out, final.trimEnd() + '\n');
   let maskedLog = 0;
   if (cleanupConfirmed) {
     try { maskedLog = redactLogFile(opts.log, { force: true }).masked; }

@@ -148,7 +148,7 @@ try {
   const env = { ...process.env, HOME: shared, RULES_SHARED: shared, RES_DIR: shared, CODEX_ACCOUNTS: queueProfiles,
     CODEX_HOME: home, NODE_OPTIONS: '', PERSONAL_FALLBACK_FILE: queuePolicy, QUOTA_CACHE: quota, ROUTE_SNAPSHOT_FILE: badSnapshot,
     ROUTE_LOG_FILE: path.join(shared, 'route.log'), CLAUDE_JOB_DIR: '', CLAUDECODE: '', ORCHESTRATOR_OWNER: '',
-    WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc, quiet: true,
+    WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc, quiet: true,queueClockOffsets:[0,300000],
       messages: [{ method: 'queue/status', params: { threadId: 'guard-thread', turnId: 'guard-turn',
         state: 'waiting', position: 1399, modelQuotaLowPriority: true } }] }) };
   active = spawn(process.execPath, ['--import', path.join(scripts, 'test/fixtures/worker-guards-transport.mjs'), path.join(scripts, 'codex-worker.mjs'),
@@ -167,7 +167,9 @@ try {
   const printed = eventLine({ ...notice, text: notice.text + ' delivery skipped finished' });
   assert.match(printed, /^\[queue-stalled\]/); assert.ok(printed.endsWith(' delivery skipped finished'));
   assert.match(hookEventLine(notice), /^\[queue-stalled\]/);
-  for (const option of notice.options) assert.ok(printed.includes(option.command));
+  for (const option of notice.options) if(option.command)assert.ok(printed.includes(option.command));
+  assert.equal(notice.choiceCommand,null,'an unavailable route prints waiting/approval guidance instead of a best command');
+  assert.ok(notice.queuedMinutes>=5,'a fresh queue cannot be labelled stalled');
   const command = 'node /tmp/delivery/scripts/codex-worker.mjs --out /tmp/finished-review.out --log /tmp/delivery-review.log turn --thread skipped-worker';
   for (const kind of ['queue-stalled', 'quota-warning']) {
     const row = { event: 'message', kind, name: 'finished-worker', text: command };
@@ -179,6 +181,6 @@ try {
   const display = spawnSync(process.execPath, [path.join(scripts, 'quota.mjs'), '--running'], { env, encoding: 'utf8', timeout: 5000 });
   assert.equal(display.status, 0, display.stderr); assert.match(display.stdout, /QUEUED position=1399 low-priority/);
   active.kill('SIGTERM'); await exit; active = null;
-  console.log('PASS fresh waiting/low-priority transport emits an owner notice at max effort with background and no explicit patience; --running shows QUEUED position');
+  console.log('PASS five minutes without movement emits an owner notice at max effort with background and no explicit patience; --running shows QUEUED position');
   console.log('all pass');
 } finally { if (active) active.kill('SIGTERM'); fs.rmSync(tmp, { recursive: true, force: true }); }

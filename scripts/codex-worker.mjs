@@ -84,9 +84,11 @@ import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
-  queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety } from './lib/queue-decision.mjs';
+  queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
+import { readQueueCutover, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
+import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
+import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
@@ -172,7 +174,7 @@ if (argv[0] === 'queue-choice') {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
-      option, needsUserOK:result.route?.needsUserOK })+'\n');
+      option, reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
     process.exitCode = exitCode;
   };
   try {
@@ -199,14 +201,15 @@ if (argv[0] === 'queue-choice') {
       }
       let receipt;
       const deadline = Date.now() + 8000;
-      while (!(receipt=queueChoiceResult(row,result.choiceId)) && !followerExit && Date.now()<deadline) {
+      while (!(receipt=queueChoiceResult(row,result.choiceId,earlyOpts.option??'best')) && !followerExit && Date.now()<deadline) {
         await new Promise(resolve=>setTimeout(resolve,50));
       }
       child?.unref();
       respond({ ...result, ...receipt, ...(followerExit && !receipt ? {
         reason:`${followerExit}; choice recorded but not confirmed, reconcile the source turn` } : {}) });
     }
-  } catch(e) { respond({exitCode:2,reason:e.message}); }
+  } catch(e) { respond({exitCode:e.exitCode??2,reason:e.message,reasonCode:e.reasonCode,
+    optionDiagnostics:e.optionDiagnostics,availableActions:e.availableActions}); }
   await Promise.all([process.stdout,process.stderr].map(stream=>new Promise(resolve=>stream.write('',resolve))));
   process.exit(process.exitCode);
 }
@@ -246,6 +249,10 @@ const resTaskName = ({ name, role }) => {
   const suffix = role && role !== 'primary' ? `-${role}` : '';
   return suffix && name?.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
 };
+let queueCutoverIdentity;
+if (process.connected) try { queueCutoverIdentity=JSON.parse(process.env.WORKER_QUEUE_SUCCESSOR); } catch {}
+const stagedQueueSuccessor = !!queueCutoverIdentity;
+delete process.env.WORKER_QUEUE_SUCCESSOR;
 let tracker = null;
 try {
   canonicalPathOptions(earlyOpts);
@@ -267,7 +274,7 @@ try {
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
     mayRun: argv[0] === 'wait' && typeof earlyOpts.thread === 'string',
     outFile: typeof earlyOpts.out === 'string' ? path.resolve(earlyOpts.out) : null,
-    logFile: typeof earlyOpts.log === 'string' ? path.resolve(earlyOpts.log) : null }) : null;
+    logFile: typeof earlyOpts.log === 'string' ? path.resolve(earlyOpts.log) : null }, {staged:stagedQueueSuccessor}) : null;
 }
 catch (e) { process.stderr.write(`codex-worker: ${e.message}\n`); process.exit(e.exitCode ?? 2); }
 if (tracker) {
@@ -282,7 +289,33 @@ if (tracker) {
   tracker.set({ ancestorPids: ancestors });
 }
 // Exit also covers validation/RPC failures before report(). Never read a stale --out file.
-let outcomeTurn = null, outcomeFinal = '', outcomeSkip = false, outcomeInput;
+let outcomeTurn = null, outcomeFinal = '', outcomeSkip = stagedQueueSuccessor, outcomeInput;
+let awaitingQueueCutover = stagedQueueSuccessor, releaseQueueCutover, resumeQueueAfterCutover, queueCutoverAborted = false;
+const queueCutover = stagedQueueSuccessor ? new Promise(resolve => {
+  let timer, disconnected=false;
+  releaseQueueCutover=()=>{clearInterval(timer);resolve();};
+  const committed = message => {
+    if (message?.kind!=='queue-source-committed' || queueCutoverAborted) return;
+    awaitingQueueCutover=false;outcomeSkip=false;tracker?.activate();
+    process.off('message',committed);process.off('disconnect',orphaned);releaseQueueCutover();
+    resumeQueueAfterCutover?.();
+  };
+  const committedFromDisk = () => {
+    const receipt=readQueueCutover(queueCutoverIdentity.owner,queueCutoverIdentity.id);
+    if (['committed','source-unconfirmed'].includes(receipt?.status)) committed({kind:'queue-source-committed'});
+    else if (receipt?.status==='rolled-back' || disconnected && !receipt) {
+      clearInterval(timer);process.kill(process.pid,'SIGTERM');
+    }
+  };
+  const orphaned = () => {disconnected=true;committedFromDisk();};
+  process.on('message',committed);process.once('disconnect',orphaned);
+  // The durable commit can precede a slow source cleanup or a lost IPC message.
+  // Result publication must not depend on that acknowledgement arriving later.
+  timer=setInterval(committedFromDisk,200);
+}) : null;
+if (stagedQueueSuccessor) for (const signal of ['SIGINT','SIGTERM','SIGHUP']) process.on(signal,()=>{
+  queueCutoverAborted=true;releaseQueueCutover?.();
+});
 const recordOutcome = exit => {
   try {
     const state = tracker.metadata();
@@ -540,8 +573,9 @@ if (cmd === 'rules-push') {
         for (const line of lines) console.log(line);
       } catch { console.error('NOT DELIVERED worker rules (digest or tracking state unavailable)'); }
     };
-    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll })); } catch (e) { die(e.message, 1); }
+    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:()=>reconcileQueueCutovers(owner) })); } catch (e) { die(e.message, 1); }
   }
+  await reconcileQueueCutovers(owner);
   const events = reconcileTurnEvents(readEvents()), current = inbox(events, owner, readAck(owner));
   const retired = retiredWorkers(events.filter(row => row.owner === owner));
   const visible = row => opts.all || !retired.has(workerKey(row));
@@ -737,6 +771,13 @@ if (account === 'cursor' && cmd !== 'note-failure') {
         'This is an unattended one-shot turn. Work only in the named workspace. Use the final response for the result.',
         opts.sandbox === 'read-only' ? 'Read-only task. Make no edits.' : null, initialPrompt,
         reviewSeat({ category, role: opts.role, name: opts.name }) ? reviewInstructions : null].filter(Boolean).join('\n\n'),
+      onAccepted: stagedQueueSuccessor ? thread => {
+        process.send({kind:'reroute-successor',thread,turn:runId},()=>{});
+      } : undefined,
+      beforePublish: stagedQueueSuccessor ? async ({success}) => {
+        if (!success) return false;
+        await queueCutover;return !queueCutoverAborted;
+      } : undefined,
       onThread: (thread, actualModel) => {
         saveLaunch(account, thread, opts, owner, { rulesVersion: digest.version });
         tracker.update({ thread, turn: runId, actualModel });
@@ -752,12 +793,15 @@ if (account === 'cursor' && cmd !== 'note-failure') {
       note: message => appendNote(tracker.metadata(), 'risk', message) });
   }
   if (!result) process.exit(1);
+  if (queueCutoverAborted) { outcomeSkip=true;tracker.end(143);process.exit(143); }
+  if (result.exit===0 && awaitingQueueCutover) await queueCutover;
   const missingModel = result.status === 'failed' && result.cleanupConfirmed && !result.observedWork
     && result.failure === MODEL_NOT_FOUND;
   if (missingModel) {
     try { recordMissingModel(opts.model, result.thread, runId); }
     catch { console.error('model-not-found: could not persist the cooldown or history'); }
     outcomeSkip = true;
+    if (awaitingQueueCutover) { tracker.end(result.exit);process.exit(result.exit); }
     const code = await rerouteWorker({ args: ROUTE_ARGS, depth, from: { account, model: opts.model, effort: opts.effort,
       threadId: result.thread, turnId: runId, workStarted: false }, sourceKind: 'cursor', reason: MODEL_NOT_FOUND,
       prompt: text, opts, onHandoff: () => {
@@ -767,6 +811,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     tracker.result('needs-user', { settled: true, mayRun: false, reason: MODEL_NOT_FOUND });
     process.exit(code);
   }
+  if (awaitingQueueCutover && result.exit!==0) { outcomeSkip=true;tracker.end(result.exit);process.exit(result.exit); }
   outcomeFinal = result.final;
   outcomeTurn = { id: runId, status: result.status, error: result.exit ? result.failure : null };
   tracker.result(result.status === 'completed' ? 'finished' : result.status, {
@@ -1545,6 +1590,7 @@ const redactEndedTurn = (thread = activeTurn?.threadId ?? attemptThreadId ?? opt
 const finish = async (code) => {
   if (finishing) return;
   finishing = true;
+  if (code===0 && awaitingQueueCutover) await queueCutover;
   if(activeTurn&&!preserveQueueNotice) {
     // Detaching observation (stall, setup failure, disconnect) does not end a
     // queue episode. Another observer may have published the queue and notice
@@ -1618,6 +1664,7 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
   } catch (e) { selection?.onFailure?.(7); console.error(`reroute-failed: ${e.message}`); await finish(7); }
 };
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
+  if (awaitingQueueCutover) { queueCutoverAborted=true;releaseQueueCutover?.(); }
   if (!activeTurn || done) {
     if (!done || process.listenerCount(signal) === 1) finish(signalExit(signal));
     return;
@@ -1663,7 +1710,10 @@ const REPLIES = {
 };
 const connectionLost = (message) => {
   if (exitCode != null) {
-    console.error('queue-cancel-unconfirmed: hub connection lost before interrupt acknowledgement; check the original turn before dispatching its replacement');
+    const source=`${account??'main'}/${activeTurn?.threadId??opts.thread??'unknown'}/${activeTurn?.turnId??'unknown'}`;
+    const text=`Queue cutover BLOCKED: hub connection lost before interruption was confirmed. Source ${source} may still be running without its follower. Recover the exact original turn and reconcile any accepted successor in reroute.json before dispatching again.`;
+    console.error(`queue-cancel-unconfirmed: ${text}`);
+    try { appendWorkerAlert({...tracker?.metadata(),event:'message',kind:'queue-cutover-blocked',severity:'risk',wake:true,mayRun:true,text},`queue-disconnected:${source}`); } catch {}
     finish(exitCode);
   } else if (!done && streamCompletion && !streamCompletion.reporting) {
     const observed = streamCompletion;
@@ -1783,6 +1833,15 @@ const recordPolicyBlock = (model, error) => {
 };
 // Prints the outcome and exits: status, usage, the final message's first line (whole message to --out).
 const report = async (threadId, turn, final, usage, observation = {}) => {
+  if (awaitingQueueCutover && turn.status==='failed') {
+    process.send?.({kind:'reroute-successor-failed',thread:threadId,turn:turn.id},()=>{});
+    queueCutoverAborted=true;outcomeSkip=true;releaseQueueCutover?.();
+    await finish(1);return;
+  }
+  if (awaitingQueueCutover) {
+    await queueCutover;
+    if (queueCutoverAborted) { outcomeSkip=true;await finish(143);return; }
+  }
   if (!observation.unconfirmed && terminalHubTurn(turn.status)) {
     const receipt = turnReceiptId(threadId, turn.id);
     try { admittedTurns.get(receipt)?.(); } catch { /* The reload census can reconcile it. */ }
@@ -2119,6 +2178,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   activeTurn = { threadId, turnId };
   tracker?.update({ thread: threadId, turn: turnId, model: opts.model ?? null, mayRun: true });
   announceSuccessor(threadId);
+  if (stagedQueueSuccessor) process.send({kind:'reroute-successor',thread:threadId,turn:turnId,worker:tracker?.metadata()},()=>{});
   const context = talkbackContext(threadId);
   const relay = createTalkbackRelay({ ...context.metadata, turn: turnId }, (line) => console.error(line));
   handlers.push(relay);
@@ -2170,6 +2230,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   }
   let observedQueueSince = previousQueue?.turnId === turnId && ['waiting', 'queued'].includes(previousQueue.state)
     ? previousQueue.since : null;
+  let queueEpisodeHadWork = previousQueue?.turnId === turnId && !!previousQueue.workStarted;
   if (previousQueue?.turnId === turnId && previousQueue.state === 'tool-active') observedQueueSince=previousQueue.since;
   if ((noticePolicyAtFollow || STRONG_QUEUE)&&Number.isFinite(observedQueueSince) && observedQueueSince >= 0 && observedQueueSince <= Date.now()) queueSince = observedQueueSince;
   if (previousQueue?.turnId === turnId && queueWaiting(previousQueue)) queuePosition=previousQueue.position;
@@ -2178,6 +2239,30 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   let itemRevision=0, noticeCheck=false, noteFileVersion, noteAt=0;
   let patienceSamples = [];
   let handingOff = false, reporting = false;
+  let deferredCompletion = null;
+  const queueControl = async promise => {
+    let timer;
+    try { return await Promise.race([promise,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('queue control RPC timed out')),3000);
+    })]); } finally { clearTimeout(timer); }
+  };
+  const readSourceTurn = async () => (await queueControl(readTurns(threadId))).find(turn=>turn.id===turnId);
+  const interruptSource = async ({onSent,started,midTurn=false,hasSuccessor=true}) => {
+    onSent();
+    await queueControl(call('turn/interrupt',{threadId,turnId})).catch(()=>{});
+    const deadline=performance.now()+4000;
+    do {
+      const after=await readSourceTurn().catch(()=>null);
+      if (after?.status==='interrupted' || after?.status==='cancelled') return {turn:after,
+        result:midTurn?'confirmed-interrupted':Array.isArray(after.items)&&!turnHasWork(after)&&!started()?'confirmed-interrupted-no-work':'interrupted-work-unconfirmed'};
+      const ended=deferredCompletion?.turn ?? after;
+      if (ended?.status==='failed') return {turn:ended,result:turnHasWork(ended)?'confirmed-failed':'confirmed-failed-no-work'};
+      if (ended?.status==='completed') return {turn:ended};
+      if (after?.status==='inProgress' && (started() || !midTurn&&turnHasWork(after))) return {working:true};
+      if (performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,200));
+    } while(performance.now()<deadline);
+    return {result:hasSuccessor?'interruption-unconfirmed':null};
+  };
   let workedMs = previousQueue?.turnId === turnId ? (previousQueue.workedMinutesBefore ?? 0) * 60000 : 0;
   const previousWork = previousQueue?.turnId === turnId && previousQueue.workStarted
     && ['ready','waiting','queued'].includes(previousQueue.state);
@@ -2202,12 +2287,18 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   };
   const clearQueueEpisode = (t = Date.now(), toolActivity = false, actualWork = true) => {
     const wasQueued = queueSince != null;
+    if (!actualWork && !workStarted) {
+      // A ready hint alone does not prove model execution or retire this notice.
+      if(PROF?.home)saveQueue(PROF.home,threadId,{...currentQueue(),state:'ready',turnId,
+        since:observedQueueSince,workStarted:false,at:t});
+      return;
+    }
     if (actualWork) markWorkStarted();
     workSegmentSince = wasQueued && currentQueue()?.state!=='tool-active' ? t : workSegmentSince ?? workStartedAt ?? t;
     if(wasQueued){runningSince=t;completedItems=0;}
     // Tool work pauses this episode. Require a new waiting notification after
     // the tool activity; a cached waiting sample is not proof the model is idle.
-    const paused=toolActivity&&wasQueued&&noticePolicyAtFollow;
+    const paused=toolActivity&&wasQueued&&noticePolicyAtFollow&&queueEpisodeHadWork;
     if (!paused) {
       queueSince = observedQueueSince = queuePosition = lastPrintedQueue = lastAdvanceAt = null;
       if (STRONG_QUEUE && !workStarted) queueSince = submittedAt ?? t;
@@ -2221,11 +2312,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const startRevision=itemRevision;
     let option=state.choice.option ?? state.options.find(o=>o.id===state.choice.optionId);
     if (option?.type==='wait') {settleQueueChoice(ownerRow,'waiting');console.log(`queue-choice: ${opts.name} keeps waiting`);return;}
-    handingOff=true;let cancelSent=false,cancellationConfirmed=false,terminalTurn=null;
-    const bounded = promise => new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(Error('queue choice control RPC timed out; cancellation is unconfirmed')),3000);
-      promise.then(value=>{clearTimeout(timer);resolve(value);},error=>{clearTimeout(timer);reject(error);});
-    });
+    handingOff=true;let cancelSent=false,cancellationConfirmed=false,terminalTurn=null,cutoverResult=null;
     try {
       const midTurn = !!state.queue.workStarted;
       const busy = turn => runningTools.size || turnHasRunningTools(turn) || queueBusy(currentQueue(),Date.now(),recentNoteAt());
@@ -2236,7 +2323,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if (!midTurn && (queue.workStarted || workStarted || turnHasWork(turn))) return 'turn started during option validation';
         return queueChoiceSafety(turn,queue,{runningTools:runningTools.size,reporting,workStarted});
       };
-      const before=(await bounded(readTurns(threadId))).find(t=>t.id===turnId);
+      const before=await readSourceTurn();
       if (before?.status==='inProgress' && sameQueueEpisode(currentQueue(),ownerRow,state.since) && busy(before)) {
         deferQueueChoice(ownerRow,state.choice);handingOff=false;return;
       }
@@ -2248,109 +2335,129 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if (option?.type==='switch' && REROUTE_DEPTH>=2) throw Object.assign(Error('at most two reroute hops; original queue retained'),{exitCode:10});
       const automatic=state.choice.decidedBy==='auto';
       const requireFloor=automatic || state.choice.requestedOptionId==='best' || option?.bestEligible;
-      let sourceQueue = state.queue, checkedRoute=null;
-      const select=()=>{
-        // The source cancellation changes queue observations. Dispatch the exact
-        // plan checked immediately before it; never choose a different option afterward.
-        if (cancelSent) return checkedRoute;
-        const context=queueRouteContext(ownerRow,ownerLaunch);
-        if(automatic) {
-          const policy=queuePolicy();
-          const threshold=policy?.queueAutoChoiceAfterNotices;
-          if(midTurn || !policy?.enabled || !(threshold>0) || REROUTE_DEPTH>=2)
-            throw Error('automatic queue choice is disabled or outside its limits');
-          if (!cancelSent) {
-            const current=readQueue(PROF.home,threadId);
-            if (!current || current.since!==state.since || current.workStarted || workStarted)
-              throw Error('source queue has changed or started work');
-            const [first]=patienceSamples, last=patienceSamples.at(-1);
-            const span=first && last ? (last.t-first.t)/60000 : 0;
-            const drain=span>=2 && Date.now()-last.t<=120000 && last.pos===current.position
-              ? Math.max(0,(first.pos-last.pos)/span) : null;
-            sourceQueue={...current,drainPerMin:drain};
-          }
-          const best=automaticQueueOption(ownerRow,sourceQueue,ownerLaunch,context,state.noticeId);
-          if(!best || (cancelSent && best.id!==option.id)) throw Error('automatic queue choice is no longer eligible');
-          option=best;
-        }
-        return queueOptionPlan(context,ownerRow,state.queue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
-      };
-      const validateOption = () => {
-        checkedRoute=select();
-        if (!queueOptionDispatchable(checkedRoute))
-          throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
-      };
-      if(option?.type==='switch') validateOption();
-      // Snapshot/approval work may take time. Reconcile again immediately before
-      // interruption so a queue that started work during option validation wins.
-      const current=(await bounded(readTurns(threadId))).find(t=>t.id===turnId);
-      if (current?.status==='inProgress' && sameQueueEpisode(currentQueue(),ownerRow,state.since) && busy(current)) {
-        deferQueueChoice(ownerRow,state.choice);handingOff=false;return;
+      const now = Date.now();
+      const sourceQueue = withQueueDrain(currentQueue(), now);
+      if (automatic) {
+        const policy = queuePolicy(now);
+        if (midTurn || !policy?.enabled || !(policy.queueAutoChoiceAfterNotices>0) || REROUTE_DEPTH>=2)
+          throw Error('automatic queue choice is disabled or outside its limits');
       }
-      const currentError=reconcile(current);if(currentError)throw Error(currentError);
-      if(option?.type==='switch') validateOption();
-      cancelSent=true;await bounded(call('turn/interrupt',{threadId,turnId}));
-      const after=(await bounded(readTurns(threadId))).find(t=>t.id===turnId);
-      if(after&&['completed','failed'].includes(after.status)){terminalTurn=after;throw Error('turn ended during queue choice');}
-      if(!after||!Array.isArray(after.items)||after.status!=='interrupted'||itemRevision!==startRevision||runningTools.size||turnHasRunningTools(after)
-        ||!midTurn&&(turnHasWork(after)||workStarted))throw Error('cancellation unconfirmed; no replacement launched');
-      const cancellationResult = midTurn ? 'confirmed-interrupted' : 'confirmed-interrupted-no-work';
-      cancellationConfirmed = true;
-      recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,firstWorkAt:firstWorkObservedAt,
-        waitMinutes:(Date.now()-state.since)/60000,cancellationResult});
-      if(PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,firstWorkAt:firstWorkObservedAt,cancellationResult,at:Date.now()});
-      if(option.type==='park') {settleQueueChoice(ownerRow,'parked',Date.now(),option);outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});console.log('queue-choice: parked; no replacement launched');finish(0);return;}
-      if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
-        noticeId:state.noticeId,decidedBy:'auto',text:`Automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
-      await autoReroute('queue-too-slow',{position:state.queue.position,waitedMin:(Date.now()-state.since)/60000,cancellationResult},false,
-        {option,sourceArgs,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',selectRoute:select,midTurn,resume:option.context==='same thread / resume',
-          onApplied:()=>settleQueueChoice(ownerRow,'selected',Date.now(),option),
-          onFailure:exitCode=>{if(readQueueDecision(ownerRow)?.status==='choosing')settleQueueChoice(ownerRow,'ended',Date.now(),null,
-            {exitCode,reason:'source was cancelled but replacement dispatch failed; see reroute.json for recovery'});}});
+      const context = option?.type==='switch' ? queueRouteContext(ownerRow,ownerLaunch,now) : null;
+      if (automatic) {
+        const best=automaticQueueOption(ownerRow,sourceQueue,ownerLaunch,context,state.noticeId,queuePolicy(now));
+        if (!best || best.id!==option.id) throw Error('automatic queue choice is no longer eligible; original queue retained');
+        option=best;
+      }
+      const route = context && queueOptionPlan(context,ownerRow,sourceQueue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
+      if(route&&!queueOptionDispatchable(route))
+        throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+      const interrupt = async (checkSuccessor = () => {}, markInterrupting = () => {}) => {
+        await checkSuccessor();
+        const current=await readSourceTurn();
+        const error=reconcile(current);
+        if(error || itemRevision!==startRevision || busy(current)) throw Error(error??'source became active before interruption');
+        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,currentQueue(),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
+          throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+        checkSuccessor.assertCurrent?.();
+        const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch',
+          onSent:()=>{markInterrupting();cancelSent=true;},started:()=>itemRevision!==startRevision||!midTurn&&workStarted});
+        if (!after.result) {
+          terminalTurn=after.turn??null;
+          throw Error(after.working?'source began work during interruption':'source interruption was not confirmed');
+        }
+        cutoverResult=after.result;
+        cancellationConfirmed = cutoverResult!=='interruption-unconfirmed';
+        try {
+          if(cancellationConfirmed&&PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,firstWorkAt:firstWorkObservedAt,cancellationResult:cutoverResult,at:Date.now()});
+          recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,firstWorkAt:firstWorkObservedAt,
+            waitMinutes:(Date.now()-state.since)/60000,cancellationResult:cutoverResult});
+        } catch (e) {console.error(`queue cancellation audit: ${e.message}`);}
+        return cutoverResult;
+      };
+      if(option?.type==='park') {
+        await interrupt();
+        settleQueueChoice(ownerRow,'parked',Date.now(),option);outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
+        console.log('queue-choice: parked; no replacement launched');finish(0);return;
+      }
+      const code = await rerouteWorker({args:sourceArgs,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
+        prompt:text || (opts.brief ? 'Read ' + opts.brief + ' and follow it.' : ''),
+        from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
+          waitedMin:(now-state.since)/60000,predictedStartMin:sourceQueue.drainPerMin>0&&sourceQueue.position>0?sourceQueue.position/sourceQueue.drainPerMin:null,
+          threadId,turnId,workStarted:midTurn,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
+        opts:{...opts,owner:ownerRow.owner,queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
+          selectRoute:()=>route,midTurn,commitSource:interrupt,onApplied:()=>{
+            settleQueueChoice(ownerRow,'selected',Date.now(),option);
+            if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
+              noticeId:state.noticeId,decidedBy:'auto',text:`Automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
+          }}},
+        onHandoff:async()=>{
+          outcomeSkip=true;
+          tracker?.result('re-routed',{reason:'queue-too-slow',mayRun:!cancellationConfirmed,finalLine:''});
+          try { if(cancellationConfirmed) await redactEndedTurn(); } finally { detachHub();exitCode=null;tracker?.end(0); }
+        }});
+      if(!cutoverResult) throw Object.assign(Error('replacement was not dispatched; original queue retained'),{exitCode:code||7});
+      await finish(code);
     } catch(e) {
       if (cancelSent && !cancellationConfirmed) recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,
         firstWorkAt:firstWorkObservedAt,waitMinutes:(Date.now()-state.since)/60000,cancellationResult:terminalTurn?.status ?? 'unconfirmed'});
+      terminalTurn ??= deferredCompletion?.turn;
       if(terminalTurn&&!reporting) {
         handingOff=false;reporting=true;queueSince=observedQueueSince=null;
         settleQueueChoice(ownerRow,'ended');
         if(PROF?.home)saveQueue(PROF.home,threadId,{state:'completing',turnId,reporting:true,workStarted,at:Date.now()});
         try{await report(threadId,terminalTurn,final,usage);}catch(error){console.error(`codex-worker: report failed: ${error.message}`);finish(1);}return;
       }
+      const stillRunning = cancelSent && !cancellationConfirmed && (await readSourceTurn().catch(()=>null))?.status==='inProgress';
+      const ended=cancelSent&&!stillRunning||reporting||done||queueSince==null;
       console.error(`queue-choice-blocked: ${e.message}`);
-      settleQueueChoice(ownerRow,cancelSent||reporting||done||queueSince==null?'ended':'waiting',Date.now(),null,{
-        exitCode:e.exitCode??7,reason:e.message });
-      if(cancelSent){preserveQueueNotice=true;finish(7);return;}handingOff=false;
+      settleQueueChoice(ownerRow,e.rollbackUnconfirmed?'blocked':ended?'ended':'waiting',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message});
+      if (e.rollbackUnconfirmed) tracker?.update({status:'blocked',reason:e.message,mayRun:true});
+      if(cancelSent&&ended){preserveQueueNotice=true;finish(7);return;}handingOff=false;
     }
   };
+  const withQueueDrain = (queue,t) => {
+    const [first]=patienceSamples,last=patienceSamples.at(-1);
+    const span=first&&last?(last.t-first.t)/60000:0;
+    const drainPerMin=span>=5&&t-last.t<=120000&&last.pos===queue?.position
+      ? Math.max(0,(first.pos-last.pos)/span) : null;
+    return {...queue,drainPerMin,drainMeasuredMinutes:span,drainMeasuredAt:last?.t??null};
+  };
   // Use measured drain for an early decision, but never require drain to enforce the elapsed deadline.
+  const savedQueueRetry=saved?.queueHandoffRetry?.turn===turnId?saved.queueHandoffRetry:null;
+  let nextEarlyNoticeCheckAt=0,legacyRetryAt=savedQueueRetry?.retryAt??0,legacyFailures=savedQueueRetry?.failures??0;
   const checkPatience = (t, pos, sample = true) => {
-    if (done || handingOff || reporting || queueSince == null) return false;
+    if (done || handingOff || reporting || queueSince == null || awaitingQueueCutover
+      || (queueCutoverIdentity && readQueueCutover(queueCutoverIdentity.owner,queueCutoverIdentity.id)?.status==='source-unconfirmed')) return false;
     // Frequent notifications must not evict the two-minute baseline from the bounded sample window.
     if (sample && pos != null && pos > 0 && (!patienceSamples.length || t - patienceSamples.at(-1).t >= 10000)) patienceSamples.push({ t, pos });
-    patienceSamples = patienceSamples.filter((s) => t - s.t <= 10 * 60000).slice(-30);
+    patienceSamples = patienceSamples.filter((s) => t - s.t <= 10 * 60000).slice(-61);
     const first = patienceSamples[0], last = patienceSamples.at(-1);
     const spanMin = first && last ? (last.t - first.t) / 60000 : 0;
-    const drain = spanMin >= 2 && last.pos < first.pos ? (first.pos - last.pos) / spanMin : null;
+    const drain = spanMin >= 5 && last.pos < first.pos ? (first.pos - last.pos) / spanMin : null;
     const predicted = drain > 0 && pos != null && pos > 0 ? pos / drain : null;
     const waitedMin = Math.max(0, (t - queueSince) / 60000);
     const policy = queuePolicy(t);
+    if(t<legacyRetryAt){const choice=readQueueDecision(ownerRow)?.choice;if(!choice||choice.decidedBy==='auto')return false;}
     if(policy?.enabled) {
       const queue=currentQueue();
       if (!ownerRow.owner || noticeCheck || runningTools.size || !queueWaiting(queue) || !sameQueueEpisode(queue,ownerRow,observedQueueSince ?? queueSince)) {
         if (!STRONG_QUEUE) return false;
       } else {
-        const candidate={...queue,workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,
-          drainPerMin:spanMin>=2?Math.max(0,(first.pos-last.pos)/spanMin):null};
+        const candidate={...withQueueDrain(queue,t),workedMinutesBefore:workedBeforeKnown?workedMs/60000:null};
         if (queueBusy(candidate,t,recentNoteAt())) return false;
         const decision=readQueueDecision(ownerRow);
-        if (decision?.since===queue.since && decision.status === 'waiting' && decision.explicitWait?.until > t) return false;
+        if (decision?.since===queue.since && decision.retryAt>t) return false;
+        if (decision?.since===queue.since && (decision.status==='blocked'
+          || decision.status==='waiting' && decision.explicitWait?.until>t)) return false;
         if (decision?.since===queue.since && decision.choice) {
           const choice=claimQueueChoice(ownerRow,{policy,since:queue.since,now:t});if(choice)void chooseQueued(choice);
           return false;
         }
-        if(queueNoticeDue(ownerRow,candidate,t,policy)) {
+        if(t>=nextEarlyNoticeCheckAt && queueNoticeDue(ownerRow,candidate,t,policy)) {
+          if (!decision && !queue.workStarted && t-queue.since<QUEUE_NO_MOVEMENT_MIN*60000) nextEarlyNoticeCheckAt=t+60000;
           noticeCheck=true;
           const revision=itemRevision, since=queueSince, episodeSince=queue.since;
+          let noticePublished=false;
           const publish = turn => {
             const now=Date.now(), midTurn=!!candidate.workStarted;
             if (['completed','failed','interrupted'].includes(turn?.status)) return;
@@ -2363,8 +2470,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
               && (midTurn || !unsafe(latest));
             const latest=currentQueue();
             if (!validate(latest)) return;
-            const event=notifyQueueOwner(ownerRow,{...latest,drainPerMin:candidate.drainPerMin},ownerLaunch,
+            const event=notifyQueueOwner(ownerRow,withQueueDrain(latest,now),ownerLaunch,
               {now,policy,validate,confirmBeforeAction:midTurn && !!unsafe(latest)});
+            noticePublished=true;
             if(event&&event.wake)console.log(event.summary);
             if (!midTurn && validate()) {
               const automatic=claimQueueChoice(ownerRow,{policy,since:episodeSince,now});if(automatic)void chooseQueued(automatic);
@@ -2373,80 +2481,130 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           void call('thread/read',{threadId,includeTurns:true},{audit:false,timeoutMs:3000}).then(
             response=>publish(response.thread?.turns?.find(turn=>turn.id===turnId)),
             error=>{if(candidate.workStarted) publish(null);else throw error;}
-          ).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;});
+          ).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;if(noticePublished)checkPatience(Date.now(),queuePosition,false);});
         }
       }
-      if (!STRONG_QUEUE) return false;
+      if (!STRONG_QUEUE || noticeCheck) return false;
     }
-    if(workStarted||BACKGROUND||PATIENCE_MIN==null)return false;
+    if(workStarted||BACKGROUND||PATIENCE_MIN==null||t<legacyRetryAt)return false;
     const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
     const elapsed = waitedMin >= deadlineMin;
-    if (!elapsed && (STRONG_QUEUE || predicted == null || predicted + waitedMin <= deadlineMin)) return false;
+    if (STRONG_QUEUE) {
+      const queued={...withQueueDrain(currentQueue(),t),since:queueSince,position:pos,lastAdvanceAt,workStarted};
+      let due=queueHandoffDue(queued,t);
+      if(!due&&waitedMin>=QUEUE_NO_MOVEMENT_MIN)try {
+        due=initialQueueSwitchDue(ownerRow,queued,queueRouteContext(ownerRow,ownerLaunch,t));
+      } catch { /* Unavailable quota evidence alone cannot cancel the source. */ }
+      if(!due)return false;
+    } else if (!elapsed && (predicted == null || predicted + waitedMin <= deadlineMin)) return false;
     if (STRONG_QUEUE && (!ROUTE_ARGS || REROUTE_DEPTH >= 2 || routeFlag(ROUTE_ARGS, 'signing')
       || heldTaskResources(ROUTE_ARGS, opts.name))) return false;
     // Latch before printing or sending the RPC: further queue/completion notifications must not race this handoff.
     handingOff = true; exitCode = 7;
     const alt = QUEUE_ALT ?? `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} and the same --failures`;
     const limit = deadlineMin < PATIENCE_MIN ? `alternative start ${deadlineMin} (patience ${PATIENCE_MIN})` : `patience ${PATIENCE_MIN}`;
-    const line = `queue-too-slow: position ${pos ?? '?'}, drain ${drain == null ? 'unknown' : drain.toFixed(1)}/min, ${elapsed ? `elapsed wait ${waitedMin.toFixed(1)} min >=` : `predicted start in ${Math.round(predicted)} min >`} ${limit} — re-route: ${alt}`;
+    const trigger=elapsed?`elapsed wait ${waitedMin.toFixed(1)} min >= ${limit}`
+      :predicted!=null?`predicted start in ${Math.round(predicted)} min > ${limit}`
+      :queueHasNotMoved({since:queueSince,position:pos,lastAdvanceAt},t)?`no queue movement for at least 5 min (${limit})`
+      :`priority quota exhausted with unknown wait after at least 5 min (${limit})`;
+    const line = `queue-too-slow: position ${pos ?? '?'}, drain ${drain == null ? 'unknown' : drain.toFixed(1)}/min, ${trigger} — re-route: ${alt}`;
     try { fs.writeSync(1, `${line}\n`); } catch { console.log(line); }
     if (opts.log) try { appendWorkerLog(JSON.stringify({ queueTooSlow: { position: pos, drainPerMin: drain,
       predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin: PATIENCE_MIN, alt, at: t } }) + '\n'); } catch {}
-    // Stop the queued turn cleanly before exiting so the provider does not keep it pending after the re-route.
-    // Keep the deadline referenced: a hub that never acknowledges cancellation must not leave the wrapper hanging.
     const cancel = async () => {
-      const deadline = setTimeout(() => {
-        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'timeout-unconfirmed'});
-        console.error('queue-cancel-unconfirmed: cancellation timed out; check the original turn before dispatching its replacement');
-        finish(7);
-      }, 3000);
-      cleanups.add(() => clearTimeout(deadline));
+      let cancellationSent = false, cancellationConfirmed = false, cutoverResult = null, claimAt = null, replacementStarting = false, replacementRollbackVerified=false;
+      const rpc = async (fn) => {
+        let timer;
+        try { return await Promise.race([fn(), new Promise((_, reject) => {
+          timer=setTimeout(() => reject(Error('queue control RPC timed out')),3000);
+        })]); } finally { clearTimeout(timer); }
+      };
+      const interrupt = async (checkSuccessor = () => {}, markInterrupting = () => {}) => {
+        if (!ROUTE_ARGS) {await queueControl(call('turn/interrupt',{threadId,turnId}));return null;}
+        await checkSuccessor();
+        const before=await readSourceTurn();
+        if (!before || !Array.isArray(before.items) || before.status!=='inProgress' || turnHasWork(before) || workStarted || runningTools.size)
+          throw Error('source turn started work or its status is unconfirmed');
+        checkSuccessor.assertCurrent?.();
+        const after=await interruptSource({onSent:()=>{markInterrupting();cancellationSent=true;},started:()=>workStarted});
+        if(!after.result) {
+          if(after.turn) deferredCompletion ??= {turn:after.turn};
+          throw Error(after.working?'source began work during interruption':'source finished during interruption');
+        }
+        cutoverResult=after.result;
+        cancellationConfirmed=cutoverResult!=='interruption-unconfirmed';
+        try {
+          if(cancellationConfirmed&&PROF?.home)saveQueue(PROF.home,threadId,{state:'cancelled',position:null,turnId,cancellationResult:cutoverResult,at:Date.now()});
+          recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:cutoverResult});
+        } catch (e) {console.error(`queue cancellation audit: ${e.message}`);}
+        return cutoverResult;
+      };
       try {
-        if (ROUTE_ARGS) {
-          const before = (await readTurns(threadId)).find((turn) => turn.id === turnId);
-          if (!before || !Array.isArray(before.items) || before.status !== 'inProgress' || turnHasWork(before) || workStarted) {
-            handingOff = false; exitCode = null; workStarted = true; clearTimeout(deadline);
-            if (before && ['completed', 'failed', 'interrupted'].includes(before.status)) {
-              await report(threadId, before, final, usage); return;
-            }
-            console.log('reroute-skipped: turn has started or produced work; continue following it'); return;
+        if (!ROUTE_ARGS) {await interrupt();await finish(7);return;}
+        const before = (await rpc(() => readTurns(threadId))).find(turn=>turn.id===turnId);
+        if (!before || !Array.isArray(before.items) || before.status!=='inProgress' || turnHasWork(before) || workStarted || runningTools.size)
+          throw Error('source turn started work or its status is unconfirmed');
+        if (STRONG_QUEUE && !claimWorkerHandoff(account,threadId,turnId,opts)) {
+          console.log('reroute-skipped: automatic queue handoff already claimed or source turn changed');
+          appendWorkerAlert({...ownerRow,event:'message',kind:'queue-cutover-blocked',severity:'risk',wake:true,text:`Source ${account}/${threadId}/${turnId} is still running; an earlier handoff claim needs reconciliation. The follower keeps observing it.`},`legacy-claim:${account}:${threadId}:${turnId}`);
+          handingOff=false;exitCode=null;legacyRetryAt=Infinity;
+          if(deferredCompletion?.turn && !reporting) {
+            reporting=streamCompletion.reporting=true;
+            await report(threadId,deferredCompletion.turn,final,usage,{evidence:evidence.snapshot(),live:true,completedEvent:true});
           }
+          return;
         }
-        if (STRONG_QUEUE) {
-          if (heldTaskResources(ROUTE_ARGS, opts.name)) {
-            handingOff = false; exitCode = null; clearTimeout(deadline); return;
-          }
-          if (!claimWorkerHandoff(account, threadId, turnId, opts)) {
-            console.log('reroute-skipped: automatic queue handoff already claimed or source turn changed');
-            finish(7); return;
-          }
+        if (STRONG_QUEUE) claimAt=savedLaunch(account,threadId)?.handoffClaims?.['turn:'+turnId];
+        const code=await rerouteWorker({args:ROUTE_ARGS,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
+          from:{vendor:'codex',account:account??'main',model:opts.model,effort:opts.effort,threadId,turnId,position:pos,
+            waitedMin,predictedStartMin:predicted,workStarted:false,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
+          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,queueCommitSource:interrupt,onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},
+          onHandoff:async()=>{
+            outcomeSkip=true;tracker?.result('re-routed',{reason:'queue-too-slow',mayRun:!cancellationConfirmed});
+            try { if(cancellationConfirmed) await redactEndedTurn(); } finally { detachHub();exitCode=null;tracker?.end(0); }
+          }});
+        if(cutoverResult){await finish(code);return;}
+        if ((!replacementStarting||replacementRollbackVerified) && !cancellationSent && claimAt != null) {
+          const retained=await readSourceTurn().catch(()=>null);
+          if (retained?.status==='inProgress' && Array.isArray(retained.items) && !turnHasWork(retained) && !workStarted)
+            releaseWorkerHandoff(account,threadId,turnId,claimAt);
         }
-        await call('turn/interrupt', { threadId, turnId });
-        if (!ROUTE_ARGS) { finish(7); return; }
-        const after = (await readTurns(threadId)).find((turn) => turn.id === turnId);
-        if (!after || !Array.isArray(after.items) || after.status !== 'interrupted' || turnHasWork(after) || workStarted) {
-          recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
-          console.error('queue-cancel-unconfirmed: turn not confirmed interrupted without progress; no replacement launched'); finish(7); return;
+        if(code===8||code===9||code===10) {
+          appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:legacyFailures===0,text:`Queue handoff needs attention (exit ${code}); source ${account}/${threadId}/${turnId} is still running and its follower keeps observing it.`},`legacy-gate:${account}:${threadId}:${turnId}`);
         }
-        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'confirmed-interrupted-no-work'});
-        if (PROF?.home) saveQueue(PROF.home, threadId, { state: 'cancelled', position: null, turnId, cancellationResult:'confirmed-interrupted-no-work', at: Date.now() });
-        clearTimeout(deadline);
-        await autoReroute('queue-too-slow', { position: pos, waitedMin, predictedStartMin: predicted,cancellationResult:'confirmed-interrupted-no-work' });
-      } catch {
-        recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
-        console.error('queue-cancel-unconfirmed: interrupt/read failed; check the original turn before dispatching its replacement'); finish(7);
+      } catch (e) {
+        if(cancellationSent&&!cancellationConfirmed) {
+          recordQueueAudit('queue-cancellation',{thread:threadId,turn:turnId,waitMinutes:waitedMin,cancellationResult:'unconfirmed'});
+          console.error(`queue-cancel-unconfirmed: ${e.message}; check the original turn`);
+          const live = (await rpc(() => readTurns(threadId)).catch(()=>[])).some(turn=>turn.id===turnId && turn.status==='inProgress');
+          if(!live&&!deferredCompletion){await finish(7);return;}
+        } else console.error(`queue-replacement-failed: ${e.message}; source retained`);
+        if(e.rollbackUnconfirmed){tracker?.update({status:'blocked',mayRun:true,reason:e.message});legacyRetryAt=Infinity;}
+        if(replacementRollbackVerified&&!cancellationSent&&claimAt!=null){
+          const retained=await readSourceTurn().catch(()=>null);
+          if(retained?.status==='inProgress'&&Array.isArray(retained.items)&&!turnHasWork(retained)&&!workStarted)
+            releaseWorkerHandoff(account,threadId,turnId,claimAt);
+        }
+      }
+      handingOff=false;exitCode=null;legacyFailures++;legacyRetryAt=Math.max(legacyRetryAt,Date.now()+queueRetryDelayMs(legacyFailures));
+      try{recordQueueHandoffRetry(account,threadId,turnId,legacyFailures,Number.isFinite(legacyRetryAt)?legacyRetryAt:null);}catch(error){console.error(`queue retry state: ${error.message}`);}
+      if(legacyFailures===1)appendWorkerAlert({...ownerRow,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,text:`Failed queue handoff; source ${account}/${threadId}/${turnId} is still running and remains followed. Retry uses 2/4/8/16/30-minute backoff.`},`legacy-failure:${account}:${threadId}:${turnId}`);
+      if(deferredCompletion?.turn && !reporting) {
+        reporting=streamCompletion.reporting=true;
+        await report(threadId,deferredCompletion.turn,final,usage,{evidence:evidence.snapshot(),live:true,completedEvent:true});
       }
     };
-    void cancel();
+    void cancel().catch(error=>{handingOff=false;exitCode=null;legacyRetryAt=Math.max(legacyRetryAt,Date.now()+queueRetryDelayMs(++legacyFailures));console.error(`queue handoff: ${error.message}; source ${account}/${threadId}/${turnId} remains followed`);});
     return true;
   };
+  resumeQueueAfterCutover=()=>checkPatience(Date.now(),queuePosition,false);
   let startObserved = false;
   const queueUpdate = (p) => {
     if (reporting || done) return;
     const t = Date.now(), state = String(p.state ?? 'queued');
     const pos = p.position != null && p.position !== '' && Number.isFinite(Number(p.position)) ? Number(p.position) : null;
     if (pos>0 && (!(queuePosition>0) || pos<queuePosition)) lastAdvanceAt=t;
-    if (pos!=null || state==='ready') queuePosition=pos;
+    if ((pos!=null || state==='ready') && !(state==='ready'&&!workStarted)) queuePosition=pos;
     if (['waiting','queued'].includes(state)) {
       const wasToolActive=currentQueue()?.state==='tool-active';
       if (wasToolActive) lastAdvanceAt=t;
@@ -2456,7 +2614,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       }
       queueSince = Math.min(queueSince ?? t,t);
     }
-    if (['waiting', 'queued'].includes(state)) observedQueueSince ??= t;
+    if (['waiting', 'queued'].includes(state) && observedQueueSince==null) {
+      observedQueueSince=t;queueEpisodeHadWork=workStarted;
+    }
     if (observedQueueSince!=null) lastAdvanceAt??=observedQueueSince;
     if (state==='ready') {
       if (queueSince) console.log(`queue cleared after ${Math.max(1, Math.round((t - queueSince) / 60000))}m`);
@@ -2464,6 +2624,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       recordQueue?.(p,t);
       return;
     }
+    if (!['waiting','queued'].includes(state) && !workStarted) return;
     const queue = { state, lastActivityAt, lastAdvanceAt, modelId: opts.model ?? threadModel(PROF?.home, threadId), position: pos, modelQuotaLowPriority: p.modelQuotaLowPriority === true, since: observedQueueSince, turnId,workStarted,
       workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,firstWorkAt:firstWorkObservedAt,runningTools:runningTools.size,at: t };
     if (PROF?.home) saveQueue(PROF.home, threadId, queue);
@@ -2550,7 +2711,8 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.text) final = streamCompletion.final = p.item.text;
     else if (m.method === 'thread/tokenUsage/updated') usage = p.tokenUsage?.total;
     else if (m.method === 'queue/status' && (p.threadId === threadId || p.turnId === turnId)) queueUpdate(p);
-    else if (!handingOff && !reporting && m.method === 'turn/completed' && (p.turn?.id ?? p.turnId) === turnId) {
+    else if (handingOff && m.method === 'turn/completed' && (p.turn?.id ?? p.turnId) === turnId) deferredCompletion = p;
+    else if (!reporting && m.method === 'turn/completed' && (p.turn?.id ?? p.turnId) === turnId) {
       reporting = true;
       streamCompletion.reporting = true;
       queueSince = observedQueueSince = null;
@@ -2642,6 +2804,8 @@ try {
       threadId, input: textInput(configured ? initialPrompt : `${talkback.instructions}\n\n${initialPrompt}`), effort: opts.effort, model: opts.model,
       sandboxPolicy: opts.network !== undefined ? turnSandbox() : undefined,
     });
+    if (stagedQueueSuccessor && (!(ts.turn?.id ?? ts.turnId) || ['failed','interrupted'].includes(ts.turn?.status)))
+      throw Error('replacement turn/start did not return an accepted turn');
     follow(threadId, ts.turn?.id ?? ts.turnId, [], submittedAt);
   } else if (cmd === 'turn') {
     if (!opts.thread || !text) die('turn needs --thread and a prompt');
@@ -2785,7 +2949,7 @@ try {
   // record it here so routing skips just that model (lib/trae-health.mjs, 2026-11-13).
   const msg = String(e?.message ?? e);
   if (['start', 'turn'].includes(cmd) && failureKind(msg) === 'thread-too-large')
-    await rejectRequestBuffer(attemptThreadId ?? opts.thread, { allow: !isPolicyBlock({ status: 'failed', error: msg }) });
+    await rejectRequestBuffer(attemptThreadId ?? opts.thread, { allow: !stagedQueueSuccessor && !isPolicyBlock({ status: 'failed', error: msg }) });
   const policy = isPolicyBlock({ status: 'failed', error: e.rpcError ?? msg });
   const missingModel = opts.model;
   if (missingModel && ['start', 'turn'].includes(cmd) && !activeTurn && !workStarted && !policy
@@ -2794,7 +2958,7 @@ try {
     const threadId = attemptThreadId ?? opts.thread;
     try { recordMissingModel(missingModel, threadId); }
     catch { console.error('model-not-found: could not persist the cooldown or history'); }
-    if (ROUTE_ARGS) {
+    if (ROUTE_ARGS && !stagedQueueSuccessor) {
       const turns = threadId
         ? (await boundedTransportRead(() => call('thread/read', { threadId, includeTurns: true })).catch(() => null))?.thread?.turns
         : [];
@@ -2822,7 +2986,7 @@ try {
     if (PROF?.kind === 'trae') notePolicyRestriction(PROF.home, msg, Date.now(), opts.model ?? null);
     console.log('security-policy-block: do not retry or resend to GPT; re-route with --adversarial');
   }
-  if (cmd === 'start' && !activeTurn && !workStarted && ROUTE_ARGS && !BACKGROUND
+  if (cmd === 'start' && !activeTurn && !workStarted && ROUTE_ARGS && !BACKGROUND && !stagedQueueSuccessor
     && (infrastructureMiss || (policy && (routeFlag(ROUTE_ARGS, 'security') || routeFlag(ROUTE_ARGS, 'adversarial'))))) {
     const turns = attemptThreadId ? await readTurns(attemptThreadId).catch(() => null) : [];
     const last = turns?.at(-1);
@@ -2831,5 +2995,6 @@ try {
     else console.log('reroute-skipped: start failure left an active, progressed or unconfirmed turn');
   }
   process.stderr.write(`codex-worker: ${maskPasswordStyleValues(msg).text}\n`);
+  if(stagedQueueSuccessor&&!activeTurn&&e.rpcError&&process.connected)await new Promise(resolve=>process.send({kind:'reroute-successor-rejected'},()=>resolve()));
   await finish(1);
 }

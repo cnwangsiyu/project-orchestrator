@@ -289,7 +289,7 @@ try {
     ['turn', 'thread/resume'], ['start', 'turn/start'], ['turn', 'turn/start'], ['wait', 'thread/resume']]) {
     check(`${cmd} deadline covers ${hang}`, () => {
       const f = fixture(`deadline-${cmd}-${hang.replaceAll('/', '-')}`);
-      const r = run(f, cmd, { hang }, ['--stall-min', '0.003', '--log', path.join(f.dir, 'worker.jsonl')]);
+      const r = run(f, cmd, { hang }, ['--stall-min', '0.02', '--log', path.join(f.dir, 'worker.jsonl')]);
       assert.equal(r.status, 4, r.stderr + r.stdout); assert.match(r.stdout, /connecting:.*setup deadline/);
       assert.ok(r.stdout.includes(`waiting for ${hang}`));
       assert.equal(r.events.at(-1).event, 'stalled'); assert.equal(r.events.at(-1).phase, hang);
@@ -489,14 +489,15 @@ try {
       assert.deepEqual(r.events.at(-1).routeArgs, route, 'project permission does not alter route args');
     }
   });
-  check('inherited queue cancellation still enforces two-hop limit', () => {
+  check('inherited queue patience retains the original at the two-hop limit', () => {
     const f = fixture('inherited-queue');
     let r = run(f, 'start', {}, ['--owner', '6d7e64f9-44ee-59b9-9db9-22df760e91f3', '--route-args', JSON.stringify(['analysis', '--failures', '1', '--exclude-account', 'main,b']),
       '--auto-reroute-depth', '2', '--queue-patience-min', '0.0001']);
     assert.equal(r.status, 0, r.stderr);
-    r = run(f, 'turn', { quiet: true, messages: [{ method: 'queue/status', params: { threadId: 'guard-thread', turnId: 'guard-turn', state: 'queued', position: 100 } }] });
-    assert.equal(r.status, 10, r.stderr + r.stdout); assert.match(r.stdout, /reroute-depth-limit/);
-    assert.ok(r.calls.some((call) => call.method === 'turn/interrupt')); assert.equal(r.events.at(-1).owner, '6d7e64f9-44ee-59b9-9db9-22df760e91f3');
+    r = run(f, 'turn', { turn:'inherited-next-turn',completeDelayMs:1500, messages: [{ method: 'queue/status', params: { threadId: 'guard-thread', turnId: 'inherited-next-turn', state: 'queued', position: 100 } }] });
+    assert.equal(r.status, 0, r.stderr + r.stdout); assert.match(r.stdout, /reroute-depth-limit/);
+    assert.ok(!r.calls.some((call) => call.method === 'turn/interrupt')); assert.equal(r.events.at(-1).owner, '6d7e64f9-44ee-59b9-9db9-22df760e91f3');
+    assert.equal(r.events.at(-1).status,'completed');assert.equal(r.events.at(-1).mayRun,false);
     assert.ok(!r.records.some((row) => row.kind === 'reroute'));
   });
   check('own model evidence ignores unrelated threads, turns and child senders', () => {

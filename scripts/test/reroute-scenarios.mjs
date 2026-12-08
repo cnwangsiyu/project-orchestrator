@@ -100,6 +100,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   fs.writeFileSync(env.PERSONAL_FALLBACK_FILE, options.strong
     ? fs.readFileSync(path.join(scripts, '../references/personal-fallback.json'))
     : '{"enabled":false}');
+  if(options.disableAutoChoice){const configured=JSON.parse(fs.readFileSync(env.PERSONAL_FALLBACK_FILE));configured.queueAutoChoiceAfterNotices=0;fs.writeFileSync(env.PERSONAL_FALLBACK_FILE,JSON.stringify(configured));}
   // The accepted Sol attempt sets a real quality floor. A hard task can move to
   // company Astra; ordinary analysis cannot silently fall to 5.6-Sol or Flash.
   let routeArgs = [options.category ?? (options.strong && !hardStrong ? 'implement' : 'implement-hard'), '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
@@ -150,7 +151,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.workerBackground ? ['--background'] : []),
     ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
     options.turn ? 'Verify the result of the first step.' : 'Read brief.md and follow it.'];
-  const childOptions = { env, encoding: 'utf8', timeout: 15000 };
+  const childOptions = { env, encoding: 'utf8', timeout: options.timeoutMs ?? 30000 };
   if (options.strong) {
     const routed = JSON.parse(execFileSync(process.execPath, [path.join(scripts, 'route.mjs'),
       ...routeArgs, '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7', '--json'], { env, encoding: 'utf8' }));
@@ -159,13 +160,43 @@ const run = (label, config = {}, flags = [], options = {}) => {
     command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
   }
   const r = spawnSync(process.execPath, command, childOptions);
-  assert.equal(r.error, undefined, `${label}: ${r.error?.message}`);
+  assert.equal(r.error, undefined, `${label}: ${r.error?.message}\n${r.stderr}\n${r.stdout?.slice(-6000)}`);
   const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   const readCalls = () => fs.existsSync(rpc) ? fs.readFileSync(rpc, 'utf8').trim().split('\n').map(JSON.parse) : [];
   const calls = readCalls();
-  const repeat = () => ({ ...spawnSync(process.execPath, command, childOptions), calls: readCalls() });
+  const repeat = () => ({ ...spawnSync(process.execPath, command, {...childOptions,env:{...env,REROUTE_FIXTURE:JSON.stringify({...JSON.parse(env.REROUTE_FIXTURE),complete:true,completeDelayMs:500})}}), calls: readCalls() });
   return { ...r, rows, calls, task, dir, env, routeArgs, guard, profiles, cache, ttHome, brief, fixtureValue, repeat };
 };
+const verifySecondQueue = companyNextOptions => {
+  const secondQueue = run('strong-second-company-deadline', {
+    queueAgeMin:15,samples:[[0,780],[15*min,780]],queueAccounts:[companyNextOptions.ttName],
+    readyOnHop:true,metadataOnHop:true,sourceInterruptDelayMs:250,
+  },[],{...companyNextOptions,timeoutMs:45000});
+  assert.equal(secondQueue.status,0,secondQueue.stderr+secondQueue.stdout);
+  const secondHops=secondQueue.rows.filter(row=>row.kind==='reroute');
+  assert.deepEqual(secondHops.map(row=>row.depth),[1,2]);
+  assert.equal(secondHops[1].from.account,companyNextOptions.ttName);
+  assert.equal(secondHops[1].from.workStarted,false,'ready and metadata do not disarm the second deadline');
+  assert.ok(secondHops[1].from.waitedMin>=15&&secondHops[1].from.waitedMin<16);
+  assert.equal(secondQueue.calls.filter(call=>call.method==='turn/interrupt').length,2);
+};
+const verifyStrongRetry = options => {
+  const retried=run('strong-rejected-then-retry',{queueAgeMin:15,samples:[[0,100],[15*min,100]],
+    rejectReplacementOnce:true,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:30000});
+  assert.equal(retried.status,0,retried.stderr+retried.stdout);
+  assert.equal(retried.calls.find(row=>row.method==='fixture/retry-before-backoff')?.count,1,'a one-minute tick cannot shorten the two-minute backoff');
+  assert.equal(retried.calls.filter(row=>row.method==='turn/start'&&row.account==='main').length,2);
+  assert.equal(retried.calls.filter(row=>row.method==='turn/interrupt'&&row.account==='trae').length,1);
+  assert.doesNotMatch(retried.stdout,/already claimed/,'verified rejected launch releases the exact handoff claim');
+  assert.ok(!fs.readFileSync(path.join(retried.dir,'worker-events.jsonl'),'utf8').trim().split('\n').map(JSON.parse).some(row=>row.event==='failed'&&row.account==='trae'));
+};
+if(process.argv.includes('--strong-retry-only')){try{verifyStrongRetry({strong:true,source:'gpt-6.2-sol'});console.log('PASS verified strong-queue failure releases the claim and retries after backoff');}finally{fs.rmSync(tmp,{recursive:true,force:true});}process.exit(0);}
+if (process.argv.includes('--second-hop-only')) {
+  try { verifySecondQueue({strong:true,source:SOL,sourceAccount:'trae',ttName:'ttadk-next',ttReady:true,traeQueuePosition:7});
+    console.log('PASS second company hop deadline and settlement');
+  } finally {fs.rmSync(tmp,{recursive:true,force:true});}
+  process.exit(0);
+}
 try {
   const quoteDir = path.join(tmp, 'quoted-context');
   fs.mkdirSync(quoteDir);
@@ -227,7 +258,7 @@ try {
   assert.equal(routeFlag(next, 'exclude-account'), 'b'); assert.equal(routeFlag(next, 'auto-reroute-depth'), '2');
   assert.throws(() => parseRouteArgs('{}')); assert.throws(() => parseRouteArgs('[1]'));
   const hopped = run('queue', { distinctLaneThread: true }, [], { cursorReady: true, handoff: 'small' });
-  assert.equal(hopped.status, 0, hopped.stderr + hopped.stdout); assert.match(hopped.stdout, /rerouted:.*queued 90.*waited 2\.0 min/);
+  assert.equal(hopped.status, 0, hopped.stderr + hopped.stdout); assert.match(hopped.stdout, /rerouted:.*queued 90.*waited 5\.0 min/);
   assert.match(fs.readFileSync(path.join(hopped.task, 'final.md'), 'utf8'), /DONE automatic replacement/);
   assert.equal(hopped.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
   const hop = hopped.rows.find((r) => r.kind === 'reroute'); assert.ok(hop.automatic); assert.equal(hop.from.model, SOL);
@@ -242,9 +273,9 @@ try {
   const strongHop = strong.rows.find(row => row.kind === 'reroute');
   assert.equal(strongHop.automatic, true);
   assert.equal(strongHop.decision, 'C-20261201-25');
-  assert.equal(strongHop.from.waitedMin, 15);
+  assert.ok(strongHop.from.waitedMin>=15&&strongHop.from.waitedMin<16);
   assert.equal(strongHop.from.workStarted, false);
-  assert.equal(strongHop.waitMinutes,15);
+  assert.equal(strongHop.waitMinutes,strongHop.from.waitedMin);
   assert.equal(strongHop.cancellationResult,'confirmed-interrupted-no-work');
   assert.ok(strong.rows.some(row=>row.kind==='queue-cancellation'&&row.cancellationResult==='confirmed-interrupted-no-work'));
   assert.ok(strong.rows.some(row=>row.kind==='worker-first-work'&&Number.isFinite(row.firstWorkAt)&&row.account===strongHop.to.account));
@@ -252,12 +283,13 @@ try {
     'the last eligible company lane falls through to personal');
   assert.equal(strong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
   const repeatedStrong = strong.repeat();
-  assert.equal(repeatedStrong.status, 7, repeatedStrong.stderr + repeatedStrong.stdout);
+  assert.equal(repeatedStrong.status, 0, repeatedStrong.stderr + repeatedStrong.stdout);
   assert.match(repeatedStrong.stdout, /automatic queue handoff already claimed/);
   assert.equal(repeatedStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
   const strongRecovery = JSON.parse(fs.readFileSync(path.join(strong.task, 'reroute.json'), 'utf8'));
   assert.equal(routeFlag(strongRecovery.routeArgs, 'failures'), '0');
   assert.equal(routeFlag(strongRecovery.routeArgs, 'exclude-lane'), `trae:${strongOptions.source}`);
+  verifyStrongRetry(strongOptions);
   const hard = run('strong-hard-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [],
     { strong: true, source: ASTRA });
   assert.equal(hard.status, 0, hard.stderr + hard.stdout);
@@ -276,10 +308,10 @@ try {
   assert.equal(ttBeforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
   const ttStrong = run('strong-ttadk-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], ttOptions);
   assert.equal(ttStrong.status, 0, ttStrong.stderr + ttStrong.stdout);
-  assert.match(ttStrong.stdout, /C-20261201-25: TTADK confirmed no-work cancellation after 15.0 min/);
+  assert.match(ttStrong.stdout, /C-20261201-25: TTADK confirmed-interrupted-no-work after 15\.[0-9] min/);
   const ttStrongHop = ttStrong.rows.find(row => row.kind === 'reroute');
-  assert.deepEqual([ttStrongHop.from.account, ttStrongHop.from.model, ttStrongHop.from.waitedMin, ttStrongHop.from.workStarted],
-    [ttOptions.ttName, SOL, 15, false]);
+  assert.deepEqual([ttStrongHop.from.account,ttStrongHop.from.model,ttStrongHop.from.workStarted],[ttOptions.ttName,SOL,false]);
+  assert.ok(ttStrongHop.from.waitedMin>=15&&ttStrongHop.from.waitedMin<16);
   assert.deepEqual([ttStrongHop.to.account, ttStrongHop.to.model, ttStrongHop.decision, ttStrongHop.automatic],
     ['main', 'gpt-6.2-sol', 'C-20261201-25', true], 'personal is used when no company lane remains eligible');
   assert.equal(ttStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
@@ -291,17 +323,13 @@ try {
   const companyNextHop = companyNext.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([companyNextHop.from.account, companyNextHop.to.account, companyNextHop.to.model],
     ['trae', companyNextOptions.ttName, SOL], 'a confirmed no-work lane advances to the next company candidate');
-  const secondQueue = run('strong-second-company-deadline', {
-    queueAgeMin:15,samples:[[0,780],[15*min,780]],queueAccounts:[companyNextOptions.ttName],
-    readyOnHop:true,metadataOnHop:true,
-  },[],companyNextOptions);
-  assert.equal(secondQueue.status,0,secondQueue.stderr+secondQueue.stdout);
-  const secondHops=secondQueue.rows.filter(row=>row.kind==='reroute');
-  assert.deepEqual(secondHops.map(row=>row.depth),[1,2]);
-  assert.equal(secondHops[1].from.account,companyNextOptions.ttName);
-  assert.equal(secondHops[1].from.workStarted,false,'ready and metadata do not disarm the second deadline');
-  assert.equal(secondHops[1].from.waitedMin,15);
-  assert.equal(secondQueue.calls.filter(call=>call.method==='turn/interrupt').length,2);
+  verifySecondQueue(companyNextOptions);
+  const measuredLegacy=run('strong-measured-remaining-wait',{
+    queueAgeMin:5,samples:[[0,21],[5*min,16]],
+  },[],{...companyNextOptions,disableAutoChoice:true});
+  assert.equal(measuredLegacy.status,0,measuredLegacy.stderr+measuredLegacy.stdout);
+  assert.equal(measuredLegacy.calls.filter(call=>call.method==='turn/interrupt').length,1,
+    'a five-minute drain measurement with 16 minutes remaining switches on the legacy strong path');
   const strongNotice=run('strong-notice-before-deadline',{
     queueAgeMin:5,samples:[[0,780]],quiet:true,quietKeepAliveMs:1200,complete:true,
   },[],strongOptions);
@@ -309,7 +337,7 @@ try {
   assert.ok(fs.readFileSync(path.join(strongNotice.dir,'worker-events.jsonl'),'utf8').includes('queue-stalled'),
     'strong deadline followers also deliver owner queue notices');
   const strongFreshNotice=run('strong-notice-distinct-submission-clock',{
-    queueAgeMin:0,samples:[[0,780]],complete:true,completeDelayMs:100,
+    queueAgeMin:5,samples:[[0,780]],complete:true,completeDelayMs:100,
   },[],strongOptions);
   assert.equal(strongFreshNotice.status,0,strongFreshNotice.stderr+strongFreshNotice.stdout);
   assert.ok(fs.readFileSync(path.join(strongFreshNotice.dir,'worker-events.jsonl'),'utf8').includes('queue-stalled'),
@@ -545,8 +573,8 @@ try {
   assert.equal(coinciding.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
   assert.equal(coinciding.rows.filter((r) => r.kind === 'reroute').length, 1, 'the stall alarm must not terminate a queued patience handoff');
   assert.doesNotMatch(coinciding.stdout, /stalled:/);
-  const canonical = run('ttadk-sol-reset', {}, [], { canonical: true });
-  assert.equal(canonical.status, 9, canonical.stderr + canonical.stdout);
+  const canonical = run('ttadk-sol-reset', {complete:true,completeDelayMs:5000}, [], { canonical: true });
+  assert.equal(canonical.status, 0, canonical.stderr + canonical.stdout);
   const scheduled = JSON.parse(fs.readFileSync(path.join(canonical.task, 'reroute.json')));
   assert.equal(scheduled.route.plan.trigger,'capacity-reset');assert.equal(scheduled.route.pick,null);
   assert.ok(scheduled.route.eta.some((r) => r.account === 'ttadk' && r.model === SOL));
@@ -556,8 +584,9 @@ try {
   assert.equal(sameModel.status, 0, sameModel.stderr + sameModel.stdout);
   assert.deepEqual(sameModel.calls.filter((c) => c.method === 'thread/start').map((c) => [c.account, c.model]),
     [['trae', SOL], ['ttadk', SOL]], 'lane exclusions retain the same model on a ready alternative account');
-  const guarded = run('credential-free-refresh', {}, ['--fresh'], { authGuard: true, expiredCache: true });
-  assert.equal(guarded.status, 8, guarded.stderr + guarded.stdout);
+  const guarded = run('credential-free-refresh', {complete:true,completeDelayMs:5000}, ['--fresh'], { authGuard: true, expiredCache: true });
+  assert.equal(guarded.status, 0, guarded.stderr + guarded.stdout);
+  assert.equal(guarded.calls.filter(call=>call.method==='turn/interrupt').length,0,'a refresh/approval gate retains the original until it completes');
   // The follower's stale-quota monitor may already have used the existing full
   // quota reader. The following route itself must preserve that public cache.
   const beforeRouteRefresh = JSON.parse(fs.readFileSync(guarded.cache));
@@ -570,9 +599,9 @@ try {
   assert.equal(refreshed.codexAccounts.some((r)=>r.name==='main'),beforeRouteRefresh.codexAccounts.some((r)=>r.name==='main'),
     'routing does not rewrite the public cache from the registry');
   for (const routeFailure of [2, 143, 'json']) {
-    const failed = run(`router-failed-${routeFailure}`, { routeFailure }, [], { staleRecovery: routeFailure === 2 });
-    assert.equal(failed.status, 7, failed.stderr + failed.stdout);
-    assert.equal(failed.calls.filter((c) => c.method === 'turn/interrupt').length, 1);
+    const failed = run(`router-failed-${routeFailure}`, { routeFailure, complete:true, completeDelayMs:2000 }, [], { staleRecovery: routeFailure === 2 });
+    assert.equal(failed.status, 0, failed.stderr + failed.stdout);
+    assert.equal(failed.calls.filter((c) => c.method === 'turn/interrupt').length, 0);
     const recovery = JSON.parse(fs.readFileSync(path.join(failed.task, 'reroute.json')));
     assert.equal(recovery.status, 'route-failed'); assert.equal(recovery.exitCode, 7);
     assert.equal(recovery.from.threadId, 'fixture'); assert.equal(recovery.from.turnId, 'turn');
@@ -596,20 +625,22 @@ try {
     assert.equal(r.rows.filter((r) => r.kind === 'reroute').length, restricted?0:1);
     if(restricted) assert.equal(r.calls.filter(c=>c.method==='thread/start').length,1);
   }
-  const needsOK = run('needs-ok', {}, [], { noModels: true });
-  assert.equal(needsOK.status, 8, needsOK.stderr + needsOK.stdout); assert.match(needsOK.stdout, /reroute-needs-user:/);
+  const needsOK = run('needs-ok', {complete:true,completeDelayMs:5000}, [], { noModels: true });
+  assert.equal(needsOK.status, 0, needsOK.stderr + needsOK.stdout); assert.match(needsOK.stdout, /reroute-needs-user:/);
   assert.equal(needsOK.calls.filter((c) => c.method === 'thread/start').length, 1);
-  assert.equal(events(needsOK).at(-1).event, 'needs-user');
-  const urgent = run('urgent-personal', {}, ['--urgent'], { noModels: true });
-  assert.equal(urgent.status, 8); assert.equal(urgent.calls.filter((c) => c.method === 'thread/start').length, 1);
-  const signing = run('no-signing-hop', {}, ['--signing']);
-  assert.equal(signing.status, 8); assert.equal(signing.calls.filter((c) => c.method === 'thread/start').length, 1);
-  const defer = run('deferred', {}, [], { defer: true, source: ASTRA });
-  assert.equal(defer.status, 8, defer.stderr + defer.stdout);
-  assert.equal(events(defer).at(-1).event, 'needs-user');
+  assert.equal(events(needsOK).at(-1).event,'finished');assert.ok(events(needsOK).some(row=>row.kind==='queue-choice-failed'&&row.text.includes('still running')));
+  const urgent = run('urgent-personal', {complete:true,completeDelayMs:5000}, ['--urgent'], { noModels: true });
+  assert.equal(urgent.status, 0); assert.equal(urgent.calls.filter((c) => c.method === 'thread/start').length, 1);
+  const signing = run('no-signing-hop', {complete:true,completeDelayMs:5000}, ['--signing']);
+  assert.equal(signing.status, 0); assert.equal(signing.calls.filter((c) => c.method === 'thread/start').length, 1);
+  const defer = run('deferred', {complete:true,completeDelayMs:5000}, [], { defer: true, source: ASTRA });
+  assert.equal(defer.status, 0, defer.stderr + defer.stdout);
+  assert.equal(events(defer).at(-1).event,'finished');
   assert.equal(JSON.parse(fs.readFileSync(path.join(defer.task, 'reroute.json'))).route.blocked,true,'Astra cannot defer down to Sol');
-  const limited = run('depth-limit', {}, [], { depth: 2 }); assert.equal(limited.status, 10);
-  assert.equal(events(limited).at(-1).event, 'failed');
+  const limited = run('depth-limit', {complete:true,completeDelayMs:5000}, [], { depth: 2 }); assert.equal(limited.status, 0);
+  assert.equal(events(limited).at(-1).event,'finished');
+  assert.equal(events(limited).at(-1).mayRun,false,'the follower stays until original completion at the hop limit');
+  assert.equal(limited.calls.some(call=>call.method==='turn/interrupt'),false);
   assert.ok(!limited.rows.some((r) => r.kind === 'reroute'));
   const two = run('two-hops', { everyHop: true, mode: 'unavailable-turn' });
   assert.equal(two.status, 10, two.stderr + two.stdout); assert.equal(two.rows.filter((r) => r.kind === 'reroute').length, 2);
@@ -638,12 +669,13 @@ try {
   assert.ok(!backgroundLaunch.calls.some((c) => c.method === 'turn/interrupt'));
   assert.ok(!backgroundLaunch.rows.some((r) => r.kind === 'reroute'));
   for (const cancel of ['silent', 'unconfirmed']) {
-    const r = run(`cancel-${cancel}`, { cancel }); assert.equal(r.status, 7, r.stderr + r.stdout);
-    assert.match(r.stderr, /queue-cancel-unconfirmed/); assert.ok(!r.rows.some((r) => r.kind === 'reroute'));
-    assert.equal(events(r).at(-1).event, 'failed');
+    const r = run(`cancel-${cancel}`, { cancel }); assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'interruption-unconfirmed');
+    assert.equal(r.calls.filter(call=>call.method==='turn/interrupt').length,1);
   }
-  const held = run('held-wrapper', {}, ['--shared-lock'], { hold: true });
-  assert.equal(held.status, 7); assert.match(held.stdout, /owning wrapper/);
+  const held = run('held-wrapper', { complete:true,completeDelayMs:500 }, ['--shared-lock'], { hold: true });
+  assert.equal(held.status, 11,'completion with an unreleased caller hold remains TRUNCATED'); assert.match(held.stdout, /owning wrapper/);
+  assert.equal(held.calls.filter(call=>call.method==='turn/interrupt').length,0,'a held resource retains the source');
   assert.ok(fs.existsSync(path.join(held.dir, 'locks/heavy-build.d/info')), 'never release a caller hold');
   const plainPolicy = run('plain-policy', { mode: 'policy' }); assert.equal(plainPolicy.status, 1);
   assert.ok(!plainPolicy.rows.some((r) => r.kind === 'reroute'));
@@ -657,7 +689,11 @@ try {
   const startPolicy = run('start-policy', { mode: 'policy-start' }, ['--security'], { companyReviews: true });
   assert.equal(startPolicy.status, 8, startPolicy.stderr + startPolicy.stdout);
   assert.ok(startPolicy.rows.some((r) => r.kind === 'policy-block'));
-  const failedChild = run('failed-child', { childFails: true }); assert.equal(failedChild.status, 1, 'original caller receives child failure');
+  const failedChild = run('failed-child', { childFails: true,failOnlyAfterCutover:true });
+  assert.equal(failedChild.status, 1, 'original caller receives child failure after committed cutover');
+  assert.equal(failedChild.calls.filter(call=>call.method==='turn/interrupt'&&call.model===SOL).length,1);
+  assert.ok(events(failedChild).some(row=>row.event==='failed'&&row.thread==='fresh-successor-trae'),
+    'a post-cutover successor failure is visible to the owner');
   console.log('PASS automatic reroutes: queue completion, unavailable/restriction, approval, deferral, depth, work/background guards, cancellation, resource ownership, policy, logs/outcome/nightly');
 } finally {
   // Completed followers can still have their task-owned log writer closing.

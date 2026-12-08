@@ -56,7 +56,8 @@ try {
   assert.match(digestText,/quality first across company accounts/);
   assert.match(digestText,/without a fixed working-worker wall timeout/);
   assert.match(digest.worker, /take-build\/wait-build inside ONE long-lived wrapper.*local heavy compute/);
-  assert.match(digest.worker, /elapsed and predicted-start deadlines.*exclude only the slow account\/model lane/);
+  assert.match(digest.worker, /one shared predicate: fifteen minutes elapsed, remaining wait strictly above fifteen minutes from non-zero drain measured over at least five minutes/);
+  assert.match(digest.worker, /acknowledge successor dispatch, then recheck source work and route eligibility immediately before interruption/);
   const loginAt = digest.worker.indexOf('Forbidden for every worker: never read, copy, load or inject LOGIN material');
   const signingAt = digest.worker.indexOf("Allowed with the user's 2026-11-13 authorization: sign OUR OWN TEST packages");
   assert.ok(loginAt >= 0 && signingAt > loginAt, 'worker digest must contain adjacent login and test-signing rules');

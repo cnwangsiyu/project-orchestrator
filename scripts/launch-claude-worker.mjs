@@ -7,9 +7,33 @@ import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 
 const [metadata, command, ...args] = process.argv.slice(2);
-const { name, model, effort, project, owner: explicitOwner } = JSON.parse(metadata);
+if (metadata === '--stop') {
+  const env={...process.env,...sharedCliEnv};
+  const list=()=>{
+    const agents=spawnSync('claude',['agents','--all','--json'],{encoding:'utf8',timeout:3000,env});
+    if(agents.status!==0) throw Error('Claude agent readback failed');
+    const rows=JSON.parse(agents.stdout);
+    if(!Array.isArray(rows)) throw Error('Claude agent readback was not an array');
+    return rows;
+  };
+  const settled=row=>['stopped','done','failed'].includes(row?.state)&&!['busy','waiting'].includes(row.status);
+  try {
+    const rows=list(), session=rows.filter(row=>row.kind==='background'&&row.sessionId===command);
+    if(session.length!==1) throw Error('exact Claude session not visible');
+    const [row]=session;
+    if(settled(row)) process.exit(0);
+    if(!/^[a-zA-Z0-9]{8}$/.test(row.id)||rows.filter(other=>other.id===row.id).length!==1) throw Error('Claude short id is not unique');
+    const stopped=spawnSync('claude',['stop',row.id],{stdio:'ignore',timeout:10000,env});
+    if(stopped.status!==0) throw Error('Claude stop did not succeed');
+    for (let i=0;i<5;i++) {
+      if (list().some(found=>found.sessionId===command&&found.id===row.id&&settled(found))) process.exit(0);
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    throw Error('Claude stop was not confirmed by agent readback');
+  } catch (error) { console.error(`launch-claude-worker: ${error.message}`); process.exit(1); }
+}
+const { name, model, effort, project, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
 const owner = resolveOwner(explicitOwner);
-const thread = randomUUID();
 const digest = loadDigest();
 const rulesVersion = digest.version;
 const row = { account: 'claude', owner, thread, name, model, effort, project, rulesVersion, followerCommand: 'claude',

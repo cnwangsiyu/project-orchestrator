@@ -428,7 +428,7 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
     && row.text?.startsWith(`[${row.kind}] `)) return clean(row.text, Infinity);
   const alertTag = row.event === 'truncated' || row.alertId?.startsWith('truncated:') ? 'truncated'
     : row.alertId?.startsWith('quota-refresh-failure:') ? 'quota-warning'
-    : ['queue-stalled', 'quota-warning', 'transport-retry'].includes(row.kind) ? row.kind : null;
+    : ['queue-stalled', 'queue-waiting', 'quota-warning', 'transport-retry'].includes(row.kind) ? row.kind : null;
   if (alertTag) {
     const detail = row.event === 'message' ? `worker ${clean(row.name ?? row.thread)} notes [${clean(row.kind)}]: ${clean(row.text, Infinity)}`
       : `worker ${clean(row.name ?? row.thread)} TRUNCATED ${clean(row.outFile)} ${clean(message)}`;
@@ -447,8 +447,8 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
 const readResultInstruction = row =>
   `read ${JSON.stringify(String(row.outFile ?? row.logFile ?? 'the worker log').slice(0, 500))} and act`;
 export const hookEventLine = row => row.event === 'owner-interrupted' ? ownerInterruptLine(row)
-  : row.kind === 'queue-stalled' && row.choiceCommand
-  ? `[queue-stalled] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
+  : ['queue-stalled','queue-waiting'].includes(row.kind) && row.choiceCommand
+  ? `[${row.kind}] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
   : ['message', 'question', 'answered'].includes(row.event) ? eventLine(row)
   : row.event === 'truncated' ? `${eventLine({ ...row, outFile: '' }, '')}: read the recorded output and act`
   : row.event === 'failed' ? `worker ${clean(row.name ?? row.thread ?? '-', 120).trim()} failed: ${row.reason === 'incoherent-final' ? 'incoherent-final; ' : ''}${readResultInstruction(row)} (${eventIdentity(row)})`
@@ -684,7 +684,7 @@ const createQuestionReminders = (owner, print) => {
 };
 
 export const watch = async (owner, print = (rows) => new Promise((resolve, reject) =>
-  process.stdout.write(rows.map((row) => eventLine(row)).join('\n') + '\n', (error) => error ? reject(error) : resolve())), { debounceSec = 45, queueMonitor, rulesPoll, quotaPoll } = {}) => {
+  process.stdout.write(rows.map((row) => eventLine(row)).join('\n') + '\n', (error) => error ? reject(error) : resolve())), { debounceSec = 45, queueMonitor, cutoverPoll, rulesPoll, quotaPoll } = {}) => {
   if (!Number.isFinite(debounceSec) || debounceSec < 0) throw Error('--debounce-sec takes a nonnegative finite number');
   if(shortOwner(owner)) owner=eventOwner(owner,readEvents());
   if (!validOwner(owner)) throw Error('watch needs --owner <session-id> (or ORCHESTRATOR_OWNER)');
@@ -736,6 +736,7 @@ export const watch = async (owner, print = (rows) => new Promise((resolve, rejec
       await tail.read();
       const ack = await readAckAsync(owner);
       if (Date.now() >= queuePollAt) {
+        await cutoverPoll?.();
         await queueMonitor.poll(inbox(tail.rows(), owner, ack).running, tail.rows());
         queuePollAt = Date.now() + 5000;
         await tail.read();
@@ -778,12 +779,14 @@ export const watch = async (owner, print = (rows) => new Promise((resolve, rejec
   }
 };
 
-export const lifecycle = (metadata) => {
+export const lifecycle = (metadata, { staged = false } = {}) => {
   const launcher = launcherIdentity(metadata.owner), owner = resolveOwner(metadata.owner);
   const state = { name: null, thread: null, account: 'main', model: null, exit: null, outFile: null, logFile: null, finalLine: '',
     startedAt: Date.now(), ...metadata, launcher, owner, runId: randomUUID(), pid: process.pid, pidIdentity: processIdentity(process.pid), parentPid: process.ppid };
   let ended = false, result = null, mayRun = false;
+  let visible = !staged;
   const emit = (event, extra = {}) => {
+    if (!visible) return null;
     try {
       const row = { ...state, event, ...extra };
       if (event === 'owner-interrupted') {
@@ -795,6 +798,7 @@ export const lifecycle = (metadata) => {
   emit('running');
   const tracker = {
     owner, sessionId: launcher.sessionId,
+    activate: () => { if (!visible) { visible = true; emit('running'); } },
     metadata: () => ({ ...state }),
     set: (extra) => Object.assign(state, extra),
     update: (extra) => { Object.assign(state, extra); emit('running'); },

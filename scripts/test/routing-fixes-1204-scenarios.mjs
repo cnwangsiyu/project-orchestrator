@@ -116,18 +116,20 @@ try {
     raw.accounts[0].catalog = [sol, oldSol];
     fasterOldSol(raw);
     const row = { owner: 'fixture-owner', account: 'trae', model: sol, effort: 'high', thread: 'queued', turn: 'initial' };
-    const options = ({ waited = 5, position = 5, drainPerMin = 1 } = {}) => queueOptions(row, {
-      state: 'queued', since: now - waited * min, position, drainPerMin,
+    const options = ({ waited = 5, position = 5, drainPerMin = 1, sinceProgress = 0 } = {}) => queueOptions(row, {
+      state: 'queued', since: now - waited * min, position, drainPerMin, drainMeasuredMinutes:5,drainMeasuredAt:now,lastAdvanceAt: now - sinceProgress * min,
     }, {}, now, { snapshot: createSnapshot(raw), task: spec(), root, now });
     const previous = list => list.find(o => o.account === 'trae' && o.model === oldSol && o.type === 'switch');
     assert.equal(previous(options()).bestEligible, true, 'the owner can still explicitly switch');
     assert.notEqual(previous(options()).automaticDefault, true, 'do not auto-switch for a faster finish');
     assert.notEqual(previous(options({ position: 15 })).automaticDefault, true);
-    assert.equal(previous(options({ position: 16 })).automaticDefault, true);
-    assert.equal(previous(options({ drainPerMin: 0 })).automaticDefault, true);
+    assert.equal(previous(options({ position:16 })).automaticDefault,true,'remaining wait above 15 measured over five minutes cannot serve');
+    assert.notEqual(previous(options({ drainPerMin: 0, sinceProgress: 2 })).automaticDefault, true);
+    assert.equal(previous(options({ drainPerMin: 0, sinceProgress: 5 })).automaticDefault, true);
     assert.equal(previous(options({ waited: 15 })).automaticDefault, true);
     exhaust(raw, sol);
-    assert.equal(previous(options()).automaticDefault, true);
+    assert.notEqual(previous(options()).automaticDefault,true,'exhausted quota with a measured five-minute remaining wait can still serve');
+    assert.equal(previous(options({drainPerMin:null})).automaticDefault,true,'unknown remaining wait after five minutes with exhausted quota may switch');
   });
   check('hard, light fallback and background use the Sol order only within that rung', () => {
     const raw = fixture();

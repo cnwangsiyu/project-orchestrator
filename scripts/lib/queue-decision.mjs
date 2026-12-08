@@ -6,17 +6,16 @@ import { rulesShared, rulesLog, readRecords, loadDigest } from './global-rules.m
 import { withLock, writeJson } from './shared-file.mjs';
 import { appendEvent } from './worker-events.mjs';
 import { queuePolicy } from './queue-stall-watch.mjs';
+import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRetryDelayMs } from './queue-patience.mjs';
 import { acquireRoute } from './route-data.mjs';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, enumerateCandidates, validatePlan } from './pipeline/index.mjs';
-import { estimateCandidate } from './pipeline/estimate.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { orderCandidates } from './pipeline/choose.mjs';
 import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
-import { pAvailable } from './pipeline/filters.mjs';
 import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource,
-  traeSolPreferredModel, traeStrongFallbackModel, TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
+  TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
 import { normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { candidateAudit } from './route-audit.mjs';
@@ -31,6 +30,21 @@ export { queueDecisionFile };
 const root = fileURLToPath(new URL('../..',import.meta.url)).replace(/\/$/,'');
 const read = file => { try { return JSON.parse(fs.readFileSync(file,'utf8')); } catch { return null; } };
 export const QUEUE_CHOICE_PENDING = 3;
+export const QUEUE_CHOICE_REJECTION = { stale:12, ended:13, wrongOwner:14, noEligible:15 };
+const rejectChoice = (kind, message, details={}) => Object.assign(Error(message),
+  {exitCode:QUEUE_CHOICE_REJECTION[kind],reasonCode:kind,...details});
+const retainedActions = ['keep waiting on the current turn','review candidate exclusions or obtain the required scoped approval','park only after confirming no work is running'];
+const candidateReasons = (route,c) => {
+  const row=route?.plan?.trace?.candidates.find(r=>r.candidate.id===c.id);
+  const reasons=(row?.predicates??[]).filter(p=>!p.ok).map(p=>p.reason?.code??p.ruleId);
+  if(route?.belowTier)reasons.push('TASK_QUALITY_FLOOR');
+  if(route?.needsUserOK?.length)reasons.push(...route.needsUserOK);
+  if(route?.signing)reasons.push('SIGNING_PROTECTED');
+  if(route?.deferred||route?.deferUntil)reasons.push('DISPATCH_DEFERRED');
+  if(route?.redeemFirst)reasons.push('REDEMPTION_REQUIRED');
+  if(route?.validation?.checks.some(p=>!p.ok))reasons.push('SCOPE_VALIDATION_FAILED');
+  return [...new Set(reasons.length?reasons:['NO_EXECUTABLE_DISPATCH'])];
+};
 export function queueChoiceSafety(turn, queue, {runningTools = 0, reporting = false, workStarted = false} = {}) {
   if (reporting || !turn || turn.status !== 'inProgress' || !Array.isArray(turn.items)) return 'turn is completing or ended';
   if (!queueWaiting(queue)) return 'turn is no longer queued';
@@ -43,7 +57,7 @@ export function queueOwnerNotice(row, queue) {
   return state?.since === queue?.since && !state.pendingNotice && ['waiting','choosing'].includes(state.status)
     ? state.noticeCount : null;
 }
-const command = args => args.map(shellQuote).join(' ');
+const command = args => ['env',`RULES_SHARED=${path.resolve(rulesShared())}`,...args].map(shellQuote).join(' ');
 const parseSaved = value => {
   if (typeof value !== 'string') return value;
   try { return JSON.parse(value); } catch { return null; }
@@ -95,16 +109,19 @@ export function queueRouteContext(row, launch, now = Date.now()) {
   return {...context,args,source,effort,depth};
 }
 
-export function initialQueueSwitchDue(row, queue, context) {
-  if (queue.workStarted || !Number.isFinite(queue.since)) return false;
+export { QUEUE_NO_MOVEMENT_MIN } from './queue-patience.mjs';
+
+const handoffDeadline = () => TRAE_QUEUE_SKIP_MIN;
+
+export function initialQueueSwitchDue(row, queue, context, policy = context.snapshot.personalFallback) {
+  if (queue.workStarted || !Number.isFinite(queue.since) || context.now < queue.since) return false;
   const account = context.snapshot.accounts.find(a => a.id === row.account);
   const lane = context.snapshot.lanes.find(l => l.accountId === row.account && l.modelId === row.model);
-  return context.now - queue.since >= 15 * 60000 || !!(account && lane && dayExhaustion(account, lane, context.now));
+  return queueHandoffDue(queue, context.now, !!(account && lane && dayExhaustion(account, lane, context.now)));
 }
 
-// This is an explicit capacity choice. Ordinary routing never sets this scope.
-// Forecast receipts describe the options only; the follower confirms cancellation
-// before using the selected plan, then reacquires state for that exact tuple.
+// Forecast receipts describe options only; a checked route and an accepted
+// successor turn are both required before interrupting the source.
 export function queueOptionPlan(context, row, queue, candidateId, decisionId, userOK = null, requireFloor = false) {
   const {snapshot} = context;
   const c = enumerateCandidates(context.task,snapshot).candidates.find(c=>c.id===candidateId);
@@ -154,21 +171,10 @@ export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => 
   && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
   && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
 
-export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview') {
-  const eligibleRows=[], automaticRows=[], options=[], groups=new Map(), healthyCurrent=new Set();
+export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
+  const eligibleRows=[], automaticRows=[], options=[], diagnostics=[], groups=new Map(), healthyCurrent=new Set();
   const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
-  const source = candidates.find(c => c.accountId === row.account && c.modelId === row.model && c.effort === (row.effort ?? context.effort));
-  const sourceEstimate = source && estimateCandidate(context.task,context.snapshot,source);
-  const sourceWork = sourceEstimate?.workMin;
-  const queueDelay = queue.position > 0 && queue.drainPerMin > 0 ? queue.position / queue.drainPerMin : null;
-  const switchDue = initialQueueSwitchDue(row, queue, context);
-  const sourceIsPreferredSol = row.model === traeSolPreferredModel
-    && context.snapshot.accounts.some(a => a.id === row.account && a.kind === 'trae');
-  // The general faster-lane rule must not switch an admitted 6.2 queue to 6.1
-  // on ETA alone. Keep explicit owner choices and other lane pairs unchanged.
-  const solFallbackDue = sourceIsPreferredSol && (switchDue || queueDelay > TRAE_QUEUE_SKIP_MIN
-    || queue.position > 0 && queue.drainPerMin === 0 || sourceEstimate?.stalled
-    || sourceEstimate?.balance?.admission?.queueExceeded || !source || !pAvailable(context.task, context.snapshot, source).ok);
+  const switchDue = initialQueueSwitchDue(row, queue, context, policy);
   const executable = queueOptionDispatchable;
   const efforts = ['low','medium','high','xhigh','max'];
   for (const c of [...candidates].sort((a,b)=>efforts.indexOf(a.effort)-efforts.indexOf(b.effort))) {
@@ -179,7 +185,9 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
     try {
       strict=queueOptionPlan(context,row,queue,c.id,decisionId,null,true);
       route=executable(strict) ? strict : groups.has(group) ? null : queueOptionPlan(context,row,queue,c.id,decisionId);
-    } catch { continue; }
+    } catch(e) {diagnostics.push({account:c.accountId,model:c.modelId,effort:c.effort,eligible:false,reasons:[e.message]});continue;}
+    diagnostics.push({account:c.accountId,model:c.modelId,effort:c.effort,eligible:executable(strict),
+      manualEligible:executable(route),reasons:executable(strict)?[]:candidateReasons(strict,c)});
     const r=route?.plan.trace?.candidates.find(r=>r.candidate.id===c.id);
     if (!queueOptionDispatchable(route,{allowApproval:true})) continue;
     if (!r || r.predicates.some(p=>!p.ok&&!p.gate&&!p.gates?.length)) continue;
@@ -193,17 +201,13 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       ? `${lane.mode}; high-priority ${admission?.highPriority?'yes':'no'}; load ${admission?.loadPercent??'unknown'}${admission?.loadPercent==null?'':'%'}; queue estimate ${admission?.observedStall?'observed stall':admission?.queueEstimateMin==null?'unknown':`${Math.round(admission.queueEstimateMin*10)/10} min`}; threshold ${admission?.threshold??'unknown'}; quota ${usage?`${usage.used}/${usage.limit}`:'unknown/depleted'}`
       : company(account)?`company quota ${account.fallbackUnavailable?'exhausted/restricted':'available'}`
       : `${route.pick?.approvalRef??'scoped personal approval required'}; personal quota cost; reset deadline ${budget?.deadline??'?'}h`;
-    const faster = Number.isFinite(sourceWork) && (queueDelay !== null
-      ? r.estimate.completionMin < sourceWork + queueDelay
-      : r.estimate.startDelayMin === 0 && r.estimate.workMin <= sourceWork);
     const standingPersonal = account.kind === 'chatgpt'
       && companyUnavailableQueueGrant(route.pick,context.snapshot.personalFallback,(context.now-queue.since)/60000);
-    const solFallback = sourceIsPreferredSol && account.kind === 'trae' && c.modelId === traeStrongFallbackModel;
     const automaticEligible = strict && (company(account) || standingPersonal) && route.pick?.workerArgs && !route.signing
       && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
       && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
       && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)
-      && (solFallback ? solFallbackDue : faster || switchDue);
+      && switchDue;
     if (strict) {
       const eligible = {...r,ok:true};
       eligibleRows.push(eligible);
@@ -214,11 +218,12 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       && route.plan.kind === 'launch' && !releaseUnavailable(route.plan.task, context.snapshot, c)) healthyCurrent.add(c.id);
     options.push({id:createHash('sha256').update(c.id).digest('hex').slice(0,16),type:'switch',candidateId:c.id,
       lane:c.laneId,account:c.accountId,model:c.modelId,effort:c.effort,expectedStartDelayMin:r.estimate.startDelayMin,
+      candidateTrace:{candidateId:c.id,predicates:r.predicates.map(p=>({ruleId:p.ruleId,ok:p.ok,reasonCode:p.reason?.code??null}))},
       quotaNote,company:company(account),releaseFallback:previousReleaseFallback(route.plan.task,context.snapshot,c)?.text??null,approvalRef:route.pick?.approvalRef??null,needsUserApproval:route.needsUserOK.length>0,
       preferred:!!context.snapshot.personalPriority&&route.pick?.approvalRef===context.snapshot.personalPriority.userDecisionRef,
       budgetDeadlineHours:budget?.deadline??null,
       approvalKinds:route.plan.gates.filter(g=>g.state==='needsOK').map(g=>g.kind),
-      approvalNotes:route.needsUserOK,context:c.accountId===row.account&&c.family!=='claude'&&!launch?.requestBufferExceededAt?'same thread / resume':'fresh worker with the same brief',
+      approvalNotes:route.needsUserOK,context:'fresh worker with the same brief',
       ownerMayLowerFloor:account.kind==='trae'&&c.modelId!==row.model,belowTier,bestEligible:strict});
   }
   const ranked = new Map();
@@ -248,28 +253,30 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
     quotaNote:'keep existing queue; no new quota cost',needsUserApproval:false,context:'same thread / same turn'});
   options.push({id:'park',type:'park',lane:'park',model:row.model,effort:row.effort,
     expectedStartDelayMin:null,quotaNote:'cancel confirmed queued turn; no replacement quota cost',needsUserApproval:false,context:'same thread can resume later'});
+  Object.defineProperty(options,'diagnostics',{value:context.depth>=2?[{eligible:false,reasons:['REROUTE_HOP_LIMIT']}]:diagnostics.length?diagnostics:[{eligible:false,reasons:['NO_CATALOG_ALTERNATIVE']}]});
   return options;
 }
 
-export function automaticQueueOption(row,queue,launch,context,noticeId) {
-  return queueOptions(row,queue,launch,context.now,context,noticeId).find(o=>o.automaticDefault) ?? null;
+export function automaticQueueOption(row,queue,launch,context,noticeId,policy) {
+  return queueOptions(row,queue,launch,context.now,context,noticeId,policy).find(o=>o.automaticDefault) ?? null;
 }
 
 function noticeTiming(state, queue, now, policy) {
-  // Mid-turn reminders track how long work has been paused, not whether the
-  // position is moving. The initial admission notice is still immediate.
-  const stalled = now - (queue.workStarted ? queue.since : queue.lastAdvanceAt ?? queue.since)
-    >= (policy.queueWaitMinutes ?? 5)*60000;
+  // Mid-turn reminders track paused work, not position movement.
+  const stalled = queue.workStarted ? now-queue.since >= QUEUE_NO_MOVEMENT_MIN*60000 : queueHasNotMoved(queue,now);
   if (state?.since !== queue.since) return { due: !queue.workStarted || stalled, stalled };
   if (state.choice || state.choiceExecutedAt || !['waiting','ended'].includes(state.status)) return { due: false };
+  if (state.retryAt > now) return { due: false, stalled }; // Reminders cannot shorten a failed-attempt backoff.
   const wait = state.status === 'waiting' ? state.explicitWait : null;
   const snoozed = wait && now < wait.until;
   const resetPassed = snoozed && wait.resetAt != null && now >= wait.resetAt && !wait.resetReported;
+  const deadlineAt = queue.since + handoffDeadline(policy) * 60000;
   const deadline = state.status === 'waiting' && !queue.workStarted && !wait && !state.ownerAnswered
-    && now - queue.since >= 15 * 60000 && state.lastNoticeAt < queue.since + 15 * 60000;
+    && now >= deadlineAt && state.lastNoticeAt < deadlineAt;
   const reminder = deadline || (!wait && stalled || state.status === 'ended')
     && now-state.lastNoticeAt >= (policy.queueReminderMinutes??10)*60000;
-  return { wait, snoozed, resetPassed, stalled, reminder, deadline, due: state.pendingNotice || resetPassed
+  const retry = state.retryAt != null && now >= state.retryAt;
+  return { wait, snoozed, resetPassed, stalled, reminder, deadline, retry, due: retry || state.pendingNotice || resetPassed
     || !!wait && !snoozed || reminder || state.status === 'waiting' && now >= (state.nextOptionCheckAt ?? 0) };
 }
 
@@ -282,29 +289,33 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
   if (!queueNoticeDue(row,queue,now,policy)) return null;
   if (row.effort == null) row = { ...row, effort: launchEffort(row, launch) };
   const file=queueDecisionFile(row),old=read(file),same=old?.since===queue.since;
-  const {due,wait,snoozed,resetPassed,stalled,reminder,deadline}=noticeTiming(old,queue,now,policy);
+  const {due,wait,snoozed,resetPassed,stalled,reminder,deadline,retry}=noticeTiming(old,queue,now,policy);
   if (!due) return null;
   const answered = wait ? !!snoozed : same && old.ownerAnswered;
   const renewing = same && old.status === 'ended';
   const noticeId=same&&!renewing?old.noticeId:randomUUID();
-  let options, autoOption=null, optionError=null;
+  let options, autoOption=null, optionError=null, switchDue=false;
   try {
     context??=queueRouteContext(row,launch,now);
-    options=queueOptions(row,queue,launch,now,context,noticeId);
+    // Callers may supply a snapshot from an earlier poll. Use the live notice clock.
+    context={...context,now};
+    switchDue=initialQueueSwitchDue(row,queue,context,policy);
+    if (!same && !switchDue && now-queue.since<QUEUE_NO_MOVEMENT_MIN*60000) return null;
+    options=queueOptions(row,queue,launch,now,context,noticeId,policy);
     const count=same ? old.noticeCount+(old.pendingNotice&&!renewing?0:1) : 1;
-    if (!queue.workStarted && !answered && policy.queueAutoChoiceAfterNotices>0
-        && (count>=policy.queueAutoChoiceAfterNotices || initialQueueSwitchDue(row,queue,context)))
+    if (!answered && policy.queueAutoChoiceAfterNotices>0
+        && (count>=policy.queueAutoChoiceAfterNotices || switchDue))
       autoOption=options.find(o=>o.automaticDefault) ?? null;
   }
-  catch(e) { optionError=e.message; options=[{id:'wait',type:'wait',lane:`${row.account}:${row.model}`,model:row.model,effort:row.effort,
+  catch(e) { if (!same && now-queue.since<QUEUE_NO_MOVEMENT_MIN*60000) return null; optionError=e.message; options=[{id:'wait',type:'wait',lane:`${row.account}:${row.model}`,model:row.model,effort:row.effort,
     expectedStartDelayMin:null,quotaNote:'saved route unavailable; recover before switching',needsUserApproval:false,context:'same thread / same turn'},
     {id:'park',type:'park',lane:'park',model:row.model,effort:row.effort,expectedStartDelayMin:null,
       quotaNote:'cancel confirmed queued turn; no replacement quota cost',needsUserApproval:false,context:'same thread can resume later'}]; }
   for (const o of options) {
     o.interruptionNote = o.type === 'wait' ? 'keep the same in-flight turn; steer messages are delivered only when it runs'
       : queue.workStarted ? 'interrupt the in-flight turn only with no tool call running; uncommitted file changes remain in the worktree for the next worker'
-      : 'confirm queued no-work cancellation before switching or parking';
-    o.command=command([process.execPath,`${root}/scripts/codex-worker.mjs`,'--account',row.account,'queue-choice',
+      : o.type === 'switch' ? 'confirm replacement dispatch before interrupting the queued source' : 'confirm queued no-work cancellation before parking';
+    if(options.some(o=>o.type==='switch'&&!o.needsUserApproval))o.command=command([process.execPath,`${root}/scripts/codex-worker.mjs`,'--account',row.account,'queue-choice',
       '--thread',row.thread,'--turn',row.turn,'--owner',row.owner,'--notice',noticeId,'--option',o.id]);
     if(o.needsUserApproval&&o.type==='switch')o.approvalCommand=command([process.execPath,`${root}/scripts/approval.mjs`,'add',
       '--account',o.account,'--ref','<actual user decision reference>','--until','<approval expiry ISO>',
@@ -324,8 +335,9 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const optionsChanged = same && (old.options?.[0]?.id !== options[0].id
       || !!old.optionIds && JSON.stringify(optionIds) !== JSON.stringify(old.optionIds));
     const laneChanged = same && old.laneUnavailable !== undefined && laneUnavailable !== old.laneUnavailable;
-    const material = !same || renewing || !!old.pendingNotice || resetPassed || !!wait && !snoozed
-      || optionsChanged || laneChanged || deadline || reminder && stalled && !old.stallAnnounced;
+    const automaticChanged = !!autoOption && old?.autoOption?.id !== autoOption.id;
+    const material = !same || renewing || !!old.pendingNotice || retry || resetPassed || !!wait && !snoozed
+      || automaticChanged || optionsChanged || laneChanged || deadline || reminder && stalled && !old.stallAnnounced;
     const nextOptionCheckAt = now + Math.min(1, policy.queueReminderMinutes ?? 10) * 60000;
     if (!material && (snoozed || !reminder)) {
       writeJson(file,{...current,nextOptionCheckAt,...(!stalled ? {stallAnnounced:false} : {})});
@@ -339,12 +351,12 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const confirmation = confirmBeforeAction ? ' Confirm live turn status before interrupting.' : '';
     const count=same?(old.pendingNotice&&!renewing?old.noticeCount:(old.noticeCount??1)+1):1;
     const text=`queue-stalled: ${count===2?'SECOND NOTICE; ':count>2?`NOTICE ${count}; `:''}task=${row.name??row.task} thread=${row.thread} turn=${row.turn} owner=${row.owner} lane=${row.account}:${row.model} model=${row.model} effort=${row.effort}; queued ${((now-queue.since)/60000).toFixed(1)} min position=${queue.position??'?'} drain=${queue.drainPerMin??'?'} /min. You can choose how to proceed.${count>1?reminderText:''}${confirmation}${context?.source?.derived?' Switch options derived from saved launch metadata (category, project and actual effort).':''}${optionError?` Options incomplete: ${optionError}.`:''}\n`
-      +options.map(o=>`${o.id}: ${o.lane} ${o.model}/${o.effort}; start=${o.expectedStartDelayMin??'?'} min; ${o.quotaNote}; ${o.belowTier?'below tier; explicit choice only; ':''}${o.releaseFallback?`${o.releaseFallback}; `:''}${o.context}; ${o.interruptionNote}; user approval=${o.needsUserApproval?'required':'no'}; ${o.command}${o.approvalCommand?`; after user approval: ${o.approvalCommand}; append --user-ok <returned approval id> to the choice command`:''}`).join('\n');
+      +options.map(o=>`${o.id}: ${o.lane} ${o.model}/${o.effort}; start=${o.expectedStartDelayMin??'?'} min; ${o.quotaNote}; ${o.belowTier?'below tier; explicit choice only; ':''}${o.releaseFallback?`${o.releaseFallback}; `:''}${o.context}; ${o.interruptionNote}; user approval=${o.needsUserApproval?'required':'no'}; ${o.command??''}${o.approvalCommand?`; after user approval: ${o.approvalCommand}; append --user-ok <returned approval id> to the choice command`:''}`).join('\n');
     const optionKinds = same && !renewing ? {...old.optionKinds} : {};
     for (const option of [...(same && !renewing ? old.options : []), ...options])
       optionKinds[option.id] = option.type === 'switch' ? (option.company ? 'company' : 'personal') : option.type;
     const prepared={autoOption,ownerAnswered:!!answered,resetAt,nextOptionCheckAt,optionIds,laneUnavailable,
-      choiceResults:old?.choiceResults, stallAnnounced:!!stalled,
+      optionDiagnostics:options.diagnostics??[],choiceResults:old?.choiceResults, autoFailures:same ? old.autoFailures : 0, stallAnnounced:!!stalled,
       explicitWait:snoozed ? {...wait,optionIds:[...new Set([...wait.optionIds,...optionIds])],resetReported:wait.resetReported || resetPassed} : null,optionKinds,row,since:queue.since,queue,launch,options,noticeId,noticeCount:count,lastNoticeAt:now,status:'waiting',pendingNotice:true};
     // Commands are usable when the event becomes visible. A crash before emit
     // leaves a pending notice to retry, rather than an acknowledged silent wait.
@@ -352,11 +364,12 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const phase=queue.workStarted?'mid-turn':'initial-queue';
     const workedMinutesBefore=Number.isFinite(queue.workedMinutesBefore)?queue.workedMinutesBefore:null;
     const queuedMinutes=Math.max(0,(now-queue.since)/60000);
-    const choiceCommand=command([process.execPath,`${root}/scripts/codex-worker.mjs`,'queue-choice','--notice',noticeId,'--best','--owner',row.owner]);
+    const choiceCommand=options.some(o=>o.type==='switch'&&o.bestEligible&&!o.needsUserApproval)?command([process.execPath,`${root}/scripts/codex-worker.mjs`,'queue-choice','--notice',noticeId,'--best','--owner',row.owner]):null;
     const work = queue.workStarted ? ` Mid-turn after ${workedMinutesBefore==null?'unknown':workedMinutesBefore.toFixed(1)} min of work.` : '';
-    const summary=`queue-stalled notice ${count} for ${String(row.name??row.task).slice(0,80)} at ${row.account}/${row.model}; ${queuedMinutes.toFixed(1)} min queued.${work}${count>1?reminderText:''}${confirmation}`;
-    const event=emit({...row,event:'message',kind:'queue-stalled',severity:'risk',wake:material || !!queue.workStarted && reminder,verifyQueueNotice:!!validate,
-      choiceCommand,summary,text:`${choiceCommand}\nphase=${phase}; worked before queue=${workedMinutesBefore??'?'} min; ${text}`,options,noticeId,noticeCount:count,
+    const label=queueHasNotMoved(queue,now)?'queue-stalled':'queue-waiting';
+    const summary=`${label} notice ${count} for ${String(row.name??row.task).slice(0,80)} at ${row.account}/${row.model}; ${queuedMinutes.toFixed(1)} min queued.${work}${count>1?reminderText:''}${confirmation}`;
+    const event=emit({...row,event:'message',kind:label,severity:'risk',wake:material && !(retry && (old.autoFailures??0)>0) || !!queue.workStarted && reminder,verifyQueueNotice:!!validate,
+      choiceCommand,summary,text:`${choiceCommand?choiceCommand+'\n':'no eligible alternative at the current floor; the turn stays queued. Keep waiting, review candidate exclusions/approvals, or explicitly park after checking no work.\n'}phase=${phase}; worked before queue=${workedMinutesBefore??'?'} min; ${text}`,optionDiagnostics:prepared.optionDiagnostics,options,noticeId,noticeCount:count,
       phase,workedMinutesBefore,queuedMinutes,
       queueEpisode:JSON.stringify([row.account,row.thread,row.turn]),queueSince:queue.since,queuePosition:queue.position??null,
       drainPerMin:queue.drainPerMin??null});
@@ -368,27 +381,58 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
 export function noticeRow(noticeId, owner) {
   if (!owner) throw Error('queue-choice needs the owner session in ORCHESTRATOR_OWNER or --owner');
   if (typeof noticeId !== 'string' || !noticeId) throw Error('queue-choice needs a notice id');
-  const dir = path.join(rulesShared(), 'queue-decisions');
-  for (const name of fs.readdirSync(dir)) {
+  const dir=path.join(rulesShared(),'queue-decisions');
+  let names;try{names=fs.readdirSync(dir);}catch(e){if(e.code!=='ENOENT')throw e;names=[];}
+  for (const name of names) {
     if (!name.endsWith('.json')) continue;
-    const state = read(path.join(dir, name));
-    if (state?.noticeId === noticeId && state.row?.owner === owner) return state.row;
+    const state=read(path.join(dir,name));
+    if(state?.noticeId!==noticeId)continue;
+    if(state.row?.owner!==owner)throw rejectChoice('wrongOwner','wrong owner: notice is owned by another orchestrator');
+    return state.row;
   }
-  throw Error('notice is stale, ended, or owned by another orchestrator');
+  throw rejectChoice('stale',`stale notice: ${noticeId} is not recorded in ${dir}; use the command from the current notice`);
+}
+
+const matchesChoice = (choice, requested) => requested===choice.option?.id || requested===choice.requestedOptionId
+  || requested==='best' && choice.decidedBy==='auto';
+const alreadyApplied = (choice, requested, status) => matchesChoice(choice,requested)
+  ? {exitCode:0,applied:true,pending:false,option:choice.option,status,reason:'this notice already applied the requested choice'}
+  : {exitCode:2,applied:false,pending:false,option:choice.option,status,
+    reason:`different choice already applied: ${choice.option?.lane??choice.option?.id}`};
+
+function existingQueueChoice(state, row, noticeId, requested) {
+  if (state?.noticeId!==noticeId || state.row.owner!==row.owner) return null;
+  if (['selected','parked'].includes(state.status) && state.decision) return alreadyApplied(state.decision,requested,state.status);
+  if (state.choice) return {
+    exitCode:QUEUE_CHOICE_PENDING,applied:false,pending:true,option:state.choice.option,choiceId:state.choice.id,
+    reason:`${state.choice.decidedBy==='auto'?'automatic':'owner'} choice is already recorded; following its result` };
+  return null;
 }
 
 export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.now()) {
   const policy = queuePolicy(now);
   if(!policy?.enabled)throw Error('queue notice policy is disabled; reconcile with legacy controls');
-  const file=queueDecisionFile(row),state=read(file);
-  if(!state||state.noticeId!==noticeId||state.row.owner!==row.owner||state.status!=='waiting') throw Error('notice is stale, ended, or owned by another orchestrator');
+  const file=queueDecisionFile(row);let state=read(file);
+  if(!state||state.noticeId!==noticeId)throw rejectChoice('stale','stale notice: it was removed or superseded by a newer queue episode');
+  if(state.row?.owner!==row.owner)throw rejectChoice('wrongOwner','wrong owner: notice is owned by another orchestrator');
+  if(state.status==='ended') {
+    const queue=readQueue(queueHome(row),row.thread);
+    // A follower can stop observing while this exact no-work turn remains queued.
+    // Reattachment still checks the hub before applying any interruption.
+    if(queueWaiting(queue)&&sameQueueEpisode(queue,row,state.since)&&!queue.workStarted) {
+      state=withLock(file,()=>{const latest=read(file);if(latest?.noticeId!==noticeId||latest.status!=='ended')return latest;
+        const next={...latest,status:'waiting'};writeJson(file,next);return next;});
+    } else throw rejectChoice('ended','ended notice: the source is no longer queued in this episode');
+  }
+  const existing=existingQueueChoice(state,row,noticeId,optionId);if(existing)return existing;
+  if(state.status!=='waiting')throw rejectChoice('ended',`notice is ${state.status}; no new choice was applied`);
   let option=state.options.find(o=>o.id===optionId);
   const kind=state.optionKinds?.[optionId];
   if(!option && optionId!=='best' && !kind) throw Error('unknown queue option');
   const home=queueHome(row), current=readQueue(home,row.thread);
   const compatible = queue => sameQueueEpisode(queue,row,state.since)
     && (queueWaiting(queue) || queue.state === 'tool-active' && !queue.reporting && !queue.completing);
-  if(!compatible(current)) throw Error('source turn is no longer in this queue episode');
+  if(!compatible(current)) throw rejectChoice('stale','stale notice: source turn is no longer in this queue episode');
   let context;
   const best = optionId === 'best';
   if (best || option?.type === 'switch' || !option) {
@@ -396,18 +440,20 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
     if (context.depth >= 2) return {exitCode:10,applied:false,pending:false,reason:'at most two reroute hops; original queue retained'};
     const options=queueOptions(state.row,current,state.launch,now,context,noticeId);
     const companyKind=option?.company ?? (kind === 'company');
+    if(best&&!options.some(o=>o.type==='switch'&&o.bestEligible&&!o.needsUserApproval))return {exitCode:15,applied:false,pending:false,reasonCode:'noEligible',reason:'no eligible alternative; the turn stays queued',optionDiagnostics:options.diagnostics,availableActions:retainedActions};
     option=best ? options[0] : options.find(o=>o.id===optionId)
       ?? options.find(o=>o.bestEligible && o.company===companyKind);
-    if (!option) throw Error('no current replacement of the requested kind; queue retained');
+    if(!option)throw rejectChoice('noEligible','no current replacement of the requested kind; queue retained',{optionDiagnostics:options.diagnostics,availableActions:retainedActions});
   }
   let route=null;
   if(option.type==='switch') {
     route=queueOptionPlan(context,state.row,state.queue,option.candidateId,noticeId,option.id===optionId?userOK:null,best || option.bestEligible);
-    if(route.blocked||route.needsUserOK.length||!route.pick?.command) return {exitCode:8,applied:false,pending:false,reason:'selected option requires approval or is unavailable; queue retained',route,option};
+    if(route.blocked||route.needsUserOK.length||!route.pick?.command) return {exitCode:8,applied:false,pending:false,reason:'selected option requires approval or is unavailable; queue retained',route,option,optionDiagnostics:[{account:option.account,model:option.model,effort:option.effort,eligible:false,reasons:candidateReasons(route,{id:option.candidateId})}]};
   }
   return withLock(file,()=>{
     const latest=read(file);
-    if(latest?.noticeId!==noticeId||latest.status!=='waiting'||latest.choice) throw Error('this notice already has a choice');
+    const existing=existingQueueChoice(latest,row,noticeId,optionId);if(existing)return existing;
+    if(latest?.noticeId!==noticeId||latest.status!=='waiting') throw Error('notice is no longer waiting; no new choice applied');
     const fresh=readQueue(home,row.thread);
     if(!compatible(fresh)) throw Error('source turn is no longer in this queue episode');
     const explicitWait = option.type === 'wait' ? { at:now, until:now + policy.queueWaitSnoozeMinutes * 60000,
@@ -419,7 +465,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
     return explicitWait ? {exitCode:0,option,applied:true,pending:false,
       ...(best ? {reason:'no runnable replacement meets the task quality floor; keeping the existing queue'} : {})} : {
       exitCode:QUEUE_CHOICE_PENDING,option,choiceId,applied:false,pending:true,busy,
-      reason:busy?'recorded; waiting for tool activity to end and a model queue observation':'recorded; waiting for follower confirmation' };
+      reason:busy?'recorded; waiting for tool activity to end and a model queue observation':'pending; will apply when the replacement is accepted and the source is rechecked' };
 
   });
 }
@@ -432,12 +478,12 @@ export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
     if (state.queue?.workStarted && (!state.choice || state.choice.decidedBy === 'auto')) return null;
     if(!state.choice) {
       const threshold=policy?.queueAutoChoiceAfterNotices;
-      if(!policy?.enabled || !(threshold>0) || state.pendingNotice || state.ownerAnswered
+      if(!policy?.enabled || !(threshold>0) || state.pendingNotice || state.ownerAnswered || state.retryAt != null
         || state.since!==since || state.lastAutoNotice===state.noticeCount) return null;
       const option=state.autoOption;
       if(!option) return null;
       state.lastAutoNotice=state.noticeCount;
-      state.choice={option,optionId:option.id,decidedBy:'auto',owner:row.owner,at:now};
+      state.choice={id:randomUUID(),option,optionId:option.id,decidedBy:'auto',owner:row.owner,at:now};
     }
     writeJson(file,{...state,row:{...state.row,...row},status:'choosing',choicePid:process.pid});return state;
   });
@@ -452,9 +498,10 @@ export function deferQueueChoice(row, choice) {
   });
 }
 
-export function queueChoiceResult(row, choiceId) {
-  const state=readQueueDecision(row);
-  return state?.choiceResults?.[choiceId] ?? (state?.choice?.id===choiceId && state.choice.deferred ? {
+export function queueChoiceResult(row, choiceId, requested) {
+  const state=readQueueDecision(row), result=state?.choiceResults?.[choiceId];
+  if (result?.applied && requested && state.decision?.id===choiceId) return alreadyApplied(state.decision,requested,state.status);
+  return result ?? (state?.choice?.id===choiceId && state.choice.deferred ? {
     exitCode:QUEUE_CHOICE_PENDING,applied:false,pending:true,
     reason:'recorded; waiting for tool activity to end and a model queue observation' } : null);
 }
@@ -467,11 +514,14 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure) {
     const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status} : {
       exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied' };
     const choiceResults=choice?.id ? Object.fromEntries(Object.entries({...s.choiceResults,[choice.id]:result}).slice(-8)) : s.choiceResults;
-    writeJson(file,{...s,status,lastNoticeAt:now,choice:null,choicePid:null,choiceResults,
+    const autoFailures=(s.autoFailures??0)+(status==='waiting' && failure && choice?.decidedBy==='auto'?1:0);
+    const retryAt = status==='waiting' && failure ? now + queueRetryDelayMs(autoFailures) : null;
+    writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceResults,
       ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id}:choice}:{})});
     return !applied && choice && (choice.id || failure) ? {choice,result,row:s.row} : null;
   });
-  if(failed) appendEvent({...failed.row,event:'message',kind:'queue-choice-failed',severity:'risk',wake:true,
+  if(failed) appendEvent({...failed.row,event:'message',kind:'queue-choice-failed',severity:'risk',
+    wake:failed.choice.decidedBy!=='auto'||(readQueueDecision(row)?.autoFailures??0)<=1,
     text:`Queue choice not applied: ${failed.result.reason}; task=${failed.row.name} thread=${row.thread}.`,
     noticeId:readQueueDecision(row)?.noticeId,choiceId:failed.choice.id});
 }

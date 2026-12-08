@@ -92,8 +92,11 @@ company cannot serve; it must pass the same launch gates as initial routing.
 The standing personal Codex policy defaults to `references/personal-fallback.json`;
 `_shared/personal-fallback.json` overrides it (`PERSONAL_FALLBACK_FILE` selects an
 alternate or fixture). `enabled: false` revokes the policy. The stored
-`queueWaitMinutes` is the notice interval and historical fallback threshold;
-current admission and handoff deadlines are specified below.
+`queueWaitMinutes` normalizes to the fixed enabled queue handoff deadline of 15 minutes.
+`personalQueueWaitMinutes` preserves the historical five-minute threshold for
+the older personal fallback grants and forecasts. Older overrides that only
+set `queueWaitMinutes` keep that number for the historical grants, not as a
+way to shorten or extend the live company handoff deadline.
 
 User rule 2026-12-03 “个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧”:
 when qualified company lanes cannot serve, eligible personal ChatGPT lanes use
@@ -230,17 +233,29 @@ fresh high-priority units plus healthy, non-stalled queue evidence can qualify i
 without a load reading. Recent queue and worker-health records keep model
 attribution; Sol progress does not clear an Astra stall.
 
-Queue timing has three distinct scopes. The enabled fallback policy issues a
-notice after **5 minutes** (or immediately when a faster eligible company lane
-is discovered). User, 2026-12-04: “把十分钟的排队等待时间改成 15 分钟吧”.
-**15 minutes** is the admission boundary on every company provider and the
-confirmed no-work handoff deadline, including the second hop. A queue exactly at the
-boundary is admitted; above it the company lane cannot serve. At the deadline,
-confirm no work and no active tools, cancel and read back termination, return
-owned resources, exclude the source lane, then rerun the qualified order.
+User, 2026-12-04: “把十分钟的排队等待时间改成 15 分钟吧”. For TRAE Sol,
+“只有排队超过 15 分钟、额度用完才优先 6.1 sol”. The **15-minute** admission
+boundary applies to all company providers; a supported forecast strictly above
+15 minutes can disqualify a lane before launch. An unknown forecast does not.
+A live initial company turn moves only after **15 minutes without work** (also
+on the second hop), or earlier when remaining wait strictly exceeds 15 minutes from non-zero drain
+measured over at least five minutes, or after five minutes without movement.
+Exhausted priority quota permits an earlier switch when that measured wait is
+too long, the queue is stalled, or remaining wait is unknown after five minutes.
+A depleted lane with a measured remaining wait within 15 minutes still serves. A five-minute notice
+for a moving queue is advisory. Notice count and a faster-lane comparison do not themselves
+authorize interrupting a live source.
+
+Exclude only the source lane and rank eligible replacements in the normal
+order for the task. Verify the replacement and obtain a dispatch receipt before
+interrupting the source, rechecking live work and tools immediately before
+interruption. A rejected dispatch retains the source and re-arms the notice.
+Same-account switches need a fresh thread because the source is still in flight.
 Automatic selection may use personal only when it is genuinely next under the
 standing company-cannot-serve grant. Explicit waits, active/mid-turn work,
-signing, review gates and the two-hop limit remain protected. Legacy fallback
+signing, review gates and the two-hop limit remain protected. A mid-turn switch
+needs a separate successor worktree; otherwise the paused original is retained
+and the choice returns exit 8. An explicit park may stop a safely paused turn. Legacy fallback
 policy disabled or optimistic unknown-capacity routes use a bounded patience
 calculation with a **30-minute maximum**; it never extends the enabled initial
 no-work deadline or terminates a working turn.

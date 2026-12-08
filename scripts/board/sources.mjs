@@ -526,7 +526,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         if (!row.project || !(row.task || row.name)) return;
         if (row.event === 'message' && typeof row.text === 'string') {
           const id = taskKey({ ...row, task: row.task || row.name });
-          if (row.kind === 'queue-stalled') {
+          if (['queue-stalled','queue-waiting'].includes(row.kind)) {
             const episode = episodeRef(row, row.queueSince);
             if (!episodes.has(episode) || !row.id) return;
             const before = notices.get(episode);

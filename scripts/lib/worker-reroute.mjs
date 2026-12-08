@@ -1,5 +1,7 @@
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
+import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn } from './queue-cutover.mjs';
+import { processIdentity } from './process-identity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -76,9 +78,9 @@ export const heldTaskResources = (args, name) => {
     || (project && r.project === project && r.task && [r.task, `${project}-${r.task}`].includes(name)));
   return hold ? `resource ${hold.id} is still held; exit the owning wrapper so it returns the hold before redispatch` : null;
 };
-const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMessage } = {}) => new Promise((resolve, reject) => {
+const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMessage,env } = {}) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, [...process.execArgv, script, ...args],
-    { cwd,stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit', ...(onMessage ? ['ipc'] : [])] });
+    { cwd,env,stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit', ...(onMessage ? ['ipc'] : [])] });
   let stdout = '', signal = null;
   child.stdout?.on('data', (chunk) => { stdout += chunk; if (stdout.length > 4 * 2 ** 20) child.kill('SIGTERM'); });
   const forward = (s) => { signal = s; child.kill(s); };
@@ -87,17 +89,73 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
   process.once('SIGHUP', onHup);
   const timer = timeout ? setTimeout(() => forward('SIGTERM'), timeout) : null;
   const cleanup = () => { clearTimeout(timer); process.removeListener('SIGINT', onInt); process.removeListener('SIGTERM', onTerm); process.removeListener('SIGHUP', onHup); };
-  if (onSpawn) child.once('spawn', onSpawn);
+  if (onSpawn) child.once('spawn', () => onSpawn(child));
   if (onMessage) child.on('message', onMessage);
   child.on('error', (e) => { cleanup(); reject(e); });
   child.on('close', (code, s) => { cleanup(); resolve({ code: code ?? ((s ?? signal) === 'SIGINT' ? 130 : (s ?? signal) === 'SIGHUP' ? 129 : 143), stdout }); });
 });
+
+// A spawned wrapper is not launch evidence. The successor must acknowledge
+// the hub's turn/start before we ask the original follower to interrupt.
+async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity) {
+  let child, timer, exited, rejected, receipt, dispatchRejected=false;
+  let acknowledge;
+  const accepted = new Promise(resolve => { acknowledge = resolve; });
+  const running = runNode(script, args, {
+    env: { ...process.env, WORKER_QUEUE_SUCCESSOR: JSON.stringify(cutoverIdentity) }, onSpawn: value => { child = value; },
+    onMessage: message => {
+      if (message?.kind === 'reroute-successor' && message.thread && message.turn) acknowledge(message);
+      if (message?.kind === 'reroute-successor-rejected') dispatchRejected=true;
+      if (message?.kind === 'reroute-successor-failed') rejected=Error('replacement failed before source interruption');
+    },
+  }).then(result => { exited = result; return result; });
+  try {
+    receipt = await Promise.race([
+      accepted,
+      running.then(result => { throw Error(`replacement exited ${result.code} before hub acceptance`); }),
+      new Promise((_,reject) => {
+        const setupSec = Number(process.env.CODEX_WORKER_SETUP_MAX_SEC ?? 300);
+        timer=setTimeout(() => reject(Error('replacement hub acceptance timed out')), (Math.max(300,setupSec||0)+15)*1000);
+      }),
+    ]);
+    clearTimeout(timer);
+    const assertCurrent=()=>{
+      if(rejected)throw rejected;
+      if(exited&&exited.code!==0)throw Error(`replacement exited ${exited.code} before source interruption`);
+    };
+    const verify=async()=>{
+      assertCurrent();
+      const turn=await readQueueCutoverTurn({account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker});
+      if(!turn||!['inProgress','completed'].includes(turn.status))throw Error('replacement turn failed or is unconfirmed before source interruption');
+      assertCurrent();
+    };
+    verify.assertCurrent=assertCurrent;
+    await beforeCutover(receipt,verify);
+    if (child?.connected) child.send({kind:'queue-source-committed'},()=>{});
+    return await running;
+  } catch (error) {
+    // A live follower handles SIGTERM by interrupting its own turn. Never
+    // touch any worker other than the child we started for this attempt.
+    if (child && !exited) child.kill('SIGTERM');
+    await running.catch(() => {});
+    if (receipt) {
+      const record={...(readQueueCutover(cutoverIdentity.owner,cutoverIdentity.id)??cutoverIdentity),owner:cutoverIdentity.owner,source:cutoverIdentity.source,
+        successor:{account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker}};
+      const turn=await readQueueCutoverTurn(record.successor).catch(()=>null);
+      error.rollbackConfirmed=['interrupted','cancelled','failed','completed'].includes(turn?.status);
+      error.rollbackUnconfirmed=!error.rollbackConfirmed;
+      if(error.rollbackUnconfirmed)alertQueueCutover(record,'Codex successor rollback could not be verified');
+    } else error.rollbackConfirmed=dispatchRejected;
+    throw error;
+  } finally { clearTimeout(timer); }
+}
 
 // Queue hops require cancellation evidence. Terminal handoffs can carry completed work forward.
 export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, prompt, opts, policy = false, claim,
   onHandoff = () => {} }) => {
   const selection=opts.queueSelection;
   const fresh = !selection?.resume;
+  const cutover=selection?.commitSource ?? opts.queueCommitSource;
   const sizeHandoff = reason === 'thread-too-large';
   const companyDenial = reason === 'ttadk-quota-exhausted';
   const cursorDenial = reason === 'cursor-quota-exhausted';
@@ -141,20 +199,23 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const providerFailure = modelDenial ? 'a provider model permission denial' : 'the provider usage limit';
   const terminalDenial = usageLimit && reason !== 'cursor-quota-before-work' || modelDenial;
   const { maskSuccessorMessage, successorPreamble } = await import('./worker-handoff.mjs');
-  const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
+  const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${cutover ? 'was queued when the handoff began' : missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
   const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     reason, from, ...(strongHandoff ? { decision: traeStrongDecision } : {}), cancellationEvidenceId:`${evidenceKind}:${randomUUID()}`, depth: depth + 1, routeArgs,
-    alternative, status: 'routing', recovery: {
+    alternative, status: 'routing', ...(selection?{selectedOption:selection.option,selection:{noticeId:selection.noticeId,option:selection.option,decidedBy:selection.decidedBy,owner:selection.owner},candidateTrace:selection.option?.candidateTrace??null}:{}), recovery: {
       instructions: sizeHandoff ? 'Re-run the recorded route and launch a fresh thread with continuationPrompt. Verify work from the prior thread before redoing side effects.'
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
       continuationPrompt: message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
+  const previewId = cutover ? state.cancellationEvidenceId : null;
+  if (cutover) {state.cancellationEvidenceId=null;state.pendingCancellationId=previewId;}
+  if (cutover) state.recovery.instructions = 'Source is retained until successor dispatch is acknowledged. Check both turn states before any manual recovery.';
   if (selection?.midTurn) {
-    state.cancellationEvidenceId = `interrupted-mid-turn:${selection.noticeId}`;
+    state.pendingCancellationId = `interrupted-mid-turn:${selection.noticeId}`;
     state.usefulWork = true;
     state.recovery.instructions = 'The owner interrupted a mid-turn queue after confirming no tool call was running. Uncommitted changes remain in the worktree. Revalidate the selected tuple and inspect git status/diff before continuing from the recorded continuationPrompt.';
   }
@@ -174,12 +235,14 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   let route;
   try {
     persist();
-    const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000 });
+    const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000, ...(previewId?{env:{...process.env,ORCH_QUEUE_PREFLIGHT:previewId}}:{}) });
     if (routed && routed.code !== 0) throw Object.assign(Error(`route exited ${routed.code}`), { exitCode: routed.code });
     route = selection ? selection.selectRoute() : JSON.parse(routed.stdout);
     if (!route || typeof route !== 'object' || Array.isArray(route) || typeof route.category !== 'string'
       || !Object.hasOwn(route, 'pick') || !Array.isArray(route.needsUserOK)) throw Error('route returned an invalid result');
     state.route = route; state.status = 'routed';
+    state.selectedOption=selection?.option ?? route.pick;
+    state.candidateTrace=route.candidateAudit ?? route.plan?.trace?.candidates ?? state.candidateTrace;
     if(selection) {
       state.selection={noticeId:selection.noticeId,option:selection.option,decidedBy:selection.decidedBy,owner:selection.owner};
       fs.mkdirSync(path.dirname(rulesLog()),{recursive:true});
@@ -216,7 +279,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const eligiblePersonal = missingModel && !policy && personalAccounts.includes(pick.account)
     && route.plan?.kind === 'launch' && route.plan.primary?.candidate.accountId === pick.account && !pick.company;
   const standingPersonal = (p) => p === pick && reason === 'queue-too-slow' && !policy && fallback?.enabled
-    && from.waitedMin >= fallback.queueWaitMinutes && p.personalFallback?.quotaApproved
+    && from.waitedMin >= fallback.personalQueueWaitMinutes && p.personalFallback?.quotaApproved
     && p.approvalRef === p.personalFallback.approvalRef
     && (p.approvalRef === fallback.userDecisionRef || p.approvalRef?.startsWith('standing:personal-priority-')
       || companyUnavailableQueueGrant(p,fallback,from.waitedMin));
@@ -234,6 +297,15 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
+  if(selection?.midTurn) {
+    const sourceWorkspace=path.resolve(opts.cwd??predecessor?.cwd??route.plan.task.cwd);
+    const successorWorkspace=path.resolve(routeFlag(pick.workerArgs??[],'cwd')??route.plan.task.cwd??sourceWorkspace);
+    if(fs.realpathSync(sourceWorkspace)===fs.realpathSync(successorWorkspace)) {
+      state.status='needs-user';state.exitCode=REROUTE_EXIT.needsUser;
+      state.error={stage:'dispatch',message:'mid-turn source can resume in this workspace; a separate successor worktree is required; original queue retained'};
+      persist();console.log(`reroute-needs-user: ${state.error.message}`);return REROUTE_EXIT.needsUser;
+    }
+  }
   const renderPreamble = sameProvider => fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
     taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary, sameProvider,
     launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
@@ -241,19 +313,14 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   // Reviewers get only handoff metadata. Capture it before the replacement can overwrite the predecessor's output.
   const reviewPreamble = route.secondOpinion ? renderPreamble(false) : null;
   const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
-  if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} confirmed no-work cancellation after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
-  else if (!pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
+  if (!strongNext && !pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
-    :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.queueWaitMinutes} min → personal ${pick.account} by routing`);
+    :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.personalQueueWaitMinutes} min → personal ${pick.account} by routing`);
   const record = { t: Date.now(), kind: 'reroute', automatic: !selection || selection.decidedBy==='auto',decidedBy:selection?.decidedBy,ownerDecision:selection?.noticeId??null, project: routeFlag(args, 'project'), name: opts.name,
     from, to, reason, ...(strongNext ? { decision: traeStrongDecision } : {}), category: route.category, depth: depth + 1,
     waitMinutes:from.waitedMin ?? null, firstWorkAt:from.firstWorkAt ?? null, cancellationResult:from.cancellationResult ?? null,
     toStartEstimateMin: route.eta?.find((r) => r.model === pick.model && r.account === pick.account)?.startDelayMin ?? null };
-  fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
-  fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n');
-  if (!sizeHandoff) onHandoff();
   const summary = missingModel ? MODEL_NOT_FOUND : `queued ${from.position ?? '?'}, waited ${Number(from.waitedMin ?? 0).toFixed(1)} min`;
-  console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
   const onMessage = fresh ? message => {
     if (message?.kind !== 'reroute-successor' || !validWorkerIdentifier(message.thread) || state.successorThread) return;
     const successorAccount = pick.vendor === 'claude' ? 'claude' : to.account;
@@ -269,8 +336,62 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     } catch { console.error('reroute-board-link: could not link successor; use board.mjs link to reconcile'); }
   } : undefined;
   const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
+  const handoff = async () => {
+    fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
+    try { fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n'); }
+    finally { if (!sizeHandoff) await onHandoff(); }
+    if (strongNext) console.log(`why: ${traeStrongDecision}: ${sourceKind.toUpperCase()} ${from.cancellationResult ?? 'interruption status unavailable'} after ${(from.waitedMin ?? 0).toFixed(1)} min → next lane ${pick.account}/${pick.model}`);
+    console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
+  };
+  const transaction = cutover ? {id:randomUUID(),owner:selection?.owner??opts.owner, name:opts.name,project:routeFlag(args,'project'),
+    pid:process.pid,controller:processIdentity(process.pid),noticeId:selection?.noticeId??null,
+    source:{account:from.account,thread:from.threadId,turn:from.turnId},sourceWorker:predecessor??null,successor:null} : null;
+  if(transaction)state.queueCutoverId=transaction.id;
+  const trackCutover = status => {
+    if (transaction?.owner) writeQueueCutover({...transaction,status});
+  };
+  const commit = async (receipt, checkSuccessor = () => {}) => {
+    transaction.successor={account:to.account,thread:receipt.thread,turn:receipt.turn,...(receipt.worker?{worker:receipt.worker}:{})};
+    transaction.successorWorker=receipt.worker??null;
+    trackCutover('accepted');
+    onMessage?.({kind:'reroute-successor',...receipt});
+    state.successorThread = receipt.thread;
+    state.successorTurn = receipt.turn ?? null;
+    state.status='successor-accepted';persist();
+    const verifySuccessor=async()=>{
+      await checkSuccessor();
+      if(pick.vendor==='claude'){
+        const turn=await readQueueCutoverTurn(transaction.successor);
+        if(!turn||!['inProgress','completed'].includes(turn.status))throw Error('Claude successor is not active before source interruption');
+      }
+    };
+    verifySuccessor.assertCurrent=()=>checkSuccessor.assertCurrent?.();
+    record.cancellationResult = from.cancellationResult = await cutover(verifySuccessor, () => trackCutover('interrupting'));
+    const uncertain = from.cancellationResult==='interruption-unconfirmed';
+    if(from.cancellationResult==='confirmed-failed')from.workStarted=true;
+    if (!uncertain && !['interrupted-work-unconfirmed','confirmed-failed'].includes(from.cancellationResult)) state.cancellationEvidenceId=state.pendingCancellationId;
+    delete state.pendingCancellationId;state.sourceInterruptionUnconfirmed=uncertain;
+    state.status='following';
+    if(uncertain)alertQueueCutover(transaction,'source interruption is unconfirmed; keep the accepted successor and reconcile both turns');
+    // The source is already interrupted; an audit write error must not roll
+    // back its replacement or change a successful cutover into a failed one.
+    for (const recordCutover of [() => trackCutover(uncertain?'source-unconfirmed':'committed'), persist,
+      () => selection?.onApplied?.(), handoff]) {
+      try { await recordCutover(); } catch (e) { console.error(`queue handoff audit: ${e.message}`); }
+    }
+  };
+  const failedLaunch = e => {
+    state.status='launch-failed';state.exitCode=e.exitCode??REROUTE_EXIT.stopped;
+    state.error={stage:'dispatch',message:e.message,rollbackConfirmed:e.rollbackConfirmed===true,rollbackUnconfirmed:e.rollbackUnconfirmed===true};
+    if(e.rollbackUnconfirmed&&transaction?.successor)alertQueueCutover(transaction,'successor rollback is unconfirmed; source retained');
+    if (transaction?.successor) trackCutover(e.rollbackUnconfirmed?'blocked':'rolled-back');
+    persist();
+    opts.onQueueReplacementFailed?.(e.rollbackConfirmed===true);
+    throw e;
+  };
+  if (!cutover) await handoff();
   if(selection&&pick.vendor==='claude') {
-    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner};
+    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID()};
     const workspace = route.plan.task.cwd ?? opts.cwd;
     const review = /^(?:review(?:-high)?|second-opinion)$/.test(route.category);
     const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
@@ -283,7 +404,20 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     if(audit.code!==0){state.status='launch-failed';state.exitCode=audit.code;persist();return audit.code;}
     announcePreamble();
     const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),[...claudeArgs, `${workspacePrompt}\n\n${handover}`],{cwd,onMessage});
-    state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();if(launched.code===0)selection.onApplied?.();return launched.code;
+    if (cutover && launched.code===0) {
+      try { await commit({thread:metadata.thread}); }
+      catch (e) {
+        const stopped = await runNode(path.join(scripts,'launch-claude-worker.mjs'), ['--stop',metadata.thread],{cwd});
+        if (stopped.code!==0) {
+          const message=`Queue cutover BLOCKED: Claude rollback unconfirmed; source ${from.account}/${from.threadId}, successor ${to.account}/${metadata.thread}.`;
+          console.error(message);alertQueueCutover(transaction,'Claude stop could not be confirmed');
+          e=Object.assign(Error(message),{exitCode:8,rollbackUnconfirmed:true});
+        }
+        return failedLaunch(e);
+      }
+    }
+    state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();
+    if(launched.code===0 && !cutover) selection.onApplied?.();return launched.code;
   }
   const childArgs = [...pick.workerArgs];
   if(selection?.resume) {
@@ -303,7 +437,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   // Keep the new message separate in managed launches so a second hop rebuilds
   // the preamble from the immediate predecessor rather than nesting handoffs.
   const input = preamble ? ['--reroute-preamble', preamble, message] : [handover];
-  const result = await runNode(path.join(scripts, 'codex-worker.mjs'), [...childArgs, ...input], {onSpawn:selection?.onApplied,onMessage});
+  const workerScript = path.join(scripts, 'codex-worker.mjs');
+  if (cutover) opts.onQueueReplacementStarting?.();
+  const result = cutover
+    ? await startQueueSuccessor(workerScript,[...childArgs,...input],commit,{owner:transaction.owner,id:transaction.id,source:transaction.source,successorAccount:to.account}).catch(failedLaunch)
+    : await runNode(workerScript,[...childArgs,...input],{onSpawn:selection?.onApplied,onMessage});
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.

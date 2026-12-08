@@ -10,8 +10,11 @@ export function personalFallbackPolicy(raw, now) {
   if (!nonnegative(now) || !object(raw) || typeof raw.enabled !== 'boolean' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.since ?? '')
     || !finite(Date.parse(raw.since)) || Date.parse(raw.since) > now
     || raw.userDecisionRef !== `standing:personal-fallback-${raw.since}`) return null;
-  const queueWaitMinutes = raw.queueWaitMinutes ?? 5;
-  if (!finite(queueWaitMinutes) || queueWaitMinutes <= 0) return null;
+  const configuredQueueWaitMinutes = raw.queueWaitMinutes ?? TRAE_QUEUE_SKIP_MIN;
+  const queueWaitMinutes = TRAE_QUEUE_SKIP_MIN;
+  // Older overrides specified only queueWaitMinutes; keep their personal grant unchanged.
+  const personalQueueWaitMinutes = raw.personalQueueWaitMinutes ?? raw.queueWaitMinutes ?? 5;
+  if (!finite(configuredQueueWaitMinutes) || configuredQueueWaitMinutes <= 0 || !finite(personalQueueWaitMinutes) || personalQueueWaitMinutes <= 0) return null;
   const queueReminderMinutes = raw.queueReminderMinutes ?? 10;
   if (!finite(queueReminderMinutes) || queueReminderMinutes <= 0) return null;
   const queueWaitSnoozeMinutes = raw.queueWaitSnoozeMinutes ?? 60;
@@ -19,7 +22,7 @@ export function personalFallbackPolicy(raw, now) {
   const threshold = raw.queueAutoChoiceAfterNotices ?? 1;
   const queueAutoChoiceAfterNotices = Number.isSafeInteger(threshold) && threshold >= 0 ? threshold : 0;
   const hardAstraDecisionRef = raw.hardAstraDecisionRef === `standing:hard-astra-${raw.since}` ? raw.hardAstraDecisionRef : null;
-  return { enabled: raw.enabled, since: raw.since, userDecisionRef: raw.userDecisionRef, queueWaitMinutes,queueReminderMinutes,queueWaitSnoozeMinutes,queueAutoChoiceAfterNotices,
+  return { enabled: raw.enabled, since: raw.since, userDecisionRef: raw.userDecisionRef, queueWaitMinutes,personalQueueWaitMinutes,queueReminderMinutes,queueWaitSnoozeMinutes,queueAutoChoiceAfterNotices,
     allowHardPersonalAstra: raw.allowHardPersonalAstra === true && !!hardAstraDecisionRef, hardAstraDecisionRef };
 }
 
@@ -112,7 +115,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
     const position = queueValue(lane.position), drain = queueValue(lane.drainPerMin);
     if (!row.estimate.stalled && position >= 0 && position !== null && drain > 0
       && ['queued', 'waiting', 'ready'].includes(queueValue(lane.queueState))
-      && position / drain <= policy.queueWaitMinutes) return false;
+      && position / drain <= policy.personalQueueWaitMinutes) return false;
     const usage = known(account.quota.find(bucket => bucket.bucketId === row.candidate.modelId)?.usage);
     const exhausted = usage && usage.resetsAt > snapshot.decisionAt && (usage.depleted || usage.used >= usage.limit);
     const recentQueue = queueValue(lane.recentQueue)?.blocked === true;
@@ -122,7 +125,7 @@ export function hardPersonalXhighFallback(task, snapshot, candidate, rows = []) 
   if (!max.every(unavailable)) return null;
   const alternatives = max.map(row => ({ account: row.candidate.accountId, model: row.candidate.modelId,
     effort: 'max', lane: row.candidate.laneId, stalled: row.estimate.stalled, position: known(candidateParts(snapshot, row.candidate).lane.position) }));
-  return freeze({ approvalRef: policy.userDecisionRef, since: policy.since, queueWaitMinutes: policy.queueWaitMinutes,
+  return freeze({ approvalRef: policy.userDecisionRef, since: policy.since, queueWaitMinutes: policy.personalQueueWaitMinutes,
     quotaApproved: !task.requirements.resetRedemption, astraApprovalRef: policy.hardAstraDecisionRef,
     maxUnavailable: true, alternatives,
     text: `max was unavailable on qualified company lanes; xhigh on personal Astra instead under standing hard-task approval ${policy.hardAstraDecisionRef}. `
@@ -237,11 +240,11 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
       const denied = failures.length || restrictedFor(r.candidate);
       if (exhausted || denied) reasons.push(`${a.id}/${r.candidate.modelId} ${exhausted?'exhausted':'restricted/unavailable'}`);
       else if (r.estimate.stalled) reasons.push(`${a.id}/${r.candidate.modelId} stalled`);
-      else if (r.estimate.confidence !== 'UNKNOWN' && r.estimate.startDelayMin > policy.queueWaitMinutes)
-        reasons.push(`${a.id}/${r.candidate.modelId} predicted start ~${Math.round(r.estimate.startDelayMin)} min > ${policy.queueWaitMinutes} min`);
+      else if (r.estimate.confidence !== 'UNKNOWN' && r.estimate.startDelayMin > policy.personalQueueWaitMinutes)
+        reasons.push(`${a.id}/${r.candidate.modelId} predicted start ~${Math.round(r.estimate.startDelayMin)} min > ${policy.personalQueueWaitMinutes} min`);
       else return null; // Ready/short-wait and unknown top-class capacity keep the gate.
     }
-    return freeze({approvalRef:policy.userDecisionRef,since:policy.since,queueWaitMinutes:policy.queueWaitMinutes,
+    return freeze({approvalRef:policy.userDecisionRef,since:policy.since,queueWaitMinutes:policy.personalQueueWaitMinutes,
       quotaApproved:candidate.effort !== 'max' && !task.requirements.resetRedemption,
       astraApprovalRef:policy.hardAstraDecisionRef,
       text:`personal fallback (standing user OK ${policy.since}): personal Astra for hard task: company Astra ${[...new Set(reasons)].join('; ')}; personal Astra for hard-tier task (standing user OK ${policy.since}: ${policy.hardAstraDecisionRef})`});
@@ -281,7 +284,7 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
         continue;
       }
       if (failures.length || r.estimate.confidence === 'UNKNOWN') return null;
-      if (!r.estimate.stalled && r.estimate.startDelayMin <= policy.queueWaitMinutes) return null;
+      if (!r.estimate.stalled && r.estimate.startDelayMin <= policy.personalQueueWaitMinutes) return null;
       options.push(r);
     }
   }
@@ -290,10 +293,10 @@ export function standingPersonalFallback(task, snapshot, candidate, rows) {
     const best = options[0], { account: a, lane } = candidateParts(snapshot, best.candidate);
     if (a.kind !== 'trae' || lane.mode !== 'low-priority') return null;
     const queue = best.estimate.stalled ? 'flat/stalled queue' : `predicted start ~${Math.round(best.estimate.startDelayMin)} min`;
-    explanations.push(`${a.id}/${best.candidate.modelId} ${lane.mode === 'low-priority' ? 'low-priority ' : ''}${queue} > ${policy.queueWaitMinutes} min`);
+    explanations.push(`${a.id}/${best.candidate.modelId} ${lane.mode === 'low-priority' ? 'low-priority ' : ''}${queue} > ${policy.personalQueueWaitMinutes} min`);
   }
   if (astra) explanations.push(`personal Astra for hard-tier task (standing user OK ${policy.since}: ${policy.hardAstraDecisionRef})`);
-  return freeze({ approvalRef: policy.userDecisionRef, since: policy.since, queueWaitMinutes: policy.queueWaitMinutes,
+  return freeze({ approvalRef: policy.userDecisionRef, since: policy.since, queueWaitMinutes: policy.personalQueueWaitMinutes,
     quotaApproved: candidate.effort !== 'max' && !task.requirements.resetRedemption,
     astraApprovalRef: astra ? policy.hardAstraDecisionRef : null,
     text: `personal fallback (standing user OK ${policy.since}): ${[...new Set(explanations)].join('; ')}` });

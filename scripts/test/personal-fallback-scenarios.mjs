@@ -252,10 +252,13 @@ try {
     const raw = fixture(); deny(raw, 'ttadk'); deny(raw, 'trae'); raw.personalFallback = { ...policy, enabled: false };
     const p = run(raw); assert.equal(p.kind, 'blocked'); assert.ok(p.gates.some(g => g.kind === 'personal-quota'));
   });
-  check('missing threshold defaults to 5, configurable threshold is respected', () => {
+  check('live handoff stays at 15 while historical personal thresholds stay configurable', () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, 45); raw.personalFallback = { ...policy }; delete raw.personalFallback.queueWaitMinutes;
-    assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 5); launchesPersonal(raw);
-    raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 7);
+    assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 15); launchesPersonal(raw);
+    raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 15);
+    assert.equal(createSnapshot(raw).personalFallback.personalQueueWaitMinutes,5);
+    delete raw.personalFallback.personalQueueWaitMinutes;
+    assert.equal(createSnapshot(raw).personalFallback.personalQueueWaitMinutes,7,'legacy overrides retain only their historical personal threshold');
     queued(raw, 6); assert.equal(run(raw).primary.candidate.accountId, 'trae');
   });
   check('UNKNOWN-only company status keeps quota question', () => {
@@ -367,7 +370,8 @@ try {
     const env = { RULES_SHARED: home, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_NOW: String(NOW),
       ROUTE_LOG_FILE: path.join(home, 'routes.jsonl'), QUOTA_LOG_FILE: path.join(home, 'quota-log.jsonl') };
     const context = acquireRoute(task(), { env, now: NOW, root });
-    assert.equal(context.snapshot.personalFallback.enabled, true); assert.equal(context.snapshot.personalFallback.queueWaitMinutes, 5);
+    assert.equal(context.snapshot.personalFallback.enabled, true); assert.equal(context.snapshot.personalFallback.queueWaitMinutes, 15);
+    assert.equal(context.snapshot.personalFallback.personalQueueWaitMinutes, 5);
     const personal = routePure(context.task, context.snapshot);
     assert.equal(personal.kind, 'launch');
     assert.deepEqual([personal.primary.candidate.accountId, personal.primary.candidate.modelId], ['main', 'gpt-6.2-sol']);

@@ -29,7 +29,7 @@ const argv = ['implement', '--name', row.name, '--project', row.project, '--impa
   '--task-dir', path.join(tmp, "work's brief"), '--verbose', '--exclude-account', 'other', '--no-local-build', '--user-ok', 'old-approval'];
 const defaults = { owner, 'route-args': JSON.stringify(argv), 'routed-seat': JSON.stringify({ tier: 'normal' }) };
 const launch = { t: row.t, defaults };
-const wait = (since, position = 244) => ({ state: 'waiting', since, position, turnId: row.turn });
+const wait = (since, position = 244) => ({ state:'waiting',since,lastAdvanceAt:since,position,turnId:row.turn });
 const samples = [];
 let queue = wait(now - 6 * min);
 const monitor = () => createQueueStallMonitor(owner, { statusOf: () => queue, launchOf: () => launch,
@@ -58,9 +58,9 @@ try {
     saveQueue(tmp,row.thread,midQueue);
     const issued = notifyQueueOwner({ ...row, owner: idleOwner }, midQueue, launch, { now, policy, validate: () => true });
     assert.equal(await closed, 2);
-    assert.ok(reminder.includes(issued.choiceCommand));
-    assert.match(reminder, /queue-stalled notice 1 for queue-probe/);
-    assert.match(reminder, /Mid-turn after 24.0 min of work/);
+    assert.equal(issued.choiceCommand,null,'no alternative means no queue-choice command');assert.match(reminder,/no eligible alternative/);
+    assert.match(reminder, /queue-stalled: task=queue-probe/);
+    assert.match(reminder, /phase=mid-turn; worked before queue=24 min/);
     assert.doesNotMatch(reminder, /other-owner/);
   } finally { listener.kill(); process.env.RULES_SHARED = tmp; }
   const recoveringOwner = 'abc12345-99c4-5443-b024-020342e6b320';
@@ -99,7 +99,7 @@ try {
   assert.equal(first.kind, 'queue-stalled'); assert.equal(first.severity, 'risk'); assert.equal(first.wake, true);
   assert.match(first.text, /task=queue-probe thread=thread-1 turn=turn-1.*queued 6.0 min position=244/);
   assert.ok(first.options.some(o=>o.id==='wait'));
-  assert.match(first.options.find(o=>o.id==='wait').command,/queue-choice.*--owner.*--option wait/);
+  assert.equal(first.options.find(o=>o.id==='wait').command,undefined,'unavailable routing offers waiting guidance instead of a choice command');
   assert.ok(!first.text.includes('old-approval'));
   assert.equal((await monitor().poll([row], [], now + min)).length, 0, 'restart deduplicates the same episode');
   const noticeFile = queueDecisionFile(row), midTurn = { ...queue, workStarted: true };
@@ -112,13 +112,13 @@ try {
   queue = wait(now + 3 * min, 100);
   for (let minute = 3; minute < 8; minute++) {
     queue.position -= 10;
-    assert.equal((await monitor().poll([row], [], now + minute * min)).length, minute === 3 ? 1 : 0);
+    assert.equal((await monitor().poll([row], [], now + minute * min)).length, 0);
   }
-  assert.equal((await monitor().poll([row], [], now + 9 * min)).length, 0);
+  assert.equal((await monitor().poll([row], [], now + 9 * min)).length, 1,'five minutes earns an advisory notice despite recent movement');
   assert.equal(samples.length, 2);
   queue = wait(now + 10 * min);
-  assert.equal((await monitor().poll([row], [], now + 10 * min)).length, 1, 'changed since re-arms even if ready was between polls');
-  assert.equal((await monitor().poll([row], [], now + 16 * min)).length, 0);
+  assert.equal((await monitor().poll([row], [], now + 10 * min)).length, 0, 'new episode does not report a stall at zero minutes');
+  assert.equal((await monitor().poll([row], [], now + 16 * min)).length, 1, 'changed since re-arms even if ready was between polls');
   fs.writeFileSync(process.env.CODEX_ACCOUNTS,JSON.stringify(profiles));
   saveQueue(tmp,row.thread,queue);
   requestQueueChoice(row,samples.at(-1).noticeId,'wait',null,now+16*min);
@@ -203,7 +203,7 @@ try {
   assert.equal(events[0].wrapUp, true);
   console.log('PASS the real watcher exits via owner risk-note delivery and quota --running shows the active queue');
   const coalesce = { ...row, owner:'coalesce-owner',thread:'coalesce-thread',runId:'coalesce-run' };
-  const flat = wait(now-15*min);
+  const flat = {...wait(now-15*min),lastAdvanceAt:now-15*min};
   saveQueue(tmp,coalesce.thread,flat);
   appendEvent({...coalesce,event:'running'});
   const options = {policy,validate:()=>true};

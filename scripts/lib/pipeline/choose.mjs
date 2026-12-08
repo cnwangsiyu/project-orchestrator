@@ -91,7 +91,7 @@ export function orderCandidates(task, snapshot, rows) {
   // Queue handoffs spend company capacity before an approved personal window.
   // Admission and the actual quality floor have already filtered these rows.
   if (task.queueOwnerChoice?.requireFloor && !interactive && !adversarial(task) && !mandatoryClaude.length) {
-    const serving = cohort.filter(r => r.ok && ready(r) && companyRowCanServe(snapshot, r)
+    const serving = cohort.filter(r => r.ok && companyRowCanServe(snapshot, r)
       && ['sol', 'astra'].includes(policyModel(r.candidate.modelId)) && company(parts(r).account));
     if (serving.length) cohort = serving;
   }
@@ -264,7 +264,7 @@ export function orderCandidates(task, snapshot, rows) {
     const personalOverflow = infraOverflow && !measuredCompany.length ? cohort.filter(r => r.ok && ready(r)
       && snapshot.personalAccounts.includes(r.candidate.accountId) && r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef)) : [];
     const companyServing = usableCompany.filter(r => r.estimate.confidence === 'UNKNOWN'
-      || r.estimate.startDelayMin <= (snapshot.personalFallback?.queueWaitMinutes ?? 5));
+      || r.estimate.startDelayMin <= (snapshot.personalFallback?.personalQueueWaitMinutes ?? 5));
     if (measuredCompany.length) cohort = measuredCompany;
     else if (personalOverflow.length) cohort = personalOverflow;
     else if (companyServing.length) cohort = companyServing;

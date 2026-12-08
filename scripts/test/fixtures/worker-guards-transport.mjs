@@ -4,6 +4,13 @@ globalThis.WebSocket = class {
   constructor() { if (config.hang !== 'websocket/open') setImmediate(() => this.onopen?.()); }
   close() { clearInterval(this.chatter); }
   notify(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
+  notifyMessages() {
+    const base=Date.now();
+    for(const offset of config.queueClockOffsets??[null]) {
+      if(offset!=null)Date.now=()=>base+offset;
+      for(const message of config.messages??[])this.notify(message);
+    }
+  }
   send(raw) {
     const m = JSON.parse(raw);
     if (m.id == null) return;
@@ -29,7 +36,7 @@ globalThis.WebSocket = class {
     }
     if (m.method === 'turn/interrupt') this.interrupted = true;
     setImmediate(() => {
-      if (m.method === 'turn/start' && config.beforeReply) for (const message of config.messages ?? []) this.notify(message);
+      if (m.method === 'turn/start' && config.beforeReply) this.notifyMessages();
       if (m.method === config.rpcFailure) { this.notify({ id: m.id, error: config.rpcError ?? { message: 'fixture launcher failure' } }); return; }
       this.notify({ id: m.id, result });
       if (m.method !== 'turn/start') return;
@@ -38,11 +45,11 @@ globalThis.WebSocket = class {
           fs.rmSync(file, { force: true });
           fs.symlinkSync(target, file);
         }
-        if (!config.beforeReply) for (const message of config.messages ?? []) this.notify(message);
+        if (!config.beforeReply) this.notifyMessages();
         if (config.unrelatedChatter) this.chatter = setInterval(() => this.notify({ method: 'thread/tokenUsage/updated',
           params: { threadId: 'other-thread', turnId: 'other-turn', context: { model: 'DeepSeek-V4.1-Flash' } } }), 10);
-        if (!config.quiet) this.notify({ method: 'turn/completed', params: { threadId: config.thread,
-          turn: failure?{...turn,status:'failed',error:failure,items:config.failureItems??[]}:{ ...turn, status: 'completed', items: [{ type: 'agentMessage', text: config.final ?? 'DONE guard fixture' }] } } });
+        if (!config.quiet) setTimeout(()=>this.notify({ method: 'turn/completed', params: { threadId: config.thread,
+          turn: failure?{...turn,status:'failed',error:failure,items:config.failureItems??[]}:{ ...turn, status: 'completed', items: [{ type: 'agentMessage', text: config.final ?? 'DONE guard fixture' }] } } }),config.completeDelayMs??0);
       }, 10);
     });
   }

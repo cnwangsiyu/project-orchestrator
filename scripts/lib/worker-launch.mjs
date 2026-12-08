@@ -144,6 +144,7 @@ export const saveLaunch = (account, thread, opts, owner, evidence = {}) => {
       ...(record?.retirement ? { retirement: record.retirement } : {}),
       ...(record?.ownerInterrupts ? { ownerInterrupts: record.ownerInterrupts } : {}),
       ...(record?.handoffClaims ? { handoffClaims: record.handoffClaims } : {}),
+      ...(record?.queueHandoffRetry ? {queueHandoffRetry:record.queueHandoffRetry}:{}),
       ...(record?.transportRetry ? { transportRetry: record.transportRetry } : {}) });
   });
 };
@@ -159,6 +160,23 @@ export const claimWorkerHandoff = (account, thread, turn, opts, reason = 'thread
     writeJson(file, { ...record, handoffClaims: { ...record.handoffClaims, [key]: Date.now() } });
     return true;
   });
+};
+// Exact claim timestamps prevent a failed controller from releasing a later attempt.
+export const releaseWorkerHandoff = (account, thread, turn, claimedAt) => {
+  const file = launchFile(account, thread), key = 'turn:' + turn;
+  if (!Number.isFinite(claimedAt)) return false;
+  return withLock(file, () => {
+    const record = readLaunch(file);
+    if (record?.handoffClaims?.[key] !== claimedAt || record.turn && record.turn !== turn) return false;
+    const claims = { ...record.handoffClaims }; delete claims[key];
+    writeJson(file, { ...record, handoffClaims: claims }); return true;
+  });
+};
+export const recordQueueHandoffRetry = (account,thread,turn,failures,retryAt) => {
+  const file=launchFile(account,thread);
+  return withLock(file,()=>{const record=readLaunch(file);
+    if(!record||record.turn&&record.turn!==turn)return false;
+    writeJson(file,{...record,queueHandoffRetry:{turn,failures,retryAt}});return true;});
 };
 // The claim is durable before backoff/RPC. Uncertain starts are never repeated.
 export const claimTransportContinuation = (account, thread, turn, now = Date.now()) => {

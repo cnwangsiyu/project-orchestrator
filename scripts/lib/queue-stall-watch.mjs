@@ -13,6 +13,7 @@ import { shellQuote } from './pipeline/presentation.mjs';
 import { flagArgs, scopedFlags } from './route-args.mjs';
 import { followerAlive } from './worker-events.mjs';
 import { notifyQueueOwner,queueOwnerNotice } from './queue-decision.mjs';
+import { queueHasNotMoved, QUEUE_NO_MOVEMENT_MIN } from './queue-patience.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
 const read = (file, fallback = null) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
@@ -32,12 +33,12 @@ export function depletedLaunchWarning(account, model, quota, now = Date.now()) {
   if (!(sample?.sampledAt <= now && now - sample.sampledAt <= 30 * 60000)
       || bucket?.resetsAt <= now || !bucket
       || !(bucket.depleted || bucket.remaining === 0 || bucket.limit > 0 && bucket.used >= bucket.limit)) return null;
-  return `lane-depleted: ${account}:${model} daily bucket is depleted; choose the next eligible company lane with --exclude-lane ${account}:${model}. With automatic queue switching enabled, an initial queued turn switches immediately after confirmed no-work cancellation; mid-turn requeues require the owner choice.`;
+  return `lane-depleted: ${account}:${model} daily bucket is depleted; choose the next eligible company lane with --exclude-lane ${account}:${model}. With automatic queue switching enabled, an initial queued turn switches after fifteen minutes, a remaining wait above fifteen minutes measured over five minutes, or five minutes without movement; exhausted quota with unknown wait permits switching only after five minutes; mid-turn requeues require the owner choice.`;
 }
 export function queueStallLabel(queue, now = Date.now(), row = null) {
   if (!waiting(queue) || queueBusy(queue,now) || !Number.isFinite(queue.since)) return '';
   const elapsed = (now - queue.since) / 60000;
-  return elapsed >= (queuePolicy(now)?.queueWaitMinutes ?? 5)
+  return queueHasNotMoved(queue,now)
     ? `QUEUE-STALLED ${Math.floor(elapsed)} min @${queue.position ?? '?'} notice=${queueOwnerNotice(row,queue)??'none'}` : '';
 }
 
@@ -64,7 +65,7 @@ const holdsFor = (row, launch) => {
     || (hold.project === row.project && taskIds.includes(hold.task)));
 };
 const lastProgress = (row, notes) => notes.findLast(n => n.account === row.account && n.thread === row.thread
-  && (n.turn ? n.turn === row.turn : n.runId === row.runId) && !['queue-stalled', 'pool-stalled', 'quota-warning'].includes(n.kind)
+  && (n.turn ? n.turn === row.turn : n.runId === row.runId) && !['queue-stalled','queue-waiting', 'pool-stalled', 'quota-warning'].includes(n.kind)
   && !n.alertId?.startsWith('quota-refresh-failure:')
   && (n.event === 'message' || n.currentStep || n.finalLine));
 export function likelyWrapUp(row, launch, notes, now, holds = holdsFor(row, launch)) {
@@ -177,7 +178,7 @@ export function createQueueStallMonitor(owner, { profiles = {}, statusOf = row =
     if (!statuses.some(({ queue }) => waiting(queue)) && !fs.existsSync(file)) return [];
     return withLock(file, () => {
       const states = read(file, {}), prior = JSON.stringify(states), active = new Set(), events = [];
-      const policy = policyOf(now), window = (policy?.queueWaitMinutes ?? 5) * 60000;
+      const policy = policyOf(now), window = QUEUE_NO_MOVEMENT_MIN * 60000;
       for (const { row, queue, unknown } of statuses) {
         const key = JSON.stringify([row.account, row.thread, row.turn ?? row.runId]); active.add(key);
         if (unknown) continue;
@@ -188,7 +189,7 @@ export function createQueueStallMonitor(owner, { profiles = {}, statusOf = row =
         if (queue.workStarted) {delete states[key];continue;}
         let state = states[key];
         if (!state || Number.isFinite(queue.since) && queue.since !== state.since) state = { since: queue.since ?? now,
-          lastDecreaseAt: now, position: queue.position ?? null, emitted: false };
+          lastDecreaseAt: Number.isFinite(queue.lastAdvanceAt)&&queue.lastAdvanceAt>=queue.since?queue.lastAdvanceAt:now, position: queue.position ?? null, emitted: false };
         if (Number.isFinite(queue.position) && Number.isFinite(state.position) && queue.position < state.position) state.lastDecreaseAt = now;
         if (Number.isFinite(queue.position)) state.position = queue.position;
         const validate = () => {
@@ -213,7 +214,7 @@ export function createQueueStallMonitor(owner, { profiles = {}, statusOf = row =
         // The event is written first. A watcher restarted before the state
         // write can recover that commit from its retained owner event tail.
         if (notes.some(n => n.kind === 'queue-stalled' && n.queueEpisode === key && n.queueSince === state.since)) state.emitted = true;
-        if (!state.emitted && (now - state.since >= window || now - state.lastDecreaseAt >= window)) {
+        if (!state.emitted && now - state.lastDecreaseAt >= window) {
           let launch;
           try { launch = launchOf(row); } catch { /* A missing or unreadable launch produces an alert without a command. */ }
           if (launch?.turn && launch.turn !== row.turn) launch = null;

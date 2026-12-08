@@ -24,15 +24,15 @@ General worker rules currently specify no required ending marker. Proposed cutov
 Watcher and hook alert lines start with `[queue-stalled]`, `[quota-warning]` or `[truncated]`. Filters use the leading tag; printed commands, identifiers, paths, and message text retain their original wording.
 Both launchers automatically redact `--log` and `--out` at turn end after hub-idle and two-second writer checks. Durable rollouts are never rewritten, on any account, including after retirement (a retired thread may be reattached). Instead, an owner-only `.worker-redacted-<original-filename>.out` snapshot is written next to each original, outside provider rollout/JSONL discovery. Its first row records the source file identity; our model, board and usage readers prefer a fresh snapshot and fall back to the current source when it becomes stale. Size guards still measure the original. `redacted: log=N rollout=N out=N` and the non-waking info note remain; `rollout=N` counts masking in the copies. Do not read or upload raw rollouts as evidence. Manual `redact-log` remains available for other logs.
 
-With fallback enabled, the first observation of a queued turn sends the owner a queue-choice notice. The first delivered notice can trigger a faster eligible company switch for a turn with no work started. Initial queues switch automatically after 15 minutes without work, or immediately when the current model bucket is depleted, subject to current admission and cancellation checks. Continuation launches warn when fresh quota shows that their model bucket is depleted. An explicit wait snoozes the episode. Mid-turn requeues require the owner’s choice. Reminders follow the configured interval.
+With fallback enabled, the five-minute notice is advisory unless the live no-work switch condition is met: 15 minutes elapsed, measured remaining wait above 15 minutes after at least five minutes of non-zero drain, five minutes without movement, or exhausted priority quota with unknown remaining wait after five minutes. Missing ETA and a faster alternative alone do not authorize switching. Choose and verify the replacement, confirm its dispatch, recheck the source for work, then interrupt it. Failed dispatch retains the source and re-arms the notice. A manual command racing an automatic choice returns that choice's receipt. An explicit wait snoozes the episode; mid-turn requeues require the owner's choice.
 
-The compact wake prints a complete `queue-choice --notice <id> --best` command. It re-evaluates executable options using the company lane order before personal quota, then compares eligible lanes by expected finish. Confirmed no-work queues carry capacity evidence, so the unstarted source model does not become a quality attempt. At saved reroute depth 2, switching returns exit 10 and retains the queue; wait and park remain available. The full inbox event includes wait/switch/park commands with quota cost and context retention. A previously listed switch that disappears resolves to the current first switch in the same quota class. The command reports the requested ID and the option actually used. Run the selected `codex-worker.mjs --account <source> queue-choice --thread <thread> --turn <turn> --owner <owner> --notice <notice-id> --option <option-id>` in a tracked invocation. For mid-turn switch/park, the follower confirms no tool call is running before interrupting; otherwise it refuses and reminders continue. Same-account model switches resume the same thread; another account gets a fresh worker with the same brief. Uncommitted files remain for the successor to inspect. Explicit TRAE floor choices, the two-hop limit, approval and resource checks remain.
+The compact wake prints a complete `queue-choice --notice <id> --best` command only when an eligible alternative exists; otherwise it explains that the turn stays queued and gives the owner waiting, approval/exclusion review, and explicit park guidance. It re-evaluates executable options using the company lane order before personal quota, then compares eligible lanes by expected finish. Confirmed no-work queues carry capacity evidence, so the unstarted source model does not become a quality attempt. At saved reroute depth 2, switching returns exit 10 and retains the queue; wait and park remain available. The full inbox event includes wait/switch/park commands with quota cost and context retention. A previously listed switch that disappears resolves to the current first switch in the same quota class. The command reports the requested ID and the option actually used. Run the selected `codex-worker.mjs --account <source> queue-choice --thread <thread> --turn <turn> --owner <owner> --notice <notice-id> --option <option-id>` in a tracked invocation. For mid-turn switch/park, the follower confirms no tool call is running before interrupting; otherwise it refuses and reminders continue. Model switches start a fresh thread, including on the same account, so dispatch can be acknowledged while the source is still queued. The successor receives the same brief and the immediate predecessor handoff preamble. Uncommitted files remain for the successor to inspect. Explicit TRAE floor choices, the two-hop limit, approval and resource checks remain.
 
 User decision, 2026-11-24: “以效率优先，不以节省额度优先”. Compare expected finishes using measured queue delay and attributable account/model/effort history where available. Personal main requires a current scoped or standing approval. Its weekly use and projected use at reset are informational.
 
 Standing-approved personal options carry their decision reference through launch auditing. Gated Astra/Claude/Fable/max options remain blocked until the user approves: the notice gives a scoped `approval.mjs add` command with the specific extra gate flags, then the same choice command accepts `--user-ok <returned approval id>`. Use the actual user decision and expiry; the notice does not grant approval. Wait preserves the current turn; park cancels a confirmed queued turn without launching a replacement. If the follower has exited, the choice command attaches a follower using the saved launch.
 
-After the first notice, the follower revalidates a faster company option, the source queue, resource ownership and approvals. A confirmed interruption precedes replacement. The two-hop limit applies. An explicit wait or work in progress suppresses automatic switching.
+The five-minute notice remains advisory for a moving initial queue. Automatic switching becomes eligible at 15 minutes without work, or earlier when remaining wait exceeds 15 minutes from non-zero drain measured over five minutes, or after five minutes without movement. Exhausted priority quota permits an earlier switch with too-long/stalled wait or unknown wait after five minutes. Options follow the normal route order. The follower revalidates the choice and all dispatch guards, obtains a replacement acceptance receipt, then rechecks and interrupts the source. A rejected start retains the source and re-arms the notice. An explicit wait or work in progress suppresses automatic switching; the two-hop limit applies.
 
 If a personal-quota gate finds a current approval for the same account, task and project with different route arguments, the router prints the closest approval ID, the argument differences and a corrected `approval.mjs add` command. Use it only when the underlying user decision covers those arguments. New TTADK routes preserve a daily reserve equal to the larger of 5% of the daily limit or the median cumulative input of finished same-category runs from the last 14 days. With fresh usage below the reserve, the router looks for company capacity and then applies the standing fallback policy. This admission check leaves running turns alone.
 
@@ -306,12 +306,11 @@ remain routing telemetry, not local spending/concurrency caps. Reports must name
   ignores observations older than 30 minutes, and appends it to each quota refresh snapshot with per-model CLI load.
 - **Automatic queue handoff** (user, 2026-11-14). `route.mjs` passes `--route-args '<JSON argv>'`,
   `--auto-reroute-depth N` and, on slow/unknown lanes, `--queue-patience-min M --alt '<alternative>'`.
-  The worker compares elapsed wait with the patience deadline and `--queue-alt-start-min` alternative estimate,
-  whichever is earlier, using an independent alarm even when notifications stop or positions plateau. At least two
-  minutes of falling positions also permit an earlier predicted-start decision. The generic stall alarm defers to
-  queue patience and cannot cut off its cancellation. It checks
-  the turn for work, interrupts it once, and confirms it is interrupted
-  without progress before calling `route.mjs` with original flags, the same `--failures`, an `--exclude-lane account:model`
+  Enabled initial company queues use the shared fixed 15-minute handoff predicate, with remaining wait above 15 minutes measured over at least five minutes or five minutes
+  without movement permitting an earlier switch. Exhausted quota with unknown wait qualifies only after five minutes. Forecasts remain admission
+  evidence before launch. Policy-disabled legacy patience compares elapsed wait and supported drain forecasts
+  with its bounded deadline. The generic stall alarm defers to queue patience. The follower calls `route.mjs`
+  with original flags, the same `--failures`, an `--exclude-lane account:model`
   for the slow lane and depth N+1. `--queue-alternative` retains the structured route alternative, so TTADK may run
   the same model after its reset. Reroutes remove `--fresh`; quota identity never parses credential files. It launches a fresh company hub thread with the same brief and a git status/diff
   continuation header, follows that child, and returns its result to the original caller. Each hop prints
@@ -325,12 +324,20 @@ remain routing telemetry, not local spending/concurrency caps. Reports must name
   `reroute-handoff: added successor preamble` and links the confirmed new thread to the task board.
   A same-thread continuation does not get a preamble or a new board link.
   Unavailable TRAE models at thread/turn start and first-request vendor restrictions (983) use the same guards.
-  Never hop after tools, reasoning, output or ready state; never hop background tasks; at most two automatic hops.
+  Never automatically hop after tools, reasoning or output; a ready hint alone does not prove work. Never hop background tasks; at most two automatic hops.
   A held resource or unknown resource-bound metadata stops the handoff: the owning wrapper returns its holds
   on exit, never another task's holds. Acquire device/build resources only after the first model response.
-  Cancellation/read failure stops within three seconds with `queue-cancel-unconfirmed`, exit 7, no replacement.
-  Router failure also exits 7 and persists `reroute.json` before routing, including cancelled thread/turn ids,
+  Queue replacements acknowledge dispatch before source interruption, with an acceptance budget aligned to
+  the 300-second hub setup deadline. Source interruption uses a three-second RPC budget and bounded readback.
+  An unknown interruption retains the accepted successor, records source-unconfirmed, and creates no confirmed
+  cancellation receipt. Proven source work/completion rolls back the successor; unverified rollback blocks the
+  task with an owner alert naming both workers. Accepted/interrupting cutovers persist exact turn identities;
+  the next owner mine/watch pass reconciles them after controller loss. Staged results publish after commitment.
+  Router/start failure retains the queued source and re-arms its notice. `reroute.json` retains selected options,
+  candidate traces and source/successor identities,
   route argv and the continuation prompt for recovery; a followed child's later deferral record remains authoritative.
+  Failed automatic choices retry after 2, 4, 8, 16 and at most 30 minutes; reminders cannot shorten the delay
+  and only the first failure wakes the owner. A manual receipt prints pending until acceptance and cutover settle.
   Approval/personal quota stops with `reroute-needs-user`, exit 8; deferral writes `reroute.json` with the full
   route and `deferUntil`, exit 9, for the orchestrator's timer (no worker timer or long sleep); depth limit exits 10.
   A policy block is never resent to GPT. Only an already `--security`/`--adversarial` route can auto-hop, with
@@ -733,7 +740,9 @@ The worker's completed edits and tools are not automatically discarded.
 Quota-warning notes explain this risk and recommend checking live progress,
 keeping active work, then choosing a checkpointed continuation on the next
 admitted company lane with `--exclude-lane account:model` when a mid-turn queue
-blocks progress. Mid-turn requeues need the owner's choice; cancellation must
-be confirmed before a handoff. The existing automatic cancellation path applies
+blocks progress. Mid-turn requeues need the owner's choice; a replacement must
+be accepted before sending any interrupt for a handoff. The existing automatic cancellation path applies
 only to initial queues with confirmed no work, and preserves explicit waits.
 New priority turns use the pipeline's `QUOTA_HEADROOM` check before admission.
+
+Mid-turn switches require a distinct successor worktree. If the source is paused in the same workspace, switch returns exit 8 and leaves it followed; wait and a safety-checked explicit park remain available. Verified failed legacy handoffs release their exact claim and use the same 2/4/8/16/30-minute retry backoff. Approval/deferral/hop-limit gates keep following the live source. Reconciliation makes accepted orphan turns visible and sends an owner alert with exact reattach commands; completed orphan results are delivered in that alert. Queue-choice commands pin RULES_SHARED. Refusal exits distinguish stale (12), ended (13), wrong owner (14), and no eligible alternative (15), with candidate reasons. A waiting notice is labelled stalled only after five minutes without movement; no alternative means no best command.

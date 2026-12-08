@@ -225,7 +225,7 @@ try {
     for (const workStarted of [false, true]) {
       const options = queueOptions(row, { ...queue, workStarted }, {}, now, context);
       const option = options.find(o => o.account === 'trae' && o.model === previous);
-      assert.equal(option.effort, 'xhigh'); assert.equal(option.context, 'same thread / resume'); assert.ok(option.releaseFallback);
+      assert.equal(option.effort, 'xhigh'); assert.equal(option.context, 'fresh worker with the same brief'); assert.ok(option.releaseFallback);
       assert.ok(options.indexOf(option) < options.findIndex(o => o.account === 'main'));
       assert.equal(queueOptionPlan(context, row, { ...queue, workStarted }, option.candidateId, 'fixture-choice').kind, 'launch');
       const high = enumerateCandidates(context.task, context.snapshot).candidates.find(c => c.accountId === 'trae' && c.modelId === previous && c.effort === 'high');

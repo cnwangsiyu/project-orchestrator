@@ -48,7 +48,7 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
   const { account } = candidateParts(snapshot, candidate);
   return company(account) && !account.fallbackUnavailable && !laneTransportDemoted(snapshot, candidate)
     && !estimate.stalled && !estimate.capacityReset && Number.isFinite(estimate.startDelayMin)
-    && estimate.startDelayMin <= (snapshot.personalFallback?.queueWaitMinutes ?? 5)
+    && estimate.startDelayMin <= (snapshot.personalFallback?.personalQueueWaitMinutes ?? 5)
     && (account.kind !== 'trae' || estimate.balance?.admission?.allowed === true);
 }
 

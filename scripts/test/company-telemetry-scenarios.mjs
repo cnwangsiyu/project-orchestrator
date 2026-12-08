@@ -248,8 +248,8 @@ globalThis.WebSocket = class {
           clock = base + offset;
           notify({threadId:thread,turnId:'turn',state,position});
         }
-        if (process.env.FIXTURE_COMPLETE) this.onmessage({data:JSON.stringify({method:'turn/completed',
-          params:{threadId:thread,turnId:'turn',turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'done'}]}}})});
+        if (process.env.FIXTURE_COMPLETE) setTimeout(()=>this.onmessage({data:JSON.stringify({method:'turn/completed',
+          params:{threadId:thread,turnId:'turn',turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'done'}]}}})}),Number(process.env.FIXTURE_COMPLETE_DELAY||0));
       }, 10);
     });
   }
@@ -262,10 +262,10 @@ globalThis.WebSocket = class {
     tooSlow = exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
       'wait', '--thread', slowThread, '--queue-patience-min', '5', '--alt', 'route.mjs --exclude-model gpt-6-astra'],
     { env: { ...env, FIXTURE_PATIENCE_THREAD: slowThread, FIXTURE_INTERRUPT_LOG: interruptLog,
-      FIXTURE_QUEUE_EVENTS: JSON.stringify([[0, 'queued', 100], [120000, 'queued', 90], [180000, 'queued', 89], [240000, 'queued', 88]]) }, encoding: 'utf8', timeout: 5000 });
+      FIXTURE_QUEUE_EVENTS: JSON.stringify([[0, 'queued', 100], [300000, 'queued', 90], [360000, 'queued', 89], [420000, 'queued', 88]]) }, encoding: 'utf8', timeout: 5000 });
   } catch (e) { tooSlow = e; }
   assert.equal(tooSlow.status, 7);
-  assert.match(tooSlow.stdout, /queue-too-slow: position 90, drain 5\.0\/min, predicted start in 18 min > patience 5 — re-route: route\.mjs --exclude-model gpt-6-astra/);
+  assert.match(tooSlow.stdout, /queue-too-slow: position 90, drain 2\.0\/min, elapsed wait 5\.0 min >= patience 5 — re-route: route\.mjs --exclude-model gpt-6-astra/);
   assert.equal(tooSlow.stdout.match(/queue-too-slow:/g)?.length, 1);
   assert.ok(!/turn completed|final:/.test(tooSlow.stdout), 'completion during cancellation cannot change the exit');
   assert.deepEqual(fs.readFileSync(interruptLog, 'utf8').trim().split('\n').map(JSON.parse), [{threadId:slowThread,turnId:'turn'}]);
@@ -273,22 +273,23 @@ globalThis.WebSocket = class {
     fs.writeFileSync(interruptLog, '');
     const started = performance.now();
     let result; const cancelThread = freshPatienceThread();
-    try { exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
+    try { const stdout=exec(process.execPath, ['--import', patienceTransport, path.join(root, 'codex-worker.mjs'), '--account', 'trae',
       'wait', '--thread', cancelThread, '--queue-patience-min', '30', '--alt', 'schedule TTADK at its reset'],
-    {env:{...env, FIXTURE_PATIENCE_THREAD:cancelThread, FIXTURE_INTERRUPT_LOG:interruptLog, FIXTURE_INTERRUPT_MODE:mode,
-      FIXTURE_QUEUE_EVENTS:JSON.stringify([[0,'queued',887],[120000,'queued',879],[180000,'queued',875],[240000,'queued',872]])},
-      encoding:'utf8',timeout:5000}); } catch (e) { result = e; }
-    assert.equal(result?.status, 7, mode);
-    assert.ok(performance.now() - started < 4500, `${mode}: wrapper must exit promptly without manual interruption`);
+    {env:{...env, FIXTURE_PATIENCE_THREAD:cancelThread, FIXTURE_INTERRUPT_LOG:interruptLog, FIXTURE_INTERRUPT_MODE:mode,FIXTURE_COMPLETE:'1',FIXTURE_COMPLETE_DELAY:'3500',
+      FIXTURE_QUEUE_EVENTS:JSON.stringify([[0,'queued',887],[300000,'queued',879],[360000,'queued',875],[420000,'queued',872]])},
+      encoding:'utf8',timeout:12000}); result={status:0,stdout,stderr:''}; } catch (e) { result = e; }
+    assert.equal(result?.status??0, mode==='close'?7:0, mode);
+    assert.ok(performance.now() - started < 11000, `${mode}: wrapper follows the retained source through completion without manual interruption`);
     assert.equal(result.stdout.match(/queue-too-slow:/g)?.length, 1, mode);
-    assert.match(result.stderr, /queue-cancel-unconfirmed:/);
+    if(mode==='close')assert.ok(result.stderr.includes(`Source trae/${cancelThread}/turn may still be running without its follower`),'disconnect names the retained source in its loud recovery alert');
+    else assert.match(result.stdout, /turn completed/,'an unknown cancellation keeps the source followed until completion');
     assert.equal(fs.readFileSync(interruptLog,'utf8').trim().split('\n').length,1, mode);
   }
   fs.writeFileSync(interruptLog,'');
   let rapid; const rapidThread = freshPatienceThread();
   try { exec(process.execPath,['--import',patienceTransport,path.join(root,'codex-worker.mjs'),'--account','trae',
     'wait','--thread',rapidThread,'--queue-patience-min','30'],{env:{...env,FIXTURE_PATIENCE_THREAD:rapidThread,FIXTURE_INTERRUPT_LOG:interruptLog,
-      FIXTURE_QUEUE_EVENTS:JSON.stringify(Array.from({length:181},(_,i)=>[i*1000,'queued',887-i/15]))},encoding:'utf8',timeout:5000});
+      FIXTURE_QUEUE_EVENTS:JSON.stringify(Array.from({length:301},(_,i)=>[i*1000,'queued',887-i/15]))},encoding:'utf8',timeout:5000});
   } catch(e) { rapid=e; }
   assert.equal(rapid?.status,7,'frequent status notifications retain enough history to estimate drain');
   assert.equal(rapid.stdout.match(/queue-too-slow:/g)?.length,1);

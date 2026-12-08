@@ -225,10 +225,10 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     && (!r.category || r.category === parsed.category) && r.t <= now;
   const terminalReceipts = [];
   for (const r of rows.filter(scopedReceipt)) {
-    if (r.kind === 'queue-cancellation' && r.cancellationResult === 'confirmed-interrupted-no-work')
+    if (r.kind === 'queue-cancellation' && ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(r.cancellationResult))
       terminalReceipts.push({...r,state:'cancelled-no-work'});
     if (r.kind === 'reroute' && r.from?.threadId && r.from?.turnId
-      && (r.cancellationResult ?? r.from.cancellationResult) === 'confirmed-interrupted-no-work')
+      && ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(r.cancellationResult ?? r.from.cancellationResult))
       terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
   }
   if (ownedDir) {
@@ -348,24 +348,28 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   // failures=0. Rebind only the matching, task-scoped cancellation receipt.
   if (flags.actual && parsed.autoRerouteDepth > 0 && ownedDir) {
     const r = metadata(path.join(ownedDir,'reroute.json'));
-    if (sameTask(r) && r.depth === parsed.autoRerouteDepth && typeof r.cancellationEvidenceId==='string' && r.cancellationEvidenceId.length>0
+    // The directly spawned preflight can forecast the post-cancel route. A
+    // pending preview is never reusable cancellation evidence by another run.
+    const preflight = r?.status==='routing' && typeof r.pendingCancellationId==='string' && r.pendingCancellationId===env.ORCH_QUEUE_PREFLIGHT;
+    const evidenceId = preflight ? r.pendingCancellationId : r?.cancellationEvidenceId;
+    if (sameTask(r) && r.depth === parsed.autoRerouteDepth && typeof evidenceId==='string' && evidenceId.length>0
       && r.from && attempts.length===1
       && attempts[0].actual.accountId===r.from.account && attempts[0].actual.modelId===modelId(r.from.model)
       && attempts[0].actual.effort===r.from.effort) {
       const denial = r.reason === 'provider-quota-denied' && personalAccounts.includes(r.from.account) ? metadata(denialFile(shared, r.from.account, personalAccounts)) : null;
       const terminalProviderDenial = denial?.account === r.from.account && denial?.code === 'usageLimitExceeded'
         && array(denial.receipts ?? [denial]).some(receipt => receipt.thread === r.from.threadId && receipt.turn === r.from.turnId)
-        && r.cancellationEvidenceId.startsWith('provider-quota-denied:');
-      const terminalHandoff = r.from.threadId && r.cancellationEvidenceId.startsWith(r.reason + ':')
+        && evidenceId.startsWith('provider-quota-denied:');
+      const terminalHandoff = r.from.threadId && evidenceId.startsWith(r.reason + ':')
         && (r.reason === 'thread-too-large' || r.reason === 'cursor-quota-exhausted' && r.from.account === 'cursor'
           || (['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(r.reason) && r.from.turnId
           && profiles[r.from.account]?.kind === 'ttadk'));
       Object.assign(attempts[0],{
-        state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:r.cancellationEvidenceId,
+        state:terminalHandoff || r.reason === 'provider-quota-denied'?'failed':r.from.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!r.from.workStarted,cancellationEvidenceId:evidenceId,
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
         ...(r.decision === traeStrongDecision && r.reason === 'queue-too-slow' && r.from.workStarted === false
-          && r.from.waitedMin >= TRAE_QUEUE_SKIP_MIN && r.cancellationEvidenceId.startsWith('cancelled-no-work:')
+          && r.from.waitedMin >= TRAE_QUEUE_SKIP_MIN && evidenceId.startsWith('cancelled-no-work:')
           && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           ? { rerouteDecision: traeStrongDecision } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,

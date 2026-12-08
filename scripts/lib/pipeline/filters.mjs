@@ -369,7 +369,7 @@ export function pLaunchMatches(t, s, c, context = {}) {
     const prior = t.previousAttempts.filter((a) => a.taskId === t.taskId && (a.role ?? 'primary') === t.role);
     const personalQueue = !company(candidateParts(s,c).account) && s.personalFallback?.enabled
       && prior.at(-1)?.rerouteReason === 'queue-too-slow'
-      && Number.isFinite(prior.at(-1)?.queueWaitMinutes) && prior.at(-1).queueWaitMinutes >= s.personalFallback.queueWaitMinutes
+      && Number.isFinite(prior.at(-1)?.queueWaitMinutes) && prior.at(-1).queueWaitMinutes >= s.personalFallback.personalQueueWaitMinutes
       && pScopedApproval(t,s,c,context).personalFallback?.quotaApproved;
     const previous = prior.at(-1);
     const denialHandoff = previous?.terminalProviderDenial === true && previous.actual?.accountId !== c.accountId
