@@ -9,10 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS } from '../res/test/run.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
 import { suiteTarget, mini2SuiteSource, suiteParallelism } from '../lib/suite-placement.mjs';
+import { selectChangedSuites } from '../lib/suite-selection.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), root = path.dirname(path.dirname(base));
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
 const noClaim = args.includes('--no-claim');
-const filesAt = args.indexOf('--files'), selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
+const filesAt = args.indexOf('--files');
+let selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
+const changed = args.includes('--changed'), baseAt = args.indexOf('--base'), baseRef = baseAt < 0 ? 'origin/main' : args[baseAt + 1];
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
 const onAt = args.indexOf('--on'), onArg = onAt < 0 ? null : args[onAt + 1];
 const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel');
@@ -25,10 +28,12 @@ const positiveLimit = (at, flag) => {
 const requestedShards = positiveLimit(shardsAt, '--shards');
 const requestedParallel = positiveLimit(parallelAt, '--parallel');
 if (filesAt >= 0 && (!selected?.length || selected.some(name => !name))) throw Error('--files needs comma-separated suite names');
+if (changed && selected) throw Error('--changed and --files are mutually exclusive');
+if (baseAt >= 0 && (!changed || !baseRef || baseRef.startsWith('-'))) throw Error('--base needs a commit or ref and requires --changed');
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--files', '--report', '--on', '--shards', '--parallel'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt].some(at => at >= 0 && index === at + 1))) throw Error('usage: run-all.mjs [--list-failing] [--stop-on-failure] [--no-claim] [--on local|devbox] [--files NAME,...] [--report FILE] [--shards N] [--parallel N]');
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt].some(at => at >= 0 && index === at + 1))) throw Error('usage: run-all.mjs [--files NAME,... | --changed [--base REF]] [--on local|devbox] [--report FILE] [--shards N] [--parallel N] [--list-failing] [--stop-on-failure] [--no-claim]');
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -68,6 +73,19 @@ durations['res-scenarios.mjs:rest'] = durations[resName] * 0.6;
 const ordered = names => names.every(name => durations[name] > 0)
   ? names.toSorted((a, b) => durations[b] - durations[a])
   : names;
+function git(...args) {
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  if (result.status !== 0) throw Error('suite git ' + args[0] + ' failed: ' + (result.error?.message || result.stderr.trim()));
+  return result.stdout.trim();
+}
+if (changed) {
+  const base = git('rev-parse', '--verify', '--end-of-options', baseRef + '^{commit}');
+  const fork = git('merge-base', base, 'HEAD');
+  const files = [...git('diff', '--name-only', '-z', fork, '--').split('\0'),
+    ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0')].filter(Boolean);
+  selected = selectChangedSuites(fs.realpathSync(root), suites.map(suite => suite.name), files);
+  console.log(`Changed-suite selection (${fork.slice(0, 12)}): ${selected.join(', ') || 'none'}`);
+}
 if (selected) {
   for (const name of selected) if (!suites.some(suite => suite.name === name)) throw Error(`unknown suite: ${name}`);
   suites = suites.filter(suite => selected.includes(suite.name));
@@ -79,17 +97,18 @@ const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
 let remoteResults = [];
 let remoteHead;
-const git = (...args) => {
-  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
-  if (result.status !== 0) throw Error('suite git ' + args[0] + ' failed: ' + (result.error?.message || result.stderr.trim()));
-  return result.stdout.trim();
-};
-const chosenOn = process.env.SUITE_REMOTE_CHILD ? 'local' : (explicitOn || (fullRun ? 'devbox' : 'local'));
+const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
+const requireOffload = !remoteChild && (!selected || suites.length > 3);
+if (requireOffload && explicitOn === 'local') throw Error('whole-kit and larger selections must be offloaded; choose at most three focused local suites');
+const chosenOn = remoteChild ? 'local' : (explicitOn || (requireOffload || fullRun ? 'devbox' : 'local'));
+if (changed && suites.length && chosenOn === 'devbox' && git('status', '--porcelain', '--untracked-files=normal')) {
+  throw Error('--changed remote runs use committed HEAD; commit your changes or use --files for up to three focused local suites');
+}
 const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
-const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL') => {
+const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL', localLog = true) => {
   console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
-  if (!result.pass && !listFailing) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
+  if (!result.pass && !listFailing && localLog && result.log) console.log(fs.readFileSync(result.log, 'utf8').slice(-6000));
 };
 const res = process.env.SUITE_RES_BIN || path.join(root, 'scripts/res/res');
 const execute = (exe, argv, options) => new Promise(resolve => {
@@ -197,9 +216,14 @@ async function runRemote(place, remoteSuites) {
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
     const rows = readRemoteBatch(place, group, output, status);
     if (!rows) {
-      if (explicitOn === 'devbox' || status === 0) throw Error(`${place} suite run failed before returning results (${run.error?.message || `exit ${status}`})`);
-      console.warn(`WARNING: ${place} suite unavailable; falling back to local (${run.error?.message || `exit ${status}`})`);
-      for (const name of group) missing.add(name);
+      if (requireOffload) {
+        console.warn(`${place} suite run returned no receipt (${run.error?.message || `exit ${status}`}); no main-mini retry`);
+        for (const file of group) results.set(file, { file, place, pass: false, exit: null, error: 'REMOTE_UNAVAILABLE', durationSec: 0, log: null });
+      } else {
+        if (explicitOn === 'devbox' || status === 0) throw Error(`${place} suite run failed before returning results (${run.error?.message || `exit ${status}`})`);
+        console.warn(`WARNING: ${place} suite unavailable; falling back to local (${run.error?.message || `exit ${status}`})`);
+        for (const name of group) missing.add(name);
+      }
     }
     for (const result of rows ?? []) results.set(result.file, result);
     process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
@@ -217,7 +241,8 @@ async function runRemote(place, remoteSuites) {
   }
   const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (splitRes && name === resName && !results.has(name)));
   const finished = names.filter(name => results.has(name)).map(name => results.get(name));
-  for (const result of finished.filter(result => result.pass)) printResult(result, place);
+  for (const result of finished.filter(result => result.pass || requireOffload))
+    printResult(result, place, undefined, false);
   return { finished, fallback };
 }
 
@@ -246,7 +271,7 @@ const capacity = () => {
   try { return { result, row: Object.values(JSON.parse(result.stdout))[0] ?? null }; }
   catch { return { result, row: null }; }
 };
-const shardFailures = remoteResults.filter(result => !result.pass);
+const shardFailures = requireOffload ? [] : remoteResults.filter(result => !result.pass);
 // A Darwin-only remainder is a small check, not a full Linux fixture batch.
 // Keep a 2 GiB reservation and the same admission/memory guard on main fallback.
 const claimProfile = chosenOn === 'devbox' && [...suites, ...shardFailures].every(suite => suiteTarget(suite.name ?? suite.file) === 'mini2') ? 'light' : 'medium';

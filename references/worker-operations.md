@@ -200,9 +200,9 @@ user decisions the worker must not miss, then absolute paths with an explicit re
 order. A bare path list may be skipped by light workers. Reports include Durable lessons; retain
 only supported facts under the applicable memory policy. Do not edit generated memory files.
 
-Standard full-suite brief sentence: `Run node scripts/test/run-all.mjs; it schedules the supported
-CN-devbox/local split and prints one combined result. Use --on local only when the brief requires
-the whole suite on this machine; never add --no-claim without recording SUITE_NO_CLAIM_REASON.`
+Standard kit-test brief sentence: `Run node scripts/test/run-all.mjs --changed (base origin/main),
+or --files NAME,... for an exact list. Run at most three focused suites locally; larger selections and
+whole-kit sweeps go to leased CN devboxes and Mini2. Commit the tested changes before offloading.`
 
 A task keeps brief.md/report.md; report starts with <=20-line Summary: outcome, changes/commits,
 verification, user decisions and risks. Final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED`,
