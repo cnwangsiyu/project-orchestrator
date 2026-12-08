@@ -175,7 +175,7 @@ export function evaluate(input, config = defaults) {
         }
       }
       pipePgrep = bin === 'pgrep' && node.op === '|';
-      if (on('H2') && bin === 'git' && cwd && local.KIT_LAND !== '1' && pushesMain(a, cwd, rootOf)) return push();
+      if (on('H2') && bin === 'git' && cwd && local.KIT_LAND !== '1' && !local.GIT_DIR && !local.GIT_WORK_TREE && pushesMain(a, cwd, rootOf)) return push();
       const isNode = /^(?:node|nodejs)$/.test(bin) && !opts.some(v => ['-e','-p','--eval','--print','--check','-c'].includes(v));
       const executable = isNode ? a.findIndex((v, i) => i > 0 && !v.startsWith('-')) : 0;
       const script = base(a[executable]);

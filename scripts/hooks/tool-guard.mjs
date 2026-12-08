@@ -9,7 +9,7 @@ export function bashDecision(toolInput, cwd, { config, native = false, host = os
   if (typeof toolInput?.command !== 'string' || !path.isAbsolute(cwd ?? '')) throw Error('bad Bash input');
   return evaluate({ tool: 'Bash', command: toolInput.command, cwd: toolInput.cwd || toolInput.workdir || cwd, host,
     background: native ? toolInput.run_in_background : toolInput.run_in_background === true,
-    env: { KIT_LOCAL_SUITE: env.KIT_LOCAL_SUITE, KIT_LAND: env.KIT_LAND, KIT_ALLOW_PATTERN_KILL: env.KIT_ALLOW_PATTERN_KILL } }, config);
+    env: { GIT_DIR: env.GIT_DIR, GIT_WORK_TREE: env.GIT_WORK_TREE, KIT_LOCAL_SUITE: env.KIT_LOCAL_SUITE, KIT_LAND: env.KIT_LAND, KIT_ALLOW_PATTERN_KILL: env.KIT_ALLOW_PATTERN_KILL } }, config);
 }
 async function stdin() {
   const chunks = []; let size = 0;

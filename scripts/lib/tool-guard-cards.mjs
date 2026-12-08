@@ -23,6 +23,12 @@ export function recordCard(input, project, now = new Date()) {
   if (typeof id !== 'string' || !/^[\w.-]{1,200}$/.test(id) || !answers || typeof answers !== 'object') return false;
   const selected = questions.map(q => answers[q.question]);
   if (selected.some(a => !(typeof a === 'string' && a.trim() || Array.isArray(a) && a.length && a.every(v => typeof v === 'string' && v.trim())))) return false;
+  // Record selected labels, not free-form Other text (which may be private).
+  const labels = selected.flatMap((answer, i) => {
+    const choices = questions[i].options.map(o => o.label);
+    const values = Array.isArray(answer) ? answer : choices.includes(answer) ? [answer] : questions[i].multiSelect ? answer.split(/,\s*/) : [answer];
+    return values.map(v => choices.includes(v) ? v : 'Other');
+  });
   const file = path.join(rulesShared(), 'board/cards.ndjson'), at = now.toISOString();
   const short = { 'video-agent': 'vak', 'webview-followup': 'webview', 'vesdk-mainline': 'webview', 'lynx-view': 'lynx', orchestrator: 'rules' }[project] ?? project;
   const prefix = `C-${at.slice(0, 10).replaceAll('-', '')}-${short}-`;
@@ -37,7 +43,7 @@ export function recordCard(input, project, now = new Date()) {
     const first = questions[0], defaultAt = first.question.match(/\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)\b/)?.[0];
     appendLogLocked(file, [{ ...common, event: 'asked', title: first.question, default: first.options[0].label,
       ...(defaultAt && Number.isFinite(Date.parse(defaultAt)) && { defaultAt: new Date(defaultAt).toISOString() }) },
-    { ...common, event: 'answered', answer: selected.flat().join('; ') }]);
+    { ...common, event: 'answered', answer: labels.join('; ') }]);
     return true;
   }, { timeoutMs: 200, retryMs: 5 });
 }

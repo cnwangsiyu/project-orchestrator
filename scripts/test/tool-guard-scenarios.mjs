@@ -54,6 +54,11 @@ try {
   assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'tool-guard-stats.json'))).H3.blocks, 1);
   const questions = [{ question: 'If no response?', options: [{ label: 'One' }, { label: 'Two' }] }];
   const card = event('', { tool_name: 'AskUserQuestion', session_title: 'Video Agent Kit 主对话', tool_input: { questions }, tool_use_id: 'u-1' });
+  const bun = path.join(path.dirname(process.execPath), 'bun');
+  if (fs.existsSync(bun)) {
+    const run = obj => spawnSync(bun, [cli], { input: JSON.stringify(obj), env, encoding: 'utf8' });
+    assert.equal(run(event('pkill fixture')).status, 2); assert.match(run(card).stdout, /additionalContext/);
+  }
   const lint = call([], card); assert.equal(lint.status, 0); const out = JSON.parse(lint.stdout).hookSpecificOutput;
   assert.match(out.additionalContext, /中文.*推荐.*时间/); assert.equal(out.permissionDecision, undefined);
   assert.equal(call([], { ...card, agent_id: 'sub' }).stdout, '');
