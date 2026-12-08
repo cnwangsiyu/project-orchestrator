@@ -1211,7 +1211,7 @@ def require_terminal_absence(run, run_id):
     """Retry an old identity observation only after every recorded PID is gone."""
     receipt=run_file(run,"receipt.json")
     if (receipt.get("runId") != run_id or type(receipt.get("exit")) is not int
-            or receipt.get("cleanupReady") is not False or receipt.get("failure") != "process-identity-changed"
+            or receipt.get("cleanupReady") is not False or receipt.get("failure") not in ("process-identity-changed", "process-or-metric-evidence-unavailable")
             or receipt.get("remaining") != []):
         raise RuntimeError("terminal identity evidence missing; retained")
     tracked=run_file(run,"tracked.json")

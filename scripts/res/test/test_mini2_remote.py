@@ -565,11 +565,12 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
             self.assertFalse((run/"clean.json").exists())
 
     def test_terminal_identity_retry_requires_absent_pids_and_original_boot(self):
-        for state in ("gone","live","reused","unknown","reboot"):
-            with self.subTest(state=state),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+        for failure, state in ((failure,state) for failure in ("process-identity-changed", "process-or-metric-evidence-unavailable")
+                               for state in ("gone","live","reused","unknown","reboot")):
+            with self.subTest(failure=failure,state=state),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
                 run,row,data=self.retained_run()
                 receipt=json.loads((run/"receipt.json").read_text())
-                m.atomic(run/"receipt.json",{**receipt,"exit":1,"failure":"process-identity-changed","remaining":[]})
+                m.atomic(run/"receipt.json",{**receipt,"exit":1,"failure":failure,"remaining":[]})
                 m.atomic(run/"tracked.json",[row])
                 current={99:{**row,"pid":99,"version":99,"start":[20,0]}} if state=="unknown" else {}
                 identity=None if state in ("gone","unknown","reboot") else {**row,"version":43 if state=="reused" else 42}

@@ -40,10 +40,10 @@ try {
   const lease={...candidate};
   fs.writeFileSync(path.join(out,'intent.json'),JSON.stringify({runId,lease,requestedArtifacts:[]}));
   const calls=[],control=[];
-  let collectFails=true;
+  let collectFails=true, failure='process-identity-changed';
   const runRemote=async(op,data,options)=>{
     calls.push(op);
-    if(op==='inspect') return JSON.stringify([{runId,state:'terminal',terminal:{exit:1,cleanupReady:false,failure:'process-identity-changed'}}]);
+    if(op==='inspect') return JSON.stringify([{runId,state:'terminal',terminal:{exit:1,cleanupReady:false,failure}}]);
     if(op==='collect') {
       assert.deepEqual(data.artifacts,[]);
       if(collectFails) throw Error('fixture collect failed');
@@ -64,12 +64,15 @@ try {
   assert.ok(control[0].includes('return-pending'));
   assert.deepEqual(calls,['inspect','collect','inspect','collect','fetch','reconcile']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8')).clean,true);
+  failure='process-or-metric-evidence-unavailable';
+  assert.equal(await reconcileRun(out,'fixture',{candidate,runRemote,runControl}),0);
+  assert.equal(control.length,2,'dead terminal evidence failure uses the guarded automatic retry');
   const missing=async(op)=>{assert.equal(op,'inspect');return JSON.stringify([{runId,state:'missing'}]);};
   assert.equal(await reconcileRun(out,'fixture',{candidate,runRemote:missing,runControl}),0);
-  assert.equal(control.length,2,'matching prior clean receipt permits return after remote directory retirement');
+  assert.equal(control.length,3,'matching prior clean receipt permits return after remote directory retirement');
   fs.writeFileSync(path.join(out,'reconciled.json'),JSON.stringify({runId:randomUUID(),clean:true}));
   await assert.rejects(reconcileRun(out,'fixture',{candidate,runRemote:missing,runControl}),/cleanup evidence missing/);
-  assert.equal(control.length,2,'foreign receipt cannot release a missing run');
+  assert.equal(control.length,3,'foreign receipt cannot release a missing run');
   const cancellation=[]; let reads=0;
   const cancelled=await cancelAndCollect(async(op,data)=>{
     cancellation.push(op); assert.equal(data.runId,runId);

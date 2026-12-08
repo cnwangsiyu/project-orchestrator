@@ -191,9 +191,10 @@ export function args(argv) {
 export async function main(argv) {
   if (argv[0] === 'reconcile') return reconcile(argv.slice(1));
   if (argv[0] === 'auto-reconcile' && argv.length === 2) {
-    const expected=JSON.parse(argv[1]);
-    const candidate=await readPendingCandidate(expected.slot);
-    if (!isDeepStrictEqual(candidate,expected)) throw Error('retained lease identity mismatch');
+    const runId=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(argv[1]) ? argv[1] : null;
+    const expected=runId ? null : JSON.parse(argv[1]);
+    const candidate=await readPendingCandidate(...(runId ? ['--run-id',runId] : [expected.slot]));
+    if (expected && !isDeepStrictEqual(candidate,expected)) throw Error('retained lease identity mismatch');
     return reconcileRun(candidate.out,candidate.by,{candidate});
   }
   if (argv[0] === 'recover') {
@@ -629,7 +630,7 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
   if (remoteState.state !== 'terminal') throw recoveryError('no-receipt','remote terminal evidence missing; reservation retained');
   const terminal=remoteState.terminal;
   const retryTerminal = !manual && terminal.cleanupReady !== true &&
-    terminal.failure === 'process-identity-changed' && Number.isInteger(terminal.exit);
+    ['process-identity-changed','process-or-metric-evidence-unavailable'].includes(terminal.failure) && Number.isInteger(terminal.exit);
   if (!manual && terminal.cleanupReady !== true && !retryTerminal) {
     throw recoveryError('cleanup-not-ready','remote terminal cleanup requires manual reconciliation');
   }
