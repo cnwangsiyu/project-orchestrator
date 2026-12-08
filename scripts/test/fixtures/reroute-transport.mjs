@@ -3,7 +3,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendNote } from '../../lib/worker-events.mjs';
 import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mjs';
-import { saveQueue } from '../../lib/worker-queue.mjs';
+import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const setupBudget = config.functionalSetupBudget === true ? [60, 1000] : config.functionalSetupBudget;
 if (setupBudget) {
@@ -37,7 +37,7 @@ const source = model === config.source && account === (config.sourceAccount ?? '
 const threadId = (terminalHandoff || config.distinctLaneThread) && !source ? 'fresh-successor' : 'fixture';
 const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 globalThis.WebSocket = class {
-  constructor() { setImmediate(() => this.onopen()); }
+  constructor() { this.choiceReads=0;setImmediate(() => this.onopen()); }
   close() {}
   send(raw) {
     const m = JSON.parse(raw);
@@ -46,6 +46,15 @@ globalThis.WebSocket = class {
     if (m.method === 'turn/interrupt' && config.cancel === 'silent') return;
     if (m.method === 'turn/interrupt') this.interrupted = true;
     setImmediate(() => {
+      if (source && config.rejectSelectedOptionBeforeInterrupt && m.method==='thread/read') {
+        let decision;try {decision=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'})));}catch{}
+        if (decision?.status==='choosing' && ++this.choiceReads===2) {
+          const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
+          const chosen=decision.choice.option;
+          snapshot.lanes.find(lane=>lane.accountId===chosen.account&&lane.modelId===chosen.model).selectable=false;
+          fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
+        }
+      }
       if (fail && config.mode === 'model-not-found-rpc' && m.method === 'thread/start') {
         this.onmessage({ data: JSON.stringify({ id: m.id, error: { code: -32602, message: 'Unsupported request',
           data: { codexErrorInfo: 'modelNotFound' } } }) });
@@ -173,7 +182,7 @@ globalThis.WebSocket = class {
             let stdout='',stderr='';
             chooser.stdout.on('data',chunk=>{stdout+=chunk;});chooser.stderr.on('data',chunk=>{stderr+=chunk;});
             chooser.on('close',status=>{
-              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/choice-result',status,stdout,stderr})+'\n');
+              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/choice-result',status,stdout,stderr,decisionStatus:config.rejectSelectedOptionBeforeInterrupt?JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'}))).status:null,queueState:config.rejectSelectedOptionBeforeInterrupt?readQueue(queueHome({account}), 'fixture').state:null})+'\n');
               if(config.chooseDuringTool && !config.endWithPending) {
                 // A new waiting notification, not the cached sample during the
                 // tool, is the authority to attempt the recorded choice.

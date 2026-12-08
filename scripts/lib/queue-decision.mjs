@@ -108,6 +108,9 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   const {snapshot} = context;
   const c = enumerateCandidates(context.task,snapshot).candidates.find(c=>c.id===candidateId);
   if (!c) throw Error('selected tuple is no longer in the current catalog');
+  // Normal Astra options use the real overflow policy, including its Sol-pool checks.
+  // An option preview must not invent an escalation to make a rejected tuple eligible.
+  if (context.task.tier==='normal' && isAstra(c.modelId)) requireFloor=true;
   const account = candidateParts(snapshot,c).account, attemptId=`queue-choice:${decisionId}`;
   const actual = context.args && routeFlag(context.args, 'actual');
   const flags={...context.task.flags,...(actual ? {actual} : {}),'exclude-lane':[context.task.flags['exclude-lane'],`${row.account}:${row.model}`].filter(Boolean).join(','),
@@ -143,6 +146,10 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   return {...view, belowTier, candidateAudit:candidateAudit(plan,snapshot)};
 }
 
+export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => !!route
+  && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
+  && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
+
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview') {
   const eligibleRows=[], automaticRows=[], options=[], groups=new Map(), healthyCurrent=new Set();
   const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
@@ -158,7 +165,7 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
   const solFallbackDue = sourceIsPreferredSol && (switchDue || queueDelay > TRAE_QUEUE_SKIP_MIN
     || queue.position > 0 && queue.drainPerMin === 0 || sourceEstimate?.stalled
     || sourceEstimate?.balance?.admission?.queueExceeded || !source || !pAvailable(context.task, context.snapshot, source).ok);
-  const executable = route => route.pick?.command && !route.blocked && !route.needsUserOK.length && !route.redeemFirst;
+  const executable = queueOptionDispatchable;
   const efforts = ['low','medium','high','xhigh','max'];
   for (const c of [...candidates].sort((a,b)=>efforts.indexOf(a.effort)-efforts.indexOf(b.effort))) {
     if (c.accountId===row.account&&c.modelId===row.model) continue;
@@ -170,6 +177,7 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       route=executable(strict) ? strict : groups.has(group) ? null : queueOptionPlan(context,row,queue,c.id,decisionId);
     } catch { continue; }
     const r=route?.plan.trace?.candidates.find(r=>r.candidate.id===c.id);
+    if (!queueOptionDispatchable(route,{allowApproval:true})) continue;
     if (!r || r.predicates.some(p=>!p.ok&&!p.gate&&!p.gates?.length)) continue;
     groups.set(group,{strict:route===strict, c, route, r, belowTier:strict.belowTier});
   }

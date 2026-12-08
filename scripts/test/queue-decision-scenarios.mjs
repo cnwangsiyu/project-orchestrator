@@ -277,7 +277,7 @@ try {
   const bOption = notice.options.find(o => o.account === 'b' && o.bestEligible);
   assert.ok(bOption);
   assert.equal(queueOptionPlan(f.context,f.row,f.queue,bOption.candidateId,notice.noticeId).pick.account,'b');
-  assert.ok(notice.options.some(o=>o.model===ASTRA&&o.needsUserApproval));
+  assert.ok(notice.options.every(o=>o.model!==ASTRA),'normal work cannot invent a personal Astra escalation');
   assert.ok(notice.options.some(o=>o.model==='opus'&&o.needsUserApproval));
   const hardContext={...f.context,task:createTaskSpec({...f.context.task,category:'debug'})};
   assert.ok(queueOptions(f.row,f.queue,f.launch,now,hardContext).some(o=>o.model==='fable'&&o.needsUserApproval));
@@ -291,15 +291,15 @@ try {
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+18*min,policy,context:f.context,emit}),null);
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+19*min,policy,context:f.context,emit}).noticeCount,3);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,notice.options.find(o=>o.model==='opus').id,null,now).exitCode,8);
-  const astraOption=notice.options.find(o=>o.account==='main'&&o.model===ASTRA);
-  assert.equal(requestQueueChoice(f.row,notice.noticeId,astraOption.id,null,now).exitCode,8);
-  const grant=astraOption.approvalCommand.replace('<actual user decision reference>','fixture-user-decision')
+  const approvedOption=notice.options.find(o=>o.model==='opus');
+  assert.equal(requestQueueChoice(f.row,notice.noticeId,approvedOption.id,null,now).exitCode,8);
+  const grant=approvedOption.approvalCommand.replace('<actual user decision reference>','fixture-user-decision')
     .replace('<approval expiry ISO>',new Date(Date.now()+3600000).toISOString());
   const approved=spawnSync('/bin/sh',['-c',grant],{encoding:'utf8',timeout:10000});
   assert.equal(approved.status,0,approved.stderr+approved.stdout);
   f.raw.approvals=JSON.parse(fs.readFileSync(path.join(tmp,'route-approvals.json')));
   fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
-  assert.equal(requestQueueChoice(f.row,notice.noticeId,astraOption.id,approved.stdout.trim(),Date.now()).exitCode,3);
+  assert.equal(requestQueueChoice(f.row,notice.noticeId,approvedOption.id,approved.stdout.trim(),Date.now()).exitCode,3);
   settleQueueChoice(f.row,'waiting',now);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,'park',null,now).exitCode,3);
   assert.ok(claimQueueChoice(f.row));assert.equal(claimQueueChoice(f.row),null,'only one follower may execute an owner choice');
@@ -443,13 +443,25 @@ try {
   assert.equal(hardPlan.plan.task.previousAttempts[0].state,'interrupted');
   assert.equal(hardPlan.blocked,false);
   console.log('PASS mid-turn hard queue lists personal Astra with honest interrupted-work evidence');
+  f=fixture(true);
+  f.raw.accounts.find(a=>a.id==='trae').catalog.push('gpt-6.2-astra');
+  f.raw.models.push({...f.raw.models[0],id:'gpt-6.2-astra'});
+  f.raw.lanes.push({...f.raw.lanes[0],id:'trae:gpt-6.2-astra',modelId:'gpt-6.2-astra',position:0,readyAt:now,mode:'priority',loadPercent:10,queueState:'ready'});
+  f.raw.accounts.find(a=>a.id==='trae').quota.push({bucketId:'gpt-6.2-astra',priority:'available',usage:{used:0,limit:100,remaining:100,resetsAt:now+min}});
+  const normalContext={...f.context,snapshot:createSnapshot(f.raw),task:createTaskSpec({...f.context.task,category:'implement',tier:'normal'})};
+  const normalOptions=queueOptions(f.row,f.queue,f.launch,now,normalContext);
+  assert.ok(normalOptions.every(o=>o.model!=='gpt-6.2-astra'),'neither manual nor automatic preview invents normal Astra overflow while Sol serves');
+  f.raw.lanes.filter(l=>l.modelId===SOL).forEach(l=>{l.selectable=false;});
+  const overflowContext={...normalContext,snapshot:createSnapshot(f.raw)};
+  assert.ok(queueOptions(f.row,f.queue,f.launch,now,overflowContext).some(o=>o.model==='gpt-6.2-astra'&&o.bestEligible),'the real scoped normal overflow remains eligible when Sol cannot serve');
+  console.log('PASS normal Astra options use the dispatch overflow filters');
   for(const [label,selection,ttReady] of [['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
     ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},false],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
     ['mid-deferred',{id:'park'},false],['mid-no-fresh',{id:'park'},false],['mid-ended-pending',{id:'park'},false],['mid-reporting',null,false],['mid-items-only',null,false],['mid-server-request',null,false],
     ['mid-complete-race',{id:'park'},false],
-    ['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
+    ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-unconfirmed',{account:'main',model:SOL},false],
     ['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady);
@@ -481,7 +493,7 @@ try {
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const cancelCase=label.startsWith('cancel-');
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
-    const expectInterrupt=firstAuto||label==='legacy-disabled'||manualInterrupt;
+    const expectInterrupt=label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
     const followerTimeoutMs=20000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
@@ -502,6 +514,7 @@ try {
     if (label==='mid-no-fresh') config.noFreshQueue=true;
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
+    if(label==='dispatch-filter-rejected')config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
     assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}`);assert.equal(r.status,cancelCase?7:0,r.stderr+r.stdout);
@@ -534,7 +547,7 @@ try {
     // Park and Claude dispatch can exit the fixture follower before its
     // asynchronous owner subprocess's close callback; their outcomes are
     // covered by the reattach receipt and tracked launcher assertions.
-    if(selection && !config.chooseDuringTool && !cancelCase && selection.id!=='park' && label!=='claude-approved') {
+    if(selection && !config.chooseDuringTool && !cancelCase && selection.id!=='park' && !['claude-approved','dispatch-filter-rejected'].includes(label)) {
       const result=calls.find(c=>c.method==='fixture/choice-result');
       assert.equal(result?.status,0,result?.stderr??label);assert.equal(JSON.parse(result.stdout).applied,true,label);
     }
@@ -568,6 +581,14 @@ try {
       assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='main'));
       const reroute=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
       assert.ok(reroute.route.pick.approvalRef?.startsWith('standing:'));assert.equal(reroute.route.needsUserOK.length,0);
+    }
+    if(label==='dispatch-filter-rejected') {
+      assert.equal(calls.filter(call=>call.method==='turn/start').length,1,'rejected selected option starts no replacement');
+      const choice=calls.find(call=>call.method==='fixture/choice-result');
+      assert.equal(choice.decisionStatus,'waiting','failed eligibility re-arms the source notice');
+      assert.equal(choice.queueState,'queued','failed eligibility retains the queued source');
+      assert.equal(choice.status,8);
+      assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(label==='claude-approved') {

@@ -82,7 +82,7 @@ import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult,
-  queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueChoiceSafety } from './lib/queue-decision.mjs';
+  queueSourceArgs, queueRouteContext, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety } from './lib/queue-decision.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
 import { sharedCliEnv, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, retirementHint, recordRetirementEvidence, claimWorkerHandoff } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
@@ -2244,8 +2244,11 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if (option?.type==='switch' && REROUTE_DEPTH>=2) throw Object.assign(Error('at most two reroute hops; original queue retained'),{exitCode:10});
       const automatic=state.choice.decidedBy==='auto';
       const requireFloor=automatic || state.choice.requestedOptionId==='best' || option?.bestEligible;
-      let sourceQueue = state.queue;
+      let sourceQueue = state.queue, checkedRoute=null;
       const select=()=>{
+        // The source cancellation changes queue observations. Dispatch the exact
+        // plan checked immediately before it; never choose a different option afterward.
+        if (cancelSent) return checkedRoute;
         const context=queueRouteContext(ownerRow,ownerLaunch);
         if(automatic) {
           const policy=queuePolicy();
@@ -2268,8 +2271,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         }
         return queueOptionPlan(context,ownerRow,state.queue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
       };
-      if(option?.type==='switch') {const route=select();if(route.blocked||route.needsUserOK.length||!route.pick?.command||route.signing||route.redeemFirst||route.deferred||route.deferUntil)
-        throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});}
+      const validateOption = () => {
+        checkedRoute=select();
+        if (!queueOptionDispatchable(checkedRoute))
+          throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+      };
+      if(option?.type==='switch') validateOption();
       // Snapshot/approval work may take time. Reconcile again immediately before
       // interruption so a queue that started work during option validation wins.
       const current=(await bounded(readTurns(threadId))).find(t=>t.id===turnId);
@@ -2277,6 +2284,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         deferQueueChoice(ownerRow,state.choice);handingOff=false;return;
       }
       const currentError=reconcile(current);if(currentError)throw Error(currentError);
+      if(option?.type==='switch') validateOption();
       cancelSent=true;await bounded(call('turn/interrupt',{threadId,turnId}));
       const after=(await bounded(readTurns(threadId))).find(t=>t.id===turnId);
       if(after&&['completed','failed'].includes(after.status)){terminalTurn=after;throw Error('turn ended during queue choice');}
