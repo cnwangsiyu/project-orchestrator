@@ -134,6 +134,9 @@ function explainGateFailures(root, run, base, tip, rows, env, round) {
     const checked = spawnSync(process.execPath, argv, { cwd: clean, env, timeout: 4 * 60 * 60 * 1000,
       killSignal: 'SIGTERM', stdio: 'inherit' });
     const baseline = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : [];
+    if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
+      throw Error(`baseline suite changed its checkout; retained: ${clean}`);
+    }
     for (const file of failed) {
       const matches = Array.isArray(baseline) ? baseline.filter(row => row.file === file) : [];
       const row = matches.length === 1 ? matches[0] : null;
@@ -148,12 +151,9 @@ function explainGateFailures(root, run, base, tip, rows, env, round) {
       result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
     }
     if (checked.error || checked.signal) result('BASELINE', 'INFO', 'comparison did not finish normally');
-    if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
-      throw Error(`baseline suite changed its checkout; retained: ${clean}`);
-    }
     git(root, 'worktree', 'remove', clean);
   } catch (error) {
-    result('BASELINE', 'INFO', `UNCONFIRMED: ${error.message}; inspect ${clean}`);
+    for (const file of failed) result('BASELINE', 'INFO', `${file}: UNCONFIRMED; ${error.message}; inspect ${clean}`);
   }
 }
 

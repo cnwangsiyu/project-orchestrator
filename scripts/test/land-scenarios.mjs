@@ -51,8 +51,9 @@ if (behavior==='move' && first) execFileSync('git',['-C',base+'/advance','push',
 const names=args[args.indexOf('--files')+1].split(',');
 const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
 if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
+if (behavior==='baseline-dirty' && !candidate) fs.appendFileSync('task.txt','fixture dirty baseline\\n');
 const timedOut=behavior==='pre-existing-timeout';
-const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable'].includes(behavior) && candidate);
+const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate);
 fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:!failed,exit:timedOut?null:failed?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}))}));
 if (failed) process.exit(1);
 `);
@@ -135,7 +136,7 @@ try {
     assert.equal(failing.remoteHead(), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
   }
-  for (const [behavior, classification] of [['pre-existing', 'pre-existing'], ['pre-existing-timeout', 'pre-existing'], ['caused', 'caused by this change'], ['baseline-unavailable', 'UNCONFIRMED']]) {
+  for (const [behavior, classification] of [['pre-existing', 'pre-existing'], ['pre-existing-timeout', 'pre-existing'], ['caused', 'caused by this change'], ['baseline-unavailable', 'UNCONFIRMED'], ['baseline-dirty', 'UNCONFIRMED']]) {
     const failing = fixture(`R-explain-${behavior}`, behavior);
     const bad = await failing.invoke();
     assert.match(bad.lines, /GATE FAIL/);
