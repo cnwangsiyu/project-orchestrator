@@ -3656,9 +3656,13 @@ try:
                             print('  %s STALE slot=%s holder=%s age_seconds=%d reclaim=%s' % (kind.lower(), id, hold.get('by', '?'), age, reclaim))
                         previous = info(directory).get('reclaimed_from')
                         if previous: print('  %s reclaimed slot=%s previous_holder=%s' % (kind.lower(), id, previous))
-    if action == 'scores':
+    def print_status_capacity():
         print_scores()
         print_build_capacity()
+        if not request:
+            machine_helpers['overdue_limits'](root, datetime.datetime.now(datetime.timezone.utc).date())
+    if action == 'scores':
+        print_status_capacity()
         committed = True; sys.exit(0)
     if action == 'cleanup-pending-status':
         for id in rows:
@@ -3701,8 +3705,7 @@ try:
             print('%-16s %-9s %-9s %-12s %-34s %s' % (id, kind, policy, '-', holder, detail))
         if warn_short_pid:
             print('res: short-lived holder PID; use scripts/heavy-build.sh <command...>; lock, build and return must share one long-lived process', file=sys.stderr)
-        print_scores()
-        print_build_capacity()
+        print_status_capacity()
         for category in ('build', 'lane', 'pool'):
             parent = os.path.join(root, category + '-waiters')
             if not os.path.isdir(parent): continue
@@ -5143,13 +5146,8 @@ cmd_log() { [ -f "$LOG" ] && tail -n "${1:-20}" "$LOG" || true; }
 case "${1:-}" in
   status)
     shift; cmd_status "$@"
-    if [ "$#" -eq 0 ]; then
-      if local_registry_dynamic; then
-        local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
-      fi
-      "$RES_PYTHON" -B -c "$RES_MACHINE_SOURCE
-import sys
-overdue_limits(sys.argv[1], datetime.datetime.now(datetime.timezone.utc).date())" "$RES_DIR"
+    if [ "$#" -eq 0 ] && local_registry_dynamic; then
+      local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
     fi
     if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
   place-hint) shift; python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from placement import local_hint, mini; local_hint(mini.root_dir(), *sys.argv[2:])' "$(dirname "$(realpath "$RES_SELF_COMMAND")")" "$@" ;;
