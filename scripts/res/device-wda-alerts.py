@@ -54,17 +54,28 @@ buttons = {
 }
 
 
-def classify_alert(title, labels, app, grant, dismiss):
+def blocked_kind(text):
+    return next((kind for kind, pattern in never if re.search(pattern, text, re.IGNORECASE)), None)
+
+
+def classify_alert(title, labels, app, grant, dismiss, body=()):
     # iOS varies typographic quotes; normalize only these delimiters, not names.
-    for kind, pattern in never:
-        if re.search(pattern, title, re.IGNORECASE):
-            return kind, None
+    blocked = blocked_kind('\n'.join((title, *body)))
+    if blocked:
+        return blocked, None
     match = [(kind, locale) for kind, variants in titles.items() for locale, text in variants
              if title in (text.format(app=app), text.replace('"{app}"', '\u201c{app}\u201d').format(app=app),
                           text.replace('\u201c{app}\u201d', '"{app}"').format(app=app))]
     if len(match) != 1:
         return 'unrecognized', None
     kind, locale = match[0]
+    # Routing dialogs may identify a second app in the message, not the title.
+    if kind in ('open-in', 'paste') and any(line.strip() for line in body):
+        return 'unrecognized', None
+    for line in body:
+        for pattern in (r'"([^"\n]+)"', r'\u201c([^\u201d\n]+)\u201d', r'\u300c([^\u300d\n]+)\u300d'):
+            if any(name != app for name in re.findall(pattern, line)):
+                return 'unrecognized', None
     if kind not in (default_kinds if grant is True else grant or ()):
         return kind, None
     if kind == 'tracking':

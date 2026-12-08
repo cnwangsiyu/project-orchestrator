@@ -21,6 +21,7 @@ module.exports = ({ port, bundle, s }) => {
     let value = null;
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
     const scene = state.wdaSystemAlerts?.[0];
+    const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: 896 };
     else if (route === '/appium/settings') value = {
@@ -36,16 +37,18 @@ module.exports = ({ port, bundle, s }) => {
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
     } else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
-      if (scene) value = scene.title + '\nFixture purpose';
+      if (scene) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
       else {
         response.statusCode = 404;
         value = { error: s.wdaAlertUnknown ? 'unknown command' : 'no such alert' };
       }
     } else if (route === '/source' && scene) {
+      const sourceMessage = scene.sourceMessage ?? message;
       value = '<AppiumAUT><XCUIElementTypeApplication name="' + (scene.appOwned ? 'Device Fixture' : 'SpringBoard') +
         '"><XCUIElementTypeAlert visible="true"><XCUIElementTypeStaticText visible="true" label="' +
-        escape(scene.title) + '"/>' + scene.buttons.map(label =>
+        escape(scene.title) + '"/>' + (sourceMessage ? '<XCUIElementTypeStaticText visible="true" label="' +
+        escape(sourceMessage) + '"/>' : '') + scene.buttons.map(label =>
         '<XCUIElementTypeButton visible="true" enabled="true" label="' + escape(label) + '"/>').join('') +
         (scene.secure ? '<XCUIElementTypeSecureTextField visible="true"/>' : '') +
         '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';

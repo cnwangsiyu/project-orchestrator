@@ -55,6 +55,8 @@ for (const [scene, full] of [[cases[2][1], 'Allow Full Access'], [cases[2][2], '
 }
 samples.push([camera.title, ['Allow', 'Allow', "Don't Allow"], appName, true, false, ['camera', null]]);
 samples.push([camera.title, camera.buttons, appName, true, true, ['camera', "Don't Allow"]]);
+samples.push([camera.title, camera.buttons, appName, true, false, ['Enter Device Passcode'], ['passcode', null]]);
+samples.push([camera.title, camera.buttons, appName, true, false, ['Used by "Another App".'], ['unrecognized', null]]);
 const policy = fs.readFileSync(new URL('../res/device-wda-alerts.py', import.meta.url), 'utf8');
 const checked = spawnSync('python3', ['-B', '-c', policy + '\n' + [
   'import json, sys',
@@ -90,7 +92,17 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   blocked('USAGE', 'alert', id, ...args);
   blocked('USAGE', 'alert', id, ...args, '--accept', '--dismiss');
   assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...base, ...approval('C-no-alert-grant'), '--accept').alertKind, 'camera');
-  blocked('ALERT_PRESENT', 'tap', id, ...tap);
+  assert.equal(evidence('ALERT_PRESENT', 'tap', id, ...tap).alertKind, 'camera');
+  assert.equal(evidence('ALERT_PRESENT', 'tap', id, ...base, ...approval('C-no-alert-grant'), '--element-id', 'fixture.record', '--auto-alerts').alertKind, 'camera');
+  for (const [scene, kind] of [
+    [{ ...camera, message: 'Enter Device Passcode' }, 'passcode'],
+    [{ ...camera, message: 'Used by "Another App".' }, 'unrecognized'],
+    [{ ...camera, sourceMessage: 'Mismatched body' }, 'camera'],
+    [{ ...cases.at(-1)[1], message: 'From Another App' }, 'unrecognized'],
+  ]) {
+    update({ wdaSystemAlerts: [scene] });
+    assert.equal(evidence('ALERT_PRESENT', 'alert', id, ...args, '--accept').alertKind, kind);
+  }
 
   for (const scene of [{ ...camera, appOwned: true }, { ...camera, secure: true }, { ...camera, buttons: ['Allow', 'Allow'] },
     { ...camera, title: camera.title.replace(label, 'Other App') }, { ...camera, title: 'Password: fixture-private' }]) {
@@ -115,6 +127,10 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.match(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8'),
     /action=alert .*approved-card=C-fixture-alert alert=\{"kind":"camera","button":"Allow","appName":"Device Fixture","at":.*"screenshot":.* result=HANDLED/);
 
+  update({ wdaDefaultAlert: 'accept' });
+  blocked('IOS_TAP_UNAVAILABLE', 'launch', id, ...args, '--auto-alerts');
+  assert.ok(!calls().some(row => row.tool === 'xcrun' && row.args.includes('launch')));
+  update({ wdaDefaultAlert: '' });
   update({ wdaSystemAlerts: Array.from({ length: 6 }, () => camera) });
   const before = systemClicks().length;
   const limited = evidence('ALERT_PRESENT', 'launch', id, ...args, '--auto-alerts');

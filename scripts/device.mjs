@@ -877,6 +877,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp || replacement)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
+    if (iosTap && app.name !== row.name) fail('APP_GUARD_REFUSED', 'iOS tap and alerts require the exact registered display name');
     if (action === 'prepare-replacement' && app.sha256 && !app.split) approval.check({ restoreSha256: app.sha256 });
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
@@ -916,9 +917,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     return async (mode, request) => {
-      const result = await invoke('python3', ['-B', '-c', mode === 'alert' ? alerts + '\n' + source : source,
+      const result = await invoke('python3', ['-B', '-c', alerts + '\n' + source,
         lease.target, session, JSON.stringify(request), ...profile.wda.viewport.map(String), mode],
-      { timeout: 55_000, operation: mode === 'tap' && !request.readOnly || mode === 'alert' && !!request.proof });
+      { timeout: 55_000, operation: mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (result.code !== 0 || result.timedOut) {
         fail(mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
       }
@@ -1008,7 +1009,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let tapped = false;
     try {
       for (;;) {
-        const view = await wda('tap', { bundle: app.bundle, pid: pids[0], kind, value, readOnly: tapped });
+        const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, readOnly: tapped });
         tapped ||= view.tapped === true;
         if (view.status === 'PASS') break;
         if (view.status === 'ALERT_PRESENT' && alerts) {
@@ -1019,7 +1020,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
-          ...(view.status === 'ALERT_PRESENT' && { alertTitle: masked(view.alertTitle) }),
+          ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle) }),
         });
       }
       outcome = 'PASS';
@@ -1739,6 +1740,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts['auto-alerts']) {
         wda = await iosWda(opts, app.bundle);
         if (opts.out) Array.from({ length: 5 }, (_, i) => opts.out + '.alert-' + (i + 1) + '.png').forEach(taskOutputAvailable);
+        const preflight = await wda('tap', { bundle: app.bundle, checkBinding: true });
+        if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'launch requires an app-bound WDA session with blanket alert automation off');
       }
       await trustPreflight(app, 'launch', opts);
       const launched = await launch(opts, app);
