@@ -1,6 +1,5 @@
 import { readProjectAliases } from '../project-aliases.mjs';
 import { taskConstraintHash } from './taskspec.mjs';
-import { resetApprovalRef } from '../reset-redemption.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
 import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from '../cursor-lane.mjs';
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
@@ -51,7 +50,7 @@ export function approvalIdentityMatches(t, record, scope, aliases) {
 
 export function matchingApproval(t, s, c, action, bypass = false) {
   if (action === 'personal-quota' && (['image-gen','claude-tools'].includes(t.category))) return true;
-  return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && (action !== 'reset-redemption' || !a.consumed && resetApprovalRef(a.id) && resetApprovalRef(a.userDecisionRef))
+  return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && (action !== 'reset-redemption' || !a.consumed && a.userDecisionRef)
     && a.grantedAt <= s.decisionAt && s.decisionAt < a.expiresAt && a.scopes.some((p) => approvalIdentityMatches(t, a, p)
       && p.roles.includes(t.role) && p.action === action && p.accounts.includes(c.accountId)
       && (action !== 'reset-redemption' || p.cardId === known(candidateParts(s,c).account.budget)?.redemption?.cardId)
@@ -108,11 +107,11 @@ export function pAvailable(t, s, c, context = {}) {
   if (known(a.providerDenied) === true && a.kind === 'chatgpt' && card?.cardId && !t.flags['no-redeem']) {
     const approval = matchingApproval(t, s, c, 'reset-redemption');
     const code = 'RESET_REDEMPTION_OK_REQUIRED';
-    const text = approval ? `Reset-card approval ${approval.id} on ${a.id}; redeem the approved card separately and refresh quota before launch.`
+    const text = approval ? `Reset-card approval ${approval.userDecisionRef} on ${a.id}; redeem the approved card separately and refresh quota before launch.`
       : `Reset card due on ${a.id}: ask the user (card). If unanswered, do not redeem. Refresh quota after approved redemption.`;
     const gate = approvalGate(t, c, 'reset-redemption', code, text);
     return deny('pAvailable', code, text, c, { gate: { ...gate, scope: { ...gate.scope, cardId: card.cardId },
-      ...(approval ? { state: 'wait', approvalRef: approval.id } : {}) } });
+      ...(approval ? { state: 'wait', approvalRef: approval.userDecisionRef } : {}) } });
   }
   // Do not replace a queued HARD Astra turn with an unservable company Sol.
   // This is a startability check, not a quality floor from the unused Astra.

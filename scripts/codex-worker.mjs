@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { claimResetRedemption, resetApprovalRef } from './lib/reset-redemption.mjs';
+import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
@@ -166,9 +166,15 @@ for (let i = 1; i < argv.length; i++) if (argv[i].startsWith('--')) {
   earlyOpts[key] = key === 'force-large' || key === 'needs-res' || key === 'background' || key === 'no-browser-preflight' || key === 'headless-playwright' || key === 'no-headless-playwright' || (key === 'require-model' && !['on', 'off'].includes(argv[i + 1]))
     || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
 }
-if (argv[0] === 'reset-credit-use' && (!resetApprovalRef(earlyOpts['user-ok']) || typeof earlyOpts.key !== 'string' || typeof earlyOpts.credit !== 'string')) {
-  process.stderr.write('reset-credit-use: ask the user (card); pass --user-ok <approval ref>, --credit <id> and --key <uuid>\n');
-  process.exit(2);
+if (argv[0] === 'reset-credit-use') {
+  if (!resetApprovalRef(earlyOpts['user-ok'], { account: account ?? 'main', cardId: earlyOpts.credit })) {
+    process.stderr.write(`reset-credit-use: ${resetCardHelp}\n`);
+    process.exit(2);
+  }
+  if (typeof earlyOpts.key !== 'string' || typeof earlyOpts.credit !== 'string') {
+    process.stderr.write('usage: codex-worker --account <name> reset-credit-use --user-ok <card-id> --credit <id> --key <uuid>\n');
+    process.exit(2);
+  }
 }
 if (argv[0] === 'queue-choice') {
   const {requestQueueChoice,noticeRow}=await import('./lib/queue-decision.mjs');
