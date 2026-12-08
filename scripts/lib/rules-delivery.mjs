@@ -62,10 +62,10 @@ const nextSeen = (seen, input, digest) => {
 
 // Hold the nonblocking lock through output and commit. A competing hook re-reads the merged state;
 // only successful output is acknowledged. A crash before commit leaves the version eligible for retry.
-export const withRulesDelivery = async (input, seen, { initial = false } = {}, action) => {
+export const withRulesDelivery = async (input, seen, { initial = false, digest: pinnedDigest } = {}, action) => {
   const previous = seen[input.session_id];
   if (!previous && !initial) return action(null);
-  const digest = parseDigest(await readSmall(digestFile()));
+  const digest = pinnedDigest ?? parseDigest(await readSmall(digestFile()));
   if (previous?.version && compareVersion(previous.version, digest.version) >= 0) return action(null);
   const file = seenFile(), lock = `${file}.lock`, tmp = `${file}.${process.pid}`;
   let locked = false;
@@ -86,7 +86,7 @@ export const withRulesDelivery = async (input, seen, { initial = false } = {}, a
     if (Buffer.byteLength(data) > SEEN_LIMIT) throw Error('rules seen state too large');
     // Stage before output so write failures stay silent without advancing the seen version.
     await fs.writeFile(tmp, data, { mode: 0o600 });
-    const rules = { digest, reason, delivered: false };
+    const rules = { digest, reason, first: !current, delivered: false };
     const result = await action(rules);
     if (rules.delivered) await fs.rename(tmp, file);
     return result;

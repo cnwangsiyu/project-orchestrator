@@ -7,6 +7,8 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { REPLY_LANGUAGE_REMINDER } from '../lib/reply-language.mjs';
+import { fixedWorkerInstructions, WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';
+import { ownerPlaybook } from '../render-owner-playbook.mjs';
 import { auditGlobalRules } from '../lib/global-rules-audit.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -41,6 +43,15 @@ try {
   fs.writeFileSync(digestFile, digest(v1));
   const firstContext = run('rules-digest-hook.mjs', start('mid')).hookSpecificOutput.additionalContext;
   assert.match(firstContext, /First injection/);
+  const playbook = fs.readFileSync(new URL('../../references/owner-playbook.md', import.meta.url), 'utf8');
+  assert.equal(playbook, ownerPlaybook());
+  assert.ok(playbook.split('\n').length <= 40);
+  assert.ok(firstContext.includes(playbook.trim()));
+  for (const note of [WORKER_NOTES.kitSuites, WORKER_NOTES.pidOnly]) {
+    assert.ok(fixedWorkerInstructions().includes(note));
+    assert.ok(fixedWorkerInstructions({ vendor: 'claude' }).includes(note));
+    assert.ok(playbook.includes(note));
+  }
   assert.equal(firstContext.split('\n').at(-1), REPLY_LANGUAGE_REMINDER);
   const initial = seen().mid;
   assert.equal(initial.version, v1); assert.equal(initial.host, os.hostname()); assert.equal(initial.title, 'mid 主对话');
@@ -76,7 +87,13 @@ try {
   assert.doesNotMatch(resumed.hookSpecificOutput.additionalContext, /Unchanged|# Global Rules/);
   assert.match(resumed.hookSpecificOutput.additionalContext, /Removed\/replaced:\n- New version test rule/);
   assert.equal(seen().mid.version, v3);
-  assert.match(run('rules-digest-hook.mjs', start('mid', { source: 'compact' })).hookSpecificOutput.additionalContext, /No changes/);
+  for (const source of ['startup', 'resume', 'compact']) {
+    const context = run('rules-digest-hook.mjs', start('mid', { source })).hookSpecificOutput.additionalContext;
+    assert.match(context, /No changes/);
+    assert.ok(context.includes(playbook.trim()), source);
+    assert.match(context, /## Orchestrator Rules\n- Unchanged orchestrator rule/);
+    assert.doesNotMatch(context, /## Worker Rules/);
+  }
   assert.equal(run('worker-inbox-hook.mjs', start('mid', { source: 'compact' })), null);
   console.log('PASS SessionStart reuses delta and ack; the other existing hook never repeats it');
 
@@ -101,13 +118,16 @@ try {
   const goodState = fs.readFileSync(stateFile, 'utf8');
   for (const corrupt of ['{broken', '[]', 'null', '', '{"mid":null}', '{"__versions":[]}']) {
     fs.writeFileSync(stateFile, corrupt);
-    assert.equal(stop('combined'), null); assert.equal(run('rules-digest-hook.mjs', start('combined')), null);
+    assert.equal(stop('combined'), null);
+    assert.ok(run('rules-digest-hook.mjs', start('combined')).hookSpecificOutput.additionalContext.includes(playbook.trim()));
     assert.equal(fs.readFileSync(stateFile, 'utf8'), corrupt);
   }
   fs.writeFileSync(stateFile, goodState);
   fs.mkdirSync(`${stateFile}.lock`);
   fs.writeFileSync(digestFile, digest(v3, '- Latest version rule.'));
   assert.equal(stop('combined'), null); assert.equal(seen().combined.version, v2);
+  assert.ok(run('rules-digest-hook.mjs', start('combined', { source: 'compact' })).hookSpecificOutput.additionalContext.includes(playbook.trim()));
+  assert.equal(seen().combined.version, v2);
   fs.rmdirSync(`${stateFile}.lock`);
   assert.ok(stop('combined')); assert.equal(fs.existsSync(`${stateFile}.lock`), false);
   console.log('PASS corrupt/empty state and contention fail open without overwriting acknowledgements');
