@@ -255,6 +255,15 @@ export const markRequestBufferExceeded = (account, thread, opts = {}, now = Date
     return at;
   });
 };
+export function clearRequestBufferExceeded(account, thread, expectedAt) {
+  const file = launchFile(account, thread);
+  withLock(file, () => {
+    const record = readLaunch(file);
+    if (record?.requestBufferExceededAt !== expectedAt) return;
+    const { requestBufferExceededAt, requestBufferSettlement, ...remaining } = record;
+    writeJson(file, remaining);
+  });
+}
 export function recordRequestBufferSettlement(account,thread,settlement) {
   const file=launchFile(account,thread);
   withLock(file,()=>{

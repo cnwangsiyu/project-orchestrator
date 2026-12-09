@@ -52,25 +52,26 @@ try {
     assert.equal(row.pick.model, large.pick.model);
     assert.equal(row.pick.account, large.pick.account);
     assert.ok(!row.pick.workerArgs.includes('--context'));
-    assert.equal(row.pick.contextWindow, undefined);
+    assert.equal(row.pick.contextWindow, 1000000);
+    assert.equal(row.pick.autoCompactTokenLimit, 900000);
   }
-  assert.equal(large.pick.contextWindow, 600000);
+  assert.equal(large.pick.contextWindow, 1000000);
   assert.equal(large.pick.workerArgs[large.pick.workerArgs.indexOf('--context') + 1], 'large');
-  assert.match(large.why.join('\n'), /600,000 raw tokens/);
+  assert.match(large.why.join('\n'), /1,000,000 raw tokens/);
   const audited = fs.readFileSync(env.ROUTE_LOG_FILE, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
   assert.equal(audited.contextRequested, 'large');
-  assert.equal(audited.pick.contextWindow, 600000);
-  assert.match(audited.why.join('\n'), /600,000 raw tokens/);
+  assert.equal(audited.pick.contextWindow, 1000000);
+  assert.match(audited.why.join('\n'), /1,000,000 raw tokens/);
   const oneShot = JSON.parse(cli(['second-opinion', '--against', 'claude', '--exclude-model', 'gpt-6.1-sol', '--context', 'large', '--json']));
   // Owner 2026-12-07: every NORMAL company launch keeps automatic 20-minute patience via the worker wrapper.
   assert.equal(oneShot.pick?.launcher, 'codex-worker', JSON.stringify(oneShot.why));
   assert.match(oneShot.pick.command, /--context large/);
-  assert.equal(oneShot.pick.contextWindow, 600000);
+  assert.equal(oneShot.pick.contextWindow, 1000000);
   fs.writeFileSync(snapshot, JSON.stringify(raw));
   const unsupported = JSON.parse(cli([...args, '--exclude-account', 'trae', '--context', 'large', '--json']));
   assert.equal(unsupported.pick.account, 'ttadk');
   assert.ok(!unsupported.pick.workerArgs.includes('--context'));
-  assert.match(unsupported.why.join('\n'), /no override was applied/);
+  assert.match(unsupported.why.join('\n'), /lane defaults apply/);
   assert.throws(() => cli([...args, '--context', 'small']), /--context takes default or large/);
   assert.match(output,/TRAE .* admission: high-priority .*; load .*; queue estimate .*; threshold /);
   assert.ok(Buffer.byteLength(output)<4352,`writes output ${Buffer.byteLength(output)} bytes`);

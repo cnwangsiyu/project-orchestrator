@@ -56,11 +56,12 @@ check('TRAE large context reaches start and resume and is inherited by later tur
   const start = run(f, 'start', {}, ['--model', 'GPT-6.2-Sol', '--context', 'large']);
   assert.equal(start.status, 0, start.stderr);
   for (const method of ['thread/start', 'thread/resume'])
-    assert.equal(start.calls.find(call => call.method === method).params.config.model_context_window, 600000);
+    assert.equal(start.calls.find(call => call.method === method).params.config.model_context_window, 1000000);
+  assert.equal(start.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 900000);
   fs.writeFileSync(f.rpc, '');
   const continued = run(f, 'turn', {}, ['--model', 'GPT-6.2-Sol']);
   assert.equal(continued.status, 0, continued.stderr);
-  assert.equal(continued.calls.find(call => call.method === 'thread/resume').params.config.model_context_window, 600000);
+  assert.equal(continued.calls.find(call => call.method === 'thread/resume').params.config.model_context_window, 1000000);
   fs.writeFileSync(f.rpc, '');
   const switched = run(f, 'turn', {}, ['--model', 'GPT-6.2-Astra']);
   assert.equal(switched.status, 2);
@@ -71,13 +72,14 @@ check('TRAE large context reaches start and resume and is inherited by later tur
   assert.match(changed.stderr, /inherited/);
   assert.deepEqual(changed.calls, []);
 });
-check('large context is rejected off TRAE and omitted by default', () => {
+check('legacy large flag is restricted, but the model policy applies by default', () => {
   const invalid = run(fixture('ttadk-context', 'ttadk'), 'start', {}, ['--model', 'gpt-6.2-sol', '--context', 'large']);
   assert.equal(invalid.status, 2);
   assert.deepEqual(invalid.calls, []);
   const normal = run(fixture('trae-default-context'), 'start', {}, ['--context', 'default']);
   assert.equal(normal.status, 0, normal.stderr);
-  assert.equal(Object.hasOwn(normal.calls.find(call => call.method === 'thread/start').params.config, 'model_context_window'), false);
+  assert.equal(normal.calls.find(call => call.method === 'thread/start').params.config.model_context_window, 800000);
+  assert.equal(normal.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 720000);
 });
 const usage = (model, params = {}) => ({ method: 'thread/tokenUsage/updated', params: {
   threadId: 'guard-thread', turnId: 'guard-turn', context: { model }, ...params } });
@@ -379,27 +381,27 @@ try {
       assert.equal(inbox(r.events, '0ad99da2-c51e-56ce-9fb8-8a5d5919b31e').running.length, settled ? 0 : 1, 'mine no longer sees a settled setup as unknown');
     });
   }
-  check('rollout guard admits long histories through 64 MiB and settles above the cap', () => {
+  check('rollout guard admits long histories through 256 MiB and settles above the cap', () => {
     const f = fixture('large-rollout'), dir = path.join(f.accountHome, 'cli/sessions/2020/01/01');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'rollout-old-guard-thread.jsonl'), mib = 1024 * 1024;
     fs.writeFileSync(file, '');
-    for (const bytes of [Math.round(13.97 * mib), 64 * mib]) {
+    for (const bytes of [Math.round(13.97 * mib), 256 * mib]) {
       fs.truncateSync(file, bytes);
       const r = run(f, 'turn'); assert.equal(r.status, 0, r.stderr);
       assert.ok(r.calls.some(call => call.method === 'turn/start'));
     }
-    fs.truncateSync(file, 64 * mib + 1);
+    fs.truncateSync(file, 256 * mib + 1);
     fs.writeFileSync(f.rpc, '');
     const route = ['implement', '--project', 'guards', '--name', 'large', '--impact', 'service', '--failure-kind', 'quality'];
-    let r = run(f, 'turn', {}, ['--route-args', JSON.stringify(route), '--no-auto-handoff']);
+    let r = run(f, 'turn', { status: 'completed' }, ['--route-args', JSON.stringify(route), '--no-auto-handoff']);
     assert.equal(r.status, 9); assert.match(r.stderr, /fresh thread with a handoff brief/);
     assert.match(r.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/);
-    assert.deepEqual(r.calls.map(call=>call.method),['initialize','thread/list'],'size refusal only checks old status');
+    assert.deepEqual(r.calls.map(call=>call.method),['initialize','thread/read'],'size refusal only checks old status');
     assert.equal(r.events.at(-1).settled, true);
     r = run(f, 'turn', {}, ['--force-large']); assert.equal(r.status, 0, r.stderr);
     f.env.CODEX_WORKER_MAX_ROLLOUT_MB = '4';
-    r = run(f, 'turn', {}, ['--max-rollout-mb', '65']); assert.equal(r.status, 0, r.stderr);
+    r = run(f, 'turn', {}, ['--max-rollout-mb', '257']); assert.equal(r.status, 0, r.stderr);
     fs.truncateSync(file, 6 * mib);
     r = run(f, 'turn'); assert.equal(r.status, 9);
   });
@@ -419,14 +421,28 @@ try {
     const before = rows(f.rpc).length;
     r = run(f, 'turn', { status: 'completed' }); assert.equal(r.status, 9);
     assert.match(r.stderr, /428688 latest-request input tokens \(limit 428687\)/);
-    assert.ok(r.calls.slice(before).every(call => ['initialize', 'thread/read', 'thread/list'].includes(call.method)));
+    assert.ok(!r.calls.slice(before).some(call => call.method === 'turn/start'));
+    assert.ok(r.calls.slice(before).some(call => call.method === 'thread/compact/start'));
     f.env.CODEX_WORKER_MAX_INPUT_TOKENS = '10';
     r = run(f, 'turn', {}, ['--max-input-tokens', '428688']); assert.equal(r.status, 0, r.stderr);
     fs.appendFileSync(file, usage(11));
     r = run(f, 'turn'); assert.equal(r.status, 9);
     delete f.env.CODEX_WORKER_MAX_INPUT_TOKENS;
-    fs.writeFileSync(file, usage(245481));
-    r = run(f, 'turn'); assert.equal(r.status, 9); assert.match(r.stderr, /limit 245480/);
+    fs.writeFileSync(file, usage(720001));
+    r = run(f, 'turn'); assert.equal(r.status, 9); assert.match(r.stderr, /limit 720000/);
+    const active = rows(f.rpc).length;
+    r = run(f, 'turn', { threadStatus: 'active', compact: 'completed' });
+    assert.equal(r.status, 9); assert.match(r.stderr, /Do not relaunch/);
+    assert.ok(!r.calls.slice(active).some(call => ['thread/resume', 'thread/compact/start', 'turn/start', 'turn/interrupt'].includes(call.method)));
+    const start = rows(f.rpc).length;
+    r = run(f, 'turn', { compact: 'completed' }); assert.equal(r.status, 0, r.stderr);
+    const calls = r.calls.slice(start);
+    const compact = calls.findIndex(call => call.method === 'thread/compact/start');
+    const turn = calls.findIndex(call => call.method === 'turn/start');
+    assert.ok(compact >= 0 && turn > compact);
+    assert.equal(calls[turn].params.threadId, calls[compact].params.threadId);
+    assert.equal(calls.filter(call => call.method === 'turn/start').length, 1);
+    assert.match(r.stdout, /compacted: guard-thread; continuing/);
     fs.appendFileSync(file, '{"type":"compacted","payload":{}}\n');
     r = run(f, 'turn'); assert.equal(r.status, 0, r.stderr);
     fs.writeFileSync(file, usage(undefined));

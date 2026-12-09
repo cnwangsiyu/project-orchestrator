@@ -2,10 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 
-export const sizeLimits = (opts = {}, env = process.env, contextWindow = 258400) => {
-  const bytes = Number(opts['max-rollout-mb'] ?? env.CODEX_WORKER_MAX_ROLLOUT_MB ?? 64) * 1024 * 1024;
-  // Leave 5% of the reported context window for the next prompt and output.
-  const tokens = Number(opts['max-input-tokens'] ?? env.CODEX_WORKER_MAX_INPUT_TOKENS ?? Math.floor(contextWindow * 0.95));
+export const sizeLimits = (opts = {}, env = process.env, reportedWindow, policy = {}) => {
+  const bytes = Number(opts['max-rollout-mb'] ?? env.CODEX_WORKER_MAX_ROLLOUT_MB ?? 256) * 1024 * 1024;
+  // Never exceed the selected auto-compact limit or a narrower reported window.
+  const effectiveLimit = reportedWindow === undefined ? Infinity : Math.floor(reportedWindow * 0.95);
+  const defaultLimit = Math.min(effectiveLimit, policy.model_auto_compact_token_limit ?? Infinity);
+  const tokens = Number(opts['max-input-tokens'] ?? env.CODEX_WORKER_MAX_INPUT_TOKENS
+    ?? (Number.isFinite(defaultLimit) ? defaultLimit : 245480));
   if (![bytes, tokens].every(n => Number.isFinite(n) && n > 0)) throw Error('thread size limits must be positive finite numbers');
   return { bytes, tokens };
 };

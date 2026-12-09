@@ -33,7 +33,7 @@ globalThis.WebSocket = class {
       model: config.metadataModel ?? 'metadata-is-not-execution-evidence' } }
       : m.method === 'thread/list' ? { data: config.listData ?? [], nextCursor: config.listCursor ?? null }
       : m.method === 'account/rateLimits/read' ? config.rateLimits ?? {}
-      : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:config.thread,name:'guard-fixture',turns:[turn] } } : {};
+      : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:config.thread,name:'guard-fixture',status:{type:config.threadStatus??'idle'},turns:[turn] } } : {};
     if (['thread/start', 'thread/resume'].includes(m.method) && config.resSandbox) {
       const profile = m.params.config?.default_permissions;
       const permission = m.params.config?.permissions?.[profile];
@@ -50,6 +50,17 @@ globalThis.WebSocket = class {
     setImmediate(() => {
       if (m.method === 'turn/start' && config.beforeReply) this.notifyMessages();
       if (m.method === config.rpcFailure) { this.notify({ id: m.id, error: config.rpcError ?? { message: 'fixture launcher failure' } }); return; }
+      if (m.method === 'thread/compact/start') {
+        if (!config.compact) { this.notify({ id: m.id, error: { code: -32601, message: 'method unavailable' } }); return; }
+        this.notify({ id: m.id, result });
+        const threadId = config.thread, id = 'compact-turn';
+        this.notify({ method: 'turn/started', params: { threadId, turn: { id, status: 'inProgress' } } });
+        if (config.compact === 'completed') this.notify({ method: 'item/completed', params: {
+          threadId, turnId: id, item: { type: 'contextCompaction', id: 'compact-item' },
+        } });
+        this.notify({ method: 'turn/completed', params: { threadId, turn: { id, status: config.compact } } });
+        return;
+      }
       this.notify({ id: m.id, result });
       if (m.method !== 'turn/start') return;
       setTimeout(() => {

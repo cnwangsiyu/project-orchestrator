@@ -83,6 +83,10 @@ globalThis.WebSocket = class {
     const m = JSON.parse(raw);
     if (m.id == null) return;
     fs.appendFileSync(config.rpc, JSON.stringify({ pid: process.pid, model, account, ...m }) + '\n');
+    if (m.method === 'thread/compact/start') {
+      setImmediate(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'method unavailable' } }) }));
+      return;
+    }
     const sourceInterrupt=m.method==='turn/interrupt'&&source&&m.params.threadId===threadId;
     if(sourceInterrupt) this.sourceInterrupts=(this.sourceInterrupts??0)+1;
     if (sourceInterrupt && config.cancel === 'silent' && this.sourceInterrupts===1) return;
