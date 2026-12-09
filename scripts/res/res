@@ -1074,7 +1074,7 @@ res note <id> --by <session> --note "<pitfall and workaround>"
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device artifact-digest <path>    print the local artifact SHA-256; no lease required
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
-res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
+res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--artifact <absolute.ipa>] [--loan-swap-sha256 <sha256> (repeatable)] [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
 res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> [--approved-card <account-card>] --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
@@ -5148,7 +5148,7 @@ cmd_note() {
 
 cmd_device_app() {
   local action="${1:-}"; shift || true
-  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= release_seen= ended= window_end=
+  local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= release_seen= ended= window_end= loan_artifact= swap_pins=
   local -a schemes=()
   case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
   while [ "$#" -gt 0 ]; do
@@ -5165,6 +5165,10 @@ cmd_device_app() {
       --transfer-approved-by) transfer="$2" ;;
       --reason) reason="$2" ;;
       --prepare-replacement) prepare="$2" ;;
+      --artifact) [ -z "$loan_artifact" ] && [[ "$2" = /*.ipa ]] || die 'loan --artifact needs one absolute IPA path'; loan_artifact="$2" ;;
+      --loan-swap-sha256)
+        [[ "$2" =~ ^[a-f0-9]{64}$ ]] || die '--loan-swap-sha256 needs a SHA-256 digest'
+        swap_pins="${swap_pins:+$swap_pins,}$2" ;;
       --prepare-reclaim) reclaim="$2" ;;
       --owner-attests-release|--release-approved-by)
         [ -z "$release_seen" ] || die 'duplicate --owner-attests-release'
@@ -5187,9 +5191,9 @@ cmd_device_app() {
     [ "$action" = claim ] && [ -n "$reclaim" ] && [ -n "$reason" ] && [ -z "$transfer$prepare$finish$window_end" ] && [ ${#schemes[@]} -eq 0 ] ||
       die 'owner reclaim needs claim, --prepare-reclaim, --reason and release/window evidence'
   fi
-  if [ -n "$window_end" ]; then
+  if [ -n "$window_end$loan_artifact$swap_pins" ]; then
     [ "$action" = claim ] && [ -n "$transfer" ] && [ -n "$prepare" ] && [ -z "$finish$card" ] && [ ${#schemes[@]} -eq 0 ] ||
-      die '--loan-window-ends-at requires cross-project replacement preparation'
+      die 'loan path, swap pins and window end require cross-project replacement preparation'
   fi
   registry_record "$device_id" || die "unknown resource '$device_id'"
   [ "$REG_KIND" = device ] || die "'$device_id' is not a shared device"
@@ -5246,7 +5250,7 @@ cmd_device_app() {
             die 'replacement completion does not match the project/task lease'
         fi
       fi
-      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish" "$window_end" ${schemes[@]+"${schemes[@]}"}
+      node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" "$transfer" "$reason" "$prepare" "$finish" "$window_end" "$loan_artifact" "$swap_pins" ${schemes[@]+"${schemes[@]}"}
       ;;
   esac
 }
