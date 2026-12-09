@@ -22,9 +22,11 @@ for (const id of ['iphone8', 'iphone11']) {
   env.NODE_OPTIONS = '--import ' + JSON.stringify(accountProfile);
   const originalPlist = plist.replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
   const backup = path.join(dir, 'original.ipa');
-  const zip = spawnSync('python3', ['-c', `import sys, zipfile
+  const zip = spawnSync('python3', ['-c', `import sys, zipfile, plistlib
+metadata = plistlib.loads(sys.stdin.buffer.read())
+metadata['CFBundleExecutable'] = 'Test'
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
-    z.writestr('Payload/Test.app/Info.plist', sys.stdin.buffer.read())
+    z.writestr('Payload/Test.app/Info.plist', plistlib.dumps(metadata))
     z.writestr('Payload/Test.app/Test', b'fixture')`, backup], { input: originalPlist });
   assert.equal(zip.status, 0, zip.stderr?.toString());
   const originalPin = sha256(fs.readFileSync(backup));

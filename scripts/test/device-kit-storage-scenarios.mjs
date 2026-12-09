@@ -4,7 +4,7 @@ import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 withDeviceFixture(({ bundle, project, task, by, env, res, dir, app, pass, blocked, register, lease, setupAndroid, update, calls, apk, packageDir }) => {
   setupAndroid();
-  update({ locked: false, awake: true, splitApk: true, coreVersion: '1.0/1' });
+  update({ locked: false, awake: true, legacyUnlocked: true, splitApk: true, coreVersion: '1.0/1' });
   register('iphone11'); lease('iphone11'); register('iphone8'); lease('iphone8');
   for (const id of ['s21', 'iphone11', 'iphone8']) {
     for (const verb of ['info', 'preflight']) assert.deepEqual(pass(verb, id).storage, { freeBytes: 2**33, totalBytes: 2**36 });
