@@ -337,7 +337,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const optionsChanged = same && (old.options?.[0]?.id !== options[0].id
       || !!old.optionIds && JSON.stringify(optionIds) !== JSON.stringify(old.optionIds));
     const laneChanged = same && old.laneUnavailable !== undefined && laneUnavailable !== old.laneUnavailable;
-    const automaticChanged = !!autoOption && old?.autoOption?.id !== autoOption.id;
+    const automaticChanged = old?.autoOption?.id !== autoOption?.id;
     const material = !same || renewing || !!old.pendingNotice || retry || resetPassed || !!wait && !snoozed
       || automaticChanged || optionsChanged || laneChanged || deadline || reminder && stalled && !old.stallAnnounced;
     const nextOptionCheckAt = now + Math.min(1, policy.queueReminderMinutes ?? 10) * 60000;

@@ -365,7 +365,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
     const message = 'replacement did not pass the queue dispatch scope checks; original queue retained';
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser;
-    state.error = { stage: 'dispatch', message }; persist();
+    if (selection) state.error = { stage: 'dispatch', message };
+    persist();
     if (selection) throw Object.assign(Error(message),{exitCode:state.exitCode});
     console.log(`reroute-needs-user: automatic hop has no authorized replacement worker; ${JSON.stringify(route)}`);
     return REROUTE_EXIT.needsUser;

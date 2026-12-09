@@ -730,6 +730,7 @@ try {
     const sourceModel=bestSecondHop?'gpt-5.6-sol':hardAuto?ASTRA:SOL, sourceEffort=hardAuto?'xhigh':'high';
     if(bestSecondHop) {
       addLane(f,'trae',sourceModel,{readyAt:null,queueState:'queued',position:100,mode:'low-priority'});
+      f.raw.lanes.find(l=>l.id===`trae:${SOL}`).selectable=false;
       fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
     }
     if(hardAuto) {
