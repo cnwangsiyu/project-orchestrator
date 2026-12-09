@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { TikTokPipeline, parseArgs, ttbuildCommand, parseReceipt, hostReceipt, deviceCommands, execute, help } from '../tiktok-unattended.mjs';
+import { TikTokPipeline, parseArgs, ttbuildCommand, carrierRepository, parseReceipt, hostReceipt, deviceCommands, execute, help } from '../tiktok-unattended.mjs';
 import { unattendedBranch, unattendedDevice, fileDigest, readUnattendedProof } from '../lib/tiktok-unattended-proof.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tiktok-unattended-'));
@@ -38,19 +38,44 @@ try {
   assert.throws(() => unattendedDevice('android', 'iphone11'));
   assert.throws(() => parseArgs(['run', '--arg', 'anything']));
   assert.throws(() => ttbuildCommand({ ...config, dependency: ['effectsdk=main | ttbuild ios pack -t t'] }));
-  assert.throws(() => ttbuildCommand(config), /only for patches/);
-  assert.throws(() => new TikTokPipeline({ ...config, 'carrier-mr': '400' }), /host-only/);
-  const sdkConfig = { ...config, 'patch-repo': 'vesdk', 'host-branch': 'alpha/48.1.0', 'carrier-mr': '400', 'carrier-repo': 'ies/tiktok_vesdk' };
-  assert.equal(ttbuildCommand(sdkConfig), 'ttbuild ios pack -t m -tb alpha/48.1.0 -db vesdk=unattended/fixture-prepare');
+  assert.equal(ttbuildCommand(config), 'ttbuild ios pack -t m -tb unattended/fixture-prepare');
+  assert.equal(carrierRepository(), 'ies/tiktok_vesdk');
+  assert.equal(new TikTokPipeline(config).c['host-build'], 'ttbuild');
+  assert.equal(new TikTokPipeline(config).c['carrier-repo'], 'tiktok_vesdk');
+  for (const carrier of ['fixture/host', 'ugc/TikTok', 'ugc-android/TikTok', 'ies/vesdk', 'other/tiktok_vesdk']) {
+    assert.throws(() => new TikTokPipeline({ ...config, 'carrier-repo': carrier }), /must be tiktok_vesdk/);
+    assert.throws(() => ttbuildCommand({ ...config, 'carrier-repo': carrier }), /must be tiktok_vesdk/);
+  }
+  assert.throws(() => ttbuildCommand({ ...config, 'host-branch': 'alpha/48.1.0' }), /unattended/);
+  const sdkConfig = { ...config, 'patch-repo': 'vesdk', 'host-branch': 'unattended/fixture-prepare', 'carrier-mr': '400', 'carrier-repo': 'ies/tiktok_vesdk' };
+  assert.equal(ttbuildCommand(sdkConfig), 'ttbuild ios pack -t m -tb unattended/fixture-prepare -db vesdk=unattended/fixture-prepare');
+  const pinnedConfig = { ...config, platform: 'android', device: 's21', target: 'MT', 'carrier-mr': '400',
+    'sdk-version': ['vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4'] };
+  assert.equal(ttbuildCommand(pinnedConfig), 'ttbuild android pack -t MT -tb unattended/fixture-prepare -dv vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4');
+  assert.deepEqual(parseArgs(['build', '--sdk-version', 'vesdk=22.8.0', '--sdk-version', 'effect=22.8.0_feat_1']).options['sdk-version'], ['vesdk=22.8.0', 'effect=22.8.0_feat_1']);
+  for (const versions of [['vesdk=main | extra'], ['vesdk=22.8.0,'], ['vesdk=22.8.0', 'vesdk=22.9.0'], ['unknown=1.0'], ['effect=main/branch']])
+    assert.throws(() => ttbuildCommand({ ...pinnedConfig, 'sdk-version': versions }));
+  assert.throws(() => ttbuildCommand({ ...config, 'sdk-version': ['vesdk=22.8.0'] }), /only for Android/);
+  assert.throws(() => ttbuildCommand({ ...pinnedConfig, dependency: ['vesdk=main'] }), /duplicate/);
+  assert.throws(() => new TikTokPipeline({ ...sdkConfig, 'host-build': 'auto-ci' }), /host-only/);
+  assert.throws(() => new TikTokPipeline({ ...pinnedConfig, 'host-build': 'auto-ci' }), /ttbuild path/);
   assert.match(help, /host-only/);
 
   const commands = [], dry = new TikTokPipeline({ ...config, 'dry-run': true, out: path.join(dir, 'dry') },
     { exec: () => { throw Error('dry-run executed a command'); }, print: command => commands.push(command) });
   await dry.run('run');
   assert.equal(fs.existsSync(dry.root), false);
-  for (const keyword of ['worktree', "'am'", "'push'", "'mr' 'create'", "'mr' 'packages'", "'fetch'", 'tiktok-package-verify.py', "'install'", "'alert'", "'terminate'", "'screenshot'", "'hand-back'"])
+  for (const keyword of ['worktree', "'am'", "'push'", "'mr' 'create'", "'comment' 'create'", "'fetch'", 'tiktok-package-verify.py', "'install'", "'alert'", "'terminate'", "'screenshot'", "'hand-back'"])
     assert.ok(commands.some(command => command.includes(keyword)), `missing dry step ${keyword}`);
-  assert.ok(!commands.some(command => /custom-fields|comment.*create|messages-send|uninstall|clear-data/.test(command)));
+  assert.ok(!commands.some(command => /custom-fields|messages-send|uninstall|clear-data/.test(command)));
+  const dryTrigger = commands.find(command => command.includes("'comment' 'create'"));
+  assert.ok(dryTrigger.includes("'-R' 'ies/tiktok_vesdk'"));
+  assert.ok(dryTrigger.includes("'ttbuild ios pack -t m -tb unattended/fixture-prepare'"));
+  assert.ok(commands.some(command => command.includes("'from-mr' '--mr-id' '<VESDK_BITS_MR>'")));
+  const autoCommands = [];
+  await new TikTokPipeline({ ...config, out: path.join(dir, 'auto-dry'), 'host-build': 'auto-ci', 'dry-run': true }, { print: c => autoCommands.push(c) }).run('run');
+  assert.ok(!autoCommands.some(c => c.includes("'comment'")));
+  assert.ok(autoCommands.some(c => c.includes("'packages'")));
   const sdkCommands = [];
   await new TikTokPipeline({ ...sdkConfig, out: path.join(dir, 'sdk-dry'), 'dry-run': true }, { print: c => sdkCommands.push(c) }).run('run');
   assert.ok(sdkCommands.some(c => c.includes("'comment' 'create'")));
@@ -74,7 +99,8 @@ try {
     if (shape.startsWith('codebase mr comment create')) return JSON.stringify({ data: { id: 99 } });
     throw Error(`unexpected CLI fixture command ${shape}`);
   };
-  const run = new TikTokPipeline(config, { exec: fakeCLI, print: () => {} });
+  const autoConfig = { ...config, 'host-build': 'auto-ci' };
+  const run = new TikTokPipeline(autoConfig, { exec: fakeCLI, print: () => {} });
   await run.run('prepare');
   assert.equal(git(['rev-parse', 'HEAD'], repo), baseSha, 'source checkout unchanged');
   assert.equal(git(['--git-dir', remote, 'rev-parse', 'refs/heads/unattended/fixture-prepare'], dir), run.state.steps.prepare.sha);
@@ -84,16 +110,54 @@ try {
   assert.equal(creates.length, 1);
   assert.ok(!creates[0].args.includes('--custom-fields')); assert.ok(creates[0].args.includes('--wip'));
   assert.equal(run.state.steps.build.route, 'host-auto-ci');
-  const resumed = new TikTokPipeline(config, { exec: fakeCLI, print: () => {} });
+  const resumed = new TikTokPipeline(autoConfig, { exec: fakeCLI, print: () => {} });
   await resumed.run('build'); assert.equal(calls.filter(c => c.exe === 'bytedcli' && c.args.includes('create')).length, 1);
   assert.throws(() => new TikTokPipeline({ ...config, device: 'iphone8' }), /bound/);
   assert.throws(() => new TikTokPipeline({ ...config, task: 'main/escape' }), /bound/);
 
   const p = run.state.steps.prepare, hostBuild = run.state.steps.build;
+  const host = new TikTokPipeline({ ...config, 'carrier-mr': '400', out: path.join(dir, 'host-carrier') }, { exec: fakeCLI, print: () => {} });
+  host.state.steps = { prepare: p, mr: run.state.steps.mr };
+  await host.run('build');
+  assert.equal(host.state.steps.build.route, 'host-ttbuild');
+  assert.equal(host.state.steps.build.repo, 'ies/tiktok_vesdk');
+  assert.equal(host.state.steps.build.bitsMr, '400');
+  assert.equal(host.state.steps.build.command, ttbuildCommand(config));
+  const hostTrigger = calls.find(c => c.exe === 'bytedcli' && c.args.slice(2, 6).join(' ') === 'codebase mr comment create');
+  assert.deepEqual(hostTrigger.args.slice(-2), ['--body', ttbuildCommand(config)]);
+  assert.equal(hostTrigger.args[hostTrigger.args.indexOf('-R') + 1], 'ies/tiktok_vesdk');
+  const hostCompletion = { create_time: host.state.steps.build.notBefore + 1000,
+    text: `Task Completion Notification\n${host.state.steps.build.command}\nBinding MR:400\n${p.sha}\nJob ID:700\nTikTok_iOS version:48.1.0\nhttps://voffline.example.bytedance.net/TikTok.ipa` };
+  const hostWait = new TikTokPipeline({ state: host.file }, { print: () => {}, exec: async (exe, args) => {
+    assert.equal(exe, 'bytedcli');
+    assert.equal(args.slice(2, 6).join(' '), 'codebase mr comment list');
+    assert.equal(args[args.indexOf('-R') + 1], 'ies/tiktok_vesdk');
+    return JSON.stringify({ data: { items: [hostCompletion] } });
+  } });
+  await hostWait.run('wait');
+  assert.equal(hostWait.state.steps.wait.branch, p.branch);
+  assert.equal(hostWait.state.steps.wait.hostSha, p.sha);
+  const pinned = new TikTokPipeline({ ...pinnedConfig, out: path.join(dir, 'pinned-carrier') }, { exec: fakeCLI, print: () => {} });
+  pinned.state.steps = { prepare: p, mr: run.state.steps.mr };
+  await pinned.run('build');
+  assert.equal(pinned.state.steps.build.command, ttbuildCommand(pinnedConfig));
+  for (const [label, changes, view] of [['missing', {}, {}], ['host-mr', { 'carrier-mr': '300' }, {}],
+    ['not-wip', { 'carrier-mr': '400' }, { wip: false, source_branch: 'test/carrier' }],
+    ['mismatch', { 'carrier-mr': '400' }, { wip: true, source_branch: 'wrong' }]]) {
+    const refusedCalls = [];
+    const refused = new TikTokPipeline({ ...config, ...changes, out: path.join(dir, `refused-${label}`) }, { print: () => {}, exec: async (exe, args, opts) => {
+      refusedCalls.push(args);
+      if (exe === 'bytedcli' && args.slice(2, 5).join(' ') === 'codebase mr get') return JSON.stringify({ data: view });
+      return fakeCLI(exe, args, opts);
+    } });
+    refused.state.steps = { prepare: p, mr: run.state.steps.mr };
+    await assert.rejects(refused.run('build'), /carrier|linkage/);
+    assert.ok(!refusedCalls.some(args => args.includes('comment')), 'failed carrier precondition never reaches comments');
+  }
   const sdk = new TikTokPipeline({ ...sdkConfig, out: path.join(dir, 'sdk-run') }, { exec: fakeCLI, print: () => {} });
   sdk.state.steps = { prepare: p, mr: run.state.steps.mr };
   await sdk.run('build');
-  const trigger = calls.find(c => c.exe === 'bytedcli' && c.args.slice(2, 6).join(' ') === 'codebase mr comment create');
+  const trigger = calls.find(c => c.exe === 'bytedcli' && c.args.slice(2, 6).join(' ') === 'codebase mr comment create' && c.args.at(-1) === ttbuildCommand(sdkConfig));
   assert.deepEqual(trigger.args.slice(-2), ['--body', ttbuildCommand(sdkConfig)]);
   const b = sdk.state.steps.build;
   const expected = { ...b, platform: 'ios', branch: p.branch };
@@ -135,6 +199,15 @@ try {
   const proof = path.join(run.root, 'proof.json'); fs.writeFileSync(proof, JSON.stringify(proofState));
   const request = { action: 'install', device: 's21', project: config.project, task: config.task, bundle: config.bundle, artifact: apk, sha256: fileDigest(apk) };
   assert.equal(readUnattendedProof(proof, request).hostSha, p.sha);
+  const pinnedProof = { ...proofState, config: pinned.c, steps: { ...proofState.steps, mr: run.state.steps.mr,
+    build: pinned.state.steps.build, wait: { ...receipt, command: pinned.state.steps.build.command } } };
+  fs.writeFileSync(proof, JSON.stringify(pinnedProof));
+  assert.equal(readUnattendedProof(proof, request).hostSha, p.sha, 'Android -dv carrier route admits only verified bytes');
+  for (const changes of [{ repo: 'fixture/host' }, { command: ttbuildCommand(pinnedConfig).replace(p.branch, 'alpha/v4810') }, { bitsMr: '300' }]) {
+    fs.writeFileSync(proof, JSON.stringify({ ...pinnedProof, steps: { ...pinnedProof.steps, build: { ...pinnedProof.steps.build, ...changes } } }));
+    assert.throws(() => readUnattendedProof(proof, request), /provenance/);
+  }
+  fs.writeFileSync(proof, JSON.stringify(proofState));
   delete proofState.steps.verify; fs.writeFileSync(proof, JSON.stringify(proofState));
   assert.throws(() => readUnattendedProof(proof, request), /verification/);
   proofState.steps.verify = verified; fs.writeFileSync(proof, JSON.stringify(proofState));
@@ -168,7 +241,7 @@ try {
     const out = path.join(dir, label); fs.mkdirSync(out);
     const artifact = path.join(out, 'fixture.apk'); fs.writeFileSync(artifact, 'fixture bytes');
     const sha256 = fileDigest(artifact), file = path.join(out, 'unattended-state.json');
-    const deviceConfig = { ...config, platform: 'android', target: 'tiktok', device: 's21' };
+    const deviceConfig = { ...autoConfig, platform: 'android', target: 'tiktok', device: 's21' };
     const steps = { ...run.state.steps, wait: receipt, fetch: { artifact, sha256, jobId: '700' }, verify: { ...verified, artifact, sha256 } };
     delete steps.install; delete steps.grant; delete steps.launch;
     fs.writeFileSync(file, JSON.stringify({ schema: 2, config: deviceConfig, steps }));

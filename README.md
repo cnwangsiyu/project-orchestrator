@@ -16,3 +16,5 @@ launchctl bootstrap "gui/$(id -u)" "$plist"
 Uninstall with `launchctl bootout "gui/$(id -u)/com.user.host-sampler" && rm "$HOME/Library/LaunchAgents/com.user.host-sampler.plist"`.
 
 For main-mini compute, `res status local` shows active weighted claims and the live headroom gate. Lane IDs are allocated on demand; they do not represent fixed slots. See the [resource contract](references/res-contract.md#weighted-local-and-mini2-claims).
+
+The [TikTok unattended package pipeline](references/tiktok-unattended.md) defaults to ttbuild through a separate `tiktok_vesdk` WIP carrier MR, including host-only patches. Its command targets the lowercase host `unattended/<task>` branch. Android supports prebuilt SDK pins with `--sdk-version` (`-dv`); host auto-CI and Build Package with `CI_CODE_COVERAGE=0` are explicit fallbacks. Every path requires compiled test-marker/BuildConfig and coverage verification before installation.

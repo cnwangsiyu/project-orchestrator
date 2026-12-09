@@ -40,10 +40,17 @@ export function readUnattendedProof(file, { action, device, project, task, bundl
     throw Error('unattended proof task/project/device/package mismatch');
   unattendedDevice(c.platform, device);
   const branch = unattendedBranch(task);
+  const ttbuild = ['host-ttbuild', 'sdk-ttbuild'].includes(built?.route);
+  const expectedPrefix = `ttbuild ${c.platform} pack -t `;
   if (prepared?.branch !== branch || !/^[a-f0-9]{40}$/.test(prepared.sha ?? '')
     || built?.hostSha !== prepared.sha || receipt?.hostSha !== prepared.sha || receipt.branch !== branch
-    || !['host-auto-ci', 'host-package', 'sdk-ttbuild'].includes(built.route)
-    || (built.route === 'sdk-ttbuild' ? !['vesdk', 'effectsdk'].includes(c['patch-repo']) || !/^ttbuild (ios|android) pack -t [A-Za-z0-9_-]+ -tb [a-zA-Z0-9_./-]+(?: -db [^\s]+)*$/.test(built.command ?? '')
+    || !['host-auto-ci', 'host-package', 'host-ttbuild', 'sdk-ttbuild'].includes(built.route)
+    || (ttbuild ? built.repo !== 'ies/tiktok_vesdk' || !built.command?.startsWith(expectedPrefix)
+      || !/^ttbuild (ios|android) pack -t [A-Za-z0-9_-]+ -tb [a-zA-Z0-9_./-]+(?: -db [^\s]+)*(?: -dv [^\s]+)?$/.test(built.command)
+      || built.command.split(' -tb ')[1]?.split(' ')[0] !== branch
+      || c.platform !== 'android' && built.command.includes(' -dv ')
+      || (built.route === 'host-ttbuild' ? c['patch-repo'] !== 'host' || String(built.bitsMr) === String(state.steps.mr?.bitsMr)
+        : !['vesdk', 'effectsdk'].includes(c['patch-repo']))
       : c['patch-repo'] !== 'host' || built.branch !== branch)
     || receipt.command !== built.command || String(receipt.bitsMr) !== String(built.bitsMr)
     || !receipt.jobId || !receipt.version || !receipt.packageUrl

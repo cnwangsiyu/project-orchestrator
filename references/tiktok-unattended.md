@@ -2,17 +2,36 @@
 
 The pipeline is `prepare → mr → build → wait → fetch → verify → install → grant → launch`, with resumable `run` and standalone subcommands. Keep state and artifacts in the task directory outside every Git worktree. Preparation creates `unattended/<task-id lowercased>`; the resource task identity retains its original spelling. Git server rejection of uppercase branches is confirmed by Webview T498 and Lynx T342.
 
-Host-only patches default to **host WIP Bits MR auto-CI**, with no ttbuild comment. Webview T498 proved that a comment on a TikTok_iOS host MR receives no reply. Its automatic M producer built the expected commit but omitted the guarded code and instrumented 14 binaries. Neither a successful CI job nor source build settings qualify an unattended package: `verify` must pass before any device lease/install.
+Host-only patches default to **ttbuild through a separate tiktok_vesdk WIP carrier MR**. The user confirmed on 2026-12-09 that ttbuild trigger comments work only on tiktok_vesdk MRs. The host WIP MR tracks the prepared host branch; the carrier receives the command with `-tb unattended/<task-id lowercased>`. Host auto-CI and Build Package are explicit fallbacks. Both paths require `verify` before any device lease/install. Webview T498's automatic M producer omitted the guarded code and instrumented 14 binaries, so neither a successful CI job nor source build settings qualify the package.
 
 ```sh
 node scripts/tiktok-unattended.mjs run --dry-run \
   --platform ios --repo ~/Code/TikTok_iOS --base alpha/48.1.0 \
   --patches /absolute/frozen/ios --task T-example --out /absolute/tasks/T-example \
   --group HOST_BITS_SPACE --project-id HOST_GITLAB_ID --codebase-repo ugc/TikTok \
+  --carrier-mr VESDK_BITS_WIP_ID \
   --device iphone11 --bundle com.zhiliaoapp.musically.ep --name M-Staff --project lynx-view
 ```
 
-Replace example IDs, branches and paths with checked inputs. For another host producer, pin `--job-name NAME`; the default is `build_m`/`build_t` according to target. `wait` correlates the MR, prepared branch/SHA, successful producer job and package link with the job's own artifacts. It rejects stale, wrong-commit, wrong-job and ambiguous packages. Host package records do not always expose an app version; verification reads version and bundle from the artifact.
+Replace example IDs, branches and paths with checked inputs. The carrier must already be a Bits-linked WIP MR in tiktok_vesdk, supplied through `--carrier-mr ID`. `--carrier-repo tiktok_vesdk` is the default and resolves to `ies/tiktok_vesdk` for the CLI; that full name is also accepted. Every other repository, including `ies/vesdk`, is refused. The carrier is never inferred from the host MR or `--codebase-repo`. Its Bits/Codebase source linkage and WIP status are checked before comments. Dry-run uses a distinct carrier placeholder when no ID is provided.
+
+For host-only patches the comment is exactly `ttbuild <platform> pack -t TARGET -tb unattended/<task lowercased>`. A supplied `--host-branch` must equal that branch. Android can pin prebuilt SDK versions in the T340 form:
+
+```sh
+node scripts/tiktok-unattended.mjs run --dry-run \
+  --platform android --repo /absolute/TikTok --base alpha/v4810 \
+  --patches /absolute/frozen/android --task T-example --out /absolute/tasks/T-example \
+  --group HOST_BITS_SPACE --project-id HOST_GITLAB_ID --codebase-repo ugc-android/TikTok \
+  --carrier-mr VESDK_BITS_WIP_ID --target MT \
+  --sdk-version vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4 \
+  --device s21 --bundle com.zhiliaoapp.musically --name M-Staff --project lynx-view
+```
+
+Those historical versions illustrate syntax; select checked prebuilt versions for the actual task. `--sdk-version name=VERSION` is repeatable or comma-separated and emits one `-dv name=VERSION,name=VERSION` argument. It is Android-only. Version pins and `--dependency name=BRANCH` must name different SDKs. Both pinned and unpinned ttbuild paths match the carrier bot receipt against the exact command, host branch/commit, carrier MR, job, version and package link. Existing triggers are read back and never blindly reposted. No IM messages or other comments are sent.
+
+For the **host auto-CI fallback**, select `--host-build auto-ci` and omit carrier/dependency/version options. For another host producer, pin `--job-name NAME`; the default is `build_m`/`build_t` according to target. `wait` correlates the host MR, prepared branch/SHA, successful producer job and package link with the job's own artifacts. It rejects stale, wrong-commit, wrong-job and ambiguous packages. Host package records do not always expose an app version; verification reads version and bundle from the artifact.
+
+Choose the build route when creating the state; route and dependency options are immutable on resume. Use a new state file to select a fallback after a failed carrier build, reconciling the previous trigger first. The pipeline does not automatically trigger a second build.
 
 For an explicitly selected **Build Package workflow template**, use `--host-build package --template-id CHECKED_ID --project-url REPO_URL`. The installed CLI contract is:
 
@@ -26,7 +45,7 @@ bytedcli --no-auto-upgrade --json bits client workflow pipeline trigger-template
 
 Select the correct Build Package template and non-secret inputs through the normal CLI before using this mode. The template ID is required; the pipeline does not guess it or issue HTTP requests itself. Triggered pipeline ID and requested coverage setting are recorded; uncertain trigger writes stop for reconciliation rather than retry. Coverage absence must still be proven from the package. This rework uses only dry-run and fixtures; it triggers no live build.
 
-The **ttbuild path is restricted to patches in an SDK repository**. Select `--patch-repo vesdk|effectsdk`, an explicit SDK `--repo`, `--host-branch HOST_BRANCH`, and a Bits-linked VESDK WIP `--carrier-mr ID --carrier-repo ies/tiktok_vesdk`. Preparation verifies an SDK origin. The carrier receives exactly one command, `ttbuild <platform> pack -t TARGET -tb HOST_BRANCH -db <sdk>=unattended/<task lowercased>`. Repeated `--dependency name=BRANCH` adds SDK dependencies. Host-only patches reject carrier/dependency options. The carrier source/WIP and recent comments are read back first; an existing trigger is never blindly reposted. No IM messages or other comments are sent.
+For **SDK patches**, select `--patch-repo vesdk|effectsdk` and an explicit SDK `--repo`. Preparation verifies an SDK origin. The ttbuild route still uses a tiktok_vesdk WIP carrier, and adds `-db <sdk>=unattended/<task lowercased>` to the command. The host input must also be prepared at `unattended/<task lowercased>` in its own repository. `--dependency name=BRANCH` adds other SDK branch dependencies. Host CI/Build Package fallbacks require host-only patches.
 
 `verify` reads compiled package code directly from the archive, without extracting provisioning profiles, certificates, signing directories or app data. It writes a structured report of both feature evidence and coverage evidence, bound to the downloaded SHA-256:
 
