@@ -45,6 +45,8 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   reset();
   const install = [...app, '--artifact', packageDir, '--sha256', appPin, '--fresh-container'];
   const approved = [...install, ...approval(card)];
+  const waiverReason = '  Owner waived restore of never-logged-in M-Staff; preserve exact spacing.  ';
+  const waiver = ['--owner-waived-restore', '--waiver-reason', waiverReason];
   const mutations = () => calls().filter(row => row.args.includes('uninstall') || row.args.includes('install')
     || row.tool === 'pymobiledevice3' && row.args.includes('kill'));
   const before = mutations().length;
@@ -56,6 +58,12 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   blocked('FRESH_CONTAINER_FORBIDDEN', 'install', 's21', ...app, '--artifact', path.join(dir, 'artifact.apk'),
     '--sha256', appPin, '--fresh-container', ...approval(card));
   blocked('BACKUP_REQUIRED', 'install', id, ...approved);
+  blocked('BACKUP_REQUIRED', 'install', id, ...approved, ...waiver);
+  blocked('USAGE', 'install', id, ...approved, '--owner-waived-restore');
+  blocked('USAGE', 'install', id, ...approved, '--owner-waived-restore', '--waiver-reason', '   ');
+  blocked('USAGE', 'install', id, ...approved, '--waiver-reason', waiverReason);
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', 's21', ...app, '--artifact', path.join(dir, 'artifact.apk'),
+    '--sha256', appPin, '--fresh-container', ...approval(card), ...waiver);
   blocked('BACKUP_REQUIRED', 'install', id, ...approved, '--backup-artifact', packageDir);
   // An IPA whose version differs from the installed identity cannot be a backup.
   update({ legacyVersion: '2.0/2' }); register(id, project, '2.0/2');
@@ -77,6 +85,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   removals.push(['pymobiledevice3', 'FAKEIOS8', bundle]);
   assert.equal(receipt.freshContainer, true);
   assert.equal(receipt.approvedCard, card);
+  assert.equal(receipt.restoreWaiver, undefined);
   assert.deepEqual(receipt.wipedIdentity, { bundle, name: label, version: '1.0/1', sha256: originalPin,
     digestSource: 'verified-backup-artifact' });
   assert.deepEqual(JSON.parse(fs.readFileSync(receiptFile)), receipt);
@@ -105,6 +114,47 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   assert.equal(active.replacement.phase, 'active');
   assert.equal(active.replacement.owner, 'foreign-owner');
   assert.equal(active.project, project);
+
+  // Waiving restore needs the very same recorded cross-project owner approval.
+  const owner = 'lynx-view';
+  reset(owner, 'slot-owner-task');
+  const transfer = ['--replace-approved-by', owner];
+  const beforeWaiver = mutations().length;
+  blocked('TRANSFER_REQUIRED', 'install', id, ...approved, ...transfer, ...waiver);
+  const preparedWaiver = spawnSync(res, ['device-app', 'claim', '--device', id, ...app, ...context,
+    '--version', '2.0/2', '--transfer-approved-by', owner, '--reason', 'Fixture owner agreement',
+    '--prepare-replacement', appPin], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(preparedWaiver.status, 0, preparedWaiver.stderr);
+  blocked('BACKUP_REQUIRED', 'install', id, ...approved, ...transfer);
+  blocked('USAGE', 'install', id, ...approved, ...transfer, '--owner-waived-restore');
+  blocked('WRONG_OWNER', 'install', id, ...approved, '--replace-approved-by', 'wrong-owner', ...waiver);
+  blocked('PROTECTED_APP', 'install', id, ...install, ...approval('C-wrong-digest'), ...transfer, ...waiver);
+  blocked('PROTECTED_APP', 'install', id, ...install, ...approval('C-wrong-device'), ...transfer, ...waiver);
+  blocked('PROTECTED_APP', 'install', id, ...install, ...approval('C-wrong-bundle'), ...transfer, ...waiver);
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', id, ...install, ...transfer, ...waiver);
+  update({ iosTeam: 'invalid' });
+  blocked('APP_GUARD_REFUSED', 'install', id, ...approved, ...transfer, ...waiver);
+  update({ iosTeam: null });
+  assert.equal(mutations().length, beforeWaiver, 'waiver refusals must precede any device mutation');
+  const waiverFile = path.join(dir, 'waived-fresh.json');
+  const waived = command('install', id, ...approved, ...transfer, ...waiver, '--receipt', waiverFile);
+  assert.equal(waived.status, 0, waived.stderr);
+  removals.push(['pymobiledevice3', 'FAKEIOS8', bundle]);
+  const waivedReceipt = JSON.parse(waived.stdout);
+  assert.equal(waivedReceipt.freshContainer, true);
+  assert.equal(waivedReceipt.approvedCard, card);
+  assert.deepEqual(waivedReceipt.restoreWaiver, { owner, ownerWaivedRestore: true, waiverReason });
+  assert.deepEqual(waivedReceipt.wipedIdentity, { bundle, name: label, version: '1.0/1', sha256: null,
+    digestSource: 'owner-waived-restore' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(waiverFile)), waivedReceipt);
+  assert.ok(waived.stderr.includes(JSON.stringify(waivedReceipt.restoreWaiver)));
+  const waiverJournal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .find(line => line.includes('action=fresh-container') && line.includes('owner-waived-restore=true'));
+  assert.ok(waiverJournal.includes(`approved-card=${card}`) && waiverJournal.includes(`waiver-owner=${owner}`));
+  assert.ok(waiverJournal.endsWith('waiver-reason=' + waiverReason), 'waiver reason must be logged verbatim');
+  const waiverActive = JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
+  assert.equal(waiverActive.replacement.phase, 'active');
+  assert.equal(waiverActive.replacement.owner, owner);
 }, { bundle, label, removals });
 
 // Non-account installs still use the existing card-free fresh-container path.

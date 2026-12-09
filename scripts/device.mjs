@@ -58,7 +58,7 @@ const options = {
   'cancel-replacement': ['bundle', 'approved-card'],
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
-  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'no-auto-alerts'],
+  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
@@ -110,14 +110,14 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
     }
     const value = args[++i];
     if (value === undefined || !textLine(value)) fail('USAGE', `missing or invalid --${name}`);
-    if (['reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
+    if (['reason', 'waiver-reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
       fail('USAGE', `--${name} requires a reason of 1–500 characters`);
     }
     if (name === 'arg' || name === 'env' || name === 'grep') {
@@ -2896,6 +2896,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts['fresh-container'] && (removalForbidden(opts.bundle) || !freshCard && protectedIdentity(opts.bundle, opts.name))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container never removes an account app or an S21 package');
       }
+      if (opts['owner-waived-restore'] && (!device.ios || !opts['fresh-container'] || !textLine(opts['waiver-reason'])
+        || !opts['waiver-reason'].trim() || opts['waiver-reason'].length > 500)
+        || opts['waiver-reason'] !== undefined && !opts['owner-waived-restore']) {
+        fail('USAGE', 'owner-waived-restore requires an iOS fresh-container install and --waiver-reason of 1–500 characters');
+      }
       const sha256 = stagedApp ? opts.sha256 : await device.hash(opts.artifact);
       const explicitPin = opts.sha256;
       if (!opts.sha256 && !opts['approved-card'] && !protectedIdentity(opts.bundle, opts.name)) opts.sha256 = sha256;
@@ -2970,8 +2975,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (previous && device.ios && !validIOSIdentity(candidate, opts.bundle)) {
         fail('SIGNATURE_OR_VERSION', 'fresh install requires a signed candidate for the exact bundle');
       }
+      // Only the existing, validated cross-project owner transfer can waive its backup.
+      const waiverOwner = previous && freshCard && opts['owner-waived-restore'] && opts['replace-approved-by']
+        && replacement?.loan.phase === 'pending' && !replacement.restoreFor && !replacement.reclaimFor
+        && replacement.row.project !== context.project && replacement.row.project === opts['replace-approved-by']
+        && replacement.loan.approvedBy === opts['replace-approved-by'] ? replacement.row.project : undefined;
+      const restoreWaiver = waiverOwner ? { owner: waiverOwner, ownerWaivedRestore: true, waiverReason: opts['waiver-reason'] } : undefined;
+      if (restoreWaiver && !validIOSIdentity(await device.signingIdentity(app), app.bundle)) {
+        fail('APP_GUARD_REFUSED', 'owner restore waiver requires a verified installed signing identity');
+      }
       const wipedIdentity = previous && freshCard ? { name: app.name, bundle: app.bundle, version: app.version,
-        sha256: await verifyWipeBackup(opts, app, true), digestSource: 'verified-backup-artifact' } : undefined;
+        ...(restoreWaiver ? { sha256: null, digestSource: 'owner-waived-restore' }
+          : { sha256: await verifyWipeBackup(opts, app, true), digestSource: 'verified-backup-artifact' }) } : undefined;
       if (replacement && !previous && app && device.ios) {
         const installed = await device.signingIdentity(app);
         if (!validIOSIdentity(installed, opts.bundle) || installed.team !== candidate.team
@@ -3013,8 +3028,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (freshCard) {
           await accountApproval(opts, 'install', true);
           logAccountAction('fresh-container', opts.bundle, freshCard,
-            ` previous-name=${app.name} previous-version=${app.version} previous-sha256=${wipedIdentity.sha256} digest-source=${wipedIdentity.digestSource}`);
-          console.error(`res device: fresh-container approved-card=${freshCard} wiped-identity=${JSON.stringify(wipedIdentity)}`);
+            ` previous-name=${app.name} previous-version=${app.version} previous-sha256=${wipedIdentity.sha256} digest-source=${wipedIdentity.digestSource}`
+            + (restoreWaiver ? ` waiver-owner=${restoreWaiver.owner} owner-waived-restore=true waiver-reason=${restoreWaiver.waiverReason}` : ''));
+          console.error(`res device: fresh-container approved-card=${freshCard} wiped-identity=${JSON.stringify(wipedIdentity)}`
+            + (restoreWaiver ? ` restore-waiver=${JSON.stringify(restoreWaiver)}` : ''));
         }
         await removeVerified(previous, app, { preserveLoan: !!replacement, ...(freshCard && { card: freshCard }) });
         if (replacement?.reclaim) replacement.row.reclaim.removedBorrower = true;
@@ -3062,6 +3079,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...(ipaArtifact && { artifact: ipaArtifact }),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
         ...(wipedIdentity && { wipedIdentity }),
+        ...(restoreWaiver && { restoreWaiver }),
         ...(stale && { replacedStaleRow: { project: stale.project, name: stale.name, version: stale.version } }), signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
         ...(!device.ios && { inspection: actual.inspection }),
         ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }) };
