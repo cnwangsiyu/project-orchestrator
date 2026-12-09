@@ -98,7 +98,7 @@ try {
     assert.match(result.stdout, new RegExp(`${source} provider usageLimitExceeded denial`));
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${source}-provider-denial.json`))).code, 'usageLimitExceeded');
     const starts = readRows(rpc).filter(row => row.method === 'turn/start');
-    assert.deepEqual(starts.map(row => row.account), unknownHub ? [source] : [source, target], `worker exit=${result.status}`);
+    assert.deepEqual(starts.map(row => row.account), unknownHub ? [source] : [source, target], `worker exit=${result.status}\n${result.stderr}\n${result.stdout}`);
     if (!unknownHub) {
       assert.equal(result.status, 0, result.stderr + result.stdout);
       const recovery = JSON.parse(fs.readFileSync(path.join(taskDir, 'reroute.json')));
