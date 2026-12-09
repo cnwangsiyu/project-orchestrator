@@ -84,7 +84,7 @@ import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admissi
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
-import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice,
+import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
@@ -186,7 +186,7 @@ if (argv[0] === 'queue-choice') {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
-      option, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
+      option, choiceId:result.choiceId, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
       resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
       reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
     process.exitCode = exitCode;
@@ -198,7 +198,8 @@ if (argv[0] === 'queue-choice') {
       : noticeRow(earlyOpts.notice,owner);
     if ((account && row.account!==account) || (earlyOpts.thread && row.thread!==earlyOpts.thread) || (earlyOpts.turn && row.turn!==earlyOpts.turn))
       throw Error('notice does not match the requested source turn');
-    const result=requestQueueChoice(row,earlyOpts.notice,earlyOpts.best ? 'best' : earlyOpts.option,earlyOpts['user-ok']);
+    const result=requestQueueChoice(row,earlyOpts.notice,earlyOpts.best ? 'best' : earlyOpts.option,
+      earlyOpts['user-ok'],Date.now(),{deferSwitchValidation:true});
     if (!result.pending) respond(result);
     else {
       const state=pendingQueueChoice(row);
@@ -209,18 +210,24 @@ if (argv[0] === 'queue-choice') {
           if(typeof defaults[k]==='string'||typeof defaults[k]==='number')args.push(`--${k}`,String(defaults[k]));
         // The reattached follower has its own lifecycle/log/output; don't give
         // it the caller's pipes or wait for the successor's entire turn.
-        child=spawn(process.execPath,[...process.execArgv,fileURLToPath(new URL('./codex-worker.mjs',import.meta.url)),...args],{stdio:'ignore'});
+        child=spawn(process.execPath,[...process.execArgv,fileURLToPath(new URL('./codex-worker.mjs',import.meta.url)),...args],
+          {stdio:'ignore',detached:result.option?.type==='switch'});
         child.on('error',e=>{followerExit=e.message;});
         child.on('exit',(code,signal)=>{followerExit=`reattached follower exited ${code??signal}`;});
       }
-      let receipt;
-      const deadline = Date.now() + 8000;
-      while (!(receipt=queueChoiceResult(row,result.choiceId,earlyOpts.option??'best')) && !followerExit && Date.now()<deadline) {
-        await new Promise(resolve=>setTimeout(resolve,50));
+      if (result.option?.type==='switch') {
+        child?.unref();
+        respond(result);
+      } else {
+        let receipt;
+        const deadline = Date.now() + 8000;
+        while (!(receipt=queueChoiceResult(row,result.choiceId,earlyOpts.option??'best')) && !followerExit && Date.now()<deadline) {
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        child?.unref();
+        respond({ ...result, ...receipt, ...(followerExit && !receipt ? {
+          reason:`${followerExit}; choice recorded but not confirmed, reconcile the source turn` } : {}) });
       }
-      child?.unref();
-      respond({ ...result, ...receipt, ...(followerExit && !receipt ? {
-        reason:`${followerExit}; choice recorded but not confirmed, reconcile the source turn` } : {}) });
     }
   } catch(e) { respond({exitCode:e.exitCode??2,reason:e.message,reasonCode:e.reasonCode,
     optionDiagnostics:e.optionDiagnostics,currentOptions:e.currentOptions,availableActions:e.availableActions}); }
@@ -620,9 +627,13 @@ if (cmd === 'rules-push') {
         for (const line of lines) console.log(line);
       } catch { console.error('NOT DELIVERED worker rules (digest or tracking state unavailable)'); }
     };
-    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:()=>reconcileQueueCutovers(owner) })); } catch (e) { die(e.message, 1); }
+    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:async()=>{
+      await reconcileQueueCutovers(owner);
+      flushQueueChoiceEvents(owner);
+    } })); } catch (e) { die(e.message, 1); }
   }
   await reconcileQueueCutovers(owner);
+  flushQueueChoiceEvents(owner);
   const events = reconcileTurnEvents(readEvents()), current = inbox(events, owner, readAck(owner));
   const retired = retiredWorkers(events.filter(row => row.owner === owner));
   const visible = row => opts.all || !retired.has(workerKey(row));

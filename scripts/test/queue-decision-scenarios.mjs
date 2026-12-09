@@ -31,7 +31,7 @@ const fixtureEnv={PATH:[bin,path.dirname(process.execPath),'/usr/bin','/bin','/u
 for (const k of Object.keys(process.env)) delete process.env[k];
 Object.assign(process.env,fixtureEnv);
 const {createSnapshot,parseTaskSpec,createTaskSpec}=await import('../lib/pipeline/index.mjs');
-const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,queueChoiceResult,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue,queueNoticeDue}=await import('../lib/queue-decision.mjs');
+const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOptionPlan,queueDecisionFile,requestQueueChoice,queueChoiceResult,claimQueueChoice,settleQueueChoice,queueChoiceSafety,automaticQueueOption,initialQueueSwitchDue,queueNoticeDue,flushQueueChoiceEvents}=await import('../lib/queue-decision.mjs');
 const {queueStallLabel}=await import('../lib/queue-stall-watch.mjs');
 const {saveQueue}=await import('../lib/worker-queue.mjs');
 const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fallback.mjs');
@@ -775,6 +775,7 @@ try {
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
       queueChooseBest:bestSecondHop,
+      waitForPendingReceipt:label==='ttadk'||label==='dispatch-filter-rejected',
       complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
       workDuringSuccessorRead:label==='work-during-readback',rollbackUnconfirmed:label==='cancel-unverified-rollback',readyAfterNotice:label==='ready-notice-wait',acceptedReplacementFailure:label==='accepted-dispatch-rejected',childFails:label==='accepted-dispatch-rejected',rejectReplacementStart:label==='dispatch-rejected',rejectReplacementThread:label==='thread-dispatch-rejected',queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
@@ -850,7 +851,14 @@ try {
     // covered by the reattach receipt and tracked launcher assertions.
     if(selection && !config.chooseDuringTool && !cancelCase && selection.id!=='park' && !['claude-approved','dispatch-filter-rejected'].includes(label)) {
       const result=calls.find(c=>c.method==='fixture/choice-result');
-      assert.equal(result?.status,label==='work-during-readback'?7:0,result?.stderr??label);assert.equal(JSON.parse(result.stdout).applied,label!=='work-during-readback',label);
+      if(selection.id==='wait') {
+        assert.equal(result?.status,0,result?.stderr??label);assert.equal(JSON.parse(result.stdout).applied,true,label);
+      } else {
+        assert.equal(result?.status,3,result?.stderr??label);
+        const pending=JSON.parse(result.stdout);
+        assert.equal(pending.pending,true);
+        assert.equal(decision.choiceResults[pending.choiceId]?.applied,label!=='work-during-readback',label);
+      }
     }
     if(rejectedDispatch) {
       const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
@@ -932,18 +940,32 @@ try {
       assert.equal(calls.filter(call=>call.method==='turn/start').length,2,'the accepted successor is rolled back when eligibility changes before cutover');
       assert.equal(interrupts.length,1,'only the successor receives a rollback interrupt');
       const choice=calls.find(call=>call.method==='fixture/choice-result');
-      assert.equal(choice.decisionStatus,'waiting','failed eligibility re-arms the source notice');
-      assert.equal(choice.queueState,'queued','failed eligibility retains the queued source');
-      assert.equal(choice.status,8);
+      assert.equal(choice.status,3);
+      const {choiceId}=JSON.parse(choice.stdout);
+      assert.equal(decision.choiceResults[choiceId]?.exitCode,8);
       assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
+    if(config.waitForPendingReceipt) {
+      const returned=calls.find(c=>c.method==='fixture/choice-result');
+      const {choiceId,pending}=JSON.parse(returned.stdout);
+      assert.ok(choiceId&&pending);
+      assert.ok(returned.elapsedMs<4000,`choice took ${returned.elapsedMs}ms`);
+      assert.ok(calls.indexOf(returned)<calls.findIndex(c=>c.method==='fixture/released-replacement'));
+      const result=decision.choiceResults[choiceId];
+      assert.equal(result.applied,label==='ttadk');
+      // Replay the durable event after simulating a crash before its acknowledgement.
+      fs.writeFileSync(decisionFile,JSON.stringify({...decision,choiceResultEvents:{[choiceId]:{noticeId:decision.noticeId,result}}}));
+      flushQueueChoiceEvents(owner);flushQueueChoiceEvents(owner);
+      const outcomeEvents=readEvents().filter(e=>e.choiceId===choiceId&&e.wake);
+      assert.deepEqual(outcomeEvents.map(e=>e.kind),[result.applied?'queue-choice-applied':'queue-choice-failed']);
+    }
     if(bestSecondHop) {
       const receipt=JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout);
       assert.equal(receipt.requested,'best');
-      assert.equal(receipt.applied,true);
+      assert.equal(receipt.pending,true);
       assert.equal(receipt.option.id,decision.options.find(o=>o.account==='ttadk').id);
-      assert.equal(receipt.successorThread,'fresh-successor-ttadk');
+      assert.equal(decision.choiceResults[receipt.choiceId].successorThread,'fresh-successor-ttadk');
       assert.equal(JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json'))).depth,2);
     }
     if(label==='claude-approved') {
@@ -1027,7 +1049,7 @@ try {
       assert.equal(failures.length,1,'work-start cannot write a second receipt');
       assert.equal(failures[0].applied,!overlapRetainsSource,label);
       if(!overlapRetainsSource)assert.equal(failures[0].successorThread,'fresh-successor-ttadk');
-      if(workRace)assert.equal(JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout).successorThread,failures[0].successorThread);
+      if(workRace)assert.equal(decision.choiceResults[JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout).choiceId].successorThread,failures[0].successorThread);
       assert.match(fs.readFileSync(out,'utf8'),overlapRetainsSource?/DONE original/:/DONE automatic replacement/);
       const other=interrupts.filter(c=>c.params.threadId==='fresh-successor-ttadk');
       assert.equal(other.length===0,!overlapRetainsSource,'only the losing turn is rolled back');
