@@ -69,7 +69,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   for (const [state, kind] of [
     [{ wdaDefault: 'auto', wdaDefaultAlert: 'accept' }, 'IOS_TAP_UNAVAILABLE'],
     [{ wdaAutoSelector: 'any' }, 'IOS_TAP_UNAVAILABLE'],
-    [{ wdaWrongSession: true }, 'WDA_UNAVAILABLE'],
+    [{ wdaWrongSession: true }, 'WDA_SESSION_UNAVAILABLE'],
     [{ wdaWidth: 400 }, 'WDA_UNAVAILABLE'],
     [{ wdaAlertUnknown: true }, 'WDA_UNAVAILABLE'],
     [{ wdaForeground: 'com.apple.Preferences' }, 'FOREGROUND_MISMATCH'],
