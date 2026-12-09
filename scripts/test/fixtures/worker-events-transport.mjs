@@ -15,7 +15,7 @@ if(command==='start'&&flag('name')) {
   fs.mkdirSync(path.dirname(log),{recursive:true});
   fs.appendFileSync(log,JSON.stringify({kind:'route',t:Date.now()-1,name:flag('name'),project:flag('project'),
     category:'lookup',pick:{account:flag('account')||'main',model:flag('model'),effort:flag('effort'),
-      sandbox:flag('sandbox'),company:true}})+'\n');
+      sandbox:flag('sandbox'),company:['ttadk','trae','cursor'].includes(flag('account')||'main')}})+'\n');
 }
 if (config.stallProbe) {
   const originalNow = Date.now, interval = globalThis.setInterval;

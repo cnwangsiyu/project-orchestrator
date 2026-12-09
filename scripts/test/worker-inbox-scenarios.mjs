@@ -87,7 +87,7 @@ try {
     }
   }
   for (const command of ['start', 'turn', 'note', 'ask', 'mine', 'watch']) {
-    const flags = command === 'start' ? ['--cwd', tmp, '--sandbox', 'read-only', '--effort', 'high', 'Fixture']
+    const flags = command === 'start' ? ['--cwd', tmp, '--name', 'owner-prefix-thread', '--sandbox', 'read-only', '--effort', 'high', '--model', 'fixture', 'Fixture']
       : command === 'turn' ? ['--thread', 'owner-prefix-thread', '--effort', 'high', 'Fixture']
         : command === 'note' ? ['--thread', 'owner-prefix-thread', 'Owner fixture finding']
           : command === 'ask' ? ['--thread', 'owner-prefix-thread', '--timeout-min', '0.003', '--default', 'Continue', 'Owner fixture question']
