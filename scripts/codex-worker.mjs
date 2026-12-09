@@ -111,7 +111,7 @@ import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
 import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
-import { CONTEXT_MODES, traeContextWindow } from './lib/trae-context.mjs';
+import { CONTEXT_MODES, supportsLegacyLargeContext } from './lib/trae-context.mjs';
 import { workerContextPolicy } from './lib/worker-context-policy.mjs';
 import { compactWorkerThread } from './lib/worker-compaction.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
@@ -267,7 +267,7 @@ if (['turn','wait'].includes(argv[0]) && typeof earlyOpts.thread === 'string') {
 if (earlyOpts.context !== undefined) {
   if (!['start', 'turn', 'wait'].includes(argv[0]) || !CONTEXT_MODES.includes(earlyOpts.context))
     usageError('--context takes default or large on start, turn or wait');
-  if (earlyOpts.context === 'large' && !traeContextWindow(readAccounts()[account]?.kind, earlyOpts.model, earlyOpts.context))
+  if (earlyOpts.context === 'large' && !supportsLegacyLargeContext(readAccounts()[account]?.kind, earlyOpts.model))
     usageError('--context large requires company TRAE GPT-6.2-Sol; start a default-context thread to switch models');
 }
 // Validate before lifecycle can append an event, including inherited turn owners.
@@ -912,9 +912,13 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   outcomeSkip = true;
   if (result.failure === 'policy') appendPolicyBlock(rulesLog(), policyBlockRecord({ account, model: opts.model, error: 'cyberPolicy' }));
   if (result.exit) console.error(result.final);
+  const cursorSize = cmd === 'turn' && result.failure === 'thread-too-large';
   if (result.status === 'failed' && result.cleanupConfirmed
-    && (result.failure === 'quota' || result.failure === 'infra' && !result.observedWork)) {
-    const reason = result.failure === 'quota' && result.thread ? 'cursor-quota-exhausted'
+    && (result.failure === 'quota' || result.failure === 'infra' && !result.observedWork
+      || cursorSize && !opts['no-auto-handoff'] && !opts.background && !routeFlag(ROUTE_ARGS ?? [], 'background')
+        && !routeFlag(ROUTE_ARGS ?? [], 'signing') && (opts.role ?? 'primary') === 'primary')) {
+    const reason = cursorSize ? 'thread-too-large'
+      : result.failure === 'quota' && result.thread ? 'cursor-quota-exhausted'
       : result.failure === 'quota' ? 'cursor-quota-before-work' : 'cursor-unavailable';
     process.exit(await rerouteWorker({ args: ROUTE_ARGS, depth, from: { account, model: opts.model, effort: opts.effort,
       threadId: result.thread, turnId: runId, workStarted: result.observedWork }, sourceKind: 'cursor', reason, prompt: text, opts }));
@@ -1734,6 +1738,12 @@ const compactIdle = async thread => {
   const status = await call('thread/read', { threadId: thread, includeTurns: false }, { timeoutMs: 5000 }).catch(() => null);
   return status?.thread?.id === thread && ['idle', 'notLoaded'].includes(status.thread.status?.type);
 };
+const compactPolicyBlocked = async thread => {
+  const message = 'security-policy-block: compaction was rejected; do not retry or resend to GPT';
+  console.error(message);
+  tracker?.result('needs-user', { thread, settled: true, mayRun: false, reason: 'policy-block', finalLine: message });
+  return finish(5);
+};
 const compactUnconfirmed = (thread, reason) => {
   console.error('codex-worker: ' + largeThreadMessage(thread, reason, { ok: false, reason: 'compaction or thread idle state could not be confirmed' }));
   return finish(9);
@@ -1749,6 +1759,7 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
     if (size.bytes <= limit) {
       const compacted = await compactInPlace(thread);
       if (compacted === 'unconfirmed') return compactUnconfirmed(thread, 'provider request buffer exceeded');
+      if (compacted === 'policy-block') return compactPolicyBlocked(thread);
       if (compacted === 'completed') {
         clearRequestBufferExceeded(account ?? 'main', thread, at);
         printFinal(evidence.final);
@@ -3027,8 +3038,9 @@ try {
       return resumeFallback(error);
     });
     if (compactBeforeTurn) {
-      const outcome = resumed ? await compactInPlace(opts.thread) : 'failed';
+      const outcome = !resumed ? 'failed' : !await compactIdle(opts.thread) ? 'unconfirmed' : await compactInPlace(opts.thread);
       if (outcome === 'unconfirmed') await compactUnconfirmed(opts.thread, compactBeforeTurn);
+      if (outcome === 'policy-block') await compactPolicyBlocked(opts.thread);
       if (outcome === 'failed') {
         detachHub();
         await guardedLargeThread(`${compactBeforeTurn}; in-place compaction failed or is unavailable`);

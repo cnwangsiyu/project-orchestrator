@@ -61,6 +61,7 @@ try {
   const audited = fs.readFileSync(env.ROUTE_LOG_FILE, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
   assert.equal(audited.contextRequested, 'large');
   assert.equal(audited.pick.contextWindow, 1000000);
+  assert.equal(audited.pick.autoCompactTokenLimit, 900000);
   assert.match(audited.why.join('\n'), /1,000,000 raw tokens/);
   const oneShot = JSON.parse(cli(['second-opinion', '--against', 'claude', '--exclude-model', 'gpt-6.1-sol', '--context', 'large', '--json']));
   // Owner 2026-12-07: every NORMAL company launch keeps automatic 20-minute patience via the worker wrapper.

@@ -19,7 +19,7 @@ import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
 import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
-import { traeContextWindow } from '../trae-context.mjs';
+import { supportsLegacyLargeContext } from '../trae-context.mjs';
 import { workerContextPolicy } from '../worker-context-policy.mjs';
 import { loginIssue, loginIssueText, loginToolProblemText } from '../company-login.mjs';
 import { NODE_CLI_BIN_DIR, SYSTEM_CLI_PATH } from '../node-cli-env.mjs';
@@ -269,7 +269,7 @@ export function presentRoute(plan, view, context) {
       : task.sandbox;
     const launchModel=a.kind==='trae'?(profiles[c.accountId]?.modelIds?.[c.modelId]??c.modelId):c.modelId;
     const primary=s.role==='primary', suffix=primary?'':`-${s.role}`;
-    const explicitLarge = primary && traeContextWindow(a.kind, c.modelId, f.context) !== undefined;
+    const explicitLarge = primary && f.context === 'large' && supportsLegacyLargeContext(a.kind, c.modelId);
     const contextPolicy = workerContextPolicy(a.kind, launchModel);
     const window = contextPolicy.model_context_window;
     const vendor=c.family==='claude'?'claude':'codex', an=c.accountId, name=`${task.flags.name??task.taskId}${suffix}`;
@@ -507,7 +507,7 @@ export function presentRoute(plan, view, context) {
   const blocked=plan.kind==='blocked', pick=seat?launch(seat,plan.kind==='launch'):null;
   if (f.context === 'large') why.unshift(pick?.workerArgs?.includes('--context') && pick.contextWindow && pick.command
     ? `Context: large (${pick.contextWindow.toLocaleString('en-US')} raw tokens, TRAE client budget).`
-    : 'Context: large requested; no supported TRAE GPT-6.2-Sol launch, lane defaults apply.');
+    : 'Context: large requested; no supported TRAE GPT-6.2-Sol launch; lane defaults apply.');
   // JSON retains full diagnostics; text repeats only the choice and task context.
   const shortWhy = [...new Set(why.map(line => {
     if (c && line.startsWith('ETA:'))

@@ -60,6 +60,9 @@ if (prompt.endsWith('wait')) {
 } else if (prompt.endsWith('quota')) {
   send({ type: 'result', subtype: 'error', is_error: true, result: 'Usage limit exceeded' });
   process.exit(1);
+} else if (prompt.endsWith('context-overflow')) {
+  send({ type: 'result', subtype: 'error', is_error: true, error: { code: 'context_length_exceeded' } });
+  process.exit(1);
 } else if (prompt.endsWith('missing-model')) {
   send({ type: 'result', subtype: 'error', is_error: true, error: { code: 'model_not_found' } });
   process.exit(1);
@@ -143,6 +146,8 @@ try {
   assert.equal(cursor(resume, 'fixture fail').status, 1);
   assert.equal(events().at(-1).event, 'failed');
   assert.match(cursor(resume, 'fixture login').stderr, /WORKER-RESULT: blocked-environment/);
+  const tooLarge = cursor([...resume, '--no-auto-handoff'], 'fixture context-overflow');
+  assert.equal(tooLarge.status, 1); assert.match(tooLarge.stderr, /in-place compaction is unavailable/);
 
   running = spawn(process.execPath, [path.join(here, '../codex-worker.mjs'), ...resume, 'fixture wait'],
     { env, cwd: task, stdio: 'ignore' });

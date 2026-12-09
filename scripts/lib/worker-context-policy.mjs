@@ -22,7 +22,10 @@ const windows = {
 
 export function workerContextPolicy(kind, model) {
   const row = Object.hasOwn(windows, kind) ? windows[kind] : null;
-  const id = typeof model === 'string' ? model.toLowerCase() : '';
+  let id = typeof model === 'string' ? model.toLowerCase() : '';
+  if (kind === 'trae') {
+    id = id.replace(/^doubao-/, '').replace(/^seed-2\.1-pro$/, 'seed-2.1-pro-0915');
+  }
   const window = row && Object.hasOwn(row, id) ? row[id] : undefined;
   // Reserve 10% of the raw window (providers generally expose 95% as effective).
   return window === undefined ? {} : {
