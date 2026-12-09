@@ -24,6 +24,7 @@ import { retentionPython } from './lib/devbox-retention.mjs';
 import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
+import { slotScopePython, slotHygienePython } from './lib/devbox-slot-hygiene.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -233,15 +234,12 @@ export function resolveSlot(dir, slot) {
 }
 
 const lockPath = (dir, slot) => path.join(dir, 'locks', `${slot}.d`);
-function previousSlotJob(slot, by) {
+function previousWorkspaceOwner(row, workspace) {
   try {
-    const lines=fs.readFileSync(path.join(sharedDir(),'log.tsv'),'utf8').trimEnd().split('\n');
-    for (const line of lines.reverse()) {
-      const [,action,id,holder]=line.split('\t');
-      if(action==='take' && id===slot && holder && !holder.startsWith(by+' ('))
-        return /\(([^()]*)\)$/.exec(holder)?.[1] || holder;
-    }
-  } catch(error) { if(error.code!=='ENOENT') throw error; }
+    const record = JSON.parse(fs.readFileSync(path.join(sharedDir(), 'devbox-run-holds', row.slot + '.json'), 'utf8'));
+    if (record.slot === row.slot && record.workspace === workspace && record.holder)
+      return { job: `${record.holder.project}/${record.holder.task}`, runId: record.runId, holder: record.holder.by };
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 const freeSlot = (dir, row) => !fs.existsSync(lockPath(dir, row.slot));
 const hasCapabilities = (opts, row) => opts.need.every(cap => row.caps.includes(cap));
@@ -957,9 +955,13 @@ with open(str(record)+'.lock','a') as lock:
     if not re.fullmatch(r'[A-Za-z0-9_.-]+',name) or name in ('.','..'): raise ValueError('invalid store name')
     print(name)
 `,
-  submodule: pythonHeader + 'import subprocess\n' + pinnedObjectsPython + `
-ws=pathlib.Path(d['workspace']).resolve(); parent=ws/d['parent']; rel=d['relative']; store=d['repository']
-if (parent/rel).resolve()!=parent/rel or not (parent/rel).is_relative_to(ws): raise ValueError('invalid submodule destination')
+  submodule: pythonHeader + 'import subprocess\n' + pinnedObjectsPython + slotHygienePython + `
+ws,repo=slot_paths(d); parent=ws; gd=slot_gitdir(ws,repo)
+for ancestor in d.get('ancestors',[]):
+    parent=slot_child(parent,ancestor); gd=slot_gitdir(parent,repo,gd)
+if parent!=ws/d['parent']: raise ValueError('unverified submodule parent: '+str(ws/d['parent']))
+rel=d['relative']; store=d['repository']; child=slot_child(parent,rel)
+if (child/'.git').exists(): slot_gitdir(child,repo,gd)
 env={**os.environ,'GIT_ALLOW_PROTOCOL':'file','GIT_TERMINAL_PROMPT':'0','GIT_NO_LAZY_FETCH':'1'}
 def git(args):
     return subprocess.check_output(['git','-C',str(parent),*args],env=env)
@@ -986,10 +988,13 @@ if (child/'.git').exists() and not has_pin(['-C',str(child)]):
     if not has_pin(['-C',str(child)]):
         raise ValueError('submodule slot missing imported pin: '+d['commit']+' in '+str(child))
 # Explicitly walk one level at a time so every nested clone has a local URL.
-git(['-c','submodule.'+name+'.url='+store,'submodule','update','--init','--checkout','--no-fetch','--reference',store,'--',rel])
-if git(['-C',rel,'rev-parse','HEAD']).decode().strip()!=d['commit']: raise ValueError('submodule pin mismatch')
+force=['--force'] if (child/'.git').exists() and git(['-C',rel,'rev-parse','HEAD']).decode().strip()!=d['commit'] else []
+git(['-c','submodule.'+name+'.url='+store,'submodule','update','--init','--checkout',*force,'--no-fetch','--reference',store,'--',rel])
+slot_gitdir(child,repo,gd)
+slot_clean_module(child,d['commit'])
+if git(['-C',rel,'rev-parse','HEAD']).decode().strip()!=d['commit']: raise ValueError('submodule pin mismatch: '+str(child))
 `,
-  inspect: pythonHeader + `import subprocess
+  inspect: pythonHeader + 'import subprocess\n' + slotScopePython + `
 root=pathlib.Path(d['root']); root.mkdir(parents=True,exist_ok=True)
 ctl=pathlib.Path(d['control']); ctl.mkdir(parents=True,exist_ok=True)
 disk=os.statvfs(root)
@@ -1001,6 +1006,13 @@ def inspect(item):
     return {'known':known,'present':present}
 result={'free':disk.f_bavail*disk.f_frsize,**inspect(d),'modules':[inspect(item) for item in d.get('modules',[])],'sameRefClean':False}
 ws=pathlib.Path(d.get('workspace','/'))
+if 'workspace' in d and 'slot' in d and not d.get('relative'):
+    target,store=slot_paths(d); meta=target/'.devbox-run.json'
+    if meta.is_symlink(): raise ValueError('symlink slot receipt: '+str(meta))
+    old=json.loads(meta.read_text()) if meta.is_file() else {}
+    previous=d.get('previousOwner') or {}
+    if old.get('job') and old['job']!=previous.get('job'): previous={}
+    result['previousOwner']={field:old.get(field) or previous.get(field) for field in ('job','runId','holder')}
 def clean(tree,commit):
     if not (tree/'.git').exists(): return False
     try:
@@ -1010,15 +1022,23 @@ def clean(tree,commit):
         empty=subprocess.check_output(['git','-C',str(tree),'clean','-nd','--'],timeout=left())
         return head==commit and not status and not empty
     except (subprocess.SubprocessError,OSError): return False
-clean_deadline=time.monotonic()+min(10,max(.001,d.get('cleanTimeoutSec',10)))
+slot_deadline=clean_deadline=time.monotonic()+min(10,max(.001,d.get('cleanTimeoutSec',10)))
 if d.get('reuseAllowed') and result['present'] and all(item['present'] for item in result['modules']):
-    result['sameRefClean']=clean(ws,d['commit']) and all(clean(ws/item['parent']/item['relative'],item['commit']) for item in d.get('modules',[]))
+    # Prove ownership before recursive git status (which may refresh indexes).
+    # An unsafe fast path falls through to checkout's attributed refusal.
+    def owned(tree,gd):
+        for rel,_ in slot_links(tree):
+            child=slot_child(tree,rel)
+            if (child/'.git').exists(): owned(child,slot_gitdir(child,store,gd))
+    if (ws/'.git').exists():
+        try:
+            owned(target,slot_gitdir(target,store))
+            result['sameRefClean']=clean(ws,d['commit']) and all(clean(ws/item['parent']/item['relative'],item['commit']) for item in d.get('modules',[]))
+        except (ValueError,OSError,subprocess.SubprocessError): pass
     if result['sameRefClean']:
-        meta=ws/'.devbox-run.json'
-        old=json.loads(meta.read_text()) if meta.is_file() and not meta.is_symlink() else {}
         result['sameRefClean']=old.get('repository')==d['repository'] and old.get('slot')==d['slot'] and not old.get('untracked')
         if result['sameRefClean']:
-            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'affinity':d.get('affinity')}))
+            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity')}))
             for name in ['gradle','npm','pnpm','ccache','pip','toolchains']: (root/'shared'/name).mkdir(parents=True,exist_ok=True)
 print(json.dumps(result))
 `,
@@ -1033,46 +1053,45 @@ try:
         subprocess.run(['git','-c','gc.auto=0','--git-dir='+str(repo),'fetch','--no-write-fetch-head',str(bundle),'refs/heads/export:refs/devbox-run/'+d['commit']],check=True,stdout=subprocess.DEVNULL)
 finally: bundle.unlink(missing_ok=True)
 `,
-  checkout: pythonHeader + 'import subprocess, fcntl, shutil\n' + pinnedObjectsPython + `
-repo=pathlib.Path(d['repository']); ws=pathlib.Path(d['workspace'])
+  checkout: pythonHeader + 'import subprocess, fcntl, shutil\n' + pinnedObjectsPython + slotHygienePython + `
+ws,repo=slot_paths(d)
 meta=ws/'.devbox-run.json'
 with open(str(repo)+'.lock','a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
     require_pinned_objects(repo,d['commit'],'worktree')
+    if subprocess.check_output(['git','--git-dir='+str(repo),'ls-tree',d['commit'],'--','.devbox-run.json']):
+        raise ValueError('reserved slot receipt tracked in snapshot: '+str(meta))
+    if meta.is_symlink() or (ws/'.git').is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
     if (ws/'.git').exists():
-        old=json.loads(meta.read_text()) if meta.exists() else {}
-        # Save all tracked edits before removing overlays or resetting any gitlink.
-        trees=[]
-        def modules(tree):
-            trees.append(tree)
-            entries=subprocess.check_output(['git','-C',str(tree),'ls-files','--stage','-z']).split(b'\\0')
-            visited=set()
-            for entry in entries:
-                if not entry.startswith(b'160000 '): continue
-                rel=entry.split(b'\\t',1)[1].decode(); child=tree/rel
-                if rel in visited: continue
-                visited.add(rel)
-                if (child/'.git').exists(): modules(child)
-        modules(ws)
-        saved=[]
-        for tree in trees:
-            diff=subprocess.check_output(['git','-C',str(tree),'diff','--binary','HEAD','--'])
-            if not diff: continue
-            ctl=pathlib.Path(d['control'])/'slot-edits'; ctl.mkdir(parents=True,exist_ok=True)
-            relative=tree.relative_to(ws).as_posix()
-            import hashlib, uuid
-            patch=ctl/(hashlib.sha256(relative.encode()).hexdigest()[:16]+'-'+uuid.uuid4().hex+'.patch')
-            with patch.open('xb') as output:
-                os.chmod(patch,0o600); output.write(diff)
-            saved.append({'tree':relative,'patch':str(patch)})
-        if saved:
-            print(json.dumps({'previousJob':d.get('previousJob') or old.get('job','unknown (legacy slot receipt)'), 'patches':saved}))
-        for tree in reversed(trees[1:]):
-            subprocess.run(['git','-C',str(tree),'reset','--hard','HEAD'],check=True,stdout=subprocess.DEVNULL)
-            subprocess.run(['git','-C',str(tree),'clean','-ffd','-q'],check=True,stdout=subprocess.DEVNULL)
+        gd=slot_gitdir(ws,repo); old=json.loads(meta.read_text()) if meta.is_file() else {}
+        if old and (old.get('slot')!=d['slot'] or old.get('repository')!=d['repository']):
+            raise ValueError('foreign checkout receipt: '+str(ws))
+        # Capture both layouts before reset. A previously flattened engine may
+        # still have its own gitfile even though the old index has no gitlink.
+        trees={ws:gd}; saved=[]; untracked=[]; retire=[]
+        def inspect_children(tree,target,retiring=False):
+            old_links=dict(slot_links(tree)); new_links=dict(slot_links(tree,target)) if target else {}
+            for rel in sorted(old_links.keys() | new_links.keys()):
+                child=slot_child(tree,rel)
+                if not (child/'.git').exists(): continue
+                trees[child]=slot_gitdir(child,repo,trees[tree]); next_pin=new_links.get(rel)
+                available=next_pin and subprocess.run(['git','-C',str(child),'cat-file','-e',next_pin+'^{commit}'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+                retire_child=retiring or (target and not next_pin)
+                inspect_children(child,next_pin if available else None,retire_child)
+                if retire_child:
+                    if not (child/'.git').is_file(): raise ValueError('cannot retire embedded repository: '+str(child))
+                    retire.append(child/'.git')
+        inspect_children(ws,d['commit'])
+        for tree in trees: slot_archive(tree,ws,d,saved,untracked)
+        if saved or untracked:
+            owner=d.get('previousOwner') or {}
+            print(json.dumps({'previousJob':owner.get('job') or 'unknown (legacy slot receipt)','previousOwner':owner,'patches':saved,'untracked':untracked}),flush=True)
+        # Only detach obsolete runner gitfiles. Their gitdirs, refs and stashes
+        # remain in the slot's own administration directory for future pins.
+        for marker in retire: marker.unlink()
         for name in old.get('untracked',[]):
             parts=pathlib.PurePosixPath(name).parts
-            if not parts or name.startswith('/') or '..' in parts: raise RuntimeError('invalid overlay path')
+            if not parts or name.startswith('/') or '..' in parts or '.git' in parts or '.devbox-run.json' in parts: raise RuntimeError('invalid overlay path')
             if parts[0]=='.data': continue # Let scoped run-data cleanup apply its protections.
             target=ws
             for part in parts:
@@ -1080,13 +1099,24 @@ with open(str(repo)+'.lock','a') as lock:
                 if target.is_symlink(): target.unlink(); break
             else:
                 if target.is_file(): target.unlink()
-        subprocess.run(['git','-C',str(ws),'reset','--hard',d['commit']],check=True,stdout=subprocess.DEVNULL)
+        slot_git(ws,'reset','--hard',d['commit'])
         # BC-117: drop untracked leftovers of earlier runs (not ignored build caches) so each run sees only its own overlay.
-        subprocess.run(['git','-C',str(ws),'clean','-ffd','-q','-e','.data/'],check=True,stdout=subprocess.DEVNULL)
+        slot_git(ws,'clean','-fd','-q','-e','.data/')
+        planned={ws/item['parent']/item['relative'] for item in d.get('modules',[])}
+        def restore_existing(tree,parent_gd):
+            for rel,pin in slot_links(tree):
+                child=slot_child(tree,rel)
+                if child in planned or not (child/'.git').exists(): continue
+                child_gd=slot_gitdir(child,repo,parent_gd); slot_clean_module(child,pin)
+                restore_existing(child,child_gd)
+        restore_existing(ws,gd)
+        if slot_git(ws,'status','--porcelain','--ignore-submodules=all','--','.',':(exclude).data'):
+            raise RuntimeError('slot still dirty: '+str(ws))
     else:
+        if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','add','--detach',str(ws),d['commit']],check=True,stdout=subprocess.DEVNULL)
-    meta.write_text(json.dumps({'slot':d['slot'],'repository':str(repo),'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'affinity':d.get('affinity')}))
+    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity')}))
     exclude=pathlib.Path(subprocess.check_output(['git','-C',str(ws),'rev-parse','--path-format=absolute','--git-path','info/exclude'],text=True).strip())
     exclude.parent.mkdir(parents=True,exist_ok=True)
     previous=exclude.read_bytes() if exclude.exists() else b''
@@ -2167,7 +2197,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
         const identityOrigin = submoduleOrigin(declared, parentOrigin, opts.repo);
         const child = await snapshot({ lfsSubmodulePath: path.posix.join(opts.lfsSubmodulePath || '', relative), allowLfsPointers: Boolean(opts.allowLfsPointers), repo, ref, submodules: true, identityOrigin }, fs.mkdtempSync(path.join(temp, 'mod-')), state, new Set([...ancestors, storeKey + commit]), objectDirs);
         const { modules: nested, ...transfer } = child;
-        modules.push({ ...transfer, name, relative, parent: '' }, ...nested.map(m => ({ ...m, parent: path.posix.join(relative, m.parent) })));
+        modules.push({ ...transfer, name, relative, parent: '', ancestors: [] }, ...nested.map(m => ({ ...m, parent: path.posix.join(relative, m.parent), ancestors: [relative, ...m.ancestors] })));
       }
     }
   }
@@ -3304,11 +3334,14 @@ async function shard(opts) {
           Object.assign(attempt, tree); Object.assign(phases.data, tree);
           emit(`[shard ${opts.shard}] tree placement=${JSON.stringify(tree)}\n`);
         }
-        data = { root, workspace, repository, slot: row.slot, runId: opts.runId, ...(tree || state.treeSettings[row.host] ? { treeConfig: tree ? state.treeSettings[row.host] : null, ...tree } : {}), dataInputPaths: opts.inputs.filter(input=>input.path).map(input=>input.path), job: `${opts.project}/${opts.task}`, affinity:opts.affinity, previousJob:previousSlotJob(row.slot,by), control: `${root}/runs/${randomUUID()}`, commit: opts.snapshot.commit, untracked: opts.snapshot.untracked };
+        data = { root, workspace, repository, slot: row.slot, runId: opts.runId, ...(tree || state.treeSettings[row.host] ? { treeConfig: tree ? state.treeSettings[row.host] : null, ...tree } : {}), dataInputPaths: opts.inputs.filter(input=>input.path).map(input=>input.path), job: `${opts.project}/${opts.task}`, affinity:opts.affinity, holder:by, slotRepository:repository, previousOwner:previousWorkspaceOwner(row,workspace), control: `${root}/runs/${randomUUID()}`, commit: opts.snapshot.commit, untracked: opts.snapshot.untracked };
         data.modules = opts.snapshot.modules.map(mod => ({ repository: `${root}/repos/submodules/${mod.storeKey}`, commit: mod.commit, parent: mod.parent, relative: mod.relative }));
         data.reuseAllowed = !opts.snapshot.extra && !(opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) && !opts.snapshot.untracked.length;
         recordRun(row, data);
         let inspection = JSON.parse(checked(await phases.measure('inspect', () => ssh(row, 'inspect', data, { state, timeout: Math.min(60000, remaining()) })), 'workspace inspection'));
+        data.previousOwner = inspection.previousOwner || data.previousOwner;
+        const previous = data.previousOwner || {};
+        const provenance = `previous job=${previous.job || 'unknown'} run=${previous.runId || 'unknown'} holder=${previous.holder || 'unknown'}`;
         if (inspection.free < 73 * GiB) {
           await collectGarbage({ rows: [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')], host: row.host, state, emit, skipSlot: row.slot });
           inspection = JSON.parse(checked(await ssh(row, 'inspect', { ...data, reuseAllowed: false }, { state }), 'disk recheck'));
@@ -3343,17 +3376,17 @@ async function shard(opts) {
             await feed(opts.snapshot, data, inspection, 'bundleBytes');
             if (inspection.sameRefClean) break;
             const checkout=await phases.measure('checkout', () => ssh(row, 'checkout', data, { state, timeout: remaining() }));
-            checked(checkout,'worktree checkout');
+            checked(checkout,`worktree checkout ${workspace} (${provenance})`);
             const hygiene=checkout.stdout.trim();
             if (hygiene) { attempt.slotHygiene=JSON.parse(hygiene); emit(`[shard ${opts.shard}] slot hygiene=${hygiene}\n`); }
             if (opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) checked(await phases.measure('patch', () => ssh(row, 'patch', data, { inputFile: opts.snapshot.patchFile, state, timeout: remaining() })), 'worktree patch');
             if (opts.snapshot.extra) checked(await phases.measure('overlay', () => ssh(row, 'upload', data, { inputFile: opts.snapshot.extra, state, timeout: remaining() })), 'untracked upload');
             for (const mod of opts.snapshot.modules) {
               const target = { ...data, repository: `${root}/repos/submodules/${mod.storeKey}`, commit: mod.commit,
-                relative: mod.relative, parent: mod.parent, name: mod.name };
+                relative: mod.relative, parent: mod.parent, name: mod.name, ancestors: mod.ancestors };
               const info = inspection.modules[opts.snapshot.modules.indexOf(mod)];
               await feed(mod, target, info, 'submoduleBundleBytes', true);
-              checked(await phases.measure('submoduleCheckout', () => ssh(row, 'submodule', target, { state, timeout: remaining() })), 'offline submodule update');
+              checked(await phases.measure('submoduleCheckout', () => ssh(row, 'submodule', target, { state, timeout: remaining() })), `offline submodule update ${path.posix.join(workspace,mod.parent,mod.relative)} (${provenance})`);
             }
             break;
           } catch (error) {

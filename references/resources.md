@@ -111,7 +111,7 @@ heavy, medium and light. Main uses its configured profile, mini2 medium reserves
 2 cores/4 GiB/8 GiB, and the devbox heavy pool covers medium and heavy requests.
 Explicit weights override the corresponding defaults.
 
-Devbox-run sends a shallow or partial checkout as one commit after verifying that the selected tree is complete locally.
+Devbox-run sends a shallow or partial checkout as one commit after verifying that the selected tree is complete locally. Under the lease it repairs the generated workspace before handing it to a command, including flat-directory ↔ gitlink changes. For saved patches, previous-run attribution and cache retention, see [devbox-run](devbox-run.md).
 
 Run `claim-any` in the long-lived owner with its PID. It enters one machine's
 existing queue and changes queues if denied there and another host opens.
