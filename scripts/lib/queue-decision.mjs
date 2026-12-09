@@ -7,7 +7,7 @@ import { rulesShared, rulesLog, readRecords, loadDigest } from './global-rules.m
 import { withLock, writeJson } from './shared-file.mjs';
 import { processAlive, processIdentity, sameProcessIdentity } from './process-identity.mjs';
 import { readQueueCutover } from './queue-cutover.mjs';
-import { appendEvent, appendWorkerAlert } from './worker-events.mjs';
+import { appendEvent, appendWorkerAlert, workerContext } from './worker-events.mjs';
 import { queuePolicy } from './queue-stall-watch.mjs';
 import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRemainingWait, queueRetryDelayMs } from './queue-patience.mjs';
 import { acquireRoute } from './route-data.mjs';
@@ -455,10 +455,20 @@ function existingQueueChoice(state, row, noticeId, requested) {
 
 // Only reclaim before acceptance. A durable cutover with two exact turns is
 // owned by reconciliation, not by the next queue-choice caller.
-export function recoverQueueChoice(row,lockOptions) {
+export function recoverQueueChoice(row,lockOptions,{checkUnclaimedAt}={}) {
   const file=queueDecisionFile(row);
-  const orphaned = state => state?.status==='choosing' && (!row.owner || state.row.owner===row.owner)
-    && !(state.choiceProcess ? sameProcessIdentity(state.choiceProcess) : processAlive(state.choicePid));
+  const orphaned = state => {
+    if (!state?.choice || row.owner && state.row.owner!==row.owner) return false;
+    if (state.status==='choosing')
+      return !(state.choiceProcess ? sameProcessIdentity(state.choiceProcess) : processAlive(state.choicePid));
+    if (state.status!=='waiting' || !(checkUnclaimedAt-state.choice.at>=60000)
+      || state.row.pid>0 && processAlive(state.row.pid)) return false;
+    // Give a detached follower time to register. Its public context may be
+    // newer than the notice, especially if it has not claimed the choice yet.
+    const follower=workerContext(row.account,row.thread,true);
+    return !(follower?.owner===state.row.owner && (!follower.turn || follower.turn===row.turn)
+      && follower.pid>0 && processAlive(follower.pid));
+  };
   const before=read(file);
   if (!orphaned(before)) return before;
   return withLock(file,()=>{
@@ -466,7 +476,9 @@ export function recoverQueueChoice(row,lockOptions) {
     if (!orphaned(state)) return state;
     const cutover=state.choiceCutoverId && readQueueCutover(state.row.owner,state.choiceCutoverId);
     if (cutover && cutover.status!=='rolled-back' && (cutover.successor || cutover.starting || cutover.status==='blocked')) return state;
-    const result={exitCode:7,applied:false,pending:false,reason:'choice controller exited before replacement acceptance; source retained, choose again'};
+    const result={exitCode:7,applied:false,pending:false,reason:state.status==='waiting'
+      ? 'no live follower remained to apply the choice; no replacement dispatched, choose again'
+      : 'choice controller exited before replacement acceptance; source retained, choose again'};
     const choiceResults=state.choice?.id ? {...state.choiceResults,[state.choice.id]:result} : state.choiceResults;
     const next={...state,status:'waiting',choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,
       choiceResultEvents:recordChoiceResultEvent(state,state.choice,result)};
@@ -626,16 +638,19 @@ function publishQueueChoiceEvents(file, state=read(file)) {
   });
 }
 
-export function flushQueueChoiceEvents(owner) {
+export function flushQueueChoiceEvents(owner,now=Date.now()) {
   const dir=path.join(rulesShared(),'queue-decisions');
   let names;
   try {names=fs.readdirSync(dir);} catch(e) {if(e.code!=='ENOENT')throw e;return;}
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
-    const file=path.join(dir,name), state=read(file);
-    if (state?.row?.owner===owner && state.choiceResultEvents) {
-      try {publishQueueChoiceEvents(file,state);} catch { /* Retain the outbox for the next poll. */ }
-    }
+    const file=path.join(dir,name);let state=read(file);
+    if (state?.row?.owner!==owner) continue;
+    try {
+      if (state.choice?.option?.type==='switch' && state.choice.decidedBy!=='auto')
+        state=recoverQueueChoice(state.row,{timeoutMs:100},{checkUnclaimedAt:now});
+      if (state?.choiceResultEvents) publishQueueChoiceEvents(file,state);
+    } catch { /* Retain the choice or outbox for the next poll. */ }
   }
 }
 

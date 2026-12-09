@@ -35,7 +35,7 @@ const {notifyQueueOwner,queueSourceArgs,queueRouteContext,queueOptions,queueOpti
 const {queueStallLabel}=await import('../lib/queue-stall-watch.mjs');
 const {saveQueue}=await import('../lib/worker-queue.mjs');
 const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fallback.mjs');
-const {readEvents,eventLine,hookEventLine}=await import('../lib/worker-events.mjs');
+const {readEvents,eventLine,hookEventLine,saveWorkerContext}=await import('../lib/worker-events.mjs');
 const {linkTask,readBoard}=await import('../lib/task-board.mjs');
 fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));fs.writeFileSync(process.env.QUOTA_CACHE,'{}');
 function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false,fixtureAt=now) {
@@ -465,6 +465,23 @@ try {
   const tt=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit});
   assert.equal(requestQueueChoice(f.row,tt.noticeId,tt.options.find(o=>o.account==='ttadk').id,null,now).exitCode,3);
   settleQueueChoice(f.row,'ended',now);fs.rmSync(queueDecisionFile(f.row));
+  const orphan={...f.row,thread:'orphan-choice-fixture',pid:null};
+  saveQueue(f.profiles.trae.home,orphan.thread,f.queue);
+  const orphanNotice=notifyQueueOwner(orphan,f.queue,f.launch,{now,policy,context:f.context,emit});
+  const pending=requestQueueChoice(orphan,orphanNotice.noticeId,orphanNotice.options.find(o=>o.account==='ttadk').id,null,now,
+    {deferSwitchValidation:true});
+  assert.ok(pending.pending);
+  flushQueueChoiceEvents(owner,now+min-1);
+  assert.equal(queueChoiceResult(orphan,pending.choiceId),null,'reattachment gets time to register');
+  const followerContext=saveWorkerContext({...orphan,pid:process.pid});
+  flushQueueChoiceEvents(owner,now+min);
+  assert.equal(queueChoiceResult(orphan,pending.choiceId),null,'the newly attached follower still owns dispatch');
+  fs.rmSync(followerContext);
+  flushQueueChoiceEvents(owner,now+min);
+  flushQueueChoiceEvents(owner,now+min);
+  assert.match(queueChoiceResult(orphan,pending.choiceId).reason,/no live follower/);
+  assert.deepEqual(readEvents().filter(e=>e.choiceId===pending.choiceId).map(e=>e.kind),['queue-choice-failed']);
+  fs.rmSync(queueDecisionFile(orphan));
   // A reminder drops the old TTADK option. Its ID cannot silently select a below-tier company lane.
   f=fixture(true);
   const beforeChange=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit});
