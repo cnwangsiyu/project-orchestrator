@@ -53,7 +53,9 @@ try {
   for (const selectors of [ep, regular]) assert.deepEqual(iosMBuildSelectors({ bundle: selectors.bundle, 'build-configuration': selectors.configuration }), selectors);
   assert.throws(() => iosMBuildSelectors({ bundle: ep.bundle, 'build-configuration': 'Release' }), /an \.ep package requires InhouseRelease/);
   assert.throws(() => new TikTokPipeline({ ...config, 'build-configuration': 'Release' }), /an \.ep package requires InhouseRelease/);
-  assert.throws(() => iosMBuildSelectors({ bundle: regular.bundle }), /--bundle must be/);
+  assert.deepEqual(iosMBuildSelectors({ bundle: regular.bundle }), regular, 'explicit regular bundle maps back to Release');
+  assert.deepEqual(iosMBuildSelectors({ bundle: ep.bundle }), ep);
+  assert.throws(() => iosMBuildSelectors({ bundle: regular.bundle, 'build-configuration': 'InhouseRelease' }), /--bundle must be/);
   assert.throws(() => iosMBuildSelectors({ 'build-configuration': 'Debug' }), /InhouseRelease or Release/);
   assert.equal(new TikTokPipeline({ ...config, bundle: undefined, 'build-configuration': 'Release' }).c.bundle, regular.bundle);
   assert.equal(new TikTokPipeline({ ...config, bundle: undefined }).c.bundle, ep.bundle);
@@ -104,6 +106,7 @@ try {
   const sdkCommands = [];
   await new TikTokPipeline({ ...sdkConfig, out: path.join(dir, 'sdk-dry'), 'dry-run': true }, { print: c => sdkCommands.push(c) }).run('run');
   assert.ok(sdkCommands.some(c => c.includes("'comment' 'create'")));
+  assert.ok(sdkCommands.some(c => c.includes('forces CI_CODE_COVERAGE=1')));
   const packageCommands = [];
   await new TikTokPipeline({ ...config, out: path.join(dir, 'package-dry'), 'dry-run': true, 'host-build': 'package' },
     { print: c => packageCommands.push(c) }).run('run');
@@ -153,9 +156,9 @@ try {
   assert.equal(host.state.steps.build.coverageRequested, '0');
   const hostTrigger = calls.find(c => c.exe === 'bytedcli' && c.args[4] === 'build-package');
   assert.deepEqual(hostTrigger.args, ['--no-auto-upgrade', '--json', ...buildPackageArgs('300', config)]);
-  const beforeResume = calls.length;
+  const beforeResume = calls.filter(c => c.args.includes('build-package')).length;
   await new TikTokPipeline({ state: host.file }, { exec: fakeCLI, print: () => {} }).run('build');
-  assert.equal(calls.length, beforeResume, 'completed package trigger is not resent');
+  assert.equal(calls.filter(c => c.args.includes('build-package')).length, beforeResume, 'completed package trigger is not resent');
   assert.throws(() => new TikTokPipeline({ state: host.file, 'build-configuration': 'Release' }), /bound/);
   const uncertain = new TikTokPipeline({ ...config, out: path.join(dir, 'uncertain-package') }, { exec: fakeCLI, print: () => {} });
   uncertain.state.steps = { prepare: p, mr: run.state.steps.mr };
@@ -193,6 +196,7 @@ try {
   const trigger = calls.find(c => c.exe === 'bytedcli' && c.args.slice(2, 6).join(' ') === 'codebase mr comment create' && c.args.at(-1) === ttbuildCommand(sdkConfig));
   assert.deepEqual(trigger.args.slice(-2), ['--body', ttbuildCommand(sdkConfig)]);
   const b = sdk.state.steps.build;
+  assert.equal(b.coverageForced, '1');
   const expected = { ...b, platform: 'ios', branch: p.branch };
   const completion = (job = 700, url = 'https://voffline.example.bytedance.net/TikTok.ipa') => ({ id: 100, create_time: b.notBefore + 1000,
     content: JSON.stringify({ text: `Task Completion Notification\nTrigger Command: ${b.command}\n【Binding MR】: 400\n【Depending commit】: ${p.sha}\nJob ID: ${job}\nTikTok_iOS version: 48.1.0\n${url}` }) });

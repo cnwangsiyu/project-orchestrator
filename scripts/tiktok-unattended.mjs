@@ -78,8 +78,8 @@ export function parseArgs(argv) {
 }
 
 export function iosMBuildSelectors(c) {
-  const configuration = c['build-configuration'] ?? 'InhouseRelease';
   const bundles = { InhouseRelease: 'com.zhiliaoapp.musically.ep', Release: 'com.zhiliaoapp.musically' };
+  const configuration = c['build-configuration'] ?? (c.bundle === bundles.Release ? 'Release' : 'InhouseRelease');
   if (!Object.hasOwn(bundles, configuration)) throw Error('--build-configuration must be InhouseRelease or Release for iOS M');
   if (c.bundle === bundles.InhouseRelease && configuration === 'Release')
     throw Error('an .ep package requires InhouseRelease; Release with channel Inhouse produces com.zhiliaoapp.musically');
@@ -433,7 +433,7 @@ export class TikTokPipeline {
     if (!this.dry && (branch !== p.branch || sha !== p.sha)) throw Error('host MR does not match prepared branch/SHA');
     const record = { bitsMr: mr.bitsMr, route: c['host-build'] === 'package' ? 'host-package' : 'host-auto-ci',
       iid: this.dry ? '<HOST_IID>' : id(linked.iid, 'host MR iid'), branch: p.branch, hostSha: p.sha,
-      notBefore: this.state.preparing.started ?? mr.notBefore, command: `host-ci ${p.branch} ${p.sha}`,
+      notBefore: this.state.preparing?.started ?? mr.notBefore, command: `host-ci ${p.branch} ${p.sha}`,
       jobName: c['job-name'] ?? (['m', 'MT', 'musically'].includes(c.target) ? 'build_m' : 'build_t') };
     if (c['host-build'] === 'package') {
       if (!this.dry && this.state.hostTriggerPending) throw Error('previous host trigger uncertain; reconcile its pipeline before retrying');

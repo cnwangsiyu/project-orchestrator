@@ -9,7 +9,7 @@ iOS host M packages default to the installed **host-MR Build Package CLI**. The 
 | `InhouseRelease` (default) | `com.zhiliaoapp.musically.ep` | `MusicallyInhouseRelease` | `Inhouse` |
 | `Release` | `com.zhiliaoapp.musically` | regular Musically | `Inhouse` |
 
-`--build-configuration InhouseRelease|Release` sets `TTX_BUILD_CONFIGURATION`; the bundle defaults to the corresponding slot. An explicit `--bundle com.zhiliaoapp.musically.ep --build-configuration Release` fails before any command. The channel remains `Inhouse`: the build configuration selects `.ep`. The other fixed inputs are `CUSTOM_CD_APP_NAME=Musically` and `CI_CODE_COVERAGE=0`.
+`--build-configuration InhouseRelease|Release` sets `TTX_BUILD_CONFIGURATION`; the bundle defaults to the corresponding slot. Supplying only an explicit regular Musically bundle selects `Release`; omitting both selects `.ep` / `InhouseRelease`. An explicit `--bundle com.zhiliaoapp.musically.ep --build-configuration Release` fails before any command. The channel remains `Inhouse`: the build configuration selects `.ep`. The other fixed inputs are `CUSTOM_CD_APP_NAME=Musically` and `CI_CODE_COVERAGE=0`.
 
 Webview T498c qualified job `1007202628` with `InhouseRelease`: bundle `.ep`, version `48.1.0`, all three retained macro markers and no `__llvm_prf*` or `__llvm_cov*` sections across 35 Mach-O files. The earlier same-channel `Release` job produced regular Musically and lacked the marker-owning frameworks. A successful build does not qualify an unattended package; both paths require verification before a device lease or install.
 
