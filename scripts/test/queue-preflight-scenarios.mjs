@@ -36,7 +36,12 @@ try {
       depth:0,sourceKind:'trae',reason:'queue-too-slow',prompt:'Fixture only.',
       from:{account:'trae',model:'gpt-6.2-sol',effort:'high',threadId:'source',turnId:'original',waitedMin,workStarted:false},
       opts:{name:label,cwd:dir,owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',queueSelection:{option,owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',
-        noticeId:'fixture-notice',decidedBy:'auto',selectRoute:()=>route,commitSource:()=>{interrupts++;return 'confirmed-interrupted-no-work';}}}});
+        noticeId:'fixture-notice',decidedBy:'auto',selectRoute:()=>route,commitSource:()=>{interrupts++;return 'confirmed-interrupted-no-work';}}}})
+      .catch(error=>{
+        assert.equal(error.exitCode,8,label);
+        assert.match(error.message,/replacement did not pass the queue dispatch scope checks/);
+        return error.exitCode;
+      });
     assert.equal(code,8,label);assert.equal(interrupts,0,`${label} rejects before source interruption`);
     const state=JSON.parse(fs.readFileSync(path.join(dir,'reroute.json')));
     assert.equal(state.selection.option.model,option.model);assert.ok(state.candidateTrace);
