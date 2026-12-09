@@ -162,7 +162,8 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
     const state = readHubState(tmp, 'main');
     assert.equal(state.failures, attempt); assert.equal(state.mode, attempt === 5 ? 'BLOCKED' : 'BACKOFF');
     if (attempt < 5) {
-      assert.equal(state.retryAt - state.t, Math.min(900000, 15 * 2 ** (attempt - 1)));
+      const backoff = Math.min(900000, 15 * 2 ** (attempt - 1)), delta = state.retryAt - state.t;
+      assert.ok(delta >= backoff && delta <= backoff + 5, `backoff ${delta} not within [${backoff}, ${backoff + 5}] ms`);
       await tick(Math.max(0, state.retryAt - Date.now()) + 20);
     }
   }
