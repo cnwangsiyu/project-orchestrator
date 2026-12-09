@@ -2242,7 +2242,7 @@ for (const [sc, args] of ERRORS) {
     const check = (category, pickAccount, baselineModel, ...args) => {
       const r = route(category, ...args);
       assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin],
-        pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 15], category);
+        pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 20], category);
       if (pickAccount !== 'main') {
         assert.equal(r.queueAlternative.decision, 'C-20261201-25', category);
         assert.notEqual(r.queueAlternative.account, 'main', `${category}: next admitted company lane precedes personal quota`);

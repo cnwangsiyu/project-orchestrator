@@ -125,8 +125,8 @@ try {
   saveQueue(tmp,row.thread,queue);
   requestQueueChoice(row,samples.at(-1).noticeId,'wait',null,now+16*min);
   settleQueueChoice(row,'waiting',now+16*min);
-  assert.deepEqual(await monitor().poll([row],[],now+24*min),[],'a restarted watcher honors explicit wait before the deadline');
-  assert.equal((await monitor().poll([row],[],now+25*min)).length,1,'the deadline ends the explicit wait');
+  assert.deepEqual(await monitor().poll([row],[],now+29*min),[],'a restarted watcher honors explicit wait before the deadline');
+  assert.equal((await monitor().poll([row],[],now+30*min)).length,1,'the deadline ends the explicit wait');
   assert.equal(JSON.parse(fs.readFileSync(noticeFile)).noticeCount,2);
   console.log('PASS queue episodes remain deduplicated across watcher restarts, re-arm, and ignore fast drain under the threshold');
 

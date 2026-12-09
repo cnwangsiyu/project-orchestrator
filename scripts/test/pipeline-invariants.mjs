@@ -381,6 +381,7 @@ test('equal-quality company ETA and explicit personal bypass', () => {
   assert.equal(run(task(), raw).primary.candidate.accountId, 'company-b');
   let t = task(); t = approve(raw, t, candidate(createSnapshot(raw), 'personal', SOL, 'medium'));
   assert.notEqual(run(t, raw).primary.candidate.accountId, 'personal');
+  raw.lanes[0].readyAt = NOW + 21 * 60000;
   raw.lanes[1].readyAt = NOW + 2000000; raw.approvals[0].scopes[0].allowPersonalWithCompany = true;
   assert.equal(run(t, raw).primary.candidate.accountId, 'personal');
 });

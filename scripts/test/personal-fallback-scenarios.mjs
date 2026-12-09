@@ -87,10 +87,10 @@ try {
     assert.ok(!p.gates.some(g => g.kind === 'astra'));
   });
   check('hard personal Astra requires the same long-queue fallback conditions', () => {
-    for (const minutes of [4, 5, 6, 15, 16]) {
+    for (const minutes of [4, 5, 6, 16, 20, 21]) {
       const raw = fixture([ASTRA]); deny(raw, 'ttadk'); queued(raw, minutes);
       const t = task({ category: 'debug', impact: 'service', tier: 'hard' });
-      if (minutes > 15) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
+      if (minutes > 20) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
       else assert.equal(run(raw, t).primary.candidate.accountId, 'trae');
     }
   });
@@ -254,7 +254,7 @@ try {
     const raw = fixture(); deny(raw, 'ttadk'); deny(raw, 'trae'); raw.personalFallback = { ...policy, enabled: false };
     const p = run(raw); assert.equal(p.kind, 'blocked'); assert.ok(p.gates.some(g => g.kind === 'personal-quota'));
   });
-  check('live handoff stays at 15 while historical personal thresholds stay configurable', () => {
+  check('live handoff stays at 20 while historical personal thresholds stay configurable', () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, 45); raw.personalFallback = { ...policy }; delete raw.personalFallback.queueWaitMinutes;
     assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 20); launchesPersonal(raw);
     raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 20);

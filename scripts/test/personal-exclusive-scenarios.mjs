@@ -111,7 +111,7 @@ try {
       Object.assign(l, { mode: 'low-priority', readyAt: null, position: 20, drainPerMin: 1, queueState: 'queued' });
     }
     assert.equal(run(raw).plan.primary.candidate.accountId, 'trae');
-    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 16;
+    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 21;
     assert.equal(run(raw).plan.primary.candidate.accountId, 'main');
   });
   check('W746 infra retry: unavailable company capacity overflows to healthy main, not b', () => {

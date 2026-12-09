@@ -421,12 +421,13 @@ try {
   for(const o of notice.options)assert.ok(o.command.includes('queue-choice')&&o.command.includes('--owner')&&o.command.includes('--option'));
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+8*min,policy,context:f.context,emit}),null);
   const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+10*min,policy,context:f.context,emit});
-  assert.equal(second.wake,true,'the ten-minute stalled-queue reminder wakes the owner');
+  assert.equal(second.wake,false,'an unchanged reminder does not wake the owner before the deadline');
   assert.equal(second.noticeCount,2);assert.match(second.text,/SECOND NOTICE/);
   assert.match(eventLine(second),/Your queue decision is still pending/);
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+13*min,policy,context:f.context,emit}),null);
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+14*min,policy,context:f.context,emit}).noticeCount,3,
-    'the 20-minute no-work deadline wakes before the next reminder');
+  const deadline=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+14*min,policy,context:f.context,emit});
+  assert.equal(deadline.noticeCount,3);
+  assert.equal(deadline.wake,true,'the 20-minute no-work deadline wakes before the next reminder');
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+23*min,policy,context:f.context,emit}),null);
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+24*min,policy,context:f.context,emit}).noticeCount,4);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,notice.options.find(o=>o.model==='opus').id,null,now).exitCode,8);
