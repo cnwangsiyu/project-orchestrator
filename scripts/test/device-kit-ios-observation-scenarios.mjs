@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, lease, register, registryPath, update, pass, blocked, calls }) => {
+await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, lease, register, registryPath, update, pass, blocked, calls, read, setupAndroid }) => {
   if (process.platform === 'linux') {
     // Exercise the production WDA helper; only its Darwin listener probe is supplied by the fixture.
     env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
@@ -79,12 +79,15 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       const log = path.join(dir, id + '.log');
       const stream = start('logs', id, ...app, '--seconds', '90', '--out', log);
       await waitStarted(marker, stream.done);
+      const status = pass('wda-status', id, '--reuse-only');
+      assert.deepEqual(status.reusableSession, { session: 'FWDA', bundle: runner });
       const shot = pass('screenshot', id, ...app, ...wda, '--out', path.join(dir, id + '-overlap.png'));
       const dump = timed(() => pass('ui-dump', id, ...opts, '--out', path.join(taskDir, id + '-ui.json')));
       assert.equal(shot.source, 'bound-wda');
       assert.equal(dump.source, 'bound-wda');
       const snapshot = pass('snapshot', id, ...app, ...wda, '--out', path.join(dir, id + '-snapshot.png'));
       assert.ok(fs.existsSync(snapshot.screenshot));
+      pass('screenshot', id, ...app, ...wda, '--out', path.join(dir, id + '-overlap-later.png'));
       assert.ok(live.has(stream.child), 'all WDA observations must finish during the live syslog stream');
       const hierarchy = fs.readFileSync(dump.out, 'utf8');
       assert.equal(fs.statSync(dump.out).mode & 0o777, 0o600);
@@ -96,7 +99,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       assert.ok(routes.every(({ args }) => args[0] === 'GET'), 'warm mode must not configure or create WDA state');
       assert.ok(!calls().slice(warmStart).some(({ tool, args }) => tool === 'pymobiledevice3' &&
         args[1] === 'dvt' && args[2] !== 'process-id-for-bundle-id'), 'only the legacy log startup can need a DVT PID probe');
-      assert.equal(routes.filter(({ args }) => args[1] === '/screenshot').length, 3);
+      assert.equal(routes.filter(({ args }) => args[1] === '/screenshot').length, 4);
       fs.writeFileSync(release, '');
       const result = await stream.done;
       assert.equal(result.status, 0, result.stderr);
@@ -107,6 +110,15 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     const id = 'iphone11', bad = path.join(dir, 'must-not-exist.png');
     const receipt = pass('wda-status', id);
     assert.deepEqual(receipt.reusableSession, { session: 'FWDA', bundle: runner });
+    update({ wdaCreated: false, wdaRunnerPid: 0, wdaRequireUserspace: true });
+    const beforeCold = calls().length;
+    blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only');
+    assert.ok(!calls().slice(beforeCold).some(({ args }) => args.includes('xcuitest')));
+    const coldDump = timed(() => pass('ui-dump', id, ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'cold-ui.json')));
+    assert.equal(coldDump.source, 'wda');
+    assert.equal(read().wdaRunnerPid, 0);
+    console.log(`observation iphone11 fixture cold-ui-dump=${coldDump.ms}ms (managed XCTest startup)`);
+    update({ wdaRunnerPid: 201 });
     const refuse = (kind, state) => {
       update({ ...home, wdaStatusBuild: undefined, wdaMissing: false, wdaLocked: false, wdaWrongSession: false,
         wdaStaleSession: false, wdaBadImage: false, ...state });
@@ -139,8 +151,15 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     blocked('USAGE', 'logs', id, ...app, '--seconds', '7201', '--out', log);
     lease(id, { until: '+1m' });
     blocked('USAGE', 'logs', id, ...app, '--seconds', '90', '--out', log);
-    lease('s21');
+    setupAndroid();
     blocked('USAGE', 'screenshot', 's21', ...wda, '--out', bad);
+    update({ awake: false, uiXml: `<hierarchy><node package="${bundle}" bounds="[0,0][400,700]"/></hierarchy>` });
+    const dark = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-dark.png')));
+    const awake = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-awake.png')));
+    const dump = timed(() => pass('ui-dump', 's21', ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 's21-ui.xml')));
+    assert.ok(dark.screenReadiness.actions.includes('KEYCODE_WAKEUP'));
+    assert.deepEqual(awake.screenReadiness.actions, []);
+    console.log(`observation s21 fixture milliseconds: dark-screenshot=${dark.ms} awake-screenshot=${awake.ms} ui-dump=${dump.ms}`);
   } finally {
     for (const child of live.keys()) child.kill('SIGTERM');
     await Promise.allSettled([...live.values()]);

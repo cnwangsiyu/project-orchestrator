@@ -46,7 +46,7 @@ const options = {
   'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   info: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
-  'wda-status': wdaOptions,
+  'wda-status': [...wdaOptions, 'reuse-only'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
@@ -109,7 +109,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -1046,7 +1046,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
       { timeout: mode === 'observe' ? 20_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
-      const unverified = mode === 'observe' ? (request.op === 'tree' ? 'UI_DUMP_UNAVAILABLE' : 'UNVERIFIED_CAPTURE')
+      const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
       if (result.code !== 0 || result.timedOut) {
         fail(unverified, 'WDA did not return a verified result; do not retry blindly');
@@ -2022,6 +2022,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const actions = {
     ...interactions,
     'wda-status': async opts => {
+      if (opts['reuse-only']) {
+        const session = opts['wda-session'];
+        if (session !== undefined && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
+        const selected = await selectIosRunner(opts);
+        const { session: active } = await observeWda(wdaHelper(selected, session ?? ''), 'status', 'auto');
+        if (!namePattern.test(active ?? '')) fail('WDA_SESSION_UNAVAILABLE', 'WDA did not return a reusable session');
+        return { status: 'PASS', sessionBound: true, reusableSession: { session: active, bundle: selected.wda.bundle } };
+      }
       const backend = await iosWda(opts);
       const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
       if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
@@ -3408,7 +3416,8 @@ async function operate(verb, id, opts, profile, context, leased) {
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
   if (iosLogs) mode = 'passive';
-  else if (profile.platform === 'ios' && !plan && ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined) mode = 'shared';
+  else if (profile.platform === 'ios' && !plan && (verb === 'wda-status' && opts['reuse-only']
+    || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined)) mode = 'shared';
   else if (profile.platform === 'android' && !plan) {
     if (['logs', 'screenrecord', 'record', 'perf'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';

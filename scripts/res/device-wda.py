@@ -542,12 +542,19 @@ def observe_bound(target, session, request, width, height):
         # Only read from an existing USB-bound session. No XCTest setup, session
         # creation or settings write is permitted on this path.
         with usb_wda(TestTap, target, session, width, height, bootstrap=True) as client:
-            client.verify_runner(request['runnerBundle'])
+            status = client.verify_runner(request['runnerBundle'])
             issue = 'WDA_SESSION_UNAVAILABLE'
+            if op == 'status' and not session:
+                session = status.get('sessionId')
+                if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
+                    raise InvalidSession('WDA did not report an active session')
+                client = TestTap(client.proxy, client.port, session, width, height)
             try:
                 client.binding(bundle)
             except TapRefused:
                 raise InvalidSession('WDA session settings are not safe for observation') from None
+            if op == 'status':
+                return dict(status='PASS', session=session)
 
             def focus(expected):
                 apps = client.call('/wda/apps/list')
