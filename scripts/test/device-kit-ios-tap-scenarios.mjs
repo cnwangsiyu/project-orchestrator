@@ -91,7 +91,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   ]) {
     update(state);
     notTapped(kind, ...args);
-    update(Object.fromEntries(Object.keys(state).map(name => [name, undefined])));
+    update({ ...Object.fromEntries(Object.keys(state).map(name => [name, undefined])), wdaRunnerPid: 201 });
   }
 
   update({ wdaAlert: 'password=fixture-value\nsecond line', wdaAlertAt: 3, wdaSwitchAt: 3 });
