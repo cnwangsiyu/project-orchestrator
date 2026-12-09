@@ -11,6 +11,15 @@ const removals = [];
 withDeviceFixture(({ app, dir, env, project, task, res, context, packageDir, plist, appPin, sha256,
   lease, register, update, calls, pass, blocked, command, addCard, approval, registryPath }) => {
   const id = 'iphone8', card = 'C-fresh-account';
+  // The checked-in iOS profile treats M-Staff as a non-account Lynx fixture.
+  // Model the brief's account-class registration without editing any live profile.
+  const accountProfile = path.join(dir, 'account-profile.mjs');
+  fs.writeFileSync(accountProfile, `import { profiles } from ${JSON.stringify(new URL('../res/device-host.mjs', import.meta.url).href)};
+for (const id of ['iphone8', 'iphone11']) {
+  profiles[id].accountBundleNames.push(${JSON.stringify(bundle)});
+  profiles[id].inPlaceOnlyApps.push(${JSON.stringify(bundle)});
+}`);
+  env.NODE_OPTIONS = '--import ' + JSON.stringify(accountProfile);
   const originalPlist = plist.replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
   const backup = path.join(dir, 'original.ipa');
   const zip = spawnSync('python3', ['-c', `import sys, zipfile
