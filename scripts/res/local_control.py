@@ -19,6 +19,7 @@ import uuid
 from host_records import decision, evidence, completion, label
 from host_samples import shared, basis
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp
+from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete, sim_effective_cost
 from mini2_control import atomic, guard, read, root_dir, process_start
 
 ID = re.compile(r"(?:heavy-build(?:-[2-9][0-9]*|-[1-9][0-9]+)?|heavy-lane-[1-9][0-9]*)\Z")
@@ -244,13 +245,14 @@ def gate(root,cfg,sample,cost,details=None,*,now=None):
                                 neededCores=cost[0],marginCores=CPU_MARGIN_CORES))
     try:
         amounts=reservation_totals(leases)
+        if any(sim_boot_active(lease,now) for lease in leases): return "simulator-boot-exclusive"
     except ValueError: return "legacy-or-incomplete-hold"
     load,floor=limits(cfg,sample)
     _, available, window = basis(root,sample["host"],sample,amounts,now,leases)
     started,_=cpu_times(sample)
     # Don't count established activity twice, but charge unbound/new reservations
     # which the measured window may not yet reflect. Keep the full declared cap.
-    unseen=sum(lease["weights"][0] for lease in leases if lease.get("dispatch")=="unbound"
+    unseen=sum(sim_effective_cost(lease,now)[0] for lease in leases if lease.get("dispatch")=="unbound"
                or (start:=numeric_metric(lease.get("start"),True)) is None or start>=started-CPU_STARTUP_SECONDS)
     idle=sample["cpuIdleFraction"]*sample["cores"]
     cpu_budget=max(0,min(load-amounts[0],idle-CPU_MARGIN_CORES-unseen))
@@ -375,6 +377,10 @@ def acquire(root,args):
             registry(root)
             sample=sample_with_refresh(root,cfg,parsed,guard_problem)
             profile,cost=cost_for(args,cfg,sample)
+            declared=cost
+            kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if "xcode-ios-sim-compile" in args.need.split(",") else "none")
+            boot=None if kind=="none" else sim_boot(kind,sample["cores"])
+            if boot is not None: cost=sim_admission_cost(declared,boot)
             with guard(root,"local-capacity.guard"):
                 if process_start(args.pid)!=born: raise ValueError("holder exited or changed")
                 reap(root)
@@ -386,6 +392,7 @@ def acquire(root,args):
                     guard_problem=str(error)
                     continue
                 guard_problem=None
+                if boot is not None and claims(root): reason="simulator-boot-exclusive"
                 # Publish and price a ticket in the same transaction.
                 if ticket is None:
                     ticket=queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
@@ -431,8 +438,9 @@ def acquire(root,args):
                         generation=str(uuid.uuid4())
                         lease=dict(by=args.by,project=args.project,task=args.task,purpose=args.purpose,pid=args.pid,pid_start=born,
                                    host=os.uname().nodename,start=time.time(),generation=generation,runId=generation,ownerId=owner,
-                                   weights=cost,profile=profile,
+                                   weights=declared,profile=profile,
                                    build=build,checkout=checkout,lane=lane_id if build else None,controlled=args.wrapper,dispatch="unbound" if args.wrapper else "manual")
+                        if boot is not None: lease["simBoot"]=boot
                         for id in ([build_id,lane_id] if build else [lane_id]):
                             hold=root/"locks"/(id+".d"); hold.mkdir(parents=True); created.append(hold)
                             atomic(hold/"lease.json",lease)
@@ -563,7 +571,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action")
     parser.add_argument("resource",nargs="?",default="")
-    for name in ("by","project","task","profile","checkout","lane","note","need","until"):
+    for name in ("by","project","task","profile","checkout","lane","note","need","until","generation","receipt"):
         parser.add_argument("--"+name,default="")
     parser.add_argument("--for",dest="purpose",default="")
     parser.add_argument("--pid",type=int)
@@ -572,6 +580,7 @@ def main():
     parser.add_argument("--cores",type=float)
     parser.add_argument("--mem-gib",type=float)
     parser.add_argument("--disk-gib",type=float)
+    parser.add_argument("--sim-boot",choices=("none","warm","cold"))
     parser.add_argument("--wrapper",action="store_true")
     parser.add_argument("--force",action="store_true")
     parser.add_argument("--json",action="store_true")
@@ -580,6 +589,16 @@ def main():
     parser.add_argument("--admission",choices=("lane","build","build-concurrent"),help=argparse.SUPPRESS)
     parser.add_argument("--load-override",action="store_true",help=argparse.SUPPRESS)
     args=parser.parse_args(); root=root_dir()
+    if args.action in ("sim-boot-start","sim-boot-complete"):
+        with guard(root,"local-capacity.guard"):
+            hold=root/"locks"/(args.resource+".d");lease=read(hold/"lease.json",{})
+            if (not lease or lease.get("by")!=args.by or lease.get("generation")!=args.generation
+                    or process_start(lease["pid"])!=lease["pid_start"]):
+                raise ValueError("simulator phase ownership mismatch")
+            value=sim_begin(lease) if args.action=="sim-boot-start" else sim_complete(lease,read(Path(args.receipt),{}))
+            for target in [lease["ownerId"],*([lease["lane"]] if lease.get("lane") else [])]:
+                atomic(root/"locks"/(target+".d")/"lease.json",value)
+            print(json.dumps(value));return
     if args.action=="enabled":
         text=(root/"resources.tsv").read_text() if (root/"resources.tsv").exists() else ""
         enabled=any(line.startswith("heavy-build\t") and "dynamic-local" in line.split() for line in text.splitlines()) or any(lease.get("ownerId") for _,lease in claims(root))

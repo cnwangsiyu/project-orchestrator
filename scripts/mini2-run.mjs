@@ -43,7 +43,7 @@ export async function squashSnapshot(source, state) {
   return commit;
 }
 
-export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_usage.py', 'lib/mini2_remote.py']
+export const remoteSource = () => 'import json\nSIM_BOOT_POLICY=json.loads('+JSON.stringify(fs.readFileSync(path.join(here,'res/simulator-costs.json'),'utf8'))+')\nSIM_DEVICE_SOURCE='+JSON.stringify(fs.readFileSync(path.join(here,'res/sim_devices.py'),'utf8'))+'\n'+['res/sim_boot_cost.py', 'res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_usage.py', 'lib/mini2_remote.py']
   .map(file => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 const control = path.join(here, 'res/mini2_control.py');
 const write = (file, value) => {
@@ -156,7 +156,7 @@ export function args(argv) {
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
     if (arg === '--idle-only') { opts.idleOnly = true; continue; }
-    if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
+    if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib', '--sim-boot', '--sim-project', '--sim-managed-project'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
     if (arg === '--artifact' && /[*?[\]{}]/.test(value)) throw Error('--artifact takes an exact relative path, not a glob: ' + JSON.stringify(value));
@@ -165,6 +165,13 @@ export function args(argv) {
     else opts[arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;
   }
   for (const required of ['project', 'task', 'by', 'command']) if (!opts[required]) throw Error('--' + required + ' required');
+  if (opts.simBoot!==undefined && !['none','warm','cold'].includes(opts.simBoot)) throw Error('--sim-boot requires none, warm or cold');
+  if (opts.simProject) {
+    if (!sameProject(opts.simProject,opts.project,shared()) || (opts.simBoot && opts.simBoot!=='warm')) throw Error('--sim-project must match --project and use a warm boot');
+    opts.simProject=opts.project;opts.simBoot='warm';
+    opts.need=[...new Set([...opts.need.split(','),'xcode-ios-sim-compile'])].join(',');
+  }
+  if(opts.simManagedProject && !sameProject(opts.simManagedProject,opts.project,shared())) throw Error('--sim-managed-project must match --project');
   if (opts.snapshot || opts.snapshotSha256) {
     if (opts.repo || opts.ref || opts.allowlist) throw Error('--snapshot is exclusive with --repo, --ref and --allowlist');
     if (!opts.snapshot || !snapshotPin.test(opts.snapshotSha256 ?? '')) {
@@ -299,7 +306,7 @@ export async function main(argv) {
     } else lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
       '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
       '--timeout',String(opts.claimTimeout), ...(opts.idleOnly ? ['--idle-only'] : []),
-      '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
+      '--need', opts.need, ...(opts.simBoot!==undefined?['--sim-boot',opts.simBoot]:[]), ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
@@ -308,6 +315,8 @@ export async function main(argv) {
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
+      ...(opts.simProject ? {simProject:opts.simProject} : {}),
+      ...(opts.simManagedProject ? {simManagedProject:opts.project} : {}),
       uploads: Object.fromEntries(Object.entries(evidence.uploads).map(([name, value]) => [name, value.sha256])) };
     write(path.join(opts.out, 'intent.json'), { ...data, lease, requestedArtifacts:opts.artifacts });
     const syncStart = performance.now();
@@ -318,6 +327,10 @@ export async function main(argv) {
       yieldWatch = setInterval(() => { if (fs.existsSync(marker)) { resourceYield = true; stop(); } }, 250);
     }
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
+    if (opts.simBoot && opts.simBoot!=='none') {
+      lease=JSON.parse(await ctl(['sim-boot-start',lease.slot,'--by',opts.by,'--generation',lease.generation]));
+      write(path.join(opts.out,'intent.json'),{...data,lease,requestedArtifacts:opts.artifacts});
+    }
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
     const alert = warning => {
@@ -369,6 +382,7 @@ export async function main(argv) {
     evidence.cleanup = receipt;
     if (!receipt.clean) throw Error('retained: cleanup unproved after reconciliation');
     write(path.join(opts.out, 'clean.json'), { ...receipt, generation: lease.generation });
+    await verifySimShutdown(data,operation);
     await ctl(['return', lease.slot, '--by', opts.by, '--receipt', path.join(opts.out, 'clean.json')]);
     clean = true;
     return evidence.receipt.exit;
@@ -712,6 +726,7 @@ function printNestedSandboxHint(receipt) {
 }
 
 async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,extra={},action='return') {
+  await verifySimShutdown(intent,remote);
   const file=path.join(out,'reconciled.json');
   assertMaskTarget(file,{scope});
   write(file,{...receipt,...(extra.waiverReadback?{waiverReadback:extra.waiverReadback}:{}),generation:intent.lease.generation});
@@ -723,6 +738,13 @@ async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runCont
   }
   write(path.join(out,'summary.json'),{...summary,clean:true,reconciled:true,...extra,...(receipt.autoReconciled?{autoReconciled:true}:{})});
   return 0;
+}
+
+async function verifySimShutdown(intent,runRemote) {
+  const project=intent.simProject||intent.simManagedProject;
+  if(!project) return;
+  const rows=JSON.parse(await runRemote('sim-list',{project}));
+  if(rows.length!==1 || rows[0].state!=='Shutdown') throw recoveryError('simulator-not-shutdown','retained simulator shutdown is unverified; reservation retained');
 }
 
 if (isMain(import.meta.url)) {

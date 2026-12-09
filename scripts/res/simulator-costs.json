@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "quietLoad1Below": 4,
+  "alertGraceSeconds": 30,
+  "warm": {"seconds": 300, "testReadySeconds": 180, "minimumSeconds": 300, "admissionCores": 8, "reserve": "host", "exclusive": true},
+  "cold": {"seconds": null, "minimumSeconds": 180, "admissionCores": 8, "reserve": "host", "exclusive": true}
+}

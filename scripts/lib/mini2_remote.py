@@ -475,6 +475,9 @@ def isolation(run, cores, offline=False, *, build_settings=None):
     jobs = str(max(1,math.floor(cores)))
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
     for folder in paths.values(): folder.mkdir(mode=0o700,exist_ok=True)
+    if "SIM_DEVICE_SOURCE" in globals():
+        (paths["bin"]/"kit-sim.py").write_text(SIM_DEVICE_SOURCE)
+        (paths["bin"]/"simulator-costs.json").write_text(json.dumps(SIM_BOOT_POLICY))
     wrapper = paths["bin"]/"xcodebuild"
     script = '''#!/bin/bash
 passthrough=0
@@ -828,6 +831,8 @@ def execute_owned(data):
               + ' '.join(name+'='+shlex.quote(value) for name,value in task_env.items())
               + ' HOME="$MINI2_TASK_HOME" PATH="$MINI2_TASK_BIN:$PATH" && exec "$@"')
     shell = ["/bin/bash", "-e", "-c", data["command"]]
+    if data.get("simProject"):
+        shell=["/usr/bin/python3",str(run/"bin/kit-sim.py"),"run","--project",data["simProject"],"--",*shell]
     if snapshot:
         shell = [*OFFLINE_SANDBOX, *shell]
     with (run/"build.log").open("xb") as log:
@@ -1439,6 +1444,10 @@ if __name__ == "__main__":
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
+    elif operation == "sim-list":
+        namespace={"__name__":"kit_sim_metadata","SIM_BOOT_POLICY":SIM_BOOT_POLICY}
+        exec(SIM_DEVICE_SOURCE,namespace)
+        print(json.dumps(namespace["list_devices"](data.get("project"))))
     elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel", "recover_aborted"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

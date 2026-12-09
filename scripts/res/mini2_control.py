@@ -22,6 +22,7 @@ import uuid
 from host_records import decision, evidence, completion
 from host_samples import shared, basis, valid
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
+from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete
 from xml.parsers.expat import ExpatError
 
 HOST = "Bytedances-Mac-mini.local"
@@ -533,6 +534,7 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
         try:
             leases = reservation_leases(root)
             reservations = reservation_totals(leases)
+            if any(sim_boot_active(lease,now) for lease in leases): return "simulator-boot-exclusive"
         except ValueError: return "legacy-or-incomplete-hold"
         charged, available, window = basis(root,HOST,sample,reservations,now,leases)
         if idle_recovery:
@@ -684,9 +686,10 @@ def acquire(root, args):
         raise ValueError("mini2 take requires --by --project --task --for --pid")
     for value in (args.by, args.project, args.task, args.purpose):
         if any(c in value for c in "\t\r\n\0"): raise ValueError("invalid hold field")
-    cost = weights(args)
+    declared = weights(args)
+    cost = declared
     idle_only = getattr(args, "idle_only", False)
-    sim_limit = (1 if cost[0] <= 4 else 2) if SIM_CAP in args.need.split(",") else 0
+    sim_limit = (1 if declared[0] <= 4 else 2) if SIM_CAP in args.need.split(",") else 0
     pid_start = process_start(args.pid)
     if pid_start is None: raise ValueError("holder is dead")
     if not math.isfinite(args.timeout) or args.timeout < 0: raise ValueError("invalid timeout")
@@ -733,7 +736,11 @@ def acquire(root, args):
                             (hold/"yield-requested").touch(mode=0o600,exist_ok=True)
                 profile=args.profile or ("light" if set(required)<={"cmake-native"} else "heavy")
                 details=evidence({})
+                kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if "xcode-ios-sim-compile" in required else "none")
+                boot=None if kind=="none" else sim_boot(kind,metrics(root,time.time()).get("cores"))
+                cost=declared if boot is None else sim_admission_cost(declared,boot)
                 reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details)
+                if boot is not None and reservation_leases(root): reason="simulator-boot-exclusive"
                 stale=reason=="metrics-stale-or-foreign"
                 if stale:
                     sample_age=age(details["sample"],time.time())
@@ -778,12 +785,13 @@ def acquire(root, args):
                     try:
                         values=dict(by=args.by, project=args.project, task=args.task, pid=args.pid,pid_start=pid_start,
                                     host=os.uname().nodename, start=int(time.time()), profile=profile,
-                                    slot=resource,dynamic=dynamic,weights=cost,dispatch="unbound" if getattr(args,"resource",None)=="mini2" else "legacy",
+                                    slot=resource,dynamic=dynamic,weights=declared,dispatch="unbound" if getattr(args,"resource",None)=="mini2" else "legacy",
                                     limits=dict(loadLimit=details["limits"][0],memoryFloorGiB=details["limits"][1],diskFloorGiB=cfg["minFreeGiB"]),
                                     generation=str(uuid.uuid4()), remote_host=HOST, remote_cleanup_required="1", purpose=args.purpose)
                         if idle_only: values["idleOnly"] = True
                         if sim_limit: values["maxBootedSimulators"] = sim_limit
                         values["alertOwner"] = cfg["owner"]
+                        if boot is not None: values["simBoot"]=boot
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
                         atomic(hold/"lease.json", values)
                         (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
@@ -865,7 +873,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, lambda n, _: sys.exit(128+n))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "stage", "configure", "cancel-unbound", "take", "wait", "wait-pool", "return", "retain-remote", "release-dead", "holder", "bind", "slot-host", "pool-capacity", "devbox-registry", "pending-candidate", "return-pending"))
+    parser.add_argument("action", choices=("status", "stage", "configure", "cancel-unbound", "take", "wait", "wait-pool", "return", "retain-remote", "release-dead", "holder", "bind", "slot-host", "pool-capacity", "devbox-registry", "pending-candidate", "return-pending", "sim-boot-start", "sim-boot-complete"))
     parser.add_argument("resource", nargs="?")
     for arg in ("by", "project", "task", "profile", "need", "qualification", "receipt", "note", "run-id", "generation"):
         parser.add_argument("--"+arg, default="")
@@ -876,6 +884,7 @@ def main():
     parser.add_argument("--cores", type=float)
     parser.add_argument("--mem-gib", type=float)
     parser.add_argument("--timeout", type=float, default=0)
+    parser.add_argument("--sim-boot",choices=("none","warm","cold"))
     parser.add_argument("--ios-receipt", type=Path)
     parser.add_argument("--ios-device-receipt", type=Path)
     parser.add_argument("--enable", action="store_true")
@@ -885,6 +894,15 @@ def main():
     parser.add_argument("--idle-only", action="store_true")
     args = parser.parse_args()
     root = root_dir()
+    if args.action in ("sim-boot-start","sim-boot-complete"):
+        with guard(root):
+            lease=stored_lease(root,args.resource)
+            if (not lease or lease.get("by")!=args.by or lease.get("generation")!=args.generation
+                    or not local_alive(lease) or lease.get("dispatch")!="bound"):
+                raise ValueError("simulator phase ownership mismatch")
+            value=sim_begin(lease) if args.action=="sim-boot-start" else sim_complete(lease,read(Path(args.receipt),{}))
+            atomic(root/"locks"/(args.resource+".d")/"lease.json",value)
+            print(json.dumps(value));return
     if args.action == "devbox-registry":
         print(json.dumps(json_safe(registry_slots(root)),allow_nan=False))
     elif args.action == "slot-host":
