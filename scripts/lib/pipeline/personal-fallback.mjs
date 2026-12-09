@@ -1,5 +1,5 @@
 import { isAstra, array, object, finite, nonnegative, company, freeze, matchesModel, known, policyModel } from './common.mjs';
-import { ASTRA, SOL, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
+import { ASTRA, SOL, QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
@@ -10,8 +10,8 @@ export function personalFallbackPolicy(raw, now) {
   if (!nonnegative(now) || !object(raw) || typeof raw.enabled !== 'boolean' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.since ?? '')
     || !finite(Date.parse(raw.since)) || Date.parse(raw.since) > now
     || raw.userDecisionRef !== `standing:personal-fallback-${raw.since}`) return null;
-  const configuredQueueWaitMinutes = raw.queueWaitMinutes ?? TRAE_QUEUE_SKIP_MIN;
-  const queueWaitMinutes = TRAE_QUEUE_SKIP_MIN;
+  const configuredQueueWaitMinutes = raw.queueWaitMinutes ?? QUEUE_NO_WORK_DEADLINE_MIN;
+  const queueWaitMinutes = QUEUE_NO_WORK_DEADLINE_MIN;
   // Older overrides specified only queueWaitMinutes; keep their personal grant unchanged.
   const personalQueueWaitMinutes = raw.personalQueueWaitMinutes ?? raw.queueWaitMinutes ?? 5;
   if (!finite(configuredQueueWaitMinutes) || configuredQueueWaitMinutes <= 0 || !finite(personalQueueWaitMinutes) || personalQueueWaitMinutes <= 0) return null;
@@ -136,7 +136,7 @@ export const companyCannotServeApprovalRef = 'standing:personal-when-company-can
 export const companyCannotServeDecision = '个人模型的授权也不取消吧，只是优先走公司额度，走不了时再走个人吧';
 
 export const companyUnavailableQueueGrant = (pick, policy, waitedMin) => policy?.enabled === true
-  && waitedMin >= TRAE_QUEUE_SKIP_MIN && pick?.approvalRef === companyCannotServeApprovalRef
+  && waitedMin >= QUEUE_NO_WORK_DEADLINE_MIN && pick?.approvalRef === companyCannotServeApprovalRef
   && pick.personalFallback?.quotaApproved === true && pick.personalFallback.approvalRef === pick.approvalRef;
 
 
@@ -186,8 +186,8 @@ function companyCannotServeFallback(task, snapshot, candidate, rows) {
       const admission = row.estimate.balance?.admission;
       if (normalCompanyCanServe(task, snapshot, row)) return null;
       accountReasons.add(row.estimate.capacityReset ? 'capacity reset pending'
-        : row.estimate.stalled ? 'stalled' : row.estimate.startDelayMin > TRAE_QUEUE_SKIP_MIN
-          ? `predicted start ${row.estimate.startDelayMin} min > ${TRAE_QUEUE_SKIP_MIN} min`
+        : row.estimate.stalled ? 'stalled' : row.estimate.startDelayMin > QUEUE_NO_WORK_DEADLINE_MIN
+          ? `predicted start ${row.estimate.startDelayMin} min > ${QUEUE_NO_WORK_DEADLINE_MIN} min`
           : admission?.threshold ?? 'not admitted');
     }
     explanations.push(`${a.id}: ${[...accountReasons].join(', ')}`);

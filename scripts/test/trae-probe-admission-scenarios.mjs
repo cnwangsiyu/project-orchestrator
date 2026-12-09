@@ -95,10 +95,10 @@ const expectSol = r => {
 
 try {
   const short = await route({ remaining: 1, only: [SOL], ttReady: true });
-  expectSol(short);
-  assert.equal(short.probed, 1, 'short priority headroom uses the same probe path as an empty bucket');
+  assert.deepEqual([short.pick?.accountId,short.pick?.modelId,short.pick?.effort],['trae',SOL,'high']);
+  assert.equal(short.probed, 0, 'available priority does not require a low-priority probe');
   assert.equal(short.estimate.headroom.allowed, false);
-  assert.equal(short.estimate.quotaMode, 'low-priority');
+  assert.equal(short.estimate.quotaMode, 'priority');
   for (const fallback of [FLASH,TERRA]) {
     const only = [SOL,fallback];
     const ready = await route({readyAt:now,only});

@@ -1341,7 +1341,7 @@ for (const [sc, args] of ERRORS) {
     ['quotaAstra', ['implement', '--security'], 'deepseek-v4.1-flash'],
     ['quotaAstra', ['implement', '--failures', '1'], 'gpt-6-astra'],
     ['quotaFallbackBusy', ['implement', '--failures', '2'], 'gpt-6-astra'],
-    // Owner 2026-12-07: no serving lane or grant; launch the qualified company queue with 15-minute patience.
+    // Owner 2026-12-07: no serving lane or grant; launch the qualified company queue with 20-minute patience.
     ['quotaAllBusy', ['implement'], 'gpt-6.1-sol'],
     ['quotaTT', ['implement'], 'gpt-6.1-sol'], // healthy TTADK remains first
     ['quotaExpiredSol', ['implement'], 'gpt-6-astra'], // expiry does not erase fresh model queue evidence
@@ -1439,7 +1439,7 @@ for (const [sc, args] of ERRORS) {
   // TRAE has recent progress and depleted buckets. TTADK resets first.
   S.etaResetSoon = { claude: cl(10, 120), codex: [acc('main', 20, 120), ttOut(20),
     laneTr('soon', lanes({ position: null, drainPerMin: null, lastProgressAt: now - 60000 },
-      { position: 50, drainPerMin: 5 }), { 'gpt-6.1-sol': { percent: 130, t: now } })] };
+      { position: 100, drainPerMin: 5 }), { 'gpt-6.1-sol': { percent: 130, t: now } })] };
   const parse = (sc, args) => parseRouteJSON(run(sc, args));
   const companyOnly = ['--exclude-account','main,b,claude'];
   const defer = parse('etaDefer', ['implement-hard',...companyOnly]);
@@ -1458,7 +1458,7 @@ for (const [sc, args] of ERRORS) {
     ['progressing turn uses threshold admission', progress.why.some((s) => /TRAE .* admission:/.test(s)), true],
     ['progressing patience set', typeof progress.queuePatienceMin === 'number' && progress.queuePatienceMin > 0, true],
     ['progressing launch passes patience/alt', /--queue-patience-min \d+ --alt /.test(progress.pick?.command), true],
-    ['queue exactly at fifteen minutes remains eligible', soon.pick?.model, 'gpt-6-astra'],
+    ['queue exactly at 20 minutes remains eligible', soon.pick?.model, 'gpt-6-astra'],
     ['resource-bound exhausted lanes', bound.kind, 'defer'],
     ['owner-approved queue respects hard floor', ['gpt-6.1-sol', 'gpt-6-astra'].includes(boundQueue.pick?.model), true],
     ['owner-approved queue retains lock instruction', boundQueue.allNotes.some(s => /take the lease\/lock only after the first model response/.test(s)), true],
@@ -2168,8 +2168,6 @@ for (const [sc, args] of ERRORS) {
     const SOL = 'gpt-6.2-sol', FALLBACK_SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', personalAstra = 'gpt-6.2-astra';
     const home = fs.mkdtempSync(path.join(tmp, 'trae-strong-first-'));
     const bucket = (used, limit) => ({ used, limit, remaining: limit - used, depleted: used === limit, resetsAt: now + 6 * h });
-    // This release-order fixture needs task headroom. A 79/80 bucket now skips
-    // long work; quota-headroom-scenarios covers that capacity decision.
     const daily = { [SOL]: bucket(20, 80), [FALLBACK_SOL]: bucket(1, 80), [ASTRA]: bucket(1, 58) };
     const trae = tr({ home, models: [SOL, FALLBACK_SOL, ASTRA, 'gpt-5.6-terra'], quota: { daily }, load: {
       [SOL]: { percent: 150, t: now }, [FALLBACK_SOL]: { percent:150,t:now }, 'gpt-5.6-terra': { percent: 30, t: now },
@@ -2180,9 +2178,9 @@ for (const [sc, args] of ERRORS) {
     const route = (...args) => parseRouteJSON(run('traeStrong', [...args, '--dry'], enabled));
     for (const category of ['implement', 'review']) {
       const r = route(category);
-      assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin], ['trae', SOL, 15], category);
+      assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin], ['trae', SOL, 20], category);
       assert.equal(r.eta.find(row => row.account === 'trae' && row.model === SOL).confidence, 'fallback');
-      assert.match(r.why.join(' '), /TRAE gpt-6.2-sol first under user decision 2026-12-01 \(C-20261201-25\); if it has not started in 15 min, confirm no work, exclude this lane, and rerun the normal route order/);
+      assert.match(r.why.join(' '), /TRAE gpt-6.2-sol first under user decision 2026-12-01 \(C-20261201-25\); if it has not started in 20 min, confirm no work, exclude this lane, and rerun the normal route order/);
       assert.equal(r.queueMode, 'automatic');
       assert.equal(r.pick.launcher, 'codex-worker');
       assert.equal(r.pick.workerArgs.includes('--queue-alt-start-min'), false);
@@ -2192,29 +2190,29 @@ for (const [sc, args] of ERRORS) {
       [ASTRA]: { t: now, state: 'queued', position: 20, drainPerMin: 2 },
     }));
     const hard = route('implement-hard');
-    assert.deepEqual([hard.pick.account, hard.pick.model, hard.queuePatienceMin], ['trae', ASTRA, 15]);
+    assert.deepEqual([hard.pick.account, hard.pick.model, hard.queuePatienceMin], ['trae', ASTRA, 20]);
     assert.deepEqual([hard.queueAlternative.account, hard.queueAlternative.model], ['trae', FALLBACK_SOL]);
     assert.equal(route('implement', '--exclude-account', 'trae').pick.account, 'main');
     daily[SOL] = bucket(80, 80);
     const normalFallback = route('implement');
-    assert.deepEqual([normalFallback.pick.account, normalFallback.pick.model, normalFallback.queuePatienceMin], ['trae', FALLBACK_SOL, 15]);
+    assert.deepEqual([normalFallback.pick.account, normalFallback.pick.model, normalFallback.queuePatienceMin], ['trae', FALLBACK_SOL, 20]);
     // This forecast uses current eligibility; the live handoff reruns after excluding Sol.
     assert.deepEqual([normalFallback.queueAlternative.account, normalFallback.queueAlternative.model], ['trae', 'gpt-5.6-terra']);
     daily[FALLBACK_SOL] = bucket(80, 80);
     const normalPersonal = route('implement');
     assert.deepEqual([normalPersonal.pick.account, normalPersonal.pick.model], ['trae', ASTRA]);
-    assert.equal(normalPersonal.queuePatienceMin, 15);
+    assert.equal(normalPersonal.queuePatienceMin, 20);
     daily[SOL] = bucket(17, 80);
     daily[FALLBACK_SOL] = bucket(1, 80);
     daily[ASTRA] = bucket(58, 58);
     fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify({
-      [ASTRA]: { t: now, state: 'queued', position: 32, drainPerMin: 2 },
+      [ASTRA]: { t: now, state: 'queued', position: 42, drainPerMin: 2 },
     }));
     const hardCurrentSol = route('implement-hard');
-    assert.deepEqual([hardCurrentSol.pick.account, hardCurrentSol.pick.model, hardCurrentSol.queuePatienceMin], ['trae', SOL, 15]);
+    assert.deepEqual([hardCurrentSol.pick.account, hardCurrentSol.pick.model, hardCurrentSol.queuePatienceMin], ['trae', SOL, 20]);
     daily[SOL] = bucket(80, 80);
     const hardFallbackSol = route('implement-hard');
-    assert.deepEqual([hardFallbackSol.pick.account, hardFallbackSol.pick.model, hardFallbackSol.queuePatienceMin], ['trae', FALLBACK_SOL, 15]);
+    assert.deepEqual([hardFallbackSol.pick.account, hardFallbackSol.pick.model, hardFallbackSol.queuePatienceMin], ['trae', FALLBACK_SOL, 20]);
     assert.equal(hardFallbackSol.queueAlternative.decision, 'C-20261201-25');
     assert.notEqual(hardFallbackSol.queueAlternative.account, 'main', 'the company-only forecast is not the live re-route');
     daily[FALLBACK_SOL] = bucket(80, 80);
@@ -2244,7 +2242,7 @@ for (const [sc, args] of ERRORS) {
     const check = (category, pickAccount, baselineModel, ...args) => {
       const r = route(category, ...args);
       assert.deepEqual([r.pick.account, r.pick.model, r.queuePatienceMin],
-        pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 15], category);
+        pickAccount === 'main' ? ['main', baselineModel, null] : [pickAccount, FALLBACK_SOL, 20], category);
       if (pickAccount !== 'main') {
         assert.equal(r.queueAlternative.decision, 'C-20261201-25', category);
         assert.notEqual(r.queueAlternative.account, 'main', `${category}: next admitted company lane precedes personal quota`);

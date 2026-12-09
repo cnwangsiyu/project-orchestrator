@@ -9,6 +9,7 @@ import { savedLaunch } from './worker-launch.mjs';
 import { readQueue, queueWaiting as waiting, queueBusy, lastQueueNoteAt, sameQueueEpisode } from './worker-queue.mjs';
 import { readLeases } from './resource-data.mjs';
 import { personalFallbackPolicy } from './pipeline/personal-fallback.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 import { parseTaskSpec } from './pipeline/taskspec.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { flagArgs, scopedFlags } from './route-args.mjs';
@@ -34,7 +35,7 @@ export function depletedLaunchWarning(account, model, quota, now = Date.now()) {
   if (!(sample?.sampledAt <= now && now - sample.sampledAt <= 30 * 60000)
       || bucket?.resetsAt <= now || !bucket
       || !(bucket.depleted || bucket.remaining === 0 || bucket.limit > 0 && bucket.used >= bucket.limit)) return null;
-  return `lane-depleted: ${account}:${model} daily bucket is depleted; choose the next eligible company lane with --exclude-lane ${account}:${model}. With automatic queue switching enabled, an initial queued turn switches after fifteen minutes, a remaining wait above fifteen minutes measured over five minutes, or five minutes without movement; exhausted quota with unknown wait permits switching only after five minutes; mid-turn requeues require the owner choice.`;
+  return `lane-depleted: ${account}:${model} daily bucket is depleted; choose the next eligible company lane with --exclude-lane ${account}:${model}. With automatic queue switching enabled, an initial queued turn can switch after ${QUEUE_NO_WORK_DEADLINE_MIN} minutes without work, a remaining wait above ${QUEUE_NO_WORK_DEADLINE_MIN} minutes measured over five minutes, or five minutes without movement; exhausted quota with unknown wait permits switching only after five minutes; mid-turn requeues require the owner choice.`;
 }
 export function queueStallLabel(queue, now = Date.now(), row = null) {
   if (!waiting(queue) || queueBusy(queue,now) || !Number.isFinite(queue.since)) return '';

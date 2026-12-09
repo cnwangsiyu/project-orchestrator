@@ -16,7 +16,7 @@ export const traeStrongDecision = 'C-20261201-25';
 export const traeSolPreferredModel = 'gpt-6.2-sol';
 export const traeSolOrderDecision = '2026-12-07';
 // Shared by TRAE admission, company availability and confirmed no-work handoff.
-export const TRAE_QUEUE_SKIP_MIN = 15;
+export const QUEUE_NO_WORK_DEADLINE_MIN = 20;
 export const traeStrongModels = Object.freeze({
   'gpt-6.2-sol': 'gpt-6.2-sol',
   'gpt-6-astra': 'gpt-6.2-astra',
@@ -26,6 +26,8 @@ export const traeStrongFallbackModel = 'gpt-6.1-sol';
 export const traeStrongSource = (kind, model) => kind === 'trae'
   ? Object.hasOwn(traeStrongModels, model) || model === traeStrongFallbackModel
   : kind === 'ttadk' && model === traeStrongFallbackModel;
+export const strongQueueSource = (kind, model, depth) => traeStrongSource(kind, model)
+  || depth > 0 && ['trae', 'ttadk'].includes(kind);
 export const traeStrongRetry = task => task.previousAttempts.find(a => a.rerouteDecision === traeStrongDecision
   && a.taskId === task.taskId && (a.role ?? 'primary') === task.role);
 export const tierApprovalRef = 'standing:normal-tier-main-2026-11-24';
@@ -44,7 +46,7 @@ export const hardAstraQueueSource = (task, a) => task.tier === 'hard' && a.taskI
   && (a.role ?? 'primary') === task.role && isAstra(a.actual?.modelId)
   && (noWorkQueueHandoff(a) || a.rerouteReason === 'queue-too-slow' && a.failureKind === 'infra'
     && a.state === 'interrupted' && a.usefulWork === true && a.cancellationEvidenceId)
-  && (!Number.isFinite(a.predictedStartMin) || a.predictedStartMin > TRAE_QUEUE_SKIP_MIN);
+  && (!Number.isFinite(a.predictedStartMin) || a.predictedStartMin > QUEUE_NO_WORK_DEADLINE_MIN);
 export const hardAstraQueueSol = (task, c, account) => company(account)
   && ['sol','gpt-5.6-sol'].includes(policyModel(c.modelId))
   && task.previousAttempts.some(a => hardAstraQueueSource(task, a));

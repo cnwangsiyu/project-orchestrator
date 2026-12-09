@@ -30,8 +30,8 @@ const fixture = ({ astraQuotaAvailable = false, solAvailable = false } = {}) => 
   lane.queueState.value = 'waiting'; lane.progressAt.value = null;
   if (!solAvailable) for (const l of raw.lanes.filter(l => ['trae', 'ttadk'].includes(l.accountId) && l.modelId === SOL)) {
     const observed = value => ({ ...l.readyAt, value });
-    Object.assign(l, { position: observed(16), drainPerMin: observed(1), queueState: observed('queued') });
-    if (l.accountId === 'trae') l.lowStart = 16;
+    Object.assign(l, { position: observed(21), drainPerMin: observed(1), queueState: observed('queued') });
+    if (l.accountId === 'trae') l.lowStart = 21;
     l.readyAt.value = null; l.progressAt.value = null;
   }
   return raw;

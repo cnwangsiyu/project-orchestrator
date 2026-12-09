@@ -125,8 +125,9 @@ try {
   saveQueue(tmp,row.thread,queue);
   requestQueueChoice(row,samples.at(-1).noticeId,'wait',null,now+16*min);
   settleQueueChoice(row,'waiting',now+16*min);
-  assert.deepEqual(await monitor().poll([row],[],now+30*min),[],'a restarted watcher honors explicit wait');
-  assert.equal(JSON.parse(fs.readFileSync(noticeFile)).noticeCount,1);
+  assert.deepEqual(await monitor().poll([row],[],now+29*min),[],'a restarted watcher honors explicit wait before the deadline');
+  assert.equal((await monitor().poll([row],[],now+30*min)).length,1,'the deadline ends the explicit wait');
+  assert.equal(JSON.parse(fs.readFileSync(noticeFile)).noticeCount,2);
   console.log('PASS queue episodes remain deduplicated across watcher restarts, re-arm, and ignore fast drain under the threshold');
 
   const presented = queueStallText(row, wait(now - 6 * min), { now, quota, launch, policy, holds: false });
@@ -153,6 +154,7 @@ try {
     .flags['exclude-lane'], `trae:gpt-6.2-astra,trae:${row.model}`);
   const freshQuota = {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[row.model]:{depleted:true,resetsAt:now+min}}}}]};
   assert.match(depletedLaunchWarning('trae',row.model,freshQuota,now),/next eligible company lane.*--exclude-lane trae:/);
+  assert.match(depletedLaunchWarning('trae',row.model,freshQuota,now),/20 minutes without work, a remaining wait above 20 minutes measured over five minutes/);
   assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now+2*min),null,'expired bucket does not warn');
   freshQuota.codexAccounts[0].quota.sampledAt=now-31*min;
   assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now),null,'stale quota does not warn');
@@ -205,7 +207,8 @@ try {
   assert.equal(events[0].wrapUp, true);
   console.log('PASS the real watcher exits via owner risk-note delivery and quota --running shows the active queue');
   const coalesce = { ...row, owner:'coalesce-owner',thread:'coalesce-thread',runId:'coalesce-run' };
-  const flat = {...wait(now-15*min),lastAdvanceAt:now-15*min};
+  // Start at the deadline so the next notice is only a reminder, not a deadline wake.
+  const flat = wait(now-20*min);
   saveQueue(tmp,coalesce.thread,flat);
   appendEvent({...coalesce,event:'running'});
   const options = {policy,validate:()=>true};

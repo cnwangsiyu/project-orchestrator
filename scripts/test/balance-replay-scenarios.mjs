@@ -66,7 +66,7 @@ try {
   });
 
   // Unknown or stale low-priority start cannot confirm capacity. A measured
-  // queue has an exact fifteen-minute limit.
+  // queue has an exact 20-minute limit.
   for (const sample of [{}, queue(9999, 1, now - 31 * min), queue(421, null)]) {
     const r = run(['implement'], { ...options, daily: { [SOL]: bucket(0) }, loads: {}, queue: sample });
     assert.deepEqual([r.pick.account, r.pick.model], ['ttadk', SOL]);
@@ -74,11 +74,11 @@ try {
     assert.equal(traeEta(r).confidence, 'UNKNOWN');
     assert.match(r.shortWhy.join('\n'), /start wait unknown/);
   }
-  for (const minutes of [1, 15, 16]) {
+  for (const minutes of [1, 20, 21]) {
     const r = run(['implement'], { ...options, queue: queue(minutes, 1), logged: true });
-    assert.deepEqual([r.pick.account, r.pick.model], [minutes > 15 ? 'ttadk' : 'trae', SOL]);
+    assert.deepEqual([r.pick.account, r.pick.model], [minutes > 20 ? 'ttadk' : 'trae', SOL]);
     assert.equal(traeEta(r).startDelayMin, minutes);
-    assert.equal(r.balance.candidates[0].admission.queueExceeded, minutes > 15);
+    assert.equal(r.balance.candidates[0].admission.queueExceeded, minutes > 20);
     assert.deepEqual(r.logged.balance.candidates, r.balance.candidates);
   }
 

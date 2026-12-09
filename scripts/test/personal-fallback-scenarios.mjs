@@ -72,7 +72,7 @@ try {
     const raw = fixture();
     raw.accounts[0].quota = [{ bucketId:'ttadk-daily',unit:'tokens',usage:{used:980,limit:1000,resetsAt:NOW+3600000} }];
     raw.runUsage = [80,130,300].map(cumulativeInput=>({t:NOW-1000,accountId:'ttadk',category:'analysis',cumulativeInput}));
-    queued(raw,16);
+    queued(raw,21);
     assert.equal(run(raw).primary.candidate.accountId,'ttadk');
   });
   check('company exhausted: personal Codex launches without task approval', () => {
@@ -87,10 +87,10 @@ try {
     assert.ok(!p.gates.some(g => g.kind === 'astra'));
   });
   check('hard personal Astra requires the same long-queue fallback conditions', () => {
-    for (const minutes of [4, 5, 6, 15, 16]) {
+    for (const minutes of [4, 5, 6, 16, 20, 21]) {
       const raw = fixture([ASTRA]); deny(raw, 'ttadk'); queued(raw, minutes);
       const t = task({ category: 'debug', impact: 'service', tier: 'hard' });
-      if (minutes > 15) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
+      if (minutes > 20) assert.equal(launchesPersonal(raw, t).p.primary.candidate.modelId, ASTRA);
       else assert.equal(run(raw, t).primary.candidate.accountId, 'trae');
     }
   });
@@ -109,11 +109,11 @@ try {
     const raw=fixture([SOL,ASTRA],'chatgpt','gpt-6.2-sol'),lane=companyAstra(raw);
     if(condition==='late')lane.drainPerMin=10;
     if(condition==='exhausted') {
-      Object.assign(lane,{position:16,drainPerMin:1});
+      Object.assign(lane,{position:21,drainPerMin:1});
       raw.accounts[1].quota=[{bucketId:lane.modelId,usage:{used:58,limit:58,depleted:true,resetsAt:NOW+3600000}}];
     }
     if(condition==='restricted')raw.health=[{accountId:'trae',modelId:lane.modelId,restricted:true,generation:'astra-only',until:NOW+3600000}];
-    queued(raw, 16);
+    queued(raw, 21);
     const t=task({category:'implement-hard',impact:'service'});
     const p=run(raw,t),v=view(p,raw);
     assert.equal(p.primary.candidate.accountId,'ttadk');assert.equal(p.primary.candidate.modelId,'gpt-6.2-sol');
@@ -209,9 +209,9 @@ try {
       usage: { used: 100, limit: 100, resetsAt: NOW + 3600000 } }];
     assert.match(launchesPersonal(raw).v.why.join('\n'), /daily quota exhausted until/);
   });
-  for (const minutes of [4, 5, 6, 15, 16, 45]) check(`TRAE low-priority predicted start ${minutes} min (admission threshold 15)`, () => {
+  for (const minutes of [4, 5, 6, 20, 21, 45]) check(`TRAE low-priority predicted start ${minutes} min (admission threshold 20)`, () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, minutes);
-    if (minutes > 15) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
+    if (minutes > 20) assert.match(launchesPersonal(raw).v.why.join('\n'), new RegExp(`predicted start ~${minutes} min.*> 5 min`));
     else { const p = run(raw); assert.equal(p.kind, 'launch'); assert.equal(p.primary.candidate.accountId, 'trae'); }
   });
   for (const extra of [{ drainPerMin: 0 }, { queueState: 'waiting', position: 0 }]) check(`flat/stalled low-priority queue: ${JSON.stringify(extra)}`, () => {
@@ -254,10 +254,10 @@ try {
     const raw = fixture(); deny(raw, 'ttadk'); deny(raw, 'trae'); raw.personalFallback = { ...policy, enabled: false };
     const p = run(raw); assert.equal(p.kind, 'blocked'); assert.ok(p.gates.some(g => g.kind === 'personal-quota'));
   });
-  check('live handoff stays at 15 while historical personal thresholds stay configurable', () => {
+  check('live handoff stays at 20 while historical personal thresholds stay configurable', () => {
     const raw = fixture(); deny(raw, 'ttadk'); queued(raw, 45); raw.personalFallback = { ...policy }; delete raw.personalFallback.queueWaitMinutes;
-    assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 15); launchesPersonal(raw);
-    raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 15);
+    assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 20); launchesPersonal(raw);
+    raw.personalFallback.queueWaitMinutes = 7; assert.equal(createSnapshot(raw).personalFallback.queueWaitMinutes, 20);
     assert.equal(createSnapshot(raw).personalFallback.personalQueueWaitMinutes,5);
     delete raw.personalFallback.personalQueueWaitMinutes;
     assert.equal(createSnapshot(raw).personalFallback.personalQueueWaitMinutes,7,'legacy overrides retain only their historical personal threshold');
@@ -372,7 +372,7 @@ try {
     const env = { RULES_SHARED: home, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_NOW: String(NOW),
       ROUTE_LOG_FILE: path.join(home, 'routes.jsonl'), QUOTA_LOG_FILE: path.join(home, 'quota-log.jsonl') };
     const context = acquireRoute(task(), { env, now: NOW, root });
-    assert.equal(context.snapshot.personalFallback.enabled, true); assert.equal(context.snapshot.personalFallback.queueWaitMinutes, 15);
+    assert.equal(context.snapshot.personalFallback.enabled, true); assert.equal(context.snapshot.personalFallback.queueWaitMinutes, 20);
     assert.equal(context.snapshot.personalFallback.personalQueueWaitMinutes, 5);
     const personal = routePure(context.task, context.snapshot);
     assert.equal(personal.kind, 'launch');

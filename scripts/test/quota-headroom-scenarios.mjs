@@ -55,14 +55,14 @@ function fixture({ remaining = 1, older = 60, workMin = 44, workers = [], policy
 try {
   let r = fixture();
   assert.equal(r.row.estimate.workMin, 44);
-  assert.equal(r.row.predicates.find(p => p.ruleId === 'pAvailable').reason.code, 'QUOTA_HEADROOM');
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.row.predicates.find(p => p.ruleId === 'pAvailable').ok, true);
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.plan.primary.candidate.accountId, 'trae');
   assert.match(r.rendered.shortWhy.join('\n'), /remaining 1 units; estimated task need 13.2 units.*required 10.56 units.*QUOTA_HEADROOM/);
   assert.equal(r.rendered.quotaHeadroom.find(h => h.model === SOL).verdict, 'QUOTA_HEADROOM');
   assert.ok(validatePlan(r.plan, r.snapshot).ok);
-  assert.ok(!r.rendered.eta.some(e => e.account === 'trae' && e.model === SOL), 'skipped lane must not be advertised as an ETA alternative');
-  console.log('PASS 1 unit / 44 minute task skips latest Sol with visible reason and uses older TRAE Sol');
+  assert.match(r.rendered.shortWhy.join('\n'), /projected shortfall is advisory; priority quota still admits/);
+  console.log('PASS 1 unit admits latest Sol and warns about the 44-minute task forecast');
 
   r = fixture({ remaining: 60 });
   assert.equal(r.plan.primary.candidate.modelId, SOL);
@@ -87,15 +87,17 @@ try {
   assert.equal(r.row.estimate.headroom.runningTurns, 2);
   assert.ok(Math.abs(r.row.estimate.headroom.concurrentNeed - 12) < 1e-10);
   assert.equal(r.row.estimate.headroom.allowed, false);
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(fixture({ remaining: 30, workers }).plan.primary.candidate.modelId, SOL);
   console.log('PASS concurrent same-bucket turns reserved, duplicates/queued/finished/dead/sibling turns excluded');
 
   r = fixture({ remaining: 1, older: 1 });
-  assert.equal(r.plan.primary.candidate.accountId, 'ttadk');
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.plan.primary.candidate.accountId, 'trae');
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.rendered.quotaHeadroom.filter(h => h.verdict === 'QUOTA_HEADROOM').length, 2);
-  console.log('PASS both Sol buckets short proceeds to TTADK Sol in existing company order');
+  assert.equal(fixture({ remaining:0, older:1 }).plan.primary.candidate.modelId, OLD);
+  assert.equal(fixture({ remaining:0, older:0 }).plan.primary.candidate.accountId, 'ttadk');
+  console.log('PASS positive buckets retain release order; exhausted buckets need short-start evidence');
 
   const history = [{ t: now - 10 * minute, trae: { name: 'trae', daily: { gpt_6_2: { ...usage(50) } } } }];
   r = fixture({ remaining: 45, history });
@@ -176,23 +178,26 @@ try {
   console.log('PASS robust longer-window median ignores a five-minute burst');
 
   r = fixture({ remaining: 0, older: 0.97, workMin: 44 });
+  assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', OLD],
+    'a positive older-Sol balance is not exhausted even when it cannot cover the forecast');
+  r = fixture({ remaining: 0, older: 0, workMin: 44 });
   assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['ttadk', OLD],
-    'actual bad case: both modern TRAE lanes lack low-priority start evidence; next normal lane is TTADK Sol');
-  for (const [remaining, older] of [[0, 1], [1, 1], [1, 0]]) {
+    'two exhausted modern TRAE lanes without short-start evidence fall through to TTADK');
+  for (const [remaining, older, expected] of [[0, 0, SOL], [0, 1, OLD], [1, 1, SOL], [1, 0, SOL]]) {
     r = fixture({ remaining, older, ttadk: false, flags: ['--allow-low-priority-queue'] });
     assert.equal(r.plan.kind, 'launch');
-    assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', SOL]);
+    assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', expected]);
     assert.deepEqual(r.rendered.needsUserOK, []);
   }
   r = fixture({ remaining: 1, older: 1, ttadk: false, telemetry: { [SOL]: { t: now, state: 'ready', position: 0 } } });
-  assert.equal(r.plan.primary.candidate.modelId, SOL, 'short lane uses the same fresh queue evidence as empty');
+  assert.equal(r.plan.primary.candidate.modelId, SOL, 'positive quota and fresh ready evidence keep the latest lane');
   r = fixture({ remaining: 1, older: 1, ttadk: false });
   // Owner 2026-12-07: capacity-only NORMAL rows remain fallback queues when no granted alternative exists.
   assert.equal(r.plan.kind, 'launch');
   assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${SOL} priority quota:`)).length, 1);
   assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${OLD} priority quota:`)).length, 1);
-  console.log('PASS actual 80/80 + 0.97/44 case, empty/short flag table, fresh low-priority evidence and deduplicated fallback reasons');
+  console.log('PASS actual 80/80 + 0.97/44 case, empty/positive flag table, fresh start evidence and deduplicated forecast reasons');
 
   const data = { checkedAt: now, codexAccounts: [{ name: 'trae', kind: 'trae', quota: {
     sampledAt: now, daily: { [SOL]: usage(10) } } }] };

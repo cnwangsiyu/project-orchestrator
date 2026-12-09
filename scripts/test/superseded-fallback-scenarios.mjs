@@ -110,7 +110,7 @@ try {
         const q = predecessor.accounts[0].quota.find(q => q.bucketId === previous);
         Object.assign(q.usage,{used:1,remaining:79,depleted:false});
         const previousLane = predecessor.lanes.find(l => l.accountId === 'trae' && l.modelId === previous);
-        Object.assign(previousLane, { mode: 'priority', queueState: 'queued', position: 16, drainPerMin: 1 });
+        Object.assign(previousLane, { mode: 'priority', queueState: 'queued', position: 21, drainPerMin: 1 });
         assert.equal(run(predecessor,spec).primary.candidate.accountId,'main','ready main takes precedence over the measured Terra downgrade');
         predecessor.accounts.find(a => a.id === 'main').transport = false;
         assert.equal(run(predecessor,spec).primary.candidate.modelId,terra,'measured ready Terra precedes an unmeasured previous release when main is unavailable');
@@ -146,8 +146,8 @@ try {
       ['observed low-priority start', { position:0,queueState:'ready',lowStart: 2 }, previous],
       ['own waiter', { lowStart: 1, ownWaiting: true }, previous],
       ['unattributed family wait', { lowStart: 1, familyQueue: {lowPriority:true,position:157} }, previous],
-      ['at threshold', { position: 15, drainPerMin: 1, lowQueue:{position:15,drainPerMin:1} }, previous],
-      ['over threshold', { position: 16, drainPerMin: 1, lowQueue: { position: 16, drainPerMin: 1 } }, previous],
+      ['at threshold', { position: 20, drainPerMin: 1, lowQueue:{position:20,drainPerMin:1} }, previous],
+      ['over threshold', { position: 21, drainPerMin: 1, lowQueue: { position: 21, drainPerMin: 1 } }, previous],
       ['flat', { position: 301, drainPerMin: 0 }, previous],
       ['unmeasured', { position: null, queueState: null }, previous],
       ['stale', { position: {status:'KNOWN',value:2,sampledAt:now-1860000,receivedAt:now}, drainPerMin:2 }, previous],
@@ -177,7 +177,7 @@ try {
     assert.ok(rowFor(p, 'b', latest));
     const view = cli(raw);
     assert.equal(view.kind, 'launch'); assert.equal(view.pick.model, previous); assert.equal(view.pick.effort, 'xhigh');
-    assert.ok(view.why.some(s => s.includes(`${latest} day quota exhausted`) && s.includes(`using previous release ${previous}`)));
+    assert.ok(view.why.some(s => s.includes(`${latest} queue stalled with no observed progress`) && s.includes(`using previous release ${previous}`)));
     assert.ok(view.why.some(s => s.includes(`${latest} admission:`) && s.includes('observed stall'))
       || view.eta.some(e => e.model === latest && e.account === 'trae' && e.stalled));
     for (const change of [

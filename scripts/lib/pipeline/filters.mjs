@@ -5,9 +5,9 @@ import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAI
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
-  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, noWorkQueueHandoff, hardAstraQueueSource, hardAstraQueueSol } from './policy.mjs';
+  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, noWorkQueueHandoff, hardAstraQueueSource, hardAstraQueueSol,
+  QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
-import { quotaHeadroomText } from './quota-headroom.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
 import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
@@ -119,17 +119,15 @@ export function pAvailable(t, s, c, context = {}) {
     const estimate = estimateCandidate(t, s, c);
     if (!Number.isFinite(estimate.startDelayMin)
       || !companyRowCanServe(s, { candidate:c, estimate, predicates:[] }))
-      return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE', 'A HARD Astra queue can switch to company Sol only with a confirmed start within 15 minutes.', c);
+      return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE',
+        `A HARD Astra queue can switch to company Sol only with a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} minutes.`, c);
   }
-  const estimate = a.kind === 'trae' && l.mode === 'priority' && known(a.quota.find(q => q.bucketId === l.modelId)?.usage)
-    ? estimateCandidate(t, s, c) : null;
-  const exhausted = unavailableDayQuota(a, l, s, { estimate });
+  const exhausted = unavailableDayQuota(a, l, s);
   if (exhausted && a.kind === 'trae' && context.normalQueueFallbackIds?.includes(c.id))
     return { ...pass('pAvailable'), normalQueueFallback: true };
   if (exhausted && !(a.kind === 'trae' && t.flags['allow-low-priority-queue']))
-    return deny('pAvailable', exhausted.code ?? 'DAY_QUOTA_EXHAUSTED', exhausted.headroom
-      ? `${quotaHeadroomText(a.id, m.id, exhausted.headroom)}; low-priority admission: ${exhausted.reason}`
-      : `${a.id}/${m.id} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}${exhausted.reason ? '; ' + exhausted.reason : ''}`, c,
+    return deny('pAvailable', exhausted.code ?? 'DAY_QUOTA_EXHAUSTED',
+      `${a.id}/${m.id} day quota exhausted until ${exhausted.until ? new Date(exhausted.until).toISOString() : 'provider reset (time unknown)'}${exhausted.reason ? '; ' + exhausted.reason : ''}`, c,
       { reconsiderAt: exhausted.until });
   return pass('pAvailable');
 }

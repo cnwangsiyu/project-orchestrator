@@ -155,7 +155,7 @@ workers, long unattended runs) at `medium` effort, set in each session's respawn
 
 ## Load balancing between company accounts
 
-> **Historical change, 2026-12-03:** The transfer triggers, reserve and family queue rules below were replaced by priority-aware admission per model, then using a 120% load cutoff and 10-minute queue boundary. For the current 100% load cutoff, probe precedence, and 15-minute queue boundary, see [Model Routing](model-routing.md). Bucket amounts, reset observations and measurements below remain dated evidence.
+> **Historical change, 2026-12-03:** The transfer triggers, reserve and family queue rules below were replaced by priority-aware admission per model, then using a 120% load cutoff and 10-minute queue boundary. For the current 100% load cutoff, probe precedence, and 20-minute queue boundary, see [Model Routing](model-routing.md). Bucket amounts, reset observations and measurements below remain dated evidence.
 
 TTADK is the default; eligible work can also use TRAE before TTADK runs out (user-approved 2026-11-13).
 TTADK has about **500M tokens/day**, shared by its models, resetting at **16:00 UTC**. TRAE has independent daily
@@ -649,8 +649,8 @@ exhausted Sol facing a long low-priority queue is unavailable: “算服务不�
 He then corrected the queue placement: “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
 Thus serving TRAE Sol (6.2 then 6.1) precedes TTADK Sol, scoped Cursor Sol,
 priority TRAE 5.6-Sol, priority TRAE Astra (6.2 then 6), then eligible personal.
-Serving means enough priority headroom or fresh exact-model evidence of a
-start/restart within 15 minutes; short headroom follows the exhausted path.
+Serving means fresh priority units left or fresh exact-model evidence of a
+start/restart within 20 minutes; projected headroom is advisory.
 There is no later low-priority Sol rung. HARD order remains unchanged.
 The owner interprets 5.6-Sol before personal from company-first and the
 user's 5.6-Sol-before-Astra decision; Astra already precedes personal.
@@ -659,8 +659,8 @@ Tonight's fixture has modern Sol at 80/80, queue position 900 draining at
 30/min (30-minute wait), TTADK unavailable, 5.6-Sol at 0/80 and 6.2-Astra
 at 20/58 while 6-Astra is 58/58. It picks company 5.6-Sol; short 5.6
 headroom picks 6.2-Astra; both short reach personal only under existing
-approval rules. Fresh <=15-minute Sol evidence picks 6.2 before TTADK
-and priority 6.1. Missing, stale or >15-minute evidence moves to the next
+approval rules. Fresh <=20-minute Sol evidence picks 6.2 before TTADK
+and priority 6.1. Missing, stale or >20-minute evidence moves to the next
 company lane. `normal-company-order-scenarios.mjs` also checks queue-option
 qualification against the shared service predicate, early-day quota and HARD
 order. Explicit negative login/transport evidence is unavailable capacity;
@@ -669,19 +669,19 @@ unknown status still cannot establish a personal fallback grant.
 Round-2 restoration, owner 2026-12-07: if no company lane meets the service
 threshold and no granted alternative can start, keep the best qualified company
 queue and explain why it is being launched. Every foreground NORMAL company
-launch retains automatic 15-minute no-work patience. Actual availability,
+launch retains automatic 20-minute no-work patience. Actual availability,
 capability and quality predicates still apply; this does not override a provider
 denial. HARD's company order is unchanged; its existing personal grant accepts
 known-negative company login evidence and names the unavailable/expired login.
 LIGHT retains its Terra/Flash preference and expiry policy; within Sol, it now
-uses the same fresh <=15-minute release order as NORMAL. Active overdue turns
+uses the same fresh <=20-minute release order as NORMAL. Active overdue turns
 reserve at least one remaining minute of burn, still capped and prorated to reset.
 
 Owner 2026-12-07, NORMAL dead-end clarification: when no lane serves and no
 granted alternative can start, a qualified TRAE row blocked only by priority
 headroom or an exhausted bucket remains a fallback queue. Short and fully empty
 buckets use the same ladder: Sol 6.2 then 6.1, 5.6-Sol, Astra 6.2 then 6.
-The request is queued with automatic 15-minute no-work patience instead of an
+The request is queued with automatic 20-minute no-work patience instead of an
 8-hour reset defer. Login, provider denial, restriction, capability, actual-floor,
 resource and observed-stall failures still forbid launch. Validation and queue
 options recompute the same qualification from the snapshot.

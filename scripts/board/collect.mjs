@@ -11,7 +11,7 @@ import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -134,7 +134,7 @@ export function taskStatus(task, quota, now) {
     const duration = elapsed(waited);
     const quotaRow = exhaustedQuota(task, quota);
     const noProgress = queueNotAdvancing(task, since, now);
-    const stuck = noProgress || waited > TRAE_QUEUE_SKIP_MIN * 60_000;
+    const stuck = noProgress || waited > QUEUE_NO_WORK_DEADLINE_MIN * 60_000;
     const daily = quotaRow && (quotaRow.id === 'ttadk' || quotaRow.id.startsWith('trae-'));
     const suffix = quotaRow ? daily ? '，该模型今日额度已用完' : '，该通道额度已用完'
       : noProgress ? '，队列没有前进' : '';
