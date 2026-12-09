@@ -166,14 +166,16 @@ try {
     }
   }
   for (const left of [0, 1]) {
-    const deadEnd = pick(`${left} units and no standing grant launches the best Sol queue`,
-      { latest:left, older:left, legacy:left, astra:left, grant:false }, SOL);
+    const expected = left === 0 ? SOL : LEGACY;
+    const deadEnd = pick(left === 0 ? 'all buckets empty and no standing grant launches the best Sol queue'
+      : 'slow modern queues and a positive legacy balance launches the servable legacy lane',
+      { latest:left, older:left, legacy:left, astra:left, grant:false }, expected);
     if (left===0) assert.match(deadEnd.view.why.join(' '), /including depleted buckets/);
     const companyOnly = createSnapshot({ ...deadEnd.snapshot, accounts:deadEnd.snapshot.accounts.filter(a => a.id !== 'main'),
       lanes:deadEnd.snapshot.lanes.filter(l => l.accountId !== 'main') });
     const companyPlan = routePure(deadEnd.task, companyOnly);
     assert.equal(companyPlan.kind, 'launch');
-    assert.equal(companyPlan.primary.candidate.modelId, SOL);
+    assert.equal(companyPlan.primary.candidate.modelId, expected);
     assert.ok(validatePlan(companyPlan, companyOnly).ok);
     pick(`${left} units and excluded modern Sol queues selects legacy Sol next`,
       { latest:left, older:left, legacy:left, astra:left, grant:false, flags:['--exclude-model', `${SOL},${OLD}`] }, LEGACY);
