@@ -89,6 +89,7 @@ if (process.env.FAKE_MINI2_UNAVAILABLE) process.exit(2);
 if (process.env.FAKE_MINI2_BUSY) { console.error('mini2-run: NOT RUN reason=resource-busy'); process.exit(75); }
 fs.mkdirSync(out);
 const results = JSON.parse(process.env.FAKE_MINI2_RESULTS || '[{"file":"mini2-scenarios.mjs","pass":true,"exit":0,"error":null,"durationSec":0.1,"log":"/remote/fixture.log"}]');
+if (process.env.FAKE_MINI2_UNCLEAN) fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({clean:false}));
 fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs: duration=0.100s exit=0\\nSUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
@@ -504,3 +505,12 @@ assert.equal(result.status,0,result.stderr);
 assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs/);
 assert.match(result.stdout,/PASS \[mini2\] mini2-scenarios\.mjs/);
 assert.equal(fs.readFileSync(devboxCalls,'utf8'),beforeNativeRetry);
+
+const uncleanCache = path.join(tmp,'unclean-receipts');
+result = run(['--on','devbox','--no-local-retry','--files','mini2-scenarios.mjs','--receipt-dir',uncleanCache], {
+  FAKE_MINI2_UNCLEAN:'1',
+});
+assert.equal(result.status,70,result.stderr);
+assert.match(result.stderr,/suite cleanup UNVERIFIED/);
+assert.equal(fs.existsSync(uncleanCache),false,'unverified cleanup cannot publish a passing receipt');
+console.log('PASS immutable reuse dispatches only missing suites and excludes unverified cleanup');

@@ -55,7 +55,7 @@ Passing remote suite receipts are content-addressed, read-only JSON files under
 transitive literal imports, subprocess/fixture paths, runner closure, invocation
 and Node version match a receipt from an ancestor commit or identical tree. Opaque
 module expressions and Python sibling imports use conservative wider closures.
-Missing files also enter the fingerprint. Mutable, tampered, unrelated-history,
+Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
 failed, local, flaky and NOT RUN receipts cannot supply a passing result. A partial
 native gate therefore reuses passing devbox suites and still dispatches the missing
 native checks; owner acceptance remains necessary for resource-busy native skips.

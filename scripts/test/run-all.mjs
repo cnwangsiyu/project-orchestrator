@@ -116,7 +116,7 @@ if (explicitOn && !['local', 'devbox'].includes(explicitOn)) throw Error('SUITE_
 const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
 let remoteResults = [];
-let snapshots, receiptRevision;
+let snapshots, receiptRevision, receiptRows;
 let remoteHead;
 const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
 const requireOffload = !remoteChild && (!selected || suites.length > 3);
@@ -448,8 +448,7 @@ async function runAll() {
     console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - reusedCount}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
     if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
   }
-  if (snapshots && git('rev-parse', 'HEAD') === receiptRevision && !git('status', '--porcelain', '--untracked-files=normal'))
-    saveSuiteReceipts(path.resolve(receiptDir), receiptRevision, snapshots, results);
+  if (snapshots) receiptRows = results;
   return failed ? 1 : 0;
 }
 
@@ -460,7 +459,11 @@ try {
   process.exitCode = signal.reason.exitCode;
   console.error(`suite run cancelled: ${signal.reason.message}; evidence: ${tmp}`);
 } finally {
-  try { await broker.close(); }
+  try {
+    await broker.close();
+    if (receiptRows && !signal.aborted && git('rev-parse', 'HEAD') === receiptRevision && !git('status', '--porcelain', '--untracked-files=normal'))
+      saveSuiteReceipts(path.resolve(receiptDir), receiptRevision, snapshots, receiptRows);
+  }
   catch (error) {
     console.error(error.message);
     if (!process.exitCode) process.exitCode = 70;
