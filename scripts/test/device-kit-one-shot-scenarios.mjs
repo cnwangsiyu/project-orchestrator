@@ -2,12 +2,11 @@ import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const removals = [];
 withDeviceFixture(({ bundle, label, project, task, dir, update, calls, lease, pass, blocked,
-  register, registryPath, packageDir, apk, read, appPin, plist, commandWithEnv, expectBlocked, env }) => {
+  register, registryPath, packageDir, apk, read, appPin, commandWithEnv, expectBlocked, env }) => {
   const id = 'iphone11', input = ['--bundle', bundle, '--artifact', packageDir];
   const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
   const holds = device => fs.existsSync(path.join(dir, 'locks', device + '.d'));
@@ -47,13 +46,6 @@ require('node:module').syncBuiltinESMExports();`);
   assert.equal(result.sha256, appPin); assert.equal(result.leaseReturned, true);
   assert.deepEqual(result.completed.map(x => x.action), ['install', 'verify-developer', 'launch', 'screenshot', 'terminate']);
   assert.equal(holds(id), false);
-  const ipa = path.join(dir, 'test.ipa');
-  const ipaPlist = plist.replace('</dict>', '<key>CFBundleExecutable</key><string>Test</string></dict>');
-  const zip = spawnSync('python3', ['-c', 'import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], "w") as z:\n z.writestr("Payload/Test.app/Info.plist",sys.stdin.read())\n z.writestr("Payload/Test.app/Test",b"fixture")', ipa], { input: ipaPlist });
-  assert.equal(zip.status, 0);
-  assert.equal(pass('run-test', id, '--bundle', bundle, '--artifact', ipa).leaseReturned, true);
-  assert.ok(calls().some(({ tool, args }) => tool === 'pymobiledevice3'
-    && args.join(' ') === 'apps install --udid FAKEIOS11 ' + ipa));
   const loan = { phase: 'active', owner: project, task: 'old-task', name: label, approvedBy: project,
     reason: 'fixture loan', original: { name: label, version: '1.0/1' }, loanWindowEndsAt: '2020-01-02T00:00:00Z' };
   register(id, 'borrower', '1.0/1', 'borrower-task', { name: 'Borrower Demo', replacement: loan });

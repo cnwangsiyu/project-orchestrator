@@ -272,6 +272,11 @@ else if (tool === 'xcrun') {
       if (args.at(-1) !== bundle) error('unexpected removal');
       if (!s.keepAfterUninstall) s.coreMissing = true; s.iosPID = 0; save();
     } else if (args[2] === 'install') {
+      if (s.coreInstallError) error(s.coreInstallError);
+      const item = args.at(-1);
+      if (path.basename(path.dirname(path.dirname(item))).startsWith('res-device-ipa-')) {
+        s.ipaScratchMode = fs.statSync(path.dirname(path.dirname(item))).mode & 0o777;
+      }
       if (s.enforceTeam && !s.coreMissing && s.iosTeam !== s.candidateTeam) error('application-identifier differs from installed build');
       if (s.enforceTeam) s.iosTeam = s.iosPrefix = s.candidateTeam;
       s.coreMissing = false;
@@ -330,11 +335,6 @@ else if (tool === 'xcrun') {
     if (after('--udid') !== 'FAKEIOS8' || args.at(-1) !== bundle) error('unexpected legacy removal');
     s.legacyMissing = true; s.legacyPID = 0; save();
   } else if (args[1] === 'install') {
-    if (after('--udid') === 'FAKEIOS11') {
-      if (!args.at(-1).endsWith('.ipa')) error('unexpected CoreDevice IPA path');
-      s.coreMissing = false; s.coreName = label; s.coreVersion = '2.0/2'; save(); console.error('Installation succeed');
-      process.exit(0);
-    }
     if (after('--udid') !== 'FAKEIOS8') error('unexpected legacy install target');
     if (s.enforceTeam && !s.legacyMissing && s.iosTeam !== s.candidateTeam) error('application-identifier differs from installed build');
     const finish = () => { if (s.enforceTeam) s.iosTeam = s.iosPrefix = s.candidateTeam; s.legacyMissing = false; s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed'); };

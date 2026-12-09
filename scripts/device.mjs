@@ -761,7 +761,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       : !app.split && app.sha256 === reclaim.sha256;
   }
 
-  function replacementFor(opts) {
+  function replacementFor(opts, explicitPin) {
     const explicit = opts['replace-approved-by'], restoreFor = opts['restore-for'];
     if (opts['reclaim-for']) {
       if (explicit || restoreFor) fail('USAGE', 'reclaim cannot be combined with replacement or restore');
@@ -782,6 +782,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const { bundle, ...row } = registryRow(opts.bundle) ?? {};
     const loan = row.replacement;
     if (!owner && !loan) return null;
+    if (explicit && loan?.phase === 'active') {
+      if (row.project !== context.project || row.task !== context.task || explicit !== loan.approvedBy) {
+        fail('WRONG_OWNER', 'swap requires the active borrower project/task and the recorded approver');
+      }
+      if (loan.approvedCard || opts['approved-card'] || protectedIdentity(opts.bundle, opts.name)
+        || protectedIdentity(opts.bundle, row.name, row.project)
+        || protectedIdentity(opts.bundle, loan.original?.name ?? loan.name, loan.owner)) {
+        fail('PROTECTED_APP', 'card-free swaps are only for non-account test builds');
+      }
+      if (row.reclaim || !Array.isArray(loan.swapShas) || !loan.swapShas.includes(explicitPin)) {
+        fail('TRANSFER_REQUIRED', 'swap requires an owner-pinned SHA-256 on the active loan and no prepared reclaim');
+      }
+      return { row, loan, swap: true };
+    }
     // Only a prepared same-owner loan can infer the approver from the lease.
     const approver = explicit ?? (!restoreFor && loan?.approvedCard ? context.project : undefined);
     if (!approver && !restoreFor) fail('TRANSFER_REQUIRED', 'use the recorded replacement or restore operation for this claim');
@@ -794,6 +808,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       : loan?.phase === 'pending' && loan.approvedBy === approver && loan.project === context.project
         && loan.task === context.task && loan.name === opts.name && loan.sha256 === opts.sha256;
     if (!matches) fail('TRANSFER_REQUIRED', 'no matching recorded replacement transfer for this app and task');
+    if (!restoreFor && loan.swapShas && (protectedIdentity(opts.bundle, opts.name)
+      || protectedIdentity(opts.bundle, row.name, row.project))) {
+      fail('PROTECTED_APP', 'swap pins are only for non-account test builds; use the existing account approval flow');
+    }
+    if (!restoreFor && loan.artifact && loan.artifact !== opts.artifact) {
+      fail('ARTIFACT_MISMATCH', 'use the recorded host-side IPA path for the prepared loan');
+    }
     if (loan.approvedCard && loan.approvedCard !== opts['approved-card']) {
       fail('PROTECTED_APP', 'install and restore require the same --approved-card recorded at preparation');
     }
@@ -1915,6 +1936,24 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       previous: { project: row.project, name: app.name, version: app.version } };
   }
 
+  async function withCoreIPA(opts, install) {
+    if (!device.ios || device.legacy || path.extname(opts.artifact ?? '') !== '.ipa') return install(opts);
+    if (!path.isAbsolute(opts.artifact) || /[\r\n\0]/.test(opts.artifact) || !provenancePattern.test(opts.sha256 ?? '')) {
+      fail('USAGE', 'CoreDevice IPA install requires an absolute --artifact and explicit --sha256');
+    }
+    if (profile.host === 'mini2') fail('DEVICE_UNSUPPORTED', 'CoreDevice IPA staging requires the local device host');
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'res-device-ipa-')));
+    try {
+      const stage = await invoke('python3', ['-B', path.join(here, 'res/device-core-ipa.py'), opts.artifact, scratch, opts.sha256],
+        { timeout: 120_000 });
+      if (stage.code === 2 && !stage.timedOut) fail('ARTIFACT_MISMATCH', 'IPA does not match its pin or is not a usable single-app archive');
+      const app = JSON.parse(requireResult(stage, 'IPA staging'));
+      return await install(opts, app);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
   async function storageView() {
     try { return await device.storage(); }
     catch (error) {
@@ -2708,7 +2747,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { ...observed, state: isTest ? 'TEST_INSTALLED' : 'CANCELLED', loanPhase: current.replacement?.phase ?? null,
         cancelled: !isTest, original: loan.original };
     },
-    install: async opts => {
+    install: opts => withCoreIPA(opts, async (opts, stagedApp) => {
       if (!opts.artifact || !path.isAbsolute(opts.artifact) || opts.sha256 !== undefined && !provenancePattern.test(opts.sha256)) {
         fail('USAGE', 'install needs an absolute host-side --artifact and, if supplied, a SHA-256 digest');
       }
@@ -2716,14 +2755,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const allowed = device.ios ? ['.app', '.ipa'] : ['.apk'];
       if (!allowed.includes(path.extname(opts.artifact))) fail('USAGE', `supported install input: ${allowed.join(', ')}`);
       if (!bundlePattern.test(opts.bundle ?? '')) fail('USAGE', 'install needs --bundle');
-      const inferred = !opts.name && await device.artifact(opts.artifact);
+      const installPath = stagedApp ?? opts.artifact;
+      const inferred = !opts.name && await device.artifact(installPath);
       if (inferred) opts.name = inferred.name;
       if (opts['fresh-container'] && (removalForbidden(opts.bundle) || protectedIdentity(opts.bundle, opts.name))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container never removes an account app or an S21 package');
       }
-      const sha256 = await device.hash(opts.artifact);
+      const sha256 = stagedApp ? opts.sha256 : await device.hash(opts.artifact);
+      const explicitPin = opts.sha256;
       if (!opts.sha256 && !opts['approved-card'] && !protectedIdentity(opts.bundle, opts.name)) opts.sha256 = sha256;
-      const replacement = replacementFor(opts);
+      const replacement = replacementFor(opts, explicitPin);
       const withInspectionReceipt = async (phase, inspect) => {
         try { return await inspect(); }
         catch (error) {
@@ -2754,8 +2795,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container requires verified non-account installed and incoming builds; never on S21');
       }
       const original = replacement?.loan.original;
+      const swapEnabledAndroid = !device.ios && replacement?.loan.swapShas && !replacement.reclaimFor;
+      if (swapEnabledAndroid && (app.split || !provenancePattern.test(app.sha256 ?? ''))) {
+        fail('ARTIFACT_MISMATCH', 'swap-enabled Android loans require a verified single APK');
+      }
       if (original && !device.ios && !replacement.reclaimFor) {
-        if (app.split || (replacement.restoreFor ? app.sha256 !== replacement.loan.sha256
+        if (app.split || (replacement.restoreFor || replacement.swap ? app.sha256 !== replacement.loan.sha256
           : app.sha256 !== original.sha256 || app.version !== original.version || app.name !== original.name)) {
           fail('ARTIFACT_MISMATCH', 'installed APK differs from the recorded replacement baseline');
         }
@@ -2764,12 +2809,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', `artifact SHA-256 mismatch (computed ${sha256})`);
-      const candidate = inferred && !replacement && !previous ? inferred : await device.artifact(opts.artifact, !!replacement || !!previous);
+      const candidate = inferred && !replacement && !previous ? inferred : await device.artifact(installPath, !!replacement || !!previous);
       if (candidate.bundle !== opts.bundle || candidate.name !== opts.name) fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
       if (replacement?.reclaimFor && candidate.version !== replacement.reclaim.version) {
         fail('ARTIFACT_MISMATCH', 'owner artifact version differs from reclaim preparation');
       }
-      if (replacement && !replacement.restoreFor && !replacement.reclaimFor && candidate.version !== replacement.loan.version) {
+      if (replacement && !replacement.swap && !replacement.restoreFor && !replacement.reclaimFor && candidate.version !== replacement.loan.version) {
         fail('ARTIFACT_MISMATCH', 'artifact version differs from the recorded transfer');
       }
       if (original && replacement.restoreFor && candidate.version !== original.version) {
@@ -2780,8 +2825,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!device.ios) {
         if (!previous && app && (!app.signers.length || app.signers.join() !== candidate.signers.join()
-          || (original && !replacement?.reclaimFor ? BigInt(candidate.code) !== BigInt(app.code) : BigInt(candidate.code) < BigInt(app.code)))) {
-          fail('SIGNATURE_OR_VERSION', original ? 'APK signer or versionCode differs from the installed APK'
+          || (swapEnabledAndroid || original && !replacement?.reclaimFor ? BigInt(candidate.code) !== BigInt(app.code) : BigInt(candidate.code) < BigInt(app.code)))) {
+          fail('SIGNATURE_OR_VERSION', original || swapEnabledAndroid ? 'APK signer or versionCode differs from the installed APK'
             : 'APK signer differs from installed signer or versionCode would downgrade');
         }
       }
@@ -2798,7 +2843,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
         && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
       if (!finishInstalledReclaim) {
-        const needed = await device.neededBytes(opts.artifact);
+        const needed = await device.neededBytes(installPath);
         const { freeBytes: free } = await storageView();
         if (free === UNKNOWN) console.error('res device: install space UNVERIFIED; native installer will check');
         else if (free < needed) {
@@ -2807,6 +2852,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       await trustPreflight(candidate, 'install');
+      if (replacement?.swap && !stagedApp && await device.hash(installPath) !== sha256) {
+        fail('ARTIFACT_MISMATCH', 'swap artifact changed before install');
+      }
       const dvt = device.ios && device.legacy;
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
       if (checkLease().deadline - Date.now() < 240_000 + cleanupMs) {
@@ -2842,15 +2890,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (dvt && dvtBudget < 240_000) fail('LEASE_TOO_SHORT', 'remaining lease no longer covers DVT install and reconciliation');
         const progress = dvt && dvtInstallProgress(path.basename(opts.artifact));
         const result = !device.ios ? await device.adb(['install', '-r', ...(pregrant ? ['-g', '--user', '0'] : []), opts.artifact], { timeout: 240_000, operation: true })
-          : dvt || path.extname(opts.artifact) === '.ipa' ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact],
+          : dvt ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact],
             { timeout: dvtBudget || 240_000, progress: progress || undefined, operation: true,
               env: { TTY_COMPATIBLE: '1', TTY_INTERACTIVE: '1', PYTHONUNBUFFERED: '1', COLUMNS: '360', NO_COLOR: '1' } })
-            : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', opts.artifact],
+            : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', installPath],
               { timeout: 240_000, stagger: true, contention: true, operation: true });
         if (dvt && result.timedOut) return reconcileDvtInstallTimeout(opts, app, candidate, result, progress);
         const output = requireResult(result, 'in-place install');
         if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
-        if (device.ios && (device.legacy || opts.artifact.endsWith('.ipa')) && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
+        if (dvt && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
           fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
         }
       }
@@ -2864,7 +2912,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const result = await device.shellResult(args, { operation: args[1] === 'grant' || args[2] === 'set' });
         return androidCommandRejected(result) ? null : result.stdout.toString();
       });
+      const ipaArtifact = device.ios && path.extname(opts.artifact) === '.ipa' ? opts.artifact : undefined;
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
+        ...(ipaArtifact && { artifact: ipaArtifact }),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
         ...(stale && { replacedStaleRow: { project: stale.project, name: stale.name, version: stale.version } }), signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
         ...(!device.ios && { inspection: actual.inspection }),
@@ -2890,13 +2940,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } else {
           await finishReplacement(res, [...claim, '--finish-replacement', JSON.stringify({
             expected: replacement.row, previousName: receipt.replacement.previousName, reclaiming: !!replacement.reclaimFor,
-            approvedCard: opts['approved-card'], sha256, ...(!device.ios && { apkSigners: candidate.signers }),
+            approvedCard: opts['approved-card'], sha256, artifact: ipaArtifact, swapping: !!replacement.swap,
+            ...(!device.ios && { apkSigners: candidate.signers }),
             original: replacement.loan.original ?? { name: app?.name ?? replacement.row.name, version: app?.version ?? replacement.row.version, ...(!device.ios && { sha256: app?.sha256, signers: app?.signers }) },
           })], receipt);
         }
         const row = registryRow(actual.bundle);
+        const active = !replacement.restoreFor && !replacement.reclaimFor;
         if (row?.project !== recipient || row.task !== recipientTask || row.name !== actual.name
-          || row.version !== actual.version || row.replacement?.phase !== (replacement.restoreFor || replacement.reclaimFor ? undefined : 'active')) {
+          || row.version !== actual.version || row.replacement?.phase !== (active ? 'active' : undefined)
+          || active && (ipaArtifact || replacement.swap) && (row.replacement.sha256 !== sha256 || row.replacement.artifact !== ipaArtifact)) {
           fail('INSTALL_UNVERIFIED', 'replacement registry readback failed', receipt);
         }
       } else {
@@ -2931,7 +2984,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, developerSigned: candidate.developerSigned });
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
-    },
+    }),
     logs: async opts => {
       const approvedAndroid = !device.ios && !!opts['approved-card'];
       if (approvedAndroid) taskOutputAvailable(opts.out);
