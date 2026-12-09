@@ -450,7 +450,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       Object.assign(a, { queueState: queue.state, queueSince: queue.since, queueWaitMinutes: (now-queue.since)/60000 });
   }
   const writes = parsed.writes || !!flags.signing;
-  const sandbox = flags['needs-res'] || flags['needs-device'] ? parsed.sandbox
+  const sandbox = flags['needs-res'] || flags['needs-device'] || flags['needs-git-write'] ? parsed.sandbox
     : flags.sandbox ?? (writes ? 'danger-full-access' : parsed.runsTests ? 'workspace-write' : 'read-only');
   let task = createTaskSpec({ ...parsed, taskId: id, writes, sandbox, sandboxCeiling: 'danger-full-access', previousAttempts: attempts,
     ...(savedQueueChoice?{queueOwnerChoice:savedQueueChoice}:{}),

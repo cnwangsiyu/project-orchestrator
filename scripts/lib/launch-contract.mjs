@@ -23,7 +23,7 @@ export function repairLaunch({ routeArgs, category = 'implement', project, name,
       if (args[i] === `--${flag}`) args.splice(i, ['read-only', 'needs-git-write'].includes(flag) ? 1 : 2);
       else if (args[i].startsWith(`--${flag}=`)) args.splice(i, 1);
     }
-    if (value !== null) args.push(`--${flag}`, value);
+    if (value !== null) args.push(`--${flag}`, ...(value === true ? [] : [value]));
   }
   args = args.filter(arg => !['--dry', '--json'].includes(arg));
   return [launch, '--route', ...args].map(quote).join(' ');
@@ -58,7 +58,7 @@ export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskD
   const gitWrite = Boolean(flags['needs-git-write']) || repository && needsGitWrite(category, flags)
     || /\b(?:git\s+(?:worktree\s+add|commit|cherry-pick|rebase)|(?:create|make|add)\b[^\n.]{0,60}\bworktree|local commits? only)\b/i.test(instructions);
   if (vendor !== 'claude' && bounded(sandbox) && gitWrite)
-    throw contractError('GIT_WRITE_SANDBOX_UNSUPPORTED', `${sandbox} protects repository Git metadata; commits and worktree creation require the route's full-access default`, repairLaunch(context, { sandbox: null, 'read-only': null }));
+    throw contractError('GIT_WRITE_SANDBOX_UNSUPPORTED', `${sandbox} protects repository Git metadata; commits and worktree creation require --needs-git-write`, repairLaunch(context, { sandbox: null, 'read-only': null, 'needs-git-write': true }));
   if (sandbox === 'read-only' && taskDir && cwd) {
     const dir = canonicalPath(taskDir), workspace = canonicalPath(cwd);
     if (workspace === dir || workspace.startsWith(dir + path.sep))
@@ -76,7 +76,8 @@ export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskD
 
 export function assertBriefTuple(brief, tuple, context) {
   for (const [field, value] of Object.entries(brief.tuple ?? {})) {
-    const normalize = v => field === 'model' ? modelId(v) : v;
+    const normalize = v => field === 'model' ? modelId(v)
+      : field === 'account' ? v ?? 'claude' : field === 'sandbox' ? v ?? 'bypasspermissions' : v;
     if (normalize(value) !== normalize(tuple[field]))
       throw contractError('BRIEF_ROUTE_MISMATCH', `brief.md ${field}=${value} differs from route.out ${field}=${tuple[field]}; update the declaration to the routed value`, repairLaunch(context));
   }

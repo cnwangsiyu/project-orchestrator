@@ -378,6 +378,8 @@ separate from launcher `--out` and `--log`; a read-only task directory must also
 be separate from any source workspace it would otherwise cover. Bounded Git-write contracts (including
 commits and worktree creation) are refused because the harness protects Git
 metadata; the error prints a route command without explicit sandbox narrowing.
+`--needs-git-write` selects full access for commits and worktree creation while
+retaining the parent's sandbox ceiling, including reviewer routes.
 `--needs-cli` still selects full access for the named CLIs; `--impact` does not
 derive writable roots. Cursor cannot grant an outside task directory, so its
 error prints a route excluding that lane. No global sandbox settings change.

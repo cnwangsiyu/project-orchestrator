@@ -48,6 +48,7 @@ const id = resume || 'chat-' + process.pid;
 const send = row => console.log(JSON.stringify({ session_id: id, ...row }));
 const success = result => {
   const report = 'DONE\\n\\n## Summary\\n\\n' + result + '\\n';
+  fs.writeFileSync(${JSON.stringify(file('report.md'))}, report);
   send({ type: 'result', subtype: 'success', is_error: false, result: report });
 };
 send({ type: 'system', subtype: 'init', model });

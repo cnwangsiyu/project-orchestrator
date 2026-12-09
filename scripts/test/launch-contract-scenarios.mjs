@@ -29,11 +29,12 @@ try {
   assert.match(rejected.stderr, /Fix: .*launch.*--route/);
   assert.doesNotMatch(rejected.stderr.split('Fix: ')[1], /--sandbox/);
   assert.equal(fs.existsSync(env.ROUTE_LOG_FILE), false);
-  const fixed = route(routeArgs.filter((arg, index) => index !== 3 && index !== 4));
+  const fixed = route([...routeArgs.filter((arg, index) => index !== 3 && index !== 4), '--needs-git-write']);
   assert.equal(fixed.status, 0, fixed.stderr);
   const full = JSON.parse(fixed.stdout);
   assert.equal(full.pick.sandbox, 'danger-full-access');
   assert.ok(full.launchContract.commandHash);
+  assert.match(rejected.stderr, /--needs-git-write/);
   console.log('PASS W1449 bounded Git contract refuses before recording a launch; the printed default-sandbox route works');
 
   const cli = route(['implement-hard', '--impact', 'service', '--needs-cli', 'ssh,bytedcli', '--sandbox', 'workspace-write',
@@ -41,6 +42,9 @@ try {
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(JSON.parse(cli.stdout).pick.sandbox, 'danger-full-access');
   console.log('PASS W1445 needs-cli determines effective full access independently of impact');
+  const reviewer = route(['review', '--needs-git-write', '--project', 'fixture', '--name', 'review-worktree', '--cwd', cwd, '--task-dir', taskDir, '--owner', owner]);
+  assert.equal(reviewer.status, 0, reviewer.stderr);
+  assert.equal(JSON.parse(reviewer.stdout).pick.sandbox, 'danger-full-access');
 
   for (const mode of ['read-only', 'workspace-write']) {
     const profile = taskWorkerSandbox(mode, taskDir, false);
