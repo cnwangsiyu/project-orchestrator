@@ -28,7 +28,7 @@ const waitFor = async test => {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 };
-const release = signal + '.released';
+const parseRelease = signal + '.released';
 try {
   fs.writeFileSync(log, JSON.stringify({ method: 'item/completed', params: { item: { type: 'agentMessage', text: 'Slow fixture' } } }) + '\n');
   const launches = path.join(shared, 'worker-launches/fixture'); fs.mkdirSync(launches, { recursive: true });
@@ -44,7 +44,7 @@ fs.readSync = (...args) => {
     if (fs.existsSync(${JSON.stringify(`${boardFile('contention')}.lock`)})) throw Error('rollout read under board lock');
     fs.appendFileSync(${JSON.stringify(signal)}, process.pid + '\\n');
     const deadline = Date.now() + 10000;
-    while (!fs.existsSync(${JSON.stringify(release)})) {
+    while (!fs.existsSync(${JSON.stringify(parseRelease)})) {
       if (Date.now() > deadline) throw Error('fixture rollout release timeout');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
@@ -76,7 +76,7 @@ fs.readSync = (...args) => {
   assert.ok(elapsed < 5000, `16 sequential sets took ${elapsed}ms`);
   // A completion written after discovery must be caught by the coalesced follow-up.
   fs.appendFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify({ ...running, id: 'finished', event: 'finished', t: now + 1 }) + '\n');
-  fs.writeFileSync(release, 'ready\n');
+  fs.writeFileSync(parseRelease, 'ready\n');
   await completed;
   const board = readBoard('contention');
   for (let i = 0; i < 16; i++) assert.equal(board.tasks.find(task => task.id === `T${i}`).next, `step-${i}`);
