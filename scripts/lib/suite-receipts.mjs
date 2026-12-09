@@ -36,7 +36,14 @@ export function suiteInputSnapshots(root, revision, suites) {
       const source = read(name);
       for (const match of source.matchAll(/['"`]([^'"`\n]+)['"`]/g)) {
         const value = match[1];
-        if (value.startsWith('node:') || value.includes('${')) continue;
+        if (value.startsWith('node:')) continue;
+        if (value.includes('${')) {
+          if (/^(?:\.{1,2}\/|scripts\/|templates\/)/.test(value))
+            for (const entry of entries.keys()) if (entry.startsWith('scripts/') && !entry.startsWith('scripts/test/') && code.test(entry)) queue.push(entry);
+          continue;
+        }
+        if (/\.(?:[cm]?js|py|sh|json)$/.test(value) && !value.includes('/'))
+          for (const entry of entries.keys()) if (path.posix.basename(entry) === value) queue.push(entry);
         for (const candidate of [value, path.posix.join(path.posix.dirname(name), value), path.posix.join('scripts', value)].map(v => path.posix.normalize(v))) {
           if (candidate.startsWith('../') || path.posix.isAbsolute(candidate)) continue;
           if (entries.has(candidate)) queue.push(candidate);
@@ -66,7 +73,7 @@ export function suiteInputSnapshots(root, revision, suites) {
     const contract = { version: 1, suite: suite.name, source: suite.source, args: suite.args,
       overrides: suite.overrides ?? {}, timeout: suite.timeout ?? null, platform: suite.place ?? 'devbox',
       node: process.version, inputs };
-    return [suite.name, { fingerprint: hash(JSON.stringify(contract)), inputs }];
+    return [suite.name, { fingerprint: hash(JSON.stringify(contract)), place: contract.platform, inputs }];
   }));
 }
 
@@ -89,7 +96,7 @@ export function findSuiteReceipts(directory, root, revision, snapshots) {
       receipt = JSON.parse(raw);
     } catch { continue; }
     const snapshot = snapshots.get(receipt.suite);
-    if (receipt.version !== 1 || !snapshot || reused.has(receipt.suite) || snapshot.fingerprint !== receipt.fingerprint ||
+    if (receipt.version !== 1 || !snapshot || reused.has(receipt.suite) || snapshot.fingerprint !== receipt.fingerprint || snapshot.place !== receipt.result?.place ||
         !/^[a-f0-9]{40,64}$/.test(receipt.revision ?? '') || !passingRemoteRow(receipt.result) || receipt.result.file !== receipt.suite) continue;
     if (!ancestry.has(receipt.revision)) ancestry.set(receipt.revision,
       gitRun(root, ['merge-base', '--is-ancestor', receipt.revision, revision]).status === 0 ||
@@ -105,7 +112,7 @@ export function saveSuiteReceipts(directory, revision, snapshots, rows) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   for (const row of rows) {
     const snapshot = snapshots.get(row.file);
-    if (!snapshot || row.status === 'REUSED' || !passingRemoteRow(row)) continue;
+    if (!snapshot || snapshot.place !== row.place || row.status === 'REUSED' || !passingRemoteRow(row)) continue;
     const result = { file: row.file, pass: true, exit: 0, error: null, place: row.place, durationSec: row.durationSec };
     const raw = JSON.stringify({ version: 1, suite: row.file, revision, fingerprint: snapshot.fingerprint, result }) + '\n';
     const file = path.join(directory, hash(raw) + '.json');

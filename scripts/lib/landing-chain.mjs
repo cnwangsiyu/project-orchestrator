@@ -90,7 +90,7 @@ export async function ownLandingChain(file, execute) {
   } catch (error) {
     const failure = signal.aborted ? signal.reason : error;
     replaceRegularFile(file, JSON.stringify({ ...state, status: 'failed', error: failure.message,
-      exitCode: failure.exitCode ?? 1, finishedAt: Date.now() }) + '\n');
+      revision: error.published ?? null, exitCode: failure.exitCode ?? 1, finishedAt: Date.now() }) + '\n');
     throw failure;
   } finally { dispose(); }
 }

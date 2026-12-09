@@ -144,6 +144,9 @@ await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)}
   assert.deepEqual(await resumed.ended, {status:0,signal:null}, resumed.output());
   assert.equal(durable.gates().length, 1); assert.equal(JSON.parse(fs.readFileSync(stateFile)).status, 'done');
   assert.match(resumed.output(), /CHAIN FOLLOW/);
+  const duplicate = launch();
+  assert.deepEqual(await duplicate.ended, {status:0,signal:null}, duplicate.output());
+  assert.equal(durable.gates().length, 1, 'terminal chain reuse never dispatches another gate');
   assert.equal(fs.existsSync(path.join(durable.shared, 'kit-landings/queue.lock')), false);
   console.log('PASS landing concurrency: input receipts, union gates, overlap, bisection and detached reattachment');
 } finally { fs.rmSync(root, {recursive:true,force:true}); }

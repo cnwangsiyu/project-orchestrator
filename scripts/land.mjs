@@ -372,8 +372,15 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     return null;
   };
   // Give callers already ready in this scheduling turn a chance to register.
-  await sleep(100, undefined, { signal });
-  const completed = await lock();
+  let completed;
+  try {
+    await sleep(100, undefined, { signal });
+    completed = await lock();
+  } catch (error) {
+    const own = submission.read();
+    if (own.status === 'ready') finishLandingBatch([{ ...own, file: submission.file }], null, new Map(), error.message);
+    throw error;
+  }
   if (completed) {
     if (completed.status === 'failed') throw Error(completed.error);
     result('BATCH', 'DONE', completed.revision);
@@ -544,7 +551,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     result(step, 'FAIL', error.message);
     if (pushed) result('ORIGIN_MAIN', 'PUBLISHED', pushed);
     if (!batchFinished) finishLandingBatch(items.length ? items : [{ ...submission.read(), file: submission.file }], pushed, rejected, error.message);
-    throw Error(`landing stopped at ${step}`);
+    throw Object.assign(Error(`landing stopped at ${step}`), { published: pushed });
   } finally {
     await unlockUpdates();
     unlockGate();
