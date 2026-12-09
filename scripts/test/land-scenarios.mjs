@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { land, landingRulesMode } from '../land.mjs';
 import { devboxSuitePlan } from '../lib/suite-placement.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
@@ -55,6 +56,14 @@ const marker=base+'/gate-log', first=!fs.existsSync(marker);
 fs.appendFileSync(marker, 'gate\\n');
 fs.appendFileSync(base+'/gate-args', JSON.stringify(args)+'\\n');
 const behavior=fs.readFileSync(base+'/behavior','utf8');
+if (behavior==='gate-stall') {
+  const keep=setInterval(()=>{},100);
+  const stop=()=>{ fs.writeFileSync(base+'/gate-clean', 'closed'); clearInterval(keep); process.exit(143); };
+  process.once('disconnect',stop);
+  if (!process.connected) stop();
+  fs.writeFileSync(base+'/gate-ready', 'ready');
+  await new Promise(()=>{});
+}
 if (behavior==='fail') process.exit(2);
 if (behavior==='move' && first) execFileSync('git',['-C',base+'/advance','push','origin','HEAD:refs/heads/main']);
 const names=args[args.indexOf('--files')+1].split(',');
@@ -99,6 +108,32 @@ if (failed) process.exit(1);
 }
 
 try {
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    const interrupted = fixture(`R-gate-${signal}`, 'gate-stall');
+    const program = `import { land } from ${JSON.stringify(new URL('../land.mjs', import.meta.url).href)};
+import { suiteCancellation } from ${JSON.stringify(new URL('../lib/suite-lifecycle.mjs', import.meta.url).href)};
+const {signal, dispose} = suiteCancellation();
+try { await land(${JSON.stringify({ task: interrupted.task, suites: 'pipeline-invariants.mjs', 'no-switch': true })},
+  { live: ${JSON.stringify(interrupted.live)}, shared: ${JSON.stringify(interrupted.shared)}, signal }); }
+catch (e) { process.exitCode = signal.aborted ? signal.reason.exitCode : 1; }
+finally { dispose(); }`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', program], {
+      env: { ...process.env, LAND_FIXTURE_ROOT: interrupted.dir }, stdio: 'ignore',
+    });
+    const ended = new Promise(resolve => child.once('close', (status, signal) => resolve({ status, signal })));
+    const waitFor = async file => {
+      const until = Date.now() + 10_000;
+      while (!fs.existsSync(path.join(interrupted.dir, file)) && Date.now() < until) await sleep(25);
+      assert.ok(fs.existsSync(path.join(interrupted.dir, file)), `missing ${file} after ${signal}`);
+    };
+    try {
+      await waitFor('gate-ready');
+      assert.ok(child.kill(signal));
+      assert.deepEqual(await ended, signal === 'SIGTERM' ? { status: 143, signal: null } : { status: null, signal });
+      await waitFor('gate-clean');
+      assert.equal(interrupted.remoteHead(), interrupted.previous, 'interrupted gate must not push');
+    } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); }
+  }
   const normal = fixture('R-short-sha');
   const plan = await normal.invoke({'dry-run':true});
   assert.match(plan.lines, /GATE PLAN/);

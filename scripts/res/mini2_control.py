@@ -312,8 +312,8 @@ def local_alive(lease):
     return current is not None and (not lease.get("pid_start") or lease["pid_start"] == current)
 
 
-def reap_dead(root):
-    for hold in lease_holds(root):
+def reap_dead(root, holds=None):
+    for hold in lease_holds(root) if holds is None else holds:
         lease = read(hold/"lease.json", {})
         if local_alive(lease): continue
         # Old runner holds have no dispatch marker: never assume those safe.
@@ -918,7 +918,30 @@ def main():
                 print("  mini2 reservation "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
     elif args.action == "pending-candidate":
         with guard(root):
-            if args.run_id:
+            if args.pid is not None:
+                # The suite reaper may promote only its exact dead runner's
+                # lease. This path does not run the fleet-wide monitor sweep.
+                if not args.by or args.pid <= 1 or args.resource or args.out is None or not args.out.is_absolute():
+                    raise ValueError("exact runner PID, holder and output required")
+                slots = {hold.name[:-2] for hold in lease_holds(root)} | {
+                    p.name for p in (root/"mini2-pending").glob("*") if LEASE_ID.fullmatch(p.name)}
+                matches = [(slot, stored_lease(root,slot)) for slot in slots]
+                matches = [(slot,lease) for slot,lease in matches if lease.get("by")==args.by and lease.get("pid")==args.pid]
+                if not matches: print("null"); return
+                if len(matches) != 1: raise ValueError("ambiguous suite runner lease")
+                slot,lease = matches[0]
+                if local_alive(lease): raise ValueError("suite runner death is unverified")
+                hold = root/"locks"/(slot+".d")
+                if lease.get("dispatch") == "unbound" and hold.exists():
+                    reap_dead(root, [hold])
+                    if hold.exists(): raise ValueError("unbound suite lease return is unverified")
+                    print("null"); return
+                if (str(args.out) != lease.get("out") or not args.run_id or args.run_id != lease.get("runId")
+                        or not args.generation or args.generation != lease.get("generation")):
+                    raise ValueError("suite runner receipt identity mismatch")
+                if hold.exists(): reap_dead(root, [hold])
+                print(json.dumps(pending_candidate(root,slot)))
+            elif args.run_id:
                 if args.resource or str(uuid.UUID(args.run_id)) != args.run_id: raise ValueError("invalid exact run lookup")
                 matches=[]
                 for file in (root/"mini2-pending").glob("*/pending.json"):

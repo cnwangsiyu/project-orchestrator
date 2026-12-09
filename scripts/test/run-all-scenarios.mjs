@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { suiteTarget } from '../lib/suite-placement.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
@@ -92,7 +93,8 @@ fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs:
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
-const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: { ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', ...env }, encoding: 'utf8', timeout: 30000 });
+const runEnv = env => ({ ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
+const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
 const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && line !== 'status mini2');
 
 let result = run(['--on', 'local', '--files', repeated]);
@@ -234,11 +236,11 @@ fs.writeFileSync(localExecution, `
 import cp from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-const original = cp.spawnSync;
-cp.spawnSync = (exe, args, options) => {
+const original = cp.spawn;
+cp.spawn = (exe, args, options) => {
   if (args.at(-1) !== 'scripts/test/mini2-scenarios.mjs') return original(exe, args, options);
   fs.writeFileSync(${JSON.stringify(localReceipt)}, JSON.stringify({ args, cwd: options.cwd }));
-  return { status: 0, stdout: 'fixture local execution\\n', stderr: '' };
+  return original(exe, ['-e', 'console.log("fixture local execution")'], options);
 };
 syncBuiltinESMExports();
 `);
@@ -316,8 +318,8 @@ assert.equal(result.status,0,result.stderr);
 assert.match(result.stdout,/PASS with NOT RUN: mini2-scenarios.mjs/);
 assert.equal(JSON.parse(fs.readFileSync(raceReport)).results[0].reason,'resource-busy');
 fs.writeFileSync(failFast, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
-const original=cp.spawnSync; cp.spawnSync=(exe,args,opts)=>{
- if(args.at(-1)?.endsWith('/${firstFile}'))return{status:1,stdout:'first fixture failed',stderr:''};
+const original=cp.spawn; cp.spawn=(exe,args,opts)=>{
+ if(args.at(-1)?.endsWith('/${firstFile}'))return original(exe,['-e','process.exit(1)'],opts);
  if(args.at(-1)?.endsWith('/${laterFile}'))throw Error('later suite must not execute');
  return original(exe,args,opts);
 };syncBuiltinESMExports();`);
@@ -331,3 +333,137 @@ console.log('PASS all queue batches are required for a complete suite receipt');
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');
 console.log('PASS former local suites placed on devbox/mini2, pinned source projection, no main claim, light fallback and fail-closed memory guard');
+
+// The fake transport drains locally but intentionally leaves its remote holds
+// behind. Only the UUID-scoped stop entry point can confirm and return them.
+const interruptDevbox = path.join(tmp, 'interrupt-devbox.mjs');
+fs.writeFileSync(interruptDevbox, String.raw`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+const args = process.argv.slice(2), flag = name => args[args.indexOf(name) + 1];
+const state = process.env.INTERRUPT_STATE, out = flag('--out');
+if (args[0] === 'stop') {
+  const runId = flag('--run-id');
+  const ready = JSON.parse(fs.readFileSync(path.join(state, 'ready.json'), 'utf8'));
+  assert.deepEqual({ out, runId }, { out: ready.out, runId: ready.runId });
+  assert.ok(fs.existsSync(path.join(state, 'drained')), 'stop may not race holders creating pending state');
+  const results = [];
+  for (const dir of ['holds', 'pending']) {
+    const folder = path.join(state, dir);
+    for (const file of fs.readdirSync(folder)) {
+      const record = JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8'));
+      if (record.runId !== runId || (process.env.INTERRUPT_UNCONFIRMED && record.shard === 6)) continue;
+      fs.unlinkSync(path.join(folder, file));
+      if (dir === 'holds') results.push({ ...record, clean: true, returned: true, count: 0 });
+    }
+  }
+  process.exitCode = process.env.INTERRUPT_UNCONFIRMED ? 70 : 0;
+  fs.writeFileSync(path.join(out, 'stop-result.json'), JSON.stringify({ runId, results, exit: process.exitCode }));
+} else {
+  const shards = Number(flag('--shards')), runId = randomUUID();
+  assert.equal(shards, 6);
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, 'run.json'), JSON.stringify({ runId }));
+  for (const dir of ['holds', 'pending']) {
+    for (let shard = 1; shard <= shards; shard++) fs.writeFileSync(path.join(state, dir, 'shard-' + shard + '.json'), JSON.stringify({ runId, shard }));
+  }
+  const keep = setInterval(() => { console.log('working'); }, 25);
+  process.on('SIGTERM', () => {
+    fs.writeFileSync(path.join(state, 'drained'), 'local coordinator drained\n');
+    clearInterval(keep); process.exitCode = 143;
+  });
+  fs.writeFileSync(path.join(state, 'ready.tmp'), JSON.stringify({ runId, out }));
+  fs.renameSync(path.join(state, 'ready.tmp'), path.join(state, 'ready.json'));
+}
+`);
+const waitFor = async (probe, label) => {
+  const until = Date.now() + 10_000;
+  do {
+    const value = probe();
+    if (value) return value;
+    await sleep(25);
+  } while (Date.now() < until);
+  assert.fail(`timed out waiting for ${label}`);
+};
+for (const [signal, code, uncertain] of [['SIGTERM', 143, false], ['SIGINT', 130, false], ['SIGHUP', 129, false], ['SIGKILL', null, false], ['SIGTERM', 143, true]]) {
+  const state = fs.mkdtempSync(path.join(tmp, 'interrupt-'));
+  for (const dir of ['holds', 'pending']) {
+    fs.mkdirSync(path.join(state, dir));
+    fs.writeFileSync(path.join(state, dir, 'other.json'), '{"runId":"other-run"}');
+  }
+  const child = spawn(process.execPath, [runner, '--on', 'devbox', '--no-local-retry', '--files',
+    'res-scenarios.mjs,queue-decision-scenarios.mjs', '--shards', '6', '--parallel', '1'],
+  { cwd: root, env: runEnv({ SUITE_DEVBOX_RUN_BIN: interruptDevbox, INTERRUPT_STATE: state, INTERRUPT_UNCONFIRMED: uncertain ? '1' : '' }),
+    stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout.on('data', data => { output += data; });
+  child.stderr.on('data', data => { output += data; });
+  const closed = new Promise(resolve => child.once('close', (status, signal) => resolve({ status, signal })));
+  try {
+    const ready = path.join(state, 'ready.json');
+    await waitFor(() => fs.existsSync(ready), 'all fake shards to start');
+    const { out, runId } = JSON.parse(fs.readFileSync(ready, 'utf8'));
+    for (const dir of ['holds', 'pending']) assert.equal(fs.readdirSync(path.join(state, dir)).length, 7, output);
+    assert.ok(child.kill(signal));
+    let result;
+    void closed.then(value => { result = value; });
+    assert.deepEqual(await waitFor(() => result, 'run-all exit'), { status: code, signal: code === null ? signal : null });
+    const cleanup = path.join(path.dirname(out), 'cleanup-status.json');
+    await waitFor(() => fs.existsSync(cleanup), 'detached cleanup receipt');
+    const [receipt] = JSON.parse(fs.readFileSync(cleanup, 'utf8'));
+    assert.equal(receipt.clean, !uncertain);
+    assert.equal(receipt.runId, runId);
+    const stop = JSON.parse(fs.readFileSync(path.join(out, 'stop-result.json'), 'utf8'));
+    assert.equal(stop.results.length, uncertain ? 5 : 6);
+    assert.ok(stop.results.every(row => row.returned && row.count === 0));
+    for (const dir of ['holds', 'pending']) assert.deepEqual(fs.readdirSync(path.join(state, dir)).sort(),
+      uncertain ? ['other.json', 'shard-6.json'] : ['other.json']);
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); }
+}
+console.log('PASS interrupted six-shard TERM/KILL cleanup returns only confirmed owned holds and pending markers');
+
+const localState = fs.mkdtempSync(path.join(tmp, 'local-interrupt-'));
+const localRes = path.join(localState, 'res.mjs'), localShim = path.join(localState, 'intercept.mjs');
+fs.writeFileSync(localRes, String.raw`#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+const [action, ...args] = process.argv.slice(2);
+const flag = name => args[args.indexOf(name) + 1];
+const state = process.env.LOCAL_INTERRUPT_STATE, hold = state + '/hold.json';
+if (action === 'pool-capacity') console.log('{"fixture":{"gate":"headroom"}}');
+if (action === 'wait-lane') {
+  fs.writeFileSync(hold, JSON.stringify({ by: flag('--by'), pid: Number(flag('--pid')) }));
+  console.log('lane=fixture-lane');
+}
+if (action === 'return') {
+  const lease = JSON.parse(fs.readFileSync(hold, 'utf8'));
+  assert.equal(lease.by, flag('--by'));
+  process.kill(lease.pid, 0);
+  assert.ok(fs.existsSync(state + '/suite-exited'), 'do not return a claim before the owned suite stops');
+  fs.unlinkSync(hold);
+}
+`, { mode: 0o700 });
+fs.writeFileSync(localShim, String.raw`
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = cp.spawn;
+cp.spawn = (exe, args, options) => args.at(-1) !== 'scripts/test/resource-scenarios.mjs' ? original(exe, args, options)
+  : original(exe, ['--input-type=module', '-e', "import fs from 'node:fs'; const state=process.env.LOCAL_INTERRUPT_STATE; const timer=setInterval(()=>{},50); process.on('SIGTERM',()=>{fs.writeFileSync(state+'/suite-exited','yes');clearInterval(timer);});fs.writeFileSync(state+'/suite-started','yes');"], options);
+syncBuiltinESMExports();
+`);
+{
+  const child = spawn(process.execPath, ['--import', localShim, runner, '--on', 'local', '--files', repeated],
+    { cwd: root, env: runEnv({ SUITE_RES_BIN: localRes, LOCAL_INTERRUPT_STATE: localState }), stdio: 'ignore' });
+  const closed = new Promise(resolve => child.once('close', (_code, signal) => resolve(signal)));
+  const hold = path.join(localState, 'hold.json');
+  try {
+    await waitFor(() => fs.existsSync(path.join(localState, 'suite-started')), 'claimed local suite');
+    assert.ok(fs.existsSync(hold));
+    assert.ok(child.kill('SIGKILL'));
+    assert.equal(await closed, 'SIGKILL');
+    await waitFor(() => !fs.existsSync(hold), 'owned local claim return');
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); }
+}
+console.log('PASS owner death stops the local suite before returning its exact claim');

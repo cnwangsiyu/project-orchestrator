@@ -476,11 +476,22 @@ function checkedWaiverReason(reason) {
 }
 
 export async function reconcile(argv) {
-  if (argv.length !== 4 || argv[0] !== '--out' || argv[2] !== '--by') throw Error('reconcile --out DIR --by HOLDER required');
-  return reconcileRun(argv[1],argv[3]);
+  if (argv[0] !== '--out' || argv[2] !== '--by' || !argv[1] || !argv[3] ||
+      (argv.length !== 4 && (argv.length !== 6 || argv[4] !== '--dead-pid' || !/^[1-9]\d*$/.test(argv[5])))) {
+    throw Error('reconcile --out DIR --by HOLDER [--dead-pid PID] required');
+  }
+  const [, directory, , by, , pid] = argv;
+  if (!pid) return reconcileRun(directory, by);
+  const out = checkedMaskPath(directory), file = path.join(out, 'intent.json');
+  let intent;
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) intent = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (intent && (intent.lease.by !== by || intent.lease.pid !== Number(pid))) throw Error('suite runner receipt identity mismatch');
+  const candidate = await readPendingCandidate('--by', by, '--pid', pid, '--out', out,
+    ...(intent ? ['--run-id', intent.runId, '--generation', intent.lease.generation] : []));
+  return candidate ? reconcileRun(out, by, { candidate, stopOwned: true }) : 0;
 }
 
-export async function reconcileRun(directory, by, { candidate, manual=false, noArtifacts=false, waiverReason, runRemote=remote, runControl=execute }={}) {
+export async function reconcileRun(directory, by, { candidate, manual=false, noArtifacts=false, waiverReason, stopOwned=false, runRemote=remote, runControl=execute }={}) {
   const approver=waiverReason===undefined?null:requireWaiverOwner();
   const out=checkedMaskPath(directory);
   const read = name => {
@@ -583,8 +594,17 @@ async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArti
   const {runId}=intent;
   const request=async (operation,data) => JSON.parse(await runRemote(operation,data,
     manual?{maskScope:scope,errorFile:path.join(out,'recovery-error.log')}:undefined));
-  const [remoteState]=await request('inspect',{runs:[{runId,slot}],probe:false});
-  if (remoteState?.runId !== runId) throw Error('remote run identity mismatch');
+  const query={runs:[{runId,slot}],probe:false};
+  const inspect = async () => {
+    const [state]=await request('inspect',query);
+    if (state?.runId !== runId) throw Error('remote run identity mismatch');
+    return state;
+  };
+  let remoteState=await inspect();
+  if (stopOwned && remoteState.state === 'launched') {
+    await cancelAndCollect(runRemote, runId, slot, { timeoutMs: 30_000 });
+    remoteState=await inspect();
+  }
   const resume = (receipt, evidence=summary) => {
     if (receipt?.runId !== runId || receipt.clean !== true) throw Error('cleanup receipt mismatch');
     return returnReconciled(out,scope,slot,by,intent,evidence,receipt,runControl,

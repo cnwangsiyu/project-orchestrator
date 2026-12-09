@@ -3766,18 +3766,28 @@ async function shard(opts) {
 async function stopRetainedRuns(out, runId, stopId) {
   const summaryFile = path.join(out, 'summary.json');
   const receipts = [], discoveryErrors = [];
+  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')];
+  let summary;
   if (fs.existsSync(summaryFile)) {
-    const summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
+    summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
     if (summary.runId !== runId) throw Error('summary identity mismatch');
     receipts.push(...summary.shards.flatMap(shard => (shard.attempts || []).filter(attempt => attempt.retainedRun)));
   }
   for (const name of fs.readdirSync(out).filter(name => /^(?:retained|active)-\d+\.json$/.test(name))) {
     try {
       const receipt = JSON.parse(fs.readFileSync(path.join(out, name), 'utf8'));
-      if (receipt.runId === runId) receipts.push(receipt);
+      if (receipt.runId !== runId) continue;
+      const shard = /^active-(\d+)\.json$/.exec(name);
+      // A completed attempt already returned the lease. Pending controls are
+      // still visited independently below, including after a lost stop reply.
+      if (shard && summary?.shards.find(row => row.shard === Number(shard[1]))?.attempts?.at(-1)?.returned) {
+        const row = rows.find(item => item.slot === receipt.slot);
+        const current = row && readHold(row)?.fields;
+        if (current?.by !== receipt.retainedRun.by || current.pid !== String(receipt.retainedRun.pid)) continue;
+      }
+      receipts.push(receipt);
     } catch { discoveryErrors.push({ receipt: name, returned: false, error: 'unreadable stop receipt' }); }
   }
-  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')];
   // Recover pre-receipt versions through the outer UUID in pending evidence.
   // Every control must still match its registered slot; holder identity gates return.
   for (const row of rows) {
@@ -3808,7 +3818,9 @@ async function stopRetainedRuns(out, runId, stopId) {
   let exit = discoveryErrors.length ? 70 : 0;
   for (const error of discoveryErrors) console.error(`BLOCKED: ${error.receipt || error.slot}: ${error.error}; other shards will still be stopped`);
   try {
-    for (const attempt of retained) {
+    // Each slot has its own lock. Do not serially spend the full SSH budget
+    // for each cancelled shard, and wait for every independent stop attempt.
+    await Promise.all(retained.map(async attempt => {
       const { control, target, by, pid } = attempt.retainedRun;
       const row = rows.find(row => row.slot === attempt.slot && row.target === target);
       const result = { slot: attempt.slot, host: row?.host || target, control, pgid: null, count: null, returned: false };
@@ -3850,6 +3862,7 @@ async function stopRetainedRuns(out, runId, stopId) {
           const current = readHold(row);
           if (owned && sameHolder(current?.fields, hold.fields)) {
             checked(await executeRes(['return', row.slot, '--by', by], { state, timeout: 30000 }), 'retained slot return');
+            if (sameHolder(readHold(row)?.fields, hold.fields)) throw Error('retained lease return readback failed');
             result.returned = true;
             console.log('confirmed remote cleanup and returned ' + row.slot);
           } else console.log('confirmed remote cleanup; lease absent or changed for ' + row.slot);
@@ -3862,7 +3875,7 @@ async function stopRetainedRuns(out, runId, stopId) {
         }
         console.error(`BLOCKED: host=${result.host} pgid=${result.pgid ?? 'unknown'} processes=${result.count ?? 'unknown'} slot=${attempt.slot}: ${error.message}; ${result.clean ? 'lease return pending' : 'cleanup pending retained'}`);
       }
-    }
+    }));
     const receipt = { runId, stopId, exit, results };
     writeJSON(path.join(out, `stop-${stopId}.json`), receipt);
     writeJSON(path.join(out, 'stop-result.json'), receipt);
