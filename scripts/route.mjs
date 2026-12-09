@@ -69,8 +69,8 @@ try {
     const view = renderPlan(plan, {...context, launchPaths, owner, digest: loadDigest()});
     if (!task.flags.dry) reportCompanyLoginToolProblems(context.loginProbeProblems, { now: context.now });
     const approvalHints = approvalMismatchHints(plan, context.snapshot, root, process.env.ORCHESTRATOR_OWNER);
-    const out = approvalHints.length ? { ...view, approvalMismatchHints: approvalHints,
-      needsUserOK: [...view.needsUserOK, ...approvalHints.map(mismatchHintText)] } : view;
+    const out = { ...view, ...(approvalHints.length ? { approvalMismatchHints: approvalHints,
+      needsUserOK: [...view.needsUserOK, ...approvalHints.map(mismatchHintText)] } : {}) };
     if (!task.flags.dry && out.executable && task.flags.cwd && task.flags['task-dir']) {
       const seatTask = plan.primary.task;
       const context = { ...seatTask, account: out.pick.account, vendor: out.pick.vendor, sandbox: out.pick.sandbox,

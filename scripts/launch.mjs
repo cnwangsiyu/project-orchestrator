@@ -91,8 +91,14 @@ async function supervise(taskDir, relaunch, strict, routeArgs) {
     for (const message of warnings) send({ kind: 'warn', message });
     if (strict && warnings.length) throw Error('brief lint failed (--strict-brief); correct brief.md and retry');
     if (routeArgs.length) {
-      const { stdout } = await exec(process.execPath, [routeCli, ...routeArgs, '--json'],
-        { maxBuffer: 4 * 1024 * 1024 });
+      let stdout;
+      try { ({ stdout } = await exec(process.execPath, [routeCli, ...routeArgs, '--json'],
+        { maxBuffer: 4 * 1024 * 1024 })); }
+      catch (error) {
+        const diagnostic = error.stderr?.match(/(?:GIT_WRITE_SANDBOX_UNSUPPORTED|TASK_DIRECTORY_SANDBOX_UNSUPPORTED|BRIEF_ROUTE_MISMATCH|BRIEF_CONTRACT_CONFLICT|OUTPUT_ARTIFACT_COLLISION):[^\n]*(?:\nFix:[^\n]*)?/);
+        if (diagnostic) throw Error(diagnostic[0]);
+        throw error;
+      }
       replaceRegularFile(routeFile, stdout);
     }
     const route = savedRoute ?? readJson(routeFile);

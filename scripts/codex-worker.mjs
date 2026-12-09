@@ -942,9 +942,10 @@ if (cmd === 'start') {
     opts['task-dir'] ??= ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir') || undefined;
     const context = { category: ROUTE_ARGS?.[0] ?? routedMetadata?.category, flags: { 'needs-git-write': routedMetadata?.needsGitWrite },
       sandbox: opts.sandbox, cwd: opts.cwd, taskDir: opts['task-dir'], account: account ?? 'main',
-      routeArgs: ROUTE_ARGS, owner: opts.owner, name: opts.name, project: opts.project };
+      role: opts.role, routeArgs: ROUTE_ARGS, owner: opts.owner, name: opts.name, project: opts.project };
     const { brief } = validateTaskContract(context);
-    assertBriefTuple(brief, { model: opts.model, effort: opts.effort, sandbox: opts.sandbox, account: account ?? 'main' }, context);
+    if (!opts.role || opts.role === 'primary')
+      assertBriefTuple(brief, { model: opts.model, effort: opts.effort, sandbox: opts.sandbox, account: account ?? 'main' }, context);
     assertArtifactContract({ taskDir: opts['task-dir'], out: opts.out, log: opts.log, reportFile: opts['report-file'], brief });
   } catch (error) { die(error.message); }
 }
@@ -1001,7 +1002,7 @@ const callWithWorkerSandbox = async (method, params, { allowMissingRollout = fal
   if (resWorkerSandboxVerified(response, resSandboxConfig) === null)
     response = await call(method, { ...params, sandbox: opts.sandbox });
   if (resWorkerSandboxVerified(response, resSandboxConfig) !== true)
-    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', 'hub did not confirm the bounded task permission profile',
+    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', `hub did not confirm the bounded ${opts['needs-res'] ? 'res' : 'task'} permission profile`,
       repairLaunch({ routeArgs: ROUTE_ARGS, cwd: opts.cwd, taskDir: opts['task-dir'], name: opts.name, project: opts.project, owner: opts.owner }, { sandbox: 'workspace-write' }));
   return response;
 };
