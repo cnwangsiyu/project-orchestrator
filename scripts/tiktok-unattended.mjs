@@ -405,26 +405,55 @@ export class TikTokPipeline {
     const c = this.c;
     unattendedDevice(c.platform, c.device);
     if (!c.project) throw Error('device work needs --project');
-    const snapshot = path.join(this.root, `device-baseline-${randomUUID()}.json`), restored = path.join(this.root, `device-return-${randomUUID()}.json`);
+    const snapshot = path.join(this.root, `device-baseline-${randomUUID()}.json`), restored = path.join(this.root, `device-restore-${randomUUID()}.json`);
+    const returned = path.join(this.root, `device-return-${randomUUID()}.json`);
     const common = [c.device, '--by', c.by, '--project', c.project, '--task', c.task];
-    await this.call(res, ['take', c.device, '--by', c.by, '--project', c.project, '--task', c.task,
-      '--pid', String(process.pid), '--until', '+90m', '--for', 'unattended own test package']);
-    let error, cleanupError;
+    let error, cleanupError, taken = false, restoration, release;
     try {
+      await this.call(res, ['take', c.device, '--by', c.by, '--project', c.project, '--task', c.task,
+        '--pid', String(process.pid), '--until', '+90m', '--for', 'unattended own test package']);
+      taken = true;
       await this.call(process.execPath, [deviceCLI, 'safe-state', ...common, '--snapshot', snapshot]);
       await fn();
     } catch (caught) { error = caught; }
     finally {
       this.cleaning = true;
+      if (!taken && !this.dry) {
+        try {
+          const holder = JSON.parse(await this.call(res, ['holder', c.device, '--by', c.by]));
+          taken = holder.state === 'held' && holder.mine === 'yes';
+        } catch (caught) { cleanupError = caught; }
+      }
+      if (taken) {
       try {
-        await this.call(process.execPath, [deviceCLI, 'safe-state', ...common, '--restore', snapshot, '--receipt', restored]);
+        const raw = await this.call(process.execPath, [deviceCLI, 'safe-state', ...common, '--restore', snapshot, '--receipt', restored]);
+        restoration = this.dry ? {} : JSON.parse(raw);
       } catch (caught) { cleanupError = caught; }
       try {
-        if (!cleanupError) await this.call(process.execPath, [deviceCLI, 'hand-back', ...common, '--state-receipt', restored]);
-        else await this.call(res, ['return', c.device, '--by', c.by, '--note', 'UNVERIFIED baseline cleanup; see pipeline state']);
+        if (!cleanupError) {
+          const raw = await this.call(process.execPath, [deviceCLI, 'hand-back', ...common, '--state-receipt', restored, '--receipt', returned]);
+          release = this.dry ? {} : JSON.parse(raw);
+        }
       } catch (caught) { cleanupError ??= caught; }
-      this.state.deviceCleanup = { observedAt: new Date(this.now()).toISOString(), status: cleanupError ? 'UNVERIFIED' : 'RETURNED',
-        snapshot, receipt: restored, ...(cleanupError && { error: maskLogText(cleanupError.message).text }) }; this.save();
+      if (cleanupError) {
+        try {
+          const raw = await this.call(res, ['holder', c.device, '--by', c.by]);
+          const holder = this.dry ? { state: 'held', mine: 'yes' } : JSON.parse(raw);
+          if (holder.state === 'held' && holder.mine === 'yes') {
+            await this.call(res, ['return', c.device, '--by', c.by, '--note', 'UNVERIFIED baseline cleanup; see pipeline state']);
+            const after = this.dry ? { state: 'free' } : JSON.parse(await this.call(res, ['holder', c.device, '--by', c.by]));
+            if (after.state !== 'free' && !(after.state === 'held' && after.mine === 'no')) throw Error('lease return readback UNVERIFIED');
+            release = { lease: after.state === 'free' ? 'free' : 'returned; another holder acquired the device' };
+          }
+        } catch (caught) { cleanupError = Error(`${cleanupError.message}; lease return: ${caught.message}`); }
+      }
+      }
+      const unverified = cleanupError || (restoration?.warnings?.length ?? 0) > 0 || (release?.radioWarnings?.length ?? 0) > 0;
+      this.state.deviceCleanup = { observedAt: new Date(this.now()).toISOString(), status: cleanupError ? 'UNVERIFIED' : taken ? 'RETURNED' : 'NOT_TAKEN',
+        baselineReadback: unverified ? 'UNVERIFIED' : 'VERIFIED', by: c.by,
+        snapshot, restoreReceipt: restored, returnReceipt: returned,
+        ...(restoration && { restoration }), ...(release && { release }),
+        ...(cleanupError && { error: maskLogText(cleanupError.message).text }) }; this.save();
       this.cleaning = false;
     }
     if (cleanupError) throw Error(`device cleanup UNVERIFIED: ${cleanupError.message}; ${error?.message ?? ''}`);
@@ -441,6 +470,7 @@ export class TikTokPipeline {
     delete this.state.active; delete this.state.error; this.save();
   }
   async run(command) {
+    if (!this.dry && this.state.deviceCleanup?.status === 'UNVERIFIED') throw Error('previous device cleanup is UNVERIFIED; reconcile the recorded holder and receipts before resuming');
     if (!this.dry) {
       fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
       // State and downloads must never go in any git worktree.

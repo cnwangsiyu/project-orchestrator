@@ -49,7 +49,7 @@ withDeviceFixture(({ setupAndroidAccount, dir, task, project, by, apk, digest, e
   blocked('WRONG_OWNER', 'install', 's21', ...install);
   register('s21', project, '2.0/2');
   update({ androidAPK: 'foreign package bytes' });
-  blocked('PROTECTED_APP', 'terminate', 's21', ...androidAccount, '--unattended-proof', file);
+  blocked('APP_GUARD_REFUSED', 'terminate', 's21', ...androidAccount, '--unattended-proof', file);
   // No state argument can make a forbidden device reach the kit executor.
   for (const device of ['iphone15-pro-max', 'ipad-air', 'another-device'])
     assert.throws(() => deviceCommands({ ...config, platform: 'ios', device }, apk, digest(), file, path.join(dir, 'screen.png')), /forbidden/);

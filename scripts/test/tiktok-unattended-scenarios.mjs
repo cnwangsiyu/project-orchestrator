@@ -127,5 +127,74 @@ try {
   } });
   await recovered.run('build'); assert.equal(recovered.state.steps.build.commentId, '99');
 
+  // Exercise the real stage controller with a fake device provider, including
+  // durable return receipts and cancellation after the first failed install.
+  async function deviceFlow(label, { failInstall = false, failReturn = false, warning = false } = {}) {
+    const out = path.join(dir, label); fs.mkdirSync(out);
+    const artifact = path.join(out, 'fixture.apk'); fs.writeFileSync(artifact, 'fixture bytes');
+    const sha256 = fileDigest(artifact), file = path.join(out, 'unattended-state.json');
+    const deviceConfig = { ...config, platform: 'android', target: 'tiktok', device: 's21' };
+    const steps = { ...run.state.steps, wait: receipt, fetch: { artifact, sha256, jobId: '700' } };
+    delete steps.install; delete steps.grant; delete steps.launch;
+    fs.writeFileSync(file, JSON.stringify({ schema: 1, config: deviceConfig, steps }));
+    const actions = []; let held = false;
+    const flow = new TikTokPipeline({ state: file }, { print: () => {}, exec: async (exe, args, opts) => {
+      if (exe === 'git') return execute(exe, args, opts);
+      if (path.basename(exe) === 'res') {
+        actions.push(args[0]);
+        if (args[0] === 'take') { held = true; return ''; }
+        if (args[0] === 'return') { held = false; return ''; }
+        if (args[0] === 'holder') return JSON.stringify({ state: held ? 'held' : 'free', mine: held ? 'yes' : 'no' });
+        throw Error('unexpected resource action');
+      }
+      assert.equal(path.basename(args[0]), 'device.mjs');
+      const action = args[1]; actions.push(action);
+      if (action === 'install') {
+        if (failInstall) throw Error('fixture install rejected');
+        return JSON.stringify({ device: 's21', sha256 });
+      }
+      if (action === 'launch') return JSON.stringify({ device: 's21', foreground: true, alerts: [{ kind: 'runtime-permission', button: 'Allow' }] });
+      if (action === 'alert') return JSON.stringify({ device: 's21', alerts: [] });
+      if (action === 'terminate') return JSON.stringify({ device: 's21', stopped: true });
+      if (action === 'screenshot') {
+        fs.writeFileSync(args[args.indexOf('--out') + 1], 'fixture screen'); return JSON.stringify({ device: 's21' });
+      }
+      if (action === 'safe-state') {
+        const result = { device: 's21', warnings: warning ? [{ kind: 'RADIO_UNVERIFIED' }] : [] };
+        const dest = args[args.indexOf(args.includes('--snapshot') ? '--snapshot' : '--receipt') + 1];
+        fs.writeFileSync(dest, JSON.stringify(result)); return JSON.stringify(result);
+      }
+      if (action === 'hand-back') {
+        assert.ok(args.includes('--receipt'), 'hand-back always needs a new receipt path');
+        if (failReturn) throw Error('fixture hand-back rejected before return');
+        held = false;
+        const result = { lease: 'free', radioWarnings: [] };
+        fs.writeFileSync(args[args.indexOf('--receipt') + 1], JSON.stringify(result)); return JSON.stringify(result);
+      }
+      throw Error('unexpected fixture device action');
+    } });
+    if (failInstall || failReturn) await assert.rejects(flow.run('run'), /install rejected|cleanup UNVERIFIED/);
+    else await flow.run('run');
+    assert.equal(held, false, 'owned lease returned on success and failure');
+    assert.equal(fs.existsSync(file + '.lock'), false);
+    if (failInstall) {
+      assert.ok(!actions.includes('launch') && !actions.includes('screenshot'), 'no downstream launch after failed install');
+      assert.equal(flow.state.steps.install, undefined);
+    } else if (failReturn) {
+      assert.ok(actions.includes('return') && actions.filter(a => a === 'holder').length === 2);
+      assert.equal(flow.state.deviceCleanup.status, 'UNVERIFIED');
+      await assert.rejects(flow.run('run'), /previous device cleanup/);
+    } else {
+      assert.equal(flow.state.deviceCleanup.status, 'RETURNED');
+      assert.equal(flow.state.deviceCleanup.baselineReadback, warning ? 'UNVERIFIED' : 'VERIFIED');
+      assert.equal(flow.state.steps.grant.prompts[0].button, 'Allow');
+      assert.ok(fs.existsSync(flow.state.steps.launch.screenshot));
+    }
+  }
+  await deviceFlow('device-success');
+  await deviceFlow('device-failure', { failInstall: true });
+  await deviceFlow('device-return-failure', { failReturn: true });
+  await deviceFlow('device-radio-warning', { warning: true });
+
   console.log('TikTok unattended pipeline scenarios passed');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
