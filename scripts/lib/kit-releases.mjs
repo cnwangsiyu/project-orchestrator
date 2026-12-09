@@ -97,9 +97,11 @@ function makeView(where, dir) {
   fs.mkdirSync(where, { mode: 0o755 });
   for (const name of fs.readdirSync(dir)) fs.symlinkSync(path.join(dir, name), path.join(where, name));
   checkView(where, dir);
+  fs.chmodSync(where, 0o555);
 }
 function removeView(view, target) {
   checkView(view, target);
+  fs.chmodSync(view, 0o755);
   for (const name of fs.readdirSync(view)) fs.unlinkSync(path.join(view, name));
   fs.rmdirSync(view);
 }
@@ -113,12 +115,16 @@ export function activateRelease(i, previous, next) {
   if (previous === next) return;
   const stage = fs.mkdtempSync(path.join(i.store, 'views/switch-')), view = path.join(stage, 'view');
   makeView(view, dir);
-  touch(i, previous, { active: true }); touch(i, next, { prior: previous });
+  // A shell can have the public directory itself as cwd. Keep that directory
+  // and its links intact after the exchange, not just the target worktree.
+  const parked = json(recordFile(i, previous)).views ?? [];
+  touch(i, previous, { active: true, views: [...parked, { name: path.basename(stage), stageId: identity(stage), viewId: identity(i.live) }] });
+  touch(i, next, { prior: previous });
   exchange(i.live, view);
   try { insist(currentRelease(i) === next && top(i.live) === dir, 'release readback failed'); }
   catch (error) { exchange(i.live, view); insist(currentRelease(i) === previous, 'rollback readback failed'); throw error; }
   touch(i, next, { active: true });
-  removeView(view, tree(i, previous)); fs.rmdirSync(stage);
+
 }
 
 export function migrationPlan(live) {
@@ -256,10 +262,21 @@ export function collect(i, hours = 48, dryRun = true) {
     const record = json(recordFile(i, sha));
     if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || record.lastUse >= boot) continue;
     const dir = verified(i, sha);
-    const open = spawnSync('lsof', ['-nP', '-Fp', '+D', dir], { encoding: 'utf8', timeout: 30000 });
-    const users = spawnSync('pgrep', ['-f', dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')], { encoding: 'utf8', timeout: 10000 });
-    if ([open, users].some(r => r.error || r.status !== 1 || r.stderr || r.stdout)) { results.push(`retain (busy or unknown) ${sha}`); continue; }
+    const views = (record.views ?? []).map(receipt => {
+      insist(/^switch-[A-Za-z0-9]+$/.test(receipt.name), 'unexpected retired view name');
+      const stage = path.join(i.store, 'views', receipt.name), view = path.join(stage, 'view');
+      insist(stat(stage)?.isDirectory() && identity(stage) === receipt.stageId && stat(view)?.isDirectory() && identity(view) === receipt.viewId, 'retired view identity changed');
+      checkView(view, dir);
+      return view;
+    });
+    const busy = [dir, ...views].some(p => {
+      const open = spawnSync('lsof', ['-nP', '-Fp', '+D', p], { encoding: 'utf8', timeout: 30000 });
+      const users = spawnSync('pgrep', ['-f', p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')], { encoding: 'utf8', timeout: 10000 });
+      return [open, users].some(r => r.error || r.status !== 1 || r.stderr || r.stdout);
+    });
+    if (busy) { results.push(`retain (busy or unknown) ${sha}`); continue; }
     if (!dryRun) {
+      for (const view of views) { removeView(view, dir); fs.rmdirSync(path.dirname(view)); }
       permissions(dir, false);
       try { admin(i, 'worktree', 'remove', dir); }
       catch (error) { if (stat(dir)) permissions(dir, true); throw error; }

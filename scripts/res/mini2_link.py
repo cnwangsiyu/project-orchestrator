@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 
+ENTRY = Path(__file__).resolve()
 HOST = "Bytedances-Mac-mini.local"
 
 
@@ -109,7 +110,7 @@ def observation(mode):
         return {"link": mode.upper()}
     # Bound libc name resolution in a disposable process, including ifconfig.
     try:
-        child = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--resolve-usb"],
+        child = subprocess.run([sys.executable, "-B", str(ENTRY), "--resolve-usb"],
                                capture_output=True, text=True, timeout=8, check=True)
         result = json.loads(child.stdout)
     except subprocess.TimeoutExpired:

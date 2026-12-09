@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { isMain } from './lib/is-main.mjs';
+import { isMain, publicKitPath } from './lib/is-main.mjs';
 // No sudo, device probes, environments, session/credential files or model calls.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, unsafeFile } from './lib/resource-data.mjs';
@@ -14,6 +15,7 @@ import { readHubDiagnostics } from './lib/hub-state.mjs';
 import { writeIdleHints } from './resource-idle-hint.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 const exec = promisify(execFile);
+const bundledRes = fileURLToPath(new URL('./res/res', import.meta.url));
 export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 4000, probe = null, leases = null, journal = null, shared = SHARED, statusText = null } = {}) {
   const start = performance.now(), psStartedAt = Date.now(), errors = [];
   const probeTimeouts = {};
@@ -59,7 +61,7 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
   };
   const gateProbe = async () => {
     try {
-      const result = await callProbe('heavy-check', path.join(shared, 'res'), ['heavy-check'], {
+      const result = await callProbe('heavy-check', publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes, ['heavy-check'], {
         maxBuffer: 16384,
         // Do not inherit injected test metrics or RES_DIR overrides into the live observation.
         env: { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' },

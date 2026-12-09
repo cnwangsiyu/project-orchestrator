@@ -28,7 +28,7 @@ try {
   fs.writeFileSync(path.join(seed, 'scripts/probe.mjs'), `import { execFileSync } from 'node:child_process';
 import { runnerRes } from './devbox-run.mjs'; import { remoteSource } from './mini2-run.mjs';
 const probe = () => [execFileSync(runnerRes(), {encoding:'utf8'}).trim(), remoteSource().split('\\n')[0]];
-if (process.send) {process.send('ready'); process.once('message', () => {process.send(probe());process.disconnect()})}
+if (process.send) {process.send('ready'); process.once('message', () => {process.send([...probe(),execFileSync('./scripts/res/res',{encoding:'utf8'}).trim()]);process.disconnect()})}
 else console.log(JSON.stringify(probe()));`);
   const commit = name => {
     fs.writeFileSync(path.join(seed, 'scripts/res/res'), `#!/bin/sh\nprintf '%s\\n' '${name}'\n`, { mode: 0o755 });
@@ -46,8 +46,8 @@ else console.log(JSON.stringify(probe()));`);
   const i = installation(live), original = path.join(store, 'trees', a);
   assert.equal(currentRelease(i), a);
   assert.equal(fs.statSync(path.join(original, 'scripts')).mode & 0o222, 0);
-  child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: home, env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
-  assert.deepEqual(await once(child, 'message'), ['ready']);
+  child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: live, env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  assert.equal((await once(child, 'message'))[0], 'ready');
   prepareRelease(i, seed, b); activateRelease(i, a, b);
   assert.equal(readLiveHubCode(live).revision, b); assert.equal(readLiveHubCode(original).revision, a);
   assert.equal(g(live, 'rev-parse', 'HEAD'), b);
@@ -55,7 +55,7 @@ else console.log(JSON.stringify(probe()));`);
   const fresh = execFileSync(process.execPath, [path.join(live, 'scripts/probe.mjs')], { env, encoding: 'utf8' });
   assert.deepEqual(JSON.parse(fresh), ['B', '# B']);
   const reply = once(child, 'message'), exit = once(child, 'exit'); child.send('go');
-  assert.deepEqual((await reply)[0], ['A', '# A']); await exit; child = null;
+  assert.deepEqual((await reply)[0], ['A', '# A', 'A']); await exit; child = null;
   const updates = execFileSync(process.execPath, [path.join(live, 'scripts/skill-autoupdate.mjs'), '--run'], { env, encoding: 'utf8' });
   assert.match(updates, /versioned landing owns checkout/); assert.equal(currentRelease(i), b);
   assert.match(passes('rollback', '--expect', b, '--to', a, '--dry-run'), /would rollback/);

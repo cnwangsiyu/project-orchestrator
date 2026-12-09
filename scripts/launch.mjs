@@ -14,8 +14,8 @@ import { readRegularFile, replaceRegularFile, withLock } from './lib/shared-file
 import { lintBriefFile } from './lib/brief-lint.mjs';
 import { hasWatcher, inbox, readEvents, resolveOwner, validWorkerIdentifier } from './lib/worker-events.mjs';
 
-const self = fileURLToPath(import.meta.url);
-const routeCli = fileURLToPath(new URL('./route.mjs', import.meta.url));
+const self = fs.realpathSync(fileURLToPath(import.meta.url));
+const routeCli = path.join(path.dirname(self), 'route.mjs');
 const exec = promisify(execFile);
 const waitMs = 30_000;
 const usage = `Usage:

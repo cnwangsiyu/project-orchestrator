@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { sameProject } from './lib/project-aliases.mjs';
-import { isMain } from './lib/is-main.mjs';
+import { isMain, publicKitPath } from './lib/is-main.mjs';
 // Linux work runs under a public res hold; this process never takes a mini lane.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,7 +26,7 @@ import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
 
-const script = fileURLToPath(import.meta.url);
+const script = fs.realpathSync(fileURLToPath(import.meta.url)), here = path.dirname(script);
 const GiB = 1024 ** 3;
 const sensitive = /password|passwd|token|secret|apikey|api_key|credential|authorization/i;
 const sensitiveFile = /(^|\/)(\.env(?:\..*)?|\.netrc|\.pypirc|\.git|\.ssh|\.aws|\.kube|id_rsa|id_ed25519)(\/|$)|\.(?:pem|p12|pfx|key|keystore)$/i;
@@ -42,9 +42,19 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cacheDir = () => process.env.DEVBOX_CACHE_DIR || sharedDir();
 const sharedDir = () => process.env.RES_DIR || process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
 // Code follows the runner, not the mutable public res link. RES_DIR still selects state.
-const bundledRes = fileURLToPath(new URL('./res/res', import.meta.url));
-export const runnerRes = () => !process.env.RES_COMMAND || process.env.RES_COMMAND === path.join(sharedDir(), 'res')
-  ? bundledRes : process.env.RES_COMMAND;
+const bundledRes = path.join(here, 'res/res');
+const resOverride = process.env.RES_COMMAND;
+const resolvedOverride = () => {
+  if (!resOverride || resOverride === path.join(sharedDir(), 'res')) return bundledRes;
+  const file = resOverride.includes(path.sep) ? resOverride : (process.env.PATH || '').split(path.delimiter)
+    .map(dir => path.resolve(dir, resOverride)).find(candidate => fs.existsSync(candidate));
+  try {
+    const resolved = fs.realpathSync(file);
+    return publicKitPath(resolved) === publicKitPath(bundledRes) ? bundledRes : resolved;
+  } catch { return resOverride; } // Let spawn report the explicitly requested missing tool.
+};
+const controller = resolvedOverride();
+export const runnerRes = () => controller;
 
 export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
@@ -172,7 +182,7 @@ function registryRows(dir, { includeLegacyRoots = false } = {}) {
         defined.set(slot, source);
       }
     }
-    const result = spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), ['devbox-registry'], {
+    const result = spawnSync(bundledRes, ['devbox-registry'], {
       env: { ...process.env, RULES_SHARED: dir, RES_DIR: dir }, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 2 ** 20 });
     if (result.status !== 0) throw Error('dynamic devbox catalog failed: ' + (result.stderr || result.error?.message || result.status));
     return JSON.parse(result.stdout).filter(row => {
@@ -200,7 +210,7 @@ export function dynamicShardCapacity(rows, opts) {
   if (!hosts.size) return count;
   const weights = ['cores', 'memGib', 'diskGib'].flatMap(name=>opts[name]===undefined?[]:
     ['--'+name.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()),String(opts[name])]);
-  const result=spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'res/res'), ['pool-capacity',opts.pool,...weights],
+  const result=spawnSync(bundledRes, ['pool-capacity',opts.pool,...weights],
     {env:{...process.env,RES_DIR:sharedDir()},encoding:'utf8',timeout:30000});
   if(result.status!==0) throw Error('dynamic capacity query failed: '+result.stderr);
   const capacity=JSON.parse(result.stdout);
@@ -221,7 +231,7 @@ export const devboxLeaseRows = () => registryRows(sharedDir(), { includeLegacyRo
   && (row.dynamic || legacyPoolSlot('devbox-cn').test(row.slot) || legacyPoolSlot('devbox-cn-light').test(row.slot)));
 
 export function resolveSlot(dir, slot) {
-  const result = spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), ['slot-host', slot], {
+  const result = spawnSync(bundledRes, ['slot-host', slot], {
     env: { ...process.env, RES_DIR: dir, RULES_SHARED: dir }, encoding: 'utf8', timeout: 30000,
   });
   if (result.status !== 0) throw Error('devbox lease resolution failed: ' + (result.stderr || result.error?.message || result.status));
@@ -877,7 +887,7 @@ def require_pinned_objects(repo,commit,kind):
             raise ValueError(kind+' donor has incomplete pinned objects; refusing to borrow: '+commit+' in '+str(repo))
 `;
 
-const unitWorkerCode = pythonHeader + fs.readFileSync(new URL('./lib/devbox-unit-workers.py', import.meta.url), 'utf8');
+const unitWorkerCode = pythonHeader + fs.readFileSync(path.join(here, 'lib/devbox-unit-workers.py'), 'utf8');
 const unitWorkersScript = unitWorkerCode + '\nrun(d)\n';
 
 export const remoteScripts = {
@@ -1741,7 +1751,7 @@ export async function returnConfirmedDead(slot, confirmed, unretained = false) {
   const args = [unretained ? 'release-dead-unretained' : 'release-dead', slot,
     '--by', confirmed.fields.by, '--pid', confirmed.fields.pid];
   const result = unretained
-    ? await execute(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), args, {
+    ? await execute(bundledRes, args, {
       env: { ...process.env, RES_DIR: sharedDir() }, strictOutput: false, timeout: 10000, killGrace: 1000 })
     : await executeRes(args);
   checked(result, 'dead slot return');
@@ -1796,7 +1806,7 @@ export async function storeIdentity(repo, project, state, originOverride) {
 }
 
 async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
-  const transferChecker = fileURLToPath(new URL('./lib/devbox-transfer-check.mjs', import.meta.url));
+  const transferChecker = path.join(here, 'lib/devbox-transfer-check.mjs');
   const args = [transferChecker, '--repo', snapshot.sourceRepo, '--commit', snapshot.commit, '--mode', snapshot.mode,
     '--repo-id', snapshot.scanId, '--scope', scope, '--cache-dir', cacheDir(), ...bases.flatMap(oid => ['--base', oid])];
   if (snapshot.mini2Source) args.push('--mini2-source');
@@ -2092,7 +2102,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const { id: transferId, normalized: scanOrigin } = await checkoutIdentity(opts.repo, state);
   await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, scanOrigin, mini2Source: opts.mini2Source },
     'snapshot', [], state, gitEnv);
-  const checker = fileURLToPath(new URL('./lib/devbox-source-check.py', import.meta.url));
+  const checker = path.join(here, 'lib/devbox-source-check.py');
   const checkerArgs = [checker, opts.repo, commit, opts.ref];
   if (opts.mini2Source) checkerArgs.push('--mini2-source');
   if (squash) checkerArgs.push('--tree-only');
@@ -2102,7 +2112,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
     throw Error('credential setting refused in ' + JSON.stringify(file) + ' (' + key + ')');
   }
   checked(verdict, 'source content check');
-  const lfsCheck = fileURLToPath(new URL('./lib/devbox-lfs-check.py', import.meta.url));
+  const lfsCheck = path.join(here, 'lib/devbox-lfs-check.py');
   const lfs = JSON.parse(checked(await execute('python3', [lfsCheck, opts.repo, commit, opts.ref],
     { input: JSON.stringify({ files, ignored: indexFlags.filter(row => row.skip || row.assume).map(row => row.name) }), state, timeout: 300000, env: gitEnv }), 'Git LFS content check'));
   const pointerPaths = result => result.paths.map(file => JSON.stringify(file)).join(', ') + (result.count > result.paths.length ? ` (and ${result.count - result.paths.length} more)` : '');
@@ -3863,7 +3873,7 @@ async function takeReadback(row, state, deadline, limit) {
 }
 
 export function readbackReservedDisk(row) {
-  const result = spawnSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'res/res'), ['reserved-disk', row.slot], {
+  const result = spawnSync(bundledRes, ['reserved-disk', row.slot], {
     env: { ...process.env, RES_DIR: sharedDir(), RULES_SHARED: sharedDir() }, encoding: 'utf8', timeout: 30000,
   });
   if (result.status !== 0) throw Error('readback reservation query failed: ' + (result.stderr || result.error?.message || result.status));

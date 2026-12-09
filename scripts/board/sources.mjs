@@ -1,3 +1,4 @@
+import { publicKitPath } from '../lib/is-main.mjs';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { accountRegistryPath, configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { execFile } from 'node:child_process';
@@ -24,6 +25,7 @@ export { defaultBoardData, iso };
 const projectSettings = JSON.parse(await fs.readFile(new URL('./projects.json', import.meta.url), 'utf8'));
 export const projects = Object.fromEntries(Object.entries(projectSettings).map(([id, row]) => [id, row.label]));
 const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
+const bundledRes = fileURLToPath(new URL('../res/res', import.meta.url));
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
 const exec = promisify(execFile);
 const sharedDirectory = () => process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
@@ -422,7 +424,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const aliases = readProjectAliases(shared);
   const idsForTabs = [...new Set(Object.keys(projects).map(aliases.resolve))];
   const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
-  const res = (...args) => command(path.join(shared, 'res'), args.slice(1), args[0]);
+  const resourceTool = publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes;
+  const res = (...args) => command(resourceTool, args.slice(1), args[0]);
   const quota = (signal, ...args) => command(process.execPath, [quotaScript, ...args], signal).then(JSON.parse);
   // Share these subprocesses across sources; each consumer still has its own
   // stale block and the subprocess itself has a ten-second deadline.

@@ -128,6 +128,7 @@ const unavailableHint = (p) => `model-unavailable: ${p.model} isn't available on
 
 // --account NAME (anywhere on the line) picks a profile from the accounts file: its own CODEX_HOME, so its own login,
 // and its own hub. Without it: CODEX_HOME / CODEX_HUB from the environment, else ~/.codex and the default hub.
+const workerScript = fs.realpathSync(fileURLToPath(import.meta.url));
 const ACCOUNTS = accountRegistryPath();
 const readAccounts = () => { try { return readAccountRegistry(ACCOUNTS); } catch { return {}; } };
 const writeAccounts = (reg) => {
@@ -147,7 +148,7 @@ if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
 }
 if (argv[0] === 'hub-reload' || argv[0] === '--account' && argv[2] === 'hub-reload') {
   try { process.exit(await runHubReload(argv.filter((_, i) => i !== (argv[0] === 'hub-reload' ? 0 : 2)),
-    { script: fileURLToPath(import.meta.url), entry: publicKitPath(fileURLToPath(import.meta.url)), profiles: readAccounts })); }
+    { script: workerScript, entry: publicKitPath(workerScript), profiles: readAccounts })); }
   catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 const commandArgs = [...argv];
@@ -200,7 +201,7 @@ if (argv[0] === 'queue-choice') {
           if(typeof defaults[k]==='string'||typeof defaults[k]==='number')args.push(`--${k}`,String(defaults[k]));
         // The reattached follower has its own lifecycle/log/output; don't give
         // it the caller's pipes or wait for the successor's entire turn.
-        child=spawn(process.execPath,[...process.execArgv,fileURLToPath(new URL('./codex-worker.mjs',import.meta.url)),...args],{stdio:'ignore'});
+        child=spawn(process.execPath,[...process.execArgv,workerScript,...args],{stdio:'ignore'});
         child.on('error',e=>{followerExit=e.message;});
         child.on('exit',(code,signal)=>{followerExit=`reattached follower exited ${code??signal}`;});
       }
@@ -359,7 +360,7 @@ const ensureSearchProxy = async (prof) => {
   if (!prof?.searchPort) return false;
   if (await searchUp(prof)) return true;
   const logPath = path.join(prof.home, 'search-proxy.log');
-  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ttadk-search-proxy.mjs');
+  const script = path.join(path.dirname(workerScript), 'ttadk-search-proxy.mjs');
   spawn(process.execPath, [script, '--port', String(prof.searchPort), '--upstream', prof.upstream ?? 'https://llmbox-global.byteintl.net', '--log', logPath],
     { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref();
   for (let i = 0; i < 20; i++) { await new Promise((r) => setTimeout(r, 250)); if (await searchUp(prof)) return true; }
@@ -414,7 +415,7 @@ const die = (msg, code = 2) => {
 };
 const largeThreadMessage = (thread, reason) => {
   const args = parseRouteArgs(opts['route-args']);
-  const command = freshThreadRoute(args, path.dirname(fileURLToPath(import.meta.url)));
+  const command = freshThreadRoute(args, path.dirname(workerScript));
   const line = `large-thread: ${thread ?? '<not created>'}: ${reason}; start a fresh thread with a handoff brief. Route with the same arguments and --failure-kind infra:\n${command}${args ? '' : '\nNo saved --route-args: add the original route arguments to this command.'}\nUse --force-large only to bypass this guard.`;
   tracker?.result('needs-user', { thread: thread ?? null, settled: true, mayRun: false, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
   return line;
@@ -484,7 +485,7 @@ if (cmd === 'note' || cmd === 'ask') {
     process.exit(await runWorkerTalkback({ cmd, opts, text, account, cwd: process.cwd(),
       output: (line) => new Promise((resolve, reject) => process.stdout.write(line + '\n', (e) => e ? reject(e) : resolve())),
       report: (line) => process.stderr.write(line + '\n'),
-      awaitCommand: (metadata, id) => `RULES_SHARED=${shellQuote(path.resolve(rulesShared()))} ${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(import.meta.url))} --account ${metadata.account} ask --thread ${metadata.thread} --await ${id}` }));
+      awaitCommand: (metadata, id) => `RULES_SHARED=${shellQuote(path.resolve(rulesShared()))} ${shellQuote(process.execPath)} ${shellQuote(workerScript)} --account ${metadata.account} ask --thread ${metadata.thread} --await ${id}` }));
   } catch (e) { die(e.message, e.exitCode ?? 1); }
 }
 if (cmd === 'reply') {
@@ -601,7 +602,7 @@ if (cmd === 'rules-push') {
       status = followerAlive(row) ? 'running' : row.followerCommand === 'cursor' ? 'failed (Cursor follower exited)' : 'failed (exec follower exited)';
     } else if (row.thread) {
       try {
-        const output = execFileSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), '--account', row.account,
+        const output = execFileSync(process.execPath, [...process.execArgv, workerScript, '--account', row.account,
           'status', '--thread', row.thread], { encoding: 'utf8', timeout: Number(process.env.MINE_STATUS_TIMEOUT_MS ?? 15000), stdio: ['ignore', 'pipe', 'ignore'] });
         observed = JSON.parse(output.trim()); status = observed.last?.status ?? 'unknown';
         if (observed.last && ['completed', 'failed', 'interrupted'].includes(status) && (!row.turn || observed.last.id === row.turn)) appendEvent({ ...row, event: 'observed', mayRun: false,
@@ -708,8 +709,8 @@ const talkbackContext = (thread) => {
     // Runtime thread IDs disambiguate bare commands when launcher env is ignored;
     // explicit commands also work on runtimes that expose no thread discriminator.
     + 'Bare note/ask use CODEX_THREAD_ID or TRAECLI_THREAD_ID if launcher environment is missing; otherwise cwd discovery requires exactly one running match. Use the current account below even if a previous attempt used a different account. If identity is ambiguous or missing, use the explicit commands below, never another worker\'s identity.\n'
-    + `To send the orchestrator a note without stopping (kinds: risk, scope, progress, info):\nRULES_SHARED=${shellQuote(env.RULES_SHARED)} ${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(import.meta.url))} --account ${metadata.account} note --thread ${thread} --kind info "<text>"\n`
-    + `To ask the orchestrator and wait for the answer (exit 3 = timeout, proceed with default; exit 4 = timeout without default):\nRULES_SHARED=${shellQuote(env.RULES_SHARED)} ${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(import.meta.url))} --account ${metadata.account} ask --thread ${thread} --timeout-min 20 --default "<what you will do if nobody answers>" "<question>"\n`
+    + `To send the orchestrator a note without stopping (kinds: risk, scope, progress, info):\nRULES_SHARED=${shellQuote(env.RULES_SHARED)} ${shellQuote(process.execPath)} ${shellQuote(workerScript)} --account ${metadata.account} note --thread ${thread} --kind info "<text>"\n`
+    + `To ask the orchestrator and wait for the answer (exit 3 = timeout, proceed with default; exit 4 = timeout without default):\nRULES_SHARED=${shellQuote(env.RULES_SHARED)} ${shellQuote(process.execPath)} ${shellQuote(workerScript)} --account ${metadata.account} ask --thread ${thread} --timeout-min 20 --default "<what you will do if nobody answers>" "<question>"\n`
     + 'In read-only/workspace-write, denied shared writes are relayed through your command output without widening the sandbox. If ask exits 6, run the exact ask --await <id> command printed on stderr; it only reads, preserves the original question/default/deadline and does not ask again.\n'
     + 'Use ask only for a decision the brief does not settle that changes your next action; state --default. Use note only for a risk, a scope change, a decision you made, a landed commit, or a finding that changes someone else\'s work, never routine progress, tool hiccups (probe timeouts, missing metadata) or status. Info/progress notes are delivered on the next natural wake; risk/scope notes and asks wake. Use note --wake only when it changes someone else\'s work now. A blocker needing the user still ends the turn BLOCKED.' };
 };
@@ -1280,7 +1281,7 @@ const playwrightAllowedOrigins = (origins) => [...new Set(origins.flatMap((entry
 // The hub starts our small launcher, which reads the token file and passes the token to @playwright/mcp through that
 // child's environment only. (An `env_vars` pass-through would need the token in the hub's own environment, which a hub
 // started earlier does not have and which every worker shell would inherit — live test 2026-11-14.)
-const TRAE_PLAYWRIGHT_ARGS = TRAE_EXTENSION_BROWSER ? [path.join(path.dirname(fileURLToPath(import.meta.url)), 'playwright-extension-mcp.mjs'),
+const TRAE_PLAYWRIGHT_ARGS = TRAE_EXTENSION_BROWSER ? [path.join(path.dirname(workerScript), 'playwright-extension-mcp.mjs'),
   '--profile-dir-name', CHROME_PROFILE_DIR] : null;
 // No --allowed-origins (live test 2026-11-14): @playwright/mcp 0.0.85 accepts only full origins or wildcard ports, not
 // host globs like *.larkoffice.com, and the filter applies to every request a page makes, so a signed-in Lark page failed
@@ -1384,7 +1385,7 @@ const proxied = PROF?.kind === 'ttadk' && !!PROF.searchPort;
 if (cmd === 'hub' && opts.foreground) {
   try {
     process.exit(await runHubForeground({ account, profile: PROF, hub, home: os.homedir(), entry: path.resolve(process.argv[1]),
-      script: fileURLToPath(import.meta.url), interval: Number(opts['check-ms'] ?? 10000), configError: foregroundAccountMissing }));
+      script: workerScript, interval: Number(opts['check-ms'] ?? 10000), configError: foregroundAccountMissing }));
   } catch (error) { die(`foreground hub: ${error.message}`, 1); }
 }
 const draining = () => hubDrainActive(os.homedir(), hub);
@@ -1404,7 +1405,7 @@ if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !draining() && 
 }
 const searchNote = async () => (proxied ? `; proxy up at ${searchUrl(PROF)} (web search)` : '');
 if (cmd === 'hub') {
-  if (hubListReachable({ script: fileURLToPath(import.meta.url), account })) {
+  if (hubListReachable({ script: workerScript, account })) {
     console.log(`hub up at ${hub}${await searchNote()}`); process.exit(0);
   }
   if (draining()) die('hub is draining for a code reload; retry once the hub is healthy', 1);
@@ -2073,7 +2074,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   }
   if (completion?.status === 'transport-failed' && !rejectedModel && !policyBlock) {
     recordOutcome(1);
-    const continueCommand = [process.execPath,fileURLToPath(import.meta.url),'--account',account ?? 'main','turn','--thread',threadId,
+    const continueCommand = [process.execPath,workerScript,'--account',account ?? 'main','turn','--thread',threadId,
       ...(opts.model ? ['--model',opts.model] : []),...(opts.effort ? ['--effort',opts.effort] : []),TRANSPORT_CONTINUE_MESSAGE].map(shellQuote).join(' ');
     const notify = message => {
       const line = `[transport-retry] ${message}`;
@@ -2141,7 +2142,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     await finish(1);
     return;
   }
-  const continuation = truncated ? continuationCommand({ script: fileURLToPath(import.meta.url), account: account ?? 'main',
+  const continuation = truncated ? continuationCommand({ script: workerScript, account: account ?? 'main',
     thread: threadId, owner: tracker?.owner, out: opts.out, log: opts.log }) : null;
   if (truncated && tracker?.owner) appendWorkerAlert({ ...tracker.metadata(), thread: threadId, turn: turn.id,
     event: 'message', kind: 'risk', severity: 'risk', wake: true,

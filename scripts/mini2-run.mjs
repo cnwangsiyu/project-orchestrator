@@ -15,7 +15,7 @@ import { checkAllowlist, checkWorktree, checkUploads } from './lib/mini2-source.
 
 import { prepareSnapshot, snapshotPin } from './lib/mini2-snapshot.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 function digest(file) {
   const hash = createHash('sha256');
