@@ -28,7 +28,7 @@ export function interactionCheck(action, raw) {
 }
 
 export function interactionActions(api) {
-  const { id, device, owned, isAccountHost, iosWda, approvedUiRead, approvedUiFocus, approvedUiInput,
+  const { id, device, owned, isAccountHost, iosWda, boundWda, observeWda, approvedUiRead, approvedUiFocus, approvedUiInput,
     fail, capture, outputAvailable, checkLease, unicodeText } = api;
   async function interact(action, opts) {
     // Existing account actions keep their own paths; a card does not expand those paths.
@@ -45,6 +45,12 @@ export function interactionActions(api) {
     const duration = bounded(opts.duration ?? (action === 'long-press' ? 700 : 350), 1, 10000, '--duration (milliseconds)');
     const out = opts.out ?? path.join(process.env.CODEX_WORKER_TASK_DIR || process.cwd(), `device-${action}-${randomUUID()}.png`);
     if (action === 'snapshot' || checks.includes(action) || action === 'scroll-until-visible') outputAvailable(out);
+    if (ios && action === 'snapshot' && opts['wda-session'] !== undefined) {
+      const backend = await boundWda(opts, bundle);
+      const view = await observeWda(backend, 'tree', bundle);
+      const screenshot = await capture(out, undefined, { backend, bundle, pid: view.pid });
+      return { device: id, focus: { bundle, window: view.window }, hierarchy: view.hierarchy, screenshot };
+    }
     let backend, pid;
     if (ios) {
       backend = await iosWda(opts, bundle);

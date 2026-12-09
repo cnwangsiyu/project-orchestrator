@@ -364,7 +364,9 @@ else if (tool === 'xcrun') {
   else if (args[2] === 'screenshot') {
     s.captureBlack = after('--udid') === 'FAKEIOS8' && s.legacyBlack;
     save();
-    fs.writeFileSync(args.at(-1), png);
+    const shot = () => fs.writeFileSync(args.at(-1), png);
+    if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
+    else shot();
   } else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {
