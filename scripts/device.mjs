@@ -1203,9 +1203,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const uiSelector = kind + ':' + value;
     const app = await owned(opts, kind === 'type' ? 'text' : 'tap');
-    const wda = await iosWda(opts, app.bundle);
     const pids = await device.pids(app.bundle, app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+    const wda = await iosWda(opts, app.bundle);
     const alerts = !opts['no-auto-alerts'] && iosAlerts(opts, app, pids[0], wda);
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
