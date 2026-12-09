@@ -55,7 +55,7 @@ export function tapOptions(value) {
 export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk',
-    'minutes', 'tap', 'screenshot', 'record', 'record-out', 'approved-card'];
+    'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card'];
   const opts = {};
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -64,8 +64,9 @@ export async function doraRunTest(id, args, deps) {
     opts[name] = value;
   }
   const platform = id === 'dora-android' ? 'android' : 'ios';
+  need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
   const context = doraIdentity(opts);
-  const dir = deps.dir ?? taskDirectory(root, context);
+  const dir = deps.dir ?? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   const metadata = await inspect(opts.artifact, platform, opts.sha256);
   need(!opts.bundle || opts.bundle === metadata.bundle, 'artifact bundle differs from --bundle');
   need(!opts.name || opts.name === metadata.name, 'artifact name differs from --name');
@@ -75,7 +76,7 @@ export async function doraRunTest(id, args, deps) {
   if (opts.record) need(/^\d+$/.test(opts.record) && Number(opts.record) >= 1 && Number(opts.record) <= 300,
     '--record requires 1..300 seconds');
   const capture = opts.record && evidencePath(dir, opts['record-out'] ?? path.join(dir, `dora-${randomUUID()}.mp4`));
-  const leaseArgs = Object.entries({ ...context, minutes: opts.minutes ?? '30', model: opts.model,
+  const leaseArgs = Object.entries({ ...context, 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model,
     ...(platform === 'android' ? { sdk: opts.sdk, os: opts.os } : { os: opts.os }),
     ...(platform === 'ios' ? { ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
   }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);

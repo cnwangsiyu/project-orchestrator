@@ -42,11 +42,18 @@ export async function checked(exe, args, label, opts) {
 }
 
 export async function dora(verb, ...args) {
+  if (verb === 'occupy') { const current = await occupiedCount(); if (current >= 10) throw quotaError(current, 10); }
   const { code, output } = await command('bytedcli', ['--no-auto-upgrade', '--json', '--http-retry-count', '0',
     '--http-timeout-ms', '10000', 'dora', 'device', verb, ...args], `Dora ${verb}`);
+  return parseDoraResult(verb, code, output);
+}
+
+export function parseDoraResult(verb, code, output) {
   let envelope;
   try { envelope = JSON.parse(output); } catch { throw new DoraError(`Dora ${verb}: no structured result`); }
   need(!envelope?.error?.auth_command, `Dora ${verb}: authentication required`);
+  const quota = /Over Max Debugging Device Count[^\d]*(?:current[=: ]+(\d+)[^\d]*limit[=: ]+(\d+))?/i.exec(JSON.stringify(envelope));
+  if (quota) throw quotaError(Number(quota[1] ?? 10), Number(quota[2] ?? 10));
   need(code === 0 && envelope?.status === 'success' && envelope.data && typeof envelope.data === 'object', `Dora ${verb}: command failed`);
   return envelope.data;
 }
@@ -75,3 +82,36 @@ export async function findOccupied(call, serial) {
 export const matchGeneration = (device, row, sessionId) => device.session.session_id === sessionId
   && device.session.usage === 2 && row?.sessionUsage === 2 && !!device.session.occupier
   && row.sessionOccupier === device.session.occupier;
+
+// A lost occupy reply can be settled without guessing from the serial alone:
+// the selected phone was idle, it must now appear in OUR account's occupied
+// list, and the expiry must fit this one request's bounded dispatch interval.
+export async function settleOccupy(call, serial, startedAt, seconds, now = Date.now) {
+  const row = await findOccupied(call, serial);
+  if (!row) return { neverOccupied: true };
+  const current = detail(await call('get', '--serial', serial), serial);
+  const expiresAt = epoch(current.session.to_release_at), finishedAt = now();
+  need(typeof current.session.session_id === 'string' && current.session.session_id.length > 0
+    && matchGeneration(current, row, current.session.session_id) && current.online
+    && finishedAt >= startedAt && finishedAt - startedAt <= 60_000
+    && expiresAt >= startedAt + seconds * 1000 - 5000 && expiresAt <= finishedAt + seconds * 1000 + 5000,
+    'Dora occupy failure could not be matched to this request');
+  return { sessionId: current.session.session_id, occupier: current.session.occupier, expiresAt };
+}
+
+export async function occupiedCount(call = dora) {
+  const seen = new Set();
+  for (let page = 1; page <= 20; page++) {
+    const result = await call('list', '--scope', 'occupied', '--page', String(page), '--page-size', '100');
+    need(result.page === page && Number.isInteger(result.total) && result.total >= 0 && Number.isInteger(result.page_size) && result.page_size > 0
+      && Array.isArray(result.devices) && result.devices.length === Math.min(result.page_size, Math.max(0, result.total - (page - 1) * result.page_size)),
+    'Dora occupied inventory is incomplete');
+    for (const row of result.devices) { need(typeof row.serial === 'string' && !seen.has(row.serial), 'Dora occupied inventory is ambiguous'); seen.add(row.serial); }
+    if (page * result.page_size >= result.total) return seen.size;
+  }
+  need(false, 'Dora occupied inventory exceeded its bound');
+}
+
+export function quotaError(current = 10, limit = 10) {
+  return Object.assign(new DoraError(`QUOTA: current=${current}, limit=${limit}`), { code: 'QUOTA', current, limit });
+}

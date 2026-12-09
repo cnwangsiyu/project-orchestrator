@@ -183,11 +183,11 @@ res device run-test dora-android --artifact /absolute/build.apk --tap 120,240 --
 res device run-test dora-ios --artifact /absolute/App.ipa --tap 120,240 --screenshot /absolute/task/screen.png
 ```
 
-The command selects an idle public physical phone, occupies it, infers the app identity and SHA-256, installs, launches, handles supported permission alerts with the strongest offered grant, performs optional actions, removes its app and releases the occupation. Its JSON receipt contains completed actions, the first failed step and cleanup readbacks. Failure cancels later actions; cleanup runs before the controller exits. `--model`, `--os` (Android also `--sdk`) and `--minutes` are optional; the default duration is 30 minutes. `--record-out /absolute/task/video.mp4` names the Android recording; otherwise the command chooses a new task-local MP4. Tap accepts `X,Y`, `id:VALUE`, `text:VALUE` or `desc:VALUE`.
+The command selects an idle public physical phone, occupies it, infers the app identity and SHA-256, installs, launches, handles supported permission alerts with the strongest offered grant, performs optional actions, removes its app and releases the occupation. Its JSON receipt contains completed actions, the first failed step and cleanup readbacks. Failure cancels later actions; cleanup runs before the controller exits. `--model`, `--os` (Android also `--sdk`) and `--minutes` are optional; the default duration is 30 minutes and the maximum is 240 minutes (14,400 seconds). `--record-out /absolute/task/video.mp4` names the Android recording; otherwise the command chooses a new task-local MP4. Tap accepts `X,Y`, `id:VALUE`, `text:VALUE` or `desc:VALUE`.
 
 No approval card or per-card package/hash/device list is required. A legacy `--approved-card` is accepted and ignored. An explicit `--bundle`, `--name` or `--sha256` on `run-test` must match the artifact. Existing apps are never replaced: installation must prove absence first. Only the lease project's test apps can be operated or removed. Android uses an already-signed APK; iOS uses Dora's server-side `--resign` exclusively.
 
-Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory.
+Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
 
 ```sh
 res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK
@@ -203,11 +203,20 @@ res device reboot dora-ios --session SESSION --by HOLDER --project PROJECT --tas
 res device release dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK
 ```
 
-Android supports app-scoped logs, screenshots, UI selectors, coordinates, focused text entry and swipes. Runtime permissions are granted during install and supported remaining prompts are handled automatically. iOS supports screenshots, BDC taps, text, swipes and alerts; its app/foreground identity is checked around input. Unsupported or unrecognized provider UI responses stop the action. iOS recording returns `UNSUPPORTED`; Android reboot remains unsupported.
+For several phones, run the pool controller as a tracked background command. It emits each session in a task-local manifest, stays alive to own cleanup, and stops its children if acquisition fails or its owner exits:
+
+```sh
+res device dora-pool --count 3 --platform android --minutes 10
+res device dora-pool --release-all
+```
+
+Use the same project/task for both commands; release uses each session’s recorded holder. `--platform ios` selects iPhones; `--model` and `--os` narrow either pool. Android also accepts `--sdk`. The combined Android+iOS account limit is 10; both preflight and provider quota refusals return `QUOTA` with `current` and `limit`, without retrying acquisition. Per-phone locks and private transports allow independent leases. `--release-all` uses only handles journaled by this task, including verified final receipts for sessions already released. It never releases arbitrary account occupations. If several Android leases match, `record` requires an explicit `--lease`.
+
+Android supports app-scoped logs, screenshots, UI selectors, coordinates, focused text entry and swipes. Runtime permissions are granted during install and supported remaining prompts are handled automatically. iOS supports screenshots, BDC taps, text, swipes and alerts; its app/foreground identity is checked around input. A failed iOS alert read falls back to the foreground check; an alert with unrecognized text or buttons stops the action. iOS recording returns `UNSUPPORTED`; Android reboot remains unsupported.
 
 Dora iOS reboot needs 210 seconds of usable lease time plus cleanup reserve. It uses the pinned BDC transport, checks that the same provider occupation survived the restart, and requires a newer boot time and an unlocked screen before reporting readiness.
 
-The executor still verifies the provider generation and exact phone, uses a private transport, journals installs before dispatch, and reads back app removal and occupation release. A changed generation never grants permission to operate another user's phone. Uncertain cleanup remains quarantined. Personal devices, iPads, iPhone 15 Pro Max and local registered phones are excluded. No account sign-in, purchases, messages in the user's name, local iOS signing material or app-data backups.
+The executor still verifies the provider generation and exact phone, uses a private transport, journals installs before dispatch, and reads back app removal and occupation release. A changed generation never grants permission to operate another user's phone. Uncertain cleanup quarantines only the affected phone. A task worker retries with `res device dora-cleanup dora-android|dora-ios --prior /absolute/task/prior-receipt.json --by HOLDER --project PROJECT --task TASK`; no card or owner intervention is needed. The journal proves the original install inventory, cleanup checks the exact app again, and the marker clears only after removal and release readbacks. A different active occupation stops recovery until the phone is idle. Personal devices, iPads, iPhone 15 Pro Max and local registered phones are excluded. No account sign-in, purchases, messages in the user's name, local iOS signing material or app-data backups.
 
 ## S21
 

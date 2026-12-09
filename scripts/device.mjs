@@ -3009,11 +3009,20 @@ async function main() {
     console.log(leaseUsage);
     console.log(doraProjectUsage);
     console.log(doraRunTestUsage);
+    console.log('res device dora-pool --count 1..10 --platform android|ios [--minutes 1..240] | --release-all');
+    console.log('res device dora-cleanup dora-android|dora-ios --prior /task/prior-receipt.json --by HOLDER --project PROJECT --task TASK');
     return;
   }
   if (verb === 'artifact-digest') {
     if (!id || args.length || id.startsWith('--')) fail('USAGE', 'artifact-digest requires exactly one local artifact path');
     console.log(await artifactDigest(path.resolve(id), (exe, args, options) => capture(...deviceInvocation(exe, args), options)));
+    return;
+  }
+  if (verb === 'dora-pool') {
+    const { doraPool } = await import('./res/dora-pool.mjs');
+    const result = await doraPool([id, ...args].filter(value => value !== undefined), { root, lock, emit, leaseProfiles, profiles });
+    emit(result);
+    if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
   if (verb === 'run-test' && ['dora-android', 'dora-ios'].includes(id)) {
@@ -3027,7 +3036,7 @@ async function main() {
     if (verb === 'dora-lease' && root !== path.join(os.userInfo().homedir, '.claude/orchestrator/_shared')) {
       fail('DEVICE_FORBIDDEN', 'Dora iOS leases require the shared resource registry and board');
     }
-    const result = await doraLeaseCli(verb, args, { profile: leaseProfiles[id], root, lock });
+    const result = await doraLeaseCli(verb, args, { profile: leaseProfiles[id], root, lock, emit });
     emit(result);
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
@@ -3044,7 +3053,7 @@ async function main() {
     if (result.status !== 'PASS') process.exitCode = 1;
     return;
   }
-  if (id === 'dora-android' || /^dora-(?:lease|status|renew|release|reconcile)$/.test(verb)) {
+  if (id === 'dora-android' || /^dora-(?:lease|status|renew|release|reconcile|cleanup)$/.test(verb)) {
     if (id === 'dora-android' && verb === 'reboot') fail('DEVICE_UNSUPPORTED', 'reboot is not supported on Dora Android');
     if (id === 'dora-android' && verb === 'screenrecord') fail('DEVICE_UNSUPPORTED', 'screenrecord is not yet supported through the Dora lease transport; no recording was started');
     if (id !== 'dora-android') fail('DEVICE_FORBIDDEN', 'Dora project lease verbs require dora-android');

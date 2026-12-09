@@ -1,0 +1,63 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { sameProject } from '../lib/project-aliases.mjs';
+import { need } from './dora-common.mjs';
+import { writeNew } from './dora-lease-common.mjs';
+import { snapshot, assertSame, clearJournalMarker, replaceJournal } from './dora-journal.mjs';
+import { bundlePattern } from './dora-ios-app.mjs';
+
+const markerPath = (root, generation) => path.join(root, 'locks', `.device-kit-dora-ios-${generation}-quarantine.json`);
+export function iosQuarantines(root) {
+  return fs.readdirSync(path.join(root, 'locks')).filter(name => /^\.device-kit-dora-ios(?:-[a-f0-9]{32})?-quarantine\.json$/.test(name))
+    .map(name => path.join(root, 'locks', name));
+}
+
+export function requireNoIosQuarantine(root, serial, { skipLegacy = false } = {}) {
+  for (const file of iosQuarantines(root)) {
+    const row = JSON.parse(snapshot(file).text);
+    if (row.journalVersion !== 1) {
+      if (skipLegacy) continue;
+      need(row.scope === 'serial' && row.serial && row.serial !== serial, 'Dora iOS has legacy cleanup evidence requiring reconciliation');
+      continue;
+    }
+    const state = JSON.parse(snapshot(row.receipt + '.installs.json').text);
+    need(state.generation === row.generation && state.project === row.project && state.task === row.task, 'Dora iOS journal does not match its marker');
+    need(state.serial && state.serial !== serial, 'Dora iOS phone has pending cleanup; run dora-cleanup with its prior receipt');
+  }
+}
+
+export function beginIosQuarantine(root, target, receipt, context) {
+  const generation = randomUUID().replaceAll('-', ''), marker = markerPath(root, generation), journal = receipt + '.installs.json';
+  const state = { kind: 'dora-ios', generation, ...context, ...target, receipt, installs: [] };
+  writeNew(journal, JSON.stringify(state, null, 2) + '\n');
+  writeNew(marker, JSON.stringify({ generation, ...context, receipt, journalVersion: 1 }) + '\n');
+  const initial = snapshot(marker);
+  let saved = snapshot(journal);
+  const check = () => { assertSame(marker, initial); assertSame(journal, saved); };
+  const save = () => { saved = replaceJournal(journal, state, check); };
+  return {
+    check, mark: check,
+    recordLease(lease) { Object.assign(state, lease); save(); },
+    recordInstall(app) { need(state.installs.length < 64, 'Dora iOS install inventory limit reached'); state.installs.push({ ...app }); save(); },
+    finish(uncertain) { check(); if (!uncertain) clearJournalMarker(marker, initial); },
+  };
+}
+
+export function openIosQuarantine(root, context, prior) {
+  const matches = iosQuarantines(root).map(file => ({ file, initial: snapshot(file) }))
+    .filter(({ initial }) => JSON.parse(initial.text).receipt === prior);
+  need(matches.length === 1, 'Dora iOS cleanup requires the exact pending receipt');
+  const { file, initial } = matches[0], row = JSON.parse(initial.text);
+  need(row.journalVersion === 1 && sameProject(row.project, context.project, root) && row.task === context.task,
+    'Dora iOS cleanup requires the original task journal');
+  const journal = prior + '.installs.json', saved = snapshot(journal), state = JSON.parse(saved.text);
+  need(state.kind === 'dora-ios' && state.generation === row.generation && state.project === row.project && state.task === row.task
+    && state.receipt === prior && Array.isArray(state.installs) && state.installs.length <= 64
+    && new Set(state.installs.map(app => app.bundle)).size === state.installs.length
+    && state.installs.every(app => bundlePattern.test(app.bundle ?? '') && app.baselineAbsent === true
+      && /^[a-f0-9]{64}$/.test(app.inputSha256 ?? '') && ['name', 'version', 'build'].every(field => typeof app[field] === 'string' && app[field].length > 0)),
+    'Dora iOS install inventory is unverified');
+  const check = () => { assertSame(file, initial); assertSame(journal, saved); };
+  return { state, check, mark: check, finish(uncertain) { check(); if (!uncertain) clearJournalMarker(file, initial); } };
+}
