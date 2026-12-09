@@ -71,7 +71,7 @@ const options = {
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'wda', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -111,7 +111,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'wda'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -585,7 +585,7 @@ function audioEvidence(output, bundle, pids) {
   return matches.join('\n');
 }
 
-function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = []) {
+function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = [], withLogPreparation = action => action()) {
   let executedAt, firstDispatch;
   const ipaAppDigests = new WeakMap();
   const invoke = async (exe, args, config) => {
@@ -2511,14 +2511,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
-      if (device.ios && opts['wda-session'] !== undefined) {
+      if (device.ios && (opts.wda || opts['wda-session'] !== undefined)) {
         const app = scoped && await owned(opts, 'screenshot');
         checkLaunchOnlyClaim(app || {});
-        const png = await wdaShot(await boundWda(opts, app?.bundle), app?.bundle ?? 'com.apple.springboard');
+        const backend = await (opts.wda ? iosWda : boundWda)(opts, app?.bundle);
+        const png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard');
         const evidence = screenCapture(png);
         requireVisibleIOSCapture(evidence, 'bound-wda');
         writeNew(opts.out, png);
-        return { ...evidence, out: path.resolve(opts.out), source: 'bound-wda' };
+        return { ...evidence, out: path.resolve(opts.out), source: opts.wda ? 'wda' : 'bound-wda' };
       }
       if (scoped) {
         const app = await owned(opts, 'screenshot');
@@ -3560,10 +3561,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Both the lease deadline and the native output budget still bound the capture.
       const timeout = seconds(opts.seconds, 7200);
       if (Date.now() + timeout >= lease.deadline) fail('USAGE', 'log duration must fit within the current device lease');
-      const app = await owned(opts, 'logs');
-      const [pid] = await device.pids(opts.bundle, app);
-      if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
-      checkLaunchOnlyClaim(app);
+      const { app, pid } = await withLogPreparation(async () => {
+        const app = await owned(opts, 'logs');
+        const [pid] = await device.pids(opts.bundle, app);
+        if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
+        checkLaunchOnlyClaim(app);
+        return { app, pid };
+      });
       const capture = { timeout, operation: true,
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result, receiptSince;
@@ -3666,9 +3670,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let failed, result, receiptFd;
     try {
       if (['screenshot', 'ui-dump'].includes(action)) {
-        const hasWdaFlag = wdaOptions.some(name => opts[name] !== undefined);
+        const hasWdaFlag = opts.wda || wdaOptions.some(name => opts[name] !== undefined);
         if (hasWdaFlag && !device.ios) fail('USAGE', 'WDA flags apply only to iOS');
-        if (hasWdaFlag && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
+        if (opts.wda && opts['wda-session'] !== undefined) fail('USAGE', 'choose --wda or --wda-session for screenshot, not both');
+        if (hasWdaFlag && !opts.wda && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
       }
       if (!device.ios && ['tap', 'text', 'keyevent'].includes(action)) {
         const unsupported = wdaOptions.find(name => opts[name] !== undefined);
@@ -3932,9 +3937,20 @@ async function operate(verb, id, opts, profile, context, leased) {
     const start = await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 10_000 });
     if (verb !== 'netroute') requireResult(start, 'ADB server startup');
   }
+  const endpoint = 'endpoint-' + id;
   const iosLogs = profile.platform === 'ios' && verb === 'logs' && !plan;
   const run = async (mode, setAction, fds) => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared', fds);
+    const native = transport(profile, checkLease, fds);
+    let preparation;
+    const withLogPreparation = iosLogs ? action => lock(endpoint, checkLease, async (_label, activeFds) => {
+      // Inventory and PID proof use CoreDevice or DVT. Serialize them with
+      // other active work, but pass only the endpoint and relay to syslog.
+      preparation = transport(profile, checkLease, activeFds);
+      try { return await action(); }
+      finally { preparation = undefined; }
+    }, { mode: 'mutation', label: 'logs-preflight' }) : undefined;
+    const actions = controller(id, profile, context, lease, checkLease,
+      (...args) => (preparation ?? native)(...args), mode === 'shared', fds, withLogPreparation);
     if (leased) return actions[verb](opts);
     if (!plan) {
       const result = await actions[verb](opts);
@@ -3962,16 +3978,19 @@ async function operate(verb, id, opts, profile, context, leased) {
     }
     emit({ completed });
   };
-  const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, (setAction, endpointFds) => {
-    // Syslog relay and the already-running USB WDA server use separate services.
-    // Keep a single iOS relay client and exclude cold DVT, mutations and hand-back.
+  const execute = (mode, immediate = false) => lock(endpoint, checkLease, (setAction, endpointFds) => {
+    // Syslog has its own USB service and permits just one live relay client.
     return iosLogs ? lock('ios-syslog-' + id, checkLease, (_label, fds) => run(mode, setAction, [...endpointFds, ...fds]), { label: 'logs' })
       : run(mode, setAction, endpointFds);
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
   if (iosLogs) mode = 'passive';
-  else if (profile.platform === 'ios' && !plan && (verb === 'wda-status' && opts['reuse-only']
-    || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined)) mode = 'shared';
+  else if (profile.platform === 'ios' && !plan) {
+    if (verb === 'wda-status' && opts['reuse-only']
+      || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined && !opts.wda) mode = 'shared';
+    else if (['launch', 'screenshot', 'tap', 'ui-dump', 'snapshot', 'wda-status'].includes(verb)
+      || verb === 'terminate' && !opts['replace-approved-by'] && !opts['reclaim-for']) mode = 'mutation';
+  }
   else if (profile.platform === 'android' && !plan) {
     if (['logs', 'screenrecord', 'record', 'perf'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';

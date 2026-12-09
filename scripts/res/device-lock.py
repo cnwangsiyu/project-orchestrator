@@ -95,9 +95,9 @@ else:
             sys.exit(0)
 
 # The endpoint flock enforces generation isolation. The active flock
-# excludes mutations from each other and from shared diagnostic reads.
-# Passive logcat holds only the endpoint flock; strict exclusivity still
-# conflicts with every holder, including passive logs.
+# excludes active operations from each other and from shared diagnostic reads.
+# Passive capture holds only the endpoint flock here; strict exclusivity
+# still conflicts with every holder, including passive logs.
 if mode in ('shared', 'mutation'):
     try:
         fcntl.flock(4, (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX) | fcntl.LOCK_NB)

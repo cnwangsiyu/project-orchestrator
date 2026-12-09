@@ -621,13 +621,14 @@ def run_alert(target, session, request, width, height):
 
 def observe_bound(target, session, request, width, height):
     op, bundle = request['op'], request['bundle']
-    issue = 'WDA_UNAVAILABLE'
+    issue, stage = 'WDA_UNAVAILABLE', 'usb-forward'
     try:
         # Only read from an existing USB-bound session. No XCTest setup, session
         # creation or settings write is permitted on this path.
         with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
+            stage = 'runner-status'
             status = client.verify_runner(request['runnerBundle'])
-            issue = 'WDA_SESSION_UNAVAILABLE'
+            issue, stage = 'WDA_SESSION_UNAVAILABLE', 'session-readback'
             if op == 'status' and not session:
                 session = status.get('sessionId')
                 if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
@@ -651,6 +652,7 @@ def observe_bound(target, session, request, width, height):
                 return front['pid']
 
             issue = 'UI_DUMP_UNAVAILABLE' if op == 'tree' else 'UNVERIFIED_CAPTURE'
+            stage = 'bound-' + op
             pid = focus(request.get('pid'))
             if op == 'tree':
                 result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
@@ -674,7 +676,8 @@ def observe_bound(target, session, request, width, height):
     except wda_errors + (ET.ParseError, RecursionError) as error:
         if op == 'status':
             return dict(readback_failure(error, 'runner-status' if issue == 'WDA_UNAVAILABLE' else 'bound-readback'), status=issue)
-        return dict(status=issue, reason='bound WDA observation unavailable')
+        failure = readback_failure(error, stage)
+        return dict(status=issue, reason='bound WDA observation unavailable', stage=stage, reasonCode=failure['reasonCode'])
 
 
 def readback_failure(error, stage):

@@ -110,13 +110,34 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     const id = 'iphone11', bad = path.join(dir, 'must-not-exist.png');
     const receipt = pass('wda-status', id);
     assert.deepEqual(receipt.reusableSession, { session: 'FWDA', bundle: runner });
-    update({ wdaCreated: false, wdaRunnerPid: 0, wdaRequireUserspace: true });
+    update({ wdaCreated: false, wdaRunnerPid: 0, wdaRequireUserspace: true, iosPID: 199 });
+    const coldLog = path.join(dir, 'cold-launch.log');
+    const cold = configure('cold-launch');
+    const stream = start('logs', id, ...app, '--seconds', '90', '--out', coldLog);
+    await waitStarted(cold.marker, stream.done);
     const beforeCold = calls().length;
-    blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only');
+    const unavailable = blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only');
+    assert.equal(JSON.parse(unavailable.stdout).details.stage, 'runner-status');
     assert.ok(!calls().slice(beforeCold).some(({ args }) => args.includes('xcuitest')));
+
+    pass('terminate', id, ...app);
+    assert.equal(read().iosPID, 0);
+    assert.deepEqual(pass('launch', id, ...app, '--no-auto-alerts').pids, [200]);
+    assert.equal(pass('screenshot', id, ...app, '--wda', '--out', path.join(dir, 'cold-wda.png')).source, 'wda');
+    assert.equal(read().wdaRunnerPid, 0, 'the capture read back cleanup of its own runner');
+    assert.equal(pass('tap', id, ...app, '--x', '20', '--y', '40', '--no-auto-alerts').tapped, true);
+    assert.equal(read().wdaRunnerPid, 0, 'tap read back cleanup of its own runner');
     const coldDump = timed(() => pass('ui-dump', id, ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'cold-ui.json')));
     assert.equal(coldDump.source, 'wda');
     assert.equal(read().wdaRunnerPid, 0);
+    assert.ok(live.has(stream.child));
+    assert.ok(!fs.existsSync(coldLog), 'terminate, launch, observation and input completed before syslog ended');
+    fs.writeFileSync(cold.release, '');
+    const captured = await stream.done;
+    assert.equal(captured.status, 0, captured.stderr);
+    assert.equal(JSON.parse(captured.stdout).pid, 199, 'relay receipt records the pre-restart PID');
+    assert.match(fs.readFileSync(coldLog, 'utf8'), /fixture app syslog/);
+    assert.equal(calls().filter(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'syslog').at(-1).args[3], 'Fixture');
     console.log(`observation iphone11 fixture cold-ui-dump=${coldDump.ms}ms (managed XCTest startup)`);
     update({ wdaRunnerPid: 201 });
     const refuse = (kind, state) => {
@@ -153,6 +174,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     blocked('USAGE', 'logs', id, ...app, '--seconds', '90', '--out', log);
     setupAndroid();
     blocked('USAGE', 'screenshot', 's21', ...wda, '--out', bad);
+    blocked('USAGE', 'screenshot', 's21', '--wda', '--out', bad);
     update({ awake: false, uiXml: `<hierarchy><node package="${bundle}" bounds="[0,0][400,700]"/></hierarchy>` });
     const dark = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-dark.png')));
     const awake = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-awake.png')));
