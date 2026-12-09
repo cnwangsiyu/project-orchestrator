@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { isMain } from './lib/is-main.mjs';
+import { isMain, publicKitPath } from './lib/is-main.mjs';
 // SessionStart does local work only; a detached copy performs the network fetch.
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -64,11 +64,11 @@ function git(checkout, args, end, mutation = false) {
 }
 async function discover(shared, end) {
   const own = path.resolve(path.dirname(script), '..');
-  const candidates = [own];
+  const candidates = [publicKitPath(own)];
   // Derive the paired install from the script's ancestry, never the user's HOME.
-  const skills = path.dirname(own), container = path.dirname(skills);
+  const skills = path.dirname(publicKitPath(own)), container = path.dirname(skills);
   if (path.basename(skills) === 'skills' && ['.agents', '.claude'].includes(path.basename(container))) {
-    candidates.push(path.join(path.dirname(container), path.basename(container) === '.agents' ? '.claude' : '.agents', 'skills', path.basename(own)));
+    candidates.push(path.join(path.dirname(container), path.basename(container) === '.agents' ? '.claude' : '.agents', 'skills', path.basename(publicKitPath(own))));
   }
   const config = await json(path.join(shared, 'autoupdate.json'));
   for (const item of Array.isArray(config) ? config : Array.isArray(config.checkouts) ? config.checkouts : []) {
@@ -81,6 +81,7 @@ async function discover(shared, end) {
       const root = await fs.realpath(await git(candidate, ['rev-parse', '--show-toplevel'], end));
       const parent = await git(root, ['rev-parse', '--show-superproject-working-tree'], end);
       if (parent) roots.add(await fs.realpath(parent));
+      if (publicKitPath(root) !== root) roots.add(path.dirname(publicKitPath(root)));
       roots.add(root);
     } catch { /* Missing installs/non-repositories do not break session start. */ }
   }
@@ -201,6 +202,12 @@ async function updatePass({ budgetMs = 5000, status = false } = {}) {
       let state = await json(f.state);
       if (await fs.lstat(landingHoldFile(shared, checkout)).then(() => true, error => error.code === 'ENOENT' ? false : Promise.reject(error))) {
         results.push({ checkout, result: 'skipped: landing smoke pending or failed; use scripts/land.mjs' });
+        continue;
+      }
+      // land owns BOTH the immutable kit and the parent publishing its pin.
+      if (publicKitPath(checkout) !== checkout || await fs.lstat(path.join(checkout, 'project-orchestrator/.git')).then(s => s.isSymbolicLink(), () => false)) {
+        await record(shared, checkout, state, 'skipped: versioned landing owns checkout');
+        results.push({ checkout, result: 'skipped: versioned landing owns checkout' });
         continue;
       }
       const info = await target(checkout, end);

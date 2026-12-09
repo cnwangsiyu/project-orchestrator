@@ -60,6 +60,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // ws://127.0.0.1:47321 on ~/.codex, other accounts come from ~/.claude/orchestrator/_shared/codex-accounts.json via
 // --account; CODEX_HOME / CODEX_HUB override both.
 import fs from 'node:fs';
+import { publicKitPath } from './lib/is-main.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
@@ -146,7 +147,7 @@ if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
 }
 if (argv[0] === 'hub-reload' || argv[0] === '--account' && argv[2] === 'hub-reload') {
   try { process.exit(await runHubReload(argv.filter((_, i) => i !== (argv[0] === 'hub-reload' ? 0 : 2)),
-    { script: path.resolve(process.argv[1]), profiles: readAccounts })); }
+    { script: fileURLToPath(import.meta.url), entry: publicKitPath(fileURLToPath(import.meta.url)), profiles: readAccounts })); }
   catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 const commandArgs = [...argv];

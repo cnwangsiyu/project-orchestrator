@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { migrate, currentRelease, installation, undo } from '../lib/kit-releases.mjs';
 import { land } from '../land.mjs';
 import { devboxSuitePlan } from '../lib/suite-placement.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
@@ -34,6 +35,7 @@ function fixture(name, behavior = '', location = 'task.txt') {
     return g(cwd, 'rev-parse', 'HEAD');
   };
   write(live, 'task.txt', initial);
+  write(live, 'scripts/lib/kit-releases.mjs', '// fixture deployment protocol\n');
   write(live, 'scripts/res/test/.keep', '');
   write(live, 'scripts/test/pipeline-invariants.mjs', '');
   write(live, 'scripts/res/res', '#!/bin/sh\nprintf "ok %s\\n" "$1"\n', 0o755);
@@ -71,7 +73,9 @@ fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names
     const lines = [], original = console.log;
     console.log = (...args) => lines.push(args.join(' '));
     try {
-      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {}, runnersIdle: () => true, ...overrides });
+      const installed = overrides.live || live;
+      if (!opts['dry-run'] && !opts['no-switch'] && !fs.lstatSync(path.join(installed, '.git')).isSymbolicLink()) migrate(installed);
+      const published = await land({ task, commit: sha.slice(0, 8), suites: 'pipeline-invariants.mjs', ...opts }, { live, shared, refresh: () => {}, ...overrides });
       return { published, lines: lines.join('\n') };
     } catch (error) { return { error, lines: lines.join('\n') }; }
     finally { console.log = original; delete process.env.LAND_FIXTURE_ROOT; }
@@ -109,11 +113,25 @@ try {
   g(parent, 'push', 'origin', 'main');
   const installed = path.join(parent, 'project-orchestrator');
   g(installed, 'checkout', '--detach', managed.previous);
+  const originalGitfile = log(installed, '.git'), originalCore = g(installed, 'config', 'core.worktree');
+  const sibling = path.join(managed.dir, 'existing-task');
+  g(installed, 'worktree', 'add', '--detach', sibling, managed.previous);
   const managedDone = await managed.invoke({}, { live: installed });
   assert.equal(managedDone.error, undefined, managedDone.lines);
   assert.match(managedDone.lines, /SKILLS_PIN OK/);
   assert.equal(g(parent, 'rev-parse', 'HEAD'), g(parentRemote, 'rev-parse', 'refs/heads/main'));
   assert.equal(g(parent, 'rev-parse', 'HEAD:project-orchestrator'), managed.sha);
+
+  assert.equal(g(parent, 'status', '--porcelain'), '');
+  assert.equal(g(sibling, 'rev-parse', '--show-toplevel'), sibling);
+  assert.equal(g(sibling, 'rev-parse', 'HEAD'), managed.previous);
+  const managedInstall = installation(installed);
+  assert.equal(currentRelease(managedInstall), managed.sha);
+  undo(managedInstall, managed.sha);
+  assert.equal(log(installed, '.git'), originalGitfile);
+  assert.equal(g(installed, 'config', 'core.worktree'), originalCore);
+  assert.equal(g(installed, 'rev-parse', '--show-toplevel'), installed);
+  assert.equal(g(installed, 'rev-parse', 'HEAD'), managed.previous);
 
   const conflict = fixture('R-conflict');
   const conflicting = conflict.move('conflict');
@@ -144,7 +162,7 @@ try {
   const broken = fixture('R-smoke', '', 'scripts/crash.mjs');
   const failure = await broken.invoke();
   assert.match(failure.lines, /SMOKE FAIL smoke failed: scripts\/crash.mjs --help/);
-  assert.match(failure.lines, /ROLLBACK OK live restored/);
+  assert.match(failure.lines, /ROLLBACK OK live unchanged.*candidate never exposed/);
   assert.match(failure.lines, /ORIGIN_MAIN PUBLISHED/);
   assert.equal(broken.remoteHead(), broken.sha);
   assert.equal(g(broken.live, 'rev-parse', 'HEAD'), broken.previous);
@@ -156,4 +174,8 @@ try {
   assert.equal(manual.status, 0);
   assert.match(manual.stderr, /WARN: use scripts\/land\.mjs/);
   console.log('PASS land: dry-run, short SHA, conflict, suite/receipt failure, both kinds of main movement and live rollback');
-} finally { fs.rmSync(root, { recursive: true, force: true }); }
+} finally {
+  // Generated release directories are intentionally read-only.
+  const writable = dir => { fs.chmodSync(dir, 0o700); for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) writable(path.join(dir, e.name)); };
+  writable(root); fs.rmSync(root, { recursive: true, force: true });
+}

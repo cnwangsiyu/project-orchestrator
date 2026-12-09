@@ -10,6 +10,10 @@ import sys
 sys.dont_write_bytecode = True
 import time
 
+ENTRY = Path(__file__).resolve()
+if __name__ == "__main__" and Path(__file__) != ENTRY and "trees" in ENTRY.parts and ENTRY.parents[4].name.endswith("-releases"):
+    os.execv(sys.executable, [sys.executable, "-B", str(ENTRY), *sys.argv[1:]])
+
 from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason, stored_lease, MONITOR_INTERVAL
 from mini2_link import observation
 
@@ -23,7 +27,7 @@ def deliver(root):
             row = state["outbox"][0]
             try:
                 node = Path.home()/".nvm/versions/node/v22.17.0/bin/node"
-                result = subprocess.run([str(node), str(Path(__file__).resolve().parents[1]/"mini2-alert.mjs"),
+                result = subprocess.run([str(node), str(ENTRY.parents[1]/"mini2-alert.mjs"),
                     cfg["owner"], row["id"], row["tag"], row["reason"], str(row["at"])],
                     env={**os.environ, "RULES_SHARED":str(root)}, capture_output=True, timeout=15, check=True)
                 if not json.loads(result.stdout).get("delivered"): raise ValueError("not delivered")
@@ -53,7 +57,7 @@ def recovery_attempt(command, root, timeout=155):
 
 def reconcile_retained(root, *, session_sweep=False):
     node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
-    runner=Path(__file__).resolve().parents[1]/"mini2-run.mjs"
+    runner=ENTRY.parents[1]/"mini2-run.mjs"
     counts=dict(released=0, retained=0)
     failures=[]
     candidates = pending_reconciles(root,due_only=not session_sweep)
@@ -90,7 +94,7 @@ def once(root, *, link_only=False):
     facts=read(root/"mini2-facts.json",{})
     if result.get("link") == "UP" and not result.get("maintenance") and not 0 <= time.time()-facts.get("at",0) < 3600:
         node=Path.home()/".nvm/versions/node/v22.17.0/bin/node"
-        runner=Path(__file__).resolve().parents[1]/"mini2-run.mjs"
+        runner=ENTRY.parents[1]/"mini2-run.mjs"
         refresh='const m=await import(process.argv[1]); await m.refresh({observeLink:false});'
         checked=subprocess.run([str(node),"--input-type=module","-e",refresh,runner.as_uri()],
                                env={**os.environ,"RES_DIR":str(root)},capture_output=True,timeout=60)

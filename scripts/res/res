@@ -22,6 +22,12 @@ RES_PYTHON=python3
 export RES_SELF_COMMAND="${BASH_SOURCE[0]:-${RES_SOURCE:-}}"
 if [ -n "$RES_SELF_COMMAND" ]; then
   RES_SELF_COMMAND=$(realpath "$RES_SELF_COMMAND")
+  case "$RES_SELF_COMMAND" in */.*-releases/trees/*/scripts/res/res)
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$RES_SELF_COMMAND" ]; then
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then exec /bin/bash "$RES_SELF_COMMAND" "$@"; fi
+      source "$RES_SELF_COMMAND" "$@"; return $?
+    fi ;;
+  esac
 fi
 
 # A bounded worker's query scratch is also its working directory on macOS:

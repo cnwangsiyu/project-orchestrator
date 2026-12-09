@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { publicKitPath } from './is-main.mjs';
 import { SKILL_ROOT } from './global-rules.mjs';
 import { processAlive } from './process-identity.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
@@ -21,7 +22,8 @@ export function readLiveHubCode(root = SKILL_ROOT) {
   const git = (...args) => execFileSync('git', ['-C', root, ...args],
     { env, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   try {
-    if (fs.realpathSync(root) !== fs.realpathSync(git('rev-parse', '--show-toplevel'))) return null;
+    const physical = fs.realpathSync(git('rev-parse', '--show-toplevel')), requested = fs.realpathSync(root);
+    if (requested !== physical && requested !== publicKitPath(physical)) return null;
     const revision = git('rev-parse', '--verify', 'HEAD');
     if (!oid(revision)) return null;
     let changedAt = null;
@@ -49,7 +51,7 @@ export function recordHubSwitch(home, root) {
   replaceRegularFile(path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)), JSON.stringify({ checkout, revision: live.revision, t: Date.now() }));
 }
 
-export function readHubLiveCode(home, root = SKILL_ROOT) {
+export function readHubLiveCode(home, root = publicKitPath(SKILL_ROOT)) {
   const live = readLiveHubCode(root), switched = readSwitch(home);
   try {
     if (live && switched?.revision === live.revision && Number.isSafeInteger(switched.t)

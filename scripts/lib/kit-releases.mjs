@@ -1,0 +1,225 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { git, gitRun } from './landing-git.mjs';
+import { replaceRegularFile } from './shared-file.mjs';
+
+const format = 'project-orchestrator-releases-v1';
+const oid = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const stat = p => fs.lstatSync(p, { throwIfNoEntry: false });
+const json = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const write = (p, data) => replaceRegularFile(p, JSON.stringify(data) + '\n');
+const identity = p => { const s = fs.lstatSync(p, { bigint: true }); return `${s.dev}:${s.ino}`; };
+const insist = (ok, message) => { if (!ok) throw Error(message); };
+const rootOf = live => path.join(path.dirname(live), `.${path.basename(live)}-releases`);
+const top = repo => git(repo, 'rev-parse', '--show-toplevel');
+const head = repo => git(repo, 'rev-parse', 'HEAD');
+const recordFile = (i, sha) => path.join(i.store, 'records', `${sha}.json`);
+const tree = (i, sha) => { insist(oid.test(sha), 'expected a full commit ID'); return path.join(i.store, 'trees', sha); };
+function clean(repo, sha, ignored = false) {
+  insist(head(repo) === sha && gitRun(repo, ['symbolic-ref', '-q', 'HEAD']).status === 1 &&
+    !git(repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...(ignored ? ['--ignored'] : [])),
+  `expected a clean detached checkout of ${sha}: ${repo}`);
+}
+
+// A parent gitlink must remain a DIRECTORY. Exchanging two real directories of
+// symlinks is one namespace operation; Git never sees a symlink at the gitlink.
+// No two-rename fallback (which would leave hooks and _shared/res briefly absent).
+function exchange(a, b) {
+  const code = `import ctypes, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+a, b = map(os.fsencode, sys.argv[1:])
+if sys.platform == 'darwin': rc = lib.renamex_np(a, b, 2)  # RENAME_SWAP
+elif sys.platform.startswith('linux'): rc = lib.renameat2(-100, a, -100, b, 2)  # RENAME_EXCHANGE
+else: sys.exit(2)
+if rc: raise OSError(ctypes.get_errno(), 'atomic directory exchange')`;
+  const r = spawnSync('python3', ['-B', '-c', code, a, b], { encoding: 'utf8' });
+  insist(r.status === 0, 'atomic directory exchange unavailable or failed (no non-atomic fallback)');
+}
+
+export function installation(live) {
+  live = fs.realpathSync(live);
+  const store = rootOf(live), file = path.join(store, 'installation.json');
+  insist(stat(store)?.isDirectory() && stat(store).uid === process.getuid() && stat(file)?.isFile(), 'unmanaged kit; run kit-release.mjs migrate during one owner maintenance window');
+  const i = json(file);
+  insist(i.format === format && i.live === live && i.store === store && i.storeId === identity(store) && oid.test(i.original), 'release installation identity mismatch');
+  for (const name of ['anchor', 'trees', 'records', 'views']) insist(stat(path.join(store, name))?.isDirectory(), `unexpected release store entry: ${name}`);
+  return i;
+}
+function verified(i, sha) {
+  const dir = tree(i, sha), record = recordFile(i, sha);
+  insist(stat(dir)?.isDirectory() && stat(record)?.isFile() && json(record).id === identity(dir), 'release is not a recorded generated worktree');
+  const anchor = path.join(i.store, 'anchor/.git');
+  insist(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir') === anchor && top(dir) === dir, 'release Git metadata mismatch');
+  clean(dir, sha, true);
+  return dir;
+}
+function checkView(view, dir) {
+  const actual = fs.readdirSync(view).sort(), names = fs.readdirSync(dir).sort();
+  insist(stat(view)?.isDirectory() && actual.length === names.length && names.every((name, n) => actual[n] === name &&
+    stat(path.join(view, name)).isSymbolicLink() && fs.readlinkSync(path.join(view, name)) === path.join(dir, name)), 'unexpected entries in release view; nothing removed');
+}
+export function currentRelease(i) {
+  const link = path.join(i.live, '.git');
+  insist(stat(link)?.isSymbolicLink(), 'not a managed live view; migration required');
+  const dir = path.dirname(fs.readlinkSync(link)), sha = path.basename(dir);
+  insist(dir === tree(i, sha), 'unrecognized live view');
+  checkView(i.live, verified(i, sha));
+  return sha;
+}
+function permissions(dir, readOnly) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, entry.name);
+    if (entry.isDirectory()) permissions(p, readOnly);
+    else if (entry.isFile()) {
+      insist(stat(p).nlink === 1, 'unexpected hard-linked release file');
+      fs.chmodSync(p, (stat(p).mode & 0o111 ? 0o555 : 0o444) | (readOnly ? 0 : 0o200));
+    } else insist(entry.isSymbolicLink(), 'unexpected release file type');
+  }
+  fs.chmodSync(dir, readOnly ? 0o555 : 0o755);
+}
+export function prepareRelease(i, source, sha) {
+  const dir = tree(i, sha), anchor = path.join(i.store, 'anchor');
+  if (stat(dir)) return verified(i, sha);
+  insist(!stat(recordFile(i, sha)), 'release record exists without a worktree');
+  git(anchor, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', source, sha);
+  git(anchor, '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', dir, sha);
+  git(dir, 'config', '--worktree', 'core.worktree', dir);
+  clean(dir, sha, true);
+  permissions(dir, true);
+  write(recordFile(i, sha), { id: identity(dir), lastUse: Date.now() });
+  return verified(i, sha);
+}
+function makeView(where, dir) {
+  fs.mkdirSync(where, { mode: 0o755 });
+  for (const name of fs.readdirSync(dir)) fs.symlinkSync(path.join(dir, name), path.join(where, name));
+  checkView(where, dir);
+}
+function removeView(view, target) {
+  checkView(view, target);
+  for (const name of fs.readdirSync(view)) fs.unlinkSync(path.join(view, name));
+  fs.rmdirSync(view);
+}
+function touch(i, sha, extra = {}) {
+  const file = recordFile(i, sha);
+  write(file, { ...json(file), lastUse: Date.now(), ...extra });
+}
+export function activateRelease(i, previous, next) {
+  insist(currentRelease(i) === previous, 'live changed before release activation');
+  const dir = verified(i, next);
+  if (previous === next) return;
+  const stage = fs.mkdtempSync(path.join(i.store, 'views/switch-')), view = path.join(stage, 'view');
+  makeView(view, dir);
+  touch(i, previous, { active: true }); touch(i, next, { prior: previous });
+  exchange(i.live, view);
+  try { insist(currentRelease(i) === next && top(i.live) === dir, 'release readback failed'); }
+  catch (error) { exchange(i.live, view); insist(currentRelease(i) === previous, 'rollback readback failed'); throw error; }
+  touch(i, next, { active: true });
+  removeView(view, tree(i, previous)); fs.rmdirSync(stage);
+}
+
+export function migrationPlan(live) {
+  live = fs.realpathSync(live);
+  insist(top(live) === live, 'migration needs the actual legacy checkout root');
+  const original = head(live); clean(live, original, true);
+  insist(stat(path.join(live, 'scripts/lib/kit-releases.mjs'))?.isFile(), 'bootstrap the release-aware kit first; old runners can reopen the public path');
+  const parent = git(live, 'rev-parse', '--show-superproject-working-tree');
+  if (parent) insist(git(parent, 'rev-parse', `HEAD:${path.relative(parent, live)}`) === original, 'parent pin does not match legacy checkout');
+  const store = rootOf(live);
+  insist(!stat(store), `release store already exists; inspect rather than overwriting: ${store}`);
+  const dot = path.join(live, '.git'), common = git(live, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  let submodule = null;
+  if (stat(dot).isFile()) {
+    const core = git(live, 'config', '--local', '--get', 'core.worktree');
+    insist(parent && common === git(live, 'rev-parse', '--absolute-git-dir') && path.resolve(common, core) === live, 'unsupported legacy gitfile; expected a primary absorbed submodule');
+    submodule = { common, core, gitfile: fs.readFileSync(dot, 'utf8') };
+    insist(/^gitdir: [^\r\n]+\n?$/.test(submodule.gitfile), 'unexpected legacy gitfile');
+  } else insist(stat(dot).isDirectory() && !parent, 'unsupported legacy checkout');
+  return { format, live, store, original, originalId: identity(live), parent, submodule };
+}
+export function migrate(live) {
+  const i = migrationPlan(live), { store, original } = i;
+  fs.mkdirSync(store, { mode: 0o700 });
+  fs.writeFileSync(path.join(store, '.gitignore'), '*\n', { flag: 'wx' });
+  i.storeId = identity(store);
+  for (const n of ['trees', 'records', 'views']) fs.mkdirSync(path.join(store, n));
+  const anchor = path.join(store, 'anchor');
+  git(store, 'clone', '--quiet', '--no-local', '--no-checkout', '--no-tags', live, anchor);
+  git(anchor, 'remote', 'set-url', 'origin', git(live, 'remote', 'get-url', 'origin'));
+  git(anchor, 'remote', 'set-url', '--push', 'origin', git(live, 'remote', 'get-url', '--push', 'origin'));
+  for (const setting of ['user.name', 'user.email']) {
+    const r = gitRun(live, ['config', '--get', setting]);
+    if (r.status === 0) git(anchor, 'config', '--local', setting, r.stdout.trim());
+  }
+  git(anchor, 'config', 'extensions.worktreeConfig', 'true');
+  const dir = prepareRelease(i, live, original), backup = path.join(store, 'original');
+  makeView(backup, dir);
+  write(path.join(store, 'installation.json'), i);
+  clean(live, original);
+  exchange(live, backup);
+  try {
+    if (i.submodule) {
+      // Keep existing task worktrees attached to their original common repo. Only
+      // its primary checkout moved; its relative gitfile/config are saved for undo.
+      fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
+      git(backup, 'config', '--local', 'core.worktree', backup);
+      insist(top(backup) === backup && head(backup) === original, 'legacy backup Git readback failed');
+    }
+    insist(currentRelease(i) === original && top(live) === dir, 'migration readback failed');
+  } catch (error) { restoreLegacyPointers(i, backup); exchange(live, backup); throw error; }
+  touch(i, original, { active: true });
+  return i;
+}
+export function rollbackTarget(i, current, to) {
+  insist(to === json(recordFile(i, current)).prior, 'rollback requires the immediate previous release');
+  verified(i, to);
+  insist(json(recordFile(i, to)).active, 'not a previously active release');
+  return to;
+}
+function restoreLegacyPointers(i, backup) {
+  if (!i.submodule) return;
+  git(i.store, `--git-dir=${i.submodule.common}`, 'config', '--local', 'core.worktree', i.submodule.core);
+  fs.writeFileSync(path.join(backup, '.git'), i.submodule.gitfile);
+}
+export function undo(i, expected) {
+  insist(currentRelease(i) === expected, 'current SHA changed; undo refused');
+  const backup = path.join(i.store, 'original');
+  insist(identity(backup) === i.originalId && top(backup) === backup, 'legacy backup identity mismatch');
+  clean(backup, i.original);
+  restoreLegacyPointers(i, backup);
+  try { exchange(i.live, backup); } catch (error) {
+    if (i.submodule) {
+      fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
+      git(backup, 'config', '--local', 'core.worktree', backup);
+    }
+    throw error;
+  }
+  insist(identity(i.live) === i.originalId && top(i.live) === i.live && head(i.live) === i.original, 'undo readback failed');
+}
+
+// Offline collector only. A JS process need not keep its source file open:
+// age alone, PID files alone, and lsof alone are each insufficient evidence.
+export function collect(i, hours = 48, dryRun = true) {
+  insist(Number.isSafeInteger(hours) && hours >= 1, 'retention must be a positive integer number of hours');
+  const live = currentRelease(i), now = Date.now(), boot = now - os.uptime() * 1000;
+  const previous = json(recordFile(i, live)).prior, results = [];
+  for (const name of fs.readdirSync(path.join(i.store, 'records'))) {
+    const sha = name.replace(/\.json$/, '');
+    if (!oid.test(sha) || name !== sha + '.json' || sha === live || sha === previous || sha === i.original) continue;
+    const record = json(recordFile(i, sha));
+    if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || record.lastUse >= boot) continue;
+    const dir = verified(i, sha);
+    const open = spawnSync('lsof', ['-nP', '-Fp', '+D', dir], { encoding: 'utf8', timeout: 30000 });
+    const users = spawnSync('pgrep', ['-f', dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')], { encoding: 'utf8', timeout: 10000 });
+    if ([open, users].some(r => r.error || r.status !== 1 || r.stderr || r.stdout)) { results.push(`retain (busy or unknown) ${sha}`); continue; }
+    if (!dryRun) {
+      permissions(dir, false);
+      try { git(path.join(i.store, 'anchor'), 'worktree', 'remove', dir); }
+      catch (error) { if (stat(dir)) permissions(dir, true); throw error; }
+      fs.unlinkSync(recordFile(i, sha));
+    }
+    results.push(`${dryRun ? 'would collect' : 'collected'} ${sha}`);
+  }
+  return results;
+}

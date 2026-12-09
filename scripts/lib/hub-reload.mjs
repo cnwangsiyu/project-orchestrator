@@ -82,8 +82,8 @@ function launchdAdapter(account, script) {
   };
 }
 
-export async function reloadHub({ home, account, hub, script, maxWaitMs, optional = false, log,
-  platform = launchdAdapter(account, script), live = () => readLiveHubCode(path.dirname(path.dirname(script))),
+export async function reloadHub({ home, account, hub, script, entry = script, maxWaitMs, optional = false, log,
+  platform = launchdAdapter(account, script), live = () => readLiveHubCode(path.dirname(path.dirname(entry))),
   read = () => readHubRuntime(home, account), activity = hubActivity, pause = sleep, now = () => performance.now(), alive = processAlive }) {
   const deadline = now() + maxWaitMs;
   const left = () => Math.max(0, Math.ceil(deadline - now()));
@@ -96,7 +96,7 @@ export async function reloadHub({ home, account, hub, script, maxWaitMs, optiona
     const row = read();
     if (!service.pid || !row || row.pid !== service.pid || !row.revision)
       throw Error('loaded revision/admission support is unknown; owner must bootstrap at an idle maintenance window');
-    if (row.entry !== script || row.hub !== hub) throw Error('hub was launched from a different checkout or endpoint; run from the installed live entry');
+    if (row.entry !== entry || row.hub !== hub) throw Error('hub was launched from a different checkout or endpoint; run from the installed live entry');
     if (!row.childPid || !alive(row.childPid)) throw Error('supervisor does not own a live app-server; refusing restart');
     return row;
   };
@@ -140,7 +140,7 @@ export async function reloadHub({ home, account, hub, script, maxWaitMs, optiona
             const row = read();
             if (row && row.pid !== old.pid) replacement = row;
             if (replacement?.childPid && replacement.childPid !== old.childPid && replacement.revision === desired.revision
-              && replacement.hub === hub && replacement.entry === script && alive(replacement.childPid)
+              && replacement.hub === hub && replacement.entry === entry && alive(replacement.childPid)
               && await platform.healthy(Math.max(1, Math.min(6000, Math.ceil(end - now()))))) {
               const service = await platform.service(Math.max(1, Math.min(3000, Math.ceil(end - now())))).catch(() => null);
               if (service?.pid === replacement.pid && sameHub(replacement, read())) {
@@ -160,7 +160,7 @@ export async function reloadHub({ home, account, hub, script, maxWaitMs, optiona
   throw Error(`drain deadline exceeded${pending ? ` (${pending})` : ''}; hub not restarted`);
 }
 
-export async function runHubReload(args, { script, profiles = () => ({}), home = os.homedir() }) {
+export async function runHubReload(args, { script, entry = script, profiles = () => ({}), home = os.homedir() }) {
   let account, all = false, background = false, maxWait = '4h';
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -175,7 +175,7 @@ export async function runHubReload(args, { script, profiles = () => ({}), home =
   if (all === Boolean(account) || !maxWaitMs || maxWaitMs > 4 * 3600_000) throw Error(usage);
   if (process.platform !== 'darwin') throw Error('hub-reload requires macOS launchd');
   if (background) {
-    recordHubSwitch(home, path.dirname(path.dirname(script)));
+    recordHubSwitch(home, path.dirname(path.dirname(entry)));
     const worker = spawn(process.execPath, [script, 'hub-reload', ...args.filter(arg => arg !== '--background')],
       { cwd: home, detached: true, stdio: 'ignore' });
     await once(worker, 'spawn'); worker.unref();
@@ -193,7 +193,7 @@ export async function runHubReload(args, { script, profiles = () => ({}), home =
     try {
       const hub = registered[name]?.hub ?? (name === 'main' ? 'ws://127.0.0.1:47321' : null);
       if (!hub) throw Error('account not registered');
-      await reloadHub({ home, account: name, hub, script, maxWaitMs, optional: all, log });
+      await reloadHub({ home, account: name, hub, script, entry, maxWaitMs, optional: all, log });
       return true;
     } catch (error) { log(error.message, true); return false; }
   }));

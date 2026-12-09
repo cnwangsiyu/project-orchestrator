@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { git, gitRun } from './lib/landing-git.mjs';
+import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isMain } from './lib/is-main.mjs';
 import { acquireLock, replaceRegularFile, withLock } from './lib/shared-file.mjs';
@@ -18,25 +19,12 @@ const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
 Runs the kit landing flow against origin/main; the default gate is --changed.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
-const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
-for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'KIT_LAND', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete gitEnv[name];
 const mainRef = 'refs/remotes/origin/main';
 const fetchMain = ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/main:${mainRef}`];
 const result = (step, state, detail = '') => console.log(`${step} ${state}${detail ? ` ${detail}` : ''}`);
 const credentialLine = /storePassword|keyPassword|password|passwd|secret|token|api_?Key|access_?Key|credential|auth|key|账号密码|密码|口令|密钥|令牌/i;
 const masked = line => { const match = line.match(credentialLine); return match ? `[MASKED LINE: ${match[0]}]` : line; };
 
-function gitRun(cwd, args, env = {}) {
-  return spawnSync('git', ['-c', 'submodule.recurse=false', '-c', 'commit.gpgSign=false', '-C', cwd, ...args], {
-    env: { ...gitEnv, ...env }, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 2 ** 20,
-  });
-}
-function git(cwd, ...args) {
-  const r = gitRun(cwd, args);
-  if (r.status !== 0 || r.error) throw Error(`git ${args[0]} failed (${r.error?.code || r.status || r.signal}); check Git access and state in ${cwd}`);
-  return r.stdout.replace(/\n$/, '');
-}
 const paths = output => output.split('\0').filter(Boolean);
 const head = (cwd, rev = 'HEAD') => git(cwd, 'rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`);
 const delta = (cwd, before, after) => paths(git(cwd, 'diff', '--name-only', '-z', '--no-renames', before, after, '--'));
@@ -169,14 +157,6 @@ async function waitFor(label, probe, pause = 5000, timeout = 30 * 60 * 1000) {
   }
 }
 
-function runnerIdle(live) {
-  const escaped = live.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Discard the PID-only output. BSD pgrep's -q is not portable to procps.
-  const r = spawnSync('pgrep', ['-f', `^([^ ]*/)?node[[:space:]].*${escaped}/scripts/(devbox-run|mini2-run)[.]mjs([[:space:]]|$)`], { stdio: 'ignore' });
-  if (r.status !== 0 && r.status !== 1) throw Error('could not check whether live runners are idle');
-  return r.status === 1;
-}
-
 function command(live, file, argv, { shell = false, liveState = false, timeout = 45_000, run } = {}) {
   const target = path.join(live, file);
   const [exe, args] = (shell || file === 'scripts/res/res') ? [target, argv] : file.endsWith('.py') ? ['python3', ['-B', target, ...argv]] : [process.execPath, [target, ...argv]];
@@ -241,10 +221,10 @@ function refreshDutyBoard() {
   }
 }
 
-export async function land(opts, { live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard, runnersIdle = runnerIdle } = {}) {
+export async function land(opts, { live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
   live = fs.realpathSync(live ?? path.join(os.homedir(), '.agents/skills/project-orchestrator'));
   const { tree, task } = resolveTask(opts.task);
-  if (tree === live) throw Error('task cannot be the live kit checkout');
+  if (tree === live || tree === git(live, 'rev-parse', '--show-toplevel')) throw Error('task cannot be the live kit checkout');
   const sha = head(tree, opts.commit ?? 'HEAD');
   if (!ancestor(tree, sha, head(tree))) throw Error('--commit is not in the task worktree HEAD history');
   const project = publicId(opts.project ?? 'orchestrator', 'project');
@@ -253,7 +233,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
   const mode = opts.suites ? `--files ${opts.suites}` : opts.all ? '(full gate)' : '(suites selected from the merged diff)';
   result('RESOLVE', 'OK', `${sha} ${tree}`);
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `switch ${live} to the tested SHA, smoke and restore on failure; then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -269,7 +249,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     const integration = path.join(run, 'integration');
     const hooks = path.join(run, 'hooks');
     installPushHint(hooks);
-    let base = cloneForLanding(live, integration, hooks);
+    let base = cloneForLanding(git(live, 'rev-parse', '--show-toplevel'), integration, hooks);
     git(integration, 'fetch', '--quiet', '--no-tags', '--', tree, sha);
     const previous = head(live);
     let tip = integrate(integration, base, sha);
@@ -280,7 +260,8 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     step = 'GATE';
     runGate(integration, live, run, comparisonBase, tip, opts, 1);
 
-    const parent = git(live, 'rev-parse', '--show-superproject-working-tree');
+    const install = opts['no-switch'] ? null : installation(live);
+    const parent = install?.parent;
     if (!opts['no-switch']) {
       step = 'SWITCH_PRECHECK';
       for (const checkout of [live, parent].filter(Boolean)) {
@@ -288,7 +269,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
       }
       requireClean(live, previous);
       if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
-      await waitFor('RUNNERS_IDLE', () => runnersIdle(live));
+      if (currentRelease(install) !== previous) throw Error('live release changed');
       result(step, 'OK', previous);
     }
     const hold = landingHoldFile(fs.realpathSync(shared), live);
@@ -328,30 +309,22 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     if (opts['no-switch']) result('SWITCH', 'SKIP', '--no-switch');
     else {
       step = 'SWITCH';
-      await waitFor('RUNNERS_IDLE', () => runnersIdle(live));
       requireClean(live, previous);
       git(live, ...fetchMain);
       if (!ancestor(live, pushed, head(live, mainRef)) || !ancestor(live, previous, pushed)) throw Error('refusing a live rewind or unpinned switch');
-      git(live, '-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--no-overwrite-ignore', '--detach', pushed);
-      requireClean(live, pushed);
-      result(step, 'OK', `${previous} -> ${pushed}`);
+      const candidate = prepareRelease(install, integration, pushed);
       step = 'SMOKE';
-      try {
-        smoke(live, delta(live, previous, pushed), run);
-      } catch (error) {
-        try {
-          requireClean(live, pushed);
-          git(live, '-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--no-overwrite-ignore', '--detach', previous);
-          requireClean(live, previous);
-          result('ROLLBACK', 'OK', `live restored to ${previous}; origin/main was not reverted; updater hold: ${hold}`);
-        } catch (rollbackError) {
-          result('ROLLBACK', 'FAIL', `${rollbackError.message}; verify live checkout immediately; updater hold: ${hold}`);
-        }
+      try { smoke(candidate, delta(integration, previous, pushed), run); }
+      catch (error) {
+        result('ROLLBACK', 'OK', `live unchanged at ${previous}; candidate never exposed; origin/main was not reverted; updater hold: ${hold}`);
         throw error;
       }
-      fs.unlinkSync(hold);
+      step = 'SWITCH';
+      activateRelease(install, previous, pushed);
+      result(step, 'OK', `${previous} -> ${pushed}; atomic release view`);
       if (parent) { step = 'SKILLS_PIN'; publishSkillsPin(parent, live, pushed, integration, run, hooks, message); }
       else result('SKILLS_PIN', 'SKIP', 'standalone kit checkout');
+      fs.unlinkSync(hold);
       step = 'DUTY_BOARD'; refresh();
     }
     const runWorker = (name, argv) => {
