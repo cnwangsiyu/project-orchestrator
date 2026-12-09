@@ -100,6 +100,11 @@ def unpack(source, directory, pin):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--help'] or len(sys.argv) != 4:
+        help_requested = sys.argv[1:] == ['--help']
+        print('usage: device-core-ipa.py SOURCE DIRECTORY SHA256',
+              file=sys.stdout if help_requested else sys.stderr)
+        sys.exit(0 if help_requested else 2)
     os.umask(0o022)
     try:
         print(json.dumps(str(unpack(sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]))))
