@@ -1223,6 +1223,13 @@ async function budgetScenarios() {
   assert.equal(parseArgs([...args,'--timeout','5','--','true']).queueTimeout,30);
   assert.equal(parseArgs([...args,'--timeout','90','--','true']).queueTimeout,90);
   for (const value of ['0','121','NaN']) assert.throws(() => parseArgs([...args,'--queue-timeout',value,'--','true']));
+  assert.equal(parseArgs([...args, '--queue-timeout', 'auto', '--', 'true']).autoQueueTimeout, true);
+  const automatic = fixture();
+  const automaticRun = await run(automatic, ['--queue-timeout', 'auto'], 'true');
+  ok(automaticRun); returned(automatic);
+  assert.equal(automaticRun.summary.queueTimeoutMin, 20);
+  assert.match(automaticRun.stdout, /Preparation budget: --queue-timeout 20 min/);
+  assert.equal(automaticRun.summary.preparationBudget.preparationSec, 300);
   let clock=0, timer, cancelled;
   const budgets=runBudgets(opts,code=>{cancelled=code;},()=>clock,(fn,ms)=>{timer={fn,ms};return timer;},()=>{timer=undefined;});
   assert.equal(budgets.queue(),1800000);
@@ -1443,11 +1450,11 @@ async function archiveCacheScenarios() {
   const make=options=>{const f=fixture(options);f.env.RES_COMMAND=res;return f;};
   const input=(name,logical,archive)=>`name=${name},hash=${logical},archiveHash=${archive},rebuildable=yes,cost=60s,size=0.01,seed=source.txt`;
   const f=make(), actual=await fingerprint(path.join(f.repo,'source.txt'));
-  const first=await run(f,['--input',input('selfcheck','a'.repeat(64),actual.hash)],'true');ok(first);returned(f);
+  const first=await run(f,['--input',input('selfcheck','a'.repeat(64),actual.hash),'--queue-timeout','auto'],'true');ok(first);returned(f);
   const firstAttempt=first.summary.shards[0].attempts[0], cache=firstAttempt.seeds[0].path;
   assert.ok(cache.endsWith('/inputs/.archive-cache/'+actual.hash));
   const seeds=f.events().filter(event=>event.op==='seed').length;
-  const second=await run(f,['--input',input('make','b'.repeat(64),actual.hash),'--prefer-host','192.0.2.2'],'true');ok(second);returned(f);
+  const second=await run(f,['--input',input('make','b'.repeat(64),actual.hash),'--prefer-host','192.0.2.2','--queue-timeout','auto'],'true');ok(second);returned(f);
   assert.equal(second.summary.shards[0].host,first.summary.shards[0].host,'cached archive beats a soft preference for a cold host');
   assert.equal(second.summary.shards[0].attempts[0].seeds.length,0);
   assert.equal(second.summary.shards[0].attempts[0].inputPaths.make,cache);

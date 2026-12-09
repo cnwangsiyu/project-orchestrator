@@ -14,7 +14,7 @@ import { attemptTiming, timingLine } from './lib/devbox-phase-timing.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
-import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress, uniqueInputs, uploadEstimate, uploadProbeThreshold, describeUploadBudget, watchSeedUpload } from './lib/devbox-inputs.mjs';
+import { manifest, duration, inputKey, indexFile, readIndex, inputSettings, placement, warmCost, warmInput, median, observedCost, fingerprint, inputPython, seedPython, seedProgress, uniqueInputs, uploadEstimate, uploadProbeThreshold, describeUploadBudget, watchSeedUpload, preparationBudget } from './lib/devbox-inputs.mjs';
 import { transferFindings, seedAllowEntries, seedFindingAllowed } from './lib/devbox-transfer-check.mjs';
 import { fileDigest, artifactName, readArtifactManifest, retainedArtifactPython, artifactRangePython, readArchive, artifactTimeoutMs } from './lib/devbox-artifacts.mjs';
 import { sharedHostSamples } from './lib/shared-host-samples.mjs';
@@ -133,8 +133,9 @@ export function parseArgs(args) {
   if (opts.targetSeconds !== undefined && opts.shards !== 1) throw Error('--target-seconds requires coordinated worker placement');
   if (opts.shards !== 'auto' && (!Number.isInteger(opts.shards) || opts.shards < 1 || opts.shards > 64)) throw Error('--shards must be auto or 1..64');
   if (!Number.isFinite(opts.timeout) || opts.timeout <= 0 || opts.timeout > 120) throw Error('--timeout must be >0 and <=120 minutes');
-  opts.queueTimeout = opts.queueTimeout === undefined ? Math.max(opts.timeout, 30) : Number(opts.queueTimeout);
-  if (!Number.isFinite(opts.queueTimeout) || opts.queueTimeout <= 0 || opts.queueTimeout > 120) throw Error('--queue-timeout must be >0 and <=120 minutes');
+  opts.autoQueueTimeout = opts.queueTimeout === 'auto';
+  opts.queueTimeout = opts.autoQueueTimeout ? 20 : opts.queueTimeout === undefined ? Math.max(opts.timeout, 30) : Number(opts.queueTimeout);
+  if (!Number.isFinite(opts.queueTimeout) || opts.queueTimeout <= 0 || opts.queueTimeout > 120) throw Error('--queue-timeout must be auto or >0 and <=120 minutes');
   if (opts.parentSlot || opts.parentBy || opts.handoffFile) {
     if (!/^devbox-cn-[A-Za-z0-9_.-]+$/.test(opts.parentSlot || '') || !opts.parentBy || !path.isAbsolute(opts.handoffFile || '')
         || opts.shards !== 1 || opts.workers || opts.prewarm || opts.inputs.length)
@@ -4360,7 +4361,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -4403,6 +4404,14 @@ async function main(args) {
     opts.snapshot = await snapshot(opts, temp, state);
     await prepareSeeds(opts,temp,state);
     if (state.cancel) return state.cancel;
+    if (opts.autoQueueTimeout) {
+      const rates = uploadRates();
+      const hosts = [...new Set(runRows(opts).filter(row => eligibleSlot(opts, row)).map(row => row.host))];
+      opts.preparationBudget = preparationBudget(opts.inputs, Object.fromEntries(hosts.map(host => [host, rates[host]])));
+      opts.queueTimeout = opts.preparationBudget.queueTimeoutMin;
+      const budget = opts.preparationBudget;
+      console.log(`Preparation budget: --queue-timeout ${opts.queueTimeout} min; archive ${budget.archiveBytes} bytes; ${budget.rateSource} rate ${Number(budget.MBps.toPrecision(3))} MB/s; estimate ${Math.ceil(budget.estimateSec)}s x ${budget.headroomFactor} + ${budget.preparationSec}s preparation; floor 20 min`);
+    }
     if (opts.unitsFile) opts.units = parseUnits(fs.readFileSync(opts.unitsFile, 'utf8'));
     else if (opts.command.includes('{units}')) opts.units = parseUnits(discoverUnits(opts.snapshot.files).join('\n'));
     if (opts.units?.some(unit => !opts.snapshot.files.includes(unit))) throw Error('unit is absent from the source snapshot');
@@ -4527,7 +4536,7 @@ async function main(args) {
       submoduleLfsPointers: opts.snapshot.modules.filter(mod => mod.lfsPointers?.count).map(mod => ({ path: path.posix.join(mod.parent, mod.relative), commit: mod.commit, pointers: mod.lfsPointers })),
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
-      time: new Date().toISOString(), exit, outcome: warming?.outcome || (exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
+      time: new Date().toISOString(), exit, outcome: warming?.outcome || (exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
       ...(warming ? { prewarm:warming.receipt, message:warming.message } : {}) };
     try { await recordTimings(opts.snapshot.storeKey, commandKey, shards); }
     catch (error) { summary.timingError = error.message; summary.exit = exit ||= 74; console.error(`timing history: ${error.message}`); }

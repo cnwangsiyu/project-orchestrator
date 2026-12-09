@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { commandOutcome, remoteScripts, withStateLock } from '../devbox-run.mjs';
-import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds, watchSeedUpload } from '../lib/devbox-inputs.mjs';
+import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds, watchSeedUpload, preparationBudget } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
   const progress={phase:'verify',bytesReceived:10240,readSec:0.1,extractSec:0.2,verifySec:0,publishSec:0};
@@ -34,6 +34,33 @@ try {
   assert.equal(uploadSeconds(coldArchive,{at:1,MBps:10},1001),null,'stale rates must be remeasured');
   assert.equal(uploadSeconds({ ...coldArchive, seedBytes: 40e6 },{at:1000,MBps:2},1001),40,'estimate uses the wire archive, not the inner file size');
   assert.equal(placement([{slot:'cold',host:'one'}],[{...coldArchive,seedBytes:40e6}],{},{},{now:1001,uploadRates:{one:{at:1,MBps:10}}})[0].unmeasuredUpload,true);
+  const packageProbe = { ...archive, seedBytes: Math.ceil(1.05 * 1024 ** 3) };
+  const slowRate = { one: { at: 1000, MBps: 2 } };
+  const budget = preparationBudget([packageProbe], slowRate, { now: 1001 });
+  assert.equal(budget.queueTimeoutMin, 23);
+  assert.equal(budget.rateSource, 'measured');
+  assert.equal(placement([transferRows[0]], [packageProbe], {}, {}, {
+    now: 1001, uploadRates: slowRate, deadlineSec: budget.queueTimeoutMin * 60 - 300,
+  })[0].eligible, true, '1.05 GiB at 2 MB/s admits with preparation headroom');
+  assert.equal(placement([transferRows[0]], [packageProbe], {}, {}, {
+    now: 1001, uploadRates: slowRate, deadlineSec: 300,
+  })[0].eligible, false, 'the former five-minute budget refuses the same package');
+  assert.equal(preparationBudget([{ ...packageProbe, seedBytes: 1024 }], slowRate, { now: 1001 }).queueTimeoutMin, 20);
+  assert.equal(preparationBudget([packageProbe], { one: { at: 1, MBps: 100 } }, { now: 1001 }).queueTimeoutMin, 23);
+  for (const rate of [undefined, { at: 1000, MBps: 0 }, { at: 1000, MBps: NaN }, { at: 1002, MBps: 100 }])
+    assert.equal(preparationBudget([packageProbe], { one: rate }, { now: 1001 }).MBps, 2);
+  assert.equal(preparationBudget([packageProbe], {}, { now: 1001 }).queueTimeoutMin, 23);
+  assert.equal(preparationBudget([packageProbe], {
+    ...slowRate, two: { at: 1000, MBps: 20 },
+  }, { now: 1001 }).MBps, 2, 'budget covers the slowest compatible fresh rate');
+  assert.ok(preparationBudget([{ ...packageProbe, seedBytes: packageProbe.seedBytes * 2 }], slowRate,
+    { now: 1001 }).queueTimeoutMin > budget.queueTimeoutMin, 'larger archives receive more time');
+  assert.equal(preparationBudget([packageProbe, { ...packageProbe, name: 'alias' }], slowRate,
+    { now: 1001 }).archiveBytes, packageProbe.seedBytes, 'unchanged archive aliases consume one transfer');
+  assert.throws(() => preparationBudget([{ ...packageProbe, seedBytes: 100e9 }], slowRate,
+    { now: 1001 }), /exceeds.*120.*prewarm/);
+  assert.throws(() => preparationBudget([{ ...packageProbe, seedBytes: NaN }], slowRate,
+    { now: 1001 }), /invalid preparation/);
   // Receiver reports every 5 seconds; the watch checks every second.
   const steady = mbps => [[Infinity, mbps]];
   const traces = [

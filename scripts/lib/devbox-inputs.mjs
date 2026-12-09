@@ -65,6 +65,36 @@ export function uploadSeconds(input, rate, now) {
   return uploadEstimate(input, rate, now)?.estimateSec ?? null;
 }
 
+// Opt-in callers size one cumulative preparation budget before taking a lease.
+// Use the slowest fresh compatible-host rate; unmeasured hosts retain a 2 MB/s
+// planning rate. The runner still probes cold hosts and verifies cached inputs.
+export function preparationBudget(inputs, uploadRates = {}, { now = Date.now() / 1000 } = {}) {
+  for (const input of inputs) {
+    const bytes = seedBytes(input), cost = input.costSec ?? 0;
+    if (bytes !== undefined && (!Number.isFinite(bytes) || bytes < 0)
+      || !Number.isFinite(cost) || cost < 0) throw Error('invalid preparation budget inputs');
+  }
+  const fresh = rate => Number.isFinite(rate?.MBps) && rate.MBps > 0
+    && Number.isFinite(rate.at) && now >= rate.at && now - rate.at <= 900;
+  const samples = Object.values(uploadRates);
+  const rates = samples.map(rate => fresh(rate) ? rate.MBps : 2);
+  const MBps = rates.length ? Math.min(...rates) : 2;
+  const cold = uniqueInputs(inputs);
+  const archiveBytes = cold.reduce((sum, input) => sum + (seedBytes(input) || 0), 0);
+  const estimateSec = cold.reduce((sum, input) => sum + Math.max(input.costSec || 0,
+    seedBytes(input) ? budgetSeconds(seedBytes(input), MBps) : 0), 0);
+  if (!Number.isFinite(archiveBytes) || archiveBytes < 0 || !Number.isFinite(estimateSec) || estimateSec < 0)
+    throw Error('invalid preparation budget inputs');
+  // 50% headroom beyond guarded upload/rebuild estimates, plus five minutes
+  // for admission, source transfer and other preparation. Keep small probes at 20.
+  const queueTimeoutMin = Math.max(20, Math.ceil((estimateSec * 1.5 + 300) / 60));
+  if (queueTimeoutMin > 120)
+    throw Error(`computed preparation budget ${queueTimeoutMin} min exceeds --queue-timeout limit 120 min; prewarm inputs first`);
+  return { queueTimeoutMin, archiveBytes, MBps, estimateSec,
+    rateSource: samples.length && samples.every(fresh) ? 'measured' : 'fallback',
+    headroomFactor: 1.5, preparationSec: 300 };
+}
+
 export function describeUploadBudget({ name, archiveBytes, MBps, estimateSec, remainingSec, remainingBytes, plannedMBps = MBps }) {
   const seconds = Number.isFinite(estimateSec) ? `${Math.ceil(estimateSec)}s` : 'unbounded';
   const fit = Math.ceil(budgetSeconds(archiveBytes, plannedMBps) / 60);

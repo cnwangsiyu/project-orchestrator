@@ -68,7 +68,7 @@ repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 | `--worker-trees` | Give each unit a private writable source copy and use independent lease lanes |
 | `--units-file PATH` | One source-relative test file per line; units are balanced and invoked separately |
 | `--timeout MIN` | Positive minutes, at most 120, default 120; each remote command gets this full budget starting at launch |
-| `--queue-timeout MIN` | Positive minutes, at most 120; defaults to `max(timeout, 30)`; bounds cumulative admission, source transfer and input preparation per shard across retries, excluding command execution |
+| `--queue-timeout MIN\|auto` | Positive minutes, at most 120, or opt-in `auto`; defaults to `max(timeout, 30)`; bounds cumulative admission, source transfer and input preparation per shard across retries, excluding command execution |
 | `--artifact GLOB` | Repeatable, workspace-relative files; fetched into one tar per shard attempt |
 | `--fetch-timeout MIN` | Remote artifact collection/manifest budget (default 15, max 120) |
 | `--artifact-timeout MIN` | Archive connection timeout cap (default 120, >0 and <=120). Each connection gets `min(cap, max(15 min, announced bytes / 0.2 MB/s))`; interrupted reads resume up to three times |
@@ -1422,6 +1422,21 @@ A budget refusal does not override a hard failure on another slot. Measured
 refusals report archive size, measured rate, estimated seconds and remaining
 budget: prewarm the archive or size `--queue-timeout` for the full archive at the
 measured rate plus other preparation time.
+
+Built-package self-checks can opt into `--queue-timeout auto`. After preparing
+and measuring the exact seed tar files, the runner prints and records the computed
+budget. It uses the slowest fresh upload rate among compatible registered hosts,
+with 2 MB/s for hosts without a valid sample from the last 15 minutes. Unique
+archives contribute one upload estimate each, including the existing 25% margin
+and 15-second setup; declared rebuild costs remain a floor. The total receives
+50% additional headroom and five minutes for admission, source transfer and other
+preparation, rounded up to whole minutes with a 20-minute minimum. A 1.05 GiB
+archive at 2 MB/s receives 23 minutes; a small archive receives 20. Budgets above
+the runner's 120-minute limit fail before any lease, with a prewarm suggestion.
+Numeric budgets and the default remain as documented above. Verified hash-based
+archive reuse still applies, so unchanged self-check inputs avoid repeated uploads
+without taking a separate prewarm lease. `preparationBudget` in `summary.json`
+records the size, planning rate, estimate and headroom alongside `queueTimeoutMin`.
 
 To inspect a link and local disk explicitly, use
 `node scripts/devbox-run.mjs probe-upload --host <registered-host> --out <new-task-directory> --reason '<why this host>' [--mib 16..64]`.
