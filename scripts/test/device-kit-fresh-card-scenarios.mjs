@@ -1,0 +1,110 @@
+import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+const bundle = 'com.zhiliaoapp.musically.ep', label = 'TikTok M-Staff';
+const removals = [];
+withDeviceFixture(({ app, dir, env, project, task, res, context, packageDir, plist, appPin, sha256,
+  lease, register, update, calls, pass, blocked, command, addCard, approval, registryPath }) => {
+  const id = 'iphone8', card = 'C-fresh-account';
+  const originalPlist = plist.replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
+  const backup = path.join(dir, 'original.ipa');
+  const zip = spawnSync('python3', ['-c', `import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    z.writestr('Payload/Test.app/Info.plist', sys.stdin.buffer.read())
+    z.writestr('Payload/Test.app/Test', b'fixture')`, backup], { input: originalPlist });
+  assert.equal(zip.status, 0, zip.stderr?.toString());
+  const originalPin = sha256(fs.readFileSync(backup));
+  const scope = { devices: [id], deviceTestPackage: bundle, testArtifactSha256: appPin };
+  addCard(card, scope);
+  addCard('C-wrong-digest', { ...scope, testArtifactSha256: '0'.repeat(64) });
+  addCard('C-wrong-device', { ...scope, devices: ['iphone11'] });
+  addCard('C-wrong-bundle', { ...scope, deviceTestPackage: 'com.example.other' });
+  addCard('C-unpinned', { devices: [id], deviceTestPackage: bundle });
+  addCard('C-wrong-project', scope, { project: 'another-project' });
+  lease(id); lease('s21');
+  const reset = (owner = project, ownerTask = task) => {
+    register(id, owner, '1.0/1', ownerTask);
+    update({ legacyMissing: false, legacyVersion: '1.0/1', legacyPID: 0, awake: true, locked: false });
+  };
+  reset();
+  const install = [...app, '--artifact', packageDir, '--sha256', appPin, '--fresh-container'];
+  const approved = [...install, ...approval(card)];
+  const mutations = () => calls().filter(row => row.args.includes('uninstall') || row.args.includes('install')
+    || row.tool === 'pymobiledevice3' && row.args.includes('kill'));
+  const before = mutations().length;
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', id, ...install);
+  for (const ref of ['C-wrong-digest', 'C-wrong-device', 'C-wrong-bundle', 'C-unpinned', 'C-wrong-project', 'C-missing']) {
+    blocked('PROTECTED_APP', 'install', id, ...install, ...approval(ref));
+  }
+  blocked('PROTECTED_APP', 'install', id, ...app, '--artifact', packageDir, '--fresh-container', ...approval(card));
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', 's21', ...app, '--artifact', path.join(dir, 'artifact.apk'),
+    '--sha256', appPin, '--fresh-container', ...approval(card));
+  blocked('BACKUP_REQUIRED', 'install', id, ...approved);
+  blocked('BACKUP_REQUIRED', 'install', id, ...approved, '--backup-artifact', packageDir);
+  // An IPA whose version differs from the installed identity cannot be a backup.
+  update({ legacyVersion: '2.0/2' }); register(id, project, '2.0/2');
+  blocked('BACKUP_REQUIRED', 'install', id, ...approved, '--backup-artifact', backup);
+  reset('foreign-owner', 'owner-task');
+  blocked('WRONG_OWNER', 'install', id, ...approved, '--backup-artifact', backup);
+  reset(project, 'other-task');
+  blocked('OWNER_UNVERIFIED', 'install', id, ...approved, '--backup-artifact', backup);
+  reset();
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), plist + '\n');
+  blocked('ARTIFACT_MISMATCH', 'install', id, ...approved, '--backup-artifact', backup);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), plist);
+  assert.equal(mutations().length, before, 'refusals must happen before stop, wipe or install');
+
+  const receiptFile = path.join(dir, 'fresh.json');
+  const got = command('install', id, ...approved, '--backup-artifact', backup, '--receipt', receiptFile);
+  assert.equal(got.status, 0, got.stderr);
+  const receipt = JSON.parse(got.stdout);
+  removals.push(['pymobiledevice3', 'FAKEIOS8', bundle]);
+  assert.equal(receipt.freshContainer, true);
+  assert.equal(receipt.approvedCard, card);
+  assert.deepEqual(receipt.wipedIdentity, { bundle, name: label, version: '1.0/1', sha256: originalPin,
+    digestSource: 'verified-backup-artifact' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(receiptFile)), receipt);
+  assert.match(got.stderr, new RegExp(`fresh-container approved-card=${card}`));
+  assert.ok(got.stderr.includes(originalPin) && got.stderr.includes(bundle) && got.stderr.includes(label));
+  const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
+  assert.ok(journal.split('\n').some(line => line.includes('action=fresh-container')
+    && line.includes(`approved-card=${card}`) && line.includes(`bundle=${bundle}`)
+    && line.includes(`previous-name=${label}`) && line.includes(`previous-sha256=${originalPin}`)));
+  assert.ok(journal.split('\n').some(line => line.includes('action=uninstall') && line.includes(`approved-card=${card}`)));
+  assert.equal(JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle].installProof.sha256, appPin);
+
+  // A card does not substitute for the registration owner's prepared loan.
+  reset('foreign-owner', 'owner-task');
+  const prepare = spawnSync(res, ['device-app', 'claim', '--device', id, ...app, ...context,
+    '--version', '2.0/2', '--transfer-approved-by', 'foreign-owner', '--reason', 'Fixture owner agreement',
+    '--prepare-replacement', appPin], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const beforeLoan = mutations().length;
+  blocked('WRONG_OWNER', 'install', id, ...approved, '--backup-artifact', backup, '--replace-approved-by', 'wrong-owner');
+  assert.equal(mutations().length, beforeLoan);
+  const borrowed = pass('install', id, ...approved, '--backup-artifact', backup, '--replace-approved-by', 'foreign-owner');
+  removals.push(['pymobiledevice3', 'FAKEIOS8', bundle]);
+  assert.equal(borrowed.freshContainer, true);
+  const active = JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
+  assert.equal(active.replacement.phase, 'active');
+  assert.equal(active.replacement.owner, 'foreign-owner');
+  assert.equal(active.project, project);
+}, { bundle, label, removals });
+
+// Non-account installs still use the existing card-free fresh-container path.
+withDeviceFixture(({ app, appPin, packageDir, lease, register, update, pass }) => {
+  lease('iphone8'); register('iphone8');
+  update({ awake: true, locked: false });
+  const receipt = pass('install', 'iphone8', ...app, '--artifact', packageDir, '--fresh-container');
+  assert.equal(receipt.freshContainer, true);
+  assert.equal(receipt.sha256, appPin);
+  assert.equal(receipt.approvedCard, undefined);
+  assert.equal(receipt.wipedIdentity, undefined);
+}, { removals: [['pymobiledevice3', 'FAKEIOS8', 'com.example.device.fixture']] });
+
+console.log('device-kit fresh card scenarios passed');
