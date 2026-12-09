@@ -46,7 +46,7 @@ else console.log(JSON.stringify(probe()));`);
   const i = installation(live), original = path.join(store, 'trees', a);
   assert.equal(currentRelease(i), a);
   assert.equal(fs.statSync(path.join(original, 'scripts')).mode & 0o222, 0);
-  child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: home, env, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: home, env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   assert.deepEqual(await once(child, 'message'), ['ready']);
   prepareRelease(i, seed, b); activateRelease(i, a, b);
   assert.equal(readLiveHubCode(live).revision, b); assert.equal(readLiveHubCode(original).revision, a);

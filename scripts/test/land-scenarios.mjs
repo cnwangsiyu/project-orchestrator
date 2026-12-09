@@ -123,6 +123,8 @@ try {
   assert.equal(g(parent, 'rev-parse', 'HEAD:project-orchestrator'), managed.sha);
 
   assert.equal(g(parent, 'status', '--porcelain'), '');
+  assert.equal(g(installed, 'rev-parse', '--path-format=absolute', '--git-common-dir'), g(sibling, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+  assert.ok(g(installed, 'worktree', 'list', '--porcelain').includes('worktree ' + sibling));
   assert.equal(g(sibling, 'rev-parse', '--show-toplevel'), sibling);
   assert.equal(g(sibling, 'rev-parse', 'HEAD'), managed.previous);
   const managedInstall = installation(installed);

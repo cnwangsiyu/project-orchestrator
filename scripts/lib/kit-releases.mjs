@@ -13,6 +13,8 @@ const write = (p, data) => replaceRegularFile(p, JSON.stringify(data) + '\n');
 const identity = p => { const s = fs.lstatSync(p, { bigint: true }); return `${s.dev}:${s.ino}`; };
 const insist = (ok, message) => { if (!ok) throw Error(message); };
 const rootOf = live => path.join(path.dirname(live), `.${path.basename(live)}-releases`);
+const commonDir = i => i.submodule?.common ?? path.join(i.store, 'anchor/.git');
+const admin = (i, ...args) => git(i.store, `--git-dir=${commonDir(i)}`, ...args);
 const top = repo => git(repo, 'rev-parse', '--show-toplevel');
 const head = repo => git(repo, 'rev-parse', 'HEAD');
 const recordFile = (i, sha) => path.join(i.store, 'records', `${sha}.json`);
@@ -44,13 +46,13 @@ export function installation(live) {
   insist(stat(store)?.isDirectory() && stat(store).uid === process.getuid() && stat(file)?.isFile(), 'unmanaged kit; run kit-release.mjs migrate during one owner maintenance window');
   const i = json(file);
   insist(i.format === format && i.live === live && i.store === store && i.storeId === identity(store) && oid.test(i.original), 'release installation identity mismatch');
-  for (const name of ['anchor', 'trees', 'records', 'views']) insist(stat(path.join(store, name))?.isDirectory(), `unexpected release store entry: ${name}`);
+  for (const name of ['trees', 'records', 'views']) insist(stat(path.join(store, name))?.isDirectory(), `unexpected release store entry: ${name}`);
   return i;
 }
 function verified(i, sha) {
   const dir = tree(i, sha), record = recordFile(i, sha);
   insist(stat(dir)?.isDirectory() && stat(record)?.isFile() && json(record).id === identity(dir), 'release is not a recorded generated worktree');
-  const anchor = path.join(i.store, 'anchor/.git');
+  const anchor = commonDir(i);
   insist(git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir') === anchor && top(dir) === dir, 'release Git metadata mismatch');
   clean(dir, sha, true);
   return dir;
@@ -80,11 +82,11 @@ function permissions(dir, readOnly) {
   fs.chmodSync(dir, readOnly ? 0o555 : 0o755);
 }
 export function prepareRelease(i, source, sha) {
-  const dir = tree(i, sha), anchor = path.join(i.store, 'anchor');
+  const dir = tree(i, sha);
   if (stat(dir)) return verified(i, sha);
   insist(!stat(recordFile(i, sha)), 'release record exists without a worktree');
-  git(anchor, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', source, sha);
-  git(anchor, '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', dir, sha);
+  admin(i, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', source, sha);
+  admin(i, '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--quiet', '--detach', dir, sha);
   git(dir, 'config', '--worktree', 'core.worktree', dir);
   clean(dir, sha, true);
   permissions(dir, true);
@@ -122,7 +124,11 @@ export function activateRelease(i, previous, next) {
 export function migrationPlan(live) {
   live = fs.realpathSync(live);
   insist(top(live) === live, 'migration needs the actual legacy checkout root');
-  const original = head(live); clean(live, original, true);
+  const original = head(live); clean(live, original);
+  // Leave ordinary interpreter caches in the original, including on undo.
+  // Do not silently hide other machine-only inputs behind a generated release.
+  for (const file of git(live, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard').split('\0').filter(Boolean))
+    insist(/^scripts\/(?:[^/]+\/)*__pycache__\/[^/]+\.pyc$/.test(file) && stat(path.join(live, file))?.isFile(), 'unexpected ignored legacy input; inspect before migration');
   insist(stat(path.join(live, 'scripts/lib/kit-releases.mjs'))?.isFile(), 'bootstrap the release-aware kit first; old runners can reopen the public path');
   const parent = git(live, 'rev-parse', '--show-superproject-working-tree');
   if (parent) insist(git(parent, 'rev-parse', `HEAD:${path.relative(parent, live)}`) === original, 'parent pin does not match legacy checkout');
@@ -133,9 +139,14 @@ export function migrationPlan(live) {
   if (stat(dot).isFile()) {
     const core = git(live, 'config', '--local', '--get', 'core.worktree');
     insist(parent && common === git(live, 'rev-parse', '--absolute-git-dir') && path.resolve(common, core) === live, 'unsupported legacy gitfile; expected a primary absorbed submodule');
+    const flag = gitRun(live, ['config', '--local', '--get', 'extensions.worktreeConfig']);
+    insist(flag.status === 1 && !stat(path.join(common, 'config.worktree')) &&
+      !(stat(path.join(common, 'worktrees')) && fs.readdirSync(path.join(common, 'worktrees')).some(n => stat(path.join(common, 'worktrees', n, 'config.worktree')))),
+    'existing per-worktree configuration requires owner inspection');
     submodule = { common, core, gitfile: fs.readFileSync(dot, 'utf8') };
     insist(/^gitdir: [^\r\n]+\n?$/.test(submodule.gitfile), 'unexpected legacy gitfile');
-  } else insist(stat(dot).isDirectory() && !parent, 'unsupported legacy checkout');
+  } else insist(stat(dot).isDirectory() && !parent && git(live, 'worktree', 'list', '--porcelain').split(/^worktree /m).length === 2,
+    'standalone migration requires a primary checkout without linked worktrees');
   return { format, live, store, original, originalId: identity(live), parent, submodule };
 }
 export function migrate(live) {
@@ -144,31 +155,48 @@ export function migrate(live) {
   fs.writeFileSync(path.join(store, '.gitignore'), '*\n', { flag: 'wx' });
   i.storeId = identity(store);
   for (const n of ['trees', 'records', 'views']) fs.mkdirSync(path.join(store, n));
-  const anchor = path.join(store, 'anchor');
-  git(store, 'clone', '--quiet', '--no-local', '--no-checkout', '--no-tags', live, anchor);
-  git(anchor, 'remote', 'set-url', 'origin', git(live, 'remote', 'get-url', 'origin'));
-  git(anchor, 'remote', 'set-url', '--push', 'origin', git(live, 'remote', 'get-url', '--push', 'origin'));
-  for (const setting of ['user.name', 'user.email']) {
-    const r = gitRun(live, ['config', '--get', setting]);
-    if (r.status === 0) git(anchor, 'config', '--local', setting, r.stdout.trim());
-  }
-  git(anchor, 'config', 'extensions.worktreeConfig', 'true');
-  const dir = prepareRelease(i, live, original), backup = path.join(store, 'original');
-  makeView(backup, dir);
-  write(path.join(store, 'installation.json'), i);
-  clean(live, original);
-  exchange(live, backup);
-  try {
-    if (i.submodule) {
-      // Keep existing task worktrees attached to their original common repo. Only
-      // its primary checkout moved; its relative gitfile/config are saved for undo.
-      fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
-      git(backup, 'config', '--local', 'core.worktree', backup);
-      insist(top(backup) === backup && head(backup) === original, 'legacy backup Git readback failed');
+  if (i.submodule) {
+    // Keep all existing branches, refs, object storage and worktree identities.
+    // Git's documented worktreeConfig migration: core.worktree belongs only
+    // to the primary checkout, never to sibling task worktrees.
+    const cfg = path.join(i.submodule.common, 'config.worktree');
+    git(live, 'config', '--file', cfg, 'core.worktree', i.submodule.core);
+    try {
+      git(live, 'config', '--local', '--unset', 'core.worktree');
+      git(live, 'config', '--local', 'extensions.worktreeConfig', 'true');
+    } catch (error) { restoreConfig(i); throw error; }
+  } else {
+    const anchor = path.join(store, 'anchor');
+    git(store, 'clone', '--quiet', '--no-local', '--no-checkout', '--no-tags', live, anchor);
+    git(anchor, 'remote', 'set-url', 'origin', git(live, 'remote', 'get-url', 'origin'));
+    git(anchor, 'remote', 'set-url', '--push', 'origin', git(live, 'remote', 'get-url', '--push', 'origin'));
+    for (const setting of ['user.name', 'user.email']) {
+      const r = gitRun(live, ['config', '--get', setting]);
+      if (r.status === 0) git(anchor, 'config', '--local', setting, r.stdout.trim());
     }
-    insist(currentRelease(i) === original && top(live) === dir, 'migration readback failed');
-  } catch (error) { restoreLegacyPointers(i, backup); exchange(live, backup); throw error; }
-  touch(i, original, { active: true });
+    git(anchor, 'config', 'extensions.worktreeConfig', 'true');
+  }
+  try {
+    const dir = prepareRelease(i, live, original), backup = path.join(store, 'original');
+    makeView(backup, dir);
+    write(path.join(store, 'installation.json'), i);
+    clean(live, original);
+    exchange(live, backup);
+    try {
+      if (i.submodule) {
+        // Keep existing task worktrees attached to their original common repo. Only
+        // its primary checkout moved; its relative gitfile/config are saved for undo.
+        fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
+        git(backup, 'config', '--worktree', 'core.worktree', backup);
+        insist(top(backup) === backup && head(backup) === original, 'legacy backup Git readback failed');
+      }
+      insist(currentRelease(i) === original && top(live) === dir, 'migration readback failed');
+    } catch (error) { restoreLegacyPointers(i, backup); exchange(live, backup); throw error; }
+    touch(i, original, { active: true });
+  } catch (error) {
+    if (identity(live) === i.originalId) restoreConfig(i);
+    throw error;
+  }
   return i;
 }
 export function rollbackTarget(i, current, to) {
@@ -179,22 +207,40 @@ export function rollbackTarget(i, current, to) {
 }
 function restoreLegacyPointers(i, backup) {
   if (!i.submodule) return;
-  git(i.store, `--git-dir=${i.submodule.common}`, 'config', '--local', 'core.worktree', i.submodule.core);
+  admin(i, 'config', '--file', path.join(i.submodule.common, 'config.worktree'), 'core.worktree', i.submodule.core);
   fs.writeFileSync(path.join(backup, '.git'), i.submodule.gitfile);
+}
+function restoreConfig(i) {
+  if (!i.submodule) return;
+  admin(i, 'config', '--local', 'core.worktree', i.submodule.core);
+  if (gitRun(i.store, [`--git-dir=${commonDir(i)}`, 'config', '--local', '--get', 'extensions.worktreeConfig']).status === 0)
+    admin(i, 'config', '--local', '--unset', 'extensions.worktreeConfig');
+  admin(i, 'config', '--file', path.join(commonDir(i), 'config.worktree'), '--unset', 'core.worktree');
+  const cfg = path.join(commonDir(i), 'config.worktree');
+  if (stat(cfg)?.size === 0) fs.unlinkSync(cfg);
 }
 export function undo(i, expected) {
   insist(currentRelease(i) === expected, 'current SHA changed; undo refused');
   const backup = path.join(i.store, 'original');
   insist(identity(backup) === i.originalId && top(backup) === backup, 'legacy backup identity mismatch');
   clean(backup, i.original);
+  if (i.submodule) {
+    const generated = new Set(fs.readdirSync(path.join(i.store, 'records')).map(n => n.replace(/\.json$/, '')));
+    for (const id of fs.readdirSync(path.join(commonDir(i), 'worktrees'))) {
+      const cfg = path.join(commonDir(i), 'worktrees', id, 'config.worktree');
+      if (stat(cfg)) insist(generated.has(id) && git(i.store, 'config', '--file', cfg, '--get', 'core.worktree') === tree(i, id),
+        'a task acquired independent per-worktree config; do not disable it on undo');
+    }
+  }
   restoreLegacyPointers(i, backup);
   try { exchange(i.live, backup); } catch (error) {
     if (i.submodule) {
       fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
-      git(backup, 'config', '--local', 'core.worktree', backup);
+      git(backup, 'config', '--worktree', 'core.worktree', backup);
     }
     throw error;
   }
+  restoreConfig(i);
   insist(identity(i.live) === i.originalId && top(i.live) === i.live && head(i.live) === i.original, 'undo readback failed');
 }
 
@@ -215,7 +261,7 @@ export function collect(i, hours = 48, dryRun = true) {
     if ([open, users].some(r => r.error || r.status !== 1 || r.stderr || r.stdout)) { results.push(`retain (busy or unknown) ${sha}`); continue; }
     if (!dryRun) {
       permissions(dir, false);
-      try { git(path.join(i.store, 'anchor'), 'worktree', 'remove', dir); }
+      try { admin(i, 'worktree', 'remove', dir); }
       catch (error) { if (stat(dir)) permissions(dir, true); throw error; }
       fs.unlinkSync(recordFile(i, sha));
     }
