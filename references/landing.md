@@ -13,8 +13,50 @@ node scripts/land.mjs --task /absolute/path/to/task-or-worktree --commit SHA --s
 - The queue and isolated integration checkouts are under `$RULES_SHARED/kit-landings` (default shared dir: `~/.claude/orchestrator/_shared`). Checkouts and named suite receipts remain there for diagnostics. The checkout paths in a conflict message contain the conflicted index; do not resolve it in the live kit.
 - The default `--changed` gate selects related tests and falls back to the full gate for unclassified code changes. `--all` requests the full registry; `--suites` selects exact names from `run-all.mjs --list-suites`. For example, `res:build.mjs` uses the res harness, while `res:test_placement.py` uses isolated unittest discovery. All landing suites go through run-all with remote placement, explicit placement-sized shards and workers, and no local retries. One devbox is preferred; split only when two eligible smaller claims increase concurrency. Removed or changed assertion lines are advisory; review them before accepting the change.
 - A moving `main` is re-merged. A same-file overlap reruns the gate; a disjoint update reuses the receipt. A Git non-fast-forward rejection is still a guard after recheck. No source from the task's dirty working directory is merged.
-- `--no-switch` skips the live switch (and parent pin publication), not the kit push. The regular SessionStart updater is still independent of this operator choice. The live switch waits for the installed runners, checks the live checkout is clean and detached, and checks out the exact tested commit under Git's normal worktree locking. Do not edit the installed checkout during a landing.
-- The post-switch smoke invokes help for changed CLI entries and reads `res status` and a no-lease placement probe. On a smoke failure the command restores the prior live revision; it never force-rewinds remote main. The printed auto-update hold prevents another SessionStart from putting the unverified revision back. Land a repair through the same command to clear it. If restore fails, inspect live HEAD and the printed hold before doing anything else.
+- `--no-switch` publishes kit main only; it neither installs a release nor publishes the parent pin. A normal landing requires the versioned installation below. It never waits for project runners or checks out files in place.
+- The exact pushed commit gets a detached, read-only worktree. Help probes and the two `res` readbacks run **there, before it is visible**. Failed smoke leaves the old release serving, no ledger success or parent pin, and an updater hold. Successful smoke exchanges the public directory with a prepared directory in one filesystem operation, verifies the new HEAD, then publishes the skills gitlink. An exchange readback failure exchanges back; a later parent-publish failure leaves the hold for inspection (the remote pin might already have advanced). Remote main is never rewound.
 - `--rules-push` sends the verified live rules digest. Hubs are left alone unless `--reload-hubs` is explicitly given; tell VAK first. Successful completion writes the ledger and marks the task done with the full SHA. Once a push succeeds a later failure names the published revision even if local smoke, pin, or bookkeeping failed.
 
 On the main mini, direct Node suite entries warn when at least two peers are running. The warning does not take a resource, change admission, or stop a suite. The runner preloads the hint for every registered Node suite; existing source-level imports also cover bare `node` invocations outside the runner. Manual origin/main pushes from a retained integration checkout also warn; only land’s own push child gets `KIT_LAND=1`.
+
+## One-time owner migration
+
+Use normal Node ESM resolution (do not enable `--preserve-symlinks` or `--preserve-symlinks-main`). The installed `~/.agents/skills/project-orchestrator` is a **real Git submodule directory**, not a replacement symlink: Git can remove a symlink at a `160000` entry during a nonrecursive parent fast-forward. Each entry inside the directory, including `.git`, links directly to one SHA's physical worktree. A single Darwin `RENAME_SWAP` / Linux `RENAME_EXCHANGE` switches the complete directory. There is no two-rename fallback, missing-path interval, or change to the parent repository schema. A process that had the public directory as its cwd keeps the intact old view. The release store is the ignored sibling `.project-orchestrator-releases/`.
+
+1. Schedule **one** maintenance window for the legacy-to-versioned conversion. Pause new kit admissions and drain legacy callers, including launchd jobs, hub supervisors, hooks, wrappers and legacy sessions using kit paths. Do not blindly kill runners. A snapshot of `pgrep` output does not establish quiescence. The owner controls admission; `--quiesced` is an explicit attestation, not an instruction to stop anything.
+2. Bootstrap the release-aware commit using the **previous** reviewed `land.mjs` and its normal gate/clean/pin requirements in that window. This is the last in-place install. Keep the window closed through migration. Do not migrate a SHA containing legacy runner implementations. The source must be clean and detached at the parent gitlink. Only ignored Python bytecode caches are allowed; they stay in the original backup. Do not erase unrelated files to make a precheck pass.
+3. Run the following on the installation host (no settings, plists, or `_shared/res` edits):
+
+```sh
+live="$HOME/.agents/skills/project-orchestrator"
+previous=$(git -C "$live" rev-parse HEAD) && test "$previous" = "$(git -C "$HOME/.agents/skills" rev-parse HEAD:project-orchestrator)" || exit 1
+node "$live/scripts/kit-release.mjs" migrate --dry-run &&
+node "$live/scripts/kit-release.mjs" migrate --quiesced &&
+test "$(git -C "$live" rev-parse HEAD)" = "$previous" &&
+git -C "$live" rev-parse --show-toplevel --git-common-dir &&
+git -C "$HOME/.agents/skills" status --porcelain --untracked-files=no &&
+"$HOME/.claude/orchestrator/_shared/res" status
+```
+
+Expect a physical `.../trees/<previous>` toplevel, the **existing** submodule common Git directory, and no parent tracked edits. The local worktreeConfig migration moves only the primary's `core.worktree` to its per-worktree config; existing branches, task worktrees and object storage stay in place. An already-configured or ambiguous per-worktree setup is refused rather than overwritten. `original/` preserves the original checkout. For a standalone scratch installation without linked worktrees a separate permanent anchor is used. Once verified, reopen callers. Subsequent ordinary landings need **no maintenance window**.
+
+### Rollback, undo and retention
+
+For rollback use the full SHAs from `SWITCH OK <old> -> <new>`. It is a compare-and-swap to the immediately previous, previously active release, not a checkout of an arbitrary commit:
+
+```sh
+node "$live/scripts/kit-release.mjs" rollback --expect "$new" --to "$old" --dry-run &&
+node "$live/scripts/kit-release.mjs" rollback --expect "$new" --to "$old" &&
+test "$(git -C "$live" rev-parse HEAD)" = "$old"
+```
+
+To **undo the layout** (not just one landing), close admissions and drain again. This restores the original directory/inode and its bootstrap SHA, even if later kit main or the parent pin advanced. It does not rewrite either remote, or delete tasks, state or release history. A dirty parent gitlink after a deliberate rewind is expected. The durable updater hold printed by the command prevents an immediate legacy fast-forward. Resolve it with the owner before re-enabling automatic updates.
+
+```sh
+current=$(git -C "$live" rev-parse HEAD)
+node "$live/scripts/kit-release.mjs" undo --expect "$current" --dry-run &&
+node "$live/scripts/kit-release.mjs" undo --expect "$current" --quiesced &&
+test "$(git -C "$live" rev-parse --show-toplevel)" = "$live"
+```
+
+Collection is a **separate, offline owner operation**, never on the landing critical path. `node "$live/scripts/kit-release.mjs" gc --dry-run --hours 48` shows eligible releases; after pausing admission and draining callers, substitute `--quiesced` for `--dry-run` to collect. Original, current, and immediate predecessor are retained. Last use must predate **both** the age threshold and this boot: Node can close all source FDs while still holding a physical helper path. `lsof` (files and cwd) and PID-only `pgrep` check both physical trees and their parked views; busy or inconclusive evidence retains the release. Worktree registration, generation inode, detached SHA, cleanliness (including ignored files) and view contents are checked before removal. Never use a wildcard `rm`, `git worktree remove --force`, or `git submodule update` on the serving checkout.

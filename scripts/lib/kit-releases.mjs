@@ -35,9 +35,10 @@ a, b = map(os.fsencode, sys.argv[1:])
 if sys.platform == 'darwin': rc = lib.renamex_np(a, b, 2)  # RENAME_SWAP
 elif sys.platform.startswith('linux'): rc = lib.renameat2(-100, a, -100, b, 2)  # RENAME_EXCHANGE
 else: sys.exit(2)
-if rc: raise OSError(ctypes.get_errno(), 'atomic directory exchange')`;
+if rc: print(ctypes.get_errno(), file=sys.stderr); sys.exit(1)`;
   const r = spawnSync('python3', ['-B', '-c', code, a, b], { encoding: 'utf8' });
-  insist(r.status === 0, 'atomic directory exchange unavailable or failed (no non-atomic fallback)');
+  const errno = /^\d+$/.test(r.stderr?.trim()) ? ` (errno ${r.stderr.trim()})` : '';
+  insist(r.status === 0, `atomic directory exchange unavailable or failed${errno}; no non-atomic fallback`);
 }
 
 export function installation(live) {
@@ -97,7 +98,8 @@ function makeView(where, dir) {
   fs.mkdirSync(where, { mode: 0o755 });
   for (const name of fs.readdirSync(dir)) fs.symlinkSync(path.join(dir, name), path.join(where, name));
   checkView(where, dir);
-  fs.chmodSync(where, 0o555);
+  // Keep the view directory renameable: changing '..' in a cross-parent
+  // exchange needs directory write permission on Linux. Its targets are read-only.
 }
 function removeView(view, target) {
   checkView(view, target);
@@ -124,7 +126,6 @@ export function activateRelease(i, previous, next) {
   try { insist(currentRelease(i) === next && top(i.live) === dir, 'release readback failed'); }
   catch (error) { exchange(i.live, view); insist(currentRelease(i) === previous, 'rollback readback failed'); throw error; }
   touch(i, next, { active: true });
-
 }
 
 export function migrationPlan(live) {

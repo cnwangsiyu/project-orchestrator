@@ -64,3 +64,5 @@ performs the same local update/fetch scheduling as the hook and prints results.
 
 Verify with `node scripts/test/skill-autoupdate-scenarios.mjs`. Fixtures use only
 temporary homes, bare file remotes and synthetic shared directories.
+
+For a versioned kit installation, SessionStart observes but does not fast-forward the managed kit **or its parent skills checkout**. `land.mjs` owns that pair so neither an unverified commit nor a mismatched parent pin can be installed by a hook. Other discovered checkouts retain their normal update policy. See [landing and migration](landing.md).
