@@ -804,6 +804,10 @@ try {
   const runRemote=async (op,data)=>{
     calls.push(op);
     if (op==='collect') throw Error('mini2 collect failed (exit 1); inspect named masked operation log');
+    if (op==='inspect') {
+      assert.deepEqual(data,{runs:[{runId,slot}],probe:false});
+      return JSON.stringify([{runId,state:'missing'}]);
+    }
     assert.equal(op,'clean'); assert.deepEqual(data,{runId,artifactsVerified:false,neverLaunchedOnly:true});
     if (launched) throw Error('retained: cleanup unproved');
     return JSON.stringify({runId,clean:true,neverLaunched:true});
@@ -815,7 +819,7 @@ try {
   assert.equal(fs.existsSync(pending),false);
   const summary=JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8'));
   assert.equal(summary.clean,true); assert.equal(summary.neverLaunched,true);
-  assert.deepEqual(calls,['collect','clean','collect','clean']);
+  assert.deepEqual(calls,['collect','clean','inspect','collect','clean']);
 } finally { fs.rmSync(prepFail,{recursive:true,force:true}); }
 
 for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
