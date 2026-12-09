@@ -109,7 +109,7 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
   } catch { process.stderr.write('launch-audit: route log unavailable; launch evidence not recorded\n'); }
   if(admissionError) throw admissionError;
   if(unrouted) throw contractError('UNROUTED_LAUNCH', 'no recorded route decision matches this task and seat', fix);
-  if(incomplete) throw contractError('ROUTE_LAUNCH_MISMATCH', 'new starts require a complete recorded and actual account/model/effort/sandbox tuple', fix);
+  if(incomplete) throw contractError('ROUTE_LAUNCH_MISMATCH', 'new starts require a complete recorded and actual account/model/effort/sandbox tuple; missing recorded: '+['account','model','effort','sandbox'].filter(field=>typeof expected?.[field]!=='string').join(',')+'; missing actual: '+['account','model','effort','sandbox'].filter(field=>typeof base[field]!=='string').join(','), fix);
   if(mismatch) throw contractError('ROUTE_LAUNCH_MISMATCH', 'account/model/effort/sandbox must match the recorded route; scoped approval does not change its tuple', fix);
   return decision??(supplied?{project:supplied.project,category:supplied.category,pick:supplied}:null);
 };

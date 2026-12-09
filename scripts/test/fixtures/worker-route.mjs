@@ -9,7 +9,7 @@ export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.e
   if(command!=='start'||!flag('name'))return;
   if(!env.RULES_SHARED)throw Error('mock worker route requires scratch RULES_SHARED');
   const log=env.ROUTE_LOG_FILE||path.join(env.RULES_SHARED,'route-log.jsonl');
-  const name=flag('name'),project=flag('project'),now=Date.now();
+  const name=flag('name'),project=flag('project')??env.ORCHESTRATOR_PROJECT,now=Date.now();
   let rows=[];
   try {rows=fs.readFileSync(log,'utf8').split('\n').filter(Boolean).map(JSON.parse);} catch(error) {if(error.code!=='ENOENT')throw error;}
   const seat=flag('routed-seat')?JSON.parse(flag('routed-seat')):undefined;

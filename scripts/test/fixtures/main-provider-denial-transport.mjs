@@ -30,7 +30,10 @@ globalThis.WebSocket = class {
       result = { thread: { id: threadId, turns: this.turns, ...(config.unknownHub && this.turns.length ? { status: { type: 'unknown' } } : {}) } };
     if (['thread/start','thread/resume'].includes(call.method)) {
       const profile=call.params?.config?.permissions?.[call.params?.config?.default_permissions];
-      if(profile) result.sandbox={type:'workspaceWrite',writableRoots:Object.keys(profile.filesystem)};
+      if(profile) {
+        result.activePermissionProfile={id:call.params.config.default_permissions,extends:profile.extends};
+        result.sandbox={type:profile.extends===':read-only'?'readOnly':'workspaceWrite',writableRoots:Object.keys(profile.filesystem),networkAccess:profile.network?.enabled??false};
+      }
       this.taskDir=call.params?.config?.shell_environment_policy?.set?.CODEX_WORKER_TASK_DIR;
     }
     if (call.method === 'thread/list') result = { data: [{ id: threadId, status: { type: 'idle' } }], nextCursor: null };
