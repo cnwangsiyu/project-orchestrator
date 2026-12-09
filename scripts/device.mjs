@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
+import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
@@ -42,7 +43,7 @@ const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-containe
 const options = {
   'run-test': [...runOptions, 'tap', 'screenshot'],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
-  info: [], reboot: [],
+  info: [], reboot: [], netroute: ['clear'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
@@ -104,7 +105,7 @@ function parse(verb, args, global = false, warn = console.error) {
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
       fail('USAGE', `unknown option for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto'].includes(name)) {
+    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -134,7 +135,8 @@ function runLocal(exe, args, { forwardStderr, ...config } = {}) {
   const result = spawnSync(exe, args, { encoding: 'utf8', timeout: 10_000, ...config });
   if (result.error || result.status !== 0) {
     const err = result.stderr?.trim() || result.error?.code || `exit ${result.status}`;
-    fail('PREFLIGHT_FAILED', `${path.basename(exe)}: ${err}`);
+    const dirtyReturn = exe === res && args[0] === 'return' && result.status === 7;
+    fail(dirtyReturn ? 'NETROUTE_NOT_CLEAN' : 'PREFLIGHT_FAILED', `${path.basename(exe)}: ${err}`);
   }
   if (forwardStderr && result.stderr) process.stderr.write(result.stderr);
   return result.stdout.trim();
@@ -570,6 +572,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const ios = profile.platform === 'ios';
   const cache = installedCache(id, lease, checkLease, ios);
   const device = platform(profile, lease.target, invoke, ios ? undefined : cache);
+  const routes = networkRoutes(device, lease.target);
+  const routeSnapshot = netrouteSnapshot(root, id, lease.generation);
   const timestamp = () => ({ executedAt: executedAt ?? firstDispatch ?? new Date().toISOString() });
   const expectedRadios = radioBaseline(profile);
   const radios = radioJournal(root, id, { owner: context.by, project: context.project, task: context.task,
@@ -1814,8 +1818,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       status: final[field] === UNKNOWN || target[field] === UNKNOWN ? UNKNOWN
         : Object.hasOwn(target, field) && target[field] !== final[field] ? 'MISMATCH' : 'VERIFIED',
     }]));
+    const baseline = routeSnapshot.read();
+    let netroute = leaseLost ? { verdict: UNKNOWN } : await routes.probe();
+    if (!leaseLost) {
+      const expected = routeBaseline(baseline);
+      if (opts.restore && !ios) netroute = await routes.cleanup(netroute, expected, { restore: true });
+      netroute = { ...netroute, ...routeVerdict(netroute.fields, opts.restore ? expected : undefined) };
+    }
     const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
-      leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison,
+      leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison, netroute,
       ...(manual && { source }), ...(warnings.length && { warnings }), ...(opts.restore && {
         radioRestoreExpected: expectedRadios,
         ...(Object.keys(retainedReadback).length && { radioRestoreReadback: retainedReadback }),
@@ -1829,6 +1840,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if (leaseLost) fail(issue.kind, issue.message, receipt);
     if (opts.restore && warnings.length) fail(warnings[0].kind, warnings[0].message, receipt);
+    if (opts.restore && netroute.verdict === 'NOT_CLEAN') fail('NETROUTE_NOT_CLEAN', `${routeLine(netroute)}; ${routeRemedy(id, context)}`, receipt);
     if (issue && (opts.restore || opts.preset)) fail(issue.kind ?? 'RESTORE_UNVERIFIED', issue.message, receipt);
     if (Object.entries(target).some(([field, value]) => !retainedReadback[field] && (value === UNKNOWN || final[field] !== value))) {
       fail('RESTORE_UNVERIFIED', device.ios
@@ -2891,6 +2903,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           message: 'Log coverage is UNVERIFIED: no returned line establishes coverage at the receipt start time; older entries may have rolled out.',
         }) };
     },
+    netroute: async opts => {
+      if (opts.clear && ios) fail('DEVICE_UNSUPPORTED', 'netroute --clear is Android-only');
+      const before = await routes.probe();
+      const result = opts.clear ? await routes.cleanup(before, routeSnapshot.read()) : before;
+      return { device: id, observedAt: new Date().toISOString(), ...result, ...routeVerdict(result.fields) };
+    },
     'safe-state': safe,
     'hand-back': async opts => {
       outputAvailable(opts.receipt);
@@ -2911,7 +2929,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       let radioWarnings, radioObservation, radioPending;
       try { ({ warnings: radioWarnings, observation: radioObservation, pending: radioPending } = radioView(radios.state(), expectedRadios)); }
       catch { radioWarnings = [{ kind: 'RADIO_JOURNAL_UNVERIFIED', message: 'radio journal unavailable at return' }]; }
-      runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt'], { forwardStderr: true });
+      const release = runLocal(res, ['return', id, '--by', context.by, '--note', 'device kit hand-back; see named state receipt'],
+        { forwardStderr: true, timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe', fds[0]] });
+      const routeRow = release.split('\n').find(line => line.startsWith('netroute\t'));
+      const netroute = routeRow ? JSON.parse(routeRow.slice('netroute\t'.length)) : { verdict: UNKNOWN };
       let final = UNKNOWN;
       try {
         const observed = JSON.parse(runLocal(res, ['holder', id, '--by', context.by]));
@@ -2919,7 +2940,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         else if (observed.state === 'held' && observed.mine === 'no') final = 'returned; another holder acquired the device';
       } catch { /* Preserve unverified lease readback in the receipt. */ }
       const receipt = { ...state, ...timestamp(), stateObservedAt: state.observedAt, returnedAt: new Date().toISOString(),
-        lease: final, cleanup, radioObservation, radioWarnings, radioPending, ...(issue && { cleanupError: issue.message }) };
+        lease: final, cleanup, netroute, radioObservation, radioWarnings, radioPending, ...(issue && { cleanupError: issue.message }) };
       writeNew(opts.receipt, json(receipt));
       if (issue || final === UNKNOWN) fail('HANDBACK_UNVERIFIED', 'lease returned; cleanup or lease readback unverified', receipt);
       return receipt;
@@ -2982,8 +3003,43 @@ function stateValue(field, value) {
   return typeof value === 'boolean' ? value : UNKNOWN;
 }
 
+async function netrouteLease(id, [phase, by, project, task]) {
+  const profile = Object.hasOwn(profiles, id) && profiles[id];
+  if (!profile?.transport || profile.policy === 'never') return;
+  if (!['take', 'return'].includes(phase) || !by || !project || task === undefined) fail('USAGE', 'invalid netroute lease hook');
+  const context = { by, project, task };
+  const readLease = leaseReader(id, context, profile);
+  const checkLease = options => readLease({ ...options, cleanup: phase === 'return' });
+  const lease = checkLease();
+  checkDeviceHost(lease);
+  const snapshot = netrouteSnapshot(root, id, lease.generation);
+  const probe = fds => networkRoutes(platform(profile, lease.target, transport(profile, checkLease, fds)), lease.target).probe();
+  if (phase === 'take') {
+    if (profile.platform === 'android') {
+      requireResult(await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 2500 }), 'ADB server startup');
+    }
+    await lock('endpoint-' + id, checkLease, async (_label, fds) => {
+      const result = await probe(fds);
+      checkLease();
+      snapshot.save(result.fields);
+      console.error(`res: ${id}: netroute at take ${routeLine(routeVerdict(result.fields))}`);
+    }, { label: 'netroute-take', immediate: true });
+    return;
+  }
+  // res return holds the same endpoint flock through the actual release.
+  const result = await probe([3]);
+  checkLease();
+  const baseline = routeBaseline(snapshot.read());
+  const verdict = routeVerdict(result.fields, baseline);
+  const remediation = verdict.verdict === 'NOT_CLEAN' && routeRemedy(id, context);
+  console.log('netroute\t' + JSON.stringify({ ...result, ...verdict, baseline, ...(remediation && { remediation }) }));
+  console.error(`res: ${id}: netroute at return ${routeLine(verdict)}${remediation ? `; run ${remediation}; restore any remaining settings to the take baseline and retry` : ''}`);
+  if (remediation) process.exitCode = 7;
+}
+
 async function main() {
   const [verb, id, ...args] = process.argv.slice(2);
+  if (verb === 'netroute-lease') return netrouteLease(id, args);
   if (!verb || verb === '--help' || id === '--help') {
     console.log('res device VERB ID [options]');
     console.log('  Set RES_DEVICE_BY/PROJECT/TASK, use launcher identity, or pass --by/--project/--task.');
@@ -3041,14 +3097,17 @@ async function main() {
   }
   const parsed = parse(verb, args, true);
   let { by = process.env.RES_DEVICE_BY, project = process.env.RES_DEVICE_PROJECT, task = process.env.RES_DEVICE_TASK, ...opts } = parsed;
-  if ((!by || !project || !task) && (process.env.CODEX_WORKER_THREAD || process.env.CODEX_THREAD_ID || process.env.TRAECLI_THREAD_ID)) {
+  const legacyRoute = verb === 'netroute' && task === '';
+  if ((!by || !project || !task && !legacyRoute) && (process.env.CODEX_WORKER_THREAD || process.env.CODEX_THREAD_ID || process.env.TRAECLI_THREAD_ID)) {
     const { resolveTalkbackIdentity } = await import('./lib/worker-talkback.mjs');
     const worker = resolveTalkbackIdentity({ account: process.env.CODEX_WORKER_ACCOUNT, thread: process.env.CODEX_WORKER_THREAD });
     by ??= worker.name;
     project ??= worker.project;
     task ??= worker.task;
   }
-  if (![by, project, task].every(value => namePattern.test(value ?? ''))) fail('USAGE', 'valid --by, --project and --task are required');
+  if (![by, project, ...(legacyRoute ? [] : [task])].every(value => namePattern.test(value ?? ''))) {
+    fail('USAGE', 'valid --by, --project and --task are required');
+  }
   if (!Object.hasOwn(profiles, id)) fail('UNKNOWN_DEVICE', 'no profile for that registered resource');
   const profile = profiles[id];
   const { resolve } = projectView();
@@ -3110,23 +3169,26 @@ async function main() {
   emit({ ...result, ...leaseResult });
 }
 
-async function operate(verb, id, opts, profile, context, leased) {
+function checkDeviceHost(lease) {
   const host = os.hostname();
+  if (host === 'Bytedances-Mac-mini.local') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
+  // The controller keeps lease and registry checks local. An alternate
+  // hostname is allowed only for scratch fixture registries.
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
-  // Do not begin new work after a preempt notice. The existing exact-restore
-  // paths and verified hand-back are still available to the yielding holder.
+  if (controllerHost === 'unqualified' && !(process.env.RES_DIR && lease.target.startsWith('FAKE'))) {
+    fail('HOST_UNAVAILABLE', 'device operations require a registered host');
+  }
+}
+
+async function operate(verb, id, opts, profile, context, leased) {
+  // Yielding holders may still perform the exact baseline cleanup and return.
   const cleanup = verb === 'hand-back' || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
-    || verb === 'install' && Boolean(opts['restore-for']);
+    || verb === 'install' && Boolean(opts['restore-for']) || verb === 'netroute' && Boolean(opts.clear);
   const readLease = leased ?? leaseReader(id, context, profile);
   const checkLease = options => readLease({ ...options, cleanup });
   const lease = checkLease();
   if (!profile.transport) fail('DEVICE_UNQUALIFIED', `${id} has no qualified device backend`);
-  if (controllerHost === 'mini2') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
-  // The controller keeps lease and registry checks local. An alternate
-  // hostname is allowed only for scratch fixture registries.
-  if (controllerHost === 'unqualified' && !(process.env.RES_DIR && lease.target.startsWith('FAKE'))) {
-    fail('HOST_UNAVAILABLE', 'device operations require a registered host');
-  }
+  checkDeviceHost(lease);
   const steps = verb === 'run' ? readJson(opts.plan) : null;
   let plan;
   if (verb === 'run') {
@@ -3143,18 +3205,30 @@ async function operate(verb, id, opts, profile, context, leased) {
     // ADB may fork a persistent server. Start it before opening any lock
     // descriptors, using the same resolved tool and verified host transport.
     const start = await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 10_000 });
-    requireResult(start, 'ADB server startup');
+    if (verb !== 'netroute') requireResult(start, 'ADB server startup');
   }
   const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fds) => {
     const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared', fds);
     if (leased) return actions[verb](opts);
-    if (!plan) { emit(await actions[verb](opts)); return; }
+    if (!plan) {
+      const result = await actions[verb](opts);
+      emit(result);
+      if (verb === 'netroute') {
+        console.error(routeLine(result));
+        if (opts.clear && (result.verdict !== 'CLEAN' || result.failed.length)) process.exitCode = 1;
+      }
+      return;
+    }
     const completed = [];
     for (const [action, arguments_] of plan) {
       try {
         checkLease();
         setAction(action);
-        completed.push({ action, result: await actions[action](arguments_) });
+        const result = await actions[action](arguments_);
+        if (action === 'netroute' && arguments_.clear && (result.verdict !== 'CLEAN' || result.failed.length)) {
+          fail('NETROUTE_CLEAR_UNVERIFIED', routeLine(result), result);
+        }
+        completed.push({ action, result });
       } catch (error) {
         fail(error.kind ?? 'STEP_FAILED', error.message,
           { action, completed, cancelled: plan.length - completed.length - 1, ...(error.details && { evidence: error.details }) });

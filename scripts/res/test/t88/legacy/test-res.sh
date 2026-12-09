@@ -372,6 +372,8 @@ regression "$RES" "$ROOT/regression-after" "$ROOT/evidence/regression-after.txt"
 normalize_device_evidence() {
   sed -E \
     -e '/^res: warning: device take without --pid uses caller pid [0-9]+; pass --pid of a long-lived holder$/d' \
+    -e '/^res device: res: device lease for iphone11 is 2 h old or older$/d' \
+    -e '/^res: iphone11: netroute at return UNVERIFIED$/d' \
     -e 's/ · adb_device_lines=(unknown|[0-9]+) device_clients=(none|unknown|[0-9]+:(adb|devicectl)(,[0-9]+:(adb|devicectl))*)$//'
 }
 # These two synthetic device takes intentionally exercise the default PID.
@@ -380,6 +382,14 @@ normalize_device_evidence() {
 warnings=$(awk '/^res: warning: device take without --pid uses caller pid [0-9]+; pass --pid of a long-lived holder$/ {n++} END {print n+0}' "$ROOT/evidence/regression-after.txt")
 [ "$warnings" = 2 ] || fail "default-PID device warning count: $warnings"
 pass 'both default-PID device takes print the exact holder diagnostic'
+# The expired synthetic lease has no usable device transport. Item 5 must report
+# both exact return diagnostics once; keep every frozen output/exit comparison.
+for warning in 'res device: res: device lease for iphone11 is 2 h old or older' 'res: iphone11: netroute at return UNVERIFIED'; do
+  after=$(awk -v warning="$warning" '$0 == warning {n++} END {print n+0}' "$ROOT/evidence/regression-after.txt")
+  before=$(awk -v warning="$warning" '$0 == warning {n++} END {print n+0}' "$ROOT/evidence/regression-before.txt")
+  [ "$after" = 1 ] && [ "$before" = 0 ] || fail "new netroute return diagnostic count: before=$before after=$after"
+  pass 'expired lease return emits the exact new netroute diagnostic'
+done
 normalize_device_evidence <"$ROOT/regression-before/log.tsv" >"$ROOT/evidence/log-before.normalized.tsv"
 normalize_device_evidence <"$ROOT/regression-after/log.tsv" >"$ROOT/evidence/log-after.normalized.tsv"
 cmp "$ROOT/evidence/log-before.normalized.tsv" "$ROOT/evidence/log-after.normalized.tsv" || fail 'regression changed legacy log fields'

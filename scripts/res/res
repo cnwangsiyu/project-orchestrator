@@ -4772,6 +4772,18 @@ show_radio_baseline() {
   fi
 }
 
+netroute_lease_hook() {
+  local phase="$1" helper output rc=0
+  shift
+  helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-netroute.mjs"
+  [ -f "$helper" ] || return 0
+  output=$(node "$(dirname "$helper")/../device.mjs" netroute-lease "$1" "$phase" "${@:2}") || rc=$?
+  case "$rc" in
+    0|7) [ -z "$output" ] || printf '%s\n' "$output"; return "$rc" ;;
+    *) printf 'res: %s: netroute at %s UNVERIFIED\n' "$1" "$phase" >&2 ;;
+  esac
+}
+
 cmd_status() {
   [ "$#" -le 1 ] || die 'status accepts at most one resource id'
   [ -f "$REG" ] || die "no registry at $REG"
@@ -5006,6 +5018,7 @@ print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) els
       device_log=" · $(printf '%s\n' "$device_evidence" | awk -F'\t' '{printf "%s%s=%s", (NR>1 ? " " : ""), $1, $2}')" || device_log=' · device_clients=unknown'
     fi
     log take "$id" "$BY ($PROJECT${TASK:+/$TASK})" "$PURPOSE${UNTIL:+ · until $UNTIL}$device_log"
+    if [ "$REG_KIND" = device ] && [ -z "$OFFLINE" ]; then netroute_lease_hook take "$id" "$BY" "$PROJECT" "$TASK"; fi
     echo "took $id"
     if [ "$dev" != - ]; then show_radio_baseline take "$id"; fi
     show_notes "$id"
@@ -5056,6 +5069,37 @@ cmd_return() {
       owned_guard=1
     fi ;;
   esac
+  if [ "$REG_KIND" = device ] && [ "$REG_POLICY" != never ] &&
+     [ -f "$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-netroute.mjs" ]; then
+    local endpoint="$LOCKS/.device-kit-endpoint-$id.lock"
+    # hand-back passes its already-exclusive endpoint descriptor; raw return
+    # opens its own. Keep it held through the readback and lease removal.
+    if python3 -B -c 'import os,sys; sys.exit(not os.path.samestat(os.fstat(3), os.lstat(sys.argv[1])))' "$endpoint" 2>/dev/null; then
+      checked_device_return
+    else
+      [ ! -L "$endpoint" ] || die 'device endpoint lock is not a regular file'
+      ( umask 077; checked_device_return 3<>"$endpoint" )
+    fi
+    return $?
+  fi
+  finish_return
+}
+
+checked_device_return() {
+  if ! python3 -B -c 'import fcntl,os,stat,sys
+info=os.fstat(3)
+if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, os.lstat(sys.argv[1])): sys.exit(1)
+fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$endpoint" 2>/dev/null; then
+    printf 'res: %s: device transport busy or lock unverified; retry return\n' "$id" >&2
+    return 2
+  fi
+  [ -d "$LOCKS/$id.d" ] || { echo "$id was not held"; return 0; }
+  [ "$(field "$id" by)" = "$holder" ] || { printf 'res: %s: holder changed; retry return\n' "$id" >&2; return 2; }
+  netroute_lease_hook return "$id" "$holder" "$(field "$id" project)" "$(field "$id" task)" || return $?
+  finish_return
+}
+
+finish_return() {
   if [ "$holder" != "$BY" ]; then
     [ -n "$FORCE" ] && [ -n "$NOTE" ] || die "'$id' is held by $holder; only --force --note \"<why>\" may reclaim it"
     log reclaim "$id" "$BY" "from $holder: $NOTE"

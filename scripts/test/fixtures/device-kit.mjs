@@ -21,7 +21,8 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
     FIXTURE_WDA_HELPER: fileURLToPath(new URL('./device-kit-wda.cjs', import.meta.url)),
-    FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
+    FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)),
+    FIXTURE_NETROUTE_HELPER: fileURLToPath(new URL('./device-kit-netroute.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
   const read = () => JSON.parse(fs.readFileSync(state));
@@ -124,6 +125,7 @@ const logOutput = fallback => {
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
+if (tool === 'adb' && require(process.env.FIXTURE_NETROUTE_HELPER)({ args, s, save, out, error })) process.exit(0);
 const packageDump = () => {
   const version = s.androidCode ?? (s.androidAPK?.startsWith('version-three') ? '3' : s.androidAPK?.startsWith('version-two') ? '2' : '1');
   if (s.runtimeDump) return s.runtimeDump.replace('granted=false', 'granted=' + !!s.pmGranted);
