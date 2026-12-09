@@ -1003,7 +1003,6 @@ if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {
   catch (error) { die(error.message); }
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
-const contextWindow = contextPolicy.model_context_window;
 const workerConfig = (config, env) => ({
   ...config, ...workerShellConfig(),
   ...contextPolicy,
@@ -3034,7 +3033,7 @@ try {
     const resumedDigest=loadDigest();
     const resumed = await callWithWorkerSandbox('thread/resume', { threadId: opts.thread, model: opts.model, config,
       developerInstructions:[projectWorkerInstructions(resumedDigest), talkback.instructions, reviewHowTo].filter(Boolean).join('\n') }).catch(error => {
-      if (resSandboxConfig || contextWindow !== undefined) throw error;
+      if (resSandboxConfig || opts.context === 'large') throw error;
       return resumeFallback(error);
     });
     if (compactBeforeTurn) {
