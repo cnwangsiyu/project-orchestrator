@@ -1,13 +1,23 @@
 import { projectDataRoot, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { rulesShared } from './global-rules.mjs';
+import { settings as toolGuardSettings } from './tool-guard-state.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { canonicalPath } from './launch-paths.mjs';
 
-export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1' });
+const shimDir = fileURLToPath(new URL('../hooks/shims', import.meta.url));
+export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1',
+  PATH: [shimDir, ...(process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter).filter(entry => entry !== shimDir)].join(path.delimiter) });
+// macOS path_helper moves /usr/bin before the shims in login shells. Preserve
+// the launcher's initialized PATH for worker tools, not for interactive users.
+export function workerShellConfig() {
+  try { return process.platform === 'darwin' && toolGuardSettings().H3 ? { allow_login_shell: false } : {}; }
+  catch { return {}; }
+}
 const resStateRoot = () => canonicalPath(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
 export const containsPath = (root, file) => file === root || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
@@ -101,7 +111,7 @@ export function resWorkerSandboxVerified(response, config) {
   return null;
 }
 
-export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites, at most two concurrently per worker; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
+export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites, prefix KIT_LOCAL_SUITE=1, at most two concurrently per worker; shared suite admission still applies; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
 
 export const claudeWorkspacePreamble = (workspace, review = false) => [(review
   ? `The repository under review is ${workspace}. Read it with git -C or absolute paths. Make your own worktree for tests.`

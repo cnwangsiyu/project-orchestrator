@@ -52,6 +52,14 @@ if (process.argv[1]?.endsWith('/route.mjs') && config.routeFailure) {
 }
 const flag = (name) => { const i = process.argv.indexOf(`--${name}`); return i >= 0 ? process.argv[i + 1] : null; };
 const model = flag('model')?.toLowerCase(), account = flag('account');
+const fixtureCompletion = text => {
+  const reportFile = flag('report-file');
+  if (!reportFile) return text;
+  const report = 'DONE\n\n## Summary\n\n' + text + '\n';
+  if (reportFile === flag('out')) return report;
+  fs.writeFileSync(reportFile, report);
+  return text;
+};
 const terminalHandoff = ['size', 'quota', 'model-denial', 'model-not-found'].includes(config.mode);
 const source = model === config.source && account === (config.sourceAccount ?? 'trae')
   && !(terminalHandoff && flag('reroute-hop-at'));
@@ -189,7 +197,7 @@ globalThis.WebSocket = class {
       }
       if(this.interrupted&&source&&config.cancel==='failed'){turn.status='failed';turn.items=[];}
       if(this.interrupted&&config.cancel==='completed') {
-        turn.status='completed';turn.items.push({type:'agentMessage',text:'DONE original completed during queue choice'});
+        turn.status='completed';turn.items.push({type:'agentMessage',text:fixtureCompletion('DONE original completed during queue choice')});
       }
       if (config.sameTurnRequeue && this.midWorked && m.method === 'thread/read') delete turn.items;
       if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn);}
@@ -215,11 +223,12 @@ globalThis.WebSocket = class {
         const notify = (method, params) => this.onmessage?.({ data: JSON.stringify({ method, params: { threadId, turnId: 'turn', ...params } }) });
         if (!fail) {
           const emit=()=>{
+          const completionText = fixtureCompletion('DONE automatic replacement completed');
           notify('thread/tokenUsage/updated', { context: { model } });
           notify('item/started', { item: { type: 'agentMessage' } });
-          saveFixtureTurn(threadId,{id:'turn',status:config.childFails?'failed':'completed',items:[{type:'agentMessage',text:'DONE automatic replacement completed'}]});
+          saveFixtureTurn(threadId,{id:'turn',status:config.childFails?'failed':'completed',items:[{type:'agentMessage',text:completionText}]});
           notify('turn/completed', { turn: { id: 'turn', status: config.childFails ? 'failed' : 'completed',
-            items: [{ type: 'agentMessage', text: 'DONE automatic replacement completed' }] } });
+            items: [{ type: 'agentMessage', text: completionText }] } });
           };
           if(config.overlap&&fixtureQueueSuccessor) {
             const useful=config.overlap!=='newer-no-committed-work';
@@ -285,13 +294,13 @@ globalThis.WebSocket = class {
             await step('before-reminder',43*minute-1,()=>waiting(115));
             await step('reminder',43*minute,()=>waiting(112));
             await step('repeat',53*minute,()=>waiting(106));
-            notify('turn/completed',{turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE original completed'}]}});
+            notify('turn/completed',{turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:fixtureCompletion('DONE original completed')}]}});
           };
           void replay().finally(()=>{Date.now=realNow;});
           return;
         }
         const completeOriginal = () => {
-          notify('turn/completed', {turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE original completed'}]}});
+          notify('turn/completed', {turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:fixtureCompletion('DONE original completed')}]}});
           if(config.queueWhileReporting) {
             const realNow=Date.now;
             notify('queue/status',{state:'queued',position:501});

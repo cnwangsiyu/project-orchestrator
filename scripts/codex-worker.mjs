@@ -89,7 +89,7 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, workerShellConfig, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
@@ -417,8 +417,8 @@ const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '
 const freshReroute = cmd === 'start' && opts['reroute-hop-at'];
 const preamble = freshReroute && typeof opts['reroute-preamble'] === 'string' ? opts['reroute-preamble'] : null;
 const reportHowTo = opts['report-file'] && reportInstruction(opts['report-file'], opts['report-file'] === opts.out);
-const turnPrompt = text && [reportHowTo, text].filter(Boolean).join('\n\n');
-const initialPrompt = [preamble, turnPrompt].filter(Boolean).join('\n\n');
+const turnPrompt = text;
+const initialPrompt = [preamble, text].filter(Boolean).join('\n\n');
 const announceSuccessor = thread => {
   if (freshReroute && process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
 };
@@ -703,7 +703,7 @@ if (PATIENCE_MIN != null && !ROUTE_ARGS) die('--queue-patience-min requires --ro
 let routedMetadata;try {routedMetadata=opts['routed-seat']?JSON.parse(opts['routed-seat']):undefined;} catch {die('--routed-seat needs JSON');}
 const projectWorkerInstructions = (digest) => [workerInstructions(digest, {
   project: opts.project ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'project')) ?? routedMetadata?.project,
-}), workerResultInstructions, kitSuitePreamble].join('\n');
+}), workerResultInstructions, kitSuitePreamble, reportHowTo].filter(Boolean).join('\n');
 const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
   try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
     account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata});}
@@ -963,7 +963,7 @@ if (opts['needs-res']) {
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
 const contextWindow = traeContextWindow(PROF?.kind, opts.model, opts.context);
 const workerConfig = (config, env) => ({
-  ...config,
+  ...config, ...workerShellConfig(),
   ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
   shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },
@@ -2931,7 +2931,7 @@ try {
       process.send({kind:'reroute-successor-starting',thread:threadId,worker:tracker?.metadata()},error=>{if(error)finish(error);});
     });
     const ts = await call('turn/start', {
-      threadId, input: textInput(configured ? initialPrompt : `${talkback.instructions}\n\n${initialPrompt}`), effort: opts.effort, model: opts.model,
+      threadId, input: textInput(configured ? initialPrompt : [talkback.instructions, reportHowTo, initialPrompt].filter(Boolean).join("\n\n")), effort: opts.effort, model: opts.model,
       sandboxPolicy: opts.network !== undefined ? turnSandbox() : undefined,
     });
     if (stagedQueueSuccessor && (!(ts.turn?.id ?? ts.turnId) || ['failed','interrupted'].includes(ts.turn?.status)))
@@ -2959,7 +2959,7 @@ try {
     markOutputStart();
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId: opts.thread, input: textInput(resumed ? turnPrompt : `${talkback.instructions}\n\n${turnPrompt}`), effort: opts.effort, model: opts.model,
+      threadId: opts.thread, input: textInput(resumed ? turnPrompt : [talkback.instructions, reportHowTo, turnPrompt].filter(Boolean).join("\n\n")), effort: opts.effort, model: opts.model,
       sandboxPolicy: turnSandbox(), approvalPolicy: CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined,
     });
     if (PROF?.kind === 'trae' && opts.model) rememberThreadModel(PROF.home, opts.thread, opts.model);

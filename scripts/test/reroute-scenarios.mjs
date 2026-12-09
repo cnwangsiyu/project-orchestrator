@@ -517,7 +517,7 @@ try {
     assert.match(prompt, /Completed the first step/);
     assert.match(prompt, /Prior final truncated/);
     assert.ok(!prompt.includes(r.fixtureValue) && !prompt.includes('Omitted tail'));
-    assert.ok(prompt.endsWith(`${OWNER_MESSAGE_BOUNDARY}\n\nVerify the result of the first step.`));
+    assert.ok(prompt.endsWith(`${OWNER_MESSAGE_BOUNDARY}\n\nVerify the result of the first step.`), JSON.stringify(prompt.slice(-600)));
     assert.match(prompt, /Verify what the prior thread already did before redoing side effects/);
     const receipt = recovery(r);
     assert.equal(routeFlag(receipt.routeArgs, 'failure-kind'), 'infra');

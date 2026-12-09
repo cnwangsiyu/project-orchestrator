@@ -46,8 +46,8 @@ if (!args.includes('--sandbox') || args[args.indexOf('--sandbox') + 1] !== 'enab
 const id = resume || 'chat-' + process.pid;
 const send = row => console.log(JSON.stringify({ session_id: id, ...row }));
 const success = result => {
-  fs.writeFileSync(${JSON.stringify(path.join(task, 'report.md'))}, 'DONE\\n\\n## Summary\\n\\n' + result + '\\n');
-  send({ type: 'result', subtype: 'success', is_error: false, result });
+  const report = 'DONE\\n\\n## Summary\\n\\n' + result + '\\n';
+  send({ type: 'result', subtype: 'success', is_error: false, result: report });
 };
 send({ type: 'system', subtype: 'init', model });
 if (prompt.endsWith('wait')) {
@@ -121,18 +121,18 @@ try {
   assert.equal(completed.owner, owner);
   assert.equal(completed.account, 'cursor');
   assert.match(completed.thread, /^chat-/);
-  assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'fixture result\n');
+  assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'DONE\n\n## Summary\n\nfixture result\n');
   assert.ok(fs.readFileSync(completed.logFile, 'utf8').split('\n').filter(Boolean).map(JSON.parse)
     .some(row => row.type === 'result'));
 
   const successor = cursor([...start, '--reroute-hop-at', '1', '--reroute-preamble', '# Fresh-thread handoff'], 'Continue as successor');
   assert.equal(successor.status, 0, successor.stderr);
-  assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'fixture successor context\n');
+  assert.equal(fs.readFileSync(completed.outFile, 'utf8'), 'DONE\n\n## Summary\n\nfixture successor context\n');
 
   const resume = ['--account', 'cursor', 'turn', '--thread', completed.thread, '--owner', owner];
   const follow = cursor(resume, 'Resume fixture');
   assert.equal(follow.status, 0, follow.stderr);
-  assert.match(fs.readFileSync(completed.outFile, 'utf8'), /^resumed chat-/);
+  assert.match(fs.readFileSync(completed.outFile, 'utf8'), /^DONE\n\n## Summary\n\nresumed chat-/);
   const wrongOwner = cursor(resume.slice(0, -1).concat('b052274b-1f42-4cbb-9e20-337fe154fa04'), 'Resume fixture');
   assert.notEqual(wrongOwner.status, 0);
   assert.equal(cursor(resume, 'fixture fail').status, 1);

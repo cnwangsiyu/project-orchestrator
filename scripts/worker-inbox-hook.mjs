@@ -54,7 +54,7 @@ try {
   // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
   let rulesAvailable = false, rulesTimer;
   const seen = await Promise.race([
-    readSeen().then(value => { rulesAvailable = true; return value; }).catch(() => ({})),
+    Promise.resolve(inputStamp).then(() => readSeen()).then(value => { rulesAvailable = true; return value; }).catch(() => ({})),
     new Promise(resolve => { rulesTimer = setTimeout(() => resolve({}), 15); }),
   ]);
   clearTimeout(rulesTimer);

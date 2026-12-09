@@ -57,7 +57,7 @@ class CapTests(unittest.TestCase):
         record = json.loads(self.ledger.read_text())['machine.conf:' + SETTING]
         self.assertEqual(task['id'], record['task'])
         self.assertEqual(task['deadline'], (dt.date.fromisoformat(record['until']) + dt.timedelta(days=1)).isoformat() + 'T00:00:00Z')
-        self.assertEqual(task['blocker'], 'time:' + task['deadline'])
+        self.assertEqual(task['blocker'], 'resource:temporary cap review due ' + task['deadline'])
         self.assertIn('queue returns to baseline', task['next'])
         self.cap(HOST, 'MAX_CLAIMS=3', when='+3d')
         task_after, = self.tasks()

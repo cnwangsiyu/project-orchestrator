@@ -57,7 +57,7 @@ def run(state, direct, parent, name, timeout, argv):
                     try: return supervise(keep, parent, timeout, argv)
                     finally: os.close(keep)
         if not warned:
-            hint = f"; use scripts/test/run-all.mjs --files {name}" if direct else ""
+            hint = f"; use node scripts/test/run-all.mjs --on devbox --files {name}" if direct else ""
             print(f"kit suites: waiting for main-mini admission{hint}", file=sys.stderr, flush=True)
             warned = True
         time.sleep(0.5)

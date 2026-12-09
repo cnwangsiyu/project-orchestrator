@@ -174,7 +174,7 @@ def board(root, record):
     active = record["active"]
     args = ["node", str(script), "set", record["task"], "--project", OWNER_PROJECT,
             "--title", "Review temporary cap: " + location, "--state", "blocked" if active else "done",
-            "--deadline", deadline if active else "", "--blocker", "time:" + deadline if active else "",
+            "--deadline", deadline if active else "", "--blocker", "resource:temporary cap review due " + deadline if active else "",
             "--next", f"Rules owner: {lift} when {record['liftWhen']}; otherwise renew with a new review date." if active else "Cap lifted; baseline restored.",
             "--note", f"review-by={record['until']} {record['note']}".strip()]
     # RES_DIR overrides are isolated from the rules owner's live board.

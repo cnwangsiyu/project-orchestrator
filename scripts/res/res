@@ -3685,7 +3685,9 @@ try:
         print_scores()
         print_build_capacity()
         if not request:
-            machine_helpers['overdue_limits'](root, datetime.datetime.now(datetime.timezone.utc).date())
+            from pathlib import Path
+            from caps import show_diagnostics
+            show_diagnostics(Path(root))
     if action == 'scores':
         print_status_capacity()
         committed = True; sys.exit(0)
@@ -5245,8 +5247,6 @@ case "${1:-}" in
       if local_registry_dynamic; then
         local_controller status local || printf '\nLocal capacity: closed (local controller unavailable)\n'
       fi
-      cap_helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/caps.py"
-      if [ -f "$cap_helper" ]; then "$RES_PYTHON" -B "$cap_helper" "$RES_DIR" status; fi
     fi
     if [ -f "$RES_DIR/mini2-config.json" ]; then mini2_controller status; fi ;;
   cap) shift; exec "$RES_PYTHON" -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/caps.py" "$RES_DIR" "$@" ;;

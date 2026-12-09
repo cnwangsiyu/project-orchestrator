@@ -37,7 +37,7 @@ try {
     fs.statSync(sentinel('two'), { throwIfNoEntry: false })?.size > 0);
   assert.ok(Number(fs.readFileSync(sentinel('one'), 'utf8')) >= 15);
   const direct = start('fixture-scenarios.mjs', 'direct');
-  await until(() => direct.stderr.includes('use scripts/test/run-all.mjs --files fixture-scenarios.mjs'));
+  await until(() => direct.stderr.includes('use node scripts/test/run-all.mjs --on devbox --files fixture-scenarios.mjs'));
   assert.equal(fs.existsSync(sentinel('fixture-scenarios.mjs')), false);
   const c = start('three');
   await until(() => fs.existsSync(sentinel('three')));

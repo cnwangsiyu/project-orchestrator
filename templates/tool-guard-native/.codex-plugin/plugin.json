@@ -1,0 +1,6 @@
+{
+  "name": "kit-tool-guard",
+  "version": "1.0.0",
+  "description": "Optional project-orchestrator Bash guidance (disabled until nativeHooks is enabled).",
+  "hooks": "./hooks.json"
+}

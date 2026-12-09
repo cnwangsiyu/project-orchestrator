@@ -633,8 +633,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     childArgs.push('--thread',from.threadId);
   }
   childArgs.push('--reroute-hop-at', String(record.t));
-  for (const key of ['owner', 'brief', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
-    const value = sizeHandoff && key === 'brief' ? brief : opts[key];
+  for (const key of ['owner', 'brief', 'log', 'out', 'task-dir', 'report-file', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
+    const value = sizeHandoff && key === 'brief' ? brief : key === 'task-dir' ? taskDir
+      : key === 'report-file' ? opts[key] ?? (opts.sandbox === 'read-only' && !opts['needs-res'] ? opts.out : path.join(taskDir, 'report.md')) : opts[key];
     if (typeof value === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
       const i = childArgs.indexOf(`--${key}`);
       if (i >= 0) childArgs.splice(i, 2);
