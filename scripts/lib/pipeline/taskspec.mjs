@@ -7,6 +7,7 @@ import { VERSION, array, object, idOK, modelSelector, modelId, unique, clone, fr
 
 export const CATEGORIES = Object.freeze(['lookup', 'extract', 'analysis', 'research', 'implement', 'implement-hard', 'ui-browser',
   'debug', 'review', 'review-high', 'design', 'docs', 'draft', 'build-run', 'browser', 'computer-use', 'claude-tools', 'science', 'image-gen', 'image-read', 'second-opinion']);
+export const isBrowserLane = category => ['browser', 'ui-browser', 'computer-use'].includes(category);
 const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'read-only', 'runs-tests', 'signing', 'fresh', 'json', 'verbose', 'table', 'no-redeem', 'dry',
   'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
@@ -115,9 +116,11 @@ export function createTaskSpec(input) {
   const resRequested = f['needs-res'] === true;
   const needsDevice = f['needs-device'] === true;
   if (needsDevice && f.sandbox) fail('DEVICE_SANDBOX_CONFLICT', '--needs-device requires danger-full-access and cannot use an explicit bounded sandbox.');
-  const writes = f['read-only'] ? false : (f.writes ?? input.writes ?? ['implement', 'implement-hard', 'debug', 'science', 'docs', 'draft', 'ui-browser', 'build-run', 'computer-use', 'claude-tools', 'image-gen'].includes(cat));
+  const browserLane = isBrowserLane(cat);
+  const writes = f['read-only'] || (browserLane && f.sandbox === 'read-only' && !f.writes) ? false
+    : (f.writes ?? input.writes ?? ['implement', 'implement-hard', 'debug', 'science', 'docs', 'draft', 'ui-browser', 'build-run', 'computer-use', 'claude-tools', 'image-gen'].includes(cat));
   const fullAccess = f.signing || (input.sandbox === 'danger-full-access' && !f['read-only']);
-  const sandbox = needsDevice || needsCli.length || f['needs-git-write'] ? 'danger-full-access' : f.sandbox ??
+  const sandbox = browserLane || needsDevice || needsCli.length || f['needs-git-write'] ? 'danger-full-access' : f.sandbox ??
     (fullAccess ? 'danger-full-access'
       : resRequested ? (f['read-only'] || (!writes && !(f['runs-tests'] ?? input.runsTests)) ? 'read-only' : 'workspace-write')
       : input.sandbox ?? 'workspace-write');
@@ -203,7 +206,7 @@ export function createTaskSpec(input) {
     floor: clone(input.floor ?? { profileIds: [], previousAttemptIds: [], relationVersion: VERSION, historyStatus: failures || autoRerouteDepth || f['previous-attempt'] ? 'UNKNOWN' : 'KNOWN' }),
     authorAttemptId: input.authorAttemptId ?? null, againstAttemptId: input.againstAttemptId ?? null,
     cwd: f.cwd ?? input.cwd ?? '.', taskDir: f['task-dir'] ?? input.taskDir ?? '.', sandbox, sandboxCeiling: ceiling,
-    needsCli, ...(needsRes ? { needsRes } : {}), readOnlyByInstruction: needsCli.length > 0 && !writes,
+    needsCli, ...(needsRes ? { needsRes } : {}), readOnlyByInstruction: (browserLane || needsCli.length > 0) && !writes,
     allowedOrigins, allowedApps: apps, deviceId: input.deviceId ?? null, ownTestApp: input.ownTestApp === true,
     signingManifestRef: input.signingManifestRef ?? null, approvalRefs: unique([...array(input.approvalRefs), ...list(f['user-ok'])]),
     autoRerouteDepth, notifyBy: input.notifyBy ?? null, timezone: input.timezone ?? 'America/Los_Angeles',
@@ -225,6 +228,7 @@ export function deriveReview(task, { role = 'second', authorAttemptId = null, ar
   for (const k of ['writes', 'signing', 'runs-tests', 'author', 'against', 'apps', 'origins', 'failures', 'previous-attempt', 'actual', 'auto-reroute-depth', 'failure-kind', 'no-browser-preflight']) delete flags[k];
   for (const scope of ['browser-kind', 'browser-origins', 'computer-use-apps']) delete flags[scope];
   return createTaskSpec({ ...task, category: task.category==='review-high'||['A','D'].includes(task.reviewClass)?'review-high':'review', flags, role, writes: false, runsTests: false,
+    ...(isBrowserLane(task.category) ? { sandbox: 'read-only' } : {}),
     previousAttempts: [], failures: 0, autoRerouteDepth: 0, floor: { profileIds: [], previousAttemptIds: [], relationVersion: task.floor.relationVersion, historyStatus: 'KNOWN' },
     authorAttemptId, againstAttemptId: null, artifactRevision, selectionCause: 'initial', qualityEscalation: null });
 }

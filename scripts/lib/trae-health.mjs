@@ -103,7 +103,8 @@ export const readHealthStatus = home => read(home).status==='UNKNOWN'?'UNKNOWN':
 // or page access. A pairing file alone cannot establish browser availability.
 export const readTraeBrowserHealth = (name, profile) => {
   const paired = process.env.PLAYWRIGHT_EXTENSION_TOKEN_FILE || path.join(os.homedir(), '.trae', 'playwright-extension-token');
-  if (!fs.existsSync(paired) || !profile?.hub) return { traeBrowser: false };
+  if (!profile?.hub) return { traeBrowser: false, browserError: 'TRAE hub is not configured' };
+  if (!fs.existsSync(paired)) return { traeBrowser: false, browserError: 'Playwright Extension pairing file is missing' };
   try {
     const result = JSON.parse(execFileSync(process.execPath,
       [fileURLToPath(new URL('../codex-worker.mjs', import.meta.url)), '--account', name, 'browser-health'],

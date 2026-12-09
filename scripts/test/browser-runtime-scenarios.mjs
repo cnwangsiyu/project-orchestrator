@@ -34,7 +34,7 @@ const readBrowserRuntime = (name, profile, options) => {
 };
 const acquire = (category = 'browser', extra = {}) => acquireRoute(parseTaskSpec([category,
   '--impact', 'throwaway', ...(category === 'computer-use' ? ['--apps', 'com.apple.calculator'] : [])],
-  { taskId: 'runtime-fixture', requestId: 'runtime-fixture' }), { root, env, readBrowserRuntime,
+  { taskId: 'runtime-fixture', requestId: 'runtime-fixture', sandboxCeiling: 'danger-full-access' }), { root, env, readBrowserRuntime,
   readAccount: () => { throw Error('unexpected account refresh'); }, readClaude: () => { throw Error('unexpected Claude refresh'); }, ...extra });
 const route = context => { const plan = routePure(context.task, context.snapshot); return { plan, view: renderPlan(plan, context) }; };
 try {
@@ -66,13 +66,13 @@ try {
     const { plan, view } = route(acquire(category));
     assert.equal(plan.kind, 'launch', JSON.stringify(view.why));
     assert.equal(view.pick.account, 'ttadk');
-    if (category === 'browser') assert.equal(view.pick.sandbox, 'read-only');
+    assert.equal(view.pick.sandbox, 'danger-full-access');
   }
   assert.equal(probes, 6, 'each route rechecks both accounts inside the cache TTL');
   const missingConfig = path.join(profiles.ttadk.home, 'config.toml');
   fs.writeFileSync(missingConfig, '[mcp_servers.node_repl]\ncommand = "/missing/bin/node_repl"\n');
   let result = route(acquire());
-  assert.equal(result.view.pick.account, 'main'); assert.equal(result.plan.kind, 'blocked', 'personal quota still asks');
+  assert.equal(result.view.pick.account, 'main'); assert.equal(result.view.pick.sandbox, 'danger-full-access'); assert.equal(result.plan.kind, 'blocked', 'personal quota still asks');
   assert.match(JSON.stringify(result.plan.rejected), /ttadk browser runtime command missing or not executable/);
   assert.match(result.view.why.join(' '), /ttadk browser runtime/);
   fs.writeFileSync(path.join(profiles.main.home, 'config.toml'), '[mcp_servers.other]\ncommand = "fixture"\n');
@@ -106,5 +106,26 @@ try {
   const before = probes;
   acquire('browser', { env: { ...env, ROUTE_NOW: String(now) }, readBrowserRuntime: () => { throw Error('offline replay probed host'); } });
   assert.equal(probes, before);
+  const traeModels = ['gpt-6.2-sol', 'gpt-6.1-sol'];
+  fs.writeFileSync(accounts, JSON.stringify({ ...profiles, trae: { kind: 'trae', home: tmp, models: traeModels } }));
+  const withTrae = ready => acquire('browser', { readAccount: name => {
+    assert.equal(name, 'trae');
+    const t = Date.now();
+    return { name, kind: 'trae', healthy: true, live: true, models: traeModels, traeBrowser: ready,
+      ...(ready ? {} : { browserError: 'Playwright Extension pairing file is missing' }),
+      quota: { sampledAt: t, daily: Object.fromEntries(traeModels.map(model => [model, { used: 1, limit: 80, resetsAt: t + 3600000 }])) },
+      load: Object.fromEntries(traeModels.map(model => [model, { percent: 1, t }])) };
+  } });
+  const healthyTrae = withTrae(true);
+  const traeView = route(healthyTrae).view;
+  assert.equal(traeView.pick.account, 'trae');
+  assert.equal(traeView.pick.sandbox, 'danger-full-access');
+  for (const model of traeModels) {
+    assert.ok(!traeView.plan.rejected.some(row => row.candidate?.accountId === 'trae' && row.candidate.modelId === model
+      && /^(CAPABILITY_BROWSER|BROWSER_RUNTIME_UNAVAILABLE)$/.test(row.reason.code)));
+  }
+  const missingTrae = route(withTrae(false)).view;
+  assert.equal(missingTrae.pick.account, 'ttadk');
+  assert.match(missingTrae.why.join(' '), /TRAE signed-in browser unavailable:.*Playwright Extension pairing file is missing/);
   console.log('PASS fresh browser runtime: present/missing app and executable, host down, desktop, TTL, replay, fallback order and why');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

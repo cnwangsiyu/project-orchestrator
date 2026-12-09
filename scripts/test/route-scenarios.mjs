@@ -451,6 +451,7 @@ for (const [sc,args,oldWant,oldNote] of CASES) {
     const env = { PLAYWRIGHT_EXTENSION_TOKEN_FILE: token };
     for(const sc of ['ttOutTrae','traeBrowserB','ttAndTrae']) {
       const a=S[sc].codex.find(a=>a.kind==='trae');
+      a.traeBrowser=true;
       a.load={'gpt-6.1-sol':{percent:42,t:now}};
       a.quota={sampledAt:now,daily:{'gpt-6.1-sol':{used:20,limit:80,depleted:false,resetsAt:now+h}}};
     }
@@ -460,10 +461,11 @@ for (const [sc,args,oldWant,oldNote] of CASES) {
     const healthyBridge = S.ttAndTrae.codex.find(a=>a.kind==='trae');
     healthyBridge.traeBrowser = false;
     assert.equal(parseRouteJSON(run('ttAndTrae',['browser'],env)).pick.account,'ttadk', 'MCP health failure survives a present pairing file');
-    delete healthyBridge.traeBrowser;
+    healthyBridge.traeBrowser = true;
     assert.equal(parseRouteJSON(run('ttAndTrae',['ui-browser','--impact','service'],env)).pick.account,'trae');
     const trae = parseRouteJSON(run('ttOutTrae', ['browser', '--origins', 'example.com'], env));
     assert.equal(trae.pick.account, 'trae'); assert.equal(trae.pick.launcher, 'codex-worker');
+    assert.equal(trae.pick.sandbox, 'danger-full-access');
     assert.ok(trae.why.some((s) => /TRAE via Playwright extension in the user's Chrome/.test(s)));
     assert.ok(trae.allNotes.some((s) => /not enforced technically on TRAE/.test(s)));
     assert.match(trae.pick.command, /--browser-origins/); assert.match(trae.pick.command, /example\.com/);
@@ -477,6 +479,7 @@ for (const [sc,args,oldWant,oldNote] of CASES) {
     S.noDesktopPath={...S.ttOutTrae,codex:S.ttOutTrae.codex.filter(a=>a.kind!=='ttadk')};
     const noPersonalDesktop = parseRouteJSON(run('noDesktopPath', ['computer-use', '--apps', 'com.apple.Notes'], env));
     assert.equal(noPersonalDesktop.pick, null); assert.equal(noPersonalDesktop.blocked, true); assert.ok(noPersonalDesktop.plan.rejected.some(p=>p.reason.code==='CAPABILITY_DESKTOP_TOOL'));
+    for(const sc of ['ttOutTrae','traeBrowserB','ttAndTrae']) delete S[sc].codex.find(a=>a.kind==='trae').traeBrowser;
     const absent = parseRouteJSON(run('ttOutTrae', ['browser']));
     assert.equal(absent.pick.vendor, 'claude'); assert.ok(absent.needsUserOK.some((s) => /personal quota/.test(s)));
     const personal = parseRouteJSON(run('traeBrowserB', ['browser']));

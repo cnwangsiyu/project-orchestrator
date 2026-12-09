@@ -108,6 +108,7 @@ import { sizeLimits, threadSize, freshThreadRoute } from './lib/worker-thread-si
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
 import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
+import { serveIdentity } from './browser-identity.mjs';
 import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
@@ -1389,6 +1390,14 @@ const TRAE_PLAYWRIGHT_SERVER = PROF?.kind === 'trae' ? { enabled: TRAE_EXTENSION
 const TRAE_MCP_CONFIG = TRAE_PLAYWRIGHT_SERVER ? { mcp_servers: { playwright: TRAE_PLAYWRIGHT_SERVER } } : null;
 if (TRAE_BROWSER_REQUEST && !TRAE_EXTENSION_BROWSER)
   die('BLOCKED browser preflight: Playwright Extension pairing file is missing. Pair the extension in Chrome and configure PLAYWRIGHT_EXTENSION_TOKEN_FILE.', 1);
+let browserProof;
+const browserProofInstruction = async () => {
+  if (PROF?.kind === 'trae' || !BU_ORIGINS.length || opts.sandbox !== 'danger-full-access') return null;
+  // Own the listener in this follower: do not grant other loopback ports or
+  // persist an approval for a port that might later belong to another service.
+  browserProof = await serveIdentity({ minutes: 30, once: true });
+  return `Before accessing task sites, use a task-created tab to open the launcher-provided browser identity page ${browserProof.url} and check it shows exactly ${browserProof.token}. If it does not, report BLOCKED. This page is pre-approved; do not start another identity server.`;
+};
 const originAllowed = (origin) => {
   let host = ''; try { host = new URL(origin).hostname; } catch { return false; }
   return BU_ORIGINS.some((p) => p === '*' || p === origin || (p.startsWith('*.') ? host === p.slice(2) || host.endsWith(p.slice(1)) : host === p));
@@ -1708,7 +1717,7 @@ const finish = async (code) => {
     if(queue?.turnId!==activeTurn.turnId||!['waiting','queued'].includes(queue.state)||queue.reporting||queue.completing)
       settleQueueChoice({account:account??'main',thread:activeTurn.threadId,turn:activeTurn.turnId},'ended');
   }
-  done = true; stopFollowing();
+  done = true; stopFollowing(); browserProof?.close();
   try { await redactEndedTurn(); } catch { console.error('redaction warning: turn-end redaction could not complete'); }
   ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
   pending.clear();
@@ -1807,13 +1816,15 @@ const REPLIES = {
     if (!origin) { const u = pick('url'); try { origin = u ? new URL(u).origin : null; } catch {} }
     const isCU = fromRepl && /"connector_id":"(unified-)?computer-use"|computer.?use/i.test(blob) && !!app;
     const isBU = fromRepl && /"connector_id":"browser-use"|browser.?use|origin/i.test(blob) && !!origin;
-    const ok = (isCU && CU_APPS.includes(app)) || (isBU && originAllowed(origin));
+    const proof = isBU && browserProof?.server.listening && Date.now() < browserProof.expiresAt
+      && origin === new URL(browserProof.url).origin;
+    const ok = (isCU && CU_APPS.includes(app)) || (isBU && (proof || originAllowed(origin)));
     if (opts.log) try {
       appendWorkerLog(JSON.stringify({ accessApproval: { server: p?.serverName ?? null, kind: isBU ? 'origin' : isCU ? 'app' : 'unknown', target: (isBU ? origin : app) ?? null,
         decision: ok ? 'accept' : 'decline', at: Date.now(), ...(isCU || isBU ? {} : { raw: blob.slice(0, 2000) }) } }) + '\n');
     } catch {}
     if (!ok && isBU) console.error(`browser-origin declined: ${origin} is not in --browser-origins (${BU_ORIGINS.join(',') || 'none'}). A redirect to a login/SSO host usually means the site is not signed in on that domain in the user's Chrome, or the brief opened the wrong domain; not a wrong browser or machine.`);
-    return ok ? { action: 'accept', content: {}, _meta: { persist: 'session' } } : { action: 'decline' };
+    return ok ? { action: 'accept', content: {}, ...(proof ? {} : { _meta: { persist: 'session' } }) } : { action: 'decline' };
   },
   'item/tool/call': () => ({ contentItems: [{ type: 'inputText', text: 'Not available in this session.' }], success: false }),
   'item/tool/requestUserInput': (p) => ({ answers: Object.fromEntries((p.questions ?? []).map((q) => [q.id, { answers: [NO_USER] }])) }),
@@ -2958,7 +2969,6 @@ try {
     });
     await waitBrowserTools(threadId);
     markOutputStart();
-    const submittedAt = Date.now();
     if(stagedQueueSuccessor) await new Promise((resolve,reject)=>{
       const finish=error=>{process.off('message',allow);process.off('disconnect',lost);if(error)reject(error);else resolve();};
       const allow=message=>{if(message?.kind==='queue-successor-may-submit')finish();};
@@ -2966,8 +2976,10 @@ try {
       process.on('message',allow);process.once('disconnect',lost);
       process.send({kind:'reroute-successor-starting',thread:threadId,worker:tracker?.metadata()},error=>{if(error)finish(error);});
     });
+    const launchPrompt = [await browserProofInstruction(), ...(!configured ? [talkback.instructions, reportHowTo] : []), initialPrompt].filter(Boolean).join('\n\n');
+    const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId, input: textInput(configured ? initialPrompt : [talkback.instructions, reportHowTo, initialPrompt].filter(Boolean).join("\n\n")), effort: opts.effort, model: opts.model,
+      threadId, input: textInput(launchPrompt), effort: opts.effort, model: opts.model,
       sandboxPolicy: opts.network !== undefined ? turnSandbox() : undefined,
     });
     if (stagedQueueSuccessor && (!(ts.turn?.id ?? ts.turnId) || ['failed','interrupted'].includes(ts.turn?.status)))
@@ -2993,9 +3005,10 @@ try {
     saveLaunch(account ?? 'main', opts.thread, { ...opts, 'auto-reroute-depth': REROUTE_DEPTH }, resolveOwner(opts.owner), { ...modelEvidence(), rolloutFile: sessionPath, rulesVersion });
     await waitBrowserTools(opts.thread);
     markOutputStart();
+    const launchPrompt = [await browserProofInstruction(), ...(!resumed ? [talkback.instructions, reportHowTo] : []), turnPrompt].filter(Boolean).join('\n\n');
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId: opts.thread, input: textInput(resumed ? turnPrompt : [talkback.instructions, reportHowTo, turnPrompt].filter(Boolean).join("\n\n")), effort: opts.effort, model: opts.model,
+      threadId: opts.thread, input: textInput(launchPrompt), effort: opts.effort, model: opts.model,
       sandboxPolicy: turnSandbox(), approvalPolicy: CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined,
     });
     if (PROF?.kind === 'trae' && opts.model) rememberThreadModel(PROF.home, opts.thread, opts.model);

@@ -62,6 +62,7 @@ globalThis.WebSocket = class {
     const m = JSON.parse(raw);
     if (m.id == null) return;
     if (config.rpc) fs.appendFileSync(config.rpc, JSON.stringify(m) + '\n');
+    if (!m.method) return;
     if (config.rejectContext && m.method === 'thread/resume') {
       setImmediate(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, error: { message: 'fixture rejects thread config' } }) })); return;
     }
@@ -80,7 +81,21 @@ globalThis.WebSocket = class {
           threadId: config.thread ?? 'thread-fixture', turnId: turn.id, item: { id: 'ask-shell', type: 'commandExecution' } } }) });
         this.keepAlive = setInterval(() => {}, 1000);
       }
-      else setTimeout(() => {
+      else setTimeout(async () => {
+        if (config.browserProof) {
+          const [, url, marker] = m.params.input[0].text.match(/identity page (http:\/\/127\.0\.0\.1:\d+\/identity) and check it shows exactly (\S+)\./);
+          const origin = new URL(url).origin;
+          const request = (id, target) => this.onmessage?.({ data: JSON.stringify({ id, method: 'mcpServer/elicitation/request', params: {
+            serverName: 'node_repl', connector_id: 'browser-use', origin: target,
+          } }) });
+          request('proof', origin);
+          request('other-loopback', `http://127.0.0.1:${new URL(url).port === '1' ? '2' : '1'}`);
+          request('other-site', 'https://example.test');
+          request('task-site', 'https://cloud.tiktok-row.net');
+          const page = await fetch(url);
+          if (!page.ok || (await page.text()).trim() !== marker) throw Error('fixture identity page did not return the launcher marker');
+          request('closed-proof', origin);
+        }
         if (config.writeOut) fs.writeFileSync(config.writeOut, 'worker deliverable\n');
         this.onmessage?.({ data: JSON.stringify({ method: 'turn/completed', params: { threadId: config.thread ?? 'thread-fixture',
         turn: { ...turn, status: config.fail ? 'failed' : 'completed', items: [{ type: 'agentMessage', text: config.final ?? 'DONE fixture completed\nsecond line' }] } } }) });
