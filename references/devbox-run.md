@@ -1081,6 +1081,15 @@ the new holder's lease is preserved. One shard's failure does not skip others.
 and return status; unreachable evidence is reported as `unknown`. Unconfirmed
 cleanup exits 70 and keeps the cleanup-pending marker. The wrapper should wait
 for stop and the runner to finish cleanup and return their leases.
+
+`run-all.mjs` and `land.mjs` pass TERM, INT, HUP and timeout through an
+owned cancellation path. The detached suite cleanup broker keeps the runner's
+pipes open and requests the same cleanup if the suite or gate owner dies.
+Use the `fixture evidence:` directory printed at dispatch: its parent contains
+`cleanup-status.json` for interrupted or retained runs, and the devbox subdirectory
+contains the UUID-specific `stop-*.json` receipts. A failed cleanup check leaves
+the exact unverified reservation in place; it is not permission to reclaim other
+holders or infer remote cleanup from a missing process on the main mini.
 Sending TERM to a PID recovered from an old file can stop a different task.
 
 Every command starts a new session and process group using `setsid(2)`. A Linux subreaper
