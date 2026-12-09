@@ -1024,11 +1024,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       && (!opts['wda-name'] || row.name === opts['wda-name']));
     if (!rows.length) fail('OWNER_UNVERIFIED', 'expected a registered WDA runner distinct from the target');
     const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    const toolLookup = fs.readFileSync(path.join(here, 'res/device-tools.sh'), 'utf8');
     let runner = rows.length === 1 ? rows[0] : undefined;
     if (!runner) {
       for (const row of rows) {
         const status = await invoke('python3', ['-B', '-c', source, lease.target, row.bundle,
-          ...profile.wda.viewport.map(String), 'runner-status'], { timeout: 10_000 });
+          ...profile.wda.viewport.map(String), toolLookup, 'runner-status'], { timeout: 10_000 });
         if (status.code === 0 && !status.timedOut) { runner = row; break; }
       }
       if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
@@ -1044,14 +1045,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
     let recovery;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
-      lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle,
+      lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
     for (let attempt = 0; attempt < 2; attempt++) {
       let failure;
       if (!session || cold) {
         const ready = Promise.withResolvers();
         let pipe, buffer = '';
-        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy }), ...profile.wda.viewport.map(String), 'session'];
+        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, toolLookup }), ...profile.wda.viewport.map(String), 'session'];
         const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
           'wda-session', source, ...args], { deviceTool: 'pymobiledevice3', timeout: 160_000,
           onInput: value => { pipe = value; }, onStdout: chunk => {
@@ -1086,7 +1087,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Identity and configuration mismatches remain explicit refusals.
       const recoverable = (['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE'].includes(failure.status)
         || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
-        && !['RUNNER_IDENTITY_MISMATCH'].includes(failure.reasonCode)
+        && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
       if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
         { ...failure, recovery, nextCommand });
@@ -1106,7 +1107,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     runnerBackend = async (mode, request) => {
       const extra = mode === 'interaction' ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
-        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
+        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
       { timeout: mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (result.code !== 0 || result.timedOut) {
         fail(mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');

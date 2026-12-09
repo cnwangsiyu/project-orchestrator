@@ -230,11 +230,18 @@ def owns_listener(proxy, port):
 
 
 @contextmanager
-def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, bootstrap=False):
+def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, bootstrap=False, tool_lookup=None):
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
-    proxy = subprocess.Popen(['iproxy', '-u', target, '-l', '-s', '127.0.0.1', f'{port}:8100'],
+    proxy_tool = 'iproxy'
+    if tool_lookup:
+        lookup = subprocess.run(['/bin/bash', '-c', tool_lookup + '\nres_device_tool iproxy'],
+                                capture_output=True, text=True, timeout=2)
+        if lookup.returncode != 0 or not lookup.stdout.strip():
+            raise WdaUnavailable('iproxy is not installed or executable on the device host', 'HOST_TOOL_MISSING')
+        proxy_tool = lookup.stdout.strip()
+    proxy = subprocess.Popen([proxy_tool, '-u', target, '-l', '-s', '127.0.0.1', f'{port}:8100'],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         client = client_type(proxy, port, session, width, height)
@@ -272,7 +279,7 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
 
 def run(target, session, request, width, height):
     desired = request['desired']
-    with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle']) as client:
+    with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
         before = client.read_radios()
         final = dict(before)
         changed = []
@@ -409,7 +416,7 @@ wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, Key
 def run_tap(target, session, request, width, height):
     if request.get('checkBinding') is True:
         try:
-            with usb_wda(TestTap, target, session, width, height, calibrate=False, runner=request['runnerBundle']) as client:
+            with usb_wda(TestTap, target, session, width, height, calibrate=False, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
                 client.binding(request['bundle'])
                 return dict(status='PASS')
         except TapRefused as exc:
@@ -421,7 +428,7 @@ def run_tap(target, session, request, width, height):
     tapped = False
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     try:
-        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle']) as client:
+        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
             client.guard(bundle, pid, name)
             if request.get('readOnly') is True:
                 return dict(status='PASS')
@@ -568,7 +575,7 @@ class SystemAlert(TestTap):
 def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     try:
-        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle']) as client:
+        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
             first = client.sample_alert(request)
             if first is None:
                 return dict(status='CLEAR')
@@ -602,8 +609,14 @@ def readback_failure(error, stage):
         code = 'SESSION_STALE'
     elif isinstance(error, (socket.timeout, TimeoutError)):
         code = 'ENDPOINT_TIMEOUT'
+    elif isinstance(error, FileNotFoundError):
+        code = 'HOST_TOOL_MISSING'
     elif isinstance(error, ConnectionError):
         code = 'ENDPOINT_UNREACHABLE'
+    elif isinstance(error, http.client.HTTPException):
+        code = 'WDA_HTTP_PROTOCOL_ERROR'
+    elif isinstance(error, OSError):
+        code = 'WDA_OS_ERROR'
     elif isinstance(error, WdaUnavailable):
         code = 'RUNNER_READBACK_UNAVAILABLE'
     elif isinstance(error, (ValueError, KeyError, TypeError, AttributeError)):
@@ -611,7 +624,8 @@ def readback_failure(error, stage):
     else:
         code = 'BOUND_READBACK_FAILED'
     reason = str(error) if isinstance(error, ReadbackError) else code
-    return dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason)
+    return dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason,
+                exceptionType=type(error).__name__, osErrno=getattr(error, 'errno', None))
 
 
 def manage_session(tool, target, override, config, width, height):
@@ -619,7 +633,7 @@ def manage_session(tool, target, override, config, width, height):
     import signal
     runner = config['runner']
     import tempfile
-    with tempfile.TemporaryFile() as errors, usb_wda(BoundWda, target, '', width, height, bootstrap=True) as client:
+    with tempfile.TemporaryFile() as errors, usb_wda(BoundWda, target, '', width, height, bootstrap=True, tool_lookup=config.get('toolLookup')) as client:
         process = None
         try:
             if config['cold']:
@@ -711,7 +725,8 @@ if __name__ == '__main__':
             sys.exit(0)
         if sys.argv[-1] == 'runner-status':
             target, runner, width, height = sys.argv[1:5]
-            with usb_wda(BoundWda, target, '', int(width), int(height), bootstrap=True) as client:
+            lookup = sys.argv[5] if len(sys.argv) > 6 else None
+            with usb_wda(BoundWda, target, '', int(width), int(height), bootstrap=True, tool_lookup=lookup) as client:
                 client.verify_runner(runner)
             sys.exit(0)
         args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
