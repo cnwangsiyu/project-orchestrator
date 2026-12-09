@@ -95,7 +95,7 @@ process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
 const runEnv = env => ({ ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
 const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
-const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && line !== 'status mini2');
+const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && line !== 'status mini2' && !line.startsWith('place '));
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
@@ -158,6 +158,28 @@ result = run(['--files', repeated, '--list-failing'],
 assert.notEqual(result.status, 0);
 assert.match(result.stderr, /devbox suite run failed before returning results \(exit 0\)/);
 assert.doesNotMatch(result.stdout, /suite slot:/);
+
+// A second runner invocation uses an immutable passing receipt and never
+// contacts the fake transport for the unchanged suite. Missing suites still run.
+const reuseDir = path.join(tmp, 'immutable-receipts');
+const reuseOptions = ['--on','devbox','--no-local-retry','--receipt-dir',reuseDir];
+result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs',
+});
+assert.equal(result.status,0,result.stderr);
+const beforeReuse = fs.readFileSync(devboxCalls,'utf8');
+result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1',
+});
+assert.equal(result.status,0,result.stderr);
+assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs: receipt=/);
+assert.equal(fs.readFileSync(devboxCalls,'utf8'),beforeReuse);
+result = run([...reuseOptions,'--files','resource-scenarios.mjs,cleanup-python'], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'cleanup-python',
+});
+assert.equal(result.status,0,result.stderr);
+assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs/);
+assert.match(result.stdout,/PASS \[devbox\] cleanup-python/);
 
 const shardHead = path.join(tmp, 'shard-head');
 const retryHeads = path.join(tmp, 'retry-heads');

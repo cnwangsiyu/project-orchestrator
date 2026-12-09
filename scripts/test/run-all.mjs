@@ -443,8 +443,9 @@ async function runAll() {
   if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=0x${Buffer.from(JSON.stringify(results)).toString('hex')}`);
   const flaky = results.filter(result => result.status === 'FLAKY-SHARD').length;
   const notRun = results.filter(row => row.status === 'NOT RUN');
+  const reusedCount = results.filter(row => row.status === 'REUSED').length;
   if (!process.env.SUITE_REMOTE_CHILD) {
-    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
+    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - reusedCount}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
     if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
   }
   if (snapshots && git('rev-parse', 'HEAD') === receiptRevision && !git('status', '--porcelain', '--untracked-files=normal'))

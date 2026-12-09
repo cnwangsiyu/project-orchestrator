@@ -40,6 +40,8 @@ export function suiteInputSnapshots(root, revision, suites) {
         for (const candidate of [value, path.posix.join(path.posix.dirname(name), value), path.posix.join('scripts', value)].map(v => path.posix.normalize(v))) {
           if (candidate.startsWith('../') || path.posix.isAbsolute(candidate)) continue;
           if (entries.has(candidate)) queue.push(candidate);
+          else if (/^(?:\.{1,2}\/|scripts\/|templates\/|references\/)/.test(value) && /\.[a-z0-9]+$/i.test(value)) queue.push(candidate);
+          else if (!value.includes('/') && /\.(?:json|mjs|js|py|sh)$/.test(value)) queue.push(candidate);
           else if (value.includes('/') && !value.endsWith('/') && !candidate.startsWith('scripts/test') && !value.includes(' ') && !value.includes(':')) {
             for (const entry of entries.keys()) if (entry.startsWith(candidate + '/') && candidate !== 'scripts' && candidate !== 'scripts/lib') queue.push(entry);
           }

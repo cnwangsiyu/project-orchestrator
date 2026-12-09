@@ -12,7 +12,8 @@ export function registerLanding(state, item, options) {
   const file = path.join(directory, randomUUID() + '.json');
   const policy = { live: options.live, rulesMode: options.rulesMode,
     switch: !options.opts['no-switch'], rulesPush: Boolean(options.opts['rules-push']),
-    reload: Boolean(options.opts['reload-hubs']), explain: !options.opts['no-explain-failures'],
+    reload: Boolean(options.opts['reload-hubs']), keepGoing: Boolean(options.opts['keep-going']),
+    explain: !options.opts['no-explain-failures'] && options.opts['explain-failures'] !== false,
     accepted: (options.opts['accept-not-run'] ?? '').split(',').sort() };
   replaceRegularFile(file, JSON.stringify({ ...item, opts: options.opts, policy, status: 'ready',
     owner: processIdentity(process.pid), createdAt: Date.now() }) + '\n', { exclusive: true });

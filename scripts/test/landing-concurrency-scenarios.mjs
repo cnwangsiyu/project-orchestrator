@@ -43,7 +43,7 @@ const marker=${JSON.stringify(path.join(dir, 'gates'))};
 fs.appendFileSync(marker,JSON.stringify({names,started:Date.now(),pid:process.pid})+'\\n');
 const delayFile=${JSON.stringify(path.join(dir, 'delay'))};
 if(fs.existsSync(delayFile)) await sleep(Number(fs.readFileSync(delayFile,'utf8')));
-const results=names.map(file=>({file,place:'devbox',pass:!file.startsWith('alpha') || !fs.readFileSync('scripts/alpha.mjs','utf8').includes('FAIL'),exit:0,error:null,durationSec:0.01}));
+const results=names.map(file=>({file,place:'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
 for(const row of results) if(!row.pass) row.exit=1;
 fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify({results}));
 if(results.some(row=>!row.pass))process.exitCode=1;
@@ -61,6 +61,8 @@ if(results.some(row=>!row.pass))process.exitCode=1;
 try {
   // The dependency and runner can change independently of the suite itself.
   const inputs = fixture('inputs'), tree = inputs.live;
+  write(tree, 'scripts/test/run-all.mjs', '// stable input runner\n');
+  inputs.previous = commit(tree, 'input runner');
   const specs = ['alpha','beta'].map(name => ({ name: `${name}-scenarios.mjs`, source: `scripts/test/${name}-scenarios.mjs`, args: [] }));
   const initial = suiteInputSnapshots(tree, inputs.previous, specs), cache = path.join(inputs.dir, 'receipts');
   saveSuiteReceipts(cache, inputs.previous, initial, specs.map(suite => ({ file: suite.name, place: 'devbox', pass: true, exit: 0, error: null, durationSec: 1 })));
@@ -107,11 +109,11 @@ try {
   assert.equal(overlap.gates().length, 2, 'moving main reuses unchanged inputs');
 
   const failed = fixture('split');
-  const bad = failed.task('bad', 'scripts/alpha.mjs', 'export const value = "FAIL";', 'alpha-scenarios.mjs');
+  const bad = failed.task('bad', 'bad-present.json', '{}', 'alpha-scenarios.mjs');
   const good = failed.task('good', 'good.md', 'good', 'beta-scenarios.mjs');
   const dispositions = await Promise.allSettled([failed.invoke(bad), failed.invoke(good)]);
   assert.equal(dispositions[0].status, 'rejected'); assert.equal(dispositions[1].status, 'fulfilled');
-  assert.equal(git(failed.remote, 'show', 'main:scripts/alpha.mjs').includes('FAIL'), false);
+  assert.equal(git(failed.remote, 'ls-tree', '--name-only', 'main', 'bad-present.json'), '');
   assert.equal(git(failed.remote, 'show', 'main:good.md'), 'good');
   assert.equal(rows(path.join(failed.dir, 'board')).length, 1);
   let calls = 0;

@@ -16,7 +16,7 @@ import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
 import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
-import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from './lib/suite-receipts.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, passingRemoteRow } from './lib/suite-receipts.mjs';
 import { processIdentityActive } from './lib/process-identity.mjs';
 import { landingChainFile, followLandingChain, ownLandingChain } from './lib/landing-chain.mjs';
 import { registerLanding, claimLandingBatch, finishLandingBatch, isolateLandingBatch } from './lib/landing-batch.mjs';
@@ -207,7 +207,8 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
     '--shards', String(plan.shards), '--parallel', String(plan.parallel)];
   if (!opts['keep-going']) argv.push('--stop-on-failure');
   argv.push('--files', pending.join(','));
-  result('SUITES', 'RUN', `node ${argv.join(' ')}`);
+  if (pending.length) result('SUITES', 'RUN', `node ${argv.join(' ')}`);
+  else result('SUITES', 'SKIP', 'all required inputs have passing receipts');
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
@@ -217,6 +218,8 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   const executed = pending.length && fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : pending.length ? null : [];
   const rows = Array.isArray(executed) ? [...reused.values(), ...executed] : null;
   if (rows) fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
+  if (Array.isArray(rows) && !r.error && !r.signal && (r.status === 0 || rows.some(row => row.pass === false && row.status !== 'NOT RUN' && !row.error)) && head(root) === tip && !git(root, 'status', '--porcelain'))
+    saveSuiteReceipts(receipts, tip, snapshots, rows);
   if (r.status !== 0) {
     if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
       await explainGateFailures(root, run, base, tip, rows, env, round, signal);
@@ -228,7 +231,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
       { code: Array.isArray(rows) && rows.some(row => row.pass === false && row.status !== 'NOT RUN' && ['devbox','mini2'].includes(row.place) && (!row.error || row.error === 'ETIMEDOUT')) ? 'GATE_FAILED' : 'GATE_UNAVAILABLE' });
   }
   const outstanding = new Set(expected);
-  if (!Array.isArray(rows) || rows.some(row => !(row.pass === true || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
+  if (!Array.isArray(rows) || rows.some(row => !(passingRemoteRow(row) || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
       || !['devbox', 'mini2'].includes(row.place) || suiteTarget(row.file) !== row.place || !outstanding.delete(row.file)) || outstanding.size) {
     throw Error(`incomplete or non-remote suite receipt: ${report}`);
   }
@@ -413,10 +416,10 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       const full = all || group.some(item => !item.opts.suites && landingSuites(registry, delta(integration, base, item.sha)) === null);
       return { ...opts, all: full, suites: full ? undefined : [...new Set(selected)].join(',') };
     };
-    const evaluate = async group => {
+    const evaluate = async (group, qualifiedTip) => {
       if (!release) await relock();
       step = 'INTEGRATE';
-      tip = mergeItems(group);
+      tip = qualifiedTip ? integrate(integration, base, qualifiedTip) : mergeItems(group);
       const comparisonBase = base === tip && previous !== tip && ancestor(integration, previous, tip) ? previous : base;
       result(step, 'OK', `${tip} on ${base}; ${integration}`);
       step = 'ASSERTIONS'; auditAssertions(integration, comparisonBase, tip);
@@ -427,7 +430,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     };
     ({ accepted, rejected } = await isolateLandingBatch(items, evaluate));
     for (const item of items.filter(item => rejected.has(item.file))) result('BATCH', 'REJECTED', `${item.taskId}: ${rejected.get(item.file)}`);
-    if (!accepted.length) throw Error('no passing landings remain after batch split');
+    if (!accepted.length) throw Error(rejected.get(submission.file) ?? 'no passing landings remain after batch split');
     // The private candidate is now the passing union. Gates of other callers
     // may have advanced main; acquire the publication lock and check again.
     await relock();
@@ -446,7 +449,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
         result(step, 'OK', `re-merged on ${current}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap'}; checking suite receipts`);
         base = current;
         previous = head(live);
-        await evaluate(accepted);
+        await evaluate(accepted, tip);
         await relock();
         continue;
       } else {
