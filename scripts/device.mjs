@@ -3315,7 +3315,7 @@ async function main() {
 
 function checkDeviceHost(lease) {
   const host = os.hostname();
-  if (host === 'Bytedances-Mac-mini.local') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
+  if (host === 'Bytedances-Mac-mini.local' && !(process.env.RES_DIR && lease.target.startsWith('FAKE'))) fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
   // The controller keeps lease and registry checks local. An alternate
   // hostname is allowed only for scratch fixture registries.
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
