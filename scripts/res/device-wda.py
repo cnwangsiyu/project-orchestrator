@@ -617,6 +617,9 @@ def manage_session(tool, target, override, config, width, height):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
+        print('Usage: device-wda.py TARGET ... (internal helper of scripts/device.mjs; do not call directly)')
+        sys.exit(0)
     try:
         if sys.argv[-1] == 'session':
             manage_session(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
