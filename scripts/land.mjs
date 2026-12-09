@@ -254,15 +254,6 @@ async function waitFor(label, probe, { signal, pause = 5000, timeout = 30 * 60 *
   }
 }
 
-function runnerIdle(live) {
-  const escaped = live.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Discard the PID-only output. BSD pgrep's -q is not portable to procps.
-  const r = spawnSync('pgrep', ['-f', `^([^ ]*/)?node[[:space:]].*${escaped}/scripts/(devbox-run|mini2-run)[.]mjs([[:space:]]|$)`], { stdio: 'ignore' });
-  if (r.status !== 0 && r.status !== 1) throw Error('could not check whether live runners are idle');
-  return r.status === 1;
-}
-
-
 function command(live, file, argv, { shell = false, liveState = false, timeout = 45_000, run } = {}) {
   const target = path.join(live, file);
   const [exe, args] = (shell || file === 'scripts/res/res') ? [target, argv] : file.endsWith('.py') ? ['python3', ['-B', target, ...argv]] : [process.execPath, [target, ...argv]];
@@ -327,7 +318,7 @@ function refreshDutyBoard() {
   }
 }
 
-export async function land(opts, { signal = new AbortController().signal, live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard, runnersIdle = runnerIdle } = {}) {
+export async function land(opts, { signal = new AbortController().signal, live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
   live = fs.realpathSync(live ?? path.join(os.homedir(), '.agents/skills/project-orchestrator'));
   const { tree, task } = resolveTask(opts.task);
   if (tree === live || tree === git(live, 'rev-parse', '--show-toplevel')) throw Error('task cannot be the live kit checkout');
@@ -379,7 +370,6 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       requireClean(live, previous);
       if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
       if (currentRelease(install) !== previous) throw Error('live release changed');
-      await waitFor('RUNNERS_IDLE', () => runnersIdle(live), { signal });
       result(step, 'OK', previous);
     }
     const hold = landingHoldFile(fs.realpathSync(shared), live);
