@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
+import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError, repairLaunch } from './lib/launch-contract.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
@@ -426,7 +427,7 @@ const announceSuccessor = thread => {
 };
 if (cmd === 'start') opts.brief ??= /^Read ([^\n]+?brief\.md) and follow it\./.exec(text)?.[1];
 // Ordinary read-only workers deliver through --out; res workers have bounded writable roots.
-if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res']) {
+if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res'] && !opts['task-dir']) {
   const named = [...new Set((text.match(/\b(?:write|save|create|put|output)\b[^.\n]{0,60}?\b([\w./-]+\.(?:md|txt|json|csv|html))\b/gi) ?? [])
     .map(m => m.match(/([\w./-]+\.(?:md|txt|json|csv|html))\b$/i)?.[1]).filter(Boolean))].filter(f => !opts.out || path.basename(f) !== path.basename(String(opts.out)));
   if (named.length) process.stderr.write(`read-only-output: the prompt asks for ${named.join(', ')} but a read-only worker cannot write files; its final message goes to --out. Reword the brief or start with a writable sandbox.\n`);
@@ -708,7 +709,8 @@ const projectWorkerInstructions = (digest) => [workerInstructions(digest, {
 }), workerResultInstructions, kitSuitePreamble, reportHowTo].filter(Boolean).join('\n');
 const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
   try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
-    account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata});}
+    account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata,
+    cwd:opts.cwd,taskDir:opts['task-dir'],routeArgs:ROUTE_ARGS,owner:opts.owner});}
   catch(e) {die(e.message,e.exitCode??1);}
 };
 const recordMissingModel = (model, thread, turn) => {
@@ -937,6 +939,18 @@ const sandboxPolicy = (mode) => mode === 'workspace-write'
   : { type: SANDBOX_POLICY[mode], ...(mode==='read-only'&&opts.network!==undefined?{networkAccess:opts.network==='on'}:{}) };
 
 let resSandboxConfig;
+if (cmd === 'start') {
+  try {
+    opts['task-dir'] ??= ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir') || undefined;
+    const context = { category: ROUTE_ARGS?.[0] ?? routedMetadata?.category, flags: { 'needs-git-write': routedMetadata?.needsGitWrite },
+      sandbox: opts.sandbox, cwd: opts.cwd, taskDir: opts['task-dir'], account: account ?? 'main',
+      role: opts.role, routeArgs: ROUTE_ARGS, owner: opts.owner, name: opts.name, project: opts.project };
+    const { brief } = validateTaskContract(context);
+    if (!opts.role || opts.role === 'primary')
+      assertBriefTuple(brief, { model: opts.model, effort: opts.effort, sandbox: opts.sandbox, account: account ?? 'main' }, context);
+    assertArtifactContract({ taskDir: opts['task-dir'], out: opts.out, log: opts.log, reportFile: opts['report-file'], brief });
+  } catch (error) { die(error.message); }
+}
 if (opts['needs-res']) {
   try {
     const taskDir = opts['task-dir'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir')) ?? undefined;
@@ -962,13 +976,18 @@ if (opts['needs-res']) {
     if (taskDir !== undefined) opts['task-dir'] = taskDir;
   } catch (error) { die(error.message); }
 }
+if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {
+  try { resSandboxConfig = taskWorkerSandbox(opts.sandbox, opts['task-dir'], opts.network === undefined
+    ? (opts.sandbox === 'workspace-write' ? configNetwork() : undefined) : opts.network === 'on'); }
+  catch (error) { die(error.message); }
+}
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
 const contextWindow = traeContextWindow(PROF?.kind, opts.model, opts.context);
 const workerConfig = (config, env) => ({
   ...config, ...workerShellConfig(),
   ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
-  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },
+  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy?.set } },
 });
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {
@@ -985,7 +1004,8 @@ const callWithWorkerSandbox = async (method, params, { allowMissingRollout = fal
   if (resWorkerSandboxVerified(response, resSandboxConfig) === null)
     response = await call(method, { ...params, sandbox: opts.sandbox });
   if (resWorkerSandboxVerified(response, resSandboxConfig) !== true)
-    throw Error('--needs-res hub did not confirm the bounded res permission profile');
+    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', `hub did not confirm the bounded ${opts['needs-res'] ? 'res' : 'task'} permission profile`,
+      repairLaunch({ routeArgs: ROUTE_ARGS, cwd: opts.cwd, taskDir: opts['task-dir'], name: opts.name, project: opts.project, owner: opts.owner }, { sandbox: 'workspace-write' }));
   return response;
 };
 

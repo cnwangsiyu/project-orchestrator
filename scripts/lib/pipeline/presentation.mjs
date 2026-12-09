@@ -303,7 +303,7 @@ export function presentRoute(plan, view, context) {
     }
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,
       ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out,
-      '--report-file',launchSandbox==='read-only' && !task.needsRes ? paths.out : `${taskDir}/report${suffix}.md`];
+      '--report-file',launchSandbox==='read-only' && !task.needsRes && !task.flags['task-dir'] ? paths.out : `${taskDir}/report${suffix}.md`];
     if (window !== undefined) args.push('--context', 'large');
     if(owner) args.push('--owner',owner);
     if(f.task) args.push('--task',f.task);
@@ -311,7 +311,8 @@ export function presentRoute(plan, view, context) {
     if(task.background) args.push('--background');
     if(task.flags['no-auto-continue']) args.push('--no-auto-continue');
     if(f['user-ok']) args.push('--user-ok',f['user-ok']);
-    if(task.needsRes) args.push('--needs-res', '--task-dir', taskDir);
+    if(task.flags['task-dir'] || task.needsRes) args.push('--task-dir', taskDir);
+    if(task.needsRes) args.push('--needs-res');
     if(task.flags.network) args.push('--network',task.flags.network);
     if(seatPatience!==null) args.push('--queue-patience-min',String(seatPatience),'--alt',primary?queueAlt:'Return this result to the owner and replan the required reviewer set, preserving artifact and family independence.',...(primary?['--queue-alternative',JSON.stringify(queueAlternative)]:[]));
     if(primary&&!strongDeadline&&queueAlternative?.startDelayMin!==null && queueAlternative?.startDelayMin!==undefined) args.push('--queue-alt-start-min',String(queueAlternative.startDelayMin));
@@ -324,7 +325,7 @@ export function presentRoute(plan, view, context) {
       out.command = command([process.execPath, `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
       return out;
     }
-    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
+    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.flags['task-dir']&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
     if(oneShot) {
       const bin=a.kind==='trae'?(profiles[an]?.bin??'traecli'):'codex';
       const readOnlyNetwork=task.flags.network&&task.sandbox==='read-only', profile=`route_read_only_${plan.planHash}`;

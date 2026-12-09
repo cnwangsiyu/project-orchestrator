@@ -117,7 +117,7 @@ export function createTaskSpec(input) {
   if (needsDevice && f.sandbox) fail('DEVICE_SANDBOX_CONFLICT', '--needs-device requires danger-full-access and cannot use an explicit bounded sandbox.');
   const writes = f['read-only'] ? false : (f.writes ?? input.writes ?? ['implement', 'implement-hard', 'debug', 'science', 'docs', 'draft', 'ui-browser', 'build-run', 'computer-use', 'claude-tools', 'image-gen'].includes(cat));
   const fullAccess = f.signing || (input.sandbox === 'danger-full-access' && !f['read-only']);
-  const sandbox = needsDevice || needsCli.length ? 'danger-full-access' : f.sandbox ??
+  const sandbox = needsDevice || needsCli.length || f['needs-git-write'] ? 'danger-full-access' : f.sandbox ??
     (fullAccess ? 'danger-full-access'
       : resRequested ? (f['read-only'] || (!writes && !(f['runs-tests'] ?? input.runsTests)) ? 'read-only' : 'workspace-write')
       : input.sandbox ?? 'workspace-write');

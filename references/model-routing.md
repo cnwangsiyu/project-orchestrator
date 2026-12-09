@@ -355,13 +355,34 @@ harness catalog remains present when usage is UNKNOWN, so Claude-only work repor
 the account-state blocker. No last-good observation means UNKNOWN.
 
 Launch audits compare the project/name and routed seat (including second reviewer)
-against account/model/effort/sandbox on start and continuation. Mismatches emit one
-warning, a `launch-mismatch` row, and nightly audit evidence. Only a company pick
-replaced by personal quota without a user reference on its routed decision blocks
-launch. References are recorded verbatim and identify a stored scoped approval or
+against account/model/effort/sandbox on start and continuation. A mismatch or an
+unrouted new start is refused before provider work, with a typed error and reroute
+command; `launch-mismatch` rows remain available to nightly audits. References
+are recorded verbatim and identify a stored scoped approval or
 the router's applicable standing personal-fallback policy; urgency alone never authorizes personal quota. Nightly
 review launches the router's executable command/seat and records blocked plans;
 it cannot supply its own personal-quota override.
+
+### Launch contracts
+
+Use `scripts/launch --route CATEGORY ... --cwd WORKSPACE --task-dir TASK_DIR`
+or save its executable JSON route in `TASK_DIR/route.out` before `scripts/launch
+TASK_DIR`. The recorded contract binds the command, task directory, owner and
+account/model/effort/sandbox. Optional standalone `Model:`, `Effort:`, `Account:`
+and `Sandbox:` lines in `brief.md` must match it; update declarations when routing
+selects another tuple. Old or edited route files require a fresh route. The
+launcher prints the effective tuple and writable roots before starting work.
+Bounded hub workers receive a scoped task-directory grant, retained on later
+turns, including read-only workers writing reports and notes. Keep worker reports
+separate from launcher `--out` and `--log`; a read-only task directory must also
+be separate from any source workspace it would otherwise cover. Bounded Git-write contracts (including
+commits and worktree creation) are refused because the harness protects Git
+metadata; the error prints a route command without explicit sandbox narrowing.
+`--needs-git-write` selects full access for commits and worktree creation while
+retaining the parent's sandbox ceiling, including reviewer routes.
+`--needs-cli` still selects full access for the named CLIs; `--impact` does not
+derive writable roots. Cursor cannot grant an outside task directory, so its
+error prints a route excluding that lane. No global sandbox settings change.
 
 Release impact means class A only: a version reaches external users and cannot be rolled back within hours. Reading/writing local or user data is not release; real irreversible data operations are class C. Personal/family apps, internal demos and PPE/test packages, or features that only read existing data are not release.
 
@@ -373,7 +394,7 @@ Project review defaults: `references/project-risk-profiles.json` has a `default`
 
 Browser routes require explicit `--browser-origins` (`--origins` alias); project `browserOrigins` merge with policy defaults and the supplied sites. Desktop scope accepts `--computer-use-apps` (`--apps` alias). These flags are preserved in worker launches and route args. Claude launches use `--trusted-cwd`, otherwise the configured project root; the prompt names the working directory. An unconfigured root keeps the supplied working directory and prints a note to verify trust or pass --trusted-cwd. Browser workers check the installed extension/host or the Playwright connect before the turn, within a few seconds; `--no-browser-preflight` skips it.
 
-Read-only browser workers return their report in the final message. The launcher
+Read-only browser workers without a task-directory grant return their report in the final message. The launcher
 writes `--out` (including codex-last.md), event logs and public status outside
 the worker sandbox. A brief needing worker-created screenshots or other evidence
 files must request `--sandbox workspace-write` and keep those files separate from
