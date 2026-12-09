@@ -16,6 +16,7 @@ import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
 import { candidateAudit } from './lib/route-audit.mjs';
+import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactContract } from './lib/launch-contract.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv[2] === 'help') {
@@ -70,12 +71,21 @@ try {
     const approvalHints = approvalMismatchHints(plan, context.snapshot, root, process.env.ORCHESTRATOR_OWNER);
     const out = approvalHints.length ? { ...view, approvalMismatchHints: approvalHints,
       needsUserOK: [...view.needsUserOK, ...approvalHints.map(mismatchHintText)] } : view;
+    if (!task.flags.dry && out.executable && task.flags.cwd && task.flags['task-dir']) {
+      const seatTask = plan.primary.task;
+      const context = { ...seatTask, account: out.pick.account, vendor: out.pick.vendor, sandbox: out.pick.sandbox,
+        flags: seatTask.flags, owner, name: seatTask.flags.name, routeArgs: process.argv.slice(2) };
+      const { brief } = validateTaskContract(context);
+      assertBriefTuple(brief, out.pick, context);
+      assertArtifactContract({ taskDir: seatTask.taskDir, ...launchPaths.primary, brief });
+      out.launchContract = { ...launchContract(out.pick, seatTask, owner, launchPaths.primary), routeArgs: process.argv.slice(2) };
+    }
     let recorded = false;
     if (!task.flags.dry && process.env.ROUTE_LOG !== '0') {
       const tuple = p => p ? {vendor:p.vendor,model:p.model,effort:p.effort,account:p.account,sandbox:p.sandbox,company:p.company,
         ...(p.command && p.contextWindow !== undefined ? {contextWindow:p.contextWindow} : {})} : null;
       const rec = {t:context.now,kind:'route',project:plan.task.project,name:plan.task.flags.name??plan.task.taskId,requestId:plan.task.requestId,
-        routeId:plan.routeId,planHash:plan.planHash,routeArgs:process.argv.slice(2),category:out.category,stakes:out.stakes,failures:out.failures,failureKind:out.failureKind,impact:plan.task.impact,
+        routeId:plan.routeId,planHash:plan.planHash,routeArgs:process.argv.slice(2),launchContract:out.launchContract,category:out.category,stakes:out.stakes,failures:out.failures,failureKind:out.failureKind,impact:plan.task.impact,
         review:plan.followups[0]?.category??null,security:out.security,adversarial:out.adversarial,defensive:out.defensive,signing:out.signing,
         background:out.background,tier:out.tier,deferred:out.deferred,kindResult:out.kind,executable:out.executable,env:plan.task.env,
         autoCheck:!!task.flags['auto-check'],runsTests:plan.task.runsTests,noLocalBuild:plan.task.execution==='remote',

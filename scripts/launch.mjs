@@ -13,6 +13,8 @@ import { processIdentity, sameProcessIdentity } from './lib/process-identity.mjs
 import { readRegularFile, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { lintBriefFile } from './lib/brief-lint.mjs';
 import { hasWatcher, inbox, readEvents, resolveOwner, validWorkerIdentifier } from './lib/worker-events.mjs';
+import { readRecords, rulesLog, compareLaunch } from './lib/global-rules.mjs';
+import { contractError, commandHash, repairLaunch, validateTaskContract, assertBriefTuple, assertArtifactContract } from './lib/launch-contract.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const routeCli = fileURLToPath(new URL('./route.mjs', import.meta.url));
@@ -76,13 +78,18 @@ async function supervise(taskDir, relaunch, strict, routeArgs) {
   try {
     if (!attempt.process) throw Error('could not establish launcher process identity');
     const routeFile = path.join(taskDir, 'route.out');
-    const savedRoute = routeArgs.length ? null : readJson(routeFile);
+    let savedRoute = null;
+    if (!routeArgs.length) {
+      try { savedRoute = readJson(routeFile); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        throw contractError('UNROUTED_LAUNCH', 'route.out is missing', repairLaunch({ taskDir, cwd: taskDir, name: path.basename(taskDir), owner: resolveOwner() }));
+      }
+    }
     const needsDevice = savedRoute?.detachedLaunch?.device || routeArgs.some(arg => /^--(?:needs-device|device-lease|device)(?:=|$)/.test(arg));
     const warnings = lintBriefFile(taskDir, { category: needsDevice ? 'device' : savedRoute?.category ?? routeArgs[0] });
     for (const message of warnings) send({ kind: 'warn', message });
     if (strict && warnings.length) throw Error('brief lint failed (--strict-brief); correct brief.md and retry');
-    receipt = reserve(taskDir, relaunch, attempt);
-    send({ kind: 'reserved', pid: process.pid });
     if (routeArgs.length) {
       const { stdout } = await exec(process.execPath, [routeCli, ...routeArgs, '--json'],
         { maxBuffer: 4 * 1024 * 1024 });
@@ -94,8 +101,23 @@ async function supervise(taskDir, relaunch, strict, routeArgs) {
     const { owner, taskDir: routedDir } = route.detachedLaunch;
     if (typeof routedDir !== 'string' || canonicalPath(routedDir) !== taskDir) throw Error('route.out belongs to a different task directory');
     if (!validWorkerIdentifier(owner)) throw Error('route.out has no routed owner');
+    const contract = route.launchContract;
+    const decision = readRecords(rulesLog()).find(row => row.kind === 'route' && row.routeId === route.routeId && row.launchContract);
+    const fix = repairLaunch(contract ?? { taskDir, cwd: taskDir, name: path.basename(taskDir), owner });
+    if (!contract || !decision) throw contractError('UNROUTED_LAUNCH', 'route.out requires a recorded executable launch contract; regenerate it', fix);
+    if (commandHash(route.pick.command) !== decision.launchContract.commandHash
+      || JSON.stringify(contract) !== JSON.stringify(decision.launchContract))
+      throw contractError('ROUTE_LAUNCH_MISMATCH', 'route.out was edited after routing', fix);
+    if (contract.taskDir !== taskDir || contract.owner !== owner || compareLaunch(contract.tuple, { ...route.pick, account: route.pick.account ?? 'claude' }))
+      throw contractError('ROUTE_LAUNCH_MISMATCH', 'route.out tuple or scope differs from its recorded contract', fix);
+    const { brief } = validateTaskContract({ ...contract, account: route.pick.account, vendor: route.pick.vendor, sandbox: route.pick.sandbox });
+    assertBriefTuple(brief, contract.tuple, contract);
+    assertArtifactContract({ taskDir, ...contract.artifacts, brief });
     attempt.owner = resolveOwner(owner);
     verifyWatch(attempt.owner);
+    receipt = reserve(taskDir, relaunch, attempt);
+    send({ kind: 'reserved', pid: process.pid });
+    send({ kind: 'contract', message: `model=${route.pick.model} effort=${route.pick.effort} account=${route.pick.account ?? 'claude'} sandbox=${route.pick.sandbox ?? 'bypassPermissions'} writableRoots=${JSON.stringify(contract.writableRoots)}` });
 
     const script = path.join(taskDir, 'launch.sh');
     replaceRegularFile(script, `#!/bin/bash\n${route.pick.command}\n`);
@@ -174,6 +196,7 @@ async function dispatch(rawDir, relaunch, strict, routeArgs = []) {
     child.once('error', done);
     child.on('message', msg => {
       if (msg.kind === 'warn') console.error(`WARN ${label}/brief.md: ${msg.message}`);
+      if (msg.kind === 'contract') console.log(`CONTRACT ${label} ${msg.message}`);
       if (msg.kind === 'reserved') pid = msg.pid;
       if (msg.kind === 'started') {
         started = true;

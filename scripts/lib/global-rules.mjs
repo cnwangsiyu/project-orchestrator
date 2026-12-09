@@ -1,5 +1,6 @@
 import { projectShared, readProjectAliases, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
+import { contractError, repairLaunch } from './launch-contract.mjs';
 import { fixedWorkerInstructions } from './fixed-worker-notes.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,9 +74,11 @@ export function compareLaunch(expected, actual, profiles={}) {
 }
 // `continuation` (a thread id) marks a further turn on an already launched thread: it is recorded as a launch but is not a new,
 // unrouted launch (its routing was decided when the thread started).
-export const auditLaunch = ({ name, project, account, model, effort, vendor = 'codex', sandbox, userOK, role='primary', seat, continuation, time = Date.now(), log = rulesLog() }) => {
+export const auditLaunch = ({ name, project, account, model, effort, vendor = 'codex', sandbox, userOK, role='primary', seat, continuation, cwd, taskDir, routeArgs, owner, time = Date.now(), log = rulesLog() }) => {
   let profiles={};try { profiles=JSON.parse(fs.readFileSync(process.env.CODEX_ACCOUNTS||path.join(rulesShared(),'codex-accounts.json'),'utf8'))??{}; } catch {}
-  const decision = findDecision(readRecords(log), name, time, project);
+  const records = readRecords(log);
+  const decision = seat?.routeId ? findDecision(records.filter(row => row.routeId === seat.routeId), name, time, project)
+    : findDecision(records, name, time, project);
   const supplied=seat&&seat.name===name&&(project===undefined||sameProject(seat.project, project))?seat:null;
   const recorded=routedSeat(decision,name,role,project);
   const expected=recorded?{...recorded,sandbox:recorded.sandbox??supplied?.sandbox,
@@ -90,7 +93,9 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
   let admissionError;
   try { assertExclusiveNewThread({ account: account ?? 'main', vendor, continuation, profiles, shared: rulesShared(), name }); }
   catch (error) { admissionError = error; }
-  const blocked=!!admissionError||!!mismatch?.companyToPersonal&&!(typeof approvalRef==='string'&&approvalRef.trim());
+  const unrouted = !decision && !continuation;
+  const blocked=!!admissionError||!!mismatch||unrouted;
+  const fix = repairLaunch({ category: decision?.category ?? seat?.category, name, project, cwd, taskDir, routeArgs: routeArgs ?? decision?.routeArgs, owner });
   if(mismatch) process.stderr.write(`launch-mismatch: ${name??'(unnamed)'} ${mismatch.differences.map(d=>`${d.field} ${d.routed} -> ${d.actual}`).join('; ')}${blocked?'; re-route or pass the approval recorded on the route decision':''}\n`);
   if (!expected && !continuation) process.stderr.write(`unrouted-launch: ${name ?? '(unnamed)'} ${account ?? '?'} ${model ?? '?'}; route it first\n`);
   try {
@@ -101,6 +106,7 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
     fs.appendFileSync(log, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
   } catch { process.stderr.write('launch-audit: route log unavailable; launch evidence not recorded\n'); }
   if(admissionError) throw admissionError;
-  if(blocked) throw Object.assign(Error('Personal account replaces a company route without a recorded --user-ok reference; re-route or pass the approval recorded on the route decision.'),{code:'PERSONAL_ROUTE_APPROVAL_REQUIRED',exitCode:1});
+  if(unrouted) throw contractError('UNROUTED_LAUNCH', 'no recorded route decision matches this task and seat', fix);
+  if(mismatch) throw contractError('ROUTE_LAUNCH_MISMATCH', 'account/model/effort/sandbox must match the recorded route; scoped approval does not change its tuple', fix);
   return decision??(supplied?{project:supplied.project,category:supplied.category,pick:supplied}:null);
 };

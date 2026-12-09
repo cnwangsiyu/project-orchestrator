@@ -98,7 +98,7 @@ try {
   auditLaunch({ name: undefined, account: 'trae', model: 'gpt-6.1-sol', continuation: 'thread-1', log: contLog });
   const contRows = fs.readFileSync(contLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.deepEqual(contRows.map(r => r.kind), ['launch']); assert.equal(contRows[0].continuation, 'thread-1');
-  auditLaunch({ name: 'fresh', account: 'trae', model: 'gpt-6.1-sol', log: contLog });
+  assert.throws(() => auditLaunch({ name: 'fresh', account: 'trae', model: 'gpt-6.1-sol', log: contLog }), { code: 'UNROUTED_LAUNCH' });
   assert.ok(fs.readFileSync(contLog, 'utf8').includes('"kind":"unrouted"'));
   const bare = spawnSync(process.execPath, [path.join(scripts, 'launch-audit.mjs'), '--help'], { env: { ...process.env, ROUTE_LOG_FILE: path.join(sessHome, 'bare.jsonl') }, encoding: 'utf8' });
   assert.equal(bare.status, 1); assert.equal(fs.existsSync(path.join(sessHome, 'bare.jsonl')), false);

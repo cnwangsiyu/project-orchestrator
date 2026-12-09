@@ -32,8 +32,16 @@ const fixture = (label, kind = 'trae') => {
     CLAUDE_SESSION_ID: '', CLAUDE_JOB_DIR: '', CLAUDECODE: '' } };
 };
 const run = (f, cmd = 'start', config = {}, flags = []) => {
+  const field = (flag, fallback) => { const i = flags.lastIndexOf(`--${flag}`); return i < 0 ? fallback : flags[i + 1]; };
+  const name = field('name', path.basename(f.dir));
+  if (cmd === 'start' && !fs.existsSync(f.log) && !config.unrouted) {
+    const seat = field('routed-seat');
+    fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name, project: field('project'), category: 'lookup',
+      ...(seat ? { routeId: JSON.parse(seat).routeId } : {}),
+      pick: { account: f.account ?? 'fixture', model: field('model', 'gpt-6.1-sol'), effort: field('effort', 'high'), sandbox: field('sandbox', 'read-only'), company: true } }) + '\n');
+  }
   const r = spawnSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', f.account ?? 'fixture', cmd,
-    ...(cmd === 'start' ? ['--cwd', f.dir, '--sandbox', 'read-only'] : ['--thread', 'guard-thread']),
+    ...(cmd === 'start' ? ['--cwd', f.dir, '--sandbox', 'read-only', '--name', name] : ['--thread', 'guard-thread']),
     ...(['start', 'turn'].includes(cmd) ? ['--effort', 'high', '--model', 'gpt-6.1-sol'] : []),
     ...flags, ...(['start', 'turn', 'steer'].includes(cmd) ? ['Follow the synthetic brief.'] : [])],
   { env: { ...f.env, WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc: f.rpc, ...config }) }, encoding: 'utf8', timeout: config.timeoutMs??5000 });
@@ -188,6 +196,28 @@ try {
     assert.equal(start.config?.default_permissions, undefined);
     assert.ok(!fs.existsSync(f.env.RES_DIR));
   });
+  for (const mode of ['read-only', 'workspace-write']) {
+    check(`${mode} workers receive and retain their task artifact directory`, () => {
+      const f = fixture(`task-artifacts-${mode}`), taskDir = path.join(f.dir, 'tasks/report');
+      fs.mkdirSync(taskDir, { recursive: true });
+      fs.writeFileSync(path.join(taskDir, 'brief.md'), 'Write report.md and save notes.md. No commits; no push.');
+      const start = run(f, 'start', { resSandbox: 'verified' }, ['--sandbox', mode, '--task-dir', taskDir]);
+      assert.equal(start.status, 0, start.stderr);
+      const profile = start.calls.find(call => call.method === 'thread/start').params.config;
+      assert.deepEqual(profile.permissions.orchestrator_task.filesystem, { [taskDir]: 'write' });
+      assert.equal(profile.permissions.orchestrator_task.extends, mode === 'read-only' ? ':read-only' : ':workspace');
+      fs.writeFileSync(f.rpc, '');
+      const continued = run(f, 'turn', { resSandbox: 'verified' });
+      assert.equal(continued.status, 0, continued.stderr);
+      assert.deepEqual(continued.calls.find(call => call.method === 'thread/resume').params.config.permissions.orchestrator_task.filesystem, { [taskDir]: 'write' });
+    });
+  }
+  check('unrouted worker refuses before any hub RPC', () => {
+    const f = fixture('unrouted-start');
+    const r = run(f, 'start', { unrouted: true });
+    assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /UNROUTED_LAUNCH.*\nFix:/);
+    assert.deepEqual(r.calls, []);
+  });
   check('TTADK res workers grant and retain only scratch and the task report directory', () => {
     for (const routed of [false, true]) {
       const f = fixture('res-report-' + routed, 'ttadk');
@@ -257,24 +287,25 @@ try {
     assert.match(replaced.stderr, /log-write-refused/);
     assert.equal(fs.readFileSync(target, 'utf8'), 'unchanged\n');
   });
-  check('launch mismatch warns for model, effort and wider sandbox without holding company work',()=>{
+  check('launch mismatch refuses model, effort and wider sandbox before provider work',()=>{
     const f=fixture('launch-warning');
     fs.writeFileSync(f.log,JSON.stringify({t:Date.now()-1000,kind:'route',name:'launch-warning',project:'guards',category:'analysis',
       pick:{vendor:'codex',account:'fixture',company:true,model:'gpt-6.1-sol',effort:'medium',sandbox:'read-only'}})+'\n');
     const r=run(f,'start',{},['--name','launch-warning','--project','guards','--model','deepseek-v4.1-flash','--sandbox','danger-full-access']);
-    assert.equal(r.status,0,r.stderr);assert.equal(r.stderr.split('\n').filter(x=>x.startsWith('launch-mismatch:')).length,1);
+    assert.equal(r.status,2,r.stderr);assert.equal(r.stderr.split('\n').filter(x=>x.startsWith('launch-mismatch:')).length,1);
+    assert.deepEqual(r.calls, []); assert.match(r.stderr, /ROUTE_LAUNCH_MISMATCH/);
     const mismatch=r.records.find(x=>x.kind==='launch-mismatch');assert.ok(mismatch.modelFamilyChanged);assert.ok(mismatch.widerSandbox);
     assert.deepEqual(mismatch.differences.map(x=>x.field),['model','effort','sandbox']);
   });
-  check('company route on a personal start blocks until the route records a free-text approval',()=>{
+  check('company route on a personal start requires a new tuple as well as scoped approval',()=>{
     const f=fixture('personal-replacement','chatgpt'),record={t:Date.now()-1000,kind:'route',name:'personal-replacement',project:'guards',category:'analysis',
       pick:{vendor:'codex',account:'trae',company:true,model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'}};
     fs.writeFileSync(f.log,JSON.stringify(record)+'\n');
     let r=run(f,'start',{},['--name','personal-replacement','--project','guards','--user-ok','not-on-route']);
-    assert.equal(r.status,1,r.stderr);assert.ok(!r.calls.some(c=>c.method==='turn/start'));assert.match(r.stderr,/re-route or pass the approval recorded/);
+    assert.equal(r.status,2,r.stderr);assert.ok(!r.calls.some(c=>c.method==='turn/start'));assert.match(r.stderr,/ROUTE_LAUNCH_MISMATCH/);
     assert.equal(r.events.at(-1).event,'failed');
     const ref="Owner recorded yes for alt; user's review on 2026-11-15";
-    fs.appendFileSync(f.log,JSON.stringify({...record,t:Date.now()-10,approvalRef:ref})+'\n');
+    fs.appendFileSync(f.log,JSON.stringify({...record,t:Date.now()-10,approvalRef:ref,pick:{...record.pick,account:'fixture',company:false}})+'\n');
     r=run(f,'start',{},['--name','personal-replacement','--project','guards']);assert.equal(r.status,0,r.stderr);
     assert.equal(r.records.findLast(x=>x.kind==='launch').userOK,ref);
   });
@@ -284,7 +315,7 @@ try {
       pick:{vendor:'codex',account:'fixture',company:true,model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'}})+'\n');
     let r=run(f,'start',{},['--name',name,'--project','guards']);assert.equal(r.status,0,r.stderr);
     const profiles=JSON.parse(fs.readFileSync(f.env.CODEX_ACCOUNTS,'utf8'));profiles.fixture.kind='chatgpt';fs.writeFileSync(f.env.CODEX_ACCOUNTS,JSON.stringify(profiles));
-    r=run(f,'turn');assert.equal(r.status,1,r.stderr);assert.ok(!r.calls.slice(-2).some(c=>c.method==='turn/start'));
+    r=run(f,'turn');assert.equal(r.status,2,r.stderr);assert.ok(!r.calls.slice(-2).some(c=>c.method==='turn/start'));
     assert.ok(r.records.some(x=>x.kind==='launch-mismatch'&&x.blocked));
   });
   for (const [cmd, hang] of [['start', 'websocket/open'], ['start', 'initialize'], ['start', 'thread/start'],
