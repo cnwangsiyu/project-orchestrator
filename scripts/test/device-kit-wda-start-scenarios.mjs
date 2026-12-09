@@ -113,7 +113,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const ocrStart = calls().length;
   const hit = pass(...tapArgs, '--target', 'text:60s');
   assert.equal(hit.resolution, 'screenshot-vision');
-  assert.equal(hit.point.x, 62.1);
+  assert.ok(Math.abs(hit.point.x - 62.1) < 0.0001);
   assert.ok(Math.abs(hit.point.y - 201.6) < 0.0001);
   assert.equal(read().ocrReads, 2);
   assert.equal(calls().slice(ocrStart).filter(row => row.tool === 'wda' && row.args[1] === '/screenshot').length, 2);
