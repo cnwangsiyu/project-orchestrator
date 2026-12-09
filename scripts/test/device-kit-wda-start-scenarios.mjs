@@ -158,7 +158,8 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   // Reproduce the live host lookup defect without changing any real tool:
   // iproxy exists under the fixture home, but is absent from its PATH.
   fs.mkdirSync(dir + '/.local/bin', { recursive: true });
-  fs.renameSync(dir + '/bin/iproxy', dir + '/.local/bin/iproxy');
+  fs.symlinkSync(dir + '/bin/fixture', dir + '/.local/bin/iproxy');
+  fs.unlinkSync(dir + '/bin/iproxy');
   assert.equal(pass('wda-status', id).sessionBound, true);
 });
 
