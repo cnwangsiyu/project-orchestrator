@@ -47,6 +47,17 @@ const candidateReasons = (route,c) => {
   if(route?.validation?.checks.some(p=>!p.ok))reasons.push('SCOPE_VALIDATION_FAILED');
   return [...new Set(reasons.length?reasons:['NO_EXECUTABLE_DISPATCH'])];
 };
+function capacitySkipReason(estimate) {
+  const admission=estimate?.balance?.admission;
+  if (estimate?.capacityReset) return 'quota unavailable until reset';
+  if (estimate?.stalled) return 'queue stalled with no observed progress';
+  if (estimate?.startDelayMin > TRAE_QUEUE_SKIP_MIN)
+    return `predicted start ${Math.round(estimate.startDelayMin * 10) / 10} min exceeds ${TRAE_QUEUE_SKIP_MIN} min`;
+  if (admission?.loadExceeded)
+    return `load ${admission.loadPercent}% exceeds ${admission.loadThresholdPercent}% without a fresh model probe on a low-priority lane`;
+  if (admission?.startUnconfirmed) return `start cannot be confirmed within ${TRAE_QUEUE_SKIP_MIN} min`;
+  return null;
+}
 export function queueChoiceSafety(turn, queue, {runningTools = 0, reporting = false, workStarted = false} = {}) {
   if (reporting || !turn || turn.status !== 'inProgress' || !Array.isArray(turn.items)) return 'turn is completing or ended';
   if (!queueWaiting(queue)) return 'turn is no longer queued';
@@ -194,7 +205,9 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       strict=queueOptionPlan(context,row,queue,c.id,decisionId,null,true);
       route=executable(strict) ? strict : groups.has(group) ? null : queueOptionPlan(context,row,queue,c.id,decisionId);
     } catch(e) {diagnostics.push({account:c.accountId,model:c.modelId,effort:c.effort,eligible:false,reasons:[e.message]});continue;}
+    const strictRow=strict.plan?.trace?.candidates.find(r=>r.candidate.id===c.id);
     diagnostics.push({account:c.accountId,model:c.modelId,effort:c.effort,eligible:executable(strict),
+      company:company(candidateParts(context.snapshot,c).account),capacitySkip:capacitySkipReason(strictRow?.estimate),
       manualEligible:executable(route),reasons:executable(strict)?[]:candidateReasons(strict,c)});
     const r=route?.plan.trace?.candidates.find(r=>r.candidate.id===c.id);
     if (!queueOptionDispatchable(route,{allowApproval:true})) continue;
@@ -352,8 +365,28 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
       : ' Your queue decision is still pending.';
     const confirmation = confirmBeforeAction ? ' Confirm live turn status before interrupting.' : '';
     const count=same?(old.pendingNotice&&!renewing?old.noticeCount:(old.noticeCount??1)+1):1;
+    const skippedLanes=new Map();
+    if (switchDue) {
+      const remaining=queueRemainingWait(queue,now);
+      skippedLanes.set(`${row.account}:${row.model}`,now>=handoffDeadlineAt(queue)
+        ? `${TRAE_QUEUE_SKIP_MIN} min without work`
+        : remaining>TRAE_QUEUE_SKIP_MIN ? `measured remaining wait exceeds ${TRAE_QUEUE_SKIP_MIN} min`
+        : stalled ? `no queue movement for ${QUEUE_NO_MOVEMENT_MIN} min` : 'priority quota exhausted with unconfirmed start');
+    }
+    const byLane=new Map();
+    for (const d of options.diagnostics??[]) {
+      if (!d.company) continue;
+      const lane=`${d.account}:${d.model}`;
+      const rows=byLane.get(lane)??[];
+      rows.push(d);byLane.set(lane,rows);
+    }
+    for (const [lane,rows] of byLane) {
+      if (rows.some(d=>d.eligible&&!d.capacitySkip)) continue;
+      skippedLanes.set(lane,rows.find(d=>d.capacitySkip)?.capacitySkip??rows.at(-1).reasons.join(', '));
+    }
+    const skippedText=[...skippedLanes].map(([lane,reason])=>`\nSkipped ${lane}: ${reason}.`).join('');
     const text=`queue-stalled: ${count===2?'SECOND NOTICE; ':count>2?`NOTICE ${count}; `:''}task=${row.name??row.task} thread=${row.thread} turn=${row.turn} owner=${row.owner} lane=${row.account}:${row.model} model=${row.model} effort=${row.effort}; queued ${((now-queue.since)/60000).toFixed(1)} min position=${queue.position??'?'} drain=${queue.drainPerMin??'?'} /min. You can choose how to proceed.${count>1?reminderText:''}${confirmation}${context?.source?.derived?' Switch options derived from saved launch metadata (category, project and actual effort).':''}${optionError?` Options incomplete: ${optionError}.`:''}\n`
-      +options.map(o=>`${o.id}: ${o.lane} ${o.model}/${o.effort}; start=${o.expectedStartDelayMin??'?'} min; ${o.quotaNote}; ${o.belowTier?'below tier; explicit choice only; ':''}${o.releaseFallback?`${o.releaseFallback}; `:''}${o.context}; ${o.interruptionNote}; user approval=${o.needsUserApproval?'required':'no'}; ${o.command??''}${o.approvalCommand?`; after user approval: ${o.approvalCommand}; append --user-ok <returned approval id> to the choice command`:''}`).join('\n');
+      +options.map(o=>`${o.id}: ${o.lane} ${o.model}/${o.effort}; start=${o.expectedStartDelayMin??'?'} min; ${o.quotaNote}; ${o.belowTier?'below tier; explicit choice only; ':''}${o.releaseFallback?`${o.releaseFallback}; `:''}${o.context}; ${o.interruptionNote}; user approval=${o.needsUserApproval?'required':'no'}; ${o.command??''}${o.approvalCommand?`; after user approval: ${o.approvalCommand}; append --user-ok <returned approval id> to the choice command`:''}`).join('\n')+skippedText;
     const optionKinds = same && !renewing ? {...old.optionKinds} : {};
     for (const option of [...(same && !renewing ? old.options : []), ...options])
       optionKinds[option.id] = option.type === 'switch' ? (option.company ? 'company' : 'personal') : option.type;
@@ -372,7 +405,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const label=queueHasNotMoved(queue,now)?'queue-stalled':'queue-waiting';
     const summary=`${label} notice ${count} for ${String(row.name??row.task).slice(0,80)} at ${row.account}/${row.model}; ${queuedMinutes.toFixed(1)} min queued.${work}${count>1?reminderText:''}${confirmation}`;
     const event=emit({...row,event:'message',kind:label,severity:'risk',wake:material && !(retry && (old.autoFailures??0)>0) || !!queue.workStarted && reminder,verifyQueueNotice:!!validate,
-      choiceCommand,summary,text:`${choiceCommand?choiceCommand+'\n':'no eligible alternative at the current floor; the turn stays queued. Keep waiting, review candidate exclusions/approvals, or explicitly park after checking no work.\n'}phase=${phase}; worked before queue=${workedMinutesBefore??'?'} min; ${text}`,optionDiagnostics:prepared.optionDiagnostics,options,noticeId,noticeCount:count,
+      choiceCommand,summary,text:`${choiceCommand?choiceCommand+'\n':'no eligible alternative at the current floor; the turn stays queued. Keep waiting, review candidate exclusions/approvals, or explicitly park after checking no work.\n'}phase=${phase}; worked before queue=${workedMinutesBefore??'?'} min; ${text}`,optionDiagnostics:prepared.optionDiagnostics,skippedLanes:Object.fromEntries(skippedLanes),options,noticeId,noticeCount:count,
       phase,workedMinutesBefore,queuedMinutes,
       queueEpisode:JSON.stringify([row.account,row.thread,row.turn]),queueSince:queue.since,queuePosition:queue.position??null,
       drainPerMin:queue.drainPerMin??null});

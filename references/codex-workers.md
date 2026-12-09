@@ -672,7 +672,7 @@ facts behind it (2026-11-03):
   TRAE Astra (6.2 then 6) → eligible personal Sol → Terra/Flash;
   User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”, “算服务不了” for exhausted Sol
   with a long queue, and “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
-  Sol serves with priority headroom or fresh <=15-minute low-priority start/restart evidence, in the same
+  Sol serves with priority units left or fresh <=15-minute low-priority start evidence, in the same
   first group. The owner interprets 5.6-Sol before personal from company-first and Astra already preceding
   personal; this is not a separate user quote. Capability, actual-floor and approval gates remain.
   Light/background work walks 5.6-Terra, 5.5 then Flash unless a hard rule applies

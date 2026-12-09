@@ -58,8 +58,9 @@ try {
   check('upgraded Astra retains queue evidence across Sol success', tr => {
     upgraded(tr); noteFailure(home, 'stalled', now - minute, newer); noteSuccess(home, SOL, now);
   }, ASTRA);
-  const shortQuota = check('one unit cannot cover hard-task priority headroom', tr => { tr.quota.daily[ASTRA] = bucket(57); }, SOL);
-  assert.ok(shortQuota.plan.rejected.some(r => r.reason?.code === 'QUOTA_HEADROOM'));
+  const shortQuota = check('one priority unit still admits Astra', tr => { tr.quota.daily[ASTRA] = bucket(57); });
+  assert.equal(shortQuota.plan.primary.estimate.headroom.allowed, false);
+  assert.equal(shortQuota.plan.primary.estimate.balance.admission.highPriority, true);
   check('Sol retry uses free Astra when no Sol company lane is free', (tr, raw) => {
     write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 16, drainPerMin: 1 } });
     raw.codexAccounts.find(a=>a.kind==='ttadk').healthy=false;

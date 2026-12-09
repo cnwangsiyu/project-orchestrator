@@ -74,11 +74,12 @@ try {
   assert.ok(!tonight.view.why.some(s => /using the company downgrade order/.test(s)));
   assert.equal(tonight.view.why.filter(s => s.startsWith(`trae/${LEGACY} priority quota:`)).length, 1);
   assert.ok(tonight.plan.rejected.some(r => r.reason?.code === 'NORMAL_ASTRA_SOL_SERVING'));
-  pick('5.6-Sol short of headroom uses priority 6.2-Astra', { legacy: 1 }, ASTRA);
-  const personal = pick('both fallback priority buckets short and long Sol queue uses standing personal fallback', { legacy: 1, astra: 1 }, SOL, 'main');
+  pick('5.6-Sol with positive quota retains priority over 6.2-Astra', { legacy: 1 }, LEGACY);
+  pick('exhausted 5.6-Sol uses priority 6.2-Astra', { legacy: 0 }, ASTRA);
+  const personal = pick('both fallback priority buckets empty and long Sol queue uses standing personal fallback', { legacy: 0, astra: 0 }, SOL, 'main');
   assert.equal(personal.view.pick.approvalRef, 'standing:personal-when-company-cannot-serve-2026-12-03');
-  pick('queued 5.6-Sol without priority does not displace priority Astra', { legacy: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, ASTRA);
-  pick('queued 5.6-Sol without priority does not displace authorized personal', { legacy: 1, astra: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, SOL, 'main');
+  pick('queued 5.6-Sol without priority does not displace priority Astra', { legacy: 0, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, ASTRA);
+  pick('queued 5.6-Sol without priority does not displace authorized personal', { legacy: 0, astra: 0, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, SOL, 'main');
   const slow = pick('no serving lane and no standing grant preserves the best company queue', { latest:80, older:80, legacy:0, astra:0, grant:false, telemetry:{ [SOL]:queue(45), [OLD]:queue(45) } }, SOL);
   assert.match(slow.view.why.join(' '), /no granted alternative.*best qualified company queue/);
   pick('TTADK up precedes 5.6-Sol', { ttadk: true }, OLD, 'ttadk');
@@ -164,7 +165,7 @@ try {
   for (const left of [0, 1]) {
     const deadEnd = pick(`${left} units and no standing grant launches the best Sol queue`,
       { latest:left, older:left, legacy:left, astra:left, grant:false }, SOL);
-    assert.match(deadEnd.view.why.join(' '), /headroom-short or depleted buckets/);
+    if (left===0) assert.match(deadEnd.view.why.join(' '), /including depleted buckets/);
     const companyOnly = createSnapshot({ ...deadEnd.snapshot, accounts:deadEnd.snapshot.accounts.filter(a => a.id !== 'main'),
       lanes:deadEnd.snapshot.lanes.filter(l => l.accountId !== 'main') });
     const companyPlan = routePure(deadEnd.task, companyOnly);

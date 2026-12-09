@@ -119,14 +119,14 @@ export function presentRoute(plan, view, context) {
       const unavailable = known(account.auth) === false ? 'login unavailable (expired or denied)'
         : known(account.transport) === false ? 'transport unavailable'
         : row.predicates.find(p => !p.ok)?.reason.text;
-      const short = e.headroom?.allowed === false ? 'priority headroom insufficient' : e.quotaMode === 'low-priority' ? 'priority depleted/unknown' : null;
+      const short = e.quotaMode === 'low-priority' ? 'priority depleted/unknown' : null;
       const wait = e.stalled ? 'queue stalled' : e.startDelayMin == null ? 'start unconfirmed within 15 min'
         : e.startDelayMin > TRAE_QUEUE_SKIP_MIN ? `start ${Math.round(e.startDelayMin)} min > 15 min` : null;
       skipped.set(row.candidate.laneId, `${account.id}/${row.candidate.modelId}: ${short ? [short, wait].filter(Boolean).join(', ') : unavailable ?? wait ?? 'cannot serve'}`);
     }
     if (skipped.size) why.push(`${[...skipped.values()].join('; ')}; ${c.accountId}/${c.modelId} is the next company rung.`);
     if (plan.trace?.comparator?.normalCompanyFallback)
-      why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue in the NORMAL ladder (including headroom-short or depleted buckets) rather than holding work for personal approval or reset.');
+      why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue in the NORMAL ladder (including depleted buckets) rather than holding work for personal approval or reset.');
   }
   if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)
     && !(normalCompanyOrder(t) && c.modelId === 'gpt-5.6-sol')) {
@@ -168,10 +168,9 @@ export function presentRoute(plan, view, context) {
   const capacityDefer = plan.kind === 'defer' && plan.trigger === 'capacity-reset';
   for (const h of quotaHeadroom) if (!capacityDefer && (h.verdict === 'QUOTA_HEADROOM' || h.account === c?.accountId && h.model === c?.modelId)) {
     const row = [...headroomByLane.values()].find(r => r.candidate.accountId === h.account && r.candidate.modelId === h.model);
-    why.push(quotaHeadroomText(h.account, h.model, h) + (h.allowed ? '' : row?.predicates.some(p => p.normalQueueFallback)
-      ? '; NORMAL dead-end fallback queue; automatic 15-minute patience' : f['allow-low-priority-queue']
-      ? '; low-priority queue explicitly allowed' : row?.estimate.balance?.admission?.allowed
-        ? '; fresh low-priority evidence admits this lane' : '; low-priority admission unavailable'));
+    why.push(quotaHeadroomText(h.account, h.model, h) + (h.allowed ? '' :
+      '; projected shortfall is advisory; ' + (row?.estimate.balance?.admission?.allowed
+        ? 'priority quota still admits this lane' : 'admission depends on current queue evidence')));
   }
   if(unknownCompany.length) tellUser.push(`company account state unknown or unavailable: ${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')}; check quota.mjs --fresh using an authorized status reader, then replan.`);
   const balanceRows = (plan.trace?.candidates ?? []).filter(r => r.estimate.balance && r.predicates

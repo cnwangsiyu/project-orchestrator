@@ -17,12 +17,12 @@ const availablePriorityQuota = (mode, usage, now) => mode === 'priority' && !!us
 
 // Unknown priority uses low-priority admission: missing load is not a veto,
 // but an unknown start cannot establish a short queue.
-export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimateMin, observedStall = false, unverifiedQueue = false,
+export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimateMin, observedStall = false,
   capacityReset = false, probe = null }) {
   const highPriority = availablePriorityQuota(mode, usage, now);
   const loadExceeded = !highPriority && !probe && finite(loadPercent) && loadPercent > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const queueExceeded = finite(queueEstimateMin) && queueEstimateMin > TRAE_QUEUE_SKIP_MIN;
-  const startUnconfirmed = (!highPriority || unverifiedQueue) && !observedStall && !finite(queueEstimateMin);
+  const startUnconfirmed = !highPriority && !observedStall && !finite(queueEstimateMin);
   return {
     allowed: !capacityReset && !observedStall && !loadExceeded && !queueExceeded && !startUnconfirmed,
     highPriority, loadExceeded, queueExceeded, observedStall, startUnconfirmed, probe,
@@ -52,7 +52,7 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
     && (account.kind !== 'trae' || estimate.balance?.admission?.allowed === true);
 }
 
-function laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom = null) {
+function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const queueValue = a.kind === 'trae' ? o => traeQueueValue(o, now) : known;
   const ready = queueValue(l.readyAt), position = queueValue(l.position), drainPerMin = queueValue(l.drainPerMin);
   const state = queueValue(l.queueState);
@@ -61,15 +61,15 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom
   const directReady = position === 0 && state === 'ready', directClear = progressing || directReady;
   // Direct progress wins over coarse congested-sibling/account load evidence.
   const load = l.loadSource === 'model' ? known(l.loadPercent) : null;
-  const depleted = a.kind === 'trae' && (dayExhaustion(a,l,now) || headroom?.allowed === false);
+  // Projected headroom describes how long priority may last, not whether it exists now.
+  const depleted = a.kind === 'trae' && dayExhaustion(a,l,now);
   const quotaMode = depleted ? 'low-priority' : l.mode;
   const dq=known(a.quota.find(q=>q.bucketId===l.modelId)?.usage);
   const liveLowQueue = a.kind === 'trae' && queueValue(l.lowQueue)?.position > 0;
-  // An exact-model low-priority queue can be newer than the cached quota mode.
-  const highPriority = !liveLowQueue && availablePriorityQuota(quotaMode, dq, now);
+  const highPriority = availablePriorityQuota(quotaMode, dq, now);
   const probe = a.kind === 'trae' && !highPriority && lowPriorityProbe(l, now);
   const observedLowQueue = probe ? probe.state === 'queued' : liveLowQueue;
-  const effectiveMode = liveLowQueue || observedLowQueue ? 'low-priority' : quotaMode;
+  const effectiveMode = !highPriority && (liveLowQueue || observedLowQueue) ? 'low-priority' : quotaMode;
   const congested = !highPriority && !probe && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const queued=probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state);
   const recent = a.kind === 'trae' && isAstra(l.modelId) && !probe ? queueValue(l.recentQueue) : null;
@@ -106,7 +106,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom
   const directQueueWait = !raw?.unknown && finite(raw?.startDelayMin) ? raw.startDelayMin : null;
   const queueEstimateMin = !stalled && !unverifiedQueue ? directQueueWait : null;
   const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:effectiveMode, usage:dq, now, loadPercent:load,
-    queueEstimateMin, observedStall:stalled, unverifiedQueue, capacityReset, probe:probe?.state ?? null }) : null;
+    queueEstimateMin, observedStall:stalled, capacityReset, probe:probe?.state ?? null }) : null;
   const startDelayMin = admission ? admission.queueEstimateMin : directQueueWait;
   const unknown = !stalled && startDelayMin === null;
   const basis = stalled ? 'stalled' : unknown ? 'unknown' : admission && !capacityReset
@@ -139,7 +139,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     ? Math.max(workMin, workMinutes(task.category, task.tier, laneHistory)) : workMin;
   const headroom = quotaHeadroom(a, l, snapshot, headroomWorkMin);
   const { startDelayMin, completionMin, stalled, unknown, basis, resetAt, admission, queueEstimateMin,
-    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode } = laneStartEstimate(a, l, now, workMin, requests, capacityReset, headroom);
+    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode } = laneStartEstimate(a, l, now, workMin, requests, capacityReset);
   const uncertainty = [];
   if (stalled) uncertainty.push(reason('estimate', 'ETA_STALLED', 'Fresh queue telemetry reports zero drain or waiting without progress; no finite start/completion estimate.', [candidate.id]));
   if (unknown) uncertainty.push(reason('estimate', 'ETA_UNKNOWN', 'Optimistic fallback; start delay is unmeasured and queue patience is bounded.', [candidate.id]));

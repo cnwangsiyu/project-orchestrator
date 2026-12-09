@@ -55,14 +55,14 @@ function fixture({ remaining = 1, older = 60, workMin = 44, workers = [], policy
 try {
   let r = fixture();
   assert.equal(r.row.estimate.workMin, 44);
-  assert.equal(r.row.predicates.find(p => p.ruleId === 'pAvailable').reason.code, 'QUOTA_HEADROOM');
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.row.predicates.find(p => p.ruleId === 'pAvailable').ok, true);
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.plan.primary.candidate.accountId, 'trae');
   assert.match(r.rendered.shortWhy.join('\n'), /remaining 1 units; estimated task need 13.2 units.*required 10.56 units.*QUOTA_HEADROOM/);
   assert.equal(r.rendered.quotaHeadroom.find(h => h.model === SOL).verdict, 'QUOTA_HEADROOM');
   assert.ok(validatePlan(r.plan, r.snapshot).ok);
-  assert.ok(!r.rendered.eta.some(e => e.account === 'trae' && e.model === SOL), 'skipped lane must not be advertised as an ETA alternative');
-  console.log('PASS 1 unit / 44 minute task skips latest Sol with visible reason and uses older TRAE Sol');
+  assert.match(r.rendered.shortWhy.join('\n'), /projected shortfall is advisory; priority quota still admits/);
+  console.log('PASS 1 unit admits latest Sol and warns about the 44-minute task forecast');
 
   r = fixture({ remaining: 60 });
   assert.equal(r.plan.primary.candidate.modelId, SOL);
@@ -87,15 +87,17 @@ try {
   assert.equal(r.row.estimate.headroom.runningTurns, 2);
   assert.ok(Math.abs(r.row.estimate.headroom.concurrentNeed - 12) < 1e-10);
   assert.equal(r.row.estimate.headroom.allowed, false);
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(fixture({ remaining: 30, workers }).plan.primary.candidate.modelId, SOL);
   console.log('PASS concurrent same-bucket turns reserved, duplicates/queued/finished/dead/sibling turns excluded');
 
   r = fixture({ remaining: 1, older: 1 });
-  assert.equal(r.plan.primary.candidate.accountId, 'ttadk');
-  assert.equal(r.plan.primary.candidate.modelId, OLD);
+  assert.equal(r.plan.primary.candidate.accountId, 'trae');
+  assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.rendered.quotaHeadroom.filter(h => h.verdict === 'QUOTA_HEADROOM').length, 2);
-  console.log('PASS both Sol buckets short proceeds to TTADK Sol in existing company order');
+  assert.equal(fixture({ remaining:0, older:1 }).plan.primary.candidate.modelId, OLD);
+  assert.equal(fixture({ remaining:0, older:0 }).plan.primary.candidate.accountId, 'ttadk');
+  console.log('PASS positive buckets retain release order; exhausted buckets need short-start evidence');
 
   const history = [{ t: now - 10 * minute, trae: { name: 'trae', daily: { gpt_6_2: { ...usage(50) } } } }];
   r = fixture({ remaining: 45, history });

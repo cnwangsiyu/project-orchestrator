@@ -213,15 +213,17 @@ Card **C-20261204-astra-normal** (“普通任务也用”), narrowed by the use
 TRAE `gpt-6-astra` and `gpt-6.2-astra` with high-priority quota are eligible
 only when no qualified modern TRAE, TTADK or scoped Cursor Sol, or priority
 TRAE GPT-5.6-Sol, can serve. Priority GPT-5.6-Sol precedes priority Astra;
-both precede personal. Headroom applies to both priority buckets. Cursor is not eligible for `implement`,
+both precede personal. Cursor is not eligible for `implement`,
 `implement-hard` or any route with `--needs-git-write` (commits or worktrees).
 User decisions, 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”;
 “算服务不了” (exhausted Sol with a long low-priority queue); and
 “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
-A modern TRAE Sol lane serves when priority quota covers task headroom, or
-fresh exact-model probe/queue evidence confirms a start within 15 minutes.
-The same rule applies to a short-headroom lane that would be re-queued
-mid-turn: its low-priority restart must be confirmed within 15 minutes.
+A modern TRAE Sol lane with fresh priority units serves unless current queue
+evidence shows a stall or a wait above 15 minutes. Ignore load and forecast
+headroom while priority units remain. With zero priority units, fresh
+exact-model evidence must confirm a start within 15 minutes.
+The same threshold applies on each no-work hop; useful work still requires
+an explicit continuation decision.
 Serving Sol ranks 6.2 before 6.1 regardless of priority class; there is no
 separate late low-priority Sol rung. Unknown or longer waits mean cannot serve.
 The owner interprets GPT-5.6-Sol before personal from company-first and the
@@ -394,9 +396,9 @@ uses the same fresh <=15-minute release order as NORMAL. Active overdue turns
 reserve at least one remaining minute of burn, still capped and prorated to reset.
 
 Owner 2026-12-07, NORMAL dead-end clarification: when no lane serves and no
-granted alternative can start, a qualified TRAE row blocked only by priority
-headroom or an exhausted bucket remains a fallback queue. Short and fully empty
-buckets use the same ladder: Sol 6.2 then 6.1, 5.6-Sol, Astra 6.2 then 6.
+granted alternative can start, a qualified TRAE row blocked only by an exhausted
+bucket remains a fallback queue. Exhausted buckets use the same ladder:
+Sol 6.2 then 6.1, 5.6-Sol, Astra 6.2 then 6.
 The request is queued with automatic 15-minute no-work patience instead of an
 8-hour reset defer. Login, provider denial, restriction, capability, actual-floor,
 resource and observed-stall failures still forbid launch. Validation and queue

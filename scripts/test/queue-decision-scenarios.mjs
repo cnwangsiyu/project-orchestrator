@@ -291,16 +291,24 @@ try {
   assert.equal(hardSolBest.option.model,SOL);
   fs.rmSync(queueDecisionFile(f.row));
   console.log('PASS hard --best chooses startable company Sol before personal Astra');
-  for (const capacity of ['priority', '15-minute', '16-minute']) {
+  for (const capacity of ['priority', 'priority-short', 'priority-16-minute', '15-minute', '16-minute']) {
     f=fixture(true);
     const latest='gpt-6.2-sol';
     addLane(f,'trae',latest,{mode:'low-priority',readyAt:null,queueState:'queued',position:71,drainPerMin:0});
     addLane(f,'ttadk',latest);
     const older=f.raw.lanes.find(l=>l.accountId==='trae'&&l.modelId===SOL);
     const usage=(used)=>({used,limit:100,resetsAt:now+90*min});
+    const priority=capacity.startsWith('priority');
     f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:latest,priority:'depleted',usage:usage(100)},
-      {bucketId:SOL,priority:capacity==='priority'?'available':'depleted',usage:usage(capacity==='priority'?0:100)}];
+      {bucketId:SOL,priority:priority?'available':'depleted',usage:capacity==='priority'?usage(0):priority
+        ? {used:73,limit:80,remaining:7,resetsAt:now+90*min} : usage(100)}];
     if(capacity==='priority')Object.assign(older,{mode:'priority',readyAt:now,position:0,queueState:'ready'});
+    else if(priority) {
+      Object.assign(older,{mode:'priority',readyAt:null,position:null,drainPerMin:null,queueState:null,loadPercent:108});
+      if(capacity==='priority-16-minute')older.lowQueue={position:16,drainPerMin:1};
+      f.raw.etaHistory=Array.from({length:3},(_,i)=>({attemptId:`short-${i}`,category:'implement',
+        effort:'high',minutes:50,accountId:'trae',modelId:SOL,attributed:true}));
+    }
     else Object.assign(older,{lowQueue:{position:capacity==='15-minute'?15:16,drainPerMin:1}});
     Object.assign(f.row,{model:latest});
     Object.assign(f.queue,{position:71,workStarted:false});
@@ -308,11 +316,37 @@ try {
     args[0]='implement';
     f.launch.defaults['route-args']=JSON.stringify(args);
     fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
-    const context=queueRouteContext(f.row,f.launch,now), expected=capacity==='16-minute'?['ttadk',latest]:['trae',SOL];
+    const context=queueRouteContext(f.row,f.launch,now), expected=capacity.endsWith('16-minute')?['ttadk',latest]:['trae',SOL];
     const options=queueOptions(f.row,f.queue,f.launch,now,context);
     assert.deepEqual([options[0].account,options[0].model],expected);
     assert.equal(options[0].bestEligible,true);
     assert.equal(options[0].automaticDefault,true);
+    if (capacity==='priority-short' || capacity==='priority-16-minute') {
+      const notice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context,emit});
+      assert.equal(notice.skippedLanes[`trae:${latest}`],'no queue movement for 5 min');
+      assert.equal(claimQueueChoice(f.row,{policy,since:f.queue.since,now}).choice.option.model,expected[1]);
+      fs.rmSync(queueDecisionFile(f.row));
+      if (capacity==='priority-short') {
+        const estimate=queueOptionPlan(context,f.row,f.queue,options[0].candidateId,notice.noticeId,null,true)
+          .plan.primary.estimate;
+        assert.equal(estimate.headroom.allowed,false);
+        assert.equal(estimate.balance.admission.highPriority,true);
+        assert.equal(estimate.balance.admission.loadExceeded,false);
+        assert.equal(notice.skippedLanes[`trae:${SOL}`],undefined);
+      } else {
+        assert.match(notice.text,/Skipped trae:gpt-6\.1-sol: predicted start 16 min exceeds 15 min/);
+        const second={...f.row,model:SOL};
+        const secondArgs=[...args,'--exclude-lane',`trae:${latest}`,'--auto-reroute-depth','1'];
+        const launch={defaults:{...f.launch.defaults,'route-args':JSON.stringify(secondArgs),'auto-reroute-depth':1}};
+        const secondContext=queueRouteContext(second,launch,now);
+        const held={...f.queue,since:now-14*min,lastAdvanceAt:now,position:10};
+        assert.equal(automaticQueueOption(second,held,launch,secondContext,'second-advisory'),null);
+        const deadline=notifyQueueOwner(second,{...held,since:now-15*min},launch,{now,policy,context:secondContext,emit});
+        assert.equal(deadline.skippedLanes[`trae:${SOL}`],'15 min without work');
+        assert.equal(claimQueueChoice(second,{policy,since:now-15*min,now}).choice.option.account,'ttadk');
+        fs.rmSync(queueDecisionFile(second));
+      }
+    }
     if (capacity==='priority') {
       assert.equal(options[0].candidateTrace.predicates.find(p=>p.ruleId==='pPreviousFloor').ok,true);
       const olderPlan=queueOptionPlan(context,f.row,f.queue,options[0].candidateId,'no-work-sol',null,true);

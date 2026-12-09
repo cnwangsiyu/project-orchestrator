@@ -23,14 +23,12 @@ const restricted = (snapshot, c) => snapshot.health.some(h => h.accountId === c.
 // A full TRAE bucket changes queue priority. Only fresh, model-specific
 // queue observations can establish a short start on the remaining capacity.
 export function unavailableDayQuota(account, lane, snapshot, { estimate } = {}) {
-  const headroom = estimate?.headroom;
-  const quota = dayExhaustion(account, lane, snapshot.decisionAt)
-    ?? (headroom?.allowed === false ? { until: headroom.resetsAt, headroom } : null);
+  const quota = dayExhaustion(account, lane, snapshot.decisionAt);
   if (!quota || account.kind !== 'trae') return quota;
   const admission = estimate?.balance?.admission ?? traeAdmissionForLane(account, lane, snapshot.decisionAt);
   if (admission.allowed) return null;
   const low = lowPriorityStart(lane, snapshot.decisionAt);
-  return { ...quota, code: quota.headroom ? 'QUOTA_HEADROOM' : 'DAY_QUOTA_EXHAUSTED', reason: admission.observedStall ? (low.stalled ? low.reason : 'observed queue stall')
+  return { ...quota, code: 'DAY_QUOTA_EXHAUSTED', reason: admission.observedStall ? (low.stalled ? low.reason : 'observed queue stall')
     : admission.queueExceeded ? `predicted start ~${Math.round(admission.queueEstimateMin)} min > ${admission.queueThresholdMin} min`
     : admission.loadExceeded ? `${lane.modelId} load ${admission.loadPercent}% > ${admission.loadThresholdPercent}% without a fresh model probe`
     : `start cannot be confirmed within ${admission.queueThresholdMin} min` };
@@ -45,6 +43,9 @@ export function releaseUnavailable(task, snapshot, c) {
     return 'excluded by flag';
   if (restricted(snapshot, c)) return 'restricted or awaiting a recovery probe';
   const estimate = estimateCandidate(task, snapshot, c);
+  if (estimate.stalled) return 'queue stalled with no observed progress';
+  if (estimate.balance?.admission?.queueExceeded)
+    return `queue start exceeds ${estimate.balance.admission.queueThresholdMin} min patience`;
   const exhausted = unavailableDayQuota(account, lane, snapshot, { estimate });
   if (exhausted) return exhausted.until ? `day quota exhausted until ${new Date(exhausted.until).toISOString()}` : 'in the provider low-priority queue';
   const bucket = quotaFor(account, c.modelId), usage = known(bucket?.usage);
@@ -55,7 +56,6 @@ export function releaseUnavailable(task, snapshot, c) {
   // exhaustion. A lane mode alone is not a quota counter.
   if ((reset == null || reset > snapshot.decisionAt) && !dayExhaustion(account,lane,snapshot.decisionAt) && (known(bucket?.priority) === 'depleted' || lane.mode === 'low-priority'))
     return 'in the provider low-priority queue';
-  if (estimate.stalled) return 'queue stalled with no observed progress';
   if (estimate.patienceMin !== null && estimate.startDelayMin > estimate.patienceMin)
     return `queue start exceeds ${estimate.patienceMin} min patience`;
   return null;

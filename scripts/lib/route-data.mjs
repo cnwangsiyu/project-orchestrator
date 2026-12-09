@@ -700,8 +700,7 @@ export async function acquireDispatchRoute(parsed, options = {}) {
       if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
       const account = snapshot.accounts.find(a => a.id === lane.accountId);
       if (account.hubDrain) continue;
-      const short = baseline.trace?.candidates.find(r => r.candidate.laneId === lane.id && r.estimate.headroom?.allowed === false);
-      const resetsAt = dayExhaustion(account,lane,now)?.until ?? short?.estimate.headroom.resetsAt;
+      const resetsAt = dayExhaustion(account,lane,now)?.until;
       if (!(resetsAt > now)) continue;
       const evidence = key => traeQueueValue(lane[key],now);
       if (evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')
