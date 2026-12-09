@@ -48,6 +48,10 @@ async function rows(options) {
 }
 
 export async function simMain(argv) {
+  if (argv[0]==='--help' || argv[0]==='-h') {
+    console.log('Usage: res sim ensure|list|run [--project P] [--host mini2|local] [--runtime R] [--device-type T] [--cores N] [--out DIR] [--repo PATH --allowlist JSON --ref REF] [-- COMMAND]');
+    return 0;
+  }
   const options=simArgs(argv);
   const current=await rows(options);
   if(options.action==='list') {console.log(JSON.stringify(current));return 0;}
