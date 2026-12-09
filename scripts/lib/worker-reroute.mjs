@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { rulesLog, rulesShared } from './global-rules.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { readLeases } from './resource-data.mjs';
-import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
+import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, strongQueueSource } from './pipeline/policy.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
@@ -232,7 +232,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !policy && (selection && !selection.midTurn || !selection && alternative?.decision === traeStrongDecision
     && from.waitedMin >= TRAE_QUEUE_SKIP_MIN)
-    && (traeStrongSource(sourceKind, from.model) || depth > 0 && ['trae','ttadk'].includes(sourceKind))
+    && strongQueueSource(sourceKind, from.model, depth)
     && from.workStarted === false && !routeFlag(args, 'signing');
   const queueSourceFromReceipt = reason === 'queue-too-slow' && typeof from.workStarted === 'boolean';
   let next = nextRouteArgs(args, { ...from, queueSourceFromReceipt }, depth, policy, alternative);
@@ -363,7 +363,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongNext || eligiblePersonal)) && !(selection&&p.approvalRef))
     || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
     || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
-    state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser; persist();
+    const message = 'replacement did not pass the queue dispatch scope checks; original queue retained';
+    state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser;
+    state.error = { stage: 'dispatch', message }; persist();
+    if (selection) throw Object.assign(Error(message),{exitCode:state.exitCode});
     console.log(`reroute-needs-user: automatic hop has no authorized replacement worker; ${JSON.stringify(route)}`);
     return REROUTE_EXIT.needsUser;
   }

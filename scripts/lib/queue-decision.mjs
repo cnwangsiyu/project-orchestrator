@@ -17,10 +17,9 @@ import { orderCandidates } from './pipeline/choose.mjs';
 import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
-import { companyDowngrade, normalTierOverflow, traeStrongDecision, traeStrongSource,
+import { companyDowngrade, normalTierOverflow, traeStrongDecision, strongQueueSource,
   TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
-import { normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
-import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
+import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
 import { flagArgs } from './route-args.mjs';
@@ -114,10 +113,12 @@ export function queueRouteContext(row, launch, now = Date.now()) {
 
 export { QUEUE_NO_MOVEMENT_MIN } from './queue-patience.mjs';
 
-const handoffDeadline = () => TRAE_QUEUE_SKIP_MIN;
+const handoffDeadlineAt = queue => queue.since + TRAE_QUEUE_SKIP_MIN * 60000;
+// Apply the cap on read as well as write so existing wait receipts cannot hide a deadline.
+const waitUntil = (until, queue) => queue.workStarted ? until : Math.min(until, handoffDeadlineAt(queue));
 
-export function initialQueueSwitchDue(row, queue, context, policy = context.snapshot.personalFallback) {
-  if (queue.workStarted || !Number.isFinite(queue.since) || context.now < queue.since) return false;
+export function initialQueueSwitchDue(row, queue, context) {
+  if (queue.workStarted || queue.workedMinutesBefore > 0 || !queueWaiting(queue) || queueBusy(queue, context.now)) return false;
   const account = context.snapshot.accounts.find(a => a.id === row.account);
   const lane = context.snapshot.lanes.find(l => l.accountId === row.account && l.modelId === row.model);
   return queueHandoffDue(queue, context.now, !!(account && lane && dayExhaustion(account, lane, context.now)));
@@ -147,7 +148,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
       actual:{accountId:row.account,modelId:row.model,effort},state:queue.workStarted?'interrupted':'cancelled-no-work',usefulWork:!!queue.workStarted,
       failureKind:'infra',cancellationEvidenceId:decisionId,rerouteReason:'queue-too-slow',queueWaitMinutes:(context.now-queue.since)/60000,
       predictedStartMin:queueRemainingWait(queue,context.now),
-      ...(!queue.workStarted && traeStrongSource(snapshot.accounts.find(a=>a.id===row.account)?.kind,row.model)
+      ...(!queue.workStarted && strongQueueSource(snapshot.accounts.find(a=>a.id===row.account)?.kind,row.model,context.depth)
         ? {rerouteDecision:traeStrongDecision} : {})}],
     floor,
     queueOwnerChoice:{candidateId,decisionId,owner:row.owner,previousAttemptId:attemptId,midTurn:!!queue.workStarted,requireFloor,allowLowerFloor:!requireFloor && account.kind==='trae',allowFamilyChange:!requireFloor && c.family==='claude'},
@@ -181,7 +182,7 @@ export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
   const eligibleRows=[], automaticRows=[], options=[], diagnostics=[], groups=new Map(), healthyCurrent=new Set();
   const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
-  const switchDue = initialQueueSwitchDue(row, queue, context, policy);
+  const switchDue = initialQueueSwitchDue(row, queue, context);
   const executable = queueOptionDispatchable;
   const efforts = ['low','medium','high','xhigh','max'];
   for (const c of [...candidates].sort((a,b)=>efforts.indexOf(a.effort)-efforts.indexOf(b.effort))) {
@@ -208,13 +209,9 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       ? `${lane.mode}; high-priority ${admission?.highPriority?'yes':'no'}; load ${admission?.loadPercent??'unknown'}${admission?.loadPercent==null?'':'%'}; queue estimate ${admission?.observedStall?'observed stall':admission?.queueEstimateMin==null?'unknown':`${Math.round(admission.queueEstimateMin*10)/10} min`}; threshold ${admission?.threshold??'unknown'}; quota ${usage?`${usage.used}/${usage.limit}`:'unknown/depleted'}`
       : company(account)?`company quota ${account.fallbackUnavailable?'exhausted/restricted':'available'}`
       : `${route.pick?.approvalRef??'scoped personal approval required'}; personal quota cost; reset deadline ${budget?.deadline??'?'}h`;
-    const standingPersonal = account.kind === 'chatgpt'
-      && companyUnavailableQueueGrant(route.pick,context.snapshot.personalFallback,(context.now-queue.since)/60000);
-    const automaticEligible = strict && (company(account) || standingPersonal) && route.pick?.workerArgs && !route.signing
-      && (!route.secondOpinion || route.secondOpinion.company) && !queue.workStarted && !r.estimate.stalled
-      && Number.isFinite(r.estimate.startDelayMin) && r.estimate.confidence !== 'UNKNOWN'
-      && (account.kind !== 'trae' || r.estimate.balance?.admission?.allowed === true)
-      && switchDue;
+    const automaticEligible = policy?.enabled && switchDue && strict
+      && !account.fallbackUnavailable && companyRowCanServe(context.snapshot, r)
+      && route.pick?.workerArgs && (!route.secondOpinion || route.secondOpinion.company);
     if (strict) {
       const eligible = {...r,ok:true};
       eligibleRows.push(eligible);
@@ -274,11 +271,12 @@ function noticeTiming(state, queue, now, policy) {
   if (state?.since !== queue.since) return { due: !queue.workStarted || stalled, stalled };
   if (state.choice || state.choiceExecutedAt || !['waiting','ended'].includes(state.status)) return { due: false };
   if (state.retryAt > now) return { due: false, stalled }; // Reminders cannot shorten a failed-attempt backoff.
-  const wait = state.status === 'waiting' ? state.explicitWait : null;
+  const wait = state.status === 'waiting' && state.explicitWait
+    ? {...state.explicitWait,until:waitUntil(state.explicitWait.until,queue)} : null;
   const snoozed = wait && now < wait.until;
   const resetPassed = snoozed && wait.resetAt != null && now >= wait.resetAt && !wait.resetReported;
-  const deadlineAt = queue.since + handoffDeadline(policy) * 60000;
-  const deadline = state.status === 'waiting' && !queue.workStarted && !wait && !state.ownerAnswered
+  const deadlineAt = handoffDeadlineAt(queue);
+  const deadline = state.status === 'waiting' && !queue.workStarted
     && now >= deadlineAt && state.lastNoticeAt < deadlineAt;
   const reminder = deadline || (!wait && stalled || state.status === 'ended')
     && now-state.lastNoticeAt >= (policy.queueReminderMinutes??10)*60000;
@@ -298,7 +296,6 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
   const file=queueDecisionFile(row),old=read(file),same=old?.since===queue.since;
   const {due,wait,snoozed,resetPassed,stalled,reminder,deadline,retry}=noticeTiming(old,queue,now,policy);
   if (!due) return null;
-  const answered = wait ? !!snoozed : same && old.ownerAnswered;
   const renewing = same && old.status === 'ended';
   const noticeId=same&&!renewing?old.noticeId:randomUUID();
   let options, autoOption=null, optionError=null, switchDue=false;
@@ -306,12 +303,10 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     context??=queueRouteContext(row,launch,now);
     // Callers may supply a snapshot from an earlier poll. Use the live notice clock.
     context={...context,now};
-    switchDue=initialQueueSwitchDue(row,queue,context,policy);
+    switchDue=initialQueueSwitchDue(row,queue,context);
     if (!same && !switchDue && now-queue.since<QUEUE_NO_MOVEMENT_MIN*60000) return null;
     options=queueOptions(row,queue,launch,now,context,noticeId,policy);
-    const count=same ? old.noticeCount+(old.pendingNotice&&!renewing?0:1) : 1;
-    if (!answered && policy.queueAutoChoiceAfterNotices>0
-        && (count>=policy.queueAutoChoiceAfterNotices || switchDue))
+    if (switchDue && policy.queueAutoChoiceAfterNotices>0)
       autoOption=options.find(o=>o.automaticDefault) ?? null;
   }
   catch(e) { if (!same && now-queue.since<QUEUE_NO_MOVEMENT_MIN*60000) return null; optionError=e.message; options=[{id:'wait',type:'wait',lane:`${row.account}:${row.model}`,model:row.model,effort:row.effort,
@@ -362,7 +357,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     const optionKinds = same && !renewing ? {...old.optionKinds} : {};
     for (const option of [...(same && !renewing ? old.options : []), ...options])
       optionKinds[option.id] = option.type === 'switch' ? (option.company ? 'company' : 'personal') : option.type;
-    const prepared={autoOption,ownerAnswered:!!answered,resetAt,nextOptionCheckAt,optionIds,laneUnavailable,
+    const prepared={autoOption,resetAt,nextOptionCheckAt,optionIds,laneUnavailable,
       optionDiagnostics:options.diagnostics??[],choiceResults:old?.choiceResults, autoFailures:same ? old.autoFailures : 0, stallAnnounced:!!stalled,
       explicitWait:snoozed ? {...wait,optionIds:[...new Set([...wait.optionIds,...optionIds])],resetReported:wait.resetReported || resetPassed} : null,optionKinds,row,since:queue.since,queue,launch,options,noticeId,noticeCount:count,lastNoticeAt:now,status:'waiting',pendingNotice:true};
     // Commands are usable when the event becomes visible. A crash before emit
@@ -498,7 +493,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
   }
   let route=null;
   if(option.type==='switch') {
-    route=queueOptionPlan(context,state.row,state.queue,option.candidateId,noticeId,option.id===optionId?userOK:null,best || option.bestEligible);
+    route=queueOptionPlan(context,state.row,current,option.candidateId,noticeId,option.id===optionId?userOK:null,option.bestEligible);
     if(route.blocked||route.needsUserOK.length||!route.pick?.command) return {exitCode:8,applied:false,pending:false,reason:'selected option requires approval or is unavailable; queue retained',route,option,optionDiagnostics:[{account:option.account,model:option.model,effort:option.effort,eligible:false,reasons:candidateReasons(route,{id:option.candidateId})}]};
   }
   return withLock(file,()=>{
@@ -507,11 +502,11 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
     if(latest?.noticeId!==noticeId||latest.status!=='waiting') throw Error('notice is no longer waiting; no new choice applied');
     const fresh=readQueue(home,row.thread);
     if(!compatible(fresh)) throw Error('source turn is no longer in this queue episode');
-    const explicitWait = option.type === 'wait' ? { at:now, until:now + policy.queueWaitSnoozeMinutes * 60000,
+    const explicitWait = option.type === 'wait' ? { at:now, until:waitUntil(now + policy.queueWaitSnoozeMinutes * 60000,fresh),
       optionIds:latest.optionIds ?? [], resetAt:latest.resetAt > now ? latest.resetAt : null } : null;
     const busy = !queueWaiting(fresh) || queueBusy(fresh, now);
     const choiceId = explicitWait ? null : randomUUID();
-    writeJson(file,{...latest,explicitWait,nextOptionCheckAt:now,autoOption:null,ownerAnswered:true,choice:explicitWait ? null : {
+    writeJson(file,{...latest,explicitWait,nextOptionCheckAt:now,autoOption:null,choice:explicitWait ? null : {
       id:choiceId,optionId:option.id,option,requestedOptionId:optionId,userOK:option.id===optionId?userOK:null,at:now,owner:row.owner,deferred:busy }});
     return explicitWait ? {exitCode:0,option,applied:true,pending:false,
       ...(best ? {reason:'no runnable replacement meets the task quality floor; keeping the existing queue'} : {})} : {
@@ -531,10 +526,11 @@ export function claimQueueChoice(row, {policy, since, now=Date.now()}={}) {
     if (state.queue?.workStarted && (!state.choice || state.choice.decidedBy === 'auto')) return null;
     if(!state.choice) {
       const threshold=policy?.queueAutoChoiceAfterNotices;
-      if(!policy?.enabled || !(threshold>0) || state.pendingNotice || state.ownerAnswered || state.retryAt != null
-        || state.since!==since || state.lastAutoNotice===state.noticeCount) return null;
+      if(!policy?.enabled || !(threshold>0) || state.pendingNotice || state.retryAt != null
+        || state.since!==since || state.lastAutoNotice===state.noticeCount || state.queue?.workedMinutesBefore>0
+        || queueBusy(state.queue,now)) return null;
       const option=state.autoOption;
-      if(!option) return null;
+      if(!option?.company || option.needsUserApproval) return null;
       state.lastAutoNotice=state.noticeCount;
       state.choice={id:randomUUID(),option,optionId:option.id,decidedBy:'auto',owner:row.owner,at:now};
     }

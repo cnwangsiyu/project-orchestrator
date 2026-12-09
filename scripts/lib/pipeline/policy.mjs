@@ -26,6 +26,8 @@ export const traeStrongFallbackModel = 'gpt-6.1-sol';
 export const traeStrongSource = (kind, model) => kind === 'trae'
   ? Object.hasOwn(traeStrongModels, model) || model === traeStrongFallbackModel
   : kind === 'ttadk' && model === traeStrongFallbackModel;
+export const strongQueueSource = (kind, model, depth) => traeStrongSource(kind, model)
+  || depth > 0 && ['trae', 'ttadk'].includes(kind);
 export const traeStrongRetry = task => task.previousAttempts.find(a => a.rerouteDecision === traeStrongDecision
   && a.taskId === task.taskId && (a.role ?? 'primary') === task.role);
 export const tierApprovalRef = 'standing:normal-tier-main-2026-11-24';

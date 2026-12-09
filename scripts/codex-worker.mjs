@@ -7,7 +7,7 @@ import { runCursor } from './lib/cursor-worker.mjs';
 import { loginToolProblemText, probeCompanyLogin } from './lib/company-login.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
-import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
+import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, strongQueueSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // codex-worker: run and steer Codex workers through a shared Codex app-server ("hub") over WebSocket.
 //
@@ -915,7 +915,7 @@ if (PROF?.kind === 'trae' && ['start','turn'].includes(cmd)) {
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
-  && (traeStrongSource(PROF?.kind, String(opts.model).toLowerCase()) || REROUTE_DEPTH > 0 && ['trae','ttadk'].includes(PROF?.kind))
+  && strongQueueSource(PROF?.kind, modelId(opts.model), REROUTE_DEPTH)
   && PATIENCE_MIN === TRAE_QUEUE_SKIP_MIN && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
@@ -2366,7 +2366,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     runId:tracker?.metadata().runId,name:opts.name??context.metadata.name};
   const saved = savedLaunch(account??'main',threadId);
   const ownerLaunch = {...saved,defaults:{...saved?.defaults,...opts}};
-  ownerRow.model=String(opts.model??tracker?.metadata().model??ownerLaunch.model??(PROF?.home?threadModel(PROF.home,threadId):null)??'unknown').toLowerCase();
+  ownerRow.model=modelId(opts.model??tracker?.metadata().model??ownerLaunch.model??(PROF?.home?threadModel(PROF.home,threadId):null)??'unknown');
   ownerRow.effort=opts.effort??ownerLaunch.effort??tracker?.metadata().effort??'unknown';
   const currentQueue = () => PROF?.home ? readQueue(PROF.home,threadId) : null;
   const recentNoteAt = () => {
@@ -2425,7 +2425,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if (routeFlag(source,'signing') || opts.signing) throw Error('signing work is protected; original queue retained');
       if (option?.type==='switch' && REROUTE_DEPTH>=2) throw Object.assign(Error('at most two reroute hops; original queue retained'),{exitCode:10});
       const automatic=state.choice.decidedBy==='auto';
-      const requireFloor=automatic || state.choice.requestedOptionId==='best' || option?.bestEligible;
+      const requireFloor=automatic || option?.bestEligible;
       const now = Date.now();
       const sourceQueue = withQueueDrain(currentQueue(), now);
       if (automatic) {
@@ -2560,8 +2560,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if (queueBusy(candidate,t,recentNoteAt())) return false;
         const decision=recoverQueueChoice(ownerRow);
         if (decision?.since===queue.since && decision.retryAt>t) return false;
-        if (decision?.since===queue.since && (decision.status==='blocked'
-          || decision.status==='waiting' && decision.explicitWait?.until>t)) return false;
+        if (decision?.since===queue.since && decision.status==='blocked') return false;
         if (decision?.since===queue.since && decision.choice) {
           const choice=claimQueueChoice(ownerRow,{policy,since:queue.since,now:t});if(choice)void chooseQueued(choice);
           return false;
@@ -2597,7 +2596,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           ).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;if(noticePublished)checkPatience(Date.now(),queuePosition,false);});
         }
       }
-      if (!STRONG_QUEUE || noticeCheck) return false;
+      // With automatic choices enabled, do not bypass the checked company-only
+      // option via the legacy generic reroute.
+      if (!STRONG_QUEUE || noticeCheck || ownerRow.owner && policy.queueAutoChoiceAfterNotices>0) return false;
     }
     if(workStarted||BACKGROUND||PATIENCE_MIN==null||!ROUTE_ARGS||t<legacyRetryAt)return false;
     const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);

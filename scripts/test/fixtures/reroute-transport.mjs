@@ -335,7 +335,10 @@ globalThis.WebSocket = class {
               fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
               choice+=` --user-ok ${granted.stdout.trim()}`;
             }
-            const chooser=spawn('/bin/sh',['-c',choice],{env:process.env,stdio:['ignore','pipe','pipe']});
+            const chooser=config.queueChooseBest
+              ? spawn(process.execPath,[process.argv[1],'queue-choice','--notice',state.noticeId,'--best','--owner',state.row.owner],
+                {env:process.env,stdio:['ignore','pipe','pipe']})
+              : spawn('/bin/sh',['-c',choice],{env:process.env,stdio:['ignore','pipe','pipe']});
             let stdout='',stderr='';
             chooser.stdout.on('data',chunk=>{stdout+=chunk;});chooser.stderr.on('data',chunk=>{stderr+=chunk;});
             chooser.on('close',status=>{

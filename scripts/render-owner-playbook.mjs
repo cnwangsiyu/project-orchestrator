@@ -17,6 +17,8 @@ export function ownerPlaybook() {
     'less ~/.claude/orchestrator/_shared/rules-owner-ledger.md',
     '```',
     '',
+    'In a confirmed no-work queue, `queue-choice --option wait` is capped at 15 minutes from queue entry. An eligible company handoff proceeds automatically when due, even after a prior wait.',
+    '',
     'When briefing a reviewer:',
     `- ${WORKER_NOTES.kitSuites}`,
     `- ${WORKER_NOTES.pidOnly}`,

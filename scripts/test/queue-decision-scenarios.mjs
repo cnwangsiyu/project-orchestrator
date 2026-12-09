@@ -84,10 +84,12 @@ try {
   const emit=e=>(events.push(e),e);
   for (const change of ['none','option','reset']) {
     f=fixture();
+    const queue={...f.queue,workStarted:true};
+    saveQueue(f.profiles.trae.home,f.row.thread,queue);
     const usage = change === 'reset' ? { resetsAt: now + 5 * min } : { used: 10, limit: 10, resetsAt: now + 90 * min };
     f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:SOL,priority:'depleted',usage}];
     f.context.snapshot=createSnapshot(f.raw);
-    const poll = minutes => notifyQueueOwner(f.row,f.queue,f.launch,{now:now+minutes*min,policy,context:f.context,emit});
+    const poll = minutes => notifyQueueOwner(f.row,queue,f.launch,{now:now+minutes*min,policy,context:f.context,emit});
     const first=poll(0);
     requestQueueChoice(f.row,first.noticeId,'wait',null,now);
     assert.equal(claimQueueChoice(f.row),null,'wait is durable without a follower');
@@ -171,17 +173,42 @@ try {
   }
   f=fixture(true);
   f.queue={...f.queue,since:now-15*min,position:null,drainPerMin:null};
-  f.raw.lanes.find(l=>l.accountId==='ttadk').readyAt=now+min;
+  Object.assign(f.raw.lanes.find(l=>l.accountId==='ttadk'),{readyAt:null,position:null,drainPerMin:null,queueState:null});
   f.context.snapshot=createSnapshot(f.raw);
   assert.equal(initialQueueSwitchDue(f.row,{...f.queue,since:now-14.9*min},f.context),false);
   assert.equal(initialQueueSwitchDue(f.row,f.queue,f.context),true);
   assert.equal(initialQueueSwitchDue(f.row,{...f.queue,workStarted:true},f.context),false);
-  assert.equal(automaticQueueOption(f.row,f.queue,f.launch,f.context,'deadline')?.account,'ttadk');
+  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,workedMinutesBefore:1},f.context),false);
+  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,runningTools:1},f.context),false);
+  const unknownChoice=automaticQueueOption(f.row,f.queue,f.launch,f.context,'deadline');
+  assert.equal(unknownChoice?.account,'ttadk');
+  assert.equal(queueOptionPlan(f.context,f.row,f.queue,unknownChoice.candidateId,'deadline',null,true)
+    .plan.primary.estimate.confidence,'UNKNOWN','admitted TTADK does not require a queue probe');
   const deadlinePolicy={...policy,queueAutoChoiceAfterNotices:99};
   const deadlineNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy:deadlinePolicy,context:f.context,emit});
   assert.equal(deadlineNotice.noticeCount,1);
   assert.equal(claimQueueChoice(f.row,{policy:deadlinePolicy,since:f.queue.since,now})?.choice.option.account,'ttadk');
   fs.rmSync(queueDecisionFile(f.row));
+  for (const legacyWait of [false,true]) {
+    const atFive=now-10*min, atFourteen=now-min;
+    const queue={...f.queue,position:20,lastAdvanceAt:atFive};
+    saveQueue(f.profiles.trae.home,f.row.thread,queue);
+    const advisory=notifyQueueOwner(f.row,queue,f.launch,{now:atFive,policy,context:f.context,emit});
+    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now:atFive}),null);
+    assert.equal(requestQueueChoice(f.row,advisory.noticeId,'wait',null,atFive).applied,true);
+    const file=queueDecisionFile(f.row), waiting=JSON.parse(fs.readFileSync(file));
+    assert.equal(waiting.explicitWait.until,now);
+    if(legacyWait) fs.writeFileSync(file,JSON.stringify({...waiting,ownerAnswered:true,
+      explicitWait:{...waiting.explicitWait,until:atFive+60*min}}));
+    const moving={...queue,position:11,lastAdvanceAt:atFourteen};
+    assert.equal(notifyQueueOwner(f.row,moving,f.launch,{now:atFourteen,policy,context:f.context,emit}),null);
+    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now:atFourteen}),null);
+    const deadline=notifyQueueOwner(f.row,moving,f.launch,{now,policy,context:f.context,emit});
+    assert.equal(deadline.noticeId,advisory.noticeId);
+    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now})?.choice.option.account,'ttadk');
+    fs.rmSync(file);
+  }
+  console.log('PASS current and persisted legacy waits cannot hide an initial queue deadline');
   const hardQueue = withAstra => {
     const f = fixture(true, []);
     const doubao = 'doubao-seed-2.1-pro';
@@ -671,7 +698,7 @@ try {
     ['mid-tool-race',null,false],['mid-stale',null,false],
     ['mid-deferred',{id:'park'},false],['mid-no-fresh',{id:'park'},false],['mid-ended-pending',{id:'park'},false],['mid-reporting',null,false],['mid-items-only',null,false],['mid-server-request',null,false],
     ['mid-complete-race',{id:'park'},false],
-    ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
+    ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['best-second-hop',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
     ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     if(contractsOnly)continue;
@@ -699,7 +726,12 @@ try {
     const rejectedDispatch=['dispatch-rejected','thread-dispatch-rejected','accepted-dispatch-rejected'].includes(label);
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
-    const hardAuto=label==='hard-first-auto', sourceModel=hardAuto?ASTRA:SOL, sourceEffort=hardAuto?'xhigh':'high';
+    const bestSecondHop=label==='best-second-hop', hardAuto=label==='hard-first-auto';
+    const sourceModel=bestSecondHop?'gpt-5.6-sol':hardAuto?ASTRA:SOL, sourceEffort=hardAuto?'xhigh':'high';
+    if(bestSecondHop) {
+      addLane(f,'trae',sourceModel,{readyAt:null,queueState:'queued',position:100,mode:'low-priority'});
+      fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+    }
     if(hardAuto) {
       addLane(f,'trae',ASTRA,{readyAt:null,queueState:'queued',position:150,mode:'low-priority'});
       const sourceArgs=JSON.parse(f.launch.defaults['route-args']);sourceArgs[0]='implement-hard';
@@ -722,6 +754,7 @@ try {
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',sourceModel,
       '--effort',sourceEffort,'--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
+      ...(bestSecondHop?['--auto-reroute-depth','1']:[]),
       ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
         : ['--route-args',f.launch.defaults['route-args'],'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30']),
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
@@ -740,6 +773,7 @@ try {
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
+      queueChooseBest:bestSecondHop,
       complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
       workDuringSuccessorRead:label==='work-during-readback',rollbackUnconfirmed:label==='cancel-unverified-rollback',readyAfterNotice:label==='ready-notice-wait',acceptedReplacementFailure:label==='accepted-dispatch-rejected',childFails:label==='accepted-dispatch-rejected',rejectReplacementStart:label==='dispatch-rejected',rejectReplacementThread:label==='thread-dispatch-rejected',queueOwnerSelect:selection,queueOwnerApprove:label==='claude-approved',progress:label==='work-started',
@@ -903,6 +937,14 @@ try {
       assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
+    if(bestSecondHop) {
+      const receipt=JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout);
+      assert.equal(receipt.requested,'best');
+      assert.equal(receipt.applied,true);
+      assert.equal(receipt.option.id,decision.options.find(o=>o.account==='ttadk').id);
+      assert.equal(receipt.successorThread,'fresh-successor-ttadk');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json'))).depth,2);
+    }
     if(label==='claude-approved') {
       assert.equal(decision.status,'selected');
       const launch=fs.readFileSync(process.env.QUEUE_CLAUDE_ARGS,'utf8');

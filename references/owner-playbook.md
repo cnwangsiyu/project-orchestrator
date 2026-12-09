@@ -11,6 +11,8 @@ node scripts/codex-worker.mjs rules-push --owner "$ORCHESTRATOR_OWNER"
 less ~/.claude/orchestrator/_shared/rules-owner-ledger.md
 ```
 
+In a confirmed no-work queue, `queue-choice --option wait` is capped at 15 minutes from queue entry. An eligible company handoff proceeds automatically when due, even after a prior wait.
+
 When briefing a reviewer:
 - Run kit fixtures through node scripts/test/run-all.mjs (--files NAME,... for a selection), not individual suite entry files.
 - PID-only stops: signal only the exact PIDs of your own processes; never use pkill or killall.

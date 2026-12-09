@@ -740,7 +740,8 @@ keeping active work, then choosing a checkpointed continuation on the next
 admitted company lane with `--exclude-lane account:model` when a mid-turn queue
 blocks progress. Mid-turn requeues need the owner's choice; a replacement must
 be accepted before sending any interrupt for a handoff. The existing automatic cancellation path applies
-only to initial queues with confirmed no work, and preserves explicit waits.
+only to initial queues with confirmed no work. It can switch to an eligible company
+lane when due even after an explicit wait, which is capped at the 15-minute deadline.
 New priority turns use the pipeline's `QUOTA_HEADROOM` check before admission.
 
 Once an interrupt is sent, poll to the deadline even if the source starts work. An interrupted or failed source commits the accepted replacement; a completed or still-working source retains the original. The receipt names the committed successor thread. If the source is still idle or unconfirmed, its follower keeps watching and retries with backoff. When both turns work, stop the newer turn if it has no committed work; otherwise retry stopping the source, falling back to stopping the newer turn. Report which exact turn stopped and where its work remains. No queue patience is accepted at launch without route arguments.

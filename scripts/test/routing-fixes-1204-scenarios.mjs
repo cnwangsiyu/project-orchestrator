@@ -284,7 +284,7 @@ try {
     const {plan}=run(raw,spec({previousAttempts:[{id:'quality',taskId:'routing-fixes',role:'primary',actualStatus:'KNOWN',actual:{accountId:'trae',modelId:sol,effort:'high'},state:'failed',failureKind:'quality',qualityFailure:true}]}));
     assert.ok(plan.trace.candidates.filter(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===oldSol).every(r=>r.predicates.some(p=>p.reason?.code==='RETRY_BELOW_ACTUAL_FLOOR')));
   });
-  check('automatic no-work personal choice starts at 15 minutes and preserves other gates',()=>{
+  check('standing personal approval does not make a queue choice automatic',()=>{
     const approved={approvalRef:companyCannotServeApprovalRef,personalFallback:{approvalRef:companyCannotServeApprovalRef,quotaApproved:true}};
     assert.equal(companyUnavailableQueueGrant(approved,policy,14),false);
     assert.equal(companyUnavailableQueueGrant(approved,policy,15),true);
@@ -298,7 +298,10 @@ try {
     const launch={defaults:{'route-args':JSON.stringify(args)}};
     const options=(age,extra={})=>queueOptions(row,{state:'queued',since:now-age*min,position:100,drainPerMin:0,...extra},launch,now,context);
     assert.ok(!options(14).some(o=>o.automaticDefault));
-    const personal=options(15).find(o=>o.automaticDefault);assert.equal(personal.account,'main');assert.equal(personal.approvalRef,companyCannotServeApprovalRef);
+    const deadline=options(15);
+    const personal=deadline.find(o=>o.account==='main'&&o.approvalRef===companyCannotServeApprovalRef);
+    assert.ok(personal,'the standing grant still allows an explicit choice');
+    assert.ok(!deadline.some(o=>o.automaticDefault));
     assert.ok(!options(16,{workStarted:true}).some(o=>o.automaticDefault));
     context.task=spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name,signing:true}});
     assert.ok(!options(16).some(o=>o.automaticDefault));
