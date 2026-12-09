@@ -185,9 +185,7 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None):
                     continue
                 if platform == 'ios':
                     # Provisioning profiles, certificates and signature directories are never opened.
-                    if not name.startswith('Payload/') or '/_CodeSignature/' in name or Path(name).suffix.lower() in ['.mobileprovision', '.provision', '.cer', '.der', '.p12', '.pem', '.key']:
-                        continue
-                    if '.' in Path(name).name and not name.endswith('.dylib'):
+                    if not name.startswith('Payload/') or '/_CodeSignature/' in name or Path(name).suffix.lower() in ['.mobileprovision', '.provision', '.provisionprofile', '.cer', '.crt', '.der', '.p12', '.pfx', '.p8', '.p7b', '.p7c', '.pem', '.key', '.keystore', '.jks']:
                         continue
                     with archive.open(info) as stream:
                         if stream.read(4) not in MACH:

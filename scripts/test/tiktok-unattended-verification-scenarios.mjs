@@ -50,7 +50,7 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   z.writestr('Payload/Test.app/Info.plist',plistlib.dumps({'CFBundleIdentifier':'org.example.fixture','CFBundleShortVersionString':'1.2.3'}))
   z.writestr('Payload/Test.app/Test',base64.b64decode(d['code']))
   z.writestr('Payload/Test.app/embedded.mobileprovision',b'not read by verifier')
-  if d['frameworkCoverage']: z.writestr('Payload/Test.app/Frameworks/Other.framework/Other',bytes.fromhex('cffaedfe')+bytes(28)+b'__llvm_prf_cnts')
+  if d['frameworkCoverage']: z.writestr('Payload/Test.app/Frameworks/Other.framework/Other.debug',bytes.fromhex('cffaedfe')+bytes(28)+b'__llvm_prf_cnts')
   if d['resourceMarker']: z.writestr('Payload/Test.app/marker.txt',b'TTK_UNATTENDED_TEST')
  else:
   z.writestr('AndroidManifest.xml','<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.fixture" android:versionName="1.2.3"/>')
