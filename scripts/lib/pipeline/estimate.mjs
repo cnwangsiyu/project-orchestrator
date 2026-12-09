@@ -17,12 +17,12 @@ const availablePriorityQuota = (mode, usage, now) => mode === 'priority' && !!us
 
 // Unknown priority uses low-priority admission: missing load is not a veto,
 // but an unknown start cannot establish a short queue.
-export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimateMin, observedStall = false,
+export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimateMin, observedStall = false, unverifiedQueue = false,
   capacityReset = false, probe = null }) {
   const highPriority = availablePriorityQuota(mode, usage, now);
   const loadExceeded = !highPriority && !probe && finite(loadPercent) && loadPercent > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
   const queueExceeded = finite(queueEstimateMin) && queueEstimateMin > TRAE_QUEUE_SKIP_MIN;
-  const startUnconfirmed = !highPriority && !observedStall && !finite(queueEstimateMin);
+  const startUnconfirmed = (!highPriority || unverifiedQueue) && !observedStall && !finite(queueEstimateMin);
   return {
     allowed: !capacityReset && !observedStall && !loadExceeded && !queueExceeded && !startUnconfirmed,
     highPriority, loadExceeded, queueExceeded, observedStall, startUnconfirmed, probe,
@@ -106,7 +106,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
   const directQueueWait = !raw?.unknown && finite(raw?.startDelayMin) ? raw.startDelayMin : null;
   const queueEstimateMin = !stalled && !unverifiedQueue ? directQueueWait : null;
   const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:effectiveMode, usage:dq, now, loadPercent:load,
-    queueEstimateMin, observedStall:stalled, capacityReset, probe:probe?.state ?? null }) : null;
+    queueEstimateMin, observedStall:stalled, unverifiedQueue, capacityReset, probe:probe?.state ?? null }) : null;
   const startDelayMin = admission ? admission.queueEstimateMin : directQueueWait;
   const unknown = !stalled && startDelayMin === null;
   const basis = stalled ? 'stalled' : unknown ? 'unknown' : admission && !capacityReset

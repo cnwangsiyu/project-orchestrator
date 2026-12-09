@@ -178,23 +178,26 @@ try {
   console.log('PASS robust longer-window median ignores a five-minute burst');
 
   r = fixture({ remaining: 0, older: 0.97, workMin: 44 });
+  assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', OLD],
+    'a positive older-Sol balance is not exhausted even when it cannot cover the forecast');
+  r = fixture({ remaining: 0, older: 0, workMin: 44 });
   assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['ttadk', OLD],
-    'actual bad case: both modern TRAE lanes lack low-priority start evidence; next normal lane is TTADK Sol');
-  for (const [remaining, older] of [[0, 1], [1, 1], [1, 0]]) {
+    'two exhausted modern TRAE lanes without short-start evidence fall through to TTADK');
+  for (const [remaining, older, expected] of [[0, 0, SOL], [0, 1, OLD], [1, 1, SOL], [1, 0, SOL]]) {
     r = fixture({ remaining, older, ttadk: false, flags: ['--allow-low-priority-queue'] });
     assert.equal(r.plan.kind, 'launch');
-    assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', SOL]);
+    assert.deepEqual([r.plan.primary.candidate.accountId, r.plan.primary.candidate.modelId], ['trae', expected]);
     assert.deepEqual(r.rendered.needsUserOK, []);
   }
   r = fixture({ remaining: 1, older: 1, ttadk: false, telemetry: { [SOL]: { t: now, state: 'ready', position: 0 } } });
-  assert.equal(r.plan.primary.candidate.modelId, SOL, 'short lane uses the same fresh queue evidence as empty');
+  assert.equal(r.plan.primary.candidate.modelId, SOL, 'positive quota and fresh ready evidence keep the latest lane');
   r = fixture({ remaining: 1, older: 1, ttadk: false });
   // Owner 2026-12-07: capacity-only NORMAL rows remain fallback queues when no granted alternative exists.
   assert.equal(r.plan.kind, 'launch');
   assert.equal(r.plan.primary.candidate.modelId, SOL);
   assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${SOL} priority quota:`)).length, 1);
   assert.equal(r.rendered.why.filter(s => s.startsWith(`trae/${OLD} priority quota:`)).length, 1);
-  console.log('PASS actual 80/80 + 0.97/44 case, empty/short flag table, fresh low-priority evidence and deduplicated fallback reasons');
+  console.log('PASS actual 80/80 + 0.97/44 case, empty/positive flag table, fresh start evidence and deduplicated forecast reasons');
 
   const data = { checkedAt: now, codexAccounts: [{ name: 'trae', kind: 'trae', quota: {
     sampledAt: now, daily: { [SOL]: usage(10) } } }] };

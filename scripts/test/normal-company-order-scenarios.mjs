@@ -105,8 +105,11 @@ try {
       { latest, ttadk: true, telemetry: { [SOL]: { t: now, state: 'ready', position: 0, lowStart: { t: now, minutes: 0 } } } }, SOL);
     pick(`${latest} units with both fallback buckets short still uses fresh short Sol queue first`,
       { latest, legacy: 1, astra: 1, telemetry: { [SOL]: queue(10), [OLD]: queue(30) } }, SOL);
-    for (const telemetry of [{}, { [SOL]: queue(16), [OLD]: queue(30) }, { [SOL]: queue(5, now - 11 * minute), [OLD]: queue(30) }]) {
-      pick(`${latest} units with absent/long/stale start goes to TTADK`, { latest, ttadk: true, telemetry }, OLD, 'ttadk');
+    pick(`${latest} units with a measured 16-minute start goes to TTADK`,
+      { latest, ttadk: true, telemetry: { [SOL]: queue(16), [OLD]: queue(30) } }, OLD, 'ttadk');
+    for (const telemetry of [{}, { [SOL]: queue(5, now - 11 * minute), [OLD]: queue(30) }]) {
+      pick(`${latest} units with absent/stale queue evidence ${latest ? 'keeps priority 6.2' : 'goes to TTADK'}`,
+        { latest, ttadk: true, telemetry }, latest ? SOL : OLD, latest ? 'trae' : 'ttadk');
     }
   }
   pick('depleted 6.2 with zero drain skips to priority 6.1 at initial routing',
