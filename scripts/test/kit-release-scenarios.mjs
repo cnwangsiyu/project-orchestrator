@@ -36,9 +36,13 @@ else console.log(JSON.stringify(probe()));`);
     fs.writeFileSync(path.join(seed, name), name);
     g(seed, 'add', '.'); g(seed, 'commit', '-qm', name); return g(seed, 'rev-parse', 'HEAD');
   };
+  fs.writeFileSync(path.join(seed, '.gitignore'), '__pycache__/\n');
   const a = commit('A');
   fs.mkdirSync(path.dirname(live), { recursive: true }); g(home, 'clone', '--quiet', seed, live); g(live, 'checkout', '--detach', a);
   const b = commit('B'), c = commit('C');
+  const cache = 'scripts/res/__pycache__/fixture.pyc';
+  fs.mkdirSync(path.dirname(path.join(live, cache))); fs.writeFileSync(path.join(live, cache), 'original');
+  const resLink = fs.lstatSync(path.join(shared, 'res')).ino;
   assert.match(passes('migrate', '--dry-run'), /would migrate/);
   assert.equal(fs.existsSync(store), false);
   assert.notEqual(cli('migrate').status, 0); assert.equal(fs.existsSync(store), false);
@@ -48,7 +52,9 @@ else console.log(JSON.stringify(probe()));`);
   assert.equal(fs.statSync(path.join(original, 'scripts')).mode & 0o222, 0);
   child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: live, env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   assert.equal((await once(child, 'message'))[0], 'ready');
+  assert.match(cli('undo', '--expect', a, '--quiesced').stderr, /still active/);
   prepareRelease(i, seed, b); activateRelease(i, a, b);
+  assert.equal(fs.lstatSync(path.join(shared, 'res')).ino, resLink);
   assert.equal(readLiveHubCode(live).revision, b); assert.equal(readLiveHubCode(original).revision, a);
   assert.equal(g(live, 'rev-parse', 'HEAD'), b);
   assert.equal(execFileSync(path.join(shared, 'res'), { encoding: 'utf8' }).trim(), 'B');
@@ -65,6 +71,17 @@ else console.log(JSON.stringify(probe()));`);
   const unused = prepareRelease(i, seed, c), record = path.join(store, 'records', c + '.json');
   assert.deepEqual(collect(i, 1), [], 'a new release is ineligible');
   assert.notEqual(cli('rollback', '--expect', a, '--to', c).status, 0, 'a staged candidate is not a rollback target');
+  // If post-exchange readback fails, roll back immediately. A process could
+  // still have entered the briefly visible C directory; its parked cwd pins C.
+  const list = fs.readdirSync;
+  try {
+    fs.readdirSync = (p, ...args) => {
+      if (p === live && fs.readlinkSync(path.join(live, '.git')) === path.join(unused, '.git')) throw Error('fixture: failed readback');
+      return list(p, ...args);
+    };
+    assert.throws(() => activateRelease(i, a, c), /failed readback/);
+  } finally { fs.readdirSync = list; }
+  assert.equal(currentRelease(i), a);
   const old = JSON.parse(fs.readFileSync(record));
   fs.writeFileSync(record, JSON.stringify({ ...old, lastUse: 1 }));
   // Deterministic evidence for missing / busy / positively idle tools. GC never signals PIDs.
@@ -74,6 +91,8 @@ else console.log(JSON.stringify(probe()));`);
     process.env.PATH = bin + ':' + savedPath; fake('pgrep', 'exit 1'); fake('lsof', 'exit 2');
     assert.match(collect(i, 1, false).join(), /retain/); assert.ok(fs.existsSync(unused));
     fake('lsof', 'printf "p123\\n"'); assert.match(collect(i, 1, false).join(), /retain/);
+    fake('lsof', 'case "$4" in */views/*) printf "p321\\n";; *) exit 1;; esac');
+    assert.match(collect(i, 1, false).join(), /retain/); assert.ok(fs.existsSync(unused));
     fake('lsof', 'exit 1'); assert.match(collect(i, 1).join(), /would collect/); assert.ok(fs.existsSync(unused));
     fs.writeFileSync(record, JSON.stringify({ ...old, lastUse: 1, id: 'foreign' }));
     assert.throws(() => collect(i, 1, false), /not a recorded generated/);
@@ -83,6 +102,7 @@ else console.log(JSON.stringify(probe()));`);
   assert.ok(fs.existsSync(path.join(store, 'trees', b)), 'previous release retained');
   passes('undo', '--expect', a, '--dry-run'); assert.equal(currentRelease(i), a);
   passes('undo', '--expect', a, '--quiesced'); assert.equal(g(live, 'rev-parse', '--show-toplevel'), live);
+  assert.equal(fs.readFileSync(path.join(live, cache), 'utf8'), 'original');
   assert.equal(g(live, 'status', '--porcelain'), ''); assert.equal(g(live, 'rev-parse', 'HEAD'), a);
   console.log('PASS versioned release: late runner helpers, atomic activation and rollback, managed updater, GC guards, dry-run and exact undo');
 } finally {

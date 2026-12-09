@@ -3,12 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { git, gitRun } from './landing-git.mjs';
-import { replaceRegularFile } from './shared-file.mjs';
+import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 
 const format = 'project-orchestrator-releases-v1';
 const oid = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const stat = p => fs.lstatSync(p, { throwIfNoEntry: false });
-const json = p => JSON.parse(fs.readFileSync(p, 'utf8'));
+const json = p => JSON.parse(readRegularFile(p));
 const write = (p, data) => replaceRegularFile(p, JSON.stringify(data) + '\n');
 const identity = p => { const s = fs.lstatSync(p, { bigint: true }); return `${s.dev}:${s.ino}`; };
 const insist = (ok, message) => { if (!ok) throw Error(message); };
@@ -119,8 +119,11 @@ export function activateRelease(i, previous, next) {
   makeView(view, dir);
   // A shell can have the public directory itself as cwd. Keep that directory
   // and its links intact after the exchange, not just the target worktree.
-  const parked = json(recordFile(i, previous)).views ?? [];
-  touch(i, previous, { active: true, views: [...parked, { name: path.basename(stage), stageId: identity(stage), viewId: identity(i.live) }] });
+  // Record both possible outcomes before the syscall: even a candidate that
+  // was visible only until a failed readback can have a process in its view.
+  write(path.join(stage, 'receipt.json'), { store: i.storeId, stage: identity(stage),
+    sides: [{ id: identity(i.live), sha: previous }, { id: identity(view), sha: next }] });
+  touch(i, previous, { active: true });
   touch(i, next, { prior: previous });
   exchange(i.live, view);
   try { insist(currentRelease(i) === next && top(i.live) === dir, 'release readback failed'); }
@@ -128,7 +131,7 @@ export function activateRelease(i, previous, next) {
   touch(i, next, { active: true });
 }
 
-export function migrationPlan(live) {
+export function migrationPlan(live, { preview = false } = {}) {
   live = fs.realpathSync(live);
   insist(top(live) === live, 'migration needs the actual legacy checkout root');
   const original = head(live); clean(live, original);
@@ -136,7 +139,8 @@ export function migrationPlan(live) {
   // Do not silently hide other machine-only inputs behind a generated release.
   for (const file of git(live, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard').split('\0').filter(Boolean))
     insist(/^scripts\/(?:[^/]+\/)*__pycache__\/[^/]+\.pyc$/.test(file) && stat(path.join(live, file))?.isFile(), 'unexpected ignored legacy input; inspect before migration');
-  insist(stat(path.join(live, 'scripts/lib/kit-releases.mjs'))?.isFile(), 'bootstrap the release-aware kit first; old runners can reopen the public path');
+  const bootstrapRequired = !stat(path.join(live, 'scripts/lib/kit-releases.mjs'))?.isFile();
+  insist(!bootstrapRequired || preview, 'bootstrap the release-aware kit first; old runners can reopen the public path');
   const parent = git(live, 'rev-parse', '--show-superproject-working-tree');
   if (parent) insist(git(parent, 'rev-parse', `HEAD:${path.relative(parent, live)}`) === original, 'parent pin does not match legacy checkout');
   const store = rootOf(live);
@@ -150,11 +154,11 @@ export function migrationPlan(live) {
     insist(flag.status === 1 && !stat(path.join(common, 'config.worktree')) &&
       !(stat(path.join(common, 'worktrees')) && fs.readdirSync(path.join(common, 'worktrees')).some(n => stat(path.join(common, 'worktrees', n, 'config.worktree')))),
     'existing per-worktree configuration requires owner inspection');
-    submodule = { common, core, gitfile: fs.readFileSync(dot, 'utf8') };
+    submodule = { common, core, gitfile: readRegularFile(dot).toString(), mode: stat(dot).mode & 0o777 };
     insist(/^gitdir: [^\r\n]+\n?$/.test(submodule.gitfile), 'unexpected legacy gitfile');
   } else insist(stat(dot).isDirectory() && !parent && git(live, 'worktree', 'list', '--porcelain').split(/^worktree /m).length === 2,
     'standalone migration requires a primary checkout without linked worktrees');
-  return { format, live, store, original, originalId: identity(live), parent, submodule };
+  return { format, live, store, original, originalId: identity(live), parent, submodule, bootstrapRequired };
 }
 export function migrate(live) {
   const i = migrationPlan(live), { store, original } = i;
@@ -193,7 +197,7 @@ export function migrate(live) {
       if (i.submodule) {
         // Keep existing task worktrees attached to their original common repo. Only
         // its primary checkout moved; its relative gitfile/config are saved for undo.
-        fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
+        legacyGitfile(i, backup, `gitdir: ${i.submodule.common}\n`);
         git(backup, 'config', '--worktree', 'core.worktree', backup);
         insist(top(backup) === backup && head(backup) === original, 'legacy backup Git readback failed');
       }
@@ -212,10 +216,16 @@ export function rollbackTarget(i, current, to) {
   insist(json(recordFile(i, to)).active, 'not a previously active release');
   return to;
 }
+function legacyGitfile(i, backup, data) {
+  const file = path.join(backup, '.git'), actual = readRegularFile(file).toString();
+  insist([i.submodule.gitfile, `gitdir: ${i.submodule.common}\n`].includes(actual), 'legacy gitfile changed; left untouched');
+  replaceRegularFile(file, data);
+  fs.chmodSync(file, i.submodule.mode);
+}
 function restoreLegacyPointers(i, backup) {
   if (!i.submodule) return;
   admin(i, 'config', '--file', path.join(i.submodule.common, 'config.worktree'), 'core.worktree', i.submodule.core);
-  fs.writeFileSync(path.join(backup, '.git'), i.submodule.gitfile);
+  legacyGitfile(i, backup, i.submodule.gitfile);
 }
 function restoreConfig(i) {
   if (!i.submodule) return;
@@ -226,23 +236,36 @@ function restoreConfig(i) {
   const cfg = path.join(commonDir(i), 'config.worktree');
   if (stat(cfg)?.size === 0) fs.unlinkSync(cfg);
 }
-export function undo(i, expected) {
+export function undoPlan(i, expected) {
   insist(currentRelease(i) === expected, 'current SHA changed; undo refused');
   const backup = path.join(i.store, 'original');
-  insist(identity(backup) === i.originalId && top(backup) === backup, 'legacy backup identity mismatch');
-  clean(backup, i.original);
-  if (i.submodule) {
-    const generated = new Set(fs.readdirSync(path.join(i.store, 'records')).map(n => n.replace(/\.json$/, '')));
-    for (const id of fs.readdirSync(path.join(commonDir(i), 'worktrees'))) {
-      const cfg = path.join(commonDir(i), 'worktrees', id, 'config.worktree');
-      if (stat(cfg)) insist(generated.has(id) && git(i.store, 'config', '--file', cfg, '--get', 'core.worktree') === tree(i, id),
-        'a task acquired independent per-worktree config; do not disable it on undo');
-    }
+  insist(identity(backup) === i.originalId, 'legacy backup identity mismatch');
+  if (!i.submodule) { insist(top(backup) === backup, 'legacy Git root changed'); clean(backup, i.original); return backup; }
+  const common = commonDir(i), cfg = path.join(common, 'config.worktree');
+  const names = file => git(i.store, 'config', '--file', file, '--name-only', '--list');
+  insist(names(cfg) === 'core.worktree' && [backup, i.submodule.core].includes(git(i.store, 'config', '--file', cfg, '--get', 'core.worktree')),
+    'primary per-worktree config changed; leave it untouched');
+  // Explicit pointers also cover a crash immediately after the migration's
+  // exchange, before the original gitfile was relocated to the backup path.
+  insist([i.submodule.gitfile, `gitdir: ${common}\n`].includes(readRegularFile(path.join(backup, '.git')).toString()) &&
+    admin(i, 'rev-parse', 'HEAD') === i.original && gitRun(i.store, [`--git-dir=${common}`, 'symbolic-ref', '-q', 'HEAD']).status === 1 &&
+    !admin(i, `--work-tree=${backup}`, 'status', '--porcelain', '--untracked-files=all'), 'original checkout changed; undo refused');
+  const generated = new Set(fs.readdirSync(path.join(i.store, 'records')).map(n => tree(i, n.replace(/\.json$/, ''))));
+  for (const id of fs.readdirSync(path.join(common, 'worktrees'))) {
+    const config = path.join(common, 'worktrees', id, 'config.worktree');
+    if (!stat(config)) continue;
+    const wt = git(i.store, 'config', '--file', config, '--get', 'core.worktree');
+    insist(names(config) === 'core.worktree' && generated.has(wt) && git(wt, 'rev-parse', '--absolute-git-dir') === path.dirname(config),
+      'a task acquired independent per-worktree config; leave it untouched');
   }
+  return backup;
+}
+export function undo(i, expected) {
+  const backup = undoPlan(i, expected);
   restoreLegacyPointers(i, backup);
   try { exchange(i.live, backup); } catch (error) {
     if (i.submodule) {
-      fs.writeFileSync(path.join(backup, '.git'), `gitdir: ${i.submodule.common}\n`);
+      legacyGitfile(i, backup, `gitdir: ${i.submodule.common}\n`);
       git(backup, 'config', '--worktree', 'core.worktree', backup);
     }
     throw error;
@@ -263,13 +286,16 @@ export function collect(i, hours = 48, dryRun = true) {
     const record = json(recordFile(i, sha));
     if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || record.lastUse >= boot) continue;
     const dir = verified(i, sha);
-    const views = (record.views ?? []).map(receipt => {
-      insist(/^switch-[A-Za-z0-9]+$/.test(receipt.name), 'unexpected retired view name');
-      const stage = path.join(i.store, 'views', receipt.name), view = path.join(stage, 'view');
-      insist(stat(stage)?.isDirectory() && identity(stage) === receipt.stageId && stat(view)?.isDirectory() && identity(view) === receipt.viewId, 'retired view identity changed');
-      checkView(view, dir);
-      return view;
-    });
+    const views = [];
+    for (const name of fs.readdirSync(path.join(i.store, 'views'))) {
+      insist(/^switch-[A-Za-z0-9]+$/.test(name), 'unexpected release staging directory');
+      const stage = path.join(i.store, 'views', name), view = path.join(stage, 'view');
+      insist(stat(stage)?.isDirectory() && fs.readdirSync(stage).sort().join(',') === 'receipt.json,view', 'unexpected retired view contents');
+      const receipt = json(path.join(stage, 'receipt.json'));
+      const side = receipt.sides.find(s => s.id === identity(view));
+      insist(receipt.store === i.storeId && receipt.stage === identity(stage) && side && oid.test(side.sha), 'retired view identity changed');
+      if (side.sha === sha) { checkView(view, dir); views.push(view); }
+    }
     const busy = [dir, ...views].some(p => {
       const open = spawnSync('lsof', ['-nP', '-Fp', '+D', p], { encoding: 'utf8', timeout: 30000 });
       const users = spawnSync('pgrep', ['-f', p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')], { encoding: 'utf8', timeout: 10000 });
@@ -277,7 +303,9 @@ export function collect(i, hours = 48, dryRun = true) {
     });
     if (busy) { results.push(`retain (busy or unknown) ${sha}`); continue; }
     if (!dryRun) {
-      for (const view of views) { removeView(view, dir); fs.rmdirSync(path.dirname(view)); }
+      for (const view of views) {
+        removeView(view, dir); fs.unlinkSync(path.join(path.dirname(view), 'receipt.json')); fs.rmdirSync(path.dirname(view));
+      }
       permissions(dir, false);
       try { admin(i, 'worktree', 'remove', dir); }
       catch (error) { if (stat(dir)) permissions(dir, true); throw error; }
