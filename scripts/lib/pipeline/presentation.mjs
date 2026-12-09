@@ -1,4 +1,5 @@
 import { claudeWorkspacePreamble, sharedCliEnv } from '../worker-launch.mjs';
+import { reportInstruction } from '../worker-report.mjs';
 import { WORKER_NOTES } from '../fixed-worker-notes.mjs';
 // Pure compatibility rendering. Receives paths, owner and digest from the CLI;
 // it never launches, reads metadata, or changes the selected tuple.
@@ -291,8 +292,9 @@ export function presentRoute(plan, view, context) {
     if(vendor==='claude') {
       const review = /^(?:review(?:-high)?|second-opinion)$/.test(task.category);
       const browserScope = ['browser', 'ui-browser'].includes(task.category);
-      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}`;
-      const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner,
+      const reportFile = `${taskDir}/report${suffix}.md`;
+      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}`;
+      const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
       out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
@@ -300,7 +302,8 @@ export function presentRoute(plan, view, context) {
       return out;
     }
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,
-      ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out];
+      ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out,
+      '--report-file',launchSandbox==='read-only' && !task.needsRes ? paths.out : `${taskDir}/report${suffix}.md`];
     if (window !== undefined) args.push('--context', 'large');
     if(owner) args.push('--owner',owner);
     if(f.task) args.push('--task',f.task);
@@ -332,7 +335,7 @@ export function presentRoute(plan, view, context) {
         ...(window === undefined ? [] : ['-c', `model_context_window=${window}`]),
         ...(task.flags.network&&task.sandbox==='workspace-write'?['-c',`sandbox_workspace_write.network_access=${task.flags.network==='on'}`]:[]),
           '-c', `shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE=${JSON.stringify(sharedCliEnv.BYTEDCLI_NO_AUTO_UPGRADE)}`,
-        ])+' -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
+        ])+' -c "$ORCHESTRATOR_WORKER_PATH_CONFIG" ${ORCHESTRATOR_WORKER_LOGIN_CONFIG:+-c "$ORCHESTRATOR_WORKER_LOGIN_CONFIG"} -c "$ORCHESTRATOR_WORKER_RULES_CONFIG" '+command(['--json','-o',paths.out,prompt]);
       out.launcher=a.kind==='trae'?'traecli-exec':'codex-exec';
       out.command=providerPath+' '+command(['/bin/sh',`${root}/scripts/run-tracked.sh`,'--name',name,'--account',an,'--model',c.modelId,'--effort',c.effort,'--cwd',cwd,
         '--project',task.project,'--task',f.task??name,'--task-dir',taskDir,'--route-id',plan.routeId,'--role',s.role,

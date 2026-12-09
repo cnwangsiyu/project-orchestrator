@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';

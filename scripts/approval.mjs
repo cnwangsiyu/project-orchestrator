@@ -6,7 +6,7 @@
 // `add` runs route.mjs with the given args, takes the personal-quota gate scope for that account
 // from the plan, and appends an approval entry that expires at --until. It prints the id to pass
 // back to route.mjs as --user-ok. Only record approvals the user actually gave (verbatim ref).
-import { resetApprovalRef } from './lib/reset-redemption.mjs';
+import { resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
 import { fingerprint, isAstra } from './lib/pipeline/common.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,6 +33,7 @@ if (!cmd || cmd === '--help' || cmd === '-h') {
 if (cmd === 'list') {
   const now = Date.now(), all = argv.includes('--all');
   for (const a of read()) {
+    if (a.kind === 'reset-redemption-claim') continue;
     const live = !a.revoked && a.grantedAt <= now && now < a.expiresAt;
     if (!all && !live) continue;
     const scope = a.scopes?.[0] ?? {};
@@ -55,7 +56,7 @@ const opt = (k) => { const i = own.indexOf(`--${k}`); return i >= 0 ? own[i + 1]
 const account = opt('account'), ref = opt('ref'), until = Date.parse(opt('until') ?? '');
 if (!account || !ref || !Number.isFinite(until)) die('add needs --account, --ref and --until <ISO time>');
 const reset = own.includes('--reset-redemption');
-if (reset && !resetApprovalRef(ref)) die('reset redemption needs an explicit user card reference');
+if (reset && !resetApprovalRef(ref, { account })) die(resetCardHelp);
 if (until <= Date.now()) die('--until is in the past');
 let plan;
 if(opt('queue-notice')) {
@@ -82,19 +83,20 @@ if (!gates.length) {
 const scopes = gates.map((g) => ({ ...g.scope,
   models: own.includes('--astra') ? g.scope.models.map(id => isAstra(id) ? 'astra' : id) : g.scope.models,
   allowPersonalWithCompany: true }));
+if (reset && scopes.some(scope => !resetApprovalRef(ref, { account, cardId: scope.cardId }))) die(resetCardHelp);
 const taskId = scopes[0].taskId, baseId = idSafe(`user-${account}-${taskId}-${new Date(until).toISOString().slice(0, 13)}`);
 const id = withLock(file, () => {
   const scopeHash = fingerprint(scopes), existing = read();
-  if (reset && existing.some(a => a.userDecisionRef === idSafe(ref) && a.scopes?.some(s => s.action === 'reset-redemption')))
+  if (reset && existing.some(a => a.userDecisionRef === ref && (a.redemptionClaim || a.scopes?.some(s => s.action === 'reset-redemption'))))
     throw Error('this user card already has a reset-redemption approval');
   // A correction with the same expiry can coexist with the original grant.
   const conflict = existing.some(a => a.id === baseId && fingerprint(a.scopes) !== scopeHash);
   const id = conflict ? `${baseId.slice(0, 100)}-${scopeHash}` : baseId;
   const rows = existing.filter(a => a.id !== id);
-  rows.push({ id, userDecisionRef: idSafe(ref), grantedAt: Date.now(), expiresAt: until, revoked: false, consumed: false,
+  rows.push({ id, userDecisionRef: reset ? ref : idSafe(ref), grantedAt: Date.now(), expiresAt: until, revoked: false, consumed: false,
     note: opt('note') ?? null, project: plan.task.project, category: plan.task.category, routeFlags: scopedFlags(plan.task.flags), scopes });
   write(rows);
   return id;
 });
 console.log(id);
-console.error(`approval: recorded ${id} (${account}, task ${taskId}, until ${new Date(until).toISOString()}); ${reset ? `approved credit ${scopes[0].cardId}; pass --user-ok ${id} and --credit to reset-credit-use` : `route again with --user-ok ${id}`}`);
+console.error(`approval: recorded ${id} (${account}, task ${taskId}, until ${new Date(until).toISOString()}); ${reset ? `approved credit ${scopes[0].cardId}; pass --user-ok ${ref} and --credit to reset-credit-use` : `route again with --user-ok ${id}`}`);

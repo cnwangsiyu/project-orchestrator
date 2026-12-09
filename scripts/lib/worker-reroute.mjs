@@ -2,7 +2,7 @@ import { readProjectAliases } from './project-aliases.mjs';
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt, armQueueSourceInterrupt, completedQueueItems, queueLateInterruptRefusal, publishRecoveredTurn } from './queue-cutover.mjs';
-import { acquireQueueDispatch, verifyQueueDispatch } from './queue-dispatch.mjs';
+import { acquireQueueDispatch, queueDispatchTaskDir, verifyQueueDispatch } from './queue-dispatch.mjs';
 import { processIdentity } from './process-identity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -172,6 +172,36 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
   } finally { clearTimeout(timer); }
 }
 
+export async function queueParkRelaunch({args, depth, from, opts, turn, prompt}) {
+  const cwd=path.resolve(opts.cwd??routeFlag(args,'cwd')??'.');
+  const taskDir=checkedMaskPath(queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd,name:opts.name}));
+  let routeArgs=nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth);
+  for(const [name,value] of Object.entries({cwd,name:opts.name,owner:opts.owner,'task-dir':taskDir}))
+    if(value)routeArgs=setRouteFlag(routeArgs,name,value);
+  const reason='queue-too-slow';
+  const {maskSuccessorMessage,successorPreamble}=await import('./worker-handoff.mjs');
+  const continuationPrompt=[successorPreamble({name:opts.name,taskDir,brief:opts.brief??routeFlag(args,'brief'),out:opts.out,
+    from,reason,sameProvider:false,queueHandoff:from.workStarted?{cwd,turn}:null}),maskSuccessorMessage(prompt)].join('\n\n');
+  const scripts=fileURLToPath(new URL('../',import.meta.url));
+  const recordFile=path.join(taskDir,'reroute.json');
+  const launch=`const fs=require('node:fs'),cp=require('node:child_process');
+const route=JSON.parse(fs.readFileSync(0,'utf8'));
+if(route.blocked||route.deferred||route.needsUserOK?.length||route.redeemFirst||!route.pick?.workerArgs)throw Error('route did not return a runnable worker: '+(route.needsUserOK?.join('; ')||route.why||route.kind||'unavailable'));
+const prompt=JSON.parse(fs.readFileSync(process.argv[2],'utf8')).recovery.continuationPrompt;
+const child=cp.spawnSync(process.execPath,[process.argv[1],...route.pick.workerArgs,prompt],{stdio:['ignore','inherit','inherit']});
+if(child.error)throw child.error; process.exitCode=child.status??1;`;
+  const shared=[`RULES_SHARED=${rulesShared()}`];
+  const routeCommand=['env',...shared,process.execPath,path.join(scripts,'route.mjs'),...routeArgs,'--json'];
+  const relaunchCommand=routeCommand.map(shellQuote).join(' ')+' | '
+    +['env',...shared,process.execPath,'-e',launch,path.join(scripts,'codex-worker.mjs'),recordFile].map(shellQuote).join(' ');
+  fs.mkdirSync(taskDir,{recursive:true});
+  replaceRegularFile(recordFile,JSON.stringify({t:Date.now(),name:opts.name,project:routeFlag(args,'project')??'general',category:args[0],role:'primary',
+    status:'parked',reason,from,depth:depth+1,queueSourceFromReceipt:true,routeArgs,
+    cancellationEvidenceId:`${from.workStarted?'interrupted-mid-turn':'cancelled-no-work'}:${randomUUID()}`,
+    recovery:{routeCommand,relaunchCommand,continuationPrompt,cwd}},null,2)+'\n');
+  return relaunchCommand;
+}
+
 // Queue hops require cancellation evidence. Terminal handoffs can carry completed work forward.
 export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, prompt, opts, policy = false, claim,
   onHandoff = () => {} }) => {
@@ -193,8 +223,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (from.threadId) try { predecessorLaunch = savedLaunch(from.account, from.threadId); } catch {}
   if (!routeFlag(args, 'task-dir') || routeFlag(args, 'task-dir') === '<task dir>') {
     if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
-    else if (typeof predecessor?.taskDir === 'string') args = setRouteFlag(args, 'task-dir', predecessor.taskDir);
-    else if (typeof opts.log === 'string') args = setRouteFlag(args, 'task-dir', path.dirname(path.resolve(opts.log)));
+    else if (typeof predecessorLaunch?.defaults?.['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', predecessorLaunch.defaults['task-dir']);
   }
   if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return REROUTE_EXIT.limit; }
   if (policy && !routeFlag(args, 'security') && !routeFlag(args, 'adversarial')) return REROUTE_EXIT.stopped;
@@ -205,7 +234,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && from.waitedMin >= TRAE_QUEUE_SKIP_MIN)
     && (traeStrongSource(sourceKind, from.model) || depth > 0 && ['trae','ttadk'].includes(sourceKind))
     && from.workStarted === false && !routeFlag(args, 'signing');
-  const queueSourceFromReceipt = reason === 'queue-too-slow' && from.workStarted === false;
+  const queueSourceFromReceipt = reason === 'queue-too-slow' && typeof from.workStarted === 'boolean';
   let next = nextRouteArgs(args, { ...from, queueSourceFromReceipt }, depth, policy, alternative);
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
@@ -213,9 +242,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (usageLimit) next = setRouteFlag(next, 'exclude-account',
     [...new Set([...(routeFlag(next, 'exclude-account') || '').split(',').filter(Boolean), from.account])].join(','));
   const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const taskDir = typeof routeFlag(args, 'task-dir') === 'string' ? routeFlag(args, 'task-dir')
-    : path.join(path.resolve(opts.cwd ?? '.'), '.reroute', String(opts.name ?? 'worker').replace(/[^a-zA-Z0-9._-]/g, '_'));
-  const dispatch=cutover?acquireQueueDispatch({owner:opts.owner??selection?.owner,project:routeFlag(args,'project'),taskDir,
+  const taskDir = queueDispatchTaskDir({taskDir:routeFlag(args,'task-dir'),cwd:opts.cwd??routeFlag(args,'cwd'),name:opts.name});
+  const dispatch=cutover?acquireQueueDispatch({owner:opts.owner??selection?.owner,project:opts.project??routeFlag(args,'project'),taskDir,
     cwd:opts.cwd,name:opts.name,role:opts.role,category:args[0]},{inherited:opts.queueDispatchReceipt}):null;
   if(cutover&&!dispatch){console.log('reroute-blocked: another controller holds this task dispatch claim');return REROUTE_EXIT.stopped;}
   try {
@@ -228,6 +256,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const { maskSuccessorMessage, successorPreamble } = await import('./worker-handoff.mjs');
   const laneSummary = sizeHandoff ? null : `Previous attempt on ${from.model}@${from.account} ${cutover ? 'was queued when the handoff began' : missingModel ? 'was rejected before work (model-not-found)' : terminalDenial ? `ended because of ${providerFailure}; preserve its completed and uncommitted work` : `was cancelled ${reason === 'queue-too-slow' ? `while queued at position ${from.position}` : `before work (${reason})`}`}; inspect git status/diff in the workspace before starting; continue, don't redo.`;
   const message = sizeHandoff ? maskSuccessorMessage(prompt) : prompt;
+  const brief = opts.brief ?? routeFlag(args, 'brief') ?? (sizeHandoff ? path.join(taskDir, 'brief.md') : null);
+  const renderPreamble = (sameProvider, queueHandoff) => fresh ? successorPreamble({
+    name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name, taskDir, brief, out: opts.out,
+    from, reason, laneSummary, sameProvider, queueHandoff,
+    launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
   const evidenceKind = sizeHandoff || terminalDenial ? reason : 'cancelled-no-work';
   const state = { t: Date.now(), name: opts.name, project:routeFlag(args,'project') ?? 'general',category:args[0],role:'primary',
     ...(queueSourceFromReceipt ? { queueSourceFromReceipt } : {}),
@@ -237,7 +270,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         : terminalDenial ? `The previous turn ended because of ${providerFailure}. Preserve its completed and uncommitted work, re-run the recorded route, and launch its pick.workerArgs with continuationPrompt.`
         : 'The previous attempt ended before work. Re-run the recorded route command, then launch its pick.workerArgs with continuationPrompt. Do not resume the cancelled queued turn.',
       routeCommand: [...routeCommand, '--json'],
-      continuationPrompt: message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
+      continuationPrompt: sizeHandoff ? null : message, cwd: opts.cwd ?? routeFlag(args, 'cwd'),
     } };
   const previewId = cutover ? state.cancellationEvidenceId : null;
   if (cutover) {state.cancellationEvidenceId=null;state.pendingCancellationId=previewId;}
@@ -262,6 +295,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   }
   let route;
   try {
+    // A recovery command can choose another account. Save the request with the
+    // bounded preamble without inlining the predecessor's task or final output.
+    if (sizeHandoff) {
+      const preamble = renderPreamble(false);
+      if (!preamble) throw Error('oversized replacement requires a fresh thread with a handoff preamble');
+      state.recovery.continuationPrompt = `${preamble}\n\n${message}`;
+    }
     persist();
     const routed = selection ? null : await runNode(routeScript, [...routeArgs, '--json'], { capture: true, timeout: 60000, ...(previewId?{env:{...process.env,ORCH_QUEUE_PREFLIGHT:previewId}}:{}) });
     if (routed && routed.code !== 0) throw Object.assign(Error(`route exited ${routed.code}`), { exitCode: routed.code });
@@ -328,22 +368,16 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return REROUTE_EXIT.needsUser;
   }
   const to = { vendor: pick.vendor, model: pick.model, effort: pick.effort, account: pick.account??selection?.option.account };
-  if(selection?.midTurn) {
-    const sourceWorkspace=path.resolve(opts.cwd??predecessor?.cwd??route.plan.task.cwd);
-    const successorWorkspace=path.resolve(routeFlag(pick.workerArgs??[],'cwd')??route.plan.task.cwd??sourceWorkspace);
-    if(fs.realpathSync(sourceWorkspace)===fs.realpathSync(successorWorkspace)) {
-      state.status='needs-user';state.exitCode=REROUTE_EXIT.needsUser;
-      state.error={stage:'dispatch',message:'mid-turn source can resume in this workspace; a separate successor worktree is required; original queue retained'};
-      persist();console.log(`reroute-needs-user: ${state.error.message}`);return REROUTE_EXIT.needsUser;
-    }
+  // A mid-turn continuation owns the same files. Unlike a no-work cutover,
+  // acknowledge the exact source stop before starting any provider work.
+  const sourceFirst=!!selection?.midTurn;
+  const sourceWorkspace=path.resolve(opts.cwd??predecessor?.cwd??route.plan?.task?.cwd??'.');
+  if(sourceFirst && path.resolve(routeFlag(pick.workerArgs??[],'cwd')??route.plan?.task?.cwd??sourceWorkspace)!==sourceWorkspace) {
+    state.status='needs-user';state.exitCode=REROUTE_EXIT.needsUser;
+    state.error={stage:'dispatch',message:'mid-turn route changed workspace; original queue retained'};
+    persist();console.log(`reroute-needs-user: ${state.error.message}`);return REROUTE_EXIT.needsUser;
   }
-  const renderPreamble = sameProvider => fresh ? successorPreamble({ name: routeFlag(args, 'task') || opts.task || predecessor?.task || opts.name,
-    taskDir, brief: opts.brief ?? routeFlag(args, 'brief'), out: opts.out, from, reason, laneSummary, sameProvider,
-    launchedAt: predecessorLaunch?.launchedAt ?? predecessorLaunch?.t ?? predecessor?.startedAt }) : null;
-  const preamble = renderPreamble(pick.vendor === 'codex' && to.account === from.account);
-  // Reviewers get only handoff metadata. Capture it before the replacement can overwrite the predecessor's output.
-  const reviewPreamble = route.secondOpinion ? renderPreamble(false) : null;
-  const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
+  let stoppedSource, sourceResult;
   if (!strongNext && !pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
     :eligiblePersonal ? `why: ${from.model}@${from.account} rejected before work; router authorized ${pick.model}@${pick.account}`
     :denialReplacement ? `why: provider denial on ${from.account} → ${pick.account}` :`why: queued > ${fallback.personalQueueWaitMinutes} min → personal ${pick.account} by routing`);
@@ -366,7 +400,6 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       linkTask(project, task, message.thread, successorAccount);
     } catch { console.error('reroute-board-link: could not link successor; use board.mjs link to reconcile'); }
   } : undefined;
-  const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
   const handoff = async () => {
     fs.mkdirSync(path.dirname(rulesLog()), { recursive: true });
     try { fs.appendFileSync(rulesLog(), JSON.stringify(record) + '\n'); }
@@ -375,7 +408,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
   };
   const transaction = cutover ? {id:randomUUID(),owner:selection?.owner??opts.owner, name:opts.name,project:routeFlag(args,'project'),
-    pid:process.pid,controller:processIdentity(process.pid),noticeId:selection?.noticeId??null,cwd:opts.cwd??route.plan?.task?.cwd,
+    pid:process.pid,controller:processIdentity(process.pid),sourceFirst,noticeId:selection?.noticeId??null,cwd:opts.cwd??route.plan?.task?.cwd,
     source:{account:from.account,thread:from.threadId,turn:from.turnId},sourceWorker:predecessor??null,successor:null} : null;
   if(transaction)state.queueCutoverId=transaction.id;
   const trackCutover = status => {
@@ -397,7 +430,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       }
     };
     verifySuccessor.assertCurrent=()=>checkSuccessor.assertCurrent?.();
-    let result = await cutover(verifySuccessor, () => {
+    let result = sourceResult ?? await cutover(verifySuccessor, () => {
       transaction.interruptingAt=Date.now();armQueueSourceInterrupt(transaction);trackCutover('interrupting');
     });
     if(result==='interruption-unconfirmed') {
@@ -420,7 +453,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     record.cancellationResult = from.cancellationResult = result;
     transaction.sourceInterruptOutstanding=false;
     if(result==='confirmed-failed')from.workStarted=true;
-    if (['confirmed-interrupted-no-work','confirmed-failed-no-work','confirmed-interrupted'].includes(result)) state.cancellationEvidenceId=state.pendingCancellationId;
+    if (state.pendingCancellationId && ['confirmed-interrupted-no-work','confirmed-failed-no-work','confirmed-interrupted'].includes(result))
+      state.cancellationEvidenceId=state.pendingCancellationId;
     delete state.pendingCancellationId;state.sourceInterruptionUnconfirmed=false;
     state.status='following';
     // The source is already terminal; an audit write error must not roll
@@ -441,6 +475,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     }
     persist();
     opts.onQueueReplacementFailed?.(e.rollbackConfirmed===true);
+    if (sourceFirst && stoppedSource) {
+      if(transaction.owner) alertQueueCutover(transaction,'source stopped but replacement was not accepted; inspect reroute.json before a manual relaunch');
+      e.sourceTurn=stoppedSource;
+    }
     if(transaction.sourceInterruptOutstanding && e.rollbackConfirmed===true) {
       // A timed-out interrupt is still armed. Keep the exact source followed
       // until its result proves whether to retain it or recover this same hop.
@@ -473,19 +511,20 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         state.status='finished';state.exitCode=result.code;persist();
         return {...result,recovered:true,collectedCompletedSuccessor:true};
       }
+      if(stopped?.status==='completed') {
+        const delivery=await publishRecoveredTurn(transaction,'successor');
+        if(delivery)transaction.delivery={...transaction.delivery,successor:delivery};
+      }
       if(refusal) {
         transaction.sourceInterruptOutstanding=false;transaction.recoveryStatus='ineligible';transaction.recoveryError=refusal;
-        if(stopped?.status==='completed') {
-          const delivery=await publishRecoveredTurn(transaction,'successor');
-          if(delivery)transaction.delivery={...transaction.delivery,successor:delivery};
-        }
         state.status='source-retained';trackCutover('rolled-back');persist();
-        reportQueueLateInterrupt(transaction,`Automatic recovery disabled: ${refusal}. The source remains followed and its terminal result is delivered; no replacement is dispatched.`);
+        reportQueueLateInterrupt(transaction,`Automatic recovery disabled: ${refusal}. The source remains followed and its terminal result is delivered; no replacement is dispatched.`,
+          {wake:['completed','failed','interrupted','cancelled'].includes(source?.status)});
         if(['completed','failed','interrupted','cancelled'].includes(source?.status))e.sourceTurn=source;
         throw e;
       }
       if(!['interrupted','cancelled'].includes(source.status)) {
-        transaction.sourceInterruptOutstanding=false;trackCutover('rolled-back');
+        transaction.sourceInterruptOutstanding=false;state.status='source-retained';trackCutover('rolled-back');persist();
         e.sourceTurn=source;throw e;
       }
       // Rollback is not sufficient on its own: prove both old turns terminal
@@ -534,6 +573,27 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     opts.onQueueCutoverCreated?.(transaction.id);
     selection?.onCutoverCreated?.(transaction.id);
   }
+  if(sourceFirst) {
+    if(!verifyQueueDispatch(dispatch.receipt)) throw Error('task dispatch claim changed before source interruption');
+    sourceResult=await cutover(()=>{},()=>{
+      transaction.interruptingAt=Date.now();trackCutover('source-first-interrupting');
+    });
+    stoppedSource=await (opts.readQueueCutoverTurn??readQueueCutoverTurn)(transaction.source);
+    if(sourceResult!=='confirmed-interrupted' || !['interrupted','cancelled'].includes(stoppedSource?.status)
+      || !Array.isArray(stoppedSource.items) || turnHasRunningTools(stoppedSource)) {
+      throw Object.assign(Error('cannot confirm an interrupted mid-turn source with no tool calls running'),{sourceTurn:stoppedSource});
+    }
+    from.cancellationResult=sourceResult;
+    state.cancellationEvidenceId=state.pendingCancellationId;
+    delete state.pendingCancellationId;
+    state.status='source-stopped';trackCutover('source-first-stopped');persist();
+  }
+  const queueHandoff = sourceFirst ? { cwd: sourceWorkspace, turn: stoppedSource } : null;
+  const preamble = renderPreamble(pick.vendor === 'codex' && to.account === from.account, queueHandoff);
+  // Capture context before the successor can overwrite the predecessor's output.
+  const reviewPreamble = route.secondOpinion ? renderPreamble(false, queueHandoff) : null;
+  const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
+  const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
   if(selection&&pick.vendor==='claude') {
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID()};
     const workspace = route.plan.task.cwd ?? opts.cwd;
@@ -573,11 +633,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     childArgs.push('--thread',from.threadId);
   }
   childArgs.push('--reroute-hop-at', String(record.t));
-  for (const key of ['owner', 'brief', 'log', 'out', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
-    if (typeof opts[key] === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
+  for (const key of ['owner', 'brief', 'log', 'out', 'task-dir', 'report-file', 'stall-min', 'network', 'sandbox', 'browser-origins', 'computer-use-apps']) {
+    const value = sizeHandoff && key === 'brief' ? brief : key === 'task-dir' ? taskDir
+      : key === 'report-file' ? opts[key] ?? (opts.sandbox === 'read-only' && !opts['needs-res'] ? opts.out : path.join(taskDir, 'report.md')) : opts[key];
+    if (typeof value === 'string' && (key !== 'sandbox' || (sourceKind !== 'cursor' && pick.account !== 'cursor'))) {
       const i = childArgs.indexOf(`--${key}`);
       if (i >= 0) childArgs.splice(i, 2);
-      childArgs.push(`--${key}`, opts[key]);
+      childArgs.push(`--${key}`, value);
     }
   }
   state.status = 'following'; state.recovery.workerArgs = childArgs; persist();

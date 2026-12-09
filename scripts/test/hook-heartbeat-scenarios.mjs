@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -126,9 +127,11 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
   reset();
   const slowPush = path.join(root, 'slow-push.mjs'), timers = path.join(root, 'timers.json');
   fs.writeFileSync(slowPush, `import fs from 'node:fs'; import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 const timer = globalThis.setTimeout, calls = [];
 globalThis.setTimeout = (fn, ms, ...args) => { calls.push(ms); fs.writeFileSync(${JSON.stringify(timers)}, JSON.stringify(calls)); return timer(fn, ms, ...args); };
-cp.execFile = () => ({ kill() {} });`);
+cp.execFile = () => ({ kill() {} });
+syncBuiltinESMExports();`);
   const v1 = '2030-01-01.1', v2 = '2030-01-01.2';
   fs.writeFileSync(path.join(root, 'rules-seen.json'), JSON.stringify({ [owner]: { version: v1, orchestrator: true },
     __versions: { [v1]: ['- Old owner rule.'] } }));

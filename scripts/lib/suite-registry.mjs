@@ -4,13 +4,33 @@ import { suiteNodeArgs } from './suite-direct-hint.mjs';
 
 const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 
+// These fixtures exercise Darwin-only device tooling even though the phones
+// themselves are simulated. Keep their native tool contract on macOS.
+export const suitePlacements = Object.freeze({
+  'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
+  ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
+    'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
+    'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs'].map(name => [name,
+    { place: 'mini2', reason: 'Darwin iOS device tools and native process inspection' }])),
+});
+
 export function suiteRegistry(root, resTimeouts = {}) {
   const node = (name, source, extra) => ({ name, exe: process.execPath, args: suiteNodeArgs(source), source, ...extra });
   const python = (name, source, dir, pattern) => ({ name, exe: 'python3', source,
     args: ['-I', '-B', '-m', 'unittest', 'discover', '-s', dir, '-p', pattern, '-v'] });
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
-    .map(f => node(f, `scripts/test/${f}`));
+    .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
+      // The 300-second Linux sweep reached the final policy matrix before
+      // timing out. This fixture performs hundreds of serial CLI/approval probes.
+      // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
+      // of measured overhead margin without changing any route assertion.
+      ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+    }));
+  const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
+  if (queue) suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });
+  for (let batch = 1; queue && batch <= 4; batch++) suites.push({ ...queue,
+    name: `${queue.name}:part-${batch}`, args: [...queue.args, '--fixture-batch', `${batch}/4`], targeted: true });
   suites.push(python('cleanup-python', 'scripts/resource-cleanup', 'scripts/resource-cleanup', 'test*.py'));
   for (const file of sorted(path.join(root, resDir), f => /^test_\w+\.py$/.test(f))) {
     suites.push(python(`res:${file}`, `${resDir}/${file}`, resDir, file));

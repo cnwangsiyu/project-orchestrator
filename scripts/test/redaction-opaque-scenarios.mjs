@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 

@@ -3,7 +3,7 @@
 //
 //   report-summary <task dir | report.md> [--max BYTES]   (default 3000)
 //
-// Prints the report's "## Summary" section (the brief asks every worker to open its report with one, ≤20 lines), and
+// Prints the report's status line and "## Summary" section (at most 20 lines), and
 // the first line of a Codex worker's final message (codex-last.md) if there is one. Without a Summary section it
 // prints the report's first lines and says the summary is missing. Ask the worker for anything else rather than
 // reading the full report into the orchestrator's context.
@@ -26,7 +26,8 @@ if (!fs.existsSync(report)) out.push(`(no report at ${report})`);
 else {
   const text = fs.readFileSync(report, 'utf8');
   const m = text.match(/^#{1,3}\s*(Summary|摘要|Summary for (the )?orchestrator)\b.*$([\s\S]*?)(?=^#{1,3}\s|(?![\s\S]))/im);
-  if (m) out.push(m[0].trim());
+  const status = /^(?:DONE|BLOCKED)(?=\r?\n)/.exec(text)?.[0];
+  if (m) out.push([status, m[0].trim()].filter(Boolean).join('\n\n'));
   else out.push(`(no "## Summary" section — first lines; ask the worker to add one)\n${text.split('\n').slice(0, 15).join('\n')}`);
 }
 console.log(cap(out.join('\n\n')));

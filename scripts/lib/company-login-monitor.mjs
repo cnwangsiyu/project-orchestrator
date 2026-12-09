@@ -10,10 +10,10 @@ import { LOGIN_ALERT_OWNER, companyLoginKind, loginAccountId, loginFact, loginIs
 
 const HOUR = 3600000;
 const ownerClock = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles',
-  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
-const localTime = now => {
-  const { year, month, day, hour } = Object.fromEntries(ownerClock.formatToParts(now).map(p => [p.type, p.value]));
-  return { day: `${year}-${month}-${day}`, morning: Number(hour) >= 8 };
+  year: 'numeric', month: '2-digit', day: '2-digit' });
+const ownerDay = now => {
+  const { year, month, day } = Object.fromEntries(ownerClock.formatToParts(now).map(p => [p.type, p.value]));
+  return `${year}-${month}-${day}`;
 };
 const warningHours = env => {
   const raw = env.COMPANY_LOGIN_WARNING_HOURS?.trim();
@@ -22,7 +22,7 @@ const warningHours = env => {
 };
 
 export function reportCompanyLoginToolProblems(problems, { now = Date.now(), emit = appendWorkerAlert } = {}) {
-  const { day } = localTime(now);
+  const day = ownerDay(now);
   for (const { account, kind, problem } of problems) {
     if (!companyLoginKind(kind) || !loginAccountId(account) || !loginToolProblem(problem)) continue;
     const alertId = `company-cli:${kind}:${account}:${problem}:${day}`;
@@ -57,7 +57,7 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
     if (!fact) problems.push({ account: name, kind, problem });
     return [name, { fact, problem, startedAt }];
   }));
-  const now = clock(), { day, morning } = localTime(now), file = loginStateFile(shared);
+  const now = clock(), day = ownerDay(now), file = loginStateFile(shared);
   const warnMs = warningHours(env) * HOUR;
 
   reportCompanyLoginToolProblems(problems, { now, emit });
@@ -83,8 +83,10 @@ export function monitorCompanyLogins({ shared = rulesShared(), env = process.env
       Object.assign(row, { issue: issue.state, since: same ? loginIssue(kind, name, old, now, warnMs)?.since ?? issue.since : issue.since,
         incident: same ? old.incident : randomUUID(),
         notifiedDay: same && /^\d{4}-\d\d-\d\d$/.test(old.notifiedDay ?? '') ? old.notifiedDay : null });
-      if (row.notifiedDay && (row.notifiedDay >= day || issue.state === 'expiring' || !morning)) continue;
-      const alertId = `company-login:${row.incident}:${issue.state === 'expiring' ? 'early' : day}`;
+      // Outages are delivered once to each orchestrator by the Stop hooks.
+      // The early warning remains a rules-owner event.
+      if (issue.state !== 'expiring' || row.notifiedDay) continue;
+      const alertId = `company-login:${row.incident}:early`;
       pending.push({ row, alertId, notice: { runId: row.incident, owner: LOGIN_ALERT_OWNER, event: 'message',
         account: name, name: 'company-login', kind: 'risk', wake: true,
         text: loginIssueText({ ...issue, since: row.since }) } });

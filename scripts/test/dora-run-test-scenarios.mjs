@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -61,6 +62,7 @@ try {
   const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');
   assert.equal(unsupported.result.status, 'UNSUPPORTED');
   assert.deepEqual(unsupported.trace, []);
+  await assert.rejects(simulate([...base, '--sdk', '34'], undefined, 'dora-ios'), /Android only/);
   await assert.rejects(simulate([...base, '--bundle', 'org.example.wrong']), /differs/);
   await assert.rejects(simulate([...base, '--record', '301']), /1..300/);
   console.log('Dora one-shot derivation, sequencing, failures and cleanup scenarios passed');

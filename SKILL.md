@@ -156,8 +156,12 @@ leases, deadlines, disconnects, settings restoration and return; do not rely on 
 absolute-path inputs; workers may not load your memory. Ask for durable lessons; preserve supported
 ones under the memory policy. [Operations](references/worker-operations.md#brief-inputs-and-reports) has the format.
 
-**Report:** `report.md` opens with <=20-line `## Summary` (outcome, change/commits, checks, decisions,
-risks); final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED` with actual model/effort/account.
+**Report:** Put `DONE` or `BLOCKED` on line 1, then a nonempty `## Summary` of at most 20 lines
+(outcome, changes/commits, checks, decisions, risks and actual model/effort/account). Use the
+routed report path (`report.md` for the primary, `report-<role>.md` for each other seat). For an
+ordinary read-only seat the final message is the report and the launcher saves it to `--out`.
+When the report is separate, start the final message with the same status and keep any required
+result marker on its own line. A missing or invalid artifact is `INCOMPLETE-REPORT`, not DONE.
 Ask has an unsettled next-action decision/default; notes only risk/scope/decisions/landed commits/
 peer-work findings. Send blockers to the owning orchestrator; [talkback](references/worker-inbox.md) has mechanics.
 

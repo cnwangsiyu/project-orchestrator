@@ -6,9 +6,11 @@ import { publicKitPath } from './lib/is-main.mjs';
 import { SKILL_ROOT } from './lib/global-rules.mjs';
 
 const [mode, stage, ...rest] = process.argv.slice(2);
+const usage = 'usage: install-session-health-launchd.mjs --stage <dir> | --install';
+if (mode === '--help' || mode === '-h') { console.log(usage); process.exit(0); }
 const install = mode === '--install' && stage === undefined;
 if (!install && (mode !== '--stage' || !stage || rest.length))
-  throw Error('usage: install-session-health-launchd.mjs --stage <dir> | --install');
+  throw Error(usage);
 const home = os.homedir(), node = process.execPath;
 const out = install ? path.join(home, 'Library/LaunchAgents') : path.resolve(stage);
 const label = 'dev.project-orchestrator.session-health';

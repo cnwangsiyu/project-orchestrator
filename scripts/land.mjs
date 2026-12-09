@@ -17,7 +17,10 @@ import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.m
 
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
+       [--explain-failures | --no-explain-failures]
+       [--keep-going] [--accept-not-run NAME,...]
 Runs the kit landing flow against origin/main; the default gate is --changed.
+Failed suites are compared with the clean merge base by default.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
 const mainRef = 'refs/remotes/origin/main';
 const fetchMain = ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/main:${mainRef}`];
@@ -106,6 +109,69 @@ function auditAssertions(integration, base, tip) {
   for (const line of lines) console.log(line);
 }
 
+function explainGateFailures(root, run, base, tip, rows, env, round) {
+  const failed = [...new Set(rows.filter(row => row.pass === false && row.status !== 'NOT RUN').map(row => row.file))];
+  if (!failed.length) return;
+  const mergeBase = git(root, 'merge-base', base, tip);
+  const clean = path.join(run, `baseline-${round}`);
+  const report = path.join(run, `baseline-suites-${round}.json`);
+  try {
+    git(root, 'worktree', 'add', '--quiet', '--detach', clean, mergeBase);
+    const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry',
+      '--files', failed.join(','), '--shards', '1', '--parallel', '1', '--report', report];
+    result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
+    const checked = spawnSync(process.execPath, argv, { cwd: clean, env, timeout: 4 * 60 * 60 * 1000,
+      killSignal: 'SIGTERM', stdio: 'inherit' });
+    const baseline = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : [];
+    if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
+      throw Error(`baseline suite changed its checkout; retained: ${clean}`);
+    }
+    for (const file of failed) {
+      const matches = Array.isArray(baseline) ? baseline.filter(row => row.file === file) : [];
+      const row = matches.length === 1 ? matches[0] : null;
+      const transportConfirmed = !checked.error && !checked.signal && checked.status !== null
+        && (checked.status === 0 || Array.isArray(baseline) && baseline.some(row => row.pass === false));
+      const candidate = rows.find(row => row.file === file);
+      const timeout = row?.pass === false && row.exit === null && row.error === 'ETIMEDOUT';
+      const confirmed = transportConfirmed && candidate?.error !== 'REMOTE_UNAVAILABLE'
+        && row && ['devbox', 'mini2'].includes(row.place) && (timeout || Number.isInteger(row.exit)
+        && !row.error && typeof row.pass === 'boolean' && (row.pass === (row.exit === 0)));
+      const classification = confirmed ? row.pass ? 'caused by this change' : 'pre-existing' : 'UNCONFIRMED';
+      result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
+    }
+    if (checked.error || checked.signal) result('BASELINE', 'INFO', 'comparison did not finish normally');
+    git(root, 'worktree', 'remove', clean);
+  } catch (error) {
+    for (const file of failed) result('BASELINE', 'INFO', `${file}: UNCONFIRMED; ${error.message}; inspect ${clean}`);
+  }
+}
+
+export function landingRulesMode(shared) {
+  let config;
+  try { config = JSON.parse(fs.readFileSync(path.join(shared, 'kit-landing.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const mode = config?.rulesLint ?? 'advisory';
+  if (!['advisory', 'blocking'].includes(mode)) throw Error('kit-landing.json rulesLint must be advisory or blocking');
+  return mode;
+}
+
+function checkLandingRules(root, changedFiles, shared, mode) {
+  if (!changedFiles.includes('references/global-rules.md')) return;
+  // The candidate CLI calls checkRulesDigestChange and loads its own policy.
+  const check = spawnSync(process.execPath, ['scripts/rules-lint.mjs'], {
+    cwd: root, env: { ...process.env, RULES_SHARED: shared }, encoding: 'utf8', timeout: 10_000,
+  });
+  const findings = (check.stdout ?? '').trim().split('\n').filter(Boolean);
+  result('RULES_LINT', mode.toUpperCase(), `${findings.length} finding(s)`);
+  for (const line of findings) console.log(masked(line));
+  if (check.error || check.signal || ![0, 1].includes(check.status)) {
+    result('RULES_LINT', 'ERROR', masked(check.stderr?.trim() || check.error?.code || check.signal || `exit ${check.status}`));
+  }
+  if (mode === 'blocking' && (check.status !== 0 || check.error || check.signal)) {
+    throw Error('global digest lint failed before suite dispatch or push');
+  }
+}
+
 function runGate(root, live, run, base, tip, opts, round) {
   const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
@@ -118,23 +184,40 @@ function runGate(root, live, run, base, tip, opts, round) {
   const plan = devboxSuitePlan(expected.filter(name => suiteTarget(name) === 'devbox').length,
     cores => openSuiteHosts(path.join(live, 'scripts/res/res'), cores));
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
-    '--shards', String(plan.shards), '--parallel', String(plan.parallel)];
+    '--shards', String(opts['keep-going'] ? plan.shards : 1), '--parallel', String(opts['keep-going'] ? plan.parallel : 1)];
+  if (!opts['keep-going']) argv.push('--stop-on-failure');
   if (list) argv.push('--files', list.join(','));
   result('SUITES', 'RUN', `node ${argv.join(' ')}`);
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
   const r = spawnSync(process.execPath, argv, { cwd: root, env, timeout: 4 * 60 * 60 * 1000, killSignal: 'SIGTERM', stdio: 'inherit' });
-  if (r.status !== 0) throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
-  const rows = JSON.parse(fs.readFileSync(report, 'utf8')).results;
+  const rows = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : null;
+  if (r.status !== 0) {
+    if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
+      explainGateFailures(root, run, base, tip, rows, env, round);
+    } else if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false) {
+      result('BASELINE', 'INFO', 'UNCONFIRMED: gate returned no suite receipt');
+    }
+    throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
+  }
   const outstanding = new Set(expected);
-  if (!Array.isArray(rows) || rows.some(row => row.pass !== true || !['devbox', 'mini2'].includes(row.place) || !outstanding.delete(row.file)) || outstanding.size) {
+  if (!Array.isArray(rows) || rows.some(row => !(row.pass === true || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
+      || !['devbox', 'mini2'].includes(row.place) || suiteTarget(row.file) !== row.place || !outstanding.delete(row.file)) || outstanding.size) {
     throw Error(`incomplete or non-remote suite receipt: ${report}`);
+  }
+  const notRun = rows.filter(row => row.status === 'NOT RUN').map(row => row.file);
+  if (notRun.length) {
+    result('GATE', 'PASS with NOT RUN:', notRun.join(', '));
+    const accepted = new Set(opts['accept-not-run']?.split(',') ?? []);
+    if (notRun.some(name => !accepted.has(name))) throw Error(`owner acceptance required: --accept-not-run ${notRun.join(',')}; receipt: ${report}`);
+    fs.writeFileSync(path.join(run, `accepted-not-run-${round}.json`), JSON.stringify({ revision: tip, suites: notRun }) + '\n', { mode: 0o600, flag: 'wx' });
+    result('NOT_RUN', 'ACCEPTED', notRun.join(', '));
   }
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
-  result('SUITES', 'OK', `${rows.length} remote receipts`);
-  result('GATE', 'OK', tip);
+  result('SUITES', 'OK', `${rows.length - notRun.length} passing remote receipts${notRun.length ? `; ${notRun.length} accepted NOT RUN` : ''}`);
+  result('GATE', notRun.length ? 'PASS with NOT RUN:' : 'OK', notRun.length ? `${notRun.join(', ')}; ${tip}` : tip);
 }
 
 function requireClean(live, expected) {
@@ -231,9 +314,10 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
   const taskId = publicId(task, 'task');
   const message = opts.message ?? git(tree, 'show', '-s', '--format=%s', sha);
   const mode = opts.suites ? `--files ${opts.suites}` : opts.all ? '(full gate)' : '(suites selected from the merged diff)';
+  const rulesMode = landingRulesMode(shared);
   result('RESOLVE', 'OK', `${sha} ${tree}`);
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -257,6 +341,8 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     result(step, 'OK', `${tip} on ${base}; ${integration}`);
     step = 'ASSERTIONS';
     auditAssertions(integration, comparisonBase, tip);
+    step = 'RULES_LINT';
+    checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
     step = 'GATE';
     runGate(integration, live, run, comparisonBase, tip, opts, 1);
 
@@ -286,6 +372,8 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
         base = current;
         result(step, 'OK', `re-merged on ${base}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap; reusing suite receipts'}`);
         auditAssertions(integration, base, tip);
+        step = 'RULES_LINT';
+        checkLandingRules(integration, delta(integration, base, tip), shared, rulesMode);
         if (overlap.length) { step = 'GATE'; runGate(integration, live, run, base, tip, opts, round); continue; }
         git(integration, 'diff', '--check', base, tip, '--');
       } else {
@@ -367,12 +455,14 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
 
 async function main(argv) {
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }
-  const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project'],
-    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run'] });
+  const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project', 'accept-not-run'],
+    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going'] });
   if (pos.length || !opts.task || [opts.suites, opts.changed, opts.all].filter(Boolean).length > 1 ||
       (opts.commit && !/^[a-f\d]{4,64}$/i.test(opts.commit)) ||
       (opts.suites !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts.suites)) ||
-      (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs']))) throw Error(usage);
+      (opts['accept-not-run'] !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts['accept-not-run'])) ||
+      (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
+      (opts['explain-failures'] && opts['no-explain-failures'])) throw Error(usage);
   await land(opts);
 }
 if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => {

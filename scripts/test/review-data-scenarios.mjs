@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Review-budget and TRAE points↔tokens telemetry against isolated route/quota/session fixtures.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

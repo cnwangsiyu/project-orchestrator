@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -46,6 +47,7 @@ function run(config = {}, options = {}) {
     '--account', 'fixture', options.wait ? 'wait' : 'start', '--thread', 'guard-thread',
     ...(options.wait ? [] : ['--cwd', dir, '--sandbox', 'read-only', '--model', 'gpt-6.1-sol', '--effort', 'high']),
     '--owner', owner, '--name', 'fixture', ...(options.noOut ? [] : ['--out', out]), '--by', 'worker-holder',
+    ...(options.report ? ['--report-file', options.report === 'final' ? out : path.join(dir, 'report.md')] : []),
     ...(options.wait ? [] : ['Complete the synthetic brief.'])];
   const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 7000 });
   assert.equal(result.error, undefined, result.stderr + result.stdout);
@@ -135,6 +137,24 @@ try {
 
   const normal = run(); assert.equal(normal.status, 0, normal.stderr + normal.stdout);
   assert.equal(normal.events.at(-1).event, 'finished'); assert.equal(normal.events.some(event => event.kind === 'risk'), false);
+  const missingArtifact = run({}, { report: 'separate' });
+  assert.equal(missingArtifact.events.at(-1).event, 'incomplete-report');
+  assert.equal(missingArtifact.events.at(-1).reportStatus, 'INCOMPLETE-REPORT');
+  assert.match(missingArtifact.stderr, /INCOMPLETE-REPORT: report artifact missing/);
+  assert.ok(missingArtifact.events.at(-1).dispositionId);
+  const malformed = run({}, { report: 'final' });
+  assert.equal(malformed.events.at(-1).event, 'incomplete-report');
+  for (const [status, event] of [['DONE', 'finished'], ['BLOCKED', 'needs-user']]) {
+    const summary = `${status}\n\n## Summary\n\nConfirmed synthetic report schema.`;
+    const result = run({ final: summary, messages: [], terminal: { items: [item(summary)] } }, { report: 'final' });
+    assert.equal(result.events.at(-1).event, event, result.stderr + result.stdout);
+    assert.equal(result.events.at(-1).reportStatus, status);
+  }
+  const blocked = 'BLOCKED\n\nWORKER-RESULT: blocked-environment';
+  const blockedWithoutArtifact = run({ final: blocked, messages: [], terminal: { items: [item(blocked)] } }, { report: 'separate' });
+  assert.equal(blockedWithoutArtifact.events.at(-1).event, 'needs-user', 'an environment blocker is not a report quality failure');
+  assert.equal(blockedWithoutArtifact.events.at(-1).reportProblem, 'report artifact missing');
+  console.log('PASS completion verifies the artifact, and read-only reports use the final output schema');
   const legacy = run({ messages: [], terminal: { items: [{ type: 'agentMessage', text: final }] } });
   assert.equal(legacy.status, 0, legacy.stderr + legacy.stdout);
   const reattach = run({ status: 'completed' }, { wait: true }); assert.equal(reattach.status, 0, reattach.stderr + reattach.stdout);

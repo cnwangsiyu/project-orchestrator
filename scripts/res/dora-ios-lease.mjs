@@ -7,17 +7,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { profiles } from './device-host.mjs';
-import { dora, need, safeMessage } from './dora-common.mjs';
-import { leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
+import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
+import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
+import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, idPattern, installTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
 
-export const leaseUsage = `res device dora-lease dora-ios --minutes 6..30 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
+export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY]
   launch | terminate | get-current-app --bundle BUNDLE
   screenshot --bundle BUNDLE --out /task/screen.png
-  reboot | renew --minutes 6..30 | release`;
+  reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
 const modelPattern = /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/;
 const validModel = model => modelPattern.test(model ?? '') && model !== 'iPhone 15 Pro Max';
@@ -38,10 +39,11 @@ const actionOptions = {
 };
 const requiredOptions = {
   ...actionOptions,
-  'dora-lease': ['minutes', 'ready', 'receipt'],
+  'dora-lease': [],
+  'dora-cleanup': ['prior'],
 };
 const duration = value => {
-  need(/^(?:[6-9]|[12][0-9]|30)$/.test(value ?? ''), 'Dora iOS lease duration must be 6..30 minutes');
+  need(/^(?:[1-9]\d?|1\d\d|2[0-3]\d|240)$/.test(value ?? ''), 'Dora iOS lease duration must be 1..240 minutes');
   return Number(value) * 60;
 };
 const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
@@ -50,8 +52,8 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
 function parse(verb, args, client = true) {
-  const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && verb !== 'dora-lease' ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
+  const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -61,7 +63,7 @@ function parse(verb, args, client = true) {
   }
   need(required.every(name => opts[name]) && leaseIdentity.every(name => idPattern.test(opts[name])) && opts.task !== '.' && opts.task !== '..', leaseUsage);
   if (opts.session) need(validSession(opts.session), leaseUsage);
-  if (opts.minutes) duration(opts.minutes);
+  if (opts.minutes) duration(opts.minutes ?? '30');
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
@@ -71,10 +73,10 @@ function parse(verb, args, client = true) {
   return opts;
 }
 
-function taskOutput(root, context, file, extension) {
+function taskOutput(root, context, file, extension, supplied) {
   safeOutput(file, extension);
   const taskDir = root === path.join(os.homedir(), '.claude/orchestrator/_shared')
-    ? taskDirectory(root, context) : path.join(root, 'tasks', context.task);
+    ? taskDirectory(root, context, { supplied }) : path.join(root, 'tasks', context.task);
   const relative = path.relative(taskDir, file);
   need(relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative),
     'Dora iOS evidence must be written inside the current task directory');
@@ -86,50 +88,6 @@ export async function approveInstall(root, project, { bundle, sha256, 'approved-
     [...profile.accountBundleNames ?? [], ...profile.inPlaceOnlyApps ?? [], ...profile.protectedApps ?? []]
       .some(id => id.toLowerCase() === bundle.toLowerCase())), 'protected iOS bundles are not eligible for transient installs');
   // Dora supplies server-side re-signing; legacy card arguments have no effect.
-}
-
-// Persist a stop before the first write that could leave an app on the phone.
-// A hard kill leaves that stop for the owner, not a stale route to reconnect to.
-function quarantine(root, serial, receiptFile) {
-  const file = path.join(root, 'locks', '.device-kit-dora-ios-quarantine.json');
-  const read = () => {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) return null;
-    need(stat.isFile() && stat.size <= 4096, 'Dora iOS cleanup needs owner verification');
-    return { dev: stat.dev, ino: stat.ino, text: fs.readFileSync(file, 'utf8') };
-  };
-  const initial = read();
-  const previous = initial && JSON.parse(initial.text);
-  need(!previous || previous.status === unknown && previous.scope === 'serial'
-    && serialPattern.test(previous.serial) && previous.serial !== serial, 'Dora iOS cleanup needs owner verification before another lease');
-  let expected = initial, pending = false;
-  const check = () => need(JSON.stringify(read()) === JSON.stringify(expected), 'Dora iOS quarantine changed during the lease');
-  const replace = text => {
-    const temp = file + '.' + randomUUID();
-    try { writeNew(temp, text); check(); fs.renameSync(temp, file); }
-    finally { fs.rmSync(temp, { force: true }); }
-    expected = read();
-  };
-  const mark = () => {
-    if (pending) return check();
-    const marker = json({ status: unknown, receipt: receiptFile, ...(previous && { previous: previous.receipt }) });
-    if (initial) replace(marker);
-    else { check(); writeNew(file, marker); expected = read(); }
-    pending = true;
-  };
-  return {
-    check, mark,
-    finish(uncertain) {
-      if (uncertain) { mark(); return; }
-      if (!pending) return;
-      check();
-      if (initial) replace(initial.text);
-      else {
-        fs.unlinkSync(file);
-        need(!read(), 'Dora iOS stop removal could not be verified');
-      }
-    },
-  };
 }
 
 const rejected = record => ['RESIGN_FAILED', 'INSTALL_FAILED', 'COMMAND_FAILED'].includes(record.outcome);
@@ -161,7 +119,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       app.cleanup = unknown;
       try {
         if (!await observe(timeout => bdc.contains(app.bundle, timeout), true)) {
-          if (definiteRejection(app)) app.cleanup = 'absence verified';
+          if (definiteRejection(app) || app.recovering) app.cleanup = 'absence verified';
           continue;
         }
         if (!app.baselineAbsent) continue;
@@ -229,6 +187,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
           await guardApp(record);
           await gate();
           timeFor(installTimeout, 180_000);
+          stop.recordInstall?.(record);
           stop.mark();
           installed.set(bundle, record); receipt.installs.push(record);
           try {
@@ -337,13 +296,22 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     },
     async renew({ minutes }) { return { deadline: new Date(await renew(duration(minutes))).toISOString() }; },
   };
-  return { actions, reserve };
+  const recover = async records => {
+    for (const record of records) {
+      await approveInstall(root, context.project, record);
+      await guardApp(record);
+      installed.set(record.bundle, { ...record, recovering: true });
+      receipt.installs.push(installed.get(record.bundle));
+    }
+    await gate();
+  };
+  return { actions, reserve, recover };
 }
 
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
 const failure = error => ({ status: 'FAILED', failure: safeMessage(error) });
 
-async function serve(io, { root, serial, context, stop, assertRunning, readyFile, receiptFile }) {
+async function serve(io, { root, serial, context, stop, assertRunning, readyFile, receiptFile, emit = () => {} }) {
   const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning });
   const session = randomUUID(), dir = socketDir(session), endpoint = path.join(dir, 's');
   fs.mkdirSync(dir, { mode: 0o700 });
@@ -393,8 +361,10 @@ async function serve(io, { root, serial, context, stop, assertRunning, readyFile
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(endpoint, resolve); });
     fs.chmodSync(endpoint, 0o600);
     assertRunning();
-    writeNew(readyFile, json({ status: 'READY', session, deadline: new Date(io.deadline()).toISOString(),
-      model: io.receipt.model, os: io.receipt.os, ...context }));
+    const ready = { status: 'READY', session, deadline: new Date(io.deadline()).toISOString(),
+      model: io.receipt.model, os: io.receipt.os, receipt: receiptFile, ...context };
+    writeNew(readyFile, json(ready));
+    emit(ready);
     timer = setInterval(() => {
       if (busy || stopping) return;
       try {
@@ -418,18 +388,20 @@ async function selectPhone(profile, opts, root, call) {
   const result = await call('list', '--scope', 'public', '--os', 'ios', '--device-type', 'physical', '--usage', 'idle',
     '--connect-state', 'online', '--country', profile.country, '--version-min', '17', '--page-size', '100',
     ...(opts.serial ? ['--keyword', opts.serial] : []));
-  const row = result.devices?.find(row => serialPattern.test(row.serial ?? '') && !localIds.includes(row.serial.toUpperCase())
+  const row = result.devices?.find(row => {
+    try { requireNoIosQuarantine(root, row.serial); } catch { return false; }
+    return serialPattern.test(row.serial ?? '') && !localIds.includes(row.serial.toUpperCase())
     && row.type === 1 && row.os === 2 && row.sessionUsage === 1 && row.country === profile.country && validModel(row.model)
     && versionPattern.test(row.version ?? '') && (!opts.serial || opts.serial === row.serial)
-    && (!opts.model || opts.model === row.model) && (!opts.os || opts.os === row.version));
+    && (!opts.model || opts.model === row.model) && (!opts.os || opts.os === row.version); });
   need(row, 'no eligible idle public Dora iPhone matched');
   return { serial: row.serial, model: row.model, osVersion: row.version };
 }
 
-export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease, operate: oneShot }) {
+export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease, operate: oneShot, emit = () => {} }) {
   if (Object.hasOwn(unsupported, verb)) return { status: 'UNSUPPORTED', reason: unsupported[verb] };
   const opts = parse(verb, args);
-  if (verb !== 'dora-lease') {
+  if (!['dora-lease', 'dora-cleanup'].includes(verb)) {
     const dir = socketDir(opts.session), endpoint = path.join(dir, 's');
     const parent = fs.lstatSync(dir, { throwIfNoEntry: false }), entry = parent && fs.lstatSync(endpoint, { throwIfNoEntry: false });
     need(parent?.isDirectory() && parent.uid === process.getuid() && !(parent.mode & 0o077)
@@ -453,32 +425,57 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
     && profile.country === 'CN' && profile.minOsMajor === 17 && profile.screenshot === 'bdc-screenshot'
     && os.hostname() === profile.host, 'Dora iOS requires the approved main-mini executor');
   const context = Object.fromEntries(leaseIdentity.map(name => [name, opts[name]]));
-  const { ready: readyFile, receipt: receiptFile } = opts;
+  const dir = root === path.join(os.homedir(), '.claude/orchestrator/_shared') ? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR }) : path.join(root, 'tasks', context.task);
+  const readyFile = opts.ready ?? path.join(dir, `dora-ios-ready-${randomUUID()}.json`);
+  const receiptFile = opts.receipt ?? path.join(dir, `dora-ios-receipt-${randomUUID()}.json`);
   need(readyFile !== receiptFile, 'use distinct ready and release receipt paths');
-  taskOutput(root, context, readyFile, '.json'); taskOutput(root, context, receiptFile, '.json');
-  const seconds = duration(opts.minutes);
+  taskOutput(root, context, readyFile, '.json', dir); taskOutput(root, context, receiptFile, '.json', dir);
+  const seconds = verb === 'dora-cleanup' ? Math.min(1800, profile.maxLeaseSec) : duration(opts.minutes ?? '30');
   need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
   let releaseClient;
   return withLeaseOwner('Dora iOS lease owner exited or interrupted', async running => {
     checkClient(profile);
-    return await lock('dora-ios', running, async () => {
+    const recovery = verb === 'dora-cleanup' ? openIosQuarantine(root, context, opts.prior) : null;
+    if (recovery) {
+      const relative = path.relative(dir, opts.prior);
+      need(path.isAbsolute(opts.prior) && path.normalize(opts.prior) === opts.prior
+        && relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative)
+        && fs.realpathSync(path.dirname(opts.prior)) === path.dirname(opts.prior),
+      'Dora cleanup receipt must belong to this task');
+      need(serialPattern.test(recovery.state.serial ?? '') && validModel(recovery.state.model) && versionPattern.test(recovery.state.osVersion ?? ''), 'Dora cleanup target is unverified');
+    }
+    const target = recovery ? recovery.state : await selectPhone(profile, opts, root, call);
+    return await lock(doraDeviceLock('ios', target.serial), running, async () => {
       checkClient(profile);
-      const target = await selectPhone(profile, opts, root, call);
-      const stop = quarantine(root, target.serial, receiptFile);
+      if (!recovery) requireNoIosQuarantine(root, target.serial);
+      const stop = recovery ?? beginIosQuarantine(root, target, receiptFile, context);
+      let resume;
+      if (recovery?.state.providerGeneration) {
+        const current = detail(await call('get', '--serial', target.serial), target.serial);
+        const occupied = await findOccupied(call, target.serial);
+        if (matchGeneration(current, occupied, recovery.state.providerGeneration)) resume = recovery.state.providerGeneration;
+        else need(current.session.usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
+      }
       const assertRunning = () => { running(); stop.check(); };
       const operate = async io => {
+        if (recovery) {
+          const { recover } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
+          await recover(recovery.state.installs);
+          return true;
+        }
         if (oneShot) {
           const { actions } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
           await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context });
           return true;
         }
-        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, readyFile, receiptFile });
+        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, readyFile, receiptFile, emit });
         releaseClient = result.releaseClient;
         return result.clean;
       };
       try {
-        const receipt = await runLease({ profile, ...target, seconds, operate }, { call, assertRunning });
-        const uncertain = Object.values(receipt.cleanup).includes(unknown);
+        const receipt = await runLease({ profile, ...target, seconds, operate, resume, recordLease: stop.recordLease }, { call, assertRunning });
+        const uncertain = Object.values(receipt.cleanup).includes(unknown) || !!recovery && (receipt.status !== 'PASS'
+          || receipt.installs?.length !== recovery.state.installs.length);
         if (uncertain) stop.mark();
         writeNew(receiptFile, json({ ...receipt, ...context, client: profile.bdc.version }));
         stop.finish(uncertain);
@@ -490,4 +487,4 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
 }
 
 export const routesDoraIos = (verb, id) => id === 'dora-ios' && (verb === 'dora-lease'
-  || Object.hasOwn(actionOptions, verb) || Object.hasOwn(unsupported, verb));
+  || verb === 'dora-cleanup' || Object.hasOwn(actionOptions, verb) || Object.hasOwn(unsupported, verb));

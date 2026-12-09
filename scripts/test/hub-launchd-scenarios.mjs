@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Foreground supervisor with fake hub/proxy processes and local health only; no live account or install.
 import fs from 'node:fs';
 import os from 'node:os';

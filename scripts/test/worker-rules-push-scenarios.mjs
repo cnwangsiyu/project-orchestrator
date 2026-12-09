@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,9 +106,9 @@ try {
           else result = { turnId: params.expectedTurnId };
         }
         if (method === 'thread/read') {
-          const state = JSON.parse(fs.readFileSync(process.env.FIXTURE_STATUSES, 'utf8'))[params.threadId] ?? {};
+          const state = JSON.parse(fs.readFileSync(process.env.FIXTURE_STATUSES, 'utf8'))[params.threadId] ?? (params.threadId==='unknown-digest-ended'?{threadStatus:'idle'}:{});
           if (state.timeout) return;
-          result = { thread: { turns: [{ id: state.turn ?? 'turn-' + params.threadId, status: state.status ?? 'inProgress' }] } };
+          result = { thread: { status: state.threadStatus ? {type:state.threadStatus} : undefined, turns: [{ id: state.turn ?? 'turn-' + params.threadId, status: state.status ?? 'inProgress' }] } };
         }
         queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id, result, error }) }));
       }
@@ -120,6 +121,7 @@ try {
   tracked('already-current', { rulesVersion: v2 });
   const finished = tracked('finished');
   appendEvent({ ...finished, event: 'finished', settled: true });
+  tracked('unknown-digest-ended', {rulesVersion:null});
   tracked('exec-live', { followerCommand: 'exec' });
   tracked('claude-live', { account: 'claude', followerCommand: 'claude', pid: null });
   tracked('claude-finished', { account: 'claude', followerCommand: 'claude', pid: null });
@@ -130,7 +132,8 @@ try {
   assert.equal(first.stdout.split('\n').filter(line => line.startsWith('delivered ')).length, 4);
   for (const thread of ['failing', 'exec-live', 'claude-live']) assert.match(first.stdout, new RegExp(`NOT DELIVERED .*thread=${thread}`));
   assert.doesNotMatch(first.stdout, /already-current|other-owner/);
-  for (const thread of ['finished', 'claude-finished']) assert.match(first.stdout, new RegExp(`SKIPPED .*thread=${thread} .*not running:`));
+  for (const thread of ['finished', 'claude-finished','unknown-digest-ended']) assert.match(first.stdout, new RegExp(`SKIPPED .*thread=${thread} .*not running:`));
+  assert.doesNotMatch(first.stdout,/NOT DELIVERED .*thread=unknown-digest-ended/);
   const initial = steers();
   assert.deepEqual(initial.map(row => row.port).sort(), ['5010', '5010', '5011', '5012', '5013']);
   for (const row of initial) {

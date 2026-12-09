@@ -42,7 +42,9 @@ def devbox_rows(candidates, rank):
 
 
 def constraint(args, machine, fields):
-    if args.darwin_build and machine.startswith("devbox:"): return "runner"
+    runner = machine.split(":")[0]
+    if args.build_runners and runner != "main" and runner not in args.build_runners.split(","): return "runner"
+    if args.darwin_build and runner == "devbox": return "runner"
     if args.pin and args.pin != machine.split(":")[0]: return "pin"
     if args.must_local_reason and machine != "main": return "must-local"
     for name in ("os", "arch"):
@@ -80,11 +82,12 @@ def darwin(root, args, machine):
         if main:
             if not local.activated(root): return candidate(machine, "unmigrated-local")
             cfg, parsed = local.configuration(root)
-            sample = local.measured(root, parsed)
+            sample = local.sample_with_refresh(root, cfg, parsed)
             _, cost = local.cost_for(args, cfg, sample)
-            reason = local.gate(root, cfg, sample, cost, details)
+            now = time.time()
+            reason = local.gate(root, cfg, sample, cost, details, now=now)
             if reason == "open" and queue_blocks(root/"local-waiters", cost,
-                    lambda old: local.gate(root, cfg, sample, old["cost"]), cfg["LOCAL_MAX_BYPASS"]):
+                    lambda old: local.gate(root, cfg, sample, old["cost"], now=now), cfg["LOCAL_MAX_BYPASS"]):
                 reason = "fifo"
             if reason == "open" and args.lane and (root/"locks"/(args.lane+".d")).exists():
                 reason = "held"
@@ -106,11 +109,17 @@ def darwin(root, args, machine):
         charged = details.get("chargedCores")
         spare = details["limits"][0] - charged - cost[0] if charged is not None else None
         return candidate(machine, reason, spare)
+    except (local.LocalConfigError, local.MetricsUnavailable) as error:
+        return dict(candidate(machine, local.failure_gate(error)), detail=str(error))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return candidate(machine, "invalid-registry-config-or-metrics")
 
 
 def mini_args(args):
+    # The mini2 package runner verifies the transferred lease's disk weight.
+    # Keep its existing wrapper default without changing the devbox reservation.
+    if args.build_runners and args.disk_gib is None:
+        args = argparse.Namespace(**{**vars(args), "disk_gib": 16})
     if args.profile != "medium": return args
     values = vars(args).copy()
     values.update(profile="heavy", cores=args.cores or 2, mem_gib=args.mem_gib or 4,
@@ -122,7 +131,7 @@ def costs(args):
     flags = []
     for name in ("cores", "mem_gib", "disk_gib"):
         value = getattr(args, name)
-        if value is not None: flags.extend(["--" + name.replace("_", "-"), format(value, "f").rstrip("0").rstrip(".")])
+        if value is not None: flags.extend(["--" + name.replace("_", "-"), (format(value, "f").rstrip("0").rstrip(".") or "0")])
     return flags
 
 
@@ -163,6 +172,10 @@ def calculate(root, args):
         if machine == "main" and args.lane: cmd += ["--lane", args.lane]
         if args.need: cmd += ["--need", args.need]
         row["argv"] = cmd
+    if args.build_runners:
+        # A portable recipe prefers devbox, then mini2, then main. Do not
+        # queue on a preferred host when a compatible fallback can admit now.
+        return sorted(boxes + list(reversed(macs)), key=lambda r: (r["reason"] != "open", not r["eligible"]))
     # Merge the ordered devbox stream with the two Darwin hosts; sorting all hosts
     # by CPU again would discard the devbox tier/affinity decision.
     def order(row):
@@ -186,6 +199,7 @@ def parser():
     for name in ("need", "os", "arch", "project", "must-local-reason"):
         p.add_argument("--" + name, default="")
     p.add_argument("--profile", choices=("heavy", "medium", "light"), default="heavy")
+    p.add_argument("--build-runners", choices=("devbox", "mini2", "devbox,mini2"), help="runners configured for a portable build")
     p.add_argument("--darwin-build", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--lane", default="")
     p.add_argument("--pin", choices=("main", "mini2", "devbox"))
@@ -281,6 +295,8 @@ def claim(root, args):
 
 def main():
     args = parser().parse_args()
+    if args.build_runners and (args.pin or args.must_local_reason or args.lane):
+        raise ValueError("portable builds cannot pin a host or lane; use heavy-build.sh --needs REASON -- COMMAND for main-only builds")
     if args.lane and (args.pin != "main" or not re.fullmatch(r"heavy-lane-[1-9][0-9]*",args.lane)):
         raise ValueError("--lane requires --pin main and a heavy-lane ID")
     if args.need and not re.fullmatch(r"[\w.:-]+(?:,[\w.:-]+)*", args.need): raise ValueError("invalid --need")

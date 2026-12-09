@@ -1,0 +1,6 @@
+{
+  "hooks": {
+    "PreToolUse": [{ "matcher": "Bash|AskUserQuestion", "hooks": [{ "type": "command", "command": "r=\"$HOME/.nvm/versions/node/v22.17.0/bin\"; js=$r/node; [ ! -x \"$r/bun\" ] || js=$r/bun; exec \"$js\" \"$HOME/.agents/skills/project-orchestrator/scripts/hooks/tool-guard.mjs\"", "timeout": 2 }] }],
+    "PostToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "r=\"$HOME/.nvm/versions/node/v22.17.0/bin\"; js=$r/node; [ ! -x \"$r/bun\" ] || js=$r/bun; exec \"$js\" \"$HOME/.agents/skills/project-orchestrator/scripts/hooks/tool-guard.mjs\"", "timeout": 2 }] }]
+  }
+}

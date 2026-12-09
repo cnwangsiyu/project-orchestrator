@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Synthetic labels and values only. Assertion messages never include input text.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -329,12 +329,9 @@ archive them under quiescence as part of rollout rather than retaining churn.
 admission and reserves zero disk; load/memory, policy, row limits and FIFO still
 apply. `gc` uses this explicit flag for expired-tree and repo/image cleanup.
 Workers never edit a slot worktree in place: use a separate checkout or ship an
-experiment through the snapshot. At reuse, tracked edits in every initialized
-submodule and the superproject are saved under `CONTROL/slot-edits/*.patch`
-before recursive `reset --hard` and `clean -ffd`. Ignored build caches survive.
-The summary/log records every patch path and the previous job from the slot
-receipt or controller take journal (if both are unavailable, legacy slots explicitly say unknown). These patch files are not
-removed by slot reuse or this change's GC.
+experiment through the snapshot. Cleanup is an acquisition gate, not a release hook: outputs of the last job (including a failed artifact fetch) remain available until reuse, and the incoming parent reset itself can dirty an engine. Before resetting a generated checkout, the runner inspects both the old index and the incoming gitlinks. It saves tracked changes in `CONTROL/slot-edits/*.patch` and nonignored untracked names (NUL-separated, directories may be grouped) in `*.untracked.zlist`. After changing the parent, it restores initialized modules to their requested pins and verifies their status, even when a child HEAD already matches. This also covers a flat source directory changing back into a submodule. Ignored build caches and separately managed `.data` are not swept. New worktree overlays are applied as requested; they are not stale edits.
+
+`slotHygiene` records the patch/manifest paths and the previous **workspace** job, run ID and holder. The workspace receipt wins over slot-wide history; legacy fields without a matching record are unknown. Unowned Git directories and unresolved edits stop preparation before the command starts. Never manually reset a source, cache, or a checkout leased by another task.
 
 For `video-agent` snapshots containing the VAK devbox verifier, the runner
 checks the warm VAK install stamp against the installed vendored render-host

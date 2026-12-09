@@ -19,6 +19,24 @@ spec=importlib.util.spec_from_file_location("mini2_remote",Path(__file__).resolv
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
 class RemoteTests(unittest.TestCase):
+    def test_cancel_request_matches_the_owned_run_and_slot(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+            data=dict(runId=str(uuid.uuid4()),slot="mini2-exec-1")
+            run=m.location(data["runId"])
+            run.mkdir(parents=True)
+            m.atomic(run/"intent.json",data)
+            with contextlib.redirect_stdout(io.StringIO()): m.request_cancel(data)
+            marker=run/"yield-requested"
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.stat().st_mode & 0o777,0o600)
+            marker.unlink()
+            with self.assertRaisesRegex(RuntimeError,"identity mismatch"): m.request_cancel({**data,"slot":"mini2-exec-2"})
+            self.assertFalse(marker.exists())
+            outside=Path(temp)/"outside"; outside.write_text("fixture")
+            marker.symlink_to(outside)
+            with self.assertRaises(OSError): m.request_cancel(data)
+            self.assertEqual(outside.read_text(),"fixture")
+
     def test_read_only_scratch_cleanup_on_prelaunch_normal_and_reconcile_paths(self):
         for launched, reconciled in ((False, False), (True, False), (True, True)):
             with self.subTest(launched=launched, reconciled=reconciled),\
@@ -210,6 +228,17 @@ class RemoteTests(unittest.TestCase):
                         "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
                         "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                     ])
+
+            values=invoke(["-scheme", "Fixture", "build", "-parallelizeTargets", "-jobs", "18", "-jobs=2"])
+            self.assertNotIn("-parallelizeTargets", values)
+            self.assertEqual(values.count("-jobs"), 1)
+            self.assertEqual(values[values.index("-jobs") + 1], "2")
+            env["MINI2_MAX_BOOTED_SIMULATORS"] = "1"
+            values=invoke(["-scheme", "Fixture", "test", "-parallel-testing-enabled", "YES",
+                           "-parallel-testing-worker-count", "12"])
+            self.assertEqual(values[values.index("-parallel-testing-enabled") + 1], "NO")
+            self.assertNotIn("-parallel-testing-worker-count", values)
+            self.assertEqual(values[values.index("-maximum-concurrent-test-simulator-destinations") + 1], "1")
 
             for action in ("-runFirstLaunch", "-license"):
                 with self.subTest(action=action):
@@ -673,23 +702,24 @@ os.setsid(); os.close(1); os.close(2); time.sleep(5); os._exit(0)
             self.assertEqual(outside.read_text(),"fixture")
 
 class TransientIdentityTests(unittest.TestCase):
-    def test_transient_unreadable_pid_is_tolerated_only_in_supervision(self):
-        calls = {"n": 0}
+    def test_permanently_unreadable_pid_stays_unknown_without_stopping_supervision(self):
         def fake_identity(pid):
             if pid == 2: raise RuntimeError("process identity unreadable")
+            if pid == 3: raise PermissionError()
+            if pid == 4: return None
             return dict(pid=pid, ppid=1, pgid=pid, uid=501, start=[1, 0], version=pid, originalParentVersion=1)
-        with patch.object(m, "command", lambda *a, **k: "1\n2\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep", lambda s: None):
-            m.unreadable_streak.clear()
+        with patch.object(m, "command", return_value="1\n2\n3\n4\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep"):
             with self.assertRaises(RuntimeError): m.processes()
-            self.assertEqual(set(m.processes(tolerant=True)), {1})
-            self.assertEqual(set(m.processes(tolerant=True)), {1})
-            with self.assertRaises(RuntimeError): m.processes(tolerant=True)
-        m.unreadable_streak.clear()
-        with patch.object(m, "command", lambda *a, **k: "1\n2\n"), patch.object(m, "identity", fake_identity), patch.object(m.time, "sleep", lambda s: None):
-            m.processes(tolerant=True)
-        with patch.object(m, "command", lambda *a, **k: "1\n"), patch.object(m, "identity", fake_identity):
-            m.processes(tolerant=True)
-        self.assertEqual(m.unreadable_streak, {})
+            for _ in range(10):
+                unknown = set()
+                self.assertEqual(set(m.processes(tolerant=True, unknown=unknown)), {1})
+                self.assertEqual(unknown, {2, 3})
+
+    def test_settle_with_unknown_never_signals_or_claims_absence(self):
+        with patch.object(m, "stop_recorded_children") as stop:
+            self.assertEqual(m.settle({}, timeout=0, stop_owned=lambda rows: [stop(r) for r in rows],
+                                      scan=lambda: ({}, {}, {71})), ({}, "unknown"))
+            stop.assert_not_called()
 
     def test_retry_recovers_a_briefly_unreadable_pid(self):
         state = {"n": 0}

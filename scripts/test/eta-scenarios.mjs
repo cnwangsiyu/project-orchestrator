@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // ETA acceptance against synthetic lanes and the real route/review-data CLIs. No provider or device access.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -10,19 +10,33 @@ in `scripts/res/test/fixtures/contract-v1.2.md`. v1.10 takes effect at the owner
 `res holder <id> [--by <holder>]` is the cheap lease-guard query. It prints exactly one
 JSON line with `id`, `state` (`held`, `free`, or `pending`), `holder`, `project`, `task`,
 `since`, `until`, `mine` (`yes`/`no`), `waiters`, `oldest-waiter` (`holder` and `since`),
-and `yield-requested` (`yes` when `waiters > 0`, otherwise `no`). Free metadata is null.
+and `yield-requested` (`yes` when a waiter or a device preempt notice is present). Free metadata is null.
+New device leases also report `priority`, and a notice adds `preempted` and `preemptWaiter`.
 It reads the registry, that resource's lock directory, and only the applicable
-build/lane/pool waiter records. It never enumerates devices, reads host health,
+build/lane/pool/device waiter records. It never enumerates devices, reads host health,
 checks build processes, takes an admission guard, or modifies leases/queues. Counted
 build holds remain individually named: `holder heavy-build` does not adopt the
 different lease at `heavy-build-2` or `heavy-build-3`.
 
-There is no yield-request marker or new lease metadata. The count means existing
-live queued requests compatible with that resource (including a pool containing it),
-not an eviction order. Direct `res wait <id>` does not publish a waiter record today,
-so such a caller is not visible in this count. Dead/expired waiters are ignored, not
-removed. A guard uses `mine=yes` to confirm ownership, treats `waiters>0` as someone
-asking, and coordinates a yield with the owner rather than reclaiming a lease.
+The count means live queued requests compatible with that resource, not an eviction
+order. Direct `res wait <id>` publishes a waiter for registered devices. Dead/expired
+waiters are ignored. A guard uses `mine=yes` to confirm ownership; a waiter never grants ownership.
+
+### Cooperative device priority
+
+`res take <device> … --priority low` is for measurements, acceptance and tool tests.
+Kit/fixture projects default to `low`; other projects default to `normal`. When a normal
+request queues behind a low hold, `res take` prints the waiter message, publishes a
+notice scoped to that hold and waits up to 120 seconds. `res wait … --timeout <minutes>`
+uses its explicit bound (up to 120 minutes). Normal waiters precede low waiters; FIFO
+applies within a priority. A timeout never steals, deletes or replaces the current lease.
+
+The low holder gets `PREEMPTED` (exit 75) from `res check <device> --by <holder>` and
+new `res device` commands. In-flight native commands retain their ownership checks;
+the notice does not force-stop them. Use the existing exact restore/readback or verified
+`hand-back` path, then return the lease. Untested cleanup readbacks remain UNVERIFIED.
+`res status <device>` shows the recorded priority, first waiter and any notice. No
+side message is needed in place of queueing.
 
 Status/holder exit **0** means an observation was answered, not that the resource is
 free, connected, or owned by the caller. Exit **1** is a real usage/read/state error
@@ -45,22 +59,39 @@ cache data never supplies ownership evidence. Normal fast-path targets are <1 se
 for a device and <0.3 seconds for a non-device/holder; OS scheduling stalls remain
 outside the subprocess timeout. Full `res status` still enumerates all transports.
 
-## Review dates for temporary limits
+## Temporary capacity limits
 
-For a temporary `machine.conf` setting or `resources.tsv` row, put an annotation
-on the immediately preceding line (no blank line or intervening comment):
+Use `res cap` to set, renew, or lift a temporary override:
 
-```text
-# review-by=2026-12-15 reason=single-worker storage canary
-DEVBOX_MAX_CLAIMS.192.0.2.1=1
+```sh
+res cap set devbox-host-box9 MAX_CLAIMS=1 --until +2d --lift-when 'storage queue returns to normal' --note 'one-worker canary'
+res cap set main BUILD_MAX_CONCURRENCY=1 --until 2026-12-15 --lift-when 'build timing baseline is stable'
+res cap set devbox-host-box9 policy=never --until +1d --lift-when 'maintenance checks pass'
+res cap list
+res cap lift devbox-host-box9 MAX_CLAIMS
 ```
 
-Unfiltered `res status` prints `OVERDUE-LIMIT <file>:<setting-or-resource-id>
-review-by=<date> reason=<reason>` once the date has passed (UTC; the review day
-itself is not overdue). The reason is displayed as written; use only non-secret
-operational text. The notice reads the on-disk files and is advisory: it does not
-change policy, remove the setting, clear quarantine or validate the configuration.
+Use a registered devbox resource ID or host address for host `MAX_CLAIMS`;
+`devbox MAX_CLAIMS` is pool-wide. `main` accepts the build concurrency, load,
+memory and disk-floor keys shown by `res cap set` error guidance. An exact
+supported key can be addressed as `machine.conf KEY=VALUE`; a compute row can
+also be addressed as `resources.tsv <resource-id>.policy=never`. Device rows
+are not temporary compute limits.
 
+The UTC review date and lift condition are required. The wrapper validates the
+candidate with the current res config parser and updates the rules owner's
+`orchestrator` board before publishing the override. Renewing updates the same
+task; lifting restores the pre-cap value (or removes an additive override) and
+resolves the task. The board is due at the end of the review day. An interrupted
+publication with a pending record is retried by the next `set` or `lift`.
+
+Full `res status` and the host sampler report `OVERDUE-LIMIT` after the review
+day and `UNTRACKED-LIMIT <file>:<key>` for edits that differ from the last cap
+record, unrecorded per-host `DEVBOX_MAX_CLAIMS` overrides, or legacy
+`review-by` annotations without a record. Unrelated permanent settings are
+not treated as caps. Initial edits to other keys/rows without a cap record or
+annotation have no marker of temporary intent. The notices neither block
+admission nor lift limits. `res cap list` shows the active records and notices.
 ## Scheduler Audit (2026-11-18)
 
 `DEVBOX_RANK_BY_SPARE=1` is the default; `0` restores slot-count ranking.
@@ -315,9 +346,13 @@ copy can make a running Bash waiter read new source after it has committed a slo
 The public entry remains `$HOME/.claude/orchestrator/_shared/res`; callers must not use a private
 controller. `RES_COMMAND`, `VESDK_RES_BIN`, and `VAK_VERIFY_RES` retain their public-entry defaults.
 Use one long-lived holder PID and a finite timeout in minutes. The maintained `scripts/heavy-build.sh`
-uses `wait-build` for atomic pair acquisition and reverse release; prefer no ID pin.
-The pre-activation wrapper fallback and archived telemetry parser remain for old installations or
-rollback, but do not describe capacity on the migrated main mini. Passive observations and quota/idle
+defaults to `claim-any` with the declared remote recipes, in devbox → mini2 → main
+order among open compatible hosts. Only an explicit `--needs signing|device|private-inputs|simulator-gui`
+pins main and records the reason. On main, admission acquires an opaque `build-id`
+and `build-lane` atomically or holds neither. Bind the acquired `build-id` to the
+workload and return the pair with `res return-build --by <holder> --pid <wrapper-pid>`
+after owned-work cleanup. Remote runners hold only their remote lease, and CI or
+pipeline submission takes no local claims. Passive observations and quota/idle
 hints neither acquire nor release holds, nor change the admission policy.
 
 ## Fixture Tests

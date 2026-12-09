@@ -389,12 +389,31 @@ def approved_ui(root, package, mode, selection):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] in ('--help', '-h'):
+        print('Usage: device-debug-dialog.py PACKAGE MODE [SELECTION_JSON] < hierarchy.xml')
+        sys.exit(0)
     try:
-        root = read_dump()
-        package = sys.argv[1]
-        mode = sys.argv[2]
-        if mode in ('ui-dump', 'ui-owned-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap'):
-            print(json.dumps(approved_ui(root, package, mode, json.loads(sys.argv[3]))))
+        package, mode = sys.argv[1:3]
+        source = sys.argv[4] if len(sys.argv) > 4 else None
+        root = activity_tree(package, sys.argv[5]) if source == 'activity-view' else read_dump()
+        if mode in ('ui-dump', 'ui-owned-dump', 'ui-tap', 'ui-field', 'ui-fixture-tap', 'owned-tree'):
+            view = owned_tree(root, package) if mode == 'owned-tree' else approved_ui(root, package, mode, json.loads(sys.argv[3]))
+            if source and view['ownedRoot']:
+                leaves = []
+                def leaf_types(node):
+                    children = [c for c in node if c.get('package') == package and c.get('visible-to-user') != 'false']
+                    if not children:
+                        leaves.append(node.get('class', ''))
+                    for child in children:
+                        leaf_types(child)
+                leaf_types(root[0])
+                opaque = len(leaves) == 1 and leaves[0].endswith('WebView')
+                view['hierarchyInfo'] = dict(source=source, degraded=source == 'activity-view', opaque=opaque)
+                if opaque:
+                    view['hierarchyInfo'].update(reason='WEBVIEW_OPAQUE', next='Use the screenshot and coordinate tap; web content has no exposed nodes.')
+                elif source == 'activity-view':
+                    view['hierarchyInfo'].update(reason='NOT_IDLE', next='Native view structure only; use a screenshot for coordinates.')
+            print(json.dumps(view))
         elif mode == 'post-install':
             print(post_install_marker(root, package))
         elif mode == 'permission-controls':

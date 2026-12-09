@@ -24,7 +24,7 @@ async function cacheSession(file, text) {
 
 // Cache only the actual rules-history row, tied to its source generation and a short recheck interval.
 // A missing/unreadable history never falls back to an old heartbeat's recognition.
-export async function readHookSession(owner, { budgetMs = 20 } = {}) {
+export async function readHookSession(owner, { budgetMs = 20, beforeHistory } = {}) {
   let timer;
   const read = async () => {
     const generation = await stamp();
@@ -36,6 +36,7 @@ export async function readHookSession(owner, { budgetMs = 20 } = {}) {
       && Date.now() - cached.checkedAt >= 0 && Date.now() - cached.checkedAt < SESSION_INDEX_TTL_MS) {
       return cached.row ? { [owner]: cached.row } : {};
     }
+    if (generation !== 'absent') await beforeHistory;
     const history = generation === 'absent' ? {} : await readSeen();
     if (await stamp() !== generation) return null;
     const previous = history[owner];

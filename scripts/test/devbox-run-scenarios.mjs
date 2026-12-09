@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // PATH shims exercise the real Git bundle/worktree/overlay code without network.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1721,19 +1722,43 @@ async function hygieneScenarios() {
   f.repo=mods.repo;
   const first=await run(f,['--submodules'],mods.command);ok(first);
   const ws=workspace(f);
-  const oldMeta=JSON.parse(fs.readFileSync(path.join(ws,'.devbox-run.json'))); delete oldMeta.job;
-  fs.writeFileSync(path.join(ws,'.devbox-run.json'),JSON.stringify(oldMeta));
-  fs.writeFileSync(path.join(f.shared,'log.tsv'),'2026-11-18 00:00\ttake\tdevbox-cn-1\told-holder (legacy/project)\tfixture\n');
-  fs.writeFileSync(path.join(ws,'engine/version'),'dirty engine');
+  const oldMeta=JSON.parse(fs.readFileSync(path.join(ws,'.devbox-run.json')));
+  // A different project can take the same slot without touching this workspace.
+  fs.writeFileSync(path.join(f.shared,'log.tsv'),'2026-11-18 00:00\ttake\tdevbox-cn-1\tunrelated (other/project)\tfixture\n');
+  fs.writeFileSync(path.join(ws,'engine/version'),'index-only edit');git(path.join(ws,'engine'),'add','version');
+  fs.writeFileSync(path.join(ws,'engine/version'),'local-engine');
   fs.writeFileSync(path.join(ws,'engine/nested/payload'),'dirty nested');
   fs.writeFileSync(path.join(ws,'engine/untracked'),'leftover');
   const second=await run(f,['--submodules'],mods.command);ok(second);returned(f);
   const hygiene=second.summary.shards[0].attempts[0].slotHygiene;
-  assert.equal(hygiene.previousJob,'legacy/project');
-  assert.ok(hygiene.patches.some(item=>item.tree==='engine'));
+  assert.equal(hygiene.previousJob,oldMeta.job);
+  assert.equal(hygiene.previousOwner.runId,first.summary.runId);
+  assert.equal(hygiene.previousOwner.holder,oldMeta.holder);
+  assert.ok(hygiene.patches.some(item=>item.tree==='engine' && item.patch.endsWith('.index.patch') && fs.readFileSync(item.patch,'utf8').includes('index-only edit')));
   assert.ok(hygiene.patches.some(item=>item.tree==='engine/nested'));
   for(const item of hygiene.patches) assert.ok(fs.statSync(item.patch).size>0);
   assert.equal(fs.existsSync(path.join(ws,'engine/untracked')),false);
+  assert.ok(hygiene.untracked.some(item=>item.tree==='engine' && fs.readFileSync(item.manifest,'utf8').includes('untracked\0')));
+  const marker=fs.readFileSync(path.join(ws,'engine/.git'));
+  git(mods.other,'rm','-qf','engine');
+  fs.mkdirSync(path.join(mods.other,'engine'));
+  fs.writeFileSync(path.join(mods.other,'engine/version'),'flat engine');
+  git(mods.other,'add','engine'); git(mods.other,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','flatten engine');
+  const flat=await run(f,['--ref',git(mods.other,'rev-parse','HEAD'),'--task','flat'],
+    'test ! -e engine/.git && test "$(cat engine/version)" = "flat engine"'); ok(flat);returned(f);
+  // A legacy flat snapshot still has the engine gitfile and the already-pinned
+  // HEAD. The parent reset will *delete* version after the pre-reset diff.
+  fs.writeFileSync(path.join(ws,'engine/.git'),marker);
+  const restored=await run(f,['--submodules'],mods.command+' && test -z "$(git status --porcelain --ignore-submodules=none)"');ok(restored);returned(f);
+  const repair=restored.summary.shards[0].attempts[0].slotHygiene;
+  assert.equal(repair.previousOwner.runId,flat.summary.runId);
+  assert.ok(repair.patches.some(item=>item.tree==='engine' && fs.readFileSync(item.patch,'utf8').includes('flat engine')));
+  const foreign=path.join(mods.repo,'engine');
+  fs.unlinkSync(path.join(ws,'engine/.git'));fs.symlinkSync(path.join(foreign,'.git'),path.join(ws,'engine/.git'));
+  const refused=await run(f,['--submodules'],'echo must-not-launch');assert.notEqual(refused.code,0);returned(f);
+  assert.ok(refused.stdout.includes(path.join(ws,'engine')) && refused.stdout.includes(restored.summary.runId),refused.stdout+refused.stderr);
+  assert.equal(fs.readFileSync(path.join(foreign,'version'),'utf8'),'local-engine');
+  console.log('PASS flat-to-gitlink repair after parent reset, recursive pin verification and foreign checkout refusal');
   console.log('PASS dirty nested submodules preserve patches, name previous job and clean checkout succeeds');
 }
 
@@ -2295,7 +2320,8 @@ async function submodulePinScenarios() {
   assert.equal(path.basename(stores.get('engine/nested')), await storeIdentity(sources[1], undefined, undefined, 'git@unreachable.invalid:fleet/leaf.git'));
   const uploaded = await run(f, args, advance('uploaded-pin')); ok(uploaded); returned(f);
   assert.ok(uploaded.summary.shards.some(shard => shard.attempts[0].submoduleBundleBytes > 0), 'new pins still use the bundle path');
-  const data = { workspace: roots[0], parent: '', relative: 'engine', name: 'engine', repository: stores.get('engine'), commit: 'f'.repeat(40) };
+  const data = { root:primary, slot:path.basename(roots[0]), slotRepository:JSON.parse(fs.readFileSync(path.join(roots[0],'.devbox-run.json'))).repository,
+    workspace: roots[0], parent: '', relative: 'engine', name: 'engine', repository: stores.get('engine'), commit: 'f'.repeat(40) };
   const invoke = () => spawnSync('python3', ['-c', remoteScripts.submodule, Buffer.from(JSON.stringify(data)).toString('base64')], { env: f.env, encoding: 'utf8' });
   const before = git(path.join(roots[0], 'engine'), 'rev-parse', 'HEAD');
   const absent = invoke();
@@ -2481,8 +2507,33 @@ async function reviewRegressions() {
   console.log('PASS review regressions: newly allocated retirement IDs returned on success/failure; old active dynamic reservations enforce readback disk floor');
 }
 
+async function parentSlotScenario() {
+  const f = fixture(), slot = 'devbox-cn-2', by = 'package-wrapper';
+  const lock = path.join(f.shared, 'locks', `${slot}.d`), handoff = path.join(f.dir, 'handoff');
+  fs.mkdirSync(lock);
+  const info = path.join(lock, 'info');
+  const fields = { by, pid: process.pid, host: os.hostname(), project: 'fixture' };
+  const writeHold = task => fs.writeFileSync(info, Object.entries({ ...fields, task }).map(([k,v]) => `${k}\t${v}\n`).join(''));
+  const flags = ['--parent-slot', slot, '--parent-by', by, '--handoff-file', handoff];
+  writeHold('other-task');
+  const rejected = await run(f, flags);
+  assert.match(rejected.stderr, /parent slot is not held by this wrapper for this task/);
+  assert.ok(fs.existsSync(info));
+  assert.ok(!fs.existsSync(handoff));
+
+  writeHold('scenario');
+  const placed = await run(f, flags, 'test -f source.txt');
+  ok(placed);
+  assert.equal(placed.summary.shards[0].slot, slot);
+  assert.ok(fs.existsSync(handoff));
+  assert.ok(!f.events().some(e => e.op === 'acquire-call'), 'no second admission');
+  assert.ok(f.events().some(e => e.op === 'return' && e.slot === slot && e.by === by));
+  returned(f);
+}
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }

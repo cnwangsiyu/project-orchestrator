@@ -1,6 +1,7 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
-import { parseDoraUi, iosAlerts } from '../res/dora-ui.mjs';
+import { parseDoraUi, iosAlerts, readHierarchy } from '../res/dora-ui.mjs';
 
 const bundle = 'org.example.fixture', name = 'Fixture';
 const ios = (text, buttons) => parseDoraUi('ios-alert', bundle, name, JSON.stringify({ text, buttons }));
@@ -31,3 +32,12 @@ bdc.acceptAlert = async (_, button) => taps.push(button);
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000)), /did not change/);
 assert.equal(taps.length, 2, 'an unchanged alert must not be tapped again');
 console.log('Dora shared prompt policy, strongest grants and alert readback scenarios passed');
+
+for (const transient of ['', 'ERROR: could not get idle state.', 'ERROR: null root node returned by UiTestAutomationBridge.']) {
+  let calls = 0;
+  const data = await readHierarchy(async () => Buffer.from(++calls === 1 ? transient : '<hierarchy></hierarchy>'));
+  assert.equal(calls, 2); assert.equal(data.toString(), '<hierarchy></hierarchy>');
+}
+let reads = 0;
+await readHierarchy(async () => { reads++; return Buffer.from(''); });
+assert.equal(reads, 2, 'an empty hierarchy is retried only once');

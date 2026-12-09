@@ -103,6 +103,7 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
   if (!rows.length) return [];
   onWork();
   let claude;
+  const probeTarget=row=>runningWorker(row,{terminalThreadWins:true,claudeWorkers:()=>claude??=activeClaudeWorkers()});
   const results = await Promise.all(rows.map(async row => {
     const label = `account=${row.account} thread=${row.thread ?? '-'} worker=${String(row.name ?? row.runId).replace(/\s+/g, ' ').slice(0, 120)}`;
     const undelivered = reason => `NOT DELIVERED ${label} (${reason})`;
@@ -116,7 +117,7 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
         try { targetFile(row); } catch { return null; }
         return skipped(row.status ?? row.event);
       }
-      const state = await runningWorker(row, { claudeWorkers: () => claude ??= activeClaudeWorkers() });
+      const state = await probeTarget(row);
       if (state.running === false) return skipped(state.reason);
       if (state.running === null) {
         if (row.stale || !followerAlive(row)) return skipped(`stale follower; ${state.reason}`);
@@ -140,7 +141,12 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
       try {
         version = workerRulesVersion(row);
         if (!isOlder(version, digest.version)) return null;
-        if (!version) return undelivered('launch digest version unknown');
+        if (!version) {
+          const latest=await probeTarget(row);
+          if(latest.running===false)return skipped(latest.reason);
+          if(latest.running===null || latest.turn && latest.turn!==row.turn)return unconfirmed('turn changed or ended before digest lookup');
+          return undelivered('launch digest version unknown');
+        }
         const oldLines = readJson(snapshotFile(version));
         if (!Array.isArray(oldLines)) return undelivered(`worker digest snapshot ${version} unavailable`);
         rememberWorkerRules(digest);
@@ -151,7 +157,7 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
       } finally { unlock(); }
     } catch {
       if (terminalWorker(row)) return unconfirmed('worker skip state could not be recorded');
-      const state = await runningWorker(row, { claudeWorkers: () => claude ??= activeClaudeWorkers() });
+      const state = await probeTarget(row);
       try {
         if (state.running === false) return skipped(state.reason);
         if (state.running === null) return row.stale || !followerAlive(row)

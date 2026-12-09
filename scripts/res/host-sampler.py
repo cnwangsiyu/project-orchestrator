@@ -16,6 +16,7 @@ import time
 
 sys.dont_write_bytecode = True
 from mini2_control import atomic, read, root_dir, HOST
+from caps import show_diagnostics
 from mini2_link import cable_ssh
 
 HERE = Path(__file__).resolve().parent
@@ -82,6 +83,7 @@ def error_class(error):
 
 
 def cycle(root, data, stop, probe=collect):
+    show_diagnostics(root)
     hosts = targets(root)
     latest = read(data/"latest.json", {}).get("hosts", {})
     updated = {h: latest[h] for h in hosts if h in latest}

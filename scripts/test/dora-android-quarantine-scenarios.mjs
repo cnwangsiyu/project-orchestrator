@@ -1,9 +1,10 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { androidQuarantine, beginAndroidQuarantine, requireRecoveryOwner } from '../res/dora-android-quarantine.mjs';
+import { androidQuarantine, beginAndroidQuarantine, requireNoQuarantine } from '../res/dora-android-quarantine.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { doraProjectCli, reconcileAndroid } from '../res/dora-project.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
@@ -17,7 +18,7 @@ const prior = path.join(dir, `dora-${context.generation}-receipt.json`), marker 
 const bundle = 'org.example.project', sha256 = 'a'.repeat(64), card = 'C-project';
 const target = { serial: 'DORA-123', model: 'Pixel 9', sdk: 34 };
 const second = 'org.example.second', originalHome = process.env.HOME, originalTaskDir = process.env.CODEX_WORKER_TASK_DIR;
-const cleanup = { release: 'generation absent', adb: 'stopped', registration: 'deregistered', disconnect: 'disconnected' };
+const cleanup = { release: 'generation absent', adb: 'stopped', registration: 'deregistered', disconnect: 'disconnected', packages: 'all absent' };
 try {
   for (const folder of [dir, path.join(root, 'board'), path.join(root, 'locks')]) fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(root, 'resources.tsv'), 's21\tdevice\tnever\tREGISTERED\tregistered phone\n');
@@ -26,12 +27,6 @@ try {
       testApkSha256: sha256, title: 'Test the app' },
     { id: card, event: 'answered', at: '2026-12-04T00:01:00Z', approved: true },
   ].map(row => JSON.stringify(row)).join('\n') + '\n');
-  const owner = '9850afbb-edd7-492b-b885-913ccbf40020';
-  for (const env of [{}, { ORCHESTRATOR_OWNER: 'other' }, { ORCHESTRATOR_OWNER: owner, CODEX_WORKER_OWNER: owner }]) {
-    assert.throws(() => requireRecoveryOwner(env), /rules owner session/);
-  }
-  requireRecoveryOwner({ ORCHESTRATOR_OWNER: owner });
-
   const pending = beginAndroidQuarantine(root, prior, context, target);
   pending.record({ bundle, sha256 });
   pending.record({ bundle: second, sha256 });
@@ -40,15 +35,12 @@ try {
   assert(!fs.existsSync(prior), 'the forced-exit case has no final receipt');
   process.env.HOME = home;
   process.env.CODEX_WORKER_TASK_DIR = dir;
-  let locked = false;
-  await assert.rejects(doraProjectCli('dora-lease', ['--by', context.by, '--project', context.project, '--task', context.task,
-    '--minutes', '10', '--approved-card', card, '--bundle', bundle, '--sha256', sha256], {
-    root, profile, profiles, emit: assert.fail, select: () => assert.fail('provider discovery with quarantine set'),
-    lock: (name, _, perform) => {
-      assert.equal(name, 'dora-android'); locked = true; return perform();
-    },
-  }), /requires owner reconciliation/);
-  assert(locked);
+  assert.throws(() => requireNoQuarantine(root, target.serial), /pending cleanup/);
+  requireNoQuarantine(root, 'OTHER-123');
+  await assert.rejects(doraProjectCli('dora-lease', ['--by', context.by, '--project', context.project, '--task', context.task], {
+    root, profile, profiles, emit: assert.fail, select: (_, __, check) => { check(target); return target; },
+    lock: () => assert.fail('quarantined phone must be excluded before locking'),
+  }), /pending cleanup/);
 
   let attempts = 0;
   const reconcile = (suffix, { fail, wrongTarget, changed, wrongPrior } = {}) => reconcileAndroid({
@@ -61,9 +53,9 @@ try {
       try {
         session.checkCandidate(wrongTarget ? { ...target, serial: 'REGISTERED' } : target);
         await session.serve({ checkpoint: async () => assertRunning(), checkedUsers: async () => [0, 10], assertBudget() {},
-          async assertAbsent(app) {
-            seen.push(app);
-            if (fail === 'present') throw new DoraError('quarantined package still present');
+          async recover(apps) {
+            seen.push(...apps.map(app => app.bundle));
+            if (fail === 'mismatch') throw new DoraError('journaled APK hash differs');
             if (changed) fs.appendFileSync(marker, '\n');
           } });
       } catch (error) { return { status: 'FAILED', leaseVerified: true, cleanup, failure: error.message }; }
@@ -73,7 +65,7 @@ try {
   });
   await assert.rejects(reconcile('wrong-prior', { wrongPrior: true }), /exact quarantined task and prior receipt/);
   assert.equal(attempts, 0);
-  for (const [suffix, options] of [['wrong-target', { wrongTarget: true }], ['present', { fail: 'present' }], ['release', { fail: 'release' }]]) {
+  for (const [suffix, options] of [['wrong-target', { wrongTarget: true }], ['mismatch', { fail: 'mismatch' }], ['release', { fail: 'release' }]]) {
     assert.equal((await reconcile(suffix, options)).status, 'UNVERIFIED');
     assert.equal(fs.readFileSync(marker, 'utf8'), originalMarker);
   }

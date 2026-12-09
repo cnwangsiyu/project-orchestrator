@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -97,13 +98,13 @@ try {
   const restart = event('beta', 'exact-worker-name', 'th1', 'running', now + 30);
   await refreshBoard('beta', { facts: facts([l1], [e1, restart]), now: now + 31 });
   assert.equal(taskOf('beta', 'T-build').state, 'running');
-  setTask('beta', 'T-build', { state: 'blocked', blocker: 'orchestrator judgement' }, now + 50);
+  setTask('beta', 'T-build', { state: 'blocked', blocker: 'external:orchestrator judgement' }, now + 50);
   const failed = event('beta', 'exact-worker-name', 'th1', 'failed', now + 40, { reason: 'compile error token=fake-secret-123' });
   await refreshBoard('beta', { facts: facts([l1], [e1, failed]), now: now + 51 });
-  assert.equal(taskOf('beta', 'T-build').blocker, 'orchestrator judgement');
+  assert.equal(taskOf('beta', 'T-build').blocker, 'external:orchestrator judgement');
   const stalled = event('beta', 'exact-worker-name', 'th1', 'stalled', now + 60, { reason: 'quiet password=fake-secret-123' });
   await refreshBoard('beta', { facts: facts([l1], [e1, stalled]), now: now + 61 });
-  assert.match(taskOf('beta', 'T-build').blocker, /^worker stalled: quiet password=\[MASKED\]/);
+  assert.match(taskOf('beta', 'T-build').blocker, /^external:worker stalled: quiet password=\[MASKED\]/);
   fs.writeFileSync(out, '# Result\n\n## Summary\nImplemented the board safely.\n\n## Tests\n8 passed, 0 failed\nCommit: abc1234def567890\n');
   const finished = event('beta', 'exact-worker-name', 'th1', 'finished', now + 70);
   await refreshBoard('beta', { facts: facts([l1], [e1, finished]), now: now + 71 });
@@ -267,7 +268,7 @@ try {
 
   const stale = now - 2 * 86400000;
   setTask('status-project', 'S-running', { state: 'running' }, stale);
-  setTask('status-project', 'S-review', { state: 'review' }, stale);
+  setTask('status-project', 'S-review', { state: 'review', blocker: 'external:review' }, stale);
   setTask('status-project', 'S-wait', { state: 'waiting-user' }, stale);
   setTask('status-project', 'S-overdue', { deadline: iso(now - 10000) });
   const live = [{ name: 'orphan', thread: 'orphan-thread', account: 'fixture', startedAt: now, lastActivityAt: now }];

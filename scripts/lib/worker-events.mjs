@@ -7,6 +7,8 @@ import { rulesShared } from './global-rules.mjs';
 import { writeJson } from './shared-file.mjs';
 import { currentQueueNotice } from './worker-queue.mjs';
 import { processIdentity } from './process-identity.mjs';
+import { recordWorkerItem } from './worker-disposition.mjs';
+import { classifyWorkerReport } from './worker-report.mjs';
 
 export const RETENTION_MS = 7 * 86400000;
 export const ROTATE_BYTES = 1024 * 1024;
@@ -27,7 +29,9 @@ const receiptFile = (owner) => path.join(rulesShared(), 'worker-ack-history', `$
 const watcherFile = (owner) => path.join(rulesShared(), 'worker-watchers', `${ownerKey(owner)}.claim`);
 const clean = (value, limit = 2000) => typeof value === 'string' ? value.replace(/[\r\n\t\x00-\x1f]/g, ' ').slice(0, limit) : '-';
 const live = (pid) => { try { return Number.isInteger(pid) && pid > 0 && (process.kill(pid, 0), true); } catch (e) { return e.code === 'EPERM'; } };
-const talkback = (row) => ['message', 'question', 'answered'].includes(row.event);
+export const isOwnerAlert = row => row.event === 'owner-alert' ||
+  (row.event === 'message' && row.name === 'mini2-run' && row.alertId?.startsWith('mini2-over-lease:'));
+const talkback = (row) => isOwnerAlert(row) || ['message', 'question', 'answered'].includes(row.event);
 const terminal = (row) => !talkback(row) && row.event !== 'running';
 const notification = (row) => row.event !== 'running' && row.event !== 'observed' && row.event !== 'answered' && row.event !== 'retired';
 const waking = (row) => notification(row) && (!['message', 'owner-interrupted'].includes(row.event) || row.wake !== false);
@@ -61,7 +65,7 @@ export const retiredWorkers = rows => {
 };
 const parseRows = (text) => text.split('\n').flatMap((line) => {
   try { const row = JSON.parse(line); return typeof row?.id === 'string' && typeof row.runId === 'string' && Number.isFinite(row.t)
-    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'follower-ended', 'observed', 'message', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
+    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'follower-ended', 'observed', 'message', 'owner-alert', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
 });
 const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const fullOwner = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -92,18 +96,20 @@ const parseAck = (text, owner) => {
     const transaction = typeof tx?.token === 'string' && Number.isFinite(tx.t) && Array.isArray(tx.events)
       ? { token: tx.token, t: tx.t, pid: tx.pid, events: tx.events.filter((row) => typeof row?.id === 'string').slice(0, ACK_RECEIPTS) } : null;
     return { owner, highWater: Number.isSafeInteger(ack.highWater) ? ack.highWater : 0, transaction,
+      ...(ack.noteAcks ? {noteAcks:ack.noteAcks} : {}),
       delivered: ack.delivered && typeof ack.delivered === 'object' && !Array.isArray(ack.delivered) ? ack.delivered : {} };
   } catch { return emptyAck(owner); }
 };
 export const readAck = (owner) => {if(shortOwner(owner)) owner=eventOwner(owner,readEvents());return parseAck(readText(ackFile(owner)),owner);};
 const acknowledged = (row, ack) => (Number.isSafeInteger(row.seq) && row.seq <= (ack.highWater ?? 0))
-  || Number.isFinite(row.ackAt) || Number.isFinite(ack.delivered?.[row.id]?.t);
+  || Number.isFinite(row.ackAt) || Number.isFinite(ack.delivered?.[row.id]?.t) || Number.isFinite(ack.noteAcks?.[row.id]);
 const nextAck = (ack, rows, transaction = ack.transaction) => {
   const t = Date.now(), delivered = Object.fromEntries(Object.entries(ack.delivered).filter(([, receipt]) => receipt?.t >= t - RETENTION_MS).slice(-ACK_RECEIPTS));
   for (const row of rows) delivered[row.id] = { t, seq: row.seq, name: row.name, event: row.event, outFile: row.outFile,
     finalLine: row.finalLine ?? '', runId: row.runId, owner: row.owner, account: row.account, thread: row.thread,
     kind: row.kind, text: row.text, wake: row.wake, questionId: row.questionId, timeoutMin: row.timeoutMin, expiresAt: row.expiresAt, questionText: row.questionText, default: row.default };
   return { owner: ack.owner, transaction: transaction ?? null,
+    ...(ack.noteAcks ? {noteAcks:ack.noteAcks} : {}),
     highWater: rows.reduce((high, row) => Math.max(high, row.seq ?? 0), ack.highWater ?? 0),
     delivered: Object.fromEntries(Object.entries(delivered).slice(-ACK_RECEIPTS)) };
 };
@@ -200,6 +206,14 @@ export const readEventHistory = () => auditRows();
 // Durable alert identity covers a follower crash between event append and its own state write.
 export const appendWorkerAlert = (row, alertId) => withEventLock(() =>
   auditRows().find(event => event.alertId === alertId) ?? appendLocked({ ...row, alertId }));
+
+// Durable inbox delivery without a synthetic worker identity or lifecycle row.
+export function appendOwnerAlert({ owner, runId, project, task, kind, text }, alertId) {
+  if (!validOwner(owner) || !validWorkerIdentifier(runId) || !validWorkerIdentifier(kind) ||
+      typeof text !== 'string' || !text.trim() || typeof alertId !== 'string' || !alertId) throw Error('invalid owner alert');
+  return appendWorkerAlert({ owner, runId, project, task, event: 'owner-alert', kind,
+    wake: true, text: clean(text) }, alertId);
+}
 
 // Check lifecycle eligibility in the same transaction as the quota alert append.
 // An existing alert is a successful delivery; suppression has no durable identity.
@@ -325,8 +339,11 @@ const appendLocked = (row) => {
   const size = fs.existsSync(eventFile()) ? fs.statSync(eventFile()).size : 0;
   if (state.version !== 2 || size - (state.compactedSize ?? 0) > ROTATE_BYTES || Date.now() - state.compactedAt > 60000)
     state = compactLocked(state);
-  const record = { ...row, id: randomUUID(), t: Date.now(), seq: state.nextSeq + 1 };
+  const record = classifyWorkerReport({ ...row, id: randomUUID(), t: Date.now(), seq: state.nextSeq + 1 });
   for (const key of ['name', 'model', 'thread', 'finalLine']) if (typeof record[key] === 'string') record[key] = record[key].slice(0, 2000);
+  const dispositionId = recordWorkerItem(record);
+  if (dispositionId) record.dispositionId = dispositionId;
+  else delete record.dispositionId;
   // Reserve the sequence durably before appending; a crash can leave a gap, never a reused sequence.
   atomicSync(sequenceFile(), JSON.stringify({ ...state, nextSeq: record.seq }));
   const fd = fs.openSync(eventFile(), 'a+', 0o600);
@@ -384,6 +401,20 @@ const noteLocked = (metadata, kind, text, wake = false) => {
     truncated: text.length > 500, wake: (wake || ['risk', 'scope'].includes(kind)) && count < 6 && text.length <= 500 });
 };
 export const appendNote = (metadata, kind, text, wake = false) => withEventLock(() => noteLocked(metadata, kind, text, wake));
+export function acknowledgeNote(owner, id) {
+  if(!fullOwner(owner))throw Error('ack needs the launching owner session id');
+  const row=readEvents().find(row=>row.id===id && row.event==='message' && row.owner===owner);
+  if(!row)throw Error('no such note for this owner');
+  const release=acquireAckLock(owner);
+  if(!release)throw Error('note acknowledgement is busy; retry');
+  try {
+    const ack=readAck(owner), now=Date.now();
+    if(acknowledged(row,ack))return;
+    const noteAcks=Object.fromEntries(Object.entries(ack.noteAcks??{}).filter(([,at])=>at>=now-RETENTION_MS));
+    // A targeted acknowledgement must not advance the delivery high-water mark.
+    atomicSync(ackFile(owner),JSON.stringify({...ack,noteAcks:{...noteAcks,[id]:now}}));
+  } finally { release(); }
+}
 export const appendTalkback = (metadata, request) => withEventLock(() => {
   const prior = readEvents().find((row) => row.account === metadata.account && row.thread === metadata.thread
     && row.talkbackId === request.id && ['message', 'question'].includes(row.event));
@@ -423,6 +454,7 @@ const eventIdentity = row => `account=${clean(row.account)} thread=${clean(row.t
 const ownerInterruptLine = row =>
   `worker ${clean(row.name ?? row.thread)} interrupted by owner (${eventIdentity(row)} model=${clean(row.model)})`;
 export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)) => {
+  if (isOwnerAlert(row)) return `owner alert [${row.event === 'owner-alert' ? clean(row.kind) : 'mini2-over-lease'}]: ${clean(row.text)}`;
   if (row.event === 'owner-interrupted') return ownerInterruptLine(row);
   if (row.event === 'message' && ['personal-main-90', 'personal-main-wait'].includes(row.kind)
     && row.text?.startsWith(`[${row.kind}] `)) return clean(row.text, Infinity);
@@ -436,7 +468,7 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
     return `[${alertTag}] ${detail}`;
   }
   if (row.event === 'answered') return `worker ${clean(row.name ?? row.thread)} answered: ${clean(row.questionText)} → ${clean(row.text)}`;
-  if (row.event === 'message') return `worker ${clean(row.name ?? row.thread)} notes [${clean(row.kind)}]: ${clean(row.text, ['queue-stalled', 'quota-warning'].includes(row.kind) || row.alertId?.startsWith('truncated:') ? Infinity : 2000)}`;
+  if (row.event === 'message') return `worker ${clean(row.name ?? row.thread)} notes [${clean(row.kind)}]${row.kind==='info' ? ` (id ${clean(row.id)})` : ''}: ${clean(row.text, ['queue-stalled', 'quota-warning'].includes(row.kind) || row.alertId?.startsWith('truncated:') ? Infinity : 2000)}`;
   if (row.event === 'question') return `worker ${clean(row.name ?? row.thread)} asks (id ${clean(row.questionId)}): ${clean(row.text)}`
     + `${row.default !== undefined ? ` — default: ${clean(row.default)}` : ''} — timeout ${row.timeoutMin}m`
     + `${Number.isFinite(row.expiresAt) && Number.isFinite(new Date(row.expiresAt).getTime()) ? `; deadline ${new Date(row.expiresAt).toISOString()}` : ''}`
@@ -445,11 +477,12 @@ export const eventLine = (row, message = row.finalLine ?? firstLine(row.outFile)
     + (row.event === 'failed' ? `\t${eventIdentity(row)}` : '');
 };
 const readResultInstruction = row =>
-  `read ${JSON.stringify(String(row.outFile ?? row.logFile ?? 'the worker log').slice(0, 500))} and act`;
+  `read ${JSON.stringify(String((row.reportStatus && row.reportFile) || row.outFile || row.logFile || 'the worker log').slice(0, 500))} and act`;
 export const hookEventLine = row => row.event === 'owner-interrupted' ? ownerInterruptLine(row)
   : ['queue-stalled','queue-waiting'].includes(row.kind) && row.choiceCommand
   ? `[${row.kind}] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
-  : ['message', 'question', 'answered'].includes(row.event) ? eventLine(row)
+  : talkback(row) ? eventLine(row)
+  : row.event === 'incomplete-report' ? `worker ${clean(row.name ?? row.thread)}: ${clean(row.finalLine)} (${eventIdentity(row)})`
   : row.event === 'truncated' ? `${eventLine({ ...row, outFile: '' }, '')}: read the recorded output and act`
   : row.event === 'failed' ? `worker ${clean(row.name ?? row.thread ?? '-', 120).trim()} failed: ${row.reason === 'incoherent-final' ? 'incoherent-final; ' : ''}${readResultInstruction(row)} (${eventIdentity(row)})`
   : `worker ${eventLine({ ...row, name: String(row.name ?? row.thread ?? '-').slice(0, 120), outFile: '' }, '').replaceAll('\t', ' ').trim()}: ${readResultInstruction(row)}`;
@@ -783,7 +816,7 @@ export const lifecycle = (metadata, { staged = false } = {}) => {
   const launcher = launcherIdentity(metadata.owner), owner = resolveOwner(metadata.owner);
   const state = { name: null, thread: null, account: 'main', model: null, exit: null, outFile: null, logFile: null, finalLine: '',
     startedAt: Date.now(), ...metadata, launcher, owner, runId: randomUUID(), pid: process.pid, pidIdentity: processIdentity(process.pid), parentPid: process.ppid };
-  let ended = false, result = null, mayRun = false;
+  let ended = false, result = null, mayRun = false, terminalRecord;
   let visible = !staged;
   const emit = (event, extra = {}) => {
     if (!visible) return null;
@@ -800,12 +833,15 @@ export const lifecycle = (metadata, { staged = false } = {}) => {
     owner, sessionId: launcher.sessionId,
     activate: () => { if (!visible) { visible = true; emit('running'); } },
     metadata: () => ({ ...state }),
+    terminal: () => terminalRecord,
     set: (extra) => Object.assign(state, extra),
     update: (extra) => { Object.assign(state, extra); emit('running'); },
     result: (event, extra = {}) => { result = event; Object.assign(state, extra); },
     end: (code) => { if (ended) return; ended = true;
-      emit(result ?? (code === 0 ? 'finished' : code === 4 ? 'stalled' : code === 8 || code === 9 ? 'needs-user' : 'failed'),
-        { exit: code, mayRun: !state.settled && (mayRun || !!state.mayRun || code === 4) }); },
+      terminalRecord = emit(result ?? (code === 0 ? 'finished' : code === 4 ? 'stalled' : code === 8 || code === 9 ? 'needs-user' : 'failed'),
+        { exit: code, mayRun: !state.settled && (mayRun || !!state.mayRun || code === 4) });
+      if (terminalRecord?.event === 'incomplete-report') process.stderr.write(`${terminalRecord.finalLine}\n`);
+    },
     signal: (signal) => { result = 'follower-ended'; mayRun = !!state.thread; Object.assign(state, { signal }); },
     warning: () => {
       let hint = false; try { const s = fs.fstatSync(1); hint = (s.isFIFO() || s.isFile()) && !!process.env.CLAUDECODE && !!owner; } catch {}

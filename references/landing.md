@@ -62,3 +62,14 @@ test "$(git -C "$live" rev-parse --show-toplevel)" = "$live"
 Collection is a **separate, offline owner operation**, never on the landing critical path. `node "$live/scripts/kit-release.mjs" gc --dry-run --hours 48` shows eligible releases; after pausing admission and draining callers, substitute `--quiesced` for `--dry-run` to collect. Original, current, and immediate predecessor are retained. Last use must predate **both** the age threshold and this boot (verified by kernel boot ID, not inferred from wall time): Node can close all source FDs while still holding a physical helper path. `lsof` (files and cwd) and PID-only `pgrep` check both physical trees and their parked views; busy or inconclusive evidence retains the release. Worktree registration, generation inode, detached SHA, cleanliness (including ignored files) and view contents are checked before removal. Never use a wildcard `rm`, `git worktree remove --force`, or `git submodule update` on the serving checkout.
 
 Public vs. physical paths: hooks, the launchd service arguments (including newly rendered hub/session-health templates), skill discovery, and the public `res` aliases continue to use the stable path. Per-run Node entrypoints, shard forks, Mini2 Python payloads, the `res` command used for claim/return, hub/watch children, launch supervision, and board/sampler probes use the physical checkout. The hub keeps its public launchd identity for reload comparisons but runs probes from its loaded release. `land` observes the public deployment under its queue lock; it never edits the old release. See `scripts/test/kit-release-scenarios.mjs` and `scripts/test/land-scenarios.mjs` for executable examples.
+
+## Digest lint mode
+
+When the merged candidate changes `references/global-rules.md`, landing runs
+`checkRulesDigestChange` through that candidate's `scripts/rules-lint.mjs` and
+prints every finding and the count. It checks advancing candidates again even
+when suite receipts can be reused. `_shared/kit-landing.json` has one switch:
+`{"rulesLint":"advisory"}` (default) or `{"rulesLint":"blocking"}`. Advisory
+findings continue; blocking findings stop before suites or push. The existing
+digest-budget scenario remains a blocking suite in either mode. The rules owner
+owns the later digest rewrite and switch; this integration changes no live config.

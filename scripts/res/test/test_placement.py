@@ -96,20 +96,21 @@ class PlacementTests(unittest.TestCase):
         cap = self.configure()
         for action in ("wait-build","wait-lane"):
             result = self.cli(action,"--by","hint","--project","p","--task","t","--for","fixture",
-                              "--pid",str(os.getpid()),"--need",cap,"--timeout","0.001")
+                              "--pid",str(os.getpid()),"--need",cap,"--timeout","0.025")
             self.assertNotEqual(result.returncode,0)
             self.assertEqual(result.stderr.count("main mini busy; mini2 can take this now:"),1,result.stderr)
 
     def test_auto_wrapper_dispatch(self):
         import subprocess
         cap = self.configure()
-        env = dict(self.env, HEAVY_BUILD_PLACE="auto", RES_COMMAND=str(self.res),
+        env = dict(self.env, RES_COMMAND=str(self.res),
                    HEAVY_BUILD_BY="wrapper",HEAVY_BUILD_PROJECT="fixture",HEAVY_BUILD_TASK="placement",
                    HEAVY_BUILD_TIMEOUT="0", HEAVY_BUILD_NEED=cap)
         wrapper = self.res.parent.parent / "heavy-build.sh"
         cmd = [str(wrapper),"--","touch",str(self.root/"local-built")]
         result = subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=10)
-        self.assertNotEqual(result.returncode,0)  # no remote form, busy main
+        self.assertEqual(result.returncode,2)  # no recipe is not a main pin
+        self.assertIn("portable builds require",result.stderr)
         self.assertFalse((self.root/"local-built").exists())
         node = self.root/"node"
         node.write_text("#!/bin/sh\nset -eu\n[ \"$2\" = --parent-lease ]\n[ -d \"$RES_DIR/locks/$3.d\" ]\nprintf '%s\\n' \"$@\" > \"$RES_DIR/runner-args\"\n")
@@ -122,6 +123,7 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn("machine=mini2 lease=mini2-exec-1",result.stdout)
         self.assertIn("--artifact\nfixture.a\n",(self.root/"runner-args").read_text())
+        self.assertNotIn("\ttake\theavy-build",(self.root/"log.tsv").read_text())
         self.assertFalse((self.root/"locks/mini2-exec-1.d").exists())
         self.assertFalse((self.root/"local-built").exists())
         snapshot = dict(env, HEAVY_BUILD_MINI2_SNAPSHOT=str(self.root/"snapshot.json"),
@@ -138,10 +140,69 @@ class PlacementTests(unittest.TestCase):
         self.assertNotIn("--repo",runner_args)
         self.assertFalse((self.root/"locks/mini2-exec-1.d").exists())
         self.write("sample.json",dict(self.sample,at=time.time(),load5=0))
+        self.write("mini2-link.json",dict(at=time.time(),link="DOWN",maintenance=False))
         result = subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue((self.root/"local-built").exists())
         self.assertFalse((self.root/"locks/heavy-build.d").exists())
+
+    def test_portable_build_prefers_devbox_then_mini2_then_main(self):
+        import datetime
+        import subprocess
+        cap = self.configure()
+        host = "10.1.0.1"
+        with (self.root/"resources.tsv").open("a") as registry:
+            registry.write(f"devbox-host-box9\tremote\topen\t-\tworker@{host} caps=cmake-native os=linux arch=x86_64\n")
+        registry = self.root/"resources.tsv"
+        registry.write_text(registry.read_text().replace(cap, "cmake-native"))
+        self.write("mini2-facts.json",dict(at=time.time(),host=mini.HOST,caps=["cmake-native"]))
+        self.write("sample.json",dict(self.sample,at=time.time(),load5=0))
+        self.write(f"devbox-metrics/{host}.json",dict(at=time.time(),host=host,cores=8,load5=0,
+                   memAvailableGiB=100,freeGiB=1000,io_some_avg60=0,io_full_avg10=0))
+        self.write("devbox-hosts.json",{host:dict(probedAt=datetime.datetime.now(datetime.timezone.utc).isoformat())})
+        rows = self.place("--build-runners","devbox,mini2","--need","cmake-native")["candidates"]
+        self.assertEqual([(r["machine"],r["reason"]) for r in rows],
+                         [("devbox:"+host,"open"),("mini2","open"),("main","open")])
+        self.assertNotIn("--disk-gib", rows[0]["command"])
+        self.assertIn("--disk-gib 16", rows[1]["command"])
+        node = self.root/"node"
+        node.write_text('''#!/bin/sh
+set -eu
+case "$1" in */devbox-run.mjs) ;; *) exit 44 ;; esac
+[ "$2" = --parent-slot ]
+[ -d "$RES_DIR/locks/$3.d" ]
+[ ! -d "$RES_DIR/locks/heavy-build.d" ]
+printf '%s\\n' "$3" > "$RES_DIR/devbox-ran"
+''')
+        node.chmod(0o755)
+        env = dict(self.env, RES_COMMAND=str(self.res), PATH=str(self.root)+":"+self.env["PATH"],
+                   HEAVY_BUILD_BY="portable",HEAVY_BUILD_PROJECT="fixture",HEAVY_BUILD_TASK="placement",
+                   HEAVY_BUILD_TIMEOUT="0",HEAVY_BUILD_NEED="cmake-native",HEAVY_BUILD_DEVBOX_REPO=str(self.root),
+                   HEAVY_BUILD_DEVBOX_COMMAND="make fixture",HEAVY_BUILD_DEVBOX_OUT=str(self.root/"out"))
+        wrapper = self.res.parent.parent / "heavy-build.sh"
+        result = subprocess.run([str(wrapper),"--","false"],env=env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        slot = (self.root/"devbox-ran").read_text().strip()
+        self.assertIn(f"machine=devbox:{host} lease={slot}",result.stdout)
+        self.assertFalse((self.root/f"locks/{slot}.d").exists())
+        self.assertNotIn("\ttake\theavy-build",(self.root/"log.tsv").read_text())
+
+    def test_signing_and_device_pins_record_the_reason(self):
+        import subprocess
+        self.configure()
+        self.write("sample.json",dict(self.sample,at=time.time(),load5=0))
+        env = dict(self.env, RES_COMMAND=str(self.res), HEAVY_BUILD_BY="main-only",
+                   HEAVY_BUILD_PROJECT="fixture",HEAVY_BUILD_TASK="placement",HEAVY_BUILD_TIMEOUT="0")
+        wrapper = self.res.parent.parent / "heavy-build.sh"
+        for reason in ("signing", "device"):
+            result = subprocess.run([str(wrapper),"--needs",reason,"--","true"],env=env,capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn("build-id=",result.stdout)
+            self.assertIn("needs="+reason,(self.root/"log.tsv").read_text())
+        result = subprocess.run([str(wrapper),"--","true"],env={**env,"HEAVY_BUILD_PLACE":"local"},
+                                capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,2)
+        self.assertIn("--needs signing|device",result.stderr)
 
     def test_registry_capabilities_in_memory(self):
         import runpy

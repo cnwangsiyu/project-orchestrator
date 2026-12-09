@@ -1,13 +1,23 @@
 import { projectDataRoot, readProjectAliases } from './project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { rulesShared } from './global-rules.mjs';
+import { settings as toolGuardSettings } from './tool-guard-state.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { canonicalPath } from './launch-paths.mjs';
 
-export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1' });
+const shimDir = fileURLToPath(new URL('../hooks/shims', import.meta.url));
+export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1',
+  PATH: [shimDir, ...(process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter).filter(entry => entry !== shimDir)].join(path.delimiter) });
+// macOS path_helper moves /usr/bin before the shims in login shells. Preserve
+// the launcher's initialized PATH for worker tools, not for interactive users.
+export function workerShellConfig() {
+  try { return process.platform === 'darwin' && toolGuardSettings().H3 ? { allow_login_shell: false } : {}; }
+  catch { return {}; }
+}
 const resStateRoot = () => canonicalPath(process.env.RES_DIR || path.join(os.homedir(), '.claude/orchestrator/_shared'));
 export const containsPath = (root, file) => file === root || file.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
@@ -101,7 +111,7 @@ export function resWorkerSandboxVerified(response, config) {
   return null;
 }
 
-export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
+export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites, prefix KIT_LOCAL_SUITE=1, at most two concurrently per worker; shared suite admission still applies; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
 
 export const claudeWorkspacePreamble = (workspace, review = false) => [(review
   ? `The repository under review is ${workspace}. Read it with git -C or absolute paths. Make your own worktree for tests.`
@@ -111,7 +121,7 @@ const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'brief
   'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort', 'context',
   // Browser/desktop scope must survive a continuation: without it the hub answers every site approval with a decline
   // and the worker reports "The user declined approval" (VAK W304-queue-cancel-2, 2026-11-15).
-  'browser-origins', 'computer-use-apps', 'chrome-profile-dir','project','task','task-dir','role','routed-seat','sandbox','network','needs-res'];
+  'browser-origins', 'computer-use-apps', 'chrome-profile-dir','project','task','task-dir','report-file','role','routed-seat','sandbox','network','needs-res'];
 const launchFile = (account, thread) => {
   if (![account, thread].every((v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(v)))
     throw Error('invalid public account/thread identifier');
@@ -123,7 +133,7 @@ const readLaunch = (file) => {
 };
 const launchDefaults = (opts, owner = opts.owner) => {
   const defaults = Object.fromEntries(keys.filter((key) => opts[key] !== undefined).map((key) => [key,
-    ['cwd', 'brief', 'log', 'out', 'task-dir'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
+    ['cwd', 'brief', 'log', 'out', 'task-dir', 'report-file'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
   if (owner) defaults.owner = owner;
   return defaults;
 };
@@ -245,6 +255,14 @@ export const markRequestBufferExceeded = (account, thread, opts = {}, now = Date
     return at;
   });
 };
+export function recordRequestBufferSettlement(account,thread,settlement) {
+  const file=launchFile(account,thread);
+  withLock(file,()=>{
+    const record=readLaunch(file);
+    if(record?.requestBufferExceededAt!=null && record.t===settlement.launchAt)
+      writeJson(file,{...record,requestBufferSettlement:{turn:settlement.turn,launchAt:settlement.launchAt}});
+  });
+}
 export const recordLaunchModel = (account, thread, turn, evidence) => {
   const file = launchFile(account, thread);
   withLock(file, () => {

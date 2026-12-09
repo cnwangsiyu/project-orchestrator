@@ -37,6 +37,18 @@ export const mandatoryClaudeReview = t => isReview(t) && mandatoryReview(t) && !
 // The declared Claude catalog uses `opus` for Opus 5.5. No other model or effort is approved.
 export const mandatoryClaudeSeat = (t, c, a) => mandatoryClaudeReview(t) && a.kind === 'claude'
   && c.family === 'claude' && c.modelId === 'opus' && c.effort === 'medium';
+// Only exact queue-capacity receipts qualify; keep all earlier quality floors.
+export const noWorkQueueHandoff = a => a.rerouteReason === 'queue-too-slow' && a.failureKind === 'infra'
+  && a.state === 'cancelled-no-work' && a.usefulWork === false && a.cancellationEvidenceId;
+export const hardAstraQueueSource = (task, a) => task.tier === 'hard' && a.taskId === task.taskId
+  && (a.role ?? 'primary') === task.role && isAstra(a.actual?.modelId)
+  && (noWorkQueueHandoff(a) || a.rerouteReason === 'queue-too-slow' && a.failureKind === 'infra'
+    && a.state === 'interrupted' && a.usefulWork === true && a.cancellationEvidenceId)
+  && (!Number.isFinite(a.predictedStartMin) || a.predictedStartMin > TRAE_QUEUE_SKIP_MIN);
+export const hardAstraQueueSol = (task, c, account) => company(account)
+  && ['sol','gpt-5.6-sol'].includes(policyModel(c.modelId))
+  && task.previousAttempts.some(a => hardAstraQueueSource(task, a));
+
 export function hardPreference(t) {
   // Retain Sol's effort escalation (including company max) after a Sol attempt.
   // Astra actuals still forbid Sol through pPreviousFloor; preference is not a floor.

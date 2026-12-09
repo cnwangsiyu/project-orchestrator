@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Replay sanitized route evidence and exercise real route decisions with fixed clocks and fixture accounts.
 // No provider calls, login files, live profiles or worker launches.
 import assert from 'node:assert/strict';

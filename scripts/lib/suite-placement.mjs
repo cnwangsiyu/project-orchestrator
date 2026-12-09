@@ -3,9 +3,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { checkAllowlist, sourceTreeRows } from './mini2-source.mjs';
 import { squashSnapshotCommit } from '../devbox-run.mjs';
+import { suitePlacements } from './suite-registry.mjs';
 
 // This suite exercises sandbox-exec, TCP/DNS isolation and nested Darwin sandboxes.
-export const suiteTarget = name => name === 'mini2-scenarios.mjs' ? 'mini2' : 'devbox';
+export const suiteTarget = name => suitePlacements[name]?.place ?? 'devbox';
 
 // Pack the desired workers on one admitted host if possible. A second host
 // is useful only when smaller reservations buy more concurrent workers.

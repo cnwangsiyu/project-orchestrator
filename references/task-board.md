@@ -148,18 +148,23 @@ or its prior state. Lock contention leaves delivery pending; no extra daemon is 
 
 ## Stop And Idle Continuation
 
-At Stop, the hook reads the recognized orchestrator's board. It asks the session to process
-finished worker results newer than its last edit, dispatch independent ready tasks in parallel,
-complete missing board fields, and card the user for decisions that are due. Project resolution
+At Stop, the hook reads the routed owner's undisposed worker results and the recognized
+orchestrator's board. It lists results oldest first (marking those over two hours old), then
+prompts for independent ready tasks, missing board fields and due user cards. Completion writes
+these results before attempting delivery; an inbox acknowledgement or ordinary board edit does
+not clear them. Use `codex-worker mine --owner <session-id>` to find each item id, then record
+its outcome with `codex-worker dispose <item-id> --owner <session-id> --as landed --sha <sha>`
+or `--as sent-back|cancelled|parked` (include `--reason` for parked). Project resolution
 uses explicit hook project/session metadata or `ORCHESTRATOR_PROJECT`, an exact project title or
 board directory match, or the owner's saved worker launches. A session without a project
 association can set `ORCHESTRATOR_PROJECT` in its own launch metadata or environment.
 
-Keep a specific next action or a typed blocker for every open task. Use `user`, `device:<id>`,
-`dep:<task id>`, `external:<who or what>`, or `time:<ISO timestamp with timezone>`.
-A free-text blocker does not stop dispatch. A dependency must be done, including if it has
-been archived, and all other dependencies must also be done before dispatch. A time blocker
-expires at its timestamp. To intentionally defer a task, set `--state parked --note "reason"`.
+Keep a specific next action or a typed blocker for every open task. The board rejects writes
+of `blocked`, `review` or `parked` without `dep:<task-id>`, `external:<reason>`,
+`user:<decision>` or `resource:<resource or wait condition>`. Run `board.mjs lint` (optionally
+with `--project`) to list old rows needing migration; old rows do not prevent unrelated edits.
+A dependency must be done, including if archived, and all other dependencies must also be
+done before dispatch. For deliberate deferral, set `--state parked --blocker "external:<reason>" --note "reason"`.
 `board show` and `status` show the reason. The follow-up Stop after a hook interruption passes
 through so the session can finish responding without a Stop loop.
 

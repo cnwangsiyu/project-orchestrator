@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Public fixture records only. Never use live hubs, accounts, registries or worker commands.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -144,7 +145,9 @@ try {
   assert.equal(after.threads.length, 0); assert.equal(after.unresolved.length, 0);
   const afterMine = cli('codex-worker.mjs', ['mine', '--owner', owner]);
   assert.ok(!afterMine.includes('\trunning\t')); assert.match(afterMine, /T96-lookup\tfailed \(exec follower exited\)/);
-  assert.match(afterMine, /T104-synthetic\tfinished\t/); assert.match(afterMine, /T-other\tfailed\t/);
+  assert.match(afterMine, /T104-synthetic — finished \(account=main, thread=-\); report [^\n]+; item [a-f0-9]{64}/);
+  assert.match(afterMine, /T-other — failed \(account=main, thread=-\); report [^\n]+; item [a-f0-9]{64}/);
+  assert.ok(afterMine.includes(`Disposition: codex-worker dispose <item-id> --owner ${owner}`));
   const afterLynx = JSON.parse(cli('status.mjs', ['--project', 'lynx-view', '--json']));
   assert.equal(afterLynx.liveWorkers.length, 0);
   assert.equal(afterLynx.board.tasks.find(task => task.id === 'T104').auto.workers[0].state, 'finished');

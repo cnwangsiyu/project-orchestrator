@@ -266,7 +266,7 @@ class DynamicFixTests(unittest.TestCase):
              patch.object(local.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"37.5\n","")),\
              patch.object(local.os,"statvfs",side_effect=materialize),patch.object(local.os,"getloadavg",return_value=(0,0,0)):
             now=time.time()
-            sample=local.measured(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
+            sample=local.refresh_metrics(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
         self.assertEqual(sample["availableGiB"],24)
         self.assertEqual(actual["available"],16)
         self.assertNotIn("leaseUsage",sample)
@@ -369,6 +369,8 @@ class DynamicFixTests(unittest.TestCase):
             local.acquire(self.root,args)
         with patch.object(local,"guard",side_effect=simultaneous_guard), \
              patch.object(local,"configuration",return_value=(local.DEFAULTS,{})), \
+             patch.object(local,"cpu_window",return_value=dict(cpuIdleFraction=1,cpuWindowAt=self.sample["at"],
+                                                              cpuWindowStart=self.sample["at"]-3)), \
              patch.object(local,"measured",return_value=self.sample), \
              patch.object(local,"reap"),contextlib.redirect_stdout(io.StringIO()):
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -592,7 +594,7 @@ class DynamicFixTests(unittest.TestCase):
     def test_wrapper_binds_before_dispatch_without_usage_sampling(self):
         self.activate("local")
         env={**self.env,"RES_COMMAND":str(SOURCE/"res/res"),"HEAVY_BUILD_BY":"wrapped","HEAVY_BUILD_PROJECT":"wrapped","HEAVY_BUILD_TASK":"fixture","HEAVY_BUILD_PROFILE":"light","HEAVY_BUILD_TIMEOUT":"0"}
-        process=subprocess.Popen(["/bin/bash",str(SOURCE/"heavy-build.sh"),"--",sys.executable,"-B","-c","import time; time.sleep(2)"],env=env,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        process=subprocess.Popen(["/bin/bash",str(SOURCE/"heavy-build.sh"),"--needs","private-inputs","--",sys.executable,"-B","-c","import time; time.sleep(2)"],env=env,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             deadline=time.time()+5; lease={}
             while time.time()<deadline:

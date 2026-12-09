@@ -6,9 +6,10 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { command, dora, detail, findOccupied, matchGeneration, need, safeMessage, epoch } from './dora-common.mjs';
+import { command, dora, detail, findOccupied, matchGeneration, settleOccupy, need, safeMessage, epoch } from './dora-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { readDoraGrant } from './dora-lease-common.mjs';
+import { requireNoIosQuarantine } from './dora-ios-quarantine.mjs';
+import { doraDeviceLock, readDoraGrant } from './dora-lease-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
@@ -45,6 +46,63 @@ function payload(output) {
     if (error instanceof SyntaxError) return text;
     throw error;
   }
+}
+
+const noAlert = text => !text.trim() || /^(?:null|none|nil|\(null\)|no (?:system )?alert|\[\s*\])$/i.test(text.trim());
+export function iosAlertReply(value) {
+  // BDC's JSON alert command wraps its value in `result` on the live iPhone.
+  if (value && typeof value === 'object' && Object.hasOwn(value, 'result')) value = value.result;
+  if (typeof value === 'string' && /^\s*\[/.test(value)) {
+    try { const decoded = JSON.parse(value); if (Array.isArray(decoded)) value = decoded; } catch { /* Ordinary alert text remains text. */ }
+  }
+  let buttons = [];
+  if (Array.isArray(value)) {
+    if (value.every(item => typeof item === 'string')) value = value.join('\n');
+    else {
+      need(value.length === 1 && /Alert$/.test(value[0]?.type ?? ''), 'BDC alert is ambiguous');
+      const alert = value[0];
+      need(typeof alert.label === 'string' && typeof alert.message === 'string'
+        && Array.isArray(alert.buttons) && alert.buttons.length > 0
+        && alert.buttons.every(button => /Button$/.test(button?.type ?? '')
+          && typeof button.label === 'string' && button.label.length > 0 && button.label.length <= 256),
+      'BDC alert buttons are unverified');
+      buttons = alert.buttons.map(button => button.label);
+      need(new Set(buttons).size === buttons.length, 'BDC alert buttons are ambiguous');
+      value = [alert.label, alert.message].filter(Boolean).join('\n');
+    }
+  }
+  if (value === null) return { text: '', buttons: [] };
+  const text = typeof value === 'string' ? value : value?.text ?? value?.title;
+  need(typeof text === 'string' && text.length <= 4096, 'BDC alert text is unverified');
+  return { text: noAlert(text) ? '' : text, buttons };
+}
+
+export const iosAlertText = value => iosAlertReply(value).text;
+
+export function iosElementTree(value) {
+  if (value && typeof value === 'object' && Object.hasOwn(value, 'result')) value = value.result;
+  if (typeof value === 'string') {
+    need(value.length <= 1024 * 1024, 'BDC element tree exceeded its bound');
+    try { value = JSON.parse(value); } catch { need(false, 'BDC element tree is unverified'); }
+  }
+  need(value && typeof value === 'object', 'BDC element tree is unverified');
+  return value;
+}
+
+function alertShape(value, depth = 0) {
+  const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  if (type === 'string') {
+    let encoded;
+    if (depth < 3 && /^\s*[\[{]/.test(value)) {
+      try { encoded = alertShape(JSON.parse(value), depth + 1); } catch { /* Ordinary text. */ }
+    }
+    return { type, length: value.length, ...(encoded && { encoded }),
+      noAlert: noAlert(value), ...(noAlert(value) && { diagnostic: value.trim() }) };
+  }
+  if (type === 'array') return { type, length: value.length, itemTypes: [...new Set(value.map(item => typeof item))] };
+  if (type === 'object' && depth < 3) return { type,
+    fields: Object.fromEntries(Object.entries(value).slice(0, 20).map(([name, item]) => [name, alertShape(item, depth + 1)])) };
+  return { type };
 }
 
 export function classifyInstallReply({ code, output, stderr }) {
@@ -90,14 +148,26 @@ export function privateBdc(profile) {
   // this subprocess a fresh home, with no inherited BDC overrides or sessions.
   const env = { PATH: process.env.PATH, HOME: scratch, TMPDIR: scratch, LANG: 'C' };
   let attempted = false, selected, endpoint;
+  const alertEvidence = [];
   const run = async (args, timeout, checkPayload = true) => {
     const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout });
+    if (['get-sysalert-text', 'get-element-tree'].includes(args[0]) && alertEvidence.length < 30) {
+      const lines = result.output.toString().trim().split(/\r?\n/).filter(Boolean);
+      let value; try { value = JSON.parse(result.output); } catch { /* Text shape is retained without content. */ }
+      alertEvidence.push({ command: args[0], exit: result.code, lines: lines.length,
+        shape: value === undefined ? 'text' : value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value,
+        ...(value !== undefined && { structure: alertShape(value) }),
+        ...(value && typeof value === 'object' && !Array.isArray(value) && { fields: Object.keys(value).slice(0, 20) }),
+        ...(Number.isInteger(value?.code) && { providerCode: value.code }),
+        noAlertText: /no (?:system )?alert|alert.*not (?:found|exist)/i.test(result.output.toString()) });
+    }
     need(result.code === 0, 'private BDC command failed');
     if (checkPayload) payload(result.output); // Metadata also checks envelopes among extra lines.
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
   return {
+    alertEvidence,
     async connect(target, serial, timeout) {
       endpoint = target; selected = serial; attempted = true;
       await run(['connect', target, '--udid', serial, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))], timeout);
@@ -186,11 +256,16 @@ export function privateBdc(profile) {
       } finally { fs.rmSync(file, { force: true }); }
     },
     async alert(bundle, timeout) {
-      const observed = payload(await run(['get-sysalert-text', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
-      const text = typeof observed === 'string' ? observed : observed?.text ?? observed?.title ?? '';
-      need(typeof text === 'string' && text.length <= 4096, 'BDC alert text is unverified');
-      if (!text || /^(?:null|none|no alert)$/i.test(text)) return { text: '', buttons: [] };
-      const tree = payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      let observed;
+      try { observed = payload(await run(['get-sysalert-text', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)); }
+      catch (error) {
+        alertEvidence.push({ command: 'get-sysalert-text', outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'unavailable' });
+        return { text: '', buttons: [], probe: 'unavailable' }; // Foreground checks still decide whether input is safe.
+      }
+      const { text, buttons: systemButtons } = iosAlertReply(observed);
+      const evidence = alertEvidence.at(-1);
+      if (evidence?.command === 'get-sysalert-text') Object.assign(evidence, { textLength: text.length, noAlert: !text, systemButtonCount: systemButtons.length });
+      if (!text) return { text: '', buttons: [] };
       const buttons = [];
       const visit = (node, alert = false) => {
         if (!node || typeof node !== 'object') return;
@@ -200,9 +275,19 @@ export function privateBdc(profile) {
         if (alert && /Button/i.test(type)) buttons.push(node.label ?? node.name ?? node.text);
         for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child, alert);
       };
-      visit(tree);
-      need(buttons.length > 0 && buttons.every(label => typeof label === 'string'), 'BDC alert buttons are unverified');
-      return { text, buttons };
+      try {
+        visit(iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout))));
+        const treeEvidence = alertEvidence.at(-1);
+        if (treeEvidence?.command === 'get-element-tree') treeEvidence.buttonCount = buttons.length;
+      } catch (error) {
+        if (!systemButtons.length) throw error;
+        alertEvidence.push({ command: 'get-element-tree', outcome: 'unavailable; using typed system-alert buttons' });
+      }
+      if (systemButtons.length && buttons.length) need(JSON.stringify([...systemButtons].sort()) === JSON.stringify([...buttons].sort()),
+        'BDC alert button observations disagree');
+      const verified = systemButtons.length ? systemButtons : buttons;
+      need(verified.length > 0 && verified.every(label => typeof label === 'string'), 'BDC alert buttons are unverified');
+      return { text, buttons: verified };
     },
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
@@ -214,14 +299,18 @@ export function privateBdc(profile) {
       }
       const selectors = ['id', 'text', 'desc'].filter(kind => opts['element-' + kind]);
       need(selectors.length === 1, 'tap requires x/y or one element selector');
-      const tree = payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
       const found = [], kind = selectors[0], value = opts['element-' + kind];
       const visit = node => {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) { node.forEach(visit); return; }
         const label = kind === 'id' ? node.identifier : kind === 'desc' ? node.label : node.text ?? node.label ?? node.name;
         if (label === value && node.enabled !== false) {
-          const rect = node.rect ?? node.frame;
+          let rect = node.rect ?? node.frame;
+          if (typeof rect === 'string') {
+            const frame = /^\{\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\},\s*\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\}\}$/.exec(rect);
+            if (frame) rect = Object.fromEntries(['x', 'y', 'width', 'height'].map((field, index) => [field, Number(frame[index + 1])]));
+          }
           if (rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0)
             found.push([String(Math.round(rect.x + rect.width / 2)), String(Math.round(rect.y + rect.height / 2))]);
         }
@@ -264,7 +353,7 @@ export function privateBdc(profile) {
   };
 }
 
-export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot, recovery, reconcile, operate }, {
+export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot, recovery, reconcile, operate, resume, recordLease }, {
   call = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, leaseVerified: false,
@@ -322,6 +411,9 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     return result;
   };
   try {
+    leaseStarted = now();
+    requestedDeadline = leaseStarted + seconds * 1000;
+    if (resume) { sessionId = resume; issued = true; } else {
     await timed('idle', async () => {
       assertRunning();
       const listing = await call('list', '--scope', 'public', '--os', 'ios', '--device-type', 'physical', '--usage', 'idle',
@@ -338,16 +430,34 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     requestedDeadline = leaseStarted + seconds * 1000;
     await timed('occupy', async () => {
       issued = true; outcomes.occupy = unknown;
-      const result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
-      need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not identify a lease generation');
+      let result;
+      const attemptedAt = now();
+      try {
+        result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
+        need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not identify a lease generation');
+      }
+      catch (error) {
+        try {
+          const observed = await settleOccupy(call, serial, attemptedAt, seconds, now);
+          if (observed.neverOccupied) { issued = false; cleanup.release = 'never occupied'; }
+          else {
+            sessionId = observed.sessionId;
+            leaseOwner = observed.occupier;
+            recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(observed.expiresAt).toISOString() });
+          }
+        } catch { /* Ambiguous ownership retains quarantine. */ }
+        throw error;
+      }
       sessionId = result.session_id;
     });
+    }
     await timed('leaseReadback', async () => {
       const observed = await get(), row = await findOccupied(call, serial);
       deadline = Math.min(requestedDeadline, epoch(observed.session.to_release_at));
       need(now() + 35_000 < deadline && matching(observed) && matchGeneration(observed, row, sessionId), 'Dora iOS lease readback failed');
       leaseOwner = observed.session.occupier;
       registered = true; receipt.leaseVerified = true; outcomes.occupy = 'VERIFIED';
+      recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(deadline).toISOString() });
     });
     let target;
     await timed('endpoint', async () => { await gate(); target = address(await call('bdc', '--serial', serial)); });
@@ -428,11 +538,13 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     completed = true;
   } catch (error) {
     receipt.failure = safeMessage(error);
+    if (error.code === 'QUOTA') receipt.quota = { current: error.current, limit: error.limit };
   } finally {
     if (operationCleanup) {
       try { await operationCleanup(); } catch { cleanup.apps = unknown; }
     }
     if (bdc) {
+      if (bdc.alertEvidence?.length) receipt.alertEvidence = bdc.alertEvidence;
       cleanup.disconnect = unknown; cleanup.client = unknown;
       try { if (await timed('disconnect', () => bdc.disconnect())) cleanup.disconnect = 'disconnected'; } catch { /* Always close our private client. */ }
       try { if (await timed('clientCleanup', () => bdc.close())) cleanup.client = 'removed'; } catch { /* Record uncertainty. */ }
@@ -460,7 +572,8 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     }
     if (registered) { registered = false; cleanup.registration = 'deregistered'; }
     receipt.status = Object.values(cleanup).includes(unknown) || completed && outcomes.screenshot === unknown
-      ? unknown : completed ? 'PASS' : 'FAILED';
+      ? unknown : receipt.quota ? 'QUOTA' : completed ? 'PASS' : 'FAILED';
+    if (receipt.quota) Object.assign(receipt, receipt.quota);
   }
   return receipt;
 }
@@ -493,14 +606,14 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   need(required.every(name => values.has(name)), doraIosUsage);
   const { by, project, task, serial, model, os: osVersion, screenshot, receipt: receiptFile, reconcile } = Object.fromEntries(values);
   const permit = profile.historicalReconciliation;
-  const seconds = Number(values.get('seconds') ?? (reconcile ? permit?.maxLeaseSec : profile.maxLeaseSec));
+  const seconds = Number(values.get('seconds') ?? (reconcile ? permit?.maxLeaseSec : Math.min(1800, profile.maxLeaseSec)));
   need(profile.kind === 'dora-ios' && profile.platform === 'ios' && profile.country === 'CN'
     && profile.scope === 'card-scoped' && profile.minOsMajor === 17 && Number.isInteger(profile.maxLeaseSec)
-    && profile.maxLeaseSec >= 90 && profile.maxLeaseSec <= 1800
+    && profile.maxLeaseSec >= 90 && profile.maxLeaseSec <= 14400
     && [by, project, task].every(value => idPattern.test(value)) && serialPattern.test(serial)
     && /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/.test(model) && model !== 'iPhone 15 Pro Max'
     && versionPattern.test(osVersion) && /^\d+$/.test(values.get('seconds') ?? String(seconds))
-    && Number.isInteger(seconds) && seconds >= 90 && seconds <= profile.maxLeaseSec, doraIosUsage);
+    && Number.isInteger(seconds) && seconds >= 90 && seconds <= Math.min(1800, profile.maxLeaseSec), doraIosUsage);
   need(os.hostname() === profile.host, 'Dora iOS requires the approved main-mini executor');
   const resources = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8').split(/\r?\n/).map(line => line.split('\t'));
   need(!resources.some(row => row[1] === 'device' && row[3] === serial), 'registered local devices cannot use Dora iOS');
@@ -519,6 +632,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   }
   let reconcileMarker;
   const checkQuarantine = () => {
+    if (!reconcile) requireNoIosQuarantine(root, serial, { skipLegacy: true });
     const markerFile = fs.lstatSync(quarantine, { throwIfNoEntry: false });
     if (!reconcile) {
       if (!markerFile) return;
@@ -559,7 +673,7 @@ export async function doraIosCli(args, { profile, root, lock, checkClient = chec
   try {
     check();
     checkClient(profile);
-    return await lock('dora-ios', check, async () => {
+    return await lock(doraDeviceLock('ios', serial), check, async () => {
       reconcileMarker = check();
       checkClient(profile);
       const guard = recovery ? async () => {

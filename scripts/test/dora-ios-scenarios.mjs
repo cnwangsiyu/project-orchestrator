@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { runDoraIosLease, doraIosCli, privateBdc, checkBdc, classifyInstallReply } from '../res/dora-ios.mjs';
+import { runDoraIosLease, doraIosCli, privateBdc, checkBdc, classifyInstallReply, iosAlertReply, iosAlertText, iosElementTree } from '../res/dora-ios.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { isAppleProductType, parseBdcMetadata } from '../res/bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from '../res/dora-ios-app.mjs';
@@ -24,6 +25,25 @@ assert.equal(installResult('', 're-sign failed', 1).outcome, 'RESIGN_FAILED');
 assert.equal(installResult('{"code":201,"message":"Install failed"}').outcome, 'INSTALL_FAILED');
 assert.equal(installResult('unexpected reply').outcome, 'NOT_CONFIRMED');
 assert(!JSON.stringify(installResult('', 'private response: package upload', 1)).includes('private response'));
+
+for (const reply of ['', null, { result: '' }, { result: null }, { text: '' }]) assert.equal(iosAlertText(reply), '');
+assert.equal(iosAlertText({ result: '[\n\n]' }), '');
+assert.equal(iosAlertText({ result: '["Fixture", "would like to send notifications"]' }), 'Fixture\nwould like to send notifications');
+assert.deepEqual(iosElementTree({ result: '{"type":"Alert"}' }), { type: 'Alert' });
+assert.throws(() => iosElementTree({ result: 'unknown tree' }), /element tree is unverified/);
+assert.equal(iosAlertText({ result: 'Fixture would like to send notifications' }), 'Fixture would like to send notifications');
+assert.equal(iosAlertText({ result: { text: 'Fixture permission' } }), 'Fixture permission');
+for (const reply of [{ unknown: 'permission alert' }, { result: false }, { result: {} }])
+  assert.throws(() => iosAlertText(reply), /alert text is unverified/);
+// Captured BDC format: result encodes an array of typed alert objects.
+const nativeAlert = { type: 'XCUIElementTypeAlert', label: 'Fixture would like to send notifications', message: 'Alerts, sounds and badges',
+  buttons: ['不允许', '允许'].map(label => ({ type: 'XCUIElementTypeButton', label, frame: '{{10, 20}, {30, 40}}' })) };
+const nativeReply = { text: nativeAlert.label + '\n' + nativeAlert.message, buttons: ['不允许', '允许'] };
+assert.deepEqual(iosAlertReply({ result: JSON.stringify([nativeAlert]) }), nativeReply);
+for (const alerts of [[nativeAlert, nativeAlert], [{ ...nativeAlert, type: 'XCUIElementTypeApplication' }],
+  [{ ...nativeAlert, buttons: [] }], [{ ...nativeAlert, buttons: [nativeAlert.buttons[0], nativeAlert.buttons[0]] }],
+  [{ ...nativeAlert, buttons: [{ type: 'XCUIElementTypeText', label: 'Allow' }] }]])
+  assert.throws(() => iosAlertReply({ result: JSON.stringify(alerts) }), /alert.*(?:ambiguous|unverified)/);
 
 assert.equal(inventoryContains([], trial.bundle), false);
 assert.equal(inventoryContains({ apps: [app] }, trial.bundle), true);
@@ -308,7 +328,7 @@ for (const option of ['stolen', 'replaced', 'expired', 'interrupted', 'cleanupMi
 for (const [option, status, skipped] of [
   ['busy', 'FAILED', ['occupy', 'release']], ['wrongPlatform', 'FAILED', ['occupy', 'release']],
   ['incompleteList', 'FAILED', ['occupy', 'connect', 'release']],
-  ['ambiguous', 'UNVERIFIED', ['bdc', 'connect', 'release']], ['occupyLostReply', 'UNVERIFIED', ['bdc', 'connect', 'release']],
+  ['ambiguous', 'FAILED', ['bdc', 'connect']], ['occupyLostReply', 'FAILED', ['bdc', 'connect']],
   ['readbackFails', 'UNVERIFIED', ['bdc', 'connect', 'release']], ['nearExpiry', 'UNVERIFIED', ['bdc', 'connect', 'release']],
   ['invalidAddress', 'FAILED', ['connect']], ['connectFails', 'FAILED', ['ProductType', 'screenshot']],
   ['endpointExpiry', 'UNVERIFIED', ['connect', 'ProductType', 'screenshot', 'release']],
@@ -332,6 +352,8 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-priva
 try {
   const executable = path.join(tmp, 'bdc'), trace = path.join(tmp, 'trace.json'), fail = path.join(tmp, 'fail');
   const metadataReply = path.join(tmp, 'metadata-reply'), metadataExit = path.join(tmp, 'metadata-exit');
+  const alertReply = path.join(tmp, 'alert-reply'), alertExit = path.join(tmp, 'alert-exit');
+  const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
   const signalInstall = path.join(tmp, 'signal-install');
   const script = `#!${process.execPath}
 import fs from 'node:fs'; import path from 'node:path';
@@ -341,6 +363,8 @@ const t=fs.existsSync(${JSON.stringify(trace)})?JSON.parse(fs.readFileSync(${JSO
 t.push({verb,args,home,overrides:Object.keys(process.env).filter(k=>k.startsWith('BDC_'))});fs.writeFileSync(${JSON.stringify(trace)},JSON.stringify(t));
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataExit)}))process.exit(2);
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataReply)})){process.stdout.write(fs.readFileSync(${JSON.stringify(metadataReply)}));process.exit(0);}
+if(verb==='get-sysalert-text'){process.stdout.write(fs.readFileSync(${JSON.stringify(alertReply)}));process.exit(fs.existsSync(${JSON.stringify(alertExit)})?1:0);}
+if(verb==='get-element-tree'){process.stdout.write(fs.readFileSync(${JSON.stringify(treeReply)}));process.exit(fs.existsSync(${JSON.stringify(treeExit)})?1:0);}
 const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remote')});
 if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.writeFileSync(route,'fixture route');}
 if(verb==='disconnect')fs.rmSync(route,{force:true});
@@ -360,6 +384,31 @@ process.stdout.write(JSON.stringify({code:0,data}));
   checkBdc(pinned);
   const client = privateBdc(pinned);
   await client.connect('fixture.example.test:9999', serial, 4000);
+  fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Allow', frame: '{{10, 20}, {30, 40}}' }] }) }));
+  fs.writeFileSync(alertReply, JSON.stringify({ result: '' }));
+  assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [] });
+  fs.writeFileSync(alertExit, 'fixture');
+  assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [], probe: 'unavailable' });
+  fs.unlinkSync(alertExit); fs.writeFileSync(alertReply, JSON.stringify({ code: 201 }));
+  assert.equal((await client.alert(trial.bundle, 4000)).probe, 'unavailable');
+  fs.writeFileSync(alertReply, JSON.stringify({ result: JSON.stringify(['Fixture would like to send notifications']) }));
+  assert.deepEqual(await client.alert(trial.bundle, 4000), { text: 'Fixture would like to send notifications', buttons: ['Allow'] });
+  assert.deepEqual(await client.point(trial.bundle, { 'element-text': 'Allow' }, 4000), ['25', '40']);
+  fs.writeFileSync(alertReply, JSON.stringify({ result: JSON.stringify([nativeAlert]) }));
+  fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify(nativeAlert) }));
+  assert.deepEqual(await client.alert(trial.bundle, 4000), nativeReply);
+  assert(client.alertEvidence.some(row => row.buttonCount === 2));
+  fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'XCUIElementTypeApplication', children: [] }) }));
+  assert.deepEqual(await client.alert(trial.bundle, 4000), nativeReply);
+  assert.equal(client.alertEvidence.at(-1).buttonCount, 0);
+  fs.writeFileSync(treeExit, 'fixture');
+  assert.deepEqual(await client.alert(trial.bundle, 4000), nativeReply);
+  fs.unlinkSync(treeExit);
+  fs.writeFileSync(treeReply, JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Different' }] }));
+  await assert.rejects(client.alert(trial.bundle, 4000), /observations disagree/);
+  assert(!JSON.stringify(client.alertEvidence).includes('Fixture would like'));
+  assert(client.alertEvidence.some(row => row.structure?.fields?.result?.type === 'string'));
+  assert(client.alertEvidence.some(row => row.structure?.fields?.result?.encoded?.type === 'array'));
   await client.devices(4000); assert.equal(await client.info('ProductType', 4000), 'iPhone18,3');
   for (const [label, format, shape] of formats) {
     for (const [field, value] of [['ProductType','iPhone18,3'],['ProductVersion','26.2']]) {
@@ -427,7 +476,7 @@ process.stdout.write(JSON.stringify({code:0,data}));
     '--seconds','600','--screenshot',path.join(output,'screen.png'),'--receipt',path.join(output,'receipt.json')];
   let leases = 0, lastLease;
   const invoke = (input = args, opts = {}) => doraIosCli(input, { profile: { ...profile, ...opts.profile, host: os.hostname() }, root,
-    checkClient: () => {}, lock: async (kind, check, action) => { assert.equal(kind, 'dora-ios'); check(); return action(); },
+    checkClient: () => {}, lock: async (kind, check, action) => { assert.match(kind, /^dora-ios-[a-f0-9]{24}$/); check(); return action(); },
     runLease: async (lease, controls) => {
       leases++;
       if (opts.run) return opts.run();

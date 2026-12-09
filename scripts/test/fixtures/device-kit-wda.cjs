@@ -32,29 +32,32 @@ module.exports = ({ port, bundle, s }) => {
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/status') {
-      if (state.wdaXCTestUnavailable && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
+      if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
     } else if (route === '/session' && request.method === 'POST') {
+      if (state.wdaSessionRejected) return response.writeHead(500).end(JSON.stringify({ value: { error: 'session not created' } }));
       update({ wdaCreated: true, wdaStaleSession: false });
       value = { sessionId };
     } else if (route === '/wda/tap/0' || route === '/element/field/value') {
       value = null;
-    } else if (route === '/element/active') value = element('field');
+    } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.buttons ?? [];
     } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: s.wdaHeight ?? 896 };
     else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
-    } else if (route === '/appium/settings') value = {
-      defaultActiveApplication: s.wdaDefault ?? bundle,
-      autoClickAlertSelector: s.wdaAutoSelector ?? '',
-      defaultAlertAction: s.wdaDefaultAlert ?? '',
-    };
-    else if (route === '/wda/apps/list') {
+    } else if (route === '/appium/settings') {
+      if (request.method === 'POST') update({ wdaConfigured: true });
+      value = {
+        defaultActiveApplication: s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle),
+        autoClickAlertSelector: s.wdaAutoSelector ?? '',
+        defaultAlertAction: s.wdaDefaultAlert ?? '',
+      };
+    } else if (route === '/wda/apps/list') {
       guard++;
-      const foreground = s.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
+      const foreground = state.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
       value = [{ bundleId: foreground, pid: s.wdaForegroundPid ?? s.iosPID }];
       if (scene && !scene.appOwned) value = scene.activeApps ?? [springboard, ...value];
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
@@ -66,7 +69,15 @@ module.exports = ({ port, bundle, s }) => {
         response.statusCode = 404;
         value = { error: s.wdaAlertUnknown ? 'unknown command' : 'no such alert' };
       }
-    } else if (route === '/source' && scene) {
+    } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
+    else if (state.interactionXml && route === '/actions') {
+      if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });
+    } else if (state.interactionXml && route === '/wda/pressButton' && body.name === 'home') update({ wdaForeground: 'com.apple.springboard' });
+    else if (state.interactionXml && route === '/wda/keys') value = null;
+    else if (state.interactionXml && route === '/element/approved-control/click') update({ interactionField: true });
+    else if (state.interactionXml && /^\/element\/approved-control\/(value|clear)$/.test(route)) value = null;
+    else if (state.interactionXml && route === '/element/approved-control/attribute/type') value = 'XCUIElementTypeTextField';
+    else if (route === '/source' && scene) {
       const sourceMessage = scene.sourceMessage ?? message;
       value = '<AppiumAUT><XCUIElementTypeApplication name="' + (scene.appOwned ? 'Device Fixture' : 'SpringBoard') +
         '"><XCUIElementTypeAlert visible="true"><XCUIElementTypeStaticText visible="true" label="' +

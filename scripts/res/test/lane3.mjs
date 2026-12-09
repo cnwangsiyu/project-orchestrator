@@ -213,7 +213,7 @@ const laneInfo = (id) => fs.readFileSync(path.join(lock(id), 'info'), 'utf8');
 const held1 = laneInfo('heavy-lane-1'), held2 = laneInfo('heavy-lane-2');
 const wrapper = async (extra = {}) => {
   const started = Date.now();
-  const r = await runProbe('/bin/bash', [path.resolve(base, '../../heavy-build.sh'), '/bin/sh', '-c', 'exit 7'],
+  const r = await runProbe('/bin/bash', [path.resolve(base, '../../heavy-build.sh'), '--needs', 'private-inputs', '/bin/sh', '-c', 'exit 7'],
     { RES_COMMAND: res, HEAVY_BUILD_BY: 'wrapper', HEAVY_BUILD_PROJECT: 'scratch',
       HEAVY_BUILD_TASK: 'lane3', HEAVY_BUILD_TIMEOUT: '0', HEAVY_BUILD_LANE: '', ...extra }, 'heavy-build wrapper');
   fs.appendFileSync(path.join(root, 'wrapper-results.jsonl'), JSON.stringify({ extra, elapsed: Date.now() - started,
@@ -256,7 +256,7 @@ for (const source of [res, baseline]) {
   eq(fs.existsSync(path.join(rollout, 'locks/heavy-build.d')), false);
   eq(fs.readFileSync(path.join(rollout, 'locks/heavy-lane-1.d/info'), 'utf8'), rolloutInfo);
 }
-const fallback = spawn('/bin/bash', [path.resolve(base, '../../heavy-build.sh'), '/bin/sh', '-c', 'exit 7'], {
+const fallback = spawn('/bin/bash', [path.resolve(base, '../../heavy-build.sh'), '--needs', 'private-inputs', '/bin/sh', '-c', 'exit 7'], {
   env: { ...env, RES_DIR: rollout, RES_COMMAND: res, HEAVY_BUILD_BY: 'wrapper', HEAVY_BUILD_PROJECT: 'scratch',
     HEAVY_BUILD_TASK: 'rollout', HEAVY_BUILD_TIMEOUT: PROBE_TIMEOUT_MIN, HEAVY_BUILD_LANE: '' } });
 let fallbackOutput = '';
@@ -298,9 +298,19 @@ for (const command of ['res take-build|wait-build', 'res wait-lane', 'res return
   'declared reservation for life', 'acquired IDs are opaque', 'slot-host also resolves local/mini2 IDs',
   'an old unweighted hold closes admission until returned', 'res device-app check',
   'res device-app claim', 'res device-app list', 'res device <verb> <id>']) ok(currentHelp.includes(command));
+const addedDeviceHelp = [
+  'res cap set|list|lift                 manage dated temporary compute limits (res cap --help)',
+  'res check <device> --by <holder>      read active lease; exit 75 on PREEMPTED',
+  '                                      take/wait accept --priority low|normal for registered devices',
+  'res device artifact-digest <path>    print the local artifact SHA-256; no lease required',
+  'res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered',
+];
+for (const line of addedDeviceHelp) eq(currentHelp.split('\n').filter(value => value === line).length, 1,
+  'added device help is checked exactly before legacy normalization');
 // Normalize new command lines and declared-input admission options; retain
 // the byte-for-byte baseline check for the remaining commands and diagnostics.
-const withoutPoolHelp = text => text.replace(/^res wait-pool[\s\S]*?(?=^res heavy-check)/m, '')
+const withoutPoolHelp = text => addedDeviceHelp.reduce((value, line) => value.replace(line + '\n', ''), text)
+  .replace(/^res wait-pool[\s\S]*?(?=^res heavy-check)/m, '')
   .replace('print local admission verdict; 5 if closed', 'print lane-aware load limit and available memory; 5 if overloaded')
   .replace(/^res audit[^\n]*\n/m, '')
   .replace(/^res holder[^\n]*\n/m, '')

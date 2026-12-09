@@ -23,7 +23,7 @@ export const parseReviewResult = (final = '') => {
 export const unresolvedFinal = (final = '') => /^(?:\s*(?:#{1,6}\s+|[-*]\s+)?(?:\*\*)?(?:[\w.-]+[ :]+)?(?:BLOCKED|FAILED|FAIL|QUESTION|NEEDS[-_ ]USER)\b)|\bneeds[-_ ]user\b/im.test(final);
 
 export function recordWorkerOutcome({ project, name, category, role, account = 'main', model, effort, actualModel,
-  startedAt, command, thread, turn, exit, final = '', terminal = false, status, error, cumulativeInput, skip = false, log = rulesLog(), time = Date.now() }) {
+  startedAt, command, thread, turn, exit, final = '', terminal = false, status, error, cumulativeInput, reportStatus, skip = false, log = rulesLog(), time = Date.now() }) {
   // Exit 4 leaves a live turn. Handoffs, approval/deferral and cancellation uncertainty are not task results.
   if (skip || [4, 7, 8, 9, 10, 130, 143, 129].includes(exit)) return null;
   const records = readRecords(log);
@@ -34,13 +34,14 @@ export function recordWorkerOutcome({ project, name, category, role, account = '
   // Only proven completions can pass; other terminal/launcher failures provisionally count as infra failures.
   if (exit === 0 && !terminal) return null;
   const reviewRun = reviewSeat({ category, role, name });
-  const reviewResult = reviewRun && terminal && exit === 0 ? parseReviewResult(final) : null;
-  const unresolved = unresolvedFinal(final);
+  const incompleteReport = reportStatus === 'INCOMPLETE-REPORT';
+  const reviewResult = reviewRun && terminal && exit === 0 && !incompleteReport ? parseReviewResult(final) : null;
+  const unresolved = reportStatus === 'BLOCKED' || unresolvedFinal(final);
   const transport = completionKind({ status, error }) === 'transport-failed';
   const environmentSignal = terminal && !transport ? blockedEnvironmentFinal(final) : null;
   // A review verdict may say BLOCKED while supplying a valid blocking marker. Keep that yield as metadata,
   // without calling the unresolved turn a task pass/fail.
-  if (unresolved && !reviewResult && !transport && !environmentSignal) return null;
+  if (unresolved && !reviewResult && !transport && !environmentSignal && !incompleteReport) return null;
   fs.mkdirSync(path.dirname(log), { recursive: true });
   return withLock(log, () => {
     const rows = readRecords(log);
@@ -61,11 +62,11 @@ export function recordWorkerOutcome({ project, name, category, role, account = '
     const pick = { vendor: 'codex', model: actualModel ?? model ?? null, effort: effort ?? 'medium', account };
     const actual = actualModel ? [...(previous?.actual ?? []), { ...pick }] : previous?.actual;
     const rec = { t: time, kind: 'outcome', auto: true, project, name, category, role: role ?? 'primary',
-      reviewRun, ...(transport ? { result: 'transport-failed' } : environmentSignal ? { result: 'blocked-environment', environmentSignal } : !unresolved ? { result: exit === 0 ? rounds ? 'rework' : 'pass' : 'fail' } : {}), rounds,
-      cause: transport ? 'transport' : environmentSignal ? 'infra' : exit === 0 ? null : 'infra', failureKind: transport ? 'transport-failed' : environmentSignal ? 'infra' : exit === 0 ? 'quality' : 'infra',
+      reviewRun, ...(incompleteReport ? { result: 'incomplete-report' } : transport ? { result: 'transport-failed' } : environmentSignal ? { result: 'blocked-environment', environmentSignal } : !unresolved ? { result: exit === 0 ? rounds ? 'rework' : 'pass' : 'fail' } : {}), rounds,
+      cause: incompleteReport ? 'quality' : transport ? 'transport' : environmentSignal ? 'infra' : exit === 0 ? null : 'infra', failureKind: incompleteReport ? 'quality' : transport ? 'transport-failed' : environmentSignal ? 'infra' : exit === 0 ? 'quality' : 'infra',
       minutes: Math.max(0, (time - firstLaunch) / 60000), startedAt: firstLaunch, thread, turn, exit,
       ...(terminal && Number.isSafeInteger(cumulativeInput) && cumulativeInput > 0 ? { cumulativeInput, usageAccount: account } : {}),
-      first: owned[0]?.pick ?? previous?.first ?? pick, accepted: exit === 0 && !environmentSignal ? pick : null,
+      first: owned[0]?.pick ?? previous?.first ?? pick, accepted: exit === 0 && !environmentSignal && !incompleteReport ? pick : null,
       impact: owned[0]?.impact ?? null, decisions: owned.length,
       ...(actual ? { actual } : {}), actualStatus: actualModel ? 'KNOWN' : 'UNKNOWN',
       ...(reviewRun ? { reviewResult } : {}) };

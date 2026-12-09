@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Fixture-only turn-end checks. Never read actual worker logs or account homes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

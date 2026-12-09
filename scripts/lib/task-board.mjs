@@ -1,10 +1,11 @@
 import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readEvents, workerKey } from './worker-events.mjs';
+import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
 import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
+import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
 import { orchRoot, sharedDir, projectDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
   jsonLines, atomicJson, appendLogLocked } from './task-storage.mjs';
 
@@ -18,7 +19,12 @@ export const readBoard = (project, file = boardFile(project)) => {
   if (board.schemaVersion !== BOARD_VERSION || !sameProject(board.project, project) || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
   return { ...board, project: canonicalProject(board.project) };
 };
-const writeBoard = (file, board) => {
+const writeBoard = (file, board, previous) => {
+  const before = new Map(previous.tasks.map(task => [task.id, task]));
+  for (const task of board.tasks) {
+    const prior = before.get(task.id);
+    if (!task.aliasOf && (task.state !== prior?.state || task.blocker !== prior?.blocker)) validateBoardBlocker(board.project, task);
+  }
   // Alias-only deployment must not change the on-disk board header on an
   // ordinary write; old long-running readers still open this directory.
   const spelling = readJson(file, null)?.project ?? board.project;
@@ -47,7 +53,7 @@ export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 2
   try {
     const board = readBoard(project, file), before = JSON.stringify(board);
     const result = fn(board);
-    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board); }
+    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before)); }
     return result ?? board;
   } finally { release(); }
 };
@@ -83,17 +89,19 @@ export const setTask = (project, id, fields, now = Date.now()) => {
     const alias = board.tasks.find(row => row.id === id);
     if (alias?.aliasOf) throw Error(`${id} is an alias; use board.mjs set ${canonicalTask(board, id).id} instead`);
     const task = ensureTask(board, id);
-    const wasWaiting = task.state === 'waiting-user' || task.blocker.trim() === 'user';
+    const isUser = row => typedBlocker(row.blocker, { legacy: true })?.type === 'user';
+    const wasWaiting = task.state === 'waiting-user' || isUser(task);
     const priorWait = task.userWaitSince ?? task.stateUpdatedAt ?? task.orchestratorUpdatedAt ?? task.updatedAt;
     for (const [key, value] of Object.entries(fields)) task[key] = typeof value === 'string' ? maskSecrets(value) : value;
-    if (task.state === 'waiting-user' || task.blocker.trim() === 'user' || fields.state === 'waiting-user')
+    if (fields.state !== undefined || fields.blocker !== undefined) validateBoardBlocker(project, task);
+    if (task.state === 'waiting-user' || isUser(task))
       task.userWaitSince = wasWaiting ? priorWait : iso(now);
     task.orchestratorUpdatedAt = task.updatedAt = iso(now);
     if (fields.state !== undefined) {
       task.stateUpdatedAt = iso(now); task.stateSource = 'orchestrator';
       if (fields.state !== 'waiting-user') delete task.queueWait;
     }
-    if (task.state !== 'waiting-user' && task.blocker.trim() !== 'user') delete task.userWaitSince;
+    if (task.state !== 'waiting-user' && !isUser(task)) delete task.userWaitSince;
     return task;
   });
 };
@@ -240,7 +248,7 @@ export const resultFields = text => {
   return { summary: oneLine(paragraph, 1000), commit, tests: passed !== undefined || failed !== undefined
     ? { passed: passed === undefined ? null : +passed, failed: failed === undefined ? null : +failed } : null };
 };
-const stateEvent = event => ({ running: 'running', finished: 'finished', failed: 'failed', stalled: 'stalled', 'needs-user': 'blocked',
+const stateEvent = event => ({ running: 'running', finished: 'finished', failed: 'failed', stalled: 'stalled', 'needs-user': 'blocked', 'incomplete-report': 'blocked',
   're-routed': 'rerouted', cancelled: 'interrupted', 'owner-interrupted': 'interrupted', 'follower-ended': 'unknown' })[event];
 export const workerFacts = async ({ launches = readLaunches(), events = readEvents() } = {}) => {
   // This passive view uses public local evidence only. Missing followers stay UNKNOWN, never probe a hub on a read.
@@ -253,6 +261,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   project = resolveProject(project, facts.launches);
   const groups = new Map(), launchMap = new Map(facts.launches.map(launch => [workerKey(launch), launch]));
   for (const event of [...facts.events].sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))) {
+    if (isOwnerAlert(event)) continue;
     if (thread && event.thread !== thread || account && event.account !== account) continue;
     const key = workerKey(event);
     if (!groups.has(key)) groups.set(key, []);
@@ -327,12 +336,14 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       if (worker.state === 'interrupted') worker.finishedAt = iso(worker.eventAt);
       if (['finished', 'failed', 'stalled', 'blocked'].includes(worker.state)) {
         worker.finishedAt = worker.state === 'stalled' ? null : iso(worker.eventAt);
-        const result = tail(output, prior?._result);
+        const result = stateRow?.reportStatus === 'INCOMPLETE-REPORT' ? null
+          : tail(stateRow?.reportStatus ? stateRow.reportFile : output, prior?._result);
         if (result && result.mtimeMs >= startedAt) {
           const parsed = result.unchanged ? prior._result.fields : resultFields(result.text);
           worker._result = { file: result.file, mtimeMs: result.mtimeMs, size: result.size, fields: parsed };
           worker.result = parsed;
-        } else if (!worker.result && latest?.finalLine) worker.result = resultFields(latest.finalLine);
+        } else if (stateRow?.reportStatus === 'INCOMPLETE-REPORT') worker.result = resultFields(stateRow.finalLine);
+        else if (!worker.result && latest?.finalLine) worker.result = resultFields(latest.finalLine);
       }
       if (JSON.stringify({ ...worker, updatedAt: null }) !== JSON.stringify({ ...prior, updatedAt: null })) worker.updatedAt = iso(now);
       task.auto.workers = task.auto.workers.filter(row => workerKey(row) !== key && !(base.runId && row.runId === base.runId));
@@ -352,11 +363,13 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const state = failed.length ? 'blocked' : active.length ? 'running' : workers.every(worker => worker.state === 'finished') ? 'review' : null;
       if (!state) continue;
       task.state = state; task.stateSource = 'worker'; task.stateUpdatedAt = iso(recent.eventAt);
+      const provisional = /^(?:external:)?worker /.test(task.blocker) || task.blocker === workerBlocker('blocked') || task.blocker === workerBlocker('review');
       if (failed.length) {
         const failedWorker = failed.sort((a, b) => b.eventAt - a.eventAt)[0];
         const event = facts.events.findLast(row => workerKey(row) === workerKey(failedWorker) && stateEvent(row.event));
-        task.blocker = oneLine(`worker ${failedWorker.state}: ${event?.reason || event?.finalLine || `exit ${event?.exit ?? 'unknown'}; see worker result`}`, 500);
-      } else if (task.blocker.startsWith('worker ')) task.blocker = '';
+        task.blocker = oneLine(`external:worker ${failedWorker.state}: ${event?.reason || event?.finalLine || `exit ${event?.exit ?? 'unknown'}; see worker result`}`, 500);
+      } else if (state === 'review' && (!typedBlocker(task.blocker) || provisional)) task.blocker = workerBlocker(state);
+      else if (state === 'running' && provisional) task.blocker = '';
     }
     return board;
   };
@@ -371,7 +384,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const current = readBoard(project, file);
       if (JSON.stringify(current) !== before) continue;
       if (JSON.stringify(candidate) !== before) {
-        candidate.updatedAt = iso(now); writeBoard(file, candidate);
+        candidate.updatedAt = iso(now); writeBoard(file, candidate, current);
       }
       return candidate;
     } finally { release(); }

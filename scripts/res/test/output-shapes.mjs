@@ -69,7 +69,8 @@ try {
   write('mini2-config.json',{enabled:true,maintenance:false,load5Limit:'derived',minAvailableGiB:'derived',minFreeGiB:20,owner:'fixture',generation:0});
   write('mini2-link.json',{at:now,link:'UP',maintenance:false});
   write('mini2-metrics.json',{at:now,host:mini,arch:'arm64',cores:10,totalGiB:32,load5:0,availableGiB:32,freeGiB:200,pressure:1,swapGiB:0,compressorGiB:0});
-  write('local-sample.json',{at:now,host:os.hostname(),cores:14,totalGiB:64,load5:0,cpuIdleFraction:1,availableGiB:64,freeGiB:1000,pressure:1,swapGiB:0,compressorGiB:0});
+  const localSample={host:os.hostname(),cores:14,totalGiB:64,load5:0,cpuIdleFraction:1,availableGiB:64,freeGiB:1000,pressure:1,swapGiB:0,compressorGiB:0};
+  write('local-sample.json',{...localSample,at:Date.now()/1000});
   write('mini2-facts.json',{at:now,host:mini,caps:['cmake-native']});
   const args=['--by','fixture','--project','fixture','--task','shape','--for','shape','--pid',String(process.pid)];
   const dv=/^slot=(\S+)$/m.exec(run('wait-pool','devbox-cn-light',...args,'--hard-exclude-slot','devbox-cn-1,devbox-cn-light','--timeout','0'))[1];
@@ -90,12 +91,14 @@ try {
   fs.writeFileSync(cached,fs.readFileSync(cached,'utf8').replace('"freeGiB":200','"freeGiB":NaN'));
   const invalid=JSON.parse(run('pool-capacity','mini2'))[mini];
   assert.equal(invalid.claims,0); assert.equal(invalid.gate,'invalid-metrics');
+  write('local-sample.json',{...localSample,at:Date.now()/1000});
   const localCached=path.join(root,'local-sample.json');
   // Keep the timestamp readable: malformed JSON tests the missing-sample
   // gate rather than validation of an invalid metric in a fresh sample.
   write('local-sample.json',{...JSON.parse(fs.readFileSync(localCached,'utf8')),at:Date.now()/1000,load5:'NaN'});
   const invalidLocal=JSON.parse(run('pool-capacity','local'))[os.hostname()];
-  assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'invalid-metrics');
+  assert.equal(invalidLocal.claims,0); assert.equal(invalidLocal.gate,'METRICS_UNAVAILABLE');
+  assert.match(invalidLocal.reason,/load5; refresh:/);
   const corrupt=(name,value,fields)=>{
     let content=JSON.stringify({...value,...Object.fromEntries(fields.map(field=>[field,'INVALID_METRIC']))});
     content=content.replaceAll('"INVALID_METRIC"',currentInvalid);

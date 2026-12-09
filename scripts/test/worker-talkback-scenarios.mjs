@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Temporary homes and fake hub only; run independently from worker-inbox.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { sharedCliEnv } from '../lib/worker-launch.mjs';
+import { readWorkerItems } from '../lib/worker-disposition.mjs';
 import { readEvents, inbox, readAck, deliver, openQuestions, hasWatcher, compactWorkerEvents,
   replyFile, contextFile } from '../lib/worker-events.mjs';
 
@@ -59,7 +62,7 @@ try {
     assert.equal(result.status, 0, result.stderr);
     const resume = rpcRows(l.rpc).find((row) => row.method === 'thread/resume');
     const set = resume.params.config.shell_environment_policy.set;
-    assert.deepEqual(set, { BYTEDCLI_NO_AUTO_UPGRADE: '1', CODEX_WORKER_THREAD: `${kind}-thread`, CODEX_WORKER_ACCOUNT: kind,
+    assert.deepEqual(set, { ...sharedCliEnv, CODEX_WORKER_THREAD: `${kind}-thread`, CODEX_WORKER_ACCOUNT: kind,
       CODEX_WORKER_OWNER: owners[kind], CODEX_WORKER_NAME: `${kind}-thread`, CODEX_WORKER_TASK_DIR: '', RULES_SHARED: tmp });
     // The instructions carry ready-to-run commands with the identity baked in (TRAE does not pass per-thread env).
     assert.match(resume.params.developerInstructions, new RegExp(`--account ${kind} note --thread ${kind}-thread`));
@@ -83,6 +86,16 @@ try {
   assert.equal(run(rejected.args, rejected.extra).status, 0);
   assert.match(JSON.stringify(rpcRows(rejected.rpc).find((r) => r.method === 'turn/start').params.input), /thread=fallback-thread account=trae/);
   assert.equal(run(['note', '--thread', 'fallback-thread', '--account', 'trae', 'Explicit identity']).status, 0);
+
+  // These launch results have been consumed above; disposition is independent
+  // of delivering their event receipts and must precede note-only hook checks.
+  for (const owner of [...Object.values(owners), '6dfeb901-8648-5c87-8068-8db0a72f5725']) {
+    for (const item of await readWorkerItems({ owner })) {
+      assert.ok(['trae-thread', 'ttadk-thread', 'chatgpt-thread', 'fallback-thread'].includes(item.thread));
+      assert.equal(run(['dispose', item.id, '--owner', owner, '--as', 'sent-back', '--reason', 'fixture completion consumed']).status, 0);
+    }
+    assert.equal((await readWorkerItems({ owner })).length, 0);
+  }
 
   // Two watchers, two owners: only the launcher gets the talkback wake-up.
   // Consume the separate rules-push skip notice for the completed fixtures
@@ -136,10 +149,13 @@ try {
   const askLine = hook('6d9f214e-0eaa-5187-8ade-d189301d4d00', 'SessionStart').hookSpecificOutput.additionalContext;
   assert.match(askLine, /worker chatgpt-thread asks \(id .*\): Which baseline\?/);
   assert.match(askLine, /--thread chatgpt-thread --account chatgpt --question/);
-  assert.equal(hook('6d9f214e-0eaa-5187-8ade-d189301d4d00'), null);
   compactWorkerEvents();
   const mine = run(['mine', '--owner', '6d9f214e-0eaa-5187-8ade-d189301d4d00']);
   assert.equal(mine.status, 0, mine.stderr); assert.match(mine.stdout, /Which baseline/);
+  const consumedQuestion = (await readWorkerItems({ owner: owners.chatgpt })).find(item => item.questionId === question.questionId);
+  assert.ok(consumedQuestion, 'the delivered question retains a separate disposition item');
+  assert.equal(run(['dispose', consumedQuestion.id, '--owner', owners.chatgpt, '--as', 'parked', '--reason', 'fixture question payload consumed; answer is verified below']).status, 0);
+  assert.equal(hook('6d9f214e-0eaa-5187-8ade-d189301d4d00'), null);
   const wrongOwner = run(['reply', '--account', 'chatgpt', '--thread', 'chatgpt-thread', '--owner', '5c5a00d0-2f02-5ba1-af93-9898f8807636', 'Wrong owner']);
   assert.equal(wrongOwner.status, 2); assert.equal(fs.existsSync(replyFile('chatgpt', 'chatgpt-thread', question.questionId)), false);
   const answer = run(['reply', '--account', 'chatgpt', '--thread', 'chatgpt-thread', '--owner', '6d9f214e-0eaa-5187-8ade-d189301d4d00', 'Use baseline B']);

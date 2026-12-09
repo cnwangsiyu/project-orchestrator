@@ -111,7 +111,7 @@ heavy, medium and light. Main uses its configured profile, mini2 medium reserves
 2 cores/4 GiB/8 GiB, and the devbox heavy pool covers medium and heavy requests.
 Explicit weights override the corresponding defaults.
 
-Devbox-run sends a shallow or partial checkout as one commit after verifying that the selected tree is complete locally.
+Devbox-run sends a shallow or partial checkout as one commit after verifying that the selected tree is complete locally. Under the lease it repairs the generated workspace before handing it to a command, including flat-directory ↔ gitlink changes. For saved patches, previous-run attribution and cache retention, see [devbox-run](devbox-run.md).
 
 Run `claim-any` in the long-lived owner with its PID. It enters one machine's
 existing queue and changes queues if denied there and another host opens.
@@ -137,17 +137,32 @@ If the main registry already has a pre-placement backup, add `node` to the
 existing `caps=` list on the `heavy-build` row rather than rerunning the initial
 migration or replacing its backup.
 
-## Automatic unsigned build placement
+## Full-package build placement
 
-`scripts/heavy-build.sh` defaults to `HEAVY_BUILD_PLACE=local`. Set
-`HEAVY_BUILD_PLACE=auto` to let the wrapper claim capacity. Without a remote
-form it claims main and executes its command there. A pinned build lane also
-requires main. A local waiter can pass `--need` (the wrapper forwards
-`HEAVY_BUILD_NEED`) so its one-time alternative-host hint reflects the work.
+`heavy-build.sh` uses `res claim-any` by default. Declare a capability with
+`HEAVY_BUILD_NEED` and supply the recipes for hosts that can run the work. It
+prefers a compatible devbox, then mini2, then main among hosts that can admit
+now. If none can admit now, it queues on the first eligible host and can move
+when another opens. The local command after `--` is the main-mini fallback.
+Remote execution uses the selected lease with the matching runner and takes
+no main-mini build or lane hold.
 
-To allow mini2, provide **all** of the following in addition to the ordinary
-holder, project, task and local command. Keep the command after `--` valid for
-main. The wrapper executes exactly one of the two commands.
+For devbox, set `HEAVY_BUILD_DEVBOX_REPO` (Git root),
+`HEAVY_BUILD_DEVBOX_COMMAND` (shell command run in the isolated checkout), and
+`HEAVY_BUILD_DEVBOX_OUT` (fresh task output directory). Use
+`HEAVY_BUILD_DEVBOX_REF` to pin a commit; the default `worktree` includes tracked
+local changes. Set `HEAVY_BUILD_DEVBOX_ARTIFACT` if you need a returned artifact.
+The runner applies its normal source and transfer checks. A recipe may also
+provide its mini2 form, below, when the same capability is qualified there.
+
+A main-only package must say `heavy-build.sh --needs signing|device|private-inputs|simulator-gui -- COMMAND`
+with the one applicable reason. Supply no remote recipe variables. `HEAVY_BUILD_LANE`
+is optional for an explicitly pinned main build, not a capacity setting. The
+reason is recorded as `needs=<reason>` in the resource log; it grants no signing
+or device authorization. A command without a remote recipe or main-only reason
+is rejected rather than silently pinned.
+
+For the mini2 form, set the following:
 
 | Variable | Required value for the mini2 form |
 | --- | --- |
@@ -174,10 +189,36 @@ the project permits it. Other nested sandbox users require a different build
 workflow.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
-maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default
-16 GiB). The mini2 runner binds the wrapper's existing lease, snapshots the
+maximum 120). `HEAVY_BUILD_DISK_GIB` overrides the claim disk weight;
+mini2 package builds default to 16 GiB for the snapshot and build outputs. The mini2 runner binds the wrapper's existing lease, snapshots the
 specified inputs, and verifies the returned artifact hash before receipt-matched
 cleanup. Keep signing, provisioning and attached-device steps on main.
+
+### Mini2 process budgets and receipts
+
+`res status` shows each live run's leased cores, summed process CPU (`100%` = one
+core) and simulator count/limit. A run takes a five-second process-table sample;
+`summary.json` contains `receipt.treeUsage` with count, CPU and host load1
+peaks/means, separate simulator CPU/count attribution, five offenders (command
+name, CPU, scope and numeric job flags only), missed
+samples and any sustained overage. The live file is overwritten, and unverified
+or stale CPU samples display as `UNKNOWN`. An overage strictly above **2×** the
+reservation for at least **30 seconds** emits one deduplicated owner inbox alert
+linked to the run and lease project/task, not a worker or board entry;
+it does not pause, throttle or terminate the build. Caps are cooperative, not
+an OS quota: different tools and multiple simultaneous tool pools can exceed them.
+See [the mini2 runner's tool table](../docs/mini2-runner.md#process-budget).
+
+Declare simulator work with `--need xcode-ios-sim-compile`. This makes the
+lease exclusive and allows at most one newly booted simulator on a ≤4-core
+lease (two on a larger lease). Do not boot simulators outside the runner on
+this host. The supervisor accounts for newly booted launchd_sim families when
+it can map them, stops a run for a measured simulator-count breach, and verifies
+shutdown of its observed simulator UDIDs before release. Baseline and unproved
+post-run boots are never shut down. Use `--idle-only --claim-timeout 0` for a
+bounded diagnostic that must yield to a new claimant. For an explicitly
+approved mini2-only suite, `SUITE_MINI2_IDLE_ONLY=1` adds the same guard to
+`run-all`; explicit `--on devbox` disables local fallback.
 
 ### Split a development iPhoneOS app build
 
@@ -720,6 +761,14 @@ suites run locally by default; choose `--on devbox` to offload them too. Commit 
 `--changed`, so the remote executes the code used for selection. `--no-claim` is for runner fixtures
 or interactive overrides; non-interactive callers must record `SUITE_NO_CLAIM_REASON`.
 
+On the main mini, managed suites share three admission slots and use niceness 15 (or inherit a
+lower CPU priority). Direct suite invocations wait once two are active and print the `run-all.mjs
+--files` hint. Keep to two concurrent suites per worker; normal `run-all` is serial locally. A pending
+`take-build`/`wait-build` pauses new starts; active suites are not interrupted. Locks live under
+`_shared/kit-suites` and follow owning processes. The owner may set `kit-suites/limit` to 1–16 with
+suites drained. Use `nice`, not macOS `taskpolicy -b`: the same gate fixture took 2.40 s under
+`nice -n 15` and 5.01 s with `taskpolicy -b` added, and stricter I/O throttling can skew watchdogs.
+
 Full host attribution, full-probe timing, actual message round trips, browser reconnect/recovery and actual launchd
 scheduling require authorized host qualification. Unit tests do not substitute for those boundaries. Process identity
 check-to-signal and tree metadata check-to-delete still have small races; the design is conservative, not an OS-level
@@ -772,7 +821,8 @@ Moved from SKILL.md (2026-11-16). The installed shared `res` and [maintained con
 are authoritative; staged v1.7 source is not evidence of a live owner switch. Run
 `res take-build --help` for controller flags. heavy-build.sh has no help flag: set HEAVY_BUILD_BY
 (unique holder), HEAVY_BUILD_PROJECT, HEAVY_BUILD_TASK and finite HEAVY_BUILD_TIMEOUT (minutes), then
-run `scripts/heavy-build.sh [--watch-pid <worker PID>] [--] <command...>`. Optional RES_COMMAND selects
+run `scripts/heavy-build.sh [--watch-pid <worker PID>] [--needs <reason>] -- <command...>`
+with the [placement recipe above](#full-package-build-placement). Optional RES_COMMAND selects
 the shared entry. On migrated hosts, local `take-build`/`wait-build`/`wait-lane` accept
 `--profile heavy|medium|light --cores N --mem-gib GiB --disk-gib GiB`; profile defaults
 are hardware-derived and every claim retains its full declared reservation for life.
@@ -782,7 +832,14 @@ Acquired IDs are opaque: resolve them with `res slot-host <id>`, inspect
 `res return-build --by <holder> --pid <wrapper-pid>`. Mini2 uses `wait-pool mini2`
 with `--profile heavy|light` and explicit core/memory/disk weights. A pin selects an ID, not capacity:
 named takes and `HEAVY_BUILD_LANE` use the same weighted gate. Old unweighted holds, if any, must drain.
-Unknown or stale measurements close admission; the live controller verdict governs.
+Declare the cost at the caller. Short QR/OCR/image conversions that take a local lane use
+`--profile light --cores 1 --mem-gib 2` (and an appropriate disk weight); use `res pool-capacity local-light`
+to check that class. `status local` shows heavy capacity by default. An undeclared claim defaults to
+heavy and names its holder, project and task on stderr. Light costs 1 core plus the same 1-core host
+margin, not 4 cores; the usual pending reservations and memory, disk, pressure and FIFO gates still apply.
+Capacity refusals show measured idle, requested cores, margin and holders. Missing, incomplete or stale
+evidence triggers a direct refresh (2-second budget) outside the lease guard. A failed refresh returns
+`METRICS_UNAVAILABLE` with the reason; `invalid-config` identifies the malformed configuration file or setting.
 
 Set `HEAVY_BUILD_LOG` to a fresh absolute `.log`, `.txt` or `.out` path when the wrapper should retain
 combined build output. After the command and log writer close, the wrapper atomically masks credential-like
@@ -793,13 +850,18 @@ No path refuses instead of using cwd; `--force` bypasses only the age check. Dir
 run output directory/ownership marker. The masker skips symlinks, binaries, files above 256 MiB and JSONL rollouts,
 refuses tracked targets without exception, and retains rewritten names in a task-dir `mask-rewrites-*.txt` inventory.
 
-Full local packages use one watched `heavy-build.sh` or equivalent process for atomic pair acquisition,
-compute, owned-child cleanup and reverse return. Other local heavy work uses wait-lane. Install exit/
-signal cleanup before acquisition, use a unique holder and long-lived PID, finite timeout and worker
-liveness watch. Do not nest wrappers/adopt existing holds. Timeout means queue/report, never bypass.
-A same-task successor verifies predecessor project/task, local host and dead PID, returns its STALE
-lane then slot under coordinated ownership and re-takes with its own identity/PID. Never reclaim an
-active/unverified hold or kill another task's process. Detailed release/reclaim semantics are in the contract.
+When main is selected, one watched wrapper atomically acquires the build and
+lane pair, runs the command, cleans up its children and returns the pair by
+holder and PID. It holds neither half while waiting. Other local heavy work
+uses `res wait-lane`. Use a unique holder, finite timeout and worker liveness
+watch; never nest wrappers or adopt someone else's hold. Return a stale claim
+only after verifying the same task, host, dead holder and absence of its
+workload; see the contract. A timeout means queue or report, not bypass.
+
+Set temporary capacity overrides with [`res cap`](res-contract.md#temporary-capacity-limits),
+not direct edits. Review dates and lift conditions create a task on the rules
+owner's board. Sampler and full `res status` report overdue or unmanaged values
+without changing the gate or automatically lifting a cap.
 
 Approved build discipline (user, 2026-11-13): compile 6, link 1, Xcode `-jobs 6`, Gradle 2 workers.
 Use fixed per-base incremental directories, one cold build before acceptance, affected tests in fixes,

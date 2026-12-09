@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { appendOwnerAlert } from './lib/worker-events.mjs';
 // Cable-only Darwin execution. Remote work never acquires a main-mini lane.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -42,7 +43,7 @@ export async function squashSnapshot(source, state) {
   return commit;
 }
 
-export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_remote.py']
+export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_usage.py', 'lib/mini2_remote.py']
   .map(file => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 const control = path.join(here, 'res/mini2_control.py');
 const write = (file, value) => {
@@ -123,12 +124,38 @@ function addBuildSetting(opts, assignment) {
   opts.buildSettings[name] = assignment.slice(separator + 1);
 }
 
+const treePrefix = '[mini2-tree] ';
+const nonnegative = value => Number.isFinite(value) && value >= 0;
+export function treeFrame(line, runId, cores) {
+  if (!line.startsWith(treePrefix) || line.length > 1024) return null;
+  try {
+    const row = JSON.parse(line.slice(treePrefix.length));
+    if (row.runId !== runId || row.cores !== cores ||
+        !['at', 'cpuPercent', 'load1', 'processCount', 'simulatorCount', 'unknown'].every(name => nonnegative(row[name]))) return null;
+    const { at, cpuPercent, load1, processCount, simulatorCount, unknown, warning } = row;
+    return { runId, cores, at, cpuPercent, load1, processCount, simulatorCount, unknown,
+      warning: warning && nonnegative(warning.at) && nonnegative(warning.cpuPercent) &&
+        warning.cpuPercent > cores * 200 && nonnegative(warning.seconds) && warning.seconds >= 30
+        ? { at: warning.at, cpuPercent: warning.cpuPercent, seconds: warning.seconds } : null };
+  } catch { return null; }
+}
+
+export function overLeaseAlert(runId, lease, warning) {
+  if (!warning || !lease.alertOwner) return null;
+  const taskLabel = [lease.project, lease.task].filter(Boolean).join('/');
+  const text = `${lease.slot} run ${runId}${taskLabel ? ` (${taskLabel})` : ''}: tree ${warning.cpuPercent}% CPU ` +
+    `on ${lease.weights[0]} leased cores for ${warning.seconds}s above 2× the reservation. See the run receipt for offenders.`;
+  return appendOwnerAlert({ runId, owner: lease.alertOwner, project: lease.project, task: lease.task,
+    kind: 'mini2-over-lease', text }, `mini2-over-lease:${runId}`).id;
+}
+
 export function args(argv) {
   const opts = { profile: '', timeout: 10, claimTimeout: 0, artifacts: [], need:'cmake-native' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
+    if (arg === '--idle-only') { opts.idleOnly = true; continue; }
     if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
@@ -152,7 +179,9 @@ export function args(argv) {
   }
   opts.diskGiB ??= opts.profile==='heavy' || opts.need.split(',').some(cap=>cap!=='cmake-native') ? 16 : 8;
   for (const field of ['timeout', 'diskGiB', ...['cores','memGib'].filter(name=>opts[name]!==undefined)]) if (!Number.isFinite(+opts[field]) || +opts[field] <= 0) throw Error('invalid ' + field);
+  if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
+  if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (!Number.isFinite(+opts.claimTimeout) || +opts.claimTimeout<0 || +opts.claimTimeout>120) throw Error('invalid claim timeout');
   if (opts.repo) opts.repo = fs.realpathSync(opts.repo);
   if (opts.out) opts.out = path.resolve(opts.out);
@@ -186,13 +215,18 @@ export async function main(argv) {
     return reconcileRun(candidate.out,by,{candidate,manual:true,noArtifacts:flags.length===1});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
   const state = { cancel: 0, children: new Set(), values: [] }, runId = maskScope.runId;
-  let lease, clean = false, prepared = false, watch;
-  const stop = () => { state.cancel = 143; for (const child of state.children) child('SIGTERM'); };
+  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch, yieldRequest, resourceYield = false;
+  const requestCancel = () => cancelRequest ??= remote('request_cancel', { runId, slot: lease.slot }).catch(error => ({ error: error.message }));
+  const stop = () => {
+    state.cancel = 143;
+    if (executing && lease) void requestCancel();
+    else for (const child of state.children) child('SIGTERM');
+  };
   process.on('SIGTERM', stop); process.on('SIGINT', stop); process.on('SIGHUP', stop);
   if (opts.watchPid) {
     const pid = Number(opts.watchPid); if (!Number.isInteger(pid) || pid <= 1) throw Error('invalid watched PID');
@@ -200,7 +234,7 @@ export async function main(argv) {
   }
   const ctl = async input => {
     const result = await execute('python3', ['-B', control, ...input], { state, timeout: input[0]==='wait-pool' ? Math.max(30000,(+opts.claimTimeout*60+5)*1000) : 30000,
-      cancellable: !['return', 'retain-remote'].includes(input[0]) });
+      cancellable: !['return', 'retain-remote', 'wait-pool', 'bind'].includes(input[0]) });
     if (result.code) throw Error(result.stderr || 'mini2 controller failed');
     return result.stdout;
   };
@@ -263,10 +297,13 @@ export async function main(argv) {
       lease = held;
     } else lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
       '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
-      '--timeout',String(opts.claimTimeout),
+      '--timeout',String(opts.claimTimeout), ...(opts.idleOnly ? ['--idle-only'] : []),
       '--need', opts.need, ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
+    if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
+      ...(lease.maxBootedSimulators ? {maxBootedSimulators:lease.maxBootedSimulators} : {}),
+      ...(opts.idleOnly ? {idleOnly:true} : {}),
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
@@ -275,14 +312,37 @@ export async function main(argv) {
     const syncStart = performance.now();
     prepared = true; // Lost prepare replies must retain the hold too.
     await operation('prepare', data, { state });
+    if (opts.idleOnly) {
+      const marker = path.join(shared(), 'locks', `${lease.slot}.d`, 'yield-requested');
+      yieldWatch = setInterval(() => { if (fs.existsSync(marker)) { resourceYield = true; stop(); } }, 250);
+    }
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
+    const alert = warning => {
+      if (!warning || evidence.overLeaseAlertId) return;
+      try { evidence.overLeaseAlertId = overLeaseAlert(runId, lease, warning); }
+      catch { evidence.overLeaseAlertDelivery = 'FAILED'; return; }
+      evidence.overLeaseAlertDelivery = evidence.overLeaseAlertId ? 'DELIVERED' : 'UNCONFIGURED';
+    };
+    const interceptStderr = line => {
+      if (!line.startsWith(treePrefix)) return false;
+      const row = treeFrame(line, runId, lease.weights[0]);
+      if (row) {
+        try {
+          write(path.join(opts.out, 'tree-usage.json'), {...row, generation:lease.generation, observedAt: Date.now()/1000});
+        } catch { evidence.liveTreeUsageWrite = 'FAILED'; }
+        alert(row.warning);
+      }
+      return true;
+    };
     const terminal = await terminalAfterExecute(async () => {
-      try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
-      finally { if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
+      executing = true; executionStarted = true;
+      try { await operation('execute', data, { state, outputFile: operationLog, interceptStderr, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
+      finally { executing = false; if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     }, operation, runId, evidence, () => state.cancel);
     evidence.receipt = terminal.receipt;
+    alert(terminal.receipt.treeUsage?.warning);
     if (!isDeepStrictEqual(terminal.receipt.buildSettings, opts.buildSettings)) {
       throw Error('mini2 build settings receipt mismatch');
     }
@@ -315,8 +375,27 @@ export async function main(argv) {
     evidence.error = error.message;
     evidence.recoveryReason = error.recoveryReason;
     console.error('mini2-run: ' + error.message);
+    if (!lease && opts.idleOnly && /mini2 admission closed:/.test(error.message)) {
+      console.error('mini2-run: NOT RUN reason=resource-busy');
+      return 75;
+    }
     return 1;
   } finally {
+    if (lease && !clean && executionStarted) {
+      try {
+        if (cancelRequest) await cancelRequest;
+        const terminal = await cancelAndCollect((...args) => remote(...args), runId, lease.slot);
+        evidence.receipt = terminal.receipt;
+        if (terminal.receipt.cleanupReady !== true) throw Error('terminal cleanup is unverified');
+        const receipt = JSON.parse(await remote('finish', { runId, artifactsVerified: true }));
+        if (receipt.runId !== runId || receipt.clean !== true) throw Error('cancel cleanup mismatch');
+        write(path.join(opts.out, 'clean.json'), { ...receipt, generation: lease.generation });
+        await ctl(['return', lease.slot, '--by', opts.by, '--receipt', path.join(opts.out, 'clean.json')]);
+        clean = true;
+      } catch (error) { evidence.cancelCleanupError = error.message; }
+    }
+    clearInterval(yieldWatch);
+    if (yieldRequest) await yieldRequest;
     if (lease && !clean && !evidence.receipt) {
       try {
         const receipt = prepared ? JSON.parse(await remote('clean', { runId, artifactsVerified: false, neverLaunchedOnly:true })) : { runId, clean: true, neverDispatched: true };
@@ -330,10 +409,32 @@ export async function main(argv) {
       // Even a missing launch/receipt remains owned. No timeout reclaims it.
       await ctl(['retain-remote', lease.slot, '--by', opts.by, '--note', evidence.recoveryReason || 'cleanup-unconfirmed']).catch(() => {});
     }
-    evidence.clean = clean; write(path.join(opts.out, 'summary.json'), evidence);
-    clearInterval(watch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
+    evidence.clean = clean; evidence.resourceYield = resourceYield; write(path.join(opts.out, 'summary.json'), evidence);
+    clearInterval(watch); clearInterval(yieldWatch); process.off('SIGTERM', stop); process.off('SIGINT', stop); process.off('SIGHUP', stop);
     fs.rmSync(temp, { recursive: true, force: true });
+    if (resourceYield) {
+      if (clean) { console.error('mini2-run: NOT RUN reason=resource-busy'); return 75; }
+      console.error('mini2-run: resource yield cleanup UNVERIFIED; reservation retained');
+      return 1;
+    }
   }
+}
+
+export async function cancelAndCollect(operation, runId, slot, { timeoutMs = 120_000, pollMs = 250 } = {}) {
+  const requested = JSON.parse(await operation('request_cancel', { runId, slot }));
+  if (requested.runId !== runId || requested.requested !== true) throw Error('cancel identity mismatch');
+  const until = Date.now() + timeoutMs;
+  let last;
+  do {
+    try {
+      const terminal = JSON.parse(await operation('collect', { runId, artifacts: [] }));
+      if (terminal.receipt?.runId !== runId || !Number.isInteger(terminal.receipt.exit)) throw Error('terminal receipt mismatch');
+      return terminal;
+    } catch (error) { last = error; }
+    if (Date.now() >= until) break;
+    await new Promise(resolve => setTimeout(resolve, pollMs));
+  } while (true);
+  throw Error(`cancel terminal evidence unavailable: ${last?.message ?? 'no receipt'}`);
 }
 
 export async function terminalAfterExecute(launch, operation, runId, evidence, cancelled) {

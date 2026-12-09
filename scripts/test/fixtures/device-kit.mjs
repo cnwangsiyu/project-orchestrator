@@ -21,7 +21,8 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
     FIXTURE_WDA_HELPER: fileURLToPath(new URL('./device-kit-wda.cjs', import.meta.url)),
-    FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)) };
+    FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)),
+    FIXTURE_NETROUTE_HELPER: fileURLToPath(new URL('./device-kit-netroute.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
   const read = () => JSON.parse(fs.readFileSync(state));
@@ -124,6 +125,7 @@ const logOutput = fallback => {
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
+if (tool === 'adb' && require(process.env.FIXTURE_NETROUTE_HELPER)({ args, s, save, out, error })) process.exit(0);
 const packageDump = () => {
   const version = s.androidCode ?? (s.androidAPK?.startsWith('version-three') ? '3' : s.androidAPK?.startsWith('version-two') ? '2' : '1');
   if (s.runtimeDump) return s.runtimeDump.replace('granted=false', 'granted=' + !!s.pmGranted);
@@ -145,6 +147,7 @@ else if (tool === 'idevice_id') {
   if (absent && args.includes('-l')) { delete s.rebootDetach; save(); }
   out(['FAKEIOS8', 'FAKEIOS11'].filter(id => id !== absent).join('\n'));
 }
+else if (tool === 'ideviceinfo' && args.includes('com.apple.disk_usage')) out('TotalDataAvailable: ' + (s.freeBytes ?? 2**33) + '\nTotalDataCapacity: ' + 2**36);
 else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
 else if (tool === 'iproxy') {
   const http = require('node:http');
@@ -252,7 +255,7 @@ else if (tool === 'xcrun') {
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
       json({ result: { apps: [
         ...(!s.coreMissing ? [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] : []),
-        ...(s.wdaBundle ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
+        ...(s.wdaBundle && !s.wdaMissing ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
           url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' }] : []),
         ...extra,
       ] } });
@@ -297,19 +300,23 @@ else if (tool === 'xcrun') {
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
     if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
+    if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
+    if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
     s.wdaRunnerPid = 201; save();
     const stop = () => {
       if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 }));
       process.exit(0);
     };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);
+  } else if (args.includes('--calculate-sizes')) {
+    json({ [bundle]: { StaticDiskUsage: 100, DynamicDiskUsage: 20 }, 'org.example.large': { StaticDiskUsage: 1000, DynamicDiskUsage: 0 } });
   } else if (args[1] === 'list') {
     if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
     const [short, build] = s.legacyVersion.split('/');
     const apps = s.legacyMissing || s.legacyInventoryAfterTimeout === 'absent' ? {} : { [bundle]: {
       CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } };
-    if (s.wdaLegacy) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
+    if (s.wdaLegacy && !s.wdaMissing) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
       CFBundleVersion: '1', Path: '/Runner.app' };
     json(apps);
   }
@@ -400,6 +407,11 @@ else if (tool === 'xcrun') {
     if (s.recordSizeSequence?.length) { const size = s.recordSizeSequence.shift(); save(); out(size); }
     else out(fs.statSync(path.join(process.env.RES_DIR, name)).size);
   }
+  else if (action === 'shell' && args[3] === '-T' && args[4].includes("'res-field'")) {
+    const scratch = path.join(process.env.RES_DIR, 'device-tmp'); fs.mkdirSync(scratch, { recursive: true });
+    const result = require('node:child_process').spawnSync('sh', ['-c', args[4].replace('/data/local/tmp', scratch)], { stdio: 'inherit' });
+    process.exit(result.status ?? 1);
+  }
   else if (action === 'exec-out' && args[3] === 'cat') {
     if (s.recordFirstPullShort) { s.recordFirstPullShort = false; save(); process.stdout.write('short'); process.exit(0); }
     if (!/^\/sdcard\/res-screenrecord-[a-f0-9-]{36}\.mp4$/.test(args[4])) error('unexpected recording pull');
@@ -434,7 +446,21 @@ else if (tool === 'xcrun') {
     if (s.pullDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.pullDelay);
     fs.writeFileSync(args[4], s.androidAPK);
   }
-  else if (action === 'shell' && args[3] === '-tt' && args[4] === 'uiautomator dump /dev/tty') {
+  else if (action === 'shell' && args[3] === 'dumpsys activity ' + "'" + bundle + "/.FixtureActivity'") {
+    if (s.activityViewChangesFocus) { s.background = true; save(); }
+    out(s.activityView ?? 'No activities match');
+  }
+  else if (action === 'shell' && args[3] === '-tt' && ['uiautomator dump /dev/tty', 'uiautomator dump --compressed /dev/tty'].includes(args[4])) {
+    // Virtual clock: an animated fixture view changes every frame. The stock dumper
+    // needs one quiet second; compression ignores unimportant-only changes.
+    if (s.framePeriodMs && !(args[4].includes('--compressed') && s.unimportantFrames)) {
+      let lastChange = 0;
+      for (let t = s.framePeriodMs; t <= 10000 && t - lastChange < 1000; t += s.framePeriodMs) {
+        s.animationFrame = (s.animationFrame ?? 0) + 1; lastChange = t;
+      }
+      save();
+      if (10000 - lastChange < 1000) { out('ERROR: could not get idle state.'); process.exit(0); }
+    }
     const mode = s.dumpSequence?.shift() ?? s.dumpMode;
     save();
     if (mode === 'empty') process.exit(0);
@@ -490,6 +516,8 @@ else if (tool === 'xcrun') {
       + 'UI hierchary dumped to: /dev/tty');
   }
   else if (action === 'logcat') { logOutput('fixture app logcat'); out('fixture_password = FAKE_VALUE'); }
+  else if (words.join(' ') === 'df -k /data') out('/dev/block/test 67108864 100 ' + Math.floor((s.freeBytes ?? 2**33) / 1024) + ' 1% /data');
+  else if (words[0] === 'stat' && words.at(-1).endsWith('.apk') && (words[2] !== '%s' || s.androidApkSize === undefined)) out(words.slice(3).map(() => 75).join('\n'));
   else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
       (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
     const user = words[words.indexOf('--user') + 1];
@@ -560,6 +588,10 @@ else if (tool === 'xcrun') {
     if (s.uiXmlAfterText) { s.uiXml = s.uiXmlAfterText; save(); }
   } else if (words[0] === 'input' && words[1] === 'keyevent' && words[2] === 'KEYCODE_ENTER' && s.uiXml) {
     if (words.length !== 3) error('unexpected submit arguments');
+  } else if (words[0] === 'input' && words[1] === 'swipe' && s.afterSwipeXml) {
+    s.uiXml = s.afterSwipeXml; save();
+  } else if (words[0] === 'input' && words[1] === 'keyevent' && words[2] === 'KEYCODE_DEL' && s.uiXmlAfterClear) {
+    s.uiXml = s.uiXmlAfterClear; save();
   } else if (words[0] === 'input' && words[1] === 'tap') {
     if (s.permissionXml && s.permissionPoint && words.slice(2).join(',') === s.permissionPoint) {
       s.launchWindow = null; s.launchWindowDisplays = null; s.launchActivities = null; s.permissionXml = null;

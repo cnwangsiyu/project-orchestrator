@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Launcher regressions use only synthetic homes, public records, and an in-memory hub.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadDigest } from '../lib/global-rules.mjs';
 import { inbox } from '../lib/worker-events.mjs';
@@ -35,7 +36,7 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
     ...(cmd === 'start' ? ['--cwd', f.dir, '--sandbox', 'read-only'] : ['--thread', 'guard-thread']),
     ...(['start', 'turn'].includes(cmd) ? ['--effort', 'high', '--model', 'gpt-6.1-sol'] : []),
     ...flags, ...(['start', 'turn', 'steer'].includes(cmd) ? ['Follow the synthetic brief.'] : [])],
-  { env: { ...f.env, WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc: f.rpc, ...config }) }, encoding: 'utf8', timeout: 5000 });
+  { env: { ...f.env, WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc: f.rpc, ...config }) }, encoding: 'utf8', timeout: config.timeoutMs??5000 });
   assert.equal(r.error, undefined, r.stderr + r.stdout);
   return { ...r, events: rows(path.join(f.dir, 'worker-events.jsonl')), calls: rows(f.rpc), records: rows(f.log) };
 };
@@ -332,18 +333,64 @@ try {
     const route = ['implement', '--project', 'guards', '--name', 'large', '--impact', 'service', '--failure-kind', 'quality'];
     let r = run(f, 'turn', {}, ['--route-args', JSON.stringify(route), '--no-auto-handoff']);
     assert.equal(r.status, 9); assert.match(r.stderr, /fresh thread with a handoff brief/);
-    assert.match(r.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/); assert.deepEqual(r.calls, []);
+    assert.match(r.stderr, /'--project' 'guards'.*'--failure-kind' 'infra'/);
+    assert.deepEqual(r.calls.map(call=>call.method),['initialize','thread/list'],'size refusal only checks old status');
     assert.equal(r.events.at(-1).settled, true);
     r = run(f, 'turn', {}, ['--force-large']); assert.equal(r.status, 0, r.stderr);
     r = run(f, 'turn', {}, ['--max-rollout-mb', '7']); assert.equal(r.status, 0, r.stderr);
     fs.writeFileSync(file, JSON.stringify({ payload: { info: { total_token_usage: { input_tokens: 20000001 } } } }) + '\n');
     const before = rows(f.rpc).length;
-    r = run(f, 'turn'); assert.equal(r.status, 9); assert.equal(r.calls.length, before);
+    r = run(f, 'turn',{status:'completed'}); assert.equal(r.status, 9);
+    assert.ok(r.calls.slice(before).every(call=>['initialize','thread/read','thread/list'].includes(call.method)));
     r = run(f, 'turn', {}, ['--max-input-tokens', '21000000']); assert.equal(r.status, 0, r.stderr);
     f.env.CODEX_WORKER_MAX_INPUT_TOKENS = '10';
     r = run(f, 'turn'); assert.equal(r.status, 9);
     f.env.CODEX_WORKER_MAX_INPUT_TOKENS = '21000000'; f.env.CODEX_WORKER_MAX_ROLLOUT_MB = '.00001';
     r = run(f, 'turn'); assert.equal(r.status, 9);
+  });
+  check('large-thread infra relaunch refuses a live primary and settles only the exact old turn and wrapper', () => {
+    const f=fixture('guarded-infra-relaunch'), owner='72e55e02-312b-48c5-ab26-90f667ed7bea';
+    const route=['implement','--impact','service','--project','guards','--name','oversized','--owner',owner,
+      '--cwd',f.dir,'--task-dir',f.dir,'--failure-kind','infra'];
+    const flags=['--name','oversized','--owner',owner,'--task-dir',f.dir,'--route-args',JSON.stringify(route),'--no-auto-handoff'];
+    const stopReceipt=path.join(f.dir,'stopped'), ready=path.join(f.dir,'ready'), lock=path.join(f.dir,'build.lock');
+    const launchDir=path.join(f.dir,'worker-launches','fixture');fs.mkdirSync(launchDir,{recursive:true});
+    fs.writeFileSync(path.join(launchDir,'guard-thread.json'),JSON.stringify({account:'fixture',thread:'guard-thread',turn:'guard-turn',
+      t:Date.now(),requestBufferExceededAt:Date.now(),defaults:{owner,'task-dir':f.dir}}));
+    const childCode=`import fs from 'node:fs';
+import {acquireQueueDispatch} from ${JSON.stringify(new URL('../lib/queue-dispatch.mjs',import.meta.url).href)};
+import {lifecycle} from ${JSON.stringify(new URL('../lib/worker-events.mjs',import.meta.url).href)};
+const [owner,taskDir,lock,ready]=process.argv.slice(1);
+const claim=acquireQueueDispatch({owner,taskDir,name:'oversized',project:'guards',category:'implement'});
+if(!claim)throw Error('fixture dispatch was not acquired');
+const tracker=lifecycle({owner,taskDir,name:'oversized',project:'guards',account:'fixture',thread:'guard-thread',turn:'guard-turn',followerCommand:'exec'});
+process.on('SIGTERM',()=>{fs.unlinkSync(lock);claim.release();tracker.end(0);process.exit(0);});
+fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=>{},1000);`;
+    const child=spawn(process.execPath,['--input-type=module','-e',childCode,owner,f.dir,lock,ready],{env:f.env,stdio:'ignore'});
+    try {
+      const until=Date.now()+4000;
+      while(!fs.existsSync(ready)&&Date.now()<until)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+      assert.ok(fs.existsSync(ready),'old synthetic wrapper claimed the task');
+      const blocked=run(f,'start',{},flags);
+      assert.notEqual(blocked.status,0);
+      assert.match(blocked.stderr,/task dispatch is already claimed/);
+      assert.ok(!blocked.calls.some(call=>call.method==='turn/start'),'concurrent --failure-kind infra relaunch must not dispatch');
+      const unverified=run(f,'turn',{hang:'thread/read',stopReceipt},flags);
+      assert.equal(unverified.status,9);
+      assert.match(unverified.stderr,/Do not relaunch until it is reconciled/);
+      assert.doesNotMatch(unverified.stderr,/start a fresh thread|route\.mjs/);
+      assert.ok(fs.existsSync(lock),'unconfirmed old turn must not signal the wrapper');
+      const settled=run(f,'turn',{stopReceipt},flags);
+      assert.equal(settled.status,9,settled.stderr);
+      assert.match(settled.stderr,/start a fresh thread[\s\S]*--failure-kind.*infra/);
+      const interrupt=settled.calls.findIndex(call=>call.method==='turn/interrupt');
+      assert.deepEqual(settled.calls[interrupt]?.params,{threadId:'guard-thread',turnId:'guard-turn'});
+      assert.ok(settled.calls.slice(interrupt+1).some(call=>call.method==='thread/read'),'exact terminal readback follows the interrupt');
+      assert.ok(!fs.existsSync(lock),'the verified wrapper returned its build hold');
+      const fresh=run(f,'start',{thread:'replacement'},flags);
+      assert.equal(fresh.status,0,fresh.stderr);
+      assert.equal(fresh.calls.filter(call=>call.method==='turn/start').length,1);
+    } finally { if(!child.killed)child.kill('SIGTERM'); }
   });
   check('BC-75 request buffer errors are thread-too-large, never account/model health failures', () => {
     const f = fixture('request-buffer-health', 'ttadk'), now = Date.now();
@@ -429,7 +476,7 @@ try {
   });
   check('BC-75 buffer failure preserves partial final output and unrelated RPC errors retain their fallback', () => {
     const f = fixture('request-buffer-partial', 'ttadk'), out = path.join(f.dir, 'final.md');
-    const r = run(f, 'turn', { failure: { code: -4399 }, failureItems: [{ type: 'agentMessage', text: 'Partial work completed.' }] }, ['--out', out]);
+    const r = run(f, 'turn', { failure: { code: -4399 }, failureItems: [{ type: 'agentMessage', text: 'Partial work completed.' }] }, ['--cwd', f.dir, '--out', out]);
     assert.equal(r.status, 9, r.stderr + r.stdout); assert.equal(fs.readFileSync(out, 'utf8'), 'Partial work completed.\n');
     for (const cmd of ['start', 'turn']) {
       const other = fixture(`ordinary-rpc-${cmd}`, 'ttadk');

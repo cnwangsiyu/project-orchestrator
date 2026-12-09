@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +10,10 @@ import { randomUUID } from 'node:crypto';
 import { reconcileQueueCutover, resolveQueueOverlap, writeQueueCutover, readQueueCutover, armQueueSourceInterrupt, queueLateInterruptRefusal } from '../lib/queue-cutover.mjs';
 import { queueDecisionFile } from '../lib/worker-queue.mjs';
 import { saveLaunch, savedLaunch, claimWorkerHandoff, releaseWorkerHandoff, markOwnerInterrupt, recordTurnInterruptRequest } from '../lib/worker-launch.mjs';
-import { acquireQueueDispatch, verifyQueueDispatch } from '../lib/queue-dispatch.mjs';
+import { acquireQueueDispatch, queueDispatchFile, queueDispatchTaskDir, verifyQueueDispatch } from '../lib/queue-dispatch.mjs';
+
+import { acquireLock } from '../lib/shared-file.mjs';
+import { processIdentity } from '../lib/process-identity.mjs';
 
 const source={account:'trae',thread:'source',turn:'original-turn'};
 const successor={account:'ttadk',thread:'replacement',turn:'replacement-turn'};
@@ -87,6 +91,30 @@ try {
   assert.equal(rival.status,0,'another controller/manual relaunch cannot acquire the active cutover claim');
   borrow.release();hold.release();
   assert.equal(spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8'}).status,17,'claim is returned after all followers finish');
+  const bare={owner:scope.owner,project:scope.project,cwd:guardTmp,name:'bare'};
+  const workerScope={...bare,taskDir:queueDispatchTaskDir(bare)};
+  assert.equal(queueDispatchFile(bare),queueDispatchFile(workerScope),'bare source and explicit reroute task directory share a key');
+  const withLog={...bare,log:path.join(guardTmp,'dedicated','worker.log')};
+  assert.equal(queueDispatchFile(withLog),queueDispatchFile(bare),'a shared log directory is not task identity');
+  assert.notEqual(queueDispatchFile(withLog),queueDispatchFile({...withLog,name:'another-worker'}));
+  const sourceHold=acquireQueueDispatch(bare);
+  const successorHold=acquireQueueDispatch(workerScope,{inherited:sourceHold.receipt});
+  assert.ok(successorHold&&verifyQueueDispatch(successorHold.receipt));
+  successorHold.release();sourceHold.release();
+  const reused={...processIdentity(process.pid),started:'a previously exited process'};
+  const lock=path.join(guardTmp,'reused-pid'), lockDir=lock+'.lock';
+  fs.mkdirSync(lockDir);fs.writeFileSync(path.join(lockDir,'pid'),JSON.stringify(reused));
+  const old=new Date(Date.now()-31000);fs.utimesSync(lockDir,old,old);
+  const unlock=acquireLock(lock,{timeoutMs:0,ownerPid:true});
+  assert.ok(unlock,'a PID with a different start time does not hold a stale lock');unlock();
+  const staleFile=queueDispatchFile(bare);
+  fs.mkdirSync(staleFile+'.dispatch.lock');
+  fs.writeFileSync(path.join(staleFile+'.dispatch.lock','pid'),String(process.pid));
+  const stale={id:randomUUID(),controller:reused,followers:[]};
+  fs.writeFileSync(staleFile,JSON.stringify(stale));
+  const adopted=acquireQueueDispatch(bare);
+  assert.ok(adopted&&adopted.receipt.id!==stale.id,'dead dispatch participants are reaped even with a fresh legacy PID lock');
+  adopted.release();
   console.log('PASS recovery requires cutover ownership, bounded no-work evidence and the shared dispatch claim');
 } finally {
   if(guardShared===undefined)delete process.env.RULES_SHARED;else process.env.RULES_SHARED=guardShared;

@@ -46,6 +46,16 @@ if "unpack_snapshot" not in globals():
     _snapshot_spec.loader.exec_module(_snapshot_module)
     unpack_snapshot = _snapshot_module.unpack_snapshot
 
+if "TreeUsage" not in globals():
+    _usage_spec = importlib.util.spec_from_file_location("mini2_usage", Path(__file__).with_name("mini2_usage.py"))
+    _usage_module = importlib.util.module_from_spec(_usage_spec)
+    _usage_spec.loader.exec_module(_usage_module)
+    TreeUsage = _usage_module.TreeUsage
+    TREE_SAMPLE_SECONDS = _usage_module.TREE_SAMPLE_SECONDS
+    parse_tree_ps = _usage_module.parse_tree_ps
+    process_argv = _usage_module.process_argv
+    job_flags = _usage_module.job_flags
+
 OFFLINE_PROFILE = """(version 1)
 (allow default)
 (deny network*)
@@ -193,9 +203,9 @@ def identity(pid, *, include_comm=False):
     if result == 0:
         try: os.kill(int(pid), 0)
         except ProcessLookupError: return None
+        except PermissionError: pass
         state = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="],
                                capture_output=True, text=True, timeout=3)
-        if state.returncode == 1 and not state.stdout: return None
         if state.returncode == 0 and state.stdout.strip().startswith("Z"): return None
         raise RuntimeError("process identity unreadable")
     if result == ctypes.sizeof(combined) and buf.status == 5: return None  # Confirmed zombie.
@@ -208,15 +218,14 @@ def identity(pid, *, include_comm=False):
     return row
 
 
-UNREADABLE_POLLS = 3
-unreadable_streak = {}
+IDENTITY_UNKNOWN = (OSError, RuntimeError, subprocess.SubprocessError)
 
 
 def stable_identity(pid, attempts=3):
     # A process caught mid-exec or mid-exit can be briefly unreadable; retry before treating it as evidence loss.
     for attempt in range(attempts):
         try: return identity(pid)
-        except RuntimeError:
+        except IDENTITY_UNKNOWN:
             if attempt == attempts - 1: raise
             time.sleep(0.02)
 
@@ -238,27 +247,52 @@ def recorded_process_present(row):
     return bool(current and current["start"] == row["start"])
 
 
-def processes(tolerant=False):
-    """Same-uid process table. Strict callers (baseline, settle, reconcile) fail on any pid that stays
-    unreadable after short retries. The supervision loop is tolerant: a pid stays unknown only while it is
-    unreadable, and the run fails when the same pid is unreadable for UNREADABLE_POLLS consecutive polls."""
+def processes(tolerant=False, *, unknown=None):
+    """Only resolved generations may be used for signaling. UNKNOWN is not absence."""
     listing = command(["/bin/ps", "-U", str(os.getuid()), "-o", "pid="])
     rows = {}
-    seen = set()
     for value in listing.split():
         pid = int(value)
-        try: row = stable_identity(pid)
-        except RuntimeError:
+        try: row = identity(pid) if tolerant else stable_identity(pid)
+        except IDENTITY_UNKNOWN:
             if not tolerant: raise
-            seen.add(pid)
-            unreadable_streak[pid] = unreadable_streak.get(pid, 0) + 1
-            if unreadable_streak[pid] >= UNREADABLE_POLLS: raise RuntimeError("process identity unreadable")
+            if unknown is not None: unknown.add(pid)
             continue
-        if row: rows[row["pid"]] = row
-    if tolerant:
-        for pid in list(unreadable_streak):
-            if pid not in seen: unreadable_streak.pop(pid)
+        if row: rows[pid] = row
     return rows
+
+
+def tree_ps():
+    return parse_tree_ps(command(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,pgid=,rss=,%cpu=,stat=,ucomm="]))
+
+
+def task_family(current, ownership, spawn, leader):
+    # The PGID/SID is created by this spawn, not inherited from the SSH session.
+    # Do not seed from a recycled group leader on the far side of PID reuse.
+    observed = current.get(spawn["pid"])
+    if observed and leader and not same_process(leader, observed):
+        return attributed(current, ownership)
+    for row in current.values():
+        if row["pgid"] == spawn["pgid"] and row["start"][0]*1_000_000 + row["start"][1] >= spawn["beforeUsec"]:
+            try: sid = os.getsid(row["pid"])
+            except OSError: continue
+            if sid == spawn["sid"]:
+                ownership[row["version"]] = True
+    return attributed(current, ownership)
+
+
+def sampled_flags(row, family):
+    recorded = family.get(row["pid"])
+    if not recorded:
+        return []
+    try:
+        before = identity(row["pid"])
+        if not before or not same_process(recorded, before): return []
+        flags = job_flags(process_argv(row["pid"]))
+        after = identity(row["pid"])
+        return flags if after and same_process(before, after) else []
+    except IDENTITY_UNKNOWN:
+        return []
 
 
 def attributed(current, ownership):
@@ -291,25 +325,33 @@ def describe_survivors(rows):
     return described
 
 
-def settle(ownership, timeout=5, survivor_timeout=60, stop_owned=None):
+def settle(ownership, timeout=5, survivor_timeout=60, stop_owned=None, *, scan=None):
     """Wait for exiting owned children. Extend only when a survivor is observed."""
     started=time.monotonic()
     recorded={}
     empty=0
     while True:
-        current=processes()
-        remaining=attributed(current,ownership)
+        if scan is None:
+            current=processes()
+            remaining=attributed(current,ownership)
+            unknown=set()
+        else:
+            current, remaining, unknown = scan()
         remaining.pop(os.getpid(),None)
         for pid,row in recorded.items():
-            live=current.get(pid) or stable_identity(pid)
+            try: live=current.get(pid) or stable_identity(pid)
+            except IDENTITY_UNKNOWN:
+                if scan is None: raise
+                unknown.add(pid)
+                continue
             if live is None: continue
             if not same_process(row,live): return {**remaining, pid:row}, True
             remaining[pid]=live
         recorded.update(remaining)
         if stop_owned is not None: stop_owned(remaining.values())
-        empty=empty+1 if not remaining else 0
+        empty=empty+1 if not remaining and not unknown else 0
         left=started+(survivor_timeout if recorded else timeout)-time.monotonic()
-        if empty >= 2 or left <= 0: return remaining, False
+        if empty >= 2 or left <= 0: return remaining, "unknown" if unknown else False
         time.sleep(min(0.2,left))
 
 
@@ -389,7 +431,7 @@ def prepare(data):
 def receive(data):
     run = location(data["runId"],create=False)
     intent = run_file(run,"intent.json")
-    with execution_guard(run,intent.get("dynamic",False)):
+    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
         if os.path.lexists(run/"clean.json") or os.path.lexists(run/"launched"):
             raise RuntimeError("upload refused after launch or cleanup")
         receive_owned(run,intent,data)
@@ -419,6 +461,15 @@ def receive_owned(run,intent,data):
 
 
 
+def parallel_env(jobs):
+    return {**dict.fromkeys(("MINI2_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "UV_THREADPOOL_SIZE",
+                            "npm_config_jobs", "NODE_TEST_WORKERS", "JEST_WORKERS", "VITEST_MAX_THREADS",
+                            "RAYON_NUM_THREADS", "GOMAXPROCS", "OMP_NUM_THREADS", "OMP_THREAD_LIMIT",
+                            "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                            "NUMEXPR_NUM_THREADS", "CARGO_BUILD_JOBS", "SWIFTPM_MAX_CONCURRENT_OPERATIONS"), jobs),
+            "MAKEFLAGS": "-j" + jobs, "NINJAFLAGS": "-j" + jobs}
+
+
 def isolation(run, cores, offline=False, *, build_settings=None):
     """All writable compiler caches and default outputs are per run UUID."""
     jobs = str(max(1,math.floor(cores)))
@@ -429,6 +480,7 @@ def isolation(run, cores, offline=False, *, build_settings=None):
 passthrough=0
 list=0
 scheme=0
+testing=0
 swift_flags='$(inherited)'
 for arg in "$@"; do
     case "$arg" in
@@ -437,6 +489,7 @@ for arg in "$@"; do
             exit 64
             ;;
         -scheme|-scheme=*) scheme=1 ;;
+        test|test-without-building) testing=1 ;;
         OTHER_SWIFT_FLAGS=*) swift_flags="${arg#OTHER_SWIFT_FLAGS=}" ;;
         -list) list=1 ;;
         -version|-showsdks|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-checkFirstLaunchStatus)
@@ -446,10 +499,33 @@ done
 if [[ "$passthrough" == 1 || ( "$list" == 1 && "$scheme" == 0 ) ]]; then
     exec /usr/bin/xcodebuild "$@"
 fi
-exec /usr/bin/xcodebuild "$@"'''
+if [[ "${MINI2_MAX_BOOTED_SIMULATORS:-0}" == 0 ]]; then testing=0; fi
+args=()
+jobs=$MINI2_JOBS
+trim_jobs() {
+    [[ "$1" =~ ^[0-9]{1,6}$ ]] && ((10#$1 > 0)) || exit 64
+    if ((10#$1 < jobs)); then jobs=$((10#$1)); fi
+}
+while (($#)); do
+    case "$1" in
+        -jobs) trim_jobs "$2"; shift ;;
+        -jobs=*) trim_jobs "${1#*=}" ;;
+        -parallelizeTargets) ;;
+        -parallel-testing-enabled|-parallel-testing-worker-count|-maximum-parallel-testing-workers|-maximum-concurrent-test-simulator-destinations)
+            if ((testing)); then [[ $# -ge 2 ]] || exit 64; shift; else args+=("$1"); fi ;;
+        -parallel-testing-enabled=*|-parallel-testing-worker-count=*|-maximum-parallel-testing-workers=*|-maximum-concurrent-test-simulator-destinations=*)
+            if ((!testing)); then args+=("$1"); fi ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+if ((testing)) && [[ "${MINI2_MAX_BOOTED_SIMULATORS:-0}" != 0 ]]; then
+    args+=(-parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations "$MINI2_MAX_BOOTED_SIMULATORS")
+fi
+exec /usr/bin/xcodebuild "${args[@]}"'''
     if build_settings:
         script += " " + shlex.join(f"{name}={value}" for name, value in build_settings.items())
-    script += ' -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$MINI2_JOBS" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
+    script += ' -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$jobs" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
     # Xcode's target scheduler and Swift's driver have separate job limits.
     # One Swift worker per scheduled target keeps their product within -jobs.
     script += ' "OTHER_SWIFT_FLAGS=$swift_flags -j1 -num-threads 1"'
@@ -459,9 +535,31 @@ exec /usr/bin/xcodebuild "$@"'''
                    " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=")
     wrapper.write_text(script + "\n")
     wrapper.chmod(0o700)
-    return dict(MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
+    # Stock Ninja ignores NINJAFLAGS. Put the limit on its actual CLI.
+    ninja = paths["bin"]/"ninja"
+    ninja.write_text('''#!/bin/bash
+self="${0%/*}"
+ninja_bin=$(PATH="${PATH#"$self:"}" command -v ninja) || exit 127
+args=()
+jobs=$MINI2_JOBS
+trim_jobs() {
+    [[ "$1" =~ ^[0-9]{1,6}$ ]] || exit 64
+    if ((10#$1 > 0 && 10#$1 < jobs)); then jobs=$((10#$1)); fi
+}
+while (($#)); do
+    case "$1" in
+        -j) trim_jobs "$2"; shift ;;
+        -j[0-9]*) trim_jobs "${1#-j}" ;;
+        --) args+=("$@"); break ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+exec "$ninja_bin" -j "$jobs" "${args[@]}"
+''')
+    ninja.chmod(0o700)
+    return dict(parallel_env(jobs), MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
                 CCACHE_DIR=str(paths["cache"]),CCACHE_BASEDIR=str(run/"work"),
-                CMAKE_BUILD_PARALLEL_LEVEL=jobs,MAKEFLAGS="-j"+jobs,MINI2_JOBS=jobs,
                 MINI2_DERIVED_DATA=str(paths["DerivedData"]),MINI2_MODULE_CACHE=str(paths["ModuleCache"]),
                 CLANG_MODULE_CACHE_PATH=str(paths["ModuleCache"]),SWIFT_MODULECACHE_PATH=str(paths["ModuleCache"]),
                 XDG_CACHE_HOME=str(paths["cache"]),MINI2_TASK_BIN=str(paths["bin"]))
@@ -479,7 +577,7 @@ def execution_guard(run,dynamic):
 
 def execute(data):
     run = location(data["runId"])
-    with execution_guard(run,data.get("dynamic",False)):
+    with execution_guard(run,data.get("dynamic",False) and not data.get("maxBootedSimulators")):
         execute_owned(data)
 
 
@@ -557,6 +655,122 @@ def nested_sandbox_failed(file):
     return False
 
 
+def active_simulators():
+    devices = json.loads(command(["/usr/bin/xcrun", "simctl", "list", "devices", "--json"], timeout=4))["devices"]
+    active = set()
+    for group in devices.values():
+        for device in group:
+            if device["state"] in ("Booted", "Booting", "Shutting Down"):
+                active.add(str(uuid.UUID(device["udid"])).upper())
+    return active
+
+
+def simulator_families(rows, own, known):
+    """Map a simulator UDID to its launchd_sim, then walk host PPIDs."""
+    candidates = {pid for pid, row in rows.items() if row["command"] == "launchd_sim"}
+    if not candidates:
+        return set(), set()
+    links = command(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,ppid="])
+    parents = {}
+    children = {}
+    for line in links.splitlines():
+        pid, ppid = map(int, line.split())
+        parents[pid] = ppid
+        children.setdefault(ppid, []).append(pid)
+    for pid in candidates - set(known.values()):
+        args = process_argv(pid)
+        for udid in own:
+            if any(udid in arg.upper().split("/") for arg in args[1:]):
+                known[udid] = pid
+    for udid in sorted(own):
+        if known.get(udid) in candidates:
+            continue
+        # Some runtimes omit the UDID from launchd_sim's argv. Resolve host
+        # PIDs via this exact device's launchctl domain (no labels or args kept).
+        try:
+            labels = command(["/usr/bin/xcrun", "simctl", "spawn", udid, "/bin/launchctl", "list"], timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        roots = set()
+        for line in labels.splitlines():
+            first = line.split(maxsplit=1)[0] if line.strip() else ""
+            if not first.isdecimal(): continue
+            pid = int(first)
+            visited = set()
+            while pid in parents and pid not in visited:
+                if pid in candidates:
+                    roots.add(pid); break
+                visited.add(pid)
+                pid = parents[pid]
+        if len(roots) == 1:
+            known[udid] = next(iter(roots))
+    matched = {udid for udid in own if known.get(udid) in candidates}
+    family = {known[udid] for udid in matched}
+    pending = list(family)
+    while pending:
+        for pid in children.get(pending.pop(), ()):
+            if pid not in family:
+                pending.append(pid); family.add(pid)
+    return family, matched
+
+
+class RunSimulators:
+    def __init__(self, run, limit):
+        self.run, self.limit = run, limit
+        self.baseline = active_simulators() if limit else set()
+        self.owned = set()
+        self.active = set()
+        self.unmapped = set()
+        self.roots = {}
+        if limit:
+            self.record()
+
+    def refresh(self):
+        self.active = active_simulators() - self.baseline if self.limit else set()
+        new = self.active - self.owned
+        self.owned.update(new)
+        self.roots = {udid: pid for udid, pid in self.roots.items() if udid in self.active}
+        if new:
+            self.record()
+        return self.active
+
+    def record(self):
+        atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned)))
+
+    def summary(self):
+        return dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
+                    unattributed=sorted(self.unmapped))
+
+
+def clean_simulators(run):
+    state = run_file(run, "simulators.json", optional=True)
+    if state is None:
+        return None
+    # Never issue a shutdown for a baseline or unobserved post-run boot.
+    baseline = set(state["baseline"])
+    owned = set(state["owned"]) - baseline
+    requested = sorted(active_simulators() & owned)
+    for udid in requested:
+        try: command(["/usr/bin/xcrun", "simctl", "shutdown", udid], timeout=8)
+        except subprocess.SubprocessError: pass  # The exact post-state decides.
+    deadline = time.monotonic() + 12
+    while (active := active_simulators() - baseline) & owned and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if active:
+        raise CleanupUnproved("new simulators still active or ownership unproved; retained")
+    return dict(limit=state["limit"], shutdownRequested=requested, remaining=[])
+
+
+def request_cancel(data):
+    run=location(data["runId"],create=False)
+    intent=run_file(run,"intent.json")
+    if intent.get("runId") != data["runId"] or intent.get("slot") != data["slot"]:
+        raise RuntimeError("remote run identity mismatch")
+    marker=os.open(run/"yield-requested",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    os.close(marker)
+    print(json.dumps(dict(runId=data["runId"],requested=True)))
+
+
 def execute_owned(data):
     run = location(data["runId"])
     intent = json.loads((run / "intent.json").read_text())
@@ -579,7 +793,8 @@ def execute_owned(data):
     else:
         workspace = checkout_source(run, data)
     captured_at_usec = time.time_ns()//1000
-    before = processes()
+    before = processes(tolerant=True)
+    if os.getpid() not in before: before[os.getpid()] = stable_identity(os.getpid())
     # Original parents of already-existing processes also predate this run.
     # This records launchd's generation without inspecting a root-owned process.
     ownership={version:False for row in before.values() for version in (row["version"],row["originalParentVersion"])}
@@ -599,7 +814,13 @@ def execute_owned(data):
     errors = []
     peak_tree_rss = 0
     build_settings = data.get("buildSettings")
-    task_env = isolation(run, data.get("cores", 4), offline=bool(snapshot), build_settings=build_settings)
+    cores = data.get("cores", 4)
+    task_env = isolation(run, cores, offline=bool(snapshot), build_settings=build_settings)
+    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0))
+    task_env["MINI2_MAX_BOOTED_SIMULATORS"] = str(simulators.limit)
+    usage = TreeUsage(data["runId"], cores)
+    simulator_over = False
+    unknown_owned = set()
     # The account's toolchain setup may define cache/parallelism defaults. Task
     # values win after setup, including in the inherited child environment.
     setup = shlex.quote(str(Path.home()/".mini2-env.sh"))
@@ -611,46 +832,83 @@ def execute_owned(data):
         shell = [*OFFLINE_SANDBOX, *shell]
     with (run/"build.log").open("xb") as log:
         (run/"launched").touch(exist_ok=False)
+        before_spawn = time.time_ns()//1000
         child = subprocess.Popen(["/bin/bash", "-c", launch, "mini2", *shell],
                                  cwd=workspace, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                  env={**os.environ, **task_env})
-        leader = identity(child.pid)
-        if not leader: raise RuntimeError("leader identity missing")
-        atomic(run/"process.json", dict(boot=boot, leader=leader, supervisor=identity(os.getpid())))
-        tracked[child.pid] = leader
-        ownership[leader["version"]]=True
-        child.stdin.write(b"ready\n"); child.stdin.close()
+        spawn = dict(pid=child.pid, pgid=child.pid, sid=child.pid, beforeUsec=before_spawn)
+        process = dict(boot=boot, spawn=spawn, leader=None, supervisor=before[os.getpid()])
+        atomic(run/"process.json", process)
+        leader = None
+
+        def scan():
+            nonlocal leader
+            unreadable = set()
+            current = processes(tolerant=True, unknown=unreadable)
+            observed = current.get(child.pid)
+            if not leader and child.returncode is None and observed and observed["pgid"] == child.pid:
+                leader = observed
+                tracked[child.pid] = leader
+                ownership[leader["version"]] = True
+                atomic(run/"process.json", {**process, "leader": leader})
+            family = task_family(current, ownership, spawn, leader)
+            family.pop(os.getpid(), None)
+            unresolved = unreadable & tracked.keys()
+            return current, family, unresolved, unreadable
+
+        # Record the spawn before the child is allowed to execute the payload.
+        # An unreadable generation is not a reason to kill a live child.
+        try: scan()
+        except IDENTITY_UNKNOWN: pass
+        try:
+            child.stdin.write(b"ready\n"); child.stdin.close()
+        except BrokenPipeError: pass
         samples = [sample]
-        last_sample = 0
+        last_sample = last_scan = -math.inf
+        family = {}
         while child.poll() is None:
-            try:
-                current = processes(tolerant=True)
-                for row in current.values():
-                    if row["pgid"] == leader["pgid"] and row["start"] >= leader["start"]:
-                        ownership[row["version"]]=True
-                attributed(current,ownership)
-                family = {pid for pid,row in current.items() if ownership.get(row["version"]) is True and pid != os.getpid()}
-                for pid in family:
-                    if pid in current: tracked[pid] = current[pid]
-                rss = command(["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,rss=,pcpu="])
-                owned = [line.split() for line in rss.splitlines() if len(line.split())==3 and int(line.split()[0]) in family]
-                current_rss=sum(int(fields[1])*1024 for fields in owned)
-                peak_tree_rss = max(peak_tree_rss,current_rss)
-                if time.monotonic()-last_sample >= 2:
-                    samples.append(metrics()); last_sample=time.monotonic()
-            except Exception as error:
-                errors.append(type(error).__name__+": "+str(error))
-                failure = "process-or-metric-evidence-unavailable"; cancelled = True
-            if cancelled or time.monotonic() >= deadline:
-                timed_out = not cancelled
-                for row in tracked.values():
+            now = time.monotonic()
+            if now - last_scan >= 1:
+                last_scan = now
+                try:
+                    _, family, unresolved, unreadable = scan()
+                    tracked.update(family)
+                    unknown_owned.update(unresolved)
+                except IDENTITY_UNKNOWN:
+                    family, unreadable = {}, set()
+            if now - last_sample >= TREE_SAMPLE_SECONDS:
+                last_sample = now
+                try:
+                    table = tree_ps()
+                    active = simulators.refresh()
+                    simulator_over = len(active) > simulators.limit
+                    sim_family, matched = simulator_families(table, active, simulators.roots) if active else (set(), set())
+                    simulators.unmapped.update(active - matched)
+                    reused = leader and child.pid in table and child.poll() is not None
+                    group = {pid for pid, row in table.items() if not reused and row["pgid"] == spawn["pgid"]}
+                    unknown_owned.update(group & unreadable)
+                    rows = [row for pid, row in table.items() if pid in group or pid in family or pid in sim_family]
+                    current_rss = sum(row["rss"] for row in rows)
+                    peak_tree_rss = max(peak_tree_rss, current_rss)
+                    usage.sample(rows, os.getloadavg()[0], lambda row: sampled_flags(row, family),
+                                 unknown=len(group & unreadable), simulators=active, simulator_pids=sim_family)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    usage.unavailable()
+                try: samples.append(metrics())
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    if not errors: errors.append("host metrics sample unavailable")
+            yielded = (run/"yield-requested").exists()
+            if simulator_over or yielded or cancelled or time.monotonic() >= deadline:
+                timed_out = not (cancelled or yielded or simulator_over)
+                cancelled = not timed_out
+                # Popen may safely stop its own unreaped child without relying on libproc.
+                child.terminate()
+                for row in list(tracked.values()):
+                    if row["pid"] == child.pid: continue
                     try: signal_owned(row, signal.SIGTERM)
-                    except Exception: failure = "process-identity-changed"
+                    except IDENTITY_UNKNOWN: pass  # Settle still requires proof before release.
                 try: child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    for row in tracked.values():
-                        try: signal_owned(row, signal.SIGKILL)
-                        except Exception: failure = "process-identity-changed"
+                except subprocess.TimeoutExpired: child.kill()
                 break
             time.sleep(0.2)
         try: code = child.wait(timeout=5)
@@ -667,12 +925,29 @@ def execute_owned(data):
         except (OSError, RuntimeError, subprocess.SubprocessError):
             failure = "process-identity-changed"
 
-    remaining, changed = settle(ownership, stop_owned=stop_owned)
-    if changed: failure = "process-identity-changed"
+    def settle_scan():
+        try:
+            current, family, unresolved, unreadable = scan()
+            group = {pid for pid, row in tree_ps().items() if row["pgid"] == spawn["pgid"]}
+            return current, family, unresolved | (unreadable & group)
+        except IDENTITY_UNKNOWN:
+            return {}, {}, {spawn["pid"]}  # Missing proof, never signal.
+
+    remaining, changed = settle(ownership, stop_owned=stop_owned, scan=settle_scan)
+    if changed == "unknown": failure = "process-identity-unknown"
+    elif changed: failure = "process-identity-changed"
     elif remaining and not failure: failure = "new-surviving-processes"
+    if simulators.limit:
+        try: simulator_over |= len(simulators.refresh()) > simulators.limit
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            errors.append("terminal simulator inventory unavailable")
+    if simulator_over and code == 0:
+        code = 1  # A short payload can finish between samples; keep its receipt nonzero.
     atomic(run/"tracked.json", list(tracked.values()))
     atomic(run/"ownership.json",ownership)
-    receipt = dict(runId=data["runId"], boot=boot, exit=124 if timed_out else 143 if cancelled else code,
+    receipt = dict(spawn=spawn, runId=data["runId"], boot=boot, treeUsage=usage.summary(),
+                   unknownOwnedObserved=sorted(unknown_owned)[:64], simulators=simulators.summary(),
+                   simulatorBudgetExceeded=simulator_over, yielded=bool(data.get("idleOnly") and (run/"yield-requested").exists()), exit=124 if timed_out else 143 if cancelled else code,
                    wallSec=time.monotonic()-start, cleanupReady=not failure, failure=failure,
                    cancelled=cancelled, timedOut=timed_out, samples=samples, evidenceErrors=errors,
                    remaining=describe_survivors(remaining.values()), stopped=stopped,
@@ -806,7 +1081,7 @@ def clean(data):
     intent = run_file(run, "intent.json")
     if intent.get("runId") != data["runId"] or ("slot" in data and intent.get("slot") != data["slot"]):
         raise RuntimeError("remote run identity mismatch")
-    with execution_guard(run,intent.get("dynamic",False)):
+    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
         if data.get("neverLaunchedOnly") and os.path.lexists(run/"launched"):
             raise RuntimeError("launched run requires terminal evidence")
         print(json.dumps(clean_owned(data)))
@@ -850,6 +1125,7 @@ def clean_owned(data, *, reconciled=False, attempts=None, waiver=None):
     # Scan every writable scratch tree, excluding the guard and evidence files.
     if waiver is None and data.get("artifactsVerified") is not True: raise RuntimeError("artifact retention not confirmed")
     prove_no_open_files(run, attempts, retry=attempts is not None and not reconciled, uploads=uploads)
+    simulator_cleanup = clean_simulators(run)
     for name in SCRATCH:
         file = run/name
         if file.is_symlink(): raise RuntimeError("owned scratch replaced")
@@ -857,6 +1133,7 @@ def clean_owned(data, *, reconciled=False, attempts=None, waiver=None):
     for name in uploads:
         (run/name).unlink(missing_ok=True)
     result=dict(runId=data["runId"], clean=True, at=time.time())
+    if simulator_cleanup is not None: result["simulatorCleanup"] = simulator_cleanup
     if waiver is not None: result["artifactWaiver"]=waiver
     if reconciled and data.get("automatic") is True: result["autoReconciled"]=True
     if attempts is not None: result["attempts"] = attempts
@@ -869,7 +1146,7 @@ def finish(data):
         raise RuntimeError("artifact retention not confirmed")
     run = location(data["runId"])
     intent = json.loads((run/"intent.json").read_text())
-    with execution_guard(run, intent.get("dynamic", False)):
+    with execution_guard(run, intent.get("dynamic", False) and not intent.get("maxBootedSimulators")):
         done = run/"clean.json"
         if done.exists():
             print(json.dumps(clean_receipt(done, data["runId"])))
@@ -957,7 +1234,7 @@ def reconcile(data):
     if data.get("automatic") is True and not done.exists():
         reconciliation_baseline(run)  # Never compare process identity across boots.
         require_automatic_absence(run,data)
-    with execution_guard(run,intent.get("dynamic",False)):
+    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
         if not data.get("inspect") and done.exists():
             print(json.dumps(clean_receipt(done,data["runId"]))); return
         print(json.dumps(reconcile_owned(data)))
@@ -1029,7 +1306,7 @@ def waive_cleanup(data):
     intent=run_file(run,"intent.json")
     if intent.get("runId") != run_id or intent.get("slot") != slot or waiver.get("runId") != run_id or waiver.get("slot") != slot:
         raise RuntimeError("remote run identity mismatch")
-    with execution_guard(run,intent.get("dynamic",False)):
+    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
         terminal=run_file(run,"receipt.json")
         boot=reconciliation_baseline(run)["boot"]
         if (not os.path.lexists(run/"launched") or terminal.get("runId") != run_id or terminal.get("boot") != boot
@@ -1042,7 +1319,7 @@ def waive_cleanup(data):
                 raise RuntimeError("existing cleanup receipt does not match waiver")
         else:
             process=run_file(run,"process.json")
-            if process.get("boot") != boot or any(recorded_process_present(process[label]) for label in ("leader","supervisor")):
+            if process.get("boot") != boot or any(not process.get(label) or recorded_process_present(process[label]) for label in ("leader","supervisor")):
                 raise RuntimeError("waiver process evidence does not prove exit")
             done=reconcile_owned({"runId":run_id},waiver=waiver)
         print(json.dumps(done))
@@ -1095,10 +1372,13 @@ def inspect(data):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+        print("Usage: mini2_remote.py OPERATION JSON; operations: metrics facts inspect prepare receive execute collect fetch clean finish reconcile waive_cleanup request_cancel")
+        sys.exit(0)
     operation, data = sys.argv[1], json.loads(sys.argv[2])
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup"):
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +10,7 @@ import { Writable } from 'node:stream';
 import { execute, parseArgs, remoteScripts } from '../devbox-run.mjs';
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(),'devbox-review-'));
-const root = path.join(temp,'devbox-run'), workspace = path.join(root,'wt','fixture');
+const root = path.join(temp,'devbox-run'), workspace = path.join(root,'wt','fixture','id-fixture','devbox-cn-1');
 fs.mkdirSync(workspace,{recursive:true});
 const control = path.join(root,'runs',randomUUID()); fs.mkdirSync(control,{recursive:true});
 const data = {root,workspace,control,slot:'devbox-cn-1',host:'192.0.2.1',commit:'a'.repeat(40),fetch:'manifest',patterns:['build/file.bin']};
@@ -65,10 +66,12 @@ try {
   const stale=path.join(root,'missing-alias'), desired=path.join(root,'inputs','asset','a'.repeat(64));
   const map=invoke('inputs-ready',{root,control,inputs:[{key:'asset+'+'a'.repeat(64),path:stale,hash:'a'.repeat(64),sizeGiB:1}],paths:{asset:stale},defaultPaths:{asset:desired}});
   assert.equal(map.status,0,map.stderr); assert.equal(JSON.parse(fs.readFileSync(path.join(control,'inputs.json'))).asset,desired);
-  const repository=path.join(root,'repos','fixture'); fs.mkdirSync(repository,{recursive:true});
+  const repository=path.join(root,'repos','fixture','id-fixture'); fs.mkdirSync(repository,{recursive:true});
   fs.mkdirSync(path.join(workspace,'.git'));
   const inspectData={...data,repository,reuseAllowed:true,cleanTimeoutSec:.05};
-  const slow=remoteScripts.inspect.replace('root=pathlib.Path',`import types
+  const slow=remoteScripts.inspect.replace('\nroot=pathlib.Path',`\nslot_gitdir=lambda *args: None
+slot_links=lambda *args: []
+import types
 subprocess.run=lambda *a,**k:types.SimpleNamespace(returncode=0)
 def check(args,**options):
     if 'status' in args:

@@ -18,6 +18,7 @@ import { readQuotaSnapshots } from './quota-history.mjs';
 import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { readWorkerItems, workerItemLine } from '../lib/worker-disposition.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 
 export { defaultBoardData, iso };
@@ -385,6 +386,7 @@ async function activityState(shared, rulesFile, signal, now) {
     if (!at || Date.parse(at) < cutoff || !row.project || !(row.task || row.name)) return;
     const task = string(row.task) || string(row.name);
     if (row.event === 'finished') events.push({ at, project: resolve(string(row.project)), text: `${task} 已完成`, tone: 'ok' });
+    else if (row.event === 'incomplete-report') events.push({ at, project: resolve(string(row.project)), text: `${task} 报告不完整（INCOMPLETE-REPORT）`, tone: 'warn' });
     else if (row.event === 'failed') events.push({ at, project: resolve(string(row.project)),
       text: row.status === 'interrupted' ? `${task} 已中断` : `${task} 失败`, tone: row.status === 'interrupted' ? 'warn' : 'bad' });
     else if (row.event === 're-routed') {
@@ -450,17 +452,26 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       });
       const ids = new Set([...idsForTabs, ...entries.filter(entry => entry.isDirectory() &&
         /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => aliases.resolve(entry.name))]);
+      const workerItems = await readWorkerItems({ shared, signal });
+      for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
+      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now, { showId: false })}; owner ${item.owner}` }));
       const rows = await Promise.all([...ids].map(async project => {
+        const items = workerItems.filter(item => aliases.same(item.project, project));
+        const results = items.length ? { workerItems: summarize(items) } : {};
         try {
           const file = path.join(aliases.directory(project, slug => path.join(root, slug)), 'board.json');
-          await fs.access(file);
+          if (!items.length) await fs.access(file);
           cardLog ??= readCardLog(data, now, signal);
-          return { project, ...continuationCounts(await readContinuation(project, { shared, now, file, signal, cardLog })) };
+          const snapshot = await readContinuation(project, { shared, now, file, signal, cardLog, workerItems: items });
+          return { project, ...continuationCounts(snapshot), ...results };
         } catch (error) {
-          return error.code === 'ENOENT' && !idsForTabs.includes(project) ? null : { project, unavailable: true };
+          return error.code === 'ENOENT' && !idsForTabs.includes(project) && !items.length ? null
+            : { project, unavailable: true, ...results };
         }
       }));
+      const unassigned = workerItems.filter(item => !item.project);
+      if (unassigned.length) rows.push({ project: null, workerItems: summarize(unassigned) });
       return rows.filter(Boolean);
     },
     sessionHealth: async (signal) => {

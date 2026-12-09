@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Task-scoped public receipts and frozen quota data; no live provider state.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

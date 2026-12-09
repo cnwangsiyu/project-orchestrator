@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Real hook/launch/wrapper/review entry points; synthetic metadata and stub providers/res only.
 import fs from 'node:fs';
 import { WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';
@@ -193,21 +194,21 @@ if(a[0]==='return'){if(h[id]!==by)process.exit(2);if(process.env.REPEAT_RETURN_S
   const resrows = () => fs.readFileSync(reslog, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
   for (const status of [0, 7]) {
     reset();
-    const result = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '/bin/sh', '-c', `exit ${status}`], { env: buildEnv, encoding: 'utf8', timeout: 15000 });
+    const result = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/sh', '-c', `exit ${status}`], { env: buildEnv, encoding: 'utf8', timeout: 15000 });
     assert.equal(result.status, status, result.stderr);
     assert.deepEqual(resrows().map((row) => `${row.cmd}:${row.id}`), ['wait:heavy-build', 'wait:heavy-lane-1', 'return:heavy-lane-1', 'return:heavy-build']);
     assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
     assert.ok(resrows().filter((row) => row.cmd === 'wait').every((row) => row.args.includes('--pid') && row.args.includes('--timeout')));
   }
   reset();
-  const missed = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '/bin/true'], { env: { ...buildEnv, FAIL_ID: 'heavy-lane-1,heavy-lane-2,heavy-lane-3' }, encoding: 'utf8', timeout: 15000 });
+  const missed = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/true'], { env: { ...buildEnv, FAIL_ID: 'heavy-lane-1,heavy-lane-2,heavy-lane-3' }, encoding: 'utf8', timeout: 15000 });
   assert.equal(missed.status, 2, missed.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
   const missedReturns = resrows().filter((row) => row.cmd === 'return').map((row) => row.id);
   assert.ok(missedReturns.length >= 1 && missedReturns.every((id) => id === 'heavy-build'));
   for (const [failIds, lane] of [['heavy-lane-1', 'heavy-lane-2'], ['heavy-lane-1,heavy-lane-2', 'heavy-lane-3']]) {
     reset();
-    const fallback = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '/bin/sh', '-c', 'exit 0'], {
+    const fallback = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/sh', '-c', 'exit 0'], {
       env: { ...buildEnv, FAIL_ID: failIds }, encoding: 'utf8', timeout: 15000 });
     assert.equal(fallback.status, 0, fallback.stderr);
     assert.deepEqual(resrows().filter((row) => row.cmd === 'return').map((row) => row.id), [lane, 'heavy-build']);
@@ -233,7 +234,7 @@ race() {
   kill -s "$RACE_SIGNAL" "$$"
 }
 trap 'race "$BASH_COMMAND"' DEBUG
-source "$BUILD_WRAPPER" "$@"
+source "$BUILD_WRAPPER" --needs private-inputs "$@"
 `);
   for (const resource of ['heavy-build', 'heavy-lane-1']) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     for (const stage of ['before_pid', 'after_wait', 'clear_child', 'before_return', 'before_held', 'after_held']) {
@@ -245,7 +246,7 @@ source "$BUILD_WRAPPER" "$@"
       assert.equal(returns.length, new Set(returns).size, 'no double return after held-flag assignment');
     }
     reset();
-    const interrupted = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '/bin/true'], { env: { ...buildEnv, INTERRUPT_RESOURCE: resource, RACE_SIGNAL: signal, REPEAT_RETURN_SIGNAL: '1' }, encoding: 'utf8', timeout: 15000 });
+    const interrupted = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/true'], { env: { ...buildEnv, INTERRUPT_RESOURCE: resource, RACE_SIGNAL: signal, REPEAT_RETURN_SIGNAL: '1' }, encoding: 'utf8', timeout: 15000 });
     assert.equal(interrupted.status, { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }[signal]);
     assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
   }
@@ -276,7 +277,7 @@ ${cleanupShield}`));
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     reset();
     const ready = path.join(tmp, `child-${signal}`);
-    const child = spawn('/bin/bash', [path.join(scripts, 'heavy-build.sh'), process.execPath, '-e',
+    const child = spawn('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', process.execPath, '-e',
       `require('fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));setInterval(()=>{},1000)`], { env: buildEnv, stdio: 'ignore' });
     const exited = trackWrapper(child);
     await waitForWrapper(() => fs.existsSync(ready), child, 'wrapper payload did not become ready');
@@ -288,7 +289,7 @@ ${cleanupShield}`));
     wrapperChildren.delete(child);
   }
   reset();
-  const waiting = spawn('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '/bin/true'], { env: { ...buildEnv, BLOCK_ID: 'heavy-lane-1' }, stdio: 'ignore' });
+  const waiting = spawn('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/true'], { env: { ...buildEnv, BLOCK_ID: 'heavy-lane-1' }, stdio: 'ignore' });
   const waitingExit = trackWrapper(waiting);
   await waitForWrapper(() => resrows().some((row) => row.id === 'heavy-lane-1'), waiting, 'wrapper lane wait did not become ready');
   waiting.kill('SIGTERM'); assert.equal((await waitingExit)[0], 143);

@@ -10,16 +10,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { rulesShared } from './lib/global-rules.mjs';
-import { heartbeatFile } from './lib/hook-heartbeat.mjs';
+import { lastSuccessfulHeartbeat, readHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { orchestratorRoster, orchestratorTitle, registeredWorker } from './lib/hook-context.mjs';
 import { validRulesSession } from './lib/rules-delivery.mjs';
 import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
 import { acquireLock, writeJson } from './lib/shared-file.mjs';
-import { readInboxAsync } from './lib/worker-events.mjs';
+import { appendWorkerAlert, readInboxAsync, workerContext } from './lib/worker-events.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 
 const MINUTE = 60_000;
-const OVERDUE = 15 * MINUTE, DEAD = 20 * MINUTE, ESCALATE = 30 * MINUTE, COOLDOWN = 120 * MINUTE;
+const OVERDUE = 15 * MINUTE, DEAD = 30 * MINUTE, ESCALATE = 30 * MINUTE, COOLDOWN = 120 * MINUTE;
 const time = value => typeof value === 'number' ? value : Date.parse(value);
 const iso = value => Number.isFinite(value) ? new Date(value).toISOString() : null;
 const terminal = state => ['done', 'blocked'].includes(state);
@@ -94,8 +94,8 @@ async function jobActivity(job, claudeDir, state, now) {
   for (const row of records(await read(path.join(job, 'timeline.jsonl')))) {
     const at = time(row?.at);
     if (!Number.isFinite(at) || at > now) continue;
-    lastActivity = at;
-    if (terminal(row.state)) lastEnd = at;
+    lastActivity = Math.max(lastActivity ?? 0, at);
+    if (terminal(row.state)) lastEnd = Math.max(lastEnd ?? 0, at);
   }
   if (lastEnd === undefined && terminal(state.state)) {
     const at = time(state.firstTerminalAt);
@@ -103,13 +103,13 @@ async function jobActivity(job, claudeDir, state, now) {
   }
   const transcript = await jobTranscript(claudeDir, state);
   if (transcript) {
-    if (lastActivity === undefined && transcript.mtime <= now) lastActivity = transcript.mtime;
+    if (transcript.mtime <= now) lastActivity = Math.max(lastActivity ?? 0, transcript.mtime);
     lastEnd = await transcriptEnd(transcript.file, state.sessionId, now, lastEnd);
   }
   return { lastActivity, lastEnd };
 }
 
-const priority = row => ['finished', 'failed', 'question'].includes(row.event)
+const priority = row => ['finished', 'failed', 'needs-user', 'incomplete-report', 'question'].includes(row.event)
   || row.event === 'message' && ['risk', 'scope'].includes(row.kind);
 const workerName = row => row.name || row.thread || row.runId || 'unknown worker';
 const logAction = (file, row) => fs.appendFile(file, JSON.stringify(row) + '\n', { mode: 0o600, flush: true });
@@ -145,18 +145,29 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const state = await json(stateFile);
       if (!sameJob(agent, state)) continue;
       const title = state.title || state.name || agent.title || agent.name;
+      // Native Claude jobs outlive their launch command. The agent registry supplies
+      // terminal evidence independently of the worker's or owner's hooks.
+      const worker = workerContext('claude', sessionId, true);
+      if (worker?.owner && worker.followerCommand === 'claude') {
+        if (agent.kind === 'background' && agent.status === 'idle' && ['done', 'blocked', 'failed'].includes(state.state)
+          && state.state === agent.state) {
+          const event = { done: 'finished', blocked: 'needs-user', failed: 'failed' }[state.state];
+          appendWorkerAlert({ ...worker, event, status: event === 'failed' ? 'failed' : 'completed', settled: true, mayRun: false },
+            `claude-terminal:${sessionId}`);
+        }
+        continue;
+      }
       if (!orchestratorTitle(title, roster) || await registeredWorker(sessionId, shared)) continue;
       const [{ lastActivity, lastEnd }, heartbeat, inbox] = await Promise.all([
-        jobActivity(job, claudeDir, state, now), json(heartbeatFile(sessionId, shared)), readInboxAsync(sessionId),
+        jobActivity(job, claudeDir, state, now), readHookHeartbeat(sessionId, shared), readInboxAsync(sessionId),
       ]);
-      const hb = time(heartbeat?.at);
-      const lastHeartbeat = heartbeat?.sessionId === sessionId && ['Input', 'SessionStart', 'Stop'].includes(heartbeat.event)
-        && Number.isFinite(hb) && hb <= now ? hb : undefined;
+      const hb = time(lastSuccessfulHeartbeat(heartbeat, sessionId));
+      const lastHeartbeat = Number.isFinite(hb) && hb <= now ? hb : undefined;
       const started = time(agent.startedAt ?? state.createdAt);
-      const heartbeatBaseline = lastHeartbeat ?? Math.max(started, monitoringSince);
-      const hooksDead = lastEnd - heartbeatBaseline >= DEAD;
+      const heartbeatBaseline = lastHeartbeat ?? Math.max(Number.isFinite(started) ? started : 0, monitoringSince);
+      const hooksDead = lastEnd - heartbeatBaseline > DEAD;
       const overdue = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
-      const overdueResults = overdue.filter(row => ['finished', 'failed'].includes(row.event));
+      const overdueResults = overdue.filter(row => row.event !== 'message' && row.event !== 'question');
       const oldestOverdueResultAt = overdueResults.reduce((oldest, row) => Math.min(oldest, row.t), Infinity);
       const workers = [...new Set(overdue.map(workerName))];
       const before = previous.get(sessionId), attempt = lastAttempts.get(sessionId);
@@ -172,7 +183,13 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       // Project metadata enriches the board without affecting recovery decisions.
       try { project = continuationProject({ session_id: sessionId, session_title: title, cwd: state.cwd ?? agent.cwd }, {}); }
       catch { /* The collector can still classify the session without a project match. */ }
-      const row = { id, sessionId, title: title.trim(), project, lastActivity: iso(lastActivity),
+      const hookAlertKey = hooksDead ? `hook-heartbeat-stale:${sessionId}:${heartbeatBaseline}` : null;
+      if (hookAlertKey && before?.hookAlertKey !== hookAlertKey) {
+        appendWorkerAlert({ owner: sessionId, project, account: 'monitor', runId: hookAlertKey, name: title.trim(),
+          event: 'message', kind: 'hook-health', severity: 'risk', wake: true,
+          text: `No successful Stop/SessionStart inbox hook for >30 min of recorded turn activity (baseline ${iso(heartbeatBaseline)}). Check hook status and workspace trust; use codex-worker mine --owner ${sessionId} to recover undisposed results.` }, hookAlertKey);
+      }
+      const row = { id, sessionId, title: title.trim(), project, lastActivity: iso(lastActivity), hookAlertKey,
         lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
         overdue: overdue.length, overdueResults: overdueResults.length, oldestOverdueResultAt: iso(oldestOverdueResultAt),
         overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,

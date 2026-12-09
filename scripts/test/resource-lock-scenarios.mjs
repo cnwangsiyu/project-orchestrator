@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Synthetic lock/host/cache fixtures only. No live res status, lease mutation, credentials or hub restart.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

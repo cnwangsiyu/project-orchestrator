@@ -65,7 +65,13 @@ without replacing other hooks/settings. Its exact fragment uses an absolute Node
 
 ## Launch And Build Evidence
 
-Worker completion has a separate [durable owner inbox, tracked watcher and Stop enforcement](worker-inbox.md).
+Worker completion records undisposed items before delivery. The [owner inbox and tracked watcher](worker-inbox.md)
+can deliver notices; the Stop/idle hooks give bounded reminders for recognized orchestrators (undisposed results,
+missing task fields or cards, and ready work). A reminder does not dispatch, land or dispose of work.
+If workspace trust, session recognition or the hook fails, it may not remind. `session-health.mjs` compares
+completed-turn activity with the last successful Stop/SessionStart inbox hook; a gap over 30 minutes produces
+one owner inbox alert per outage and a line on the board. A hook input stamp without successful completion
+is not proof of delivery.
 The updated SessionStart template includes both digest and inbox hooks; merge it along with
 `templates/stop-hook.json` after owner review. The older digest-only fragment above is insufficient for the inbox.
 No hook was installed by the inbox task.
@@ -77,20 +83,29 @@ Pass `--user-ok <actual-card-or-ledger-reference>` after storing the matching sc
 `review-data.globalRules` reports unrouted launches, personal-quota launches without recorded OK, TRAE GPT on
 security routes, shared seen-version acknowledgements (legacy ledger fallback) vs the digest version, and pointers to orch-usage flags.
 
-Full-package build briefs use the wrapper or explicit equivalent res protocol:
+Full-package build briefs use `heavy-build.sh` or the equivalent atomic res
+protocol. Supply a [portable recipe](resources.md#full-package-build-placement)
+for Linux or unsigned macOS compute. For example:
 
 ```bash
 HEAVY_BUILD_BY="<unique-session-holder>" HEAVY_BUILD_PROJECT="<slug>" HEAVY_BUILD_TASK="<task-id>" \
-HEAVY_BUILD_TIMEOUT=60 HEAVY_BUILD_LOG="/absolute/task/build/full-build.log" \
-bash "$HOME/.agents/skills/project-orchestrator/scripts/heavy-build.sh" <command> <args...>
+HEAVY_BUILD_NEED=cmake-native HEAVY_BUILD_DEVBOX_REPO="$PWD" \
+HEAVY_BUILD_DEVBOX_COMMAND='make package' HEAVY_BUILD_DEVBOX_OUT="/absolute/task/devbox-build" \
+bash "$HOME/.agents/skills/project-orchestrator/scripts/heavy-build.sh" -- make package
 ```
 
-The wrapper holds heavy-build then the chosen lane, using gated finite res waits, long-lived PID and EXIT/signal
-cleanup of owned process groups; never nest it or enter already holding heavy locks. Set lane 2 when appropriate.
+`res claim-any` chooses devbox, then mini2, then main among compatible open
+recipes. A structured `--needs signing|device|private-inputs|simulator-gui`
+explicitly pins main and logs the reason. Only main's execution obtains an
+atomic build/lane pair, whose IDs are opaque. The watched wrapper binds the
+workload to its acquired build ID and returns the pair by holder/PID on exit,
+after owned process-group cleanup. It holds neither half while waiting; never
+nest wrappers or pin a numbered lane by convention. Remote compute uses its
+own host claim; remote pipelines and CI do not take local locks.
 When `HEAVY_BUILD_LOG` is set, it must name a fresh absolute `.log`, `.txt` or `.out`; masking runs atomically
 after capture closes, reports counts only and preserves the build exit. Equivalent wrappers must apply
 `node scripts/mask-logs.mjs --force` only after their own log writers close.
-Other heavy tasks use lane-only res take/return. The [resource sampler](resources.md) independently detects builds
+Other local heavy tasks use `res wait-lane` and return the acquired handle. The [resource sampler](resources.md) independently detects builds
 without holders; denied probes remain UNKNOWN and telemetry never reclaims locks/restarts hubs. The wrapper doesn't enforce signing safety by sandboxing;
 the injected adjacent login-material/test-signing rules and the brief remain mandatory. A signing task uses
 `--signing` (full access), a registry-listed manifest/hash and designated identity, secret-safe stdin/file descriptors,

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { checkedMaskPath } from './masking-scope.mjs';
 import { maskLogText } from './nightly-audit.mjs';
 import { resLaunchOutputDir } from './launch-paths.mjs';
@@ -97,7 +98,20 @@ const commitShas = (from, final) => {
   return [...shas];
 };
 
-export function successorPreamble({ name, taskDir, brief, out, from, reason, laneSummary, sameProvider, launchedAt }) {
+const queueWorkspaceSummary = (cwd, turn) => {
+  const git = args => {
+    const result = spawnSync('git', ['--no-optional-locks','-C',cwd,...args],
+      {encoding:'utf8',timeout:3000,maxBuffer:65536,stdio:['ignore','pipe','ignore']});
+    return result.status===0 ? clip(mask(result.stdout.trim()),2048) || '(clean)' : '(unavailable)';
+  };
+  const notes = (turn?.items??[]).filter(item=>item.type==='agentMessage' && typeof item.text==='string')
+    .slice(-5).map(item=>sensitiveInline(item.text) ? '[inline text withheld by the content detector]' : clip(mask(item.text),1024));
+  return [quoteBlock('git status --short',git(['status','--short'])),
+    quoteBlock('git diff --stat HEAD',git(['diff','--stat','HEAD'])),
+    notes.length ? quoteBlock('Recent assistant messages',notes.join('\n\n')) : null].filter(Boolean).join('\n\n');
+};
+
+export function successorPreamble({ name, taskDir, brief, out, from, reason, laneSummary, sameProvider, launchedAt, queueHandoff }) {
   const dir = path.resolve(taskDir);
   const taskFile = path.join(dir, 'task.md');
   const task = readPrefix(taskFile);
@@ -116,6 +130,7 @@ export function successorPreamble({ name, taskDir, brief, out, from, reason, lan
     `Task: ${display(name ?? path.basename(dir))}\nTask directory: ${display(dir)}`,
     `Prior thread: ${oneLine(from.threadId ?? '(not created)', 200)}\nReplacement reason: ${oneLine(reason, 128)}`,
     brief ? `Original brief: ${display(brief)}` : null,
+    queueHandoff ? queueWorkspaceSummary(queueHandoff.cwd,queueHandoff.turn) : null,
     inventory ? `## Task artifacts (names and sizes only)\n${inventory}` : null,
     sameProvider && task?.size <= TASK_BYTES && !task.truncated && !task.sensitive
       ? quoteBlock(`Original task.md: ${taskPath}`, clip(task.text, TASK_BYTES))

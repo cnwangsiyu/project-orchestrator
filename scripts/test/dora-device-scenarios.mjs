@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DoraError } from '../res/dora-common.mjs';
+import { DoraError, quotaError } from '../res/dora-common.mjs';
 import { doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 
@@ -37,14 +38,15 @@ async function scenario(options = {}) {
   const userList = () => `${users.length + (options.badInventory ? 1 : 0)} users:\n\n` + users.map(({ id, name, type, flags }, index) =>
     `${index}: id=${id}, name=${name}${options.legacyInventory ? '' : `, type=${type}`}, flags=${flags}${id === 0 ? ' (running) (current)' : ' (parentId=0)'}`).join('\n')
     + (options.badInventory ? '\nUnparsed Private Account' : '');
-  let generation = options.busy ? 'other-generation' : '', occupied = false, connected = false;
+  let generation = options.resume ? 'our-generation' : options.busy ? 'other-generation' : '', occupied = !!options.resume, connected = false;
   let installed = !!options.present, profileInstalled = !!options.profileBefore, launchAttempted = false, clock = now;
   let screenOn = !options.screenOff;
   let expiry = now / 1000 + (options.nearExpiry ? 20 : options.projectLease ? 480 : 180);
   const expires = () => expiry;
   const second = 'org.example.second';
   let secondInstalled = false;
-  const duration = options.projectLease ? 480 : 180;
+  const duration = options.duration ?? (options.projectLease ? 480 : 180);
+  if (options.duration) expiry = now / 1000 + options.duration;
   const add = value => { calls.push(value); };
   const listing = devices => ({ devices, total: devices.length, page: 1, page_size: 24 });
   const call = async (verb, ...args) => {
@@ -63,6 +65,8 @@ async function scenario(options = {}) {
             ...(generation && { occupier: 'test account' }), to_release_at: expires() } } };
       case 'occupy':
         add('occupy');
+        if (options.quota) throw quotaError(10, 10);
+        if (options.neverOccupied) throw Error('occupy did not reach provider');
         assert.deepEqual(args, ['--serial', serial, '--time-sec', String(duration)]);
         generation = 'our-generation'; occupied = true;
         if (options.ambiguous) throw Error('no response');
@@ -242,6 +246,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
   });
   try {
     const session = options.projectLease || options.recovery ? {
+      resume: options.resume ? 'our-generation' : undefined,
       checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
       recordInstall: ({ bundle: app, sha256 }) => {
         if (options.checkJournal) {
@@ -250,7 +255,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
         }
       },
       serve: async ops => {
-        if (options.recovery) { await ops.assertAbsent(bundle); return; }
+        if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
         await ops.install({ bundle, sha256: fingerprint, artifact: '/task/fixture.apk' });
         await ops.verify(bundle);
         await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
@@ -258,6 +263,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
           await ops.device(['shell', `'am' 'start' '-W' '--user' '0' '-n' '${bundle}/${activity}'`], 6000, { operation: true });
           assert.fail('operation returned after losing generation');
         }
+        if (options.duration) { assert.equal(ops.deadline() - clock, options.duration * 1000); return; }
         const prior = ops.deadline();
         await ops.renew(60);
         add('renewVerified');
@@ -306,12 +312,29 @@ for (const failure of ['leaseStolen', 'lostOnRenew']) {
 const journaled = await scenario({ projectLease: true, checkJournal: true });
 assert.equal(journaled.result.status, 'PASS');
 assert.deepEqual(journaled.calls.filter(step => /^(journal|install)/.test(step)), ['journal', 'install', 'journalSecond', 'installSecond']);
-for (const options of [{}, { present: true }, { user: 'managed', profileBefore: true }]) {
+for (const options of [{}, { present: true }, { present: true, resume: true },
+  { present: true, installReadbackMismatch: true }, { user: 'managed', profileBefore: true }]) {
   const recovery = await scenario({ ...options, recovery: true });
-  assert.equal(recovery.result.status, options.present || options.profileBefore ? 'FAILED' : 'PASS');
+  assert.equal(recovery.result.status, options.installReadbackMismatch || options.profileBefore ? 'FAILED' : 'PASS');
   assert.equal(recovery.result.cleanup.release, 'generation absent');
-  assert(!recovery.calls.some(step => /^(?:uninstall|install|wake|launch|journal)/.test(step)));
+  assert.equal(recovery.calls.includes('uninstall'), !!options.present && !options.installReadbackMismatch);
+  assert(!recovery.calls.some(step => /^(?:install|wake|launch|journal)/.test(step)));
+  if (options.resume) assert(!recovery.calls.includes('occupy'));
 }
+const neverOccupied = await scenario({ neverOccupied: true });
+assert.equal(neverOccupied.result.status, 'FAILED');
+assert.equal(neverOccupied.result.cleanup.release, 'never occupied');
+assert(!neverOccupied.calls.includes('release'));
+const uncertainOccupy = await scenario({ ambiguous: true, nearExpiry: true });
+assert.equal(uncertainOccupy.result.status, 'UNVERIFIED');
+assert(!uncertainOccupy.calls.includes('release'));
+const quota = await scenario({ projectLease: true, quota: true });
+assert.equal(quota.result.status, 'QUOTA');
+assert.equal(quota.result.current, 10); assert.equal(quota.result.limit, 10);
+assert(!quota.calls.some(step => ['release', 'connect', 'install'].includes(step)));
+const longest = await scenario({ projectLease: true, duration: 14400 });
+assert.equal(longest.result.status, 'PASS');
+
 
 const ok = await scenario();
 assert.equal(ok.result.status, 'PASS');
@@ -426,7 +449,7 @@ assert.equal(prompted.result.cleanup.release, 'generation absent');
 
 for (const [option, unwanted, expectedStatus, fixtureState] of [
   ['busy', ['occupy', 'release'], 'FAILED', 'unchanged'],
-  ['ambiguous', ['endpoint', 'release'], 'UNVERIFIED', 'unchanged'],
+  ['ambiguous', ['endpoint'], 'FAILED', 'unchanged'],
   ['brokenReadback', ['endpoint', 'release'], 'UNVERIFIED', 'unchanged'],
   ['nearExpiry', ['endpoint'], 'FAILED', 'unchanged'],
   ['invalidEndpoint', ['connect'], 'FAILED', 'unchanged'],
@@ -582,7 +605,7 @@ esac
       const input = [...args];
       input[input.indexOf('--model') + 1] = deviceModel;
       return doraCli([...input, ...extra], { profile: { ...profile, host: os.hostname() }, root, lock: async (kind, check) => {
-        assert.equal(kind, profile.kind);
+        assert.equal(kind, 'dora-android-' + createHash('sha256').update(serial).digest('hex').slice(0, 24));
         lockCalls++;
         const realNow = Date.now;
         try {
