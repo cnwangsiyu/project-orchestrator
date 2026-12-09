@@ -81,7 +81,9 @@ try {
   fs.writeFileSync(eventFixture, ignoredEvents.map(row => JSON.stringify(row)).join('\n') + '\n');
   const readCommands = [['board.mjs', ['show']], ['board.mjs', ['refresh']], ['status.mjs', []]];
   for (const project of ['video-agent', 'orchestrator']) for (const [script, args] of readCommands) {
-    const page = JSON.parse(cli(script, [...args, '--project', project, '--json']));
+    const output = cli(script, [...args, '--project', project, '--json']);
+    if (args[0] === 'refresh') assert.equal(output, '');
+    const page = args[0] === 'refresh' ? readBoard(project) : JSON.parse(output);
     assert.deepEqual((page.board ?? page).tasks, [], `${script} ignores hook-health alerts`);
   }
   const invalidEvents = [event('video-agent', 'Invalid worker name', 'invalid-thread', 'running', now),
@@ -99,7 +101,8 @@ try {
     const result = spawnSync(process.execPath, [path.join(scripts, script), ...args, '--project', 'video-agent', '--json'],
       { env, encoding: 'utf8', timeout: 20000 });
     assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stderr);
-    const page = JSON.parse(result.stdout);
+    if (args[0] === 'refresh') assert.equal(result.stdout, '');
+    const page = args[0] === 'refresh' ? readBoard('video-agent') : JSON.parse(result.stdout);
     assert.deepEqual((page.board ?? page).tasks.map(row => row.id), ['valid-worker']);
     assert.deepEqual(result.stderr.trim().split('\n'), warnings, 'each invalid inferred id emits one warning');
   }
