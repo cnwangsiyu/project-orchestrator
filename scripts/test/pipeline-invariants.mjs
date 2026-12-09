@@ -34,7 +34,7 @@ function fixture(spec = [['company-a', 'ttadk', [SOL]], ['company-b', 'trae', [S
     approvals: [], health: [], resources: { held: false, ownedReturned: true }, dependencies: [], etaHistory: [] };
 }
 const task = (category = 'analysis', extra = {}) => createTaskSpec({ taskId: 'task-1', requestId: 'request-1', project: 'fixture', owner: 'fixture-owner',
-  category, ...(['browser', 'computer-use'].includes(category) ? { sandboxCeiling: 'danger-full-access' } : {}), ...(['implement', 'implement-hard', 'debug', 'science'].includes(category) ? { impact: 'service' } : {}), ...extra });
+  category, ...(['browser', 'ui-browser', 'computer-use'].includes(category) ? { sandboxCeiling: 'danger-full-access' } : {}), ...(['implement', 'implement-hard', 'debug', 'science'].includes(category) ? { impact: 'service' } : {}), ...extra });
 const run = (t, raw) => routePure(t, createSnapshot(raw));
 const candidate = (s, accountId = s.accounts[0].id, modelId = s.accounts[0].catalog.value[0], effort = 'high') => enumerateCandidates(task(), s).candidates.find((c) => c.accountId === accountId && c.modelId === modelId && c.effort === effort);
 const hasCode = (p, code) => (p.reasons ?? []).some((r) => r.code === code) || p.rejected.some((r) => r.reason?.code === code);

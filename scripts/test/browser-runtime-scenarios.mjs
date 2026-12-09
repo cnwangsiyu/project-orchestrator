@@ -120,11 +120,19 @@ try {
   const traeView = route(healthyTrae).view;
   assert.equal(traeView.pick.account, 'trae');
   assert.equal(traeView.pick.sandbox, 'danger-full-access');
-  for (const model of traeModels) {
-    assert.ok(!traeView.plan.rejected.some(row => row.candidate?.accountId === 'trae' && row.candidate.modelId === model
-      && /^(CAPABILITY_BROWSER|BROWSER_RUNTIME_UNAVAILABLE)$/.test(row.reason.code)));
-  }
+  const runtimeCodes = (view, model) => {
+    const candidates = view.plan.trace.candidates.map(row => row.candidate)
+      .filter(candidate => candidate.accountId === 'trae' && candidate.modelId === model);
+    assert.ok(candidates.length, `${model} must be considered`);
+    const ids = new Set(candidates.map(candidate => candidate.id));
+    return new Set(view.plan.rejected.filter(row => ids.has(row.candidateId)).map(row => row.reason.code));
+  };
   const missingTrae = route(withTrae(false)).view;
+  for (const model of traeModels) {
+    assert.ok(!runtimeCodes(traeView, model).has('CAPABILITY_BROWSER'));
+    assert.ok(!runtimeCodes(traeView, model).has('BROWSER_RUNTIME_UNAVAILABLE'));
+    assert.ok(runtimeCodes(missingTrae, model).has('BROWSER_RUNTIME_UNAVAILABLE'));
+  }
   assert.equal(missingTrae.pick.account, 'ttadk');
   assert.match(missingTrae.why.join(' '), /TRAE signed-in browser unavailable:.*Playwright Extension pairing file is missing/);
   console.log('PASS fresh browser runtime: present/missing app and executable, host down, desktop, TTL, replay, fallback order and why');
