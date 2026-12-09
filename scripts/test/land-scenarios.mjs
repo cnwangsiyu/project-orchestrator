@@ -167,6 +167,7 @@ try {
     if(accepted==='mini2-scenarios.mjs') {
       assert.equal(result.error,undefined,result.lines);
       assert.match(result.lines,/NOT_RUN ACCEPTED/); assert.equal(native.remoteHead(),native.sha);
+      assert.doesNotMatch(result.lines,/GATE OK/,'accepted skips retain the explicit partial verdict');
     } else {
       assert.match(result.lines,/owner acceptance required: --accept-not-run mini2-scenarios.mjs/);
       assert.equal(native.remoteHead(),native.previous); assert.equal(log(native.dir,'board-log'),'');

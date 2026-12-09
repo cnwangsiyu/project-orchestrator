@@ -197,12 +197,13 @@ function runGate(root, live, run, base, tip, opts, round) {
     result('GATE', 'PASS with NOT RUN:', notRun.join(', '));
     const accepted = new Set(opts['accept-not-run']?.split(',') ?? []);
     if (notRun.some(name => !accepted.has(name))) throw Error(`owner acceptance required: --accept-not-run ${notRun.join(',')}; receipt: ${report}`);
+    fs.writeFileSync(path.join(run, `accepted-not-run-${round}.json`), JSON.stringify({ revision: tip, suites: notRun }) + '\n', { mode: 0o600, flag: 'wx' });
     result('NOT_RUN', 'ACCEPTED', notRun.join(', '));
   }
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
-  result('SUITES', 'OK', `${rows.length} remote receipts`);
-  result('GATE', 'OK', tip);
+  result('SUITES', 'OK', `${rows.length - notRun.length} passing remote receipts${notRun.length ? `; ${notRun.length} accepted NOT RUN` : ''}`);
+  result('GATE', notRun.length ? 'PASS with NOT RUN:' : 'OK', notRun.length ? `${notRun.join(', ')}; ${tip}` : tip);
 }
 
 function requireClean(live, expected) {
