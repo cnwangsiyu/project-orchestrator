@@ -1,10 +1,13 @@
 import { sameProject, readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 import { readCardApproval } from '../board/card-approval.mjs';
 import { need } from './dora-common.mjs';
+
+export const doraDeviceLock = (platform, serial) => `dora-${platform}-` + createHash('sha256').update(serial).digest('hex').slice(0, 24);
 
 export const leaseIdentity = ['by', 'project', 'task'];
 export const matchesLeaseIdentity = (left, right, root) => leaseIdentity.every(name => name === 'project'
@@ -33,7 +36,10 @@ export function taskDirectory(root, { project, task }, { shared = false,
   supplied = process.env.CODEX_WORKER_TASK_DIR } = {}) {
   need(project !== '_shared' && [project, task].every(value => idPattern.test(value ?? '') && !['.', '..'].includes(value)),
     'invalid Dora project or task');
-  const dir = supplied || path.join(root, 'tasks', task);
+  const view = readProjectAliases(root);
+  const primary = path.join(view.directory(project, slug => path.join(path.dirname(root), slug)), 'tasks', task);
+  const alternate = path.join(view.directory(project, slug => path.join(os.homedir(), 'code/.claude-data/orchestrator', slug)), 'tasks', task);
+  const dir = supplied || (shared || project === 'orchestrator' ? path.join(root, 'tasks', task) : fs.existsSync(primary) ? primary : alternate);
   const canonicalRoot = fs.realpathSync(root);
   const alternateRoot = path.join(os.homedir(), 'code/.claude-data/orchestrator');
   const aliases = readProjectAliases(root), input = path.resolve(dir);

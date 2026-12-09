@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { iosQuarantines } from '../res/dora-ios-quarantine.mjs';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
@@ -256,7 +257,7 @@ with zipfile.ZipFile(filename, 'w') as z:
     throw Error('unexpected provider verb');
   };
   const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
-    assert.equal(kind, 'dora-ios'); check(); return callback();
+    assert.match(kind, /^dora-ios-[a-f0-9]{24}$/); check(); return callback();
   }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, now: () => clock, startBdc: () => ({ ...f.bdc,
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
@@ -292,16 +293,17 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.deepEqual(durations, [600, profile.maxLeaseSec - 60]);
   const installArgs = ['--bundle', bundle, '--sha256', sha256, '--approved-card', id, '--artifact', ipa];
   assert.equal((await send('install', installArgs)).status, 'PASS');
-  assert(fs.existsSync(marker));
+  assert.equal(iosQuarantines(root).length, 1);
   const release = await send('release');
   assert.equal(release.cleanup.release, 'generation absent');
   assert.equal((await run).status, 'PASS');
-  assert(!fs.existsSync(marker));
+  assert.equal(iosQuarantines(root).length, 0);
   assert.equal(JSON.parse(fs.readFileSync(receiptFile)).installs[0].cleanup, 'uninstalled; absence verified');
   await assert.rejects(send('release'), /no live private/);
 
   if (originalTemp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = originalTemp;
-  const otherReady = path.join(dir, 'other-ready.json'), otherReceipt = path.join(dir, 'other-release.json');
+  const nested = path.join(dir, 'attempt-2'); fs.mkdirSync(nested);
+  const otherReady = path.join(dir, 'other-ready.json'), otherReceipt = path.join(nested, 'other-release.json');
   const next = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', otherReady, '--receipt', otherReceipt, ...args], config);
   for (let i = 0; i < 100 && !fs.existsSync(otherReady); i++) await pause(25);
   const otherSession = JSON.parse(fs.readFileSync(otherReady)).session;
@@ -314,7 +316,31 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(lost.cleanup.apps, 'UNVERIFIED');
   assert.equal(lost.cleanup.release, 'generation absent');
   assert.equal(hits.filter(verb => verb === 'release').length, 1);
-  assert.equal(JSON.parse(fs.readFileSync(marker)).receipt, otherReceipt);
+  assert.equal(JSON.parse(fs.readFileSync(iosQuarantines(root)[0])).receipt, otherReceipt);
+  // Workers can retry from the durable install journal without a card. Another
+  // occupation must finish first; failed recovery must retain the same marker.
+  const retry = ['--prior', otherReceipt, '--task-dir', dir, ...args];
+  await assert.rejects(doraLeaseCli('dora-cleanup', retry, config), /another occupation/);
+  occupied = false;
+  const failed = await doraLeaseCli('dora-cleanup', [...retry, '--receipt', path.join(dir, 'failed-cleanup.json')], {
+    ...config, runLease: async () => ({ status: 'FAILED', cleanup: { release: 'generation absent' } }),
+  });
+  assert.equal(failed.status, 'FAILED'); assert.equal(iosQuarantines(root).length, 1);
+  const recovered = await doraLeaseCli('dora-cleanup', [...retry, '--receipt', path.join(dir, 'cleanup.json')], config);
+  assert.equal(recovered.status, 'PASS');
+  assert.equal(recovered.cleanup.apps, 'verified');
+  assert.equal(recovered.cleanup.release, 'generation absent');
+  assert.equal(iosQuarantines(root).length, 0);
+  assert(!await f.bdc.contains(bundle));
+
+  let durationSeen;
+  const long = await doraLeaseCli('dora-lease', [...args, '--minutes', '240'], {
+    ...config, profile: { ...profile, maxLeaseSec: 14400 },
+    runLease: async ({ seconds }) => { durationSeen = seconds; return { status: 'PASS', cleanup: {} }; },
+  });
+  assert.equal(long.status, 'PASS'); assert.equal(durationSeen, 14400);
+  await assert.rejects(doraLeaseCli('dora-lease', [...args, '--minutes', '241'], config), /1..240/);
+
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 
 console.log('Dora iOS scoped lease scenarios passed');

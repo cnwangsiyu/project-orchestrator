@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { androidAlerts, parseDoraUi } from './dora-ui.mjs';
+import { androidAlerts, parseDoraUi, hierarchyFailure, readHierarchy } from './dora-ui.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -87,15 +87,6 @@ async function probe(stage, run) {
   }
 }
 
-function hierarchyFailure(data) {
-  const output = data.toString();
-  if (!output.trim()) return 'EMPTY_OUTPUT';
-  if (/could not get idle state/i.test(output)) return 'NO_IDLE_STATE';
-  if (/null root node/i.test(output)) return 'NULL_ROOT';
-  if (!output.includes('</hierarchy>')) return 'HIERARCHY_NOT_RETURNED_OR_TRUNCATED';
-  return 'MALFORMED_OR_UNEXPECTED_HIERARCHY_OUTPUT';
-}
-
 const windowTransportMs = 10_000;
 const splitWindowsTransportMs = 25_000;
 
@@ -129,16 +120,11 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
   });
   const readView = async (bundle, mode, selection, sameWindow, retry) => {
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
-    const data = await probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000));
+    const data = await readHierarchy(() => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000)), retry);
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
       { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
     if (parsed.status !== 0) {
       const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
-      if (retry?.available && ['EMPTY_OUTPUT', 'NO_IDLE_STATE', 'NULL_ROOT'].includes(outcome)) {
-        retry.available = false;
-        await delay(500);
-        return readView(bundle, mode, selection, window, retry);
-      }
       failProbe('Dora UIAutomator hierarchy could not be verified', {
         stage: 'uiautomator-parse', outcome, ...(parsed.status !== null && { exit: parsed.status }),
       });
@@ -240,6 +226,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       need(['HOME', 'BACK', 'POWER'].includes(opts.key), 'Dora keyevent requires card-pinned HOME, BACK or POWER');
       request = { key: opts.key };
     }
+    if (action === 'alert') need(opts.button === undefined, 'Android alert --button is unsupported; automatic alerts choose the strongest supported grant');
     if (['ui-dump', 'screenshot', 'logs', 'dumpsys'].includes(action)) need(out, 'Dora action requires --out');
     await grant(board, context, bundle, cardId, request, readApproval);
     // Budget before touching the transport. Every native mutation and every
@@ -254,7 +241,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       { ...request, textField: opts['element-id'] ? 'id:' + opts['element-id'] : undefined }, readApproval);
     const decision = await recheck();
     const labels = decision.selectors.map(parseUiSelector);
-    if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name);
+    if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name, retry);
     let result;
     if (action === 'launch' || action === 'open-url') {
       const intent = action === 'launch' ? ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', bundle]
@@ -269,13 +256,13 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
-      const alerts = await androidAlerts(ops, bundle, name);
+      const alerts = await androidAlerts(ops, bundle, name, retry);
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
       result = { foreground: true, window, pids: [process], since, alerts };
     } else if (action === 'alert') {
-      result = { alerts: await androidAlerts(ops, bundle, name) };
+      result = { alerts: await androidAlerts(ops, bundle, name, retry) };
     } else if (action === 'ui-dump') {
       const view = await readView(bundle, 'ui-dump', { labels }, undefined, retry);
       await ops.checkpoint();
@@ -371,7 +358,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       writeNew(out, masked(body));
       result = { out, service: opts.service };
     }
-    if (['tap', 'swipe'].includes(action)) result.alerts = await androidAlerts(ops, bundle, name);
+    if (['tap', 'swipe'].includes(action)) result.alerts = await androidAlerts(ops, bundle, name, retry);
     await ops.checkpoint();
     return writeReceipt({ ...base(action, bundle, cardId), ...result });
   };
