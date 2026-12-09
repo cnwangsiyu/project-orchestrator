@@ -1090,7 +1090,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
       if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
         { ...failure, recovery, nextCommand });
-      recovery = { restarted: true, attempts: 1, cause: failure.reasonCode ?? failure.status, stage: failure.stage };
+      recovery = { restarted: true, attempts: 1, cause: failure.lastReadback?.reasonCode ?? failure.reasonCode ?? failure.status, stage: failure.stage };
       if (closeRunner) { await closeRunner(); closeRunner = undefined; }
       checkLease();
       const current = registeredRunners().find(row => row.bundle === runner.bundle);
@@ -1215,7 +1215,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       for (;;) {
         const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, readOnly: tapped });
         tapped ||= view.tapped === true;
-        if (view.status === 'PASS') { resolution ??= view.resolution; point ??= view.point; break; }
+        resolution ??= view.resolution; point ??= view.point;
+        if (view.status === 'PASS') break;
         if (view.status === 'ALERT_PRESENT' && alerts) {
           const count = alerts.handled.length;
           await alerts.drain();

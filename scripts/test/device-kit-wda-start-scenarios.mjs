@@ -99,6 +99,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const failed = JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout);
   assert.equal(failed.details.reasonCode, 'RUNNER_NOT_READY');
   assert.equal(failed.details.stage, 'runner-status');
+  assert.equal(failed.details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
   assert.match(failed.details.nextCommand, /res device wda-status iphone11/);
   assert.equal(calls().slice(failedStart).filter(row => row.tool === 'pymobiledevice3' && row.args[2] === 'xcuitest').length, 1);
   assert.equal(read().wdaRunnerPid, 0);

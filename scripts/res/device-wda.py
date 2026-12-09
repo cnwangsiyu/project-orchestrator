@@ -13,7 +13,9 @@ import xml.etree.ElementTree as ET
 
 
 class ReadbackError(Exception):
-    pass
+    def __init__(self, reason, reason_code=None):
+        super().__init__(reason)
+        self.reason_code = reason_code
 
 
 class WdaUnavailable(ReadbackError):
@@ -67,9 +69,12 @@ class BoundWda:
             response = conn.getresponse()
             raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
-                raise ReadbackError('WDA response unavailable')
-            payload = json.loads(raw)
-            value = payload['value']
+                raise ReadbackError('WDA response exceeds the readback limit', 'WDA_RESPONSE_TOO_LARGE')
+            try:
+                payload = json.loads(raw)
+                value = payload['value']
+            except (ValueError, KeyError, TypeError):
+                raise ReadbackError('WDA response is not a valid result envelope', 'WDA_INVALID_RESPONSE') from None
             error = value.get('error') if isinstance(value, dict) else None
             if error == 'invalid session id':
                 raise InvalidSession('WDA session is no longer active')
@@ -78,7 +83,7 @@ class BoundWda:
             if no_alert_ok and response.status == 404 and error == 'no such alert':
                 return no_alert
             if response.status != 200 or error:
-                raise ReadbackError('WDA rejected action')
+                raise ReadbackError('WDA rejected action', 'WDA_HTTP_' + str(response.status))
             return payload if envelope else value
         finally:
             conn.close()
@@ -89,8 +94,8 @@ class BoundWda:
             build = status['value']['build']
             identifiers = [build[field] for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
                            if field in build] if isinstance(build, dict) else []
-        except (ReadbackError, ValueError, KeyError, TypeError):
-            raise WdaUnavailable('WDA runner identity unavailable') from None
+        except (ReadbackError, ValueError, KeyError, TypeError) as exc:
+            raise WdaUnavailable('WDA runner identity unavailable', getattr(exc, 'reason_code', None) or 'WDA_INVALID_STATUS') from None
         if not identifiers or any(identifier != bundle for identifier in identifiers):
             raise RunnerMismatch('WDA status does not match the registered runner bundle')
         return status
@@ -475,7 +480,8 @@ def run_tap(target, session, request, width, height):
             client.guard(bundle, pid, name)
         return dict(status='PASS', resolution=resolution, point=payload if route == '/wda/tap/0' else None)
     except TapRefused as exc:
-        return dict(exc.result, tapped=tapped)
+        return dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
+                    point=payload if tapped and route == '/wda/tap/0' else None)
     except wda_errors as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
             return dict(readback_failure(exc, 'tap-readback'), tapped=False)
@@ -588,7 +594,9 @@ def run_alert(target, session, request, width, height):
 
 
 def readback_failure(error, stage):
-    if isinstance(error, RunnerMismatch):
+    if getattr(error, 'reason_code', None):
+        code = error.reason_code
+    elif isinstance(error, RunnerMismatch):
         code = 'RUNNER_IDENTITY_MISMATCH'
     elif isinstance(error, InvalidSession):
         code = 'SESSION_STALE'
@@ -647,9 +655,10 @@ def manage_session(tool, target, override, config, width, height):
                     break
                 except RunnerMismatch:
                     raise SessionFailure('RUNNER_IDENTITY_MISMATCH', 'runner-status', 'WDA status does not match the registered runner bundle') from None
-                except (WdaUnavailable, OSError, http.client.HTTPException):
+                except (WdaUnavailable, OSError, http.client.HTTPException) as exc:
                     if not process or time.monotonic() >= deadline:
-                        raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY') from None
+                        raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY',
+                                             lastReadback=readback_failure(exc, 'runner-status')) from None
                     time.sleep(0.25)
             def checked(session):
                 if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
