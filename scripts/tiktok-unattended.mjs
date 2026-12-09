@@ -19,9 +19,9 @@ export const stages = ['prepare', 'mr', 'build', 'wait', 'fetch', 'verify', 'ins
 const bools = new Set(['dry-run', 'help']);
 const flags = new Set(['platform', 'repo', 'base', 'patches', 'task', 'state', 'out', 'group', 'project-id',
   'codebase-repo', 'target', 'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'timeout', 'poll-seconds',
-  'device', 'bundle', 'name', 'project', 'by', 'patch-repo', 'host-branch', 'host-build', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config']);
+  'device', 'bundle', 'name', 'project', 'by', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config']);
 const immutable = ['platform', 'repo', 'base', 'patches', 'task', 'group', 'project-id', 'codebase-repo', 'target',
-  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project', 'patch-repo', 'host-branch', 'host-build', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config'];
+  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config'];
 const simple = (value, label) => {
   if (typeof value !== 'string' || !value || /[\s\x00-\x1f]/.test(value) || value.startsWith('-')) throw Error(`invalid ${label}`);
   return value;
@@ -69,7 +69,7 @@ export function parseArgs(argv) {
     else {
       const value = args[++i];
       if (value === undefined || value.startsWith('--') || /[\x00-\x1f]/.test(value)) throw Error(`missing/invalid --${name}`);
-      if (['dependency', 'marker', 'android-build-config'].includes(name)) (options[name] ??= []).push(value);
+      if (['dependency', 'sdk-version', 'marker', 'android-build-config'].includes(name)) (options[name] ??= []).push(value);
       else if (Object.hasOwn(options, name)) throw Error(`duplicate --${name}`);
       else options[name] = value;
     }
@@ -78,17 +78,37 @@ export function parseArgs(argv) {
 }
 
 export function ttbuildCommand(c) {
-  if (!['vesdk', 'effectsdk'].includes(c['patch-repo'])) throw Error('ttbuild comments are only for patches in a vesdk/effectsdk repository');
-  const branch = ref(c['host-branch']);
+  const patchRepo = c['patch-repo'] ?? 'host';
+  if (!['host', 'vesdk', 'effectsdk'].includes(patchRepo)) throw Error('invalid patch-repo');
+  carrierRepository(c['carrier-repo']);
+  const branch = unattendedBranch(c.task);
+  if (c['host-branch'] && ref(c['host-branch']) !== branch) throw Error('--host-branch must be the host unattended/<task lowercased> branch');
   if (!['ios', 'android'].includes(c.platform)) throw Error('platform must be ios or android');
   const target = c.target ?? (c.platform === 'ios' ? 'm' : 'tiktok');
   if (!(c.platform === 'ios' ? ['t', 'm'].includes(target) : ['t', 'm', 'tiktok', 'musically', 'MT'].includes(target))) throw Error('unsupported ttbuild target');
-  const deps = [`${c['patch-repo']}=${unattendedBranch(c.task)}`, ...(c.dependency ?? [])].map(value => {
+  const names = new Set();
+  const deps = [...(patchRepo === 'host' ? [] : [`${patchRepo}=${branch}`]), ...(c.dependency ?? [])].map(value => {
     if (!/^(effectsdk|vesdk|effect|gaia)=[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)) throw Error('dependency must be name=branch');
     ref(value.split('=')[1]);
+    const name = value.split('=')[0];
+    if (names.has(name)) throw Error('duplicate SDK dependency');
+    names.add(name);
     return ` -db ${value}`;
   });
-  return `ttbuild ${c.platform} pack -t ${target} -tb ${branch}${deps.join('')}`;
+  const versions = (c['sdk-version'] ?? []).flatMap(value => value.split(','));
+  if (versions.length && c.platform !== 'android') throw Error('--sdk-version (-dv) is supported only for Android ttbuild');
+  for (const value of versions) {
+    if (!/^(effectsdk|vesdk|effect|gaia)=[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) throw Error('SDK version must be name=VERSION');
+    const name = value.split('=')[0];
+    if (names.has(name)) throw Error('duplicate SDK dependency/version pin');
+    names.add(name);
+  }
+  return `ttbuild ${c.platform} pack -t ${target} -tb ${branch}${deps.join('')}${versions.length ? ` -dv ${versions.join(',')}` : ''}`;
+}
+
+export function carrierRepository(repo = 'tiktok_vesdk') {
+  if (!['tiktok_vesdk', 'ies/tiktok_vesdk'].includes(repo)) throw Error('ttbuild carrier repository must be tiktok_vesdk (ies/tiktok_vesdk)');
+  return 'ies/tiktok_vesdk';
 }
 
 export function receiptEvents(payload) {
@@ -215,12 +235,18 @@ export class TikTokPipeline {
     }
     this.c.by = options.by ?? `unattended-${this.c.task}-${process.pid}`;
     this.c.target ??= this.c.platform === 'ios' ? 'm' : 'tiktok';
-    this.c['patch-repo'] ??= 'host'; this.c['host-build'] ??= 'auto-ci';
-    if (!['host', 'vesdk', 'effectsdk'].includes(this.c['patch-repo']) || !['auto-ci', 'package'].includes(this.c['host-build'])) throw Error('invalid patch-repo/host-build');
+    this.c['patch-repo'] ??= 'host'; this.c['host-build'] ??= 'ttbuild';
+    if (!['host', 'vesdk', 'effectsdk'].includes(this.c['patch-repo']) || !['ttbuild', 'auto-ci', 'package'].includes(this.c['host-build'])) throw Error('invalid patch-repo/host-build');
     unattendedBranch(this.c.task);
     if (!['ios', 'android'].includes(this.c.platform)) throw Error('platform must be ios or android');
-    if (this.c['patch-repo'] !== 'host') ttbuildCommand(this.c);
-    else if (this.c['carrier-mr'] || this.c['carrier-repo'] || this.c.dependency?.length) throw Error('host-only patches use host CI; carrier/dependency options require an SDK patch repository');
+    if (this.c['carrier-repo'] !== undefined) carrierRepository(this.c['carrier-repo']);
+    if (this.c['host-build'] === 'ttbuild') {
+      this.c['carrier-repo'] ??= 'tiktok_vesdk';
+      ttbuildCommand(this.c);
+    } else {
+      if (this.c['patch-repo'] !== 'host') throw Error('host CI/Build Package requires host-only patches');
+      if (this.c['carrier-mr'] || this.c['carrier-repo'] || this.c.dependency?.length || this.c['sdk-version']?.length) throw Error('carrier/dependency/version options require the ttbuild path');
+    }
     if (this.c.device) unattendedDevice(this.c.platform, this.c.device);
     this.timeout = positive(options.timeout, 90, 240) * 60_000;
     this.poll = positive(options['poll-seconds'], 30, 60) * 1000;
@@ -331,12 +357,10 @@ export class TikTokPipeline {
   }
   async carrier() {
     const m = this.need('mr'), c = this.c;
-    const bitsMr = c['carrier-mr'] ?? m.bitsMr;
-    const repo = c['carrier-repo'] ?? c['codebase-repo'];
-    if (!repo) throw Error('build needs --codebase-repo, or --carrier-mr plus --carrier-repo');
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw Error('carrier repository must be GROUP/REPO');
-    if (!/\/(tiktok_vesdk|vesdk)$/.test(repo)) throw Error('ttbuild comments require a VESDK carrier MR');
-    if (!this.dry && !c['carrier-mr']) throw Error('supply a Bits carrier --carrier-mr and --carrier-repo whose kind supports ttbuild comments');
+    const repo = carrierRepository(c['carrier-repo']);
+    if (!this.dry) id(c['carrier-mr'], 'tiktok_vesdk Bits WIP carrier --carrier-mr');
+    const bitsMr = c['carrier-mr'] ?? '<VESDK_BITS_MR>';
+    if (c['patch-repo'] === 'host' && String(bitsMr) === String(m.bitsMr)) throw Error('ttbuild needs a separate tiktok_vesdk carrier; never comment on a host MR');
     const linked = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'from-mr', '--mr-id', String(bitsMr)]));
     const iid = this.dry ? '<LINKED_CODEBASE_MR>' : id(linked.iid ?? linked.mr?.iid, 'linked Codebase MR iid');
     const view = data(await this.cli(['codebase', 'mr', 'get', '-R', repo, '--mr', iid]));
@@ -347,7 +371,7 @@ export class TikTokPipeline {
     return { bitsMr: String(bitsMr), iid, repo };
   }
   async build() {
-    if (this.c['patch-repo'] === 'host') return this.hostBuild();
+    if (this.c['host-build'] !== 'ttbuild') return this.hostBuild();
     const p = this.need('prepare'), carrier = await this.carrier(), command = ttbuildCommand(this.c);
     const remote = await this.git(['ls-remote', '--heads', 'origin', `refs/heads/${p.branch}`], p.worktree);
     if (!this.dry && remote.split(/\s/)[0] !== p.sha) throw Error('host branch changed after prepare; refusing build');
@@ -366,7 +390,8 @@ export class TikTokPipeline {
       commentId = result.id ?? result.comment_id ?? result.comment?.id;
     }
     if (this.dry) commentId = '<COMMENT_ID>'; else id(commentId, 'trigger comment id');
-    return { ...carrier, route: 'sdk-ttbuild', command, commentId: String(commentId), notBefore, hostSha: p.sha };
+    return { ...carrier, route: this.c['patch-repo'] === 'host' ? 'host-ttbuild' : 'sdk-ttbuild', command,
+      branch: unattendedBranch(this.c.task), commentId: String(commentId), notBefore, hostSha: p.sha };
   }
   async hostBuild() {
     const p = this.need('prepare'), mr = this.need('mr'), c = this.c;
@@ -394,7 +419,7 @@ export class TikTokPipeline {
     return record;
   }
   async wait() {
-    if (this.need('build').route !== 'sdk-ttbuild') return this.waitHost();
+    if (!['host-ttbuild', 'sdk-ttbuild'].includes(this.need('build').route)) return this.waitHost();
     const b = this.need('build'), p = this.need('prepare'), deadline = this.now() + this.timeout;
     const expected = { ...b, branch: p.branch, platform: this.c.platform };
     do {
@@ -623,19 +648,26 @@ Required for prepare/run: --platform ios|android --base BRANCH --patches DIR --t
   --state /task/unattended-state.json or --out /task (outside all worktrees)
 MR: --group BITS_SPACE --project-id GITLAB_ID --codebase-repo GROUP/REPO
 Build: --patch-repo host|vesdk|effectsdk (default host), --target t|m (iOS, default m)
-  host-only patches default to host WIP MR auto-CI; no ttbuild comments.
+  --host-build ttbuild|auto-ci|package (default ttbuild, including host-only patches).
+  ttbuild always uses a Bits-linked tiktok_vesdk WIP --carrier-mr BITS_ID;
+  --carrier-repo tiktok_vesdk (default; ies/tiktok_vesdk is the full CLI name).
+  Every other carrier repo is refused. Never use a host MR as the carrier.
+  ttbuild <platform> pack -t TARGET -tb unattended/<task lowercased>
+  --host-branch, if supplied, must equal that host branch.
+  SDK patches require an actual SDK --repo and add -db <vesdk|effectsdk>=unattended/<task>.
+  --dependency name=BRANCH (repeatable) adds another SDK branch dependency.
+  Android --sdk-version name=VERSION (repeatable or comma-separated) pins prebuilt SDKs:
+  ttbuild android pack -t MT -tb unattended/<task> -dv vesdk=VERSION,effect=VERSION
+  Branch dependencies and version pins must name different SDKs. -dv is Android-only.
+  Host-only fallback: --host-build auto-ci observes the host WIP MR producer, or
   --host-build package --template-id CHECKED_BUILD_PACKAGE_ID --project-url REPO_URL
   invokes bytedcli bits client workflow pipeline trigger-template --template-id ID
   --project-id ID --project-branch unattended/<lowercase task> --project-url URL
   --env '{"CI_CODE_COVERAGE":"0"}'. Verify the Build Package template ID through normal CLI first.
   --job-name NAME pins the producer (default build_m/build_t according to target).
-  SDK patches require an actual SDK --repo, --host-branch HOST_BRANCH and a Bits-linked
-  VESDK --carrier-mr BITS_ID --carrier-repo ies/tiktok_vesdk. Then exactly one command:
-  ttbuild <platform> pack -t TARGET -tb HOST_BRANCH -db <vesdk|effectsdk>=unattended/<task>
-  --dependency name=BRANCH adds another SDK dependency. Carrier options are refused for host-only patches.
 Wait: --timeout MIN (default 90) --poll-seconds N (default 30) [--chat-id ID (read-only)]
   Host CI matches MR, commit, producer job and package URL; version comes from the artifact.
-  SDK builds match the bot receipt. No blind build/comment retries.
+  ttbuild matches the carrier's bot receipt for both host-only and SDK patches. No blind build/comment retries.
 Verify: mandatory before any install, checks compiled code and known LLVM/gcov/JaCoCo coverage signatures.
   iOS --marker TEXT (repeatable, each named verbatim in patches/README.md; default TTK_UNATTENDED_TEST).
   Android checks a retained static final boolean BuildConfig.TTK_UNATTENDED_TEST=true in DEX,
