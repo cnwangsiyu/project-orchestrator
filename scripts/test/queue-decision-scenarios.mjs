@@ -629,6 +629,7 @@ try {
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
   const contractShared=process.env.RULES_SHARED;
+  const contractApprovals=process.env.ROUTE_APPROVAL_FILE;
   let episodeIndex=0, queueWakeObserved=false;
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
     ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
@@ -648,6 +649,7 @@ try {
     // must not depend on which earlier episodes share this batch.
     process.env.RULES_SHARED=path.join(tmp,'episodes',label);
     fs.mkdirSync(process.env.RULES_SHARED,{recursive:true});
+    process.env.ROUTE_APPROVAL_FILE=path.join(process.env.RULES_SHARED,'route-approvals.json');
     const episodeNow=Date.now();
     process.env.ROUTE_NOW=String(episodeNow);
     fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady,undefined,undefined,undefined,episodeNow);
@@ -916,6 +918,7 @@ try {
   if(!contractsOnly&&!handoffOnly&&!process.argv.includes('--case')) assert.ok(queueWakeObserved,
     'integration episodes retain the original stalled-queue wake assertion across isolated stores');
   process.env.RULES_SHARED=contractShared;
+  process.env.ROUTE_APPROVAL_FILE=contractApprovals;
   if (contracts) {
   process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
   f=fixture();
