@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
-import { ttbuildCommand, deviceCommands } from '../tiktok-unattended.mjs';
+import { deviceCommands } from '../tiktok-unattended.mjs';
 import { unattendedBranch } from '../lib/tiktok-unattended-proof.mjs';
 
 withDeviceFixture(({ setupAndroidAccount, dir, task, project, by, apk, digest, env, register,
@@ -20,13 +20,15 @@ withDeviceFixture(({ setupAndroidAccount, dir, task, project, by, apk, digest, e
   git(['add', 'placeholder.txt']);
   git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'placeholder']);
   const sha = git(['rev-parse', 'HEAD']);
-  const config = { platform: 'android', task, project, device: 's21', bundle: env.FIXTURE_BUNDLE, target: 'tiktok', by };
-  const command = ttbuildCommand(config);
-  const state = { schema: 1, config, steps: {
+  const config = { platform: 'android', task, project, device: 's21', bundle: env.FIXTURE_BUNDLE, target: 'tiktok', by, 'patch-repo': 'host' };
+  const command = `host-ci ${unattendedBranch(task)} ${sha}`;
+  const state = { schema: 2, config, steps: {
     prepare: { branch: unattendedBranch(task), sha, worktree: source },
-    build: { command, hostSha: sha, bitsMr: '400' },
+    build: { command, route: 'host-auto-ci', branch: unattendedBranch(task), hostSha: sha, bitsMr: '400' },
     wait: { branch: unattendedBranch(task), hostSha: sha, command, bitsMr: '400', jobId: '700', version: '2.0', packageUrl: 'https://voffline.example.bytedance.net/TikTok.apk' },
     fetch: { artifact: apk, sha256: digest(), jobId: '700' },
+    verify: { passed: true, sha256: digest(), artifact: apk, platform: 'android', marker: { checked: true, passed: true },
+      coverage: { checked: true, passed: true }, androidBuildConfig: { checked: true, passed: true } },
   } };
   const file = path.join(dir, 'unattended-state.json');
   const write = () => fs.writeFileSync(file, JSON.stringify(state)); write();
@@ -41,6 +43,12 @@ withDeviceFixture(({ setupAndroidAccount, dir, task, project, by, apk, digest, e
   for (const flags of [['--arg', 'test'], ['--env', 'FIXTURE=test'], ['--activity', '.TestActivity']])
     blocked('PROTECTED_APP', 'launch', 's21', ...androidAccount, ...flags);
   const before = calls().filter(row => row.tool === 'adb' && row.args[2] === 'install').length;
+  state.steps.verify.coverage.passed = false; write();
+  blocked('PROTECTED_APP', 'install', 's21', ...install);
+  state.steps.verify.coverage.passed = true;
+  state.steps.verify.androidBuildConfig.passed = false; write();
+  blocked('PROTECTED_APP', 'install', 's21', ...install);
+  state.steps.verify.androidBuildConfig.passed = true;
   state.steps.wait.hostSha = 'a'.repeat(40); write();
   blocked('PROTECTED_APP', 'install', 's21', ...install);
   assert.equal(calls().filter(row => row.tool === 'adb' && row.args[2] === 'install').length, before);

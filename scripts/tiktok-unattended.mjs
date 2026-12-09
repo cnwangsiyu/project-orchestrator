@@ -15,13 +15,13 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const activeChildren = new Set();
 let interrupted = false;
 const deviceCLI = path.join(here, 'device.mjs'), res = path.join(here, 'res/res');
-export const stages = ['prepare', 'mr', 'build', 'wait', 'fetch', 'install', 'grant', 'launch'];
+export const stages = ['prepare', 'mr', 'build', 'wait', 'fetch', 'verify', 'install', 'grant', 'launch'];
 const bools = new Set(['dry-run', 'help']);
 const flags = new Set(['platform', 'repo', 'base', 'patches', 'task', 'state', 'out', 'group', 'project-id',
   'codebase-repo', 'target', 'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'timeout', 'poll-seconds',
-  'device', 'bundle', 'name', 'project', 'by']);
+  'device', 'bundle', 'name', 'project', 'by', 'patch-repo', 'host-branch', 'host-build', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config']);
 const immutable = ['platform', 'repo', 'base', 'patches', 'task', 'group', 'project-id', 'codebase-repo', 'target',
-  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project'];
+  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project', 'patch-repo', 'host-branch', 'host-build', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config'];
 const simple = (value, label) => {
   if (typeof value !== 'string' || !value || /[\s\x00-\x1f]/.test(value) || value.startsWith('-')) throw Error(`invalid ${label}`);
   return value;
@@ -69,7 +69,7 @@ export function parseArgs(argv) {
     else {
       const value = args[++i];
       if (value === undefined || value.startsWith('--') || /[\x00-\x1f]/.test(value)) throw Error(`missing/invalid --${name}`);
-      if (name === 'dependency') (options[name] ??= []).push(value);
+      if (['dependency', 'marker', 'android-build-config'].includes(name)) (options[name] ??= []).push(value);
       else if (Object.hasOwn(options, name)) throw Error(`duplicate --${name}`);
       else options[name] = value;
     }
@@ -78,11 +78,12 @@ export function parseArgs(argv) {
 }
 
 export function ttbuildCommand(c) {
-  const branch = unattendedBranch(c.task);
+  if (!['vesdk', 'effectsdk'].includes(c['patch-repo'])) throw Error('ttbuild comments are only for patches in a vesdk/effectsdk repository');
+  const branch = ref(c['host-branch']);
   if (!['ios', 'android'].includes(c.platform)) throw Error('platform must be ios or android');
   const target = c.target ?? (c.platform === 'ios' ? 'm' : 'tiktok');
-  if (!(c.platform === 'ios' ? ['t', 'm'].includes(target) : ['t', 'm', 'tiktok', 'musically'].includes(target))) throw Error('unsupported ttbuild target');
-  const deps = (c.dependency ?? []).map(value => {
+  if (!(c.platform === 'ios' ? ['t', 'm'].includes(target) : ['t', 'm', 'tiktok', 'musically', 'MT'].includes(target))) throw Error('unsupported ttbuild target');
+  const deps = [`${c['patch-repo']}=${unattendedBranch(c.task)}`, ...(c.dependency ?? [])].map(value => {
     if (!/^(effectsdk|vesdk|effect|gaia)=[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)) throw Error('dependency must be name=branch');
     ref(value.split('=')[1]);
     return ` -db ${value}`;
@@ -125,6 +126,31 @@ export function parseReceipt(payload, expected) {
   const unique = [...new Map(matches.map(row => [`${row.jobId}:${row.packageUrl}`, row])).values()];
   if (unique.length > 1) throw Error('ambiguous matching build receipts; select an exact build before continuing');
   return unique[0] ?? null;
+}
+
+export function hostReceipt(job, payload, expected) {
+  if (job.status !== 'success' || job.name !== expected.jobName || job.projectBranch !== expected.branch || job.projectCommit !== expected.hostSha
+    || expected.pipelineId && String(job.pipelineId) !== String(expected.pipelineId)) return null;
+  const matches = [];
+  for (const group of Array.isArray(data(payload)) ? data(payload) : []) {
+    for (const pkg of group.packages ?? []) {
+      if (pkg.commit_id !== expected.hostSha || String(pkg.iid) !== String(expected.iid)
+        || String(pkg.project_id) !== String(expected.projectId) || Number(pkg.create_time) * 1000 < expected.notBefore) continue;
+      let jobIds;
+      try { jobIds = new URL(pkg.job_url).searchParams.getAll('jobId'); } catch { continue; }
+      if (jobIds.length !== 1 || jobIds[0] !== String(job.jobId)) continue;
+      const urls = [...new Set([pkg.package_url, ...(pkg.artifacts ?? []).map(a => a.url)].filter(url => {
+        try { return new URL(url).pathname.endsWith(expected.platform === 'ios' ? '.ipa' : '.apk'); } catch { return false; }
+      }))];
+      const producerUrls = (job.artifacts ?? []).map(a => a.url);
+      if (urls.length !== 1 || !producerUrls.includes(urls[0])) continue;
+      matches.push({ jobId: String(job.jobId), pipelineId: String(job.pipelineId), packageUrl: urls[0],
+        version: pkg.version ?? null, configuration: pkg.package_name, hostSha: expected.hostSha,
+        branch: expected.branch, command: expected.command, bitsMr: expected.bitsMr });
+    }
+  }
+  if (matches.length > 1) throw Error('ambiguous host package links for the producer');
+  return matches[0] ?? null;
 }
 
 export async function execute(exe, args, { cwd, timeout = 120_000 } = {}) {
@@ -179,8 +205,8 @@ export class TikTokPipeline {
     this.dry = Boolean(options['dry-run']);
     this.file = path.resolve(options.state ?? path.join(options.out ?? process.cwd(), 'unattended-state.json'));
     this.root = path.dirname(this.file);
-    this.state = fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : { schema: 1, config: {}, steps: {} };
-    if (this.state.schema !== 1 || !this.state.config || !this.state.steps) throw Error('unsupported state file');
+    this.state = fs.existsSync(this.file) ? JSON.parse(fs.readFileSync(this.file, 'utf8')) : { schema: 2, config: {}, steps: {} };
+    if (this.state.schema !== 2 || !this.state.config || !this.state.steps) throw Error('state v2 is required; old states lack package verification; use a new task/state');
     this.c = { ...this.state.config };
     for (const key of immutable) {
       if (options[key] !== undefined && this.c[key] !== undefined && JSON.stringify(options[key]) !== JSON.stringify(this.c[key]))
@@ -189,7 +215,12 @@ export class TikTokPipeline {
     }
     this.c.by = options.by ?? `unattended-${this.c.task}-${process.pid}`;
     this.c.target ??= this.c.platform === 'ios' ? 'm' : 'tiktok';
-    unattendedBranch(this.c.task); ttbuildCommand(this.c);
+    this.c['patch-repo'] ??= 'host'; this.c['host-build'] ??= 'auto-ci';
+    if (!['host', 'vesdk', 'effectsdk'].includes(this.c['patch-repo']) || !['auto-ci', 'package'].includes(this.c['host-build'])) throw Error('invalid patch-repo/host-build');
+    unattendedBranch(this.c.task);
+    if (!['ios', 'android'].includes(this.c.platform)) throw Error('platform must be ios or android');
+    if (this.c['patch-repo'] !== 'host') ttbuildCommand(this.c);
+    else if (this.c['carrier-mr'] || this.c['carrier-repo'] || this.c.dependency?.length) throw Error('host-only patches use host CI; carrier/dependency options require an SDK patch repository');
     if (this.c.device) unattendedDevice(this.c.platform, this.c.device);
     this.timeout = positive(options.timeout, 90, 240) * 60_000;
     this.poll = positive(options['poll-seconds'], 30, 60) * 1000;
@@ -216,6 +247,12 @@ export class TikTokPipeline {
     if (!c.base || !c.patches) throw Error('prepare needs --base and --patches');
     ref(c.base);
     let repo = c.repo ? path.resolve(c.repo.replace(/^~(?=\/)/, os.homedir())) : c.platform === 'ios' ? path.join(os.homedir(), 'Code/TikTok_iOS') : path.join(this.root, 'android-source');
+    if (c['patch-repo'] !== 'host' && !c.repo) throw Error('SDK prepare requires explicit --repo');
+    if (c['patch-repo'] !== 'host') {
+      const origin = await this.git(['remote', 'get-url', 'origin'], repo);
+      const name = origin.replace(/\.git$/, '').split(/[/:]/).at(-1).toLowerCase();
+      if (!this.dry && !(c['patch-repo'] === 'vesdk' ? /^(tiktok_vesdk|vesdk)$/.test(name) : /^(effectsdk|effect-sdk|effect_sdk|tiktok_vesdk)$/.test(name))) throw Error('SDK ttbuild route requires a matching SDK repository origin');
+    }
     const worktree = path.join(this.root, 'host-worktree');
     if (!fs.existsSync(repo) && c.platform === 'android') {
       if (!inside(this.root, repo)) throw Error('Android clone must be inside the task directory');
@@ -231,7 +268,7 @@ export class TikTokPipeline {
       const resolved = await this.git(['rev-parse', '--verify', '--end-of-options', `${c.base}^{commit}`], repo);
       const baseSha = this.dry ? '<BASE_SHA>' : resolved;
       if (fs.existsSync(worktree)) throw Error('refuse to reuse an unjournaled host worktree');
-      journal = this.state.preparing = { repo, worktree, branch, baseSha, patchDigests, phase: 'new' }; this.save();
+      journal = this.state.preparing = { repo, worktree, branch, baseSha, patchDigests, phase: 'new', started: this.now() }; this.save();
     }
     if (journal.phase === 'new') {
       if (fs.existsSync(worktree)) throw Error('interrupted worktree creation requires reconciliation; do not recreate branch');
@@ -273,7 +310,7 @@ export class TikTokPipeline {
     id(c['project-id'], 'GitLab project id');
     const search = await this.cli(['bits', 'mr', 'search', '--group-name', c.group, '--project-id', c['project-id'],
       '--source-branch', p.branch, '--target-branch', c.base, '--state', 'opened', '--wip', '1'], p.worktree);
-    const rows = objects(data(search)).filter(row => (row.source_branch ?? row.sourceBranch) === p.branch && (row.target_branch ?? row.targetBranch) === c.base && (row.id ?? row.mr_id));
+    const rows = objects(data(search)).filter(row => (row.source_branch ?? row.sourceBranch ?? row.from_branch) === p.branch && (row.target_branch ?? row.targetBranch) === c.base && (row.id ?? row.mr_id));
     const listing = data(search);
     if (!this.dry && Number(listing.total) > Number(listing.showing ?? objects(listing).filter(row => row.id).length)) throw Error('Bits MR search is truncated; reconcile all pages before creating');
     if (rows.length > 1) throw Error('multiple matching Bits WIP MRs; reconcile before creating');
@@ -290,7 +327,7 @@ export class TikTokPipeline {
     if (this.dry) bitsMr = '<HOST_BITS_MR>';
     else id(bitsMr, 'Bits MR id');
     delete this.state.mrWritePending;
-    return { bitsMr: String(bitsMr), sourceBranch: p.branch };
+    return { bitsMr: String(bitsMr), sourceBranch: p.branch, notBefore: this.state.preparing.started ?? this.now() };
   }
   async carrier() {
     const m = this.need('mr'), c = this.c;
@@ -298,17 +335,19 @@ export class TikTokPipeline {
     const repo = c['carrier-repo'] ?? c['codebase-repo'];
     if (!repo) throw Error('build needs --codebase-repo, or --carrier-mr plus --carrier-repo');
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw Error('carrier repository must be GROUP/REPO');
+    if (!/\/(tiktok_vesdk|vesdk)$/.test(repo)) throw Error('ttbuild comments require a VESDK carrier MR');
     if (!this.dry && !c['carrier-mr']) throw Error('supply a Bits carrier --carrier-mr and --carrier-repo whose kind supports ttbuild comments');
     const linked = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'from-mr', '--mr-id', String(bitsMr)]));
     const iid = this.dry ? '<LINKED_CODEBASE_MR>' : id(linked.iid ?? linked.mr?.iid, 'linked Codebase MR iid');
     const view = data(await this.cli(['codebase', 'mr', 'get', '-R', repo, '--mr', iid]));
-    const linkedSource = linked.source_branch ?? linked.mr?.source_branch;
+    const linkedSource = linked.source_branch ?? linked.from_branch ?? linked.mr?.source_branch;
     if (!this.dry && (!linkedSource || (view.source_branch ?? view.sourceBranch) !== linkedSource)) throw Error('Bits/Codebase source branch linkage could not be verified');
     if (!this.dry && !(view.wip === true || view.is_wip === true || view.draft === true || /^\[WIP\]/.test(view.title ?? '')))
       throw Error('carrier must remain a WIP MR');
     return { bitsMr: String(bitsMr), iid, repo };
   }
   async build() {
+    if (this.c['patch-repo'] === 'host') return this.hostBuild();
     const p = this.need('prepare'), carrier = await this.carrier(), command = ttbuildCommand(this.c);
     const remote = await this.git(['ls-remote', '--heads', 'origin', `refs/heads/${p.branch}`], p.worktree);
     if (!this.dry && remote.split(/\s/)[0] !== p.sha) throw Error('host branch changed after prepare; refusing build');
@@ -327,9 +366,35 @@ export class TikTokPipeline {
       commentId = result.id ?? result.comment_id ?? result.comment?.id;
     }
     if (this.dry) commentId = '<COMMENT_ID>'; else id(commentId, 'trigger comment id');
-    return { ...carrier, command, commentId: String(commentId), notBefore, hostSha: p.sha };
+    return { ...carrier, route: 'sdk-ttbuild', command, commentId: String(commentId), notBefore, hostSha: p.sha };
+  }
+  async hostBuild() {
+    const p = this.need('prepare'), mr = this.need('mr'), c = this.c;
+    const remote = await this.git(['ls-remote', '--heads', 'origin', `refs/heads/${p.branch}`], p.worktree);
+    if (!this.dry && remote.split(/\s/)[0] !== p.sha) throw Error('host branch changed after prepare; refusing build');
+    const linked = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'from-mr', '--mr-id', mr.bitsMr]));
+    const branch = linked.from_branch ?? linked.source_branch ?? linked.mr?.from_branch;
+    const sha = linked.last_commit_id ?? linked.source_sha ?? linked.mr?.last_commit_id;
+    if (!this.dry && (branch !== p.branch || sha !== p.sha)) throw Error('host MR does not match prepared branch/SHA');
+    const record = { bitsMr: mr.bitsMr, route: c['host-build'] === 'package' ? 'host-package' : 'host-auto-ci',
+      iid: this.dry ? '<HOST_IID>' : id(linked.iid, 'host MR iid'), branch: p.branch, hostSha: p.sha,
+      notBefore: this.state.preparing.started ?? mr.notBefore, command: `host-ci ${p.branch} ${p.sha}`,
+      jobName: c['job-name'] ?? (['m', 'MT', 'musically'].includes(c.target) ? 'build_m' : 'build_t') };
+    if (c['host-build'] === 'package') {
+      id(c['template-id'], 'checked Build Package template id');
+      if (!c['project-url']) throw Error('package trigger needs checked --project-url');
+      await this.cli(['bits', 'client', 'workflow', 'pipeline', 'get-template-params', '--template-id', c['template-id']]);
+      if (!this.dry && this.state.hostTriggerPending) throw Error('previous host trigger uncertain; reconcile its pipeline before retrying');
+      this.state.hostTriggerPending = true; this.save();
+      const result = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'trigger-template', '--template-id', c['template-id'],
+        '--project-id', c['project-id'], '--project-branch', p.branch, '--project-url', c['project-url'], '--env', '{"CI_CODE_COVERAGE":"0"}']));
+      record.pipelineId = this.dry ? '<PIPELINE_ID>' : id(result.pipelineId ?? result.pipeline_id, 'triggered host pipeline id');
+      record.coverageRequested = '0'; delete this.state.hostTriggerPending;
+    }
+    return record;
   }
   async wait() {
+    if (this.need('build').route !== 'sdk-ttbuild') return this.waitHost();
     const b = this.need('build'), p = this.need('prepare'), deadline = this.now() + this.timeout;
     const expected = { ...b, branch: p.branch, platform: this.c.platform };
     do {
@@ -345,6 +410,28 @@ export class TikTokPipeline {
       await this.sleep(Math.min(this.poll, deadline - this.now()));
     } while (this.now() <= deadline);
     throw Error('build receipt timeout; no matching job/version/package/host commit; no build retry or device actions');
+  }
+  async waitHost() {
+    const b = this.need('build'), deadline = this.now() + this.timeout;
+    do {
+      const linked = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'from-mr', '--mr-id', b.bitsMr]));
+      const groups = await this.cli(['bits', 'mr', 'packages', '--project-id', this.c['project-id'], '--mr-iid', b.iid]);
+      const jobs = objects(linked).filter(row => row.jobId && row.name === b.jobName && row.projectCommit === b.hostSha && row.projectBranch === b.branch
+        && (!b.pipelineId || String(row.pipelineId) === b.pipelineId));
+      const receipts = [];
+      for (const job of jobs) {
+        const detail = data(await this.cli(['bits', 'client', 'workflow', 'job', 'get', '--job-id', String(job.jobId)]));
+        if (detail.projectCommit === b.hostSha && ['failed', 'failure', 'cancelled', 'canceled'].includes(detail.status)) throw Error(`host producer ${job.jobId} ${detail.status}; no retry or device actions`);
+        const matched = hostReceipt(detail, groups, { ...b, projectId: this.c['project-id'], platform: this.c.platform });
+        if (matched) receipts.push(matched);
+      }
+      if (receipts.length > 1) throw Error('multiple matching host packages; reconcile exact producer before install');
+      if (receipts.length === 1) return receipts[0];
+      if (this.dry) return { ...b, jobId: '<HOST_JOB_ID>', version: '<VERSION>', packageUrl: `https://voffline.example.bytedance.net/TikTok.${this.c.platform === 'ios' ? 'ipa' : 'apk'}` };
+      if (this.now() >= deadline) break;
+      await this.sleep(Math.min(this.poll, deadline - this.now()));
+    } while (this.now() <= deadline);
+    throw Error('host package timeout; no successful exact-commit producer/package match');
   }
   async fetch() {
     const receipt = this.need('wait'), extension = this.c.platform === 'ios' ? '.ipa' : '.apk';
@@ -384,8 +471,38 @@ export class TikTokPipeline {
     fs.renameSync(temp, artifact);
     return { artifact, sha256, bytes: fs.statSync(artifact).size, jobId: receipt.jobId };
   }
+  async verify() {
+    const fetched = this.need('fetch'), c = this.c;
+    const readme = path.join(c.patches ?? '', 'README.md');
+    const markers = c.marker ?? (c.platform === 'ios' ? ['TTK_UNATTENDED_TEST'] : []);
+    if (!this.dry) {
+      if (!fs.existsSync(readme)) throw Error('verify requires the patch README and its marker/BuildConfig contract');
+      const text = fs.readFileSync(readme, 'utf8');
+      if (markers.some(marker => !marker || !text.includes(marker))) throw Error('every required marker must be explicitly named in the patch README');
+      if (c.platform === 'android' && !text.includes('BuildConfig.TTK_UNATTENDED_TEST')) throw Error('Android patch README must require BuildConfig.TTK_UNATTENDED_TEST');
+      if (fileDigest(fetched.artifact) !== fetched.sha256) throw Error('artifact changed before verification');
+    }
+    const reportFile = path.join(this.root, `package-verification-${randomUUID()}.json`);
+    const args = [path.join(here, 'lib/tiktok-package-verify.py'), '--artifact', fetched.artifact, '--platform', c.platform,
+      ...markers.flatMap(marker => ['--marker', marker]), ...(c['android-build-config'] ?? []).flatMap(name => ['--android-build-config', name]),
+      ...(c.bundle ? ['--expected-bundle', c.bundle] : []), '--report', reportFile];
+    const output = await this.call('python3', args, { timeout: 5 * 60_000 });
+    if (this.dry) return { passed: true, platform: c.platform, artifact: fetched.artifact, sha256: fetched.sha256,
+      marker: { checked: true, passed: true }, coverage: { checked: true, passed: true }, androidBuildConfig: { checked: true, passed: true }, reportFile };
+    const result = JSON.parse(output);
+    this.print(`verify: marker=${result.marker?.passed ? 'PASS' : 'FAIL'} BuildConfig=${c.platform === 'android' ? result.androidBuildConfig?.passed ? 'PASS' : 'FAIL' : 'N/A'} coverage=${result.coverage?.passed ? 'PASS' : 'FAIL'}`);
+    if (!result.passed || result.sha256 !== fetched.sha256) {
+      this.state.verificationFailure = { ...result, reportFile }; this.save();
+      throw Error(`package verification failed; marker/BuildConfig or coverage check failed; report ${reportFile}; install cancelled`);
+    }
+    delete this.state.verificationFailure;
+    if (result.version) this.state.steps.wait.version = result.version;
+    return { ...result, reportFile };
+  }
   async deviceStage(stage) {
     const f = this.need('fetch'), c = this.c;
+    const verified = this.need('verify');
+    if (!verified.passed || verified.sha256 !== f.sha256 || !this.dry && fileDigest(f.artifact) !== f.sha256) throw Error('install requires successful verification of the exact artifact');
     if (stage !== 'install') this.need('install');
     if (stage === 'launch') this.need('grant');
     const screenshot = path.join(this.root, `cold-launch-${randomUUID()}.png`);
@@ -462,7 +579,7 @@ export class TikTokPipeline {
   async stage(stage) {
     if (interrupted) throw Error('pipeline interrupted; later steps cancelled');
     if (this.state.steps[stage]) {
-      if (stage === 'fetch' && !this.dry && fileDigest(this.state.steps.fetch.artifact) !== this.state.steps.fetch.sha256) throw Error('checkpoint artifact changed');
+      if (['fetch', 'verify'].includes(stage) && !this.dry && fileDigest(this.state.steps.fetch.artifact) !== this.state.steps.fetch.sha256) throw Error('checkpoint artifact changed');
       this.print(`resume: ${stage} already completed`); return;
     }
     this.state.active = stage; this.save();
@@ -485,6 +602,7 @@ export class TikTokPipeline {
       const deviceStages = selected.filter(stage => ['install', 'grant', 'launch'].includes(stage));
       if (deviceStages.some(stage => !this.state.steps[stage])) {
         this.need('fetch');
+        this.need('verify');
         if (command !== 'run' && command !== 'install') this.need('install');
         if (command === 'launch') this.need('grant');
         await this.withDevice(async () => {
@@ -498,26 +616,39 @@ export class TikTokPipeline {
 }
 
 export const help = `TikTok unattended pipeline (compiled test flags; no launch args/env)
-Usage: node scripts/tiktok-unattended.mjs prepare|mr|build|wait|fetch|install|grant|launch|run [options]
+Usage: node scripts/tiktok-unattended.mjs prepare|mr|build|wait|fetch|verify|install|grant|launch|run [options]
 Required for prepare/run: --platform ios|android --base BRANCH --patches DIR --task ID
+  Test branch is unattended/<task lowercased>; resource task ID keeps its original spelling.
   --repo PATH (iOS ~/Code/TikTok_iOS; Android sparse/blobless clone inside task dir)
   --state /task/unattended-state.json or --out /task (outside all worktrees)
 MR: --group BITS_SPACE --project-id GITLAB_ID --codebase-repo GROUP/REPO
-Build: --target t|m (iOS, default m), tiktok|musically|t|m (Android, default tiktok)
-  --dependency effectsdk=BRANCH (repeatable). Current syntax from TTBuild guide:
-  ttbuild ios pack -t <t|m> -tb unattended/<task> [-db name=branch]
-  ttbuild android pack -t <target> -tb unattended/<task> [-db name=branch]
-  --carrier-mr BITS_ID --carrier-repo GROUP/REPO chooses a supported Bits carrier (e.g. VESDK WIP).
-  Acceptance of a host unattended/<task> branch in -tb: pending live proof (Lynx T342 / iOS patch task).
-  Carrier must be Bits-linked WIP. No coverage fields, other comments or IM sends.
+Build: --patch-repo host|vesdk|effectsdk (default host), --target t|m (iOS, default m)
+  host-only patches default to host WIP MR auto-CI; no ttbuild comments.
+  --host-build package --template-id CHECKED_BUILD_PACKAGE_ID --project-url REPO_URL
+  invokes bytedcli bits client workflow pipeline trigger-template --template-id ID
+  --project-id ID --project-branch unattended/<lowercase task> --project-url URL
+  --env '{"CI_CODE_COVERAGE":"0"}'. Verify the Build Package template ID through normal CLI first.
+  --job-name NAME pins the producer (default build_m/build_t according to target).
+  SDK patches require an actual SDK --repo, --host-branch HOST_BRANCH and a Bits-linked
+  VESDK --carrier-mr BITS_ID --carrier-repo ies/tiktok_vesdk. Then exactly one command:
+  ttbuild <platform> pack -t TARGET -tb HOST_BRANCH -db <vesdk|effectsdk>=unattended/<task>
+  --dependency name=BRANCH adds another SDK dependency. Carrier options are refused for host-only patches.
 Wait: --timeout MIN (default 90) --poll-seconds N (default 30) [--chat-id ID (read-only)]
-  Requires completion receipt matching command, MR, time, host SHA, job, version and IPA/APK URL.
+  Host CI matches MR, commit, producer job and package URL; version comes from the artifact.
+  SDK builds match the bot receipt. No blind build/comment retries.
+Verify: mandatory before any install, checks compiled code and known LLVM/gcov/JaCoCo coverage signatures.
+  iOS --marker TEXT (repeatable, each named verbatim in patches/README.md; default TTK_UNATTENDED_TEST).
+  Android checks a retained static final boolean BuildConfig.TTK_UNATTENDED_TEST=true in DEX,
+  default class Lcom/ss/android/ugc/aweme/offline/feedbacker/BuildConfig;
+  --android-build-config DESCRIPTOR (repeatable) overrides the required classes. String-only evidence fails.
+  Reports both checks; missing markers/false or missing flag/coverage instrumentation cancels install.
 Device: --device iphone8|iphone11|s21 --bundle ID --name NAME --project OWNER [--by HOLDER]
   S21 install -r only; no uninstall/clear-data/backups. iOS installs in place, including empty slots.
   grant launches to elicit prompts, then handles system permission prompts; launch cold-stops,
   launches with compiled defaults and saves one screenshot. Lease <=90m; baseline restore/return.
 --dry-run prints every command without writes, pushes, comments, downloads, leases or device actions.
 Rerun with the same state/options to resume. Uncertain writes require readback; never blind retry.
+State v2 is required; v1 checkpoints cannot be reused to skip package verification.
 If a process was killed, verify its exact PID is gone before removing its state lock.
 `;
 

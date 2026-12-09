@@ -4,9 +4,9 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 export function unattendedBranch(task) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(task ?? '') || task.includes('..') || task.endsWith('.lock'))
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(task ?? '') || task.includes('..') || task.toLowerCase().endsWith('.lock'))
     throw Error('task must be a simple identifier; branch must be under unattended/');
-  return `unattended/${task}`;
+  return `unattended/${task.toLowerCase()}`;
 }
 
 export function unattendedDevice(platform, device) {
@@ -35,19 +35,25 @@ export function readUnattendedProof(file, { action, device, project, task, bundl
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256_000) throw Error('expected a small pipeline state file');
   const state = JSON.parse(fs.readFileSync(file, 'utf8'));
   const c = state.config, prepared = state.steps?.prepare, built = state.steps?.build;
-  const receipt = state.steps?.wait, fetched = state.steps?.fetch;
-  if (state.schema !== 1 || !c || c.task !== task || c.project !== project || c.device !== device || c.bundle !== bundle)
+  const receipt = state.steps?.wait, fetched = state.steps?.fetch, verified = state.steps?.verify;
+  if (state.schema !== 2 || !c || c.task !== task || c.project !== project || c.device !== device || c.bundle !== bundle)
     throw Error('unattended proof task/project/device/package mismatch');
   unattendedDevice(c.platform, device);
   const branch = unattendedBranch(task);
   if (prepared?.branch !== branch || !/^[a-f0-9]{40}$/.test(prepared.sha ?? '')
     || built?.hostSha !== prepared.sha || receipt?.hostSha !== prepared.sha || receipt.branch !== branch
-    || !/^ttbuild (ios|android) pack -t [A-Za-z0-9_-]+ -tb unattended\/[A-Za-z0-9._-]+(?: -db [^\s]+)*$/.test(built.command ?? '')
-    || !built.command.startsWith(`ttbuild ${c.platform} pack -t ${c.target} -tb ${branch}`)
+    || !['host-auto-ci', 'host-package', 'sdk-ttbuild'].includes(built.route)
+    || (built.route === 'sdk-ttbuild' ? !['vesdk', 'effectsdk'].includes(c['patch-repo']) || !/^ttbuild (ios|android) pack -t [A-Za-z0-9_-]+ -tb [a-zA-Z0-9_./-]+(?: -db [^\s]+)*$/.test(built.command ?? '')
+      : c['patch-repo'] !== 'host' || built.branch !== branch)
     || receipt.command !== built.command || String(receipt.bitsMr) !== String(built.bitsMr)
     || !receipt.jobId || !receipt.version || !receipt.packageUrl
     || !/^[a-f0-9]{64}$/.test(fetched?.sha256 ?? '') || fetched.jobId !== receipt.jobId)
     throw Error('unattended proof lacks matched branch, commit, build and artifact provenance');
+  if (!verified?.passed || verified.sha256 !== fetched.sha256 || verified.platform !== c.platform
+    || verified.artifact !== fetched.artifact || !verified.coverage?.checked || !verified.coverage.passed
+    || !verified.marker?.checked || !verified.marker.passed
+    || c.platform === 'android' && (!verified.androidBuildConfig?.checked || !verified.androidBuildConfig.passed))
+    throw Error('unattended proof requires passing marker/BuildConfig and coverage verification of these exact bytes');
   const root = path.dirname(fs.realpathSync(file));
   const relative = path.relative(root, fs.realpathSync(fetched.artifact));
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)
