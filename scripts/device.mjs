@@ -58,7 +58,7 @@ const options = {
   'cancel-replacement': ['bundle', 'approved-card'],
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
-  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'no-auto-alerts'],
+  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
@@ -110,14 +110,14 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
     }
     const value = args[++i];
     if (value === undefined || !textLine(value)) fail('USAGE', `missing or invalid --${name}`);
-    if (['reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
+    if (['reason', 'waiver-reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
       fail('USAGE', `--${name} requires a reason of 1–500 characters`);
     }
     if (name === 'arg' || name === 'env' || name === 'grep') {
@@ -2002,6 +2002,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       && /^[A-Z0-9]{10}$/.test(identity.applicationId.slice(0, -suffix.length));
   };
 
+  async function verifyWipeBackup(opts, app, digest = false) {
+    const bundle = app.bundle, file = opts['backup-artifact'];
+    if (!file || !path.isAbsolute(file) || path.extname(file) !== (device.ios ? '.ipa' : '.apk')) {
+      fail('BACKUP_REQUIRED', 'account wipe requires the prior APK/IPA only, never app data');
+    }
+    const backup = await device.artifact(file, device.ios);
+    const signature = device.ios && await device.signingIdentity(app);
+    if (backup.bundle !== bundle || backup.name !== app.name || backup.version !== app.version || (device.ios
+      ? !validIOSIdentity(signature, bundle) || backup.team !== signature.team || backup.applicationId !== signature.applicationId
+      : !app.sha256 || app.split || await device.hash(file) !== app.sha256)) {
+      fail('BACKUP_REQUIRED', 'backup artifact differs from installed account build');
+    }
+    if (digest) return device.hash(file);
+  }
+
   async function removeVerified(registration, app, { preserveLoan = false, card } = {}) {
     const { bundle, ...row } = registration;
     if (removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
@@ -2012,14 +2027,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     requireResult(result, 'uninstall');
     if (await device.installed(bundle, { fresh: true })) fail('REMOVE_UNVERIFIED', 'app still installed after uninstall');
     cache.drop(bundle);
-    if (preserveLoan) {
+    if (preserveLoan && row.reclaim) {
       await updateDeviceApp(bundle, row, current => { current.reclaim.removedBorrower = true; });
-    } else {
+    } else if (!preserveLoan) {
       await updateDeviceApp(bundle, row, (_, rows) => { delete rows[bundle]; });
       if (registryRow(bundle)) fail('REMOVE_UNVERIFIED', 'app absent but registration removal not verified');
     }
     logAccountAction('uninstall', bundle, card, ` previous-project=${row.project} absent=true`);
-    return { device: id, bundle, removed: true, absent: true, registry: preserveLoan ? 'prepared-reclaim' : 'cleared',
+    return { device: id, bundle, removed: true, absent: true, registry: preserveLoan ? (row.reclaim ? 'prepared-reclaim' : 'prepared-replacement') : 'cleared',
       previous: { project: row.project, name: app.name, version: app.version } };
   }
 
@@ -2187,17 +2202,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         '--expect-name', row.name, '--actual-name', app.name === alias ? row.name : app.name, '--actual-version', app.version],
       { env: { ...process.env, DEVICE_APP_RES: res } });
       if (protectedWipe) {
-        const file = opts['backup-artifact'];
-        if (!file || !path.isAbsolute(file) || path.extname(file) !== (device.ios ? '.ipa' : '.apk')) {
-          fail('BACKUP_REQUIRED', 'account wipe requires the prior APK/IPA only, never app data');
-        }
-        const backup = await device.artifact(file, device.ios);
-        const signature = device.ios && await device.signingIdentity(app);
-        if (backup.bundle !== bundle || backup.name !== app.name || backup.version !== app.version || (device.ios
-          ? !validIOSIdentity(signature, bundle) || backup.team !== signature.team || backup.applicationId !== signature.applicationId
-          : !app.sha256 || app.split || await device.hash(file) !== app.sha256)) {
-          fail('BACKUP_REQUIRED', 'backup artifact differs from installed account build');
-        }
+        await verifyWipeBackup(opts, app);
       }
       return removeVerified(row, app, { card });
     },
@@ -2887,13 +2892,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const installPath = stagedApp ?? opts.artifact;
       const inferred = !opts.name && await device.artifact(installPath);
       if (inferred) opts.name = inferred.name;
-      if (opts['fresh-container'] && (removalForbidden(opts.bundle) || protectedIdentity(opts.bundle, opts.name))) {
+      const freshCard = device.ios && opts['fresh-container'] && opts['approved-card'];
+      if (opts['fresh-container'] && (removalForbidden(opts.bundle) || !freshCard && protectedIdentity(opts.bundle, opts.name))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container never removes an account app or an S21 package');
+      }
+      if (opts['owner-waived-restore'] && (!device.ios || !opts['fresh-container'] || !textLine(opts['waiver-reason'])
+        || !opts['waiver-reason'].trim() || opts['waiver-reason'].length > 500)
+        || opts['waiver-reason'] !== undefined && !opts['owner-waived-restore']) {
+        fail('USAGE', 'owner-waived-restore requires an iOS fresh-container install and --waiver-reason of 1–500 characters');
       }
       const sha256 = stagedApp ? opts.sha256 : await device.hash(opts.artifact);
       const explicitPin = opts.sha256;
       if (!opts.sha256 && !opts['approved-card'] && !protectedIdentity(opts.bundle, opts.name)) opts.sha256 = sha256;
       const replacement = replacementFor(opts, explicitPin);
+      // The fresh-container exception always pins the incoming build, including owner reclaims.
+      if (freshCard) await accountApproval(opts, 'install', true);
       const withInspectionReceipt = async (phase, inspect) => {
         try { return await inspect(); }
         catch (error) {
@@ -2908,7 +2921,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       };
       const registration = registryRow(opts.bundle);
-      if (opts['fresh-container'] && registration && protectedIdentity(opts.bundle, registration.name, registration.project)) {
+      if (opts['fresh-container'] && !freshCard && registration && protectedIdentity(opts.bundle, registration.name, registration.project)) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container cannot remove a protected account registration');
       }
       // An owned claim can precede the first install, or outlive a physical removal.
@@ -2918,9 +2931,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, undefined, stale));
       const previous = opts['fresh-container'] && app && registration;
       if (opts['fresh-container'] && !stale && !(replacement?.reclaim?.removedBorrower && !app) && (!app || !previous
-        || (replacement ? !replacement.reclaimFor || replacement.reclaimFor !== context.project : previous.project !== context.project)
-        || protectedIdentity(opts.bundle, opts.name) || protectedIdentity(opts.bundle, app.name, previous.project)
-        || previous.name !== app.name || opts['approved-card'])) {
+        || (replacement ? !freshCard && (!replacement.reclaimFor || replacement.reclaimFor !== context.project) : previous.project !== context.project)
+        || !freshCard && (protectedIdentity(opts.bundle, opts.name) || protectedIdentity(opts.bundle, app.name, previous.project) || opts['approved-card'])
+        || previous.name !== app.name)) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container requires verified non-account installed and incoming builds; never on S21');
       }
       const original = replacement?.loan.original;
@@ -2962,6 +2975,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (previous && device.ios && !validIOSIdentity(candidate, opts.bundle)) {
         fail('SIGNATURE_OR_VERSION', 'fresh install requires a signed candidate for the exact bundle');
       }
+      // Only the existing, validated cross-project owner transfer can waive its backup.
+      const waiverOwner = previous && freshCard && opts['owner-waived-restore'] && opts['replace-approved-by']
+        && replacement?.loan.phase === 'pending' && !replacement.restoreFor && !replacement.reclaimFor
+        && replacement.row.project !== context.project && replacement.row.project === opts['replace-approved-by']
+        && replacement.loan.approvedBy === opts['replace-approved-by'] ? replacement.row.project : undefined;
+      const restoreWaiver = waiverOwner ? { owner: waiverOwner, ownerWaivedRestore: true, waiverReason: opts['waiver-reason'] } : undefined;
+      if (restoreWaiver && !validIOSIdentity(await device.signingIdentity(app), app.bundle)) {
+        fail('APP_GUARD_REFUSED', 'owner restore waiver requires a verified installed signing identity');
+      }
+      const wipedIdentity = previous && freshCard ? { name: app.name, bundle: app.bundle, version: app.version,
+        ...(restoreWaiver ? { sha256: null, digestSource: 'owner-waived-restore' }
+          : { sha256: await verifyWipeBackup(opts, app, true), digestSource: 'verified-backup-artifact' }) } : undefined;
       if (replacement && !previous && app && device.ios) {
         const installed = await device.signingIdentity(app);
         if (!validIOSIdentity(installed, opts.bundle) || installed.team !== candidate.team
@@ -3000,8 +3025,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           || JSON.stringify(await device.installed(opts.bundle, { fresh: true })) !== JSON.stringify(app)) {
           fail('APP_GUARD_REFUSED', 'installed identity or registry changed before fresh-container');
         }
-        await removeVerified(previous, app, { preserveLoan: !!replacement });
-        if (replacement) replacement.row.reclaim.removedBorrower = true;
+        if (freshCard) {
+          await accountApproval(opts, 'install', true);
+          logAccountAction('fresh-container', opts.bundle, freshCard,
+            ` previous-name=${app.name} previous-version=${app.version} previous-sha256=${wipedIdentity.sha256} digest-source=${wipedIdentity.digestSource}`
+            + (restoreWaiver ? ` waiver-owner=${restoreWaiver.owner} owner-waived-restore=true waiver-reason=${restoreWaiver.waiverReason}` : ''));
+          console.error(`res device: fresh-container approved-card=${freshCard} wiped-identity=${JSON.stringify(wipedIdentity)}`
+            + (restoreWaiver ? ` restore-waiver=${JSON.stringify(restoreWaiver)}` : ''));
+        }
+        await removeVerified(previous, app, { preserveLoan: !!replacement, ...(freshCard && { card: freshCard }) });
+        if (replacement?.reclaim) replacement.row.reclaim.removedBorrower = true;
       }
       if (stale && (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(stale) || await device.installed(opts.bundle, { fresh: true }))) {
         fail('APP_GUARD_REFUSED', 'empty slot or registration changed before install');
@@ -3045,6 +3078,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
         ...(ipaArtifact && { artifact: ipaArtifact }),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
+        ...(wipedIdentity && { wipedIdentity }),
+        ...(restoreWaiver && { restoreWaiver }),
         ...(stale && { replacedStaleRow: { project: stale.project, name: stale.name, version: stale.version } }), signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
         ...(!device.ios && { inspection: actual.inspection }),
         ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }) };
