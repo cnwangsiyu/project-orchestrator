@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createTaskSpec, createSnapshot, routePure, renderPlan, validatePlan } from '../lib/pipeline/index.mjs';
 import { companyCannotServeApprovalRef, companyCannotServeDecision } from '../lib/pipeline/personal-fallback.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const policy = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json'), 'utf8'));
@@ -71,7 +72,7 @@ for (const category of ['implement', 'implement-hard']) for (const cause of ['de
   assert.equal(personal(raw).primary.candidate.accountId, 'b');
   console.log('PASS denied main uses eligible personal b');
 }
-for (const wait of [0, 6, 15]) for (const category of ['implement', 'implement-hard']) {
+for (const wait of [0, 6, 15, 16, QUEUE_NO_WORK_DEADLINE_MIN]) for (const category of ['implement', 'implement-hard']) {
   const raw = fixture(); deny(raw);
   const a = raw.accounts.find(a => a.id === 'trae'); a.providerDenied = false;
   raw.lanes.filter(l => l.accountId === 'trae').forEach(l => Object.assign(l, {
@@ -83,7 +84,7 @@ for (const wait of [0, 6, 15]) for (const category of ['implement', 'implement-h
 for (const condition of ['late', 'stalled', 'load']) {
   const raw = fixture(); deny(raw); raw.accounts.find(a => a.id === 'trae').providerDenied = false;
   raw.lanes.filter(l => l.accountId === 'trae').forEach(l => Object.assign(l, {
-    mode: 'low-priority', readyAt: null, position: condition === 'late' ? 16 : 1,
+    mode: 'low-priority', readyAt: null, position: condition === 'late' ? QUEUE_NO_WORK_DEADLINE_MIN + 1 : 1,
     drainPerMin: condition === 'stalled' ? 0 : 1, queueState: 'queued', loadPercent: condition === 'load' ? 121 : 10 }));
   personal(raw);
   console.log(`PASS rejected TRAE ${condition} admission allows personal`);

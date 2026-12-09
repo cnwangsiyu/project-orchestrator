@@ -2,6 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 const config = JSON.parse(process.env.WORKER_EVENTS_FIXTURE);
+// Fake-hub launches record the same tuple that the production audit checks.
+// Their state belongs to the fixture's scratch shared directory.
+const launchArgs=process.argv.slice(2);
+const flag=name=>{const at=launchArgs.lastIndexOf('--'+name);return at<0?undefined:launchArgs[at+1];};
+const accountAt=launchArgs.indexOf('--account');
+const command=launchArgs.filter((_,i)=>accountAt<0||(i!==accountAt&&i!==accountAt+1))[0];
+if(command==='start'&&flag('name')) {
+  const shared=process.env.RULES_SHARED;
+  if(!shared)throw Error('fake worker transport requires its scratch RULES_SHARED');
+  const log=process.env.ROUTE_LOG_FILE||path.join(shared,'route-log.jsonl');
+  fs.mkdirSync(path.dirname(log),{recursive:true});
+  fs.appendFileSync(log,JSON.stringify({kind:'route',t:Date.now()-1,name:flag('name'),project:flag('project'),
+    category:'lookup',pick:{account:flag('account')||'main',model:flag('model'),effort:flag('effort'),
+      sandbox:flag('sandbox'),company:true}})+'\n');
+}
 if (config.stallProbe) {
   const originalNow = Date.now, interval = globalThis.setInterval;
   let elapsed = 0;

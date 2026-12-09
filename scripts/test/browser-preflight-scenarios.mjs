@@ -25,7 +25,7 @@ const env={...process.env,HOME:tmp,RULES_SHARED:tmp,CODEX_ACCOUNTS:profiles,PATH
 const run=(mode,command='start',skip=false)=>{
   fs.writeFileSync(capture,'');const began=Date.now();
   const r=spawnSync(process.execPath,['--import',preload,path.join(scripts,'codex-worker.mjs'),'--account','ttadk',command,
-    ...(command==='start'?['--cwd',tmp]:['--thread','thread-fixture']),'--effort','high','--model','fixture','--sandbox','read-only',
+    ...(command==='start'?['--cwd',tmp,'--name','browser-preflight']:['--thread','thread-fixture']),'--effort','high','--model','fixture','--sandbox','read-only',
     '--browser-origins','example.com',...(skip?['--no-browser-preflight']:[]),'reply DONE'],{env:{...env,EXTENSION_MODE:mode},encoding:'utf8',timeout:6000});
   assert.ok(Date.now()-began<5000);return {...r,rpc:fs.readFileSync(capture,'utf8')};
 };
@@ -42,7 +42,7 @@ try {
   // Read-only reports must use that channel; separate evidence files need writes.
   const out=path.join(tmp,'codex-last.md'),log=path.join(tmp,'task-evidence.jsonl');
   const report=spawnSync(process.execPath,['--import',preload,path.join(scripts,'codex-worker.mjs'),'--account','ttadk','start',
-    '--cwd',tmp,'--effort','high','--model','fixture','--sandbox','read-only','--browser-origins','example.com',
+    '--cwd',tmp,'--name','browser-preflight','--effort','high','--model','fixture','--sandbox','read-only','--browser-origins','example.com',
     '--out',out,'--log',log,'Return the readiness report in your final message.'],{env:{...env,EXTENSION_MODE:'healthy'},encoding:'utf8',timeout:6000});
   assert.equal(report.status,0,report.stderr);assert.match(fs.readFileSync(out,'utf8'),/DONE fixture completed/);
   assert.ok(fs.statSync(log).size>0);assert.match(fs.readFileSync(capture,'utf8'),/"sandbox":"read-only"/);
