@@ -18,6 +18,8 @@ export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.e
   const account=flag('account')||'main';
   const pick={account,model:flag('model'),effort:flag('effort'),sandbox:flag('sandbox'),
     company:['ttadk','trae','cursor'].includes(account)};
+  for(const field of ['account','model','effort','sandbox'])
+    if(typeof pick[field]!=='string')throw Error('mock worker route lacks '+field);
   fs.mkdirSync(path.dirname(log),{recursive:true});
   fs.appendFileSync(log,JSON.stringify({...prior,kind:'route',t:now-1,name,project:project??prior?.project,
     routeId:seat?.routeId??prior?.routeId,category:seat?.category??(flag('route-args')&&JSON.parse(flag('route-args'))[0])??prior?.category??'lookup',pick,

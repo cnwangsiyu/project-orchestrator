@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { loadDigest, parseDigest, workerInstructions } from '../lib/global-rules.mjs';
 import { WORKER_NOTES } from '../lib/fixed-worker-notes.mjs';
 const scripts = path.resolve(new URL('..', import.meta.url).pathname);

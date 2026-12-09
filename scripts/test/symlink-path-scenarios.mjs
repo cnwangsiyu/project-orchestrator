@@ -131,8 +131,8 @@ try {
     const rpc = path.join(tmp, 'rpc.jsonl'), out = path.join(linked, 'worker.md'), log = path.join(linked, 'worker.jsonl');
     const transport = path.join(scripts, 'test/fixtures/worker-guards-transport.mjs');
     const prefix = ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', 'fixture'];
-    const extra = { WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'symlink-thread', rpc }) };
-    exec([...prefix, 'start', '--cwd', linked, '--out', out, '--log', log, '--model', 'gpt-6.1-sol',
+    const extra = { WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'symlink-thread', rpc, seedRoute:true }) };
+    exec([...prefix, 'start', '--cwd', linked, '--name', 'symlink-worker', '--out', out, '--log', log, '--model', 'gpt-6.1-sol',
       '--effort', 'high', '--sandbox', 'read-only', 'Read brief.md and follow it.'], extra);
     assert.equal(rows(rpc).find(r => r.method === 'thread/start').params.cwd, real);
     assert.equal(rows(rpc).find(r => r.method === 'turn/start').params.input[0].text, `Read ${real}/source.md and follow it.`);

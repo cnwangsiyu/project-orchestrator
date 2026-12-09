@@ -47,10 +47,16 @@ let rest='';process.stdin.on('data',chunk=>{rest+=chunk;let end;while((end=rest.
 fs.writeFileSync(path.join(fakeBin, 'pgrep'), `#!${process.execPath}\nprocess.exit(process.env.CHROME_DOWN === '1' ? 1 : 0);\n`, { mode: 0o755 });
 const baseEnv = { ...process.env, RULES_SHARED:tmp, PATH:`${fakeBin}:${process.env.PATH}`, HOME: home, CODEX_ACCOUNTS: profiles, PLAYWRIGHT_EXTENSION_TOKEN_FILE: tokenFile,
   ROUTE_LOG_FILE: path.join(tmp, 'route-log.jsonl'), ORCHESTRATOR_WORKER_EVENTS: path.join(tmp, 'worker-events.jsonl') };
+const fixtureSpawn=(args,options)=>{
+  const at=args.indexOf(worker),tail=args.slice(at+1),accountAt=tail.indexOf('--account');
+  const cmd=tail.filter((_,i)=>accountAt<0||(i!==accountAt&&i!==accountAt+1))[0];
+  if(cmd==='start')args=[...args,...(args.includes('--name')?[]:['--name','fixture-browser']),...(args.includes('--model')?[]:['--model','gpt-6.1-sol']),...(args.includes('--effort')?[]:['--effort','high']),...(args.includes('--sandbox')?[]:['--sandbox','read-only'])];
+  return spawnSync(process.execPath,args,options);
+};
 const run = (capture, args, env = {}) => {
   fs.writeFileSync(capture, '');
   const launch=args[0]==='start'?[...args,'--name','fixture-browser',...(args.includes('--model')?[]:['--model','gpt-6.1-sol']),...(args.includes('--effort')?[]:['--effort','high']),...(args.includes('--sandbox')?[]:['--sandbox','read-only'])]:args;
-  const result = spawnSync(process.execPath, ['--import', transport, worker, '--account', 'trae', ...launch], {
+  const result = fixtureSpawn( ['--import', transport, worker, '--account', 'trae', ...launch], {
     cwd: root, env: { ...baseEnv, CAPTURE: capture, ...env }, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -145,7 +151,7 @@ try {
 cp.execFileSync=(bin,args)=>{if(bin==='/bin/sh'&&args[1]==='command -v traex')return '/fixture/traex\\n';if(bin==='/fixture/traex'&&args[0]==='models')return 'GPT-6.1-Sol\\n';if(bin==='/fixture/traex'&&args[0]==='plugin'&&args[1]==='list')return '';throw Error('fixture forbids external subprocess: '+bin);};
 cp.spawnSync=(bin,args)=>{if(bin==='/fixture/traex'&&args.join(' ')==='login status')return {status:0,stdout:'Logged in\\n',stderr:''};throw Error('fixture forbids external subprocess: '+bin);};syncBuiltinESMExports();`);
   const setup = (flags = []) => {
-    const r = spawnSync(process.execPath, ['--import', preload, worker, 'trae-setup', ...flags], {
+    const r = fixtureSpawn( ['--import', preload, worker, 'trae-setup', ...flags], {
       env: { ...baseEnv, HOME: setupHome, CODEX_ACCOUNTS: path.join(tmp, 'setup-accounts.json') }, encoding: 'utf8', timeout: 5000,
     });
     assert.equal(r.status, 0, r.stderr || r.stdout);
@@ -186,23 +192,23 @@ try {
   const withBin={...baseEnv,PATH:`${fakeBin}:${process.env.PATH}`};
   {
     fs.writeFileSync(capture,'');const began=Date.now();
-    const r=spawnSync(process.execPath,args,{env:{...withBin,CAPTURE:capture,CHROME_DOWN:'1'},encoding:'utf8',timeout:7000});
+    const r=fixtureSpawn(args,{env:{...withBin,CAPTURE:capture,CHROME_DOWN:'1'},encoding:'utf8',timeout:7000});
     assert.equal(r.status,1,r.stderr);assert.equal((r.stderr.match(/BLOCKED/g)||[]).length,1);assert.match(r.stderr,/Google Chrome is not running/);
     assert.equal(fs.readFileSync(capture,'utf8'),'','no hub RPC on failed preflight');assert.ok(Date.now()-began<5000);
     fs.writeFileSync(capture,'');
-    const ok=spawnSync(process.execPath,args,{env:{...withBin,CAPTURE:capture},encoding:'utf8',timeout:7000});
+    const ok=fixtureSpawn(args,{env:{...withBin,CAPTURE:capture},encoding:'utf8',timeout:7000});
     assert.equal(ok.status,0,ok.stderr);assert.match(fs.readFileSync(capture,'utf8'),/thread\/start/);
   }
-  const skip=spawnSync(process.execPath,[...args.slice(0,-1),'--no-browser-preflight',args.at(-1)],{env:{...withBin,CAPTURE:capture,CHROME_DOWN:'1'},encoding:'utf8',timeout:5000});
+  const skip=fixtureSpawn([...args.slice(0,-1),'--no-browser-preflight',args.at(-1)],{env:{...withBin,CAPTURE:capture,CHROME_DOWN:'1'},encoding:'utf8',timeout:5000});
   assert.equal(skip.status,0,skip.stderr);assert.match(fs.readFileSync(capture,'utf8'),/thread\/start/);
-  fs.writeFileSync(capture,'');const missing=spawnSync(process.execPath,args,{env:{...baseEnv,CAPTURE:capture,PLAYWRIGHT_EXTENSION_TOKEN_FILE:path.join(tmp,'missing')},encoding:'utf8',timeout:5000});
+  fs.writeFileSync(capture,'');const missing=fixtureSpawn(args,{env:{...baseEnv,CAPTURE:capture,PLAYWRIGHT_EXTENSION_TOKEN_FILE:path.join(tmp,'missing')},encoding:'utf8',timeout:5000});
   assert.equal(missing.status,1);assert.match(missing.stderr,/BLOCKED browser preflight.*pairing file is missing/);assert.equal(fs.readFileSync(capture,'utf8'),'');
   console.log('ok   TRAE preflight: Chrome down or missing pairing blocks once before RPC; explicit skip launches');
 } catch(e){fail++;console.log(`FAIL browser preflight: ${e.stack}`);}
 try {
   for (const command of ['start', 'turn']) for (const mode of ['delayed', 'failed', 'starting']) {
     const capture = path.join(tmp, `${command}-${mode}-rpc.jsonl`); fs.writeFileSync(capture, '');
-    const r = spawnSync(process.execPath, ['--import', transport, worker, '--account', 'trae', command,
+    const r = fixtureSpawn( ['--import', transport, worker, '--account', 'trae', command,
       ...(command === 'start' ? ['--cwd', tmp] : ['--thread', 'fixture-thread']),
       '--effort', 'high', '--sandbox', 'read-only', '--browser-origins', 'example.com', 'reply DONE'],
       {env:{...baseEnv,CAPTURE:capture,MCP_MODE:mode,CODEX_WORKER_MCP_READY_TIMEOUT_MS:'300'},encoding:'utf8',timeout:5000});

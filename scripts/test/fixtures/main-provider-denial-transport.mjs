@@ -29,9 +29,9 @@ globalThis.WebSocket = class {
     if (['thread/start', 'thread/resume', 'thread/read'].includes(call.method))
       result = { thread: { id: threadId, turns: this.turns, ...(config.unknownHub && this.turns.length ? { status: { type: 'unknown' } } : {}) } };
     if (['thread/start','thread/resume'].includes(call.method)) {
-      const profile=call.params.config?.permissions?.[call.params.config?.default_permissions];
+      const profile=call.params?.config?.permissions?.[call.params?.config?.default_permissions];
       if(profile) result.sandbox={type:'workspaceWrite',writableRoots:Object.keys(profile.filesystem)};
-      this.taskDir=call.params.config?.shell_environment_policy?.set?.CODEX_WORKER_TASK_DIR;
+      this.taskDir=call.params?.config?.shell_environment_policy?.set?.CODEX_WORKER_TASK_DIR;
     }
     if (call.method === 'thread/list') result = { data: [{ id: threadId, status: { type: 'idle' } }], nextCursor: null };
     if (call.method === 'account/rateLimitResetCredit/consume') result = { outcome: 'reset' };
