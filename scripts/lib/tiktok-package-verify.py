@@ -1,0 +1,245 @@
+"""Inspect test flags and instrumentation in package code, without extracting signing material."""
+import argparse
+import hashlib
+import json
+import plistlib
+import re
+import struct
+import zipfile
+import zlib
+from pathlib import Path
+
+MACH = {bytes.fromhex(x) for x in ['feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca']}
+COVERAGE = [b'__llvm_prf', b'__llvm_cov', b'__llvm_profile', b'__gcov_', b'__gcov0', b'.llvm_prf', b'.llvm_cov', b'$jacoco', b'Lorg/jacoco/']
+DEFAULT_CONFIG = 'Lcom/ss/android/ugc/aweme/offline/feedbacker/BuildConfig;'
+
+
+def manifest_metadata(buf):
+    if buf.lstrip().startswith(b'<'):
+        from xml.etree import ElementTree
+        root = ElementTree.fromstring(buf)
+        return {'bundle': root.get('package'), 'version': root.get('{http://schemas.android.com/apk/res/android}versionName')}
+    offset, strings = 8, []
+    def short(at): return struct.unpack_from('<H', buf, at)[0]
+    def uint(at): return struct.unpack_from('<I', buf, at)[0]
+    if len(buf) < 8 or short(0) != 3 or uint(4) != len(buf):
+        raise ValueError('invalid APK manifest')
+    while offset < len(buf):
+        kind, header, size = struct.unpack_from('<HHI', buf, offset)
+        if size < header or header < 8 or offset + size > len(buf):
+            raise ValueError('invalid manifest chunk')
+        if kind == 1:
+            count, flags, start = uint(offset + 8), uint(offset + 16), uint(offset + 20)
+            for index in range(count):
+                at = offset + start + uint(offset + header + index * 4)
+                if flags & 256:
+                    def length(pos):
+                        value = buf[pos]; pos += 1
+                        if value & 128: value = (value & 127) * 256 + buf[pos]; pos += 1
+                        return value, pos
+                    _, at = length(at); length_bytes, at = length(at)
+                    strings.append(buf[at:at + length_bytes].decode('utf-8'))
+                else:
+                    length_units = short(at); at += 2
+                    if length_units & 32768: length_units = ((length_units & 32767) << 16) | short(at); at += 2
+                    strings.append(buf[at:at + length_units * 2].decode('utf-16le'))
+        if kind == 0x102 and strings[uint(offset + 20)] == 'manifest':
+            start, width, count = short(offset + 24), short(offset + 26), short(offset + 28)
+            if width < 20 or offset + 16 + start + width * count > offset + size:
+                raise ValueError('manifest attributes out of range')
+            attributes = {}
+            for index in range(count):
+                at = offset + 16 + start + width * index
+                name, raw, value_type, value = strings[uint(at + 4)], uint(at + 8), buf[at + 15], uint(at + 16)
+                attributes[name] = strings[raw] if raw != 0xffffffff else strings[value] if value_type == 3 else value
+            return {'bundle': attributes.get('package'), 'version': attributes.get('versionName')}
+        offset += size
+    raise ValueError('manifest root missing')
+
+
+def dex_flags(buf, requested):
+    """Resolve static final boolean encoded values; a string occurrence cannot qualify."""
+    def uint(offset):
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('DEX offset out of range')
+        return struct.unpack_from('<I', buf, offset)[0]
+
+    def uleb(offset):
+        value = 0
+        for shift in range(0, 35, 7):
+            if offset >= len(buf):
+                raise ValueError('truncated DEX value')
+            byte = buf[offset]; offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value, offset
+        raise ValueError('invalid DEX ULEB128')
+
+    if len(buf) < 112 or not re.fullmatch(rb'dex\n0(?:35|37|38|39|40)\x00', buf[:8]) or uint(32) != len(buf) or uint(36) != 112 or uint(40) != 0x12345678:
+        raise ValueError('unsupported or malformed DEX header')
+    if hashlib.sha1(buf[32:]).digest() != buf[12:32] or zlib.adler32(buf[12:]) & 0xffffffff != uint(8):
+        raise ValueError('DEX checksum mismatch')
+    strings_count, strings_off = uint(56), uint(60)
+    types_count, types_off = uint(64), uint(68)
+    fields_count, fields_off = uint(80), uint(84)
+    classes_count, classes_off = uint(96), uint(100)
+    for count, offset, width in [(strings_count, strings_off, 4), (types_count, types_off, 4), (fields_count, fields_off, 8), (classes_count, classes_off, 32)]:
+        if offset + count * width > len(buf):
+            raise ValueError('DEX table out of range')
+
+    def string(index):
+        if index >= strings_count:
+            raise ValueError('invalid DEX string index')
+        _, offset = uleb(uint(strings_off + 4 * index))
+        end = buf.find(b'\0', offset)
+        if end < 0:
+            raise ValueError('unterminated DEX string')
+        return buf[offset:end].decode('utf-8', errors='replace')
+
+    def typename(index):
+        if index >= types_count:
+            raise ValueError('invalid DEX type index')
+        return string(uint(types_off + index * 4))
+
+    found = []
+    for index in range(classes_count):
+        base = classes_off + index * 32
+        descriptor = typename(uint(base))
+        if descriptor not in requested:
+            continue
+        offset, values_off = uint(base + 24), uint(base + 28)
+        if not offset:
+            continue
+        counts = []
+        for _ in range(4):
+            count, offset = uleb(offset); counts.append(count)
+        static_fields, field_index = [], 0
+        for _ in range(counts[0]):
+            delta, offset = uleb(offset); access, offset = uleb(offset); field_index += delta
+            if field_index >= fields_count:
+                raise ValueError('invalid DEX field index')
+            field_base = fields_off + field_index * 8
+            owner, kind, name = struct.unpack_from('<HHI', buf, field_base)
+            if typename(owner) != descriptor:
+                raise ValueError('DEX static field owner mismatch')
+            static_fields.append((string(name), typename(kind), access))
+        values = []
+        if values_off:
+            count, offset = uleb(values_off)
+            if count > len(static_fields):
+                raise ValueError('too many DEX static values')
+            for _ in range(count):
+                if offset >= len(buf):
+                    raise ValueError('truncated DEX static value')
+                tag = buf[offset]; offset += 1; kind, arg = tag & 31, tag >> 5
+                if kind == 31:
+                    if arg > 1:
+                        raise ValueError('invalid DEX boolean')
+                    values.append((kind, arg))
+                elif kind == 30:
+                    values.append((kind, None))
+                elif kind in [0, 2, 3, 4, 6, 16, 17, 21, 22, 23, 24, 25, 26, 27]:
+                    end = offset + arg + 1
+                    if end > len(buf):
+                        raise ValueError('truncated DEX scalar')
+                    values.append((kind, int.from_bytes(buf[offset:end], 'little'))); offset = end
+                else:
+                    raise ValueError('unsupported BuildConfig static initializer')
+        for index, (name, field_type, access) in enumerate(static_fields):
+            if name == 'TTK_UNATTENDED_TEST':
+                encoded = values[index] if index < len(values) else (31, 0)
+                found.append({'class': descriptor, 'field': name, 'value': encoded == (31, 1),
+                              'validBooleanConstant': field_type == 'Z' and access & 0x18 == 0x18 and encoded[0] == 31})
+    return found
+
+
+def inspect(artifact, platform, markers, configs, expected_bundle=None):
+    report = {'schema': 1, 'platform': platform, 'artifact': str(artifact), 'passed': False,
+              'marker': {'checked': False, 'passed': False, 'required': markers, 'found': {m: [] for m in markers}},
+              'coverage': {'checked': False, 'passed': False, 'instrumented': []},
+              'androidBuildConfig': {'checked': False, 'passed': False, 'required': configs, 'fields': []}, 'codeFiles': []}
+    digest = hashlib.sha256()
+    with artifact.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    report['sha256'] = digest.hexdigest()
+    try:
+        with zipfile.ZipFile(artifact) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError('duplicate ZIP paths')
+            if platform == 'ios':
+                infos = [n for n in names if re.fullmatch(r'Payload/[^/]+\.app/Info.plist', n)]
+                if len(infos) != 1:
+                    raise ValueError('expected one IPA application Info.plist')
+                info = plistlib.loads(archive.read(infos[0]))
+                metadata = {'bundle': info.get('CFBundleIdentifier'), 'version': info.get('CFBundleShortVersionString')}
+            else:
+                metadata = manifest_metadata(archive.read('AndroidManifest.xml'))
+            report.update(metadata)
+            if not metadata['version'] or not metadata['bundle'] or expected_bundle and metadata['bundle'] != expected_bundle:
+                raise ValueError('package metadata/version/bundle mismatch')
+            for info in archive.infolist():
+                name = info.filename
+                if info.is_dir():
+                    continue
+                if platform == 'ios':
+                    # Provisioning profiles, certificates and signature directories are never opened.
+                    if not name.startswith('Payload/') or '/_CodeSignature/' in name or Path(name).suffix.lower() in ['.mobileprovision', '.provision', '.provisionprofile', '.cer', '.crt', '.der', '.p12', '.pfx', '.p8', '.p7b', '.p7c', '.pem', '.key', '.keystore', '.jks']:
+                        continue
+                    with archive.open(info) as stream:
+                        if stream.read(4) not in MACH:
+                            continue
+                    if info.file_size > 1 << 30:
+                        raise ValueError('Mach-O exceeds inspection size limit')
+                    buf = archive.read(info)
+                    if len(buf) < 28:
+                        raise ValueError('truncated Mach-O')
+                else:
+                    if not re.fullmatch(r'classes[0-9]*\.dex', name) and not (name.startswith('lib/') and name.endswith('.so')):
+                        continue
+                    if info.file_size > 1 << 30:
+                        raise ValueError('APK code exceeds inspection size limit')
+                    buf = archive.read(info)
+                    if name.endswith('.so') and (len(buf) < 52 or buf[:4] != b'\x7fELF'):
+                        raise ValueError('malformed native APK library')
+                    if name.endswith('.dex'):
+                        report['androidBuildConfig']['fields'] += [{**row, 'dex': name} for row in dex_flags(buf, configs)]
+                report['codeFiles'].append(name)
+                for marker in markers:
+                    if marker.encode() in buf:
+                        report['marker']['found'][marker].append(name)
+                signatures = [p.decode() for p in COVERAGE if p in buf]
+                if signatures:
+                    report['coverage']['instrumented'].append({'file': name, 'signatures': signatures})
+            if not report['codeFiles']:
+                raise ValueError('package contains no inspected code')
+            report['coverage'].update(checked=True, passed=not report['coverage']['instrumented'])
+            if platform == 'ios':
+                report['marker'].update(checked=True, passed=bool(markers) and all(report['marker']['found'].values()))
+                flag_ok = report['marker']['passed']
+            else:
+                fields = report['androidBuildConfig']['fields']
+                flag_ok = bool(fields) and all(f['value'] and f['validBooleanConstant'] for f in fields) and set(configs) == {f['class'] for f in fields}
+                report['androidBuildConfig'].update(checked=True, passed=flag_ok)
+                report['marker'].update(checked=True, passed=not markers or all(report['marker']['found'].values()))
+                flag_ok = flag_ok and report['marker']['passed']
+            report['passed'] = flag_ok and report['coverage']['passed']
+    except (ValueError, zipfile.BadZipFile, KeyError, struct.error, IndexError) as error:
+        report['error'] = str(error)
+    return report
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--artifact', required=True, type=Path)
+    parser.add_argument('--platform', required=True, choices=['ios', 'android'])
+    parser.add_argument('--marker', action='append', default=[])
+    parser.add_argument('--android-build-config', action='append')
+    parser.add_argument('--report', required=True, type=Path)
+    parser.add_argument('--expected-bundle')
+    args = parser.parse_args()
+    result = inspect(args.artifact, args.platform, args.marker, args.android_build_config or [DEFAULT_CONFIG], args.expected_bundle)
+    with args.report.open('x') as stream:
+        json.dump(result, stream, indent=2); stream.write('\n')
+    print(json.dumps(result))

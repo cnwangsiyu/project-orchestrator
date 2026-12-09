@@ -29,6 +29,7 @@ import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './r
 import { lastDeviceAppVersion, logDeviceAppVersion } from './res/device-app-history.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
 import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
+import { readUnattendedProof } from './lib/tiktok-unattended-proof.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -57,7 +58,7 @@ const options = {
   'cancel-replacement': ['bundle', 'approved-card'],
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
-  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'fresh-container', 'no-auto-alerts'],
+  install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
@@ -67,7 +68,7 @@ const options = {
   tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
-  terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
+  terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
@@ -702,9 +703,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function persistedIOSProof(opts, app, row = registryRow(app.bundle)) {
-    const proof = row?.installProof;
+    const proof = opts['unattended-proof'] ? row?.unattendedInstallProof : row?.installProof;
     if (!proof || proof.project !== row.project || proof.task !== row.task
-      || proof.cardId !== opts['approved-card']) return;
+      || proof.cardId !== (opts['unattended-proof'] ? 'unattended-branch' : opts['approved-card'])) return;
     const identity = installedProofIdentity(app, await device.signingIdentity(app));
     if (matchesInstallProof(proof, identity)) return proof;
   }
@@ -899,8 +900,25 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
+    let unattended;
+    if (opts['unattended-proof']) {
+      if (opts['approved-card'] || replacement || opts['fresh-container'] || opts.arg || opts.env || opts.activity
+        || accountHost && !profile.inPlaceOnlyApps?.includes(bundle)) {
+        fail('PROTECTED_APP', 'unattended proof permits only a same-owner in-place install or cold-stop');
+      }
+      try {
+        unattended = readUnattendedProof(opts['unattended-proof'], { action, device: id,
+          project: context.project, task: context.task, bundle, sha256: opts.sha256, artifact: opts.artifact });
+      } catch (error) { fail('PROTECTED_APP', error.message); }
+      approval = { unattended: true, requiresInstalledSha: action === 'terminate', check: ({ installedSha256 }) => {
+        if (installedSha256 !== unattended.sha256) fail('PROTECTED_APP', 'cold-stop requires the exact installed unattended package');
+        return { unattended: true };
+      } };
+    }
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
-    if (leaseUi) {
+    if (unattended && (!protectedApp || accountHost && profile.inPlaceOnlyApps?.includes(bundle))) {
+      // The proof changes package/stop admission only, never the launch guard.
+    } else if (leaseUi) {
       // Navigation is lease-scoped; package and diagnostic actions still use their card paths.
     } else if (!device.ios && action === 'screenrecord' && (!protectedApp || accountHost)) {
       approval = await accountApproval(opts, action, false);
@@ -924,7 +942,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = leaseUi || cardId || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null;
+    const row = leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null;
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
@@ -1007,7 +1025,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           '--reclaim-owner', context.project, '--reclaim-task', context.task] : [])],
       { env: { ...process.env, DEVICE_APP_RES: res } });
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
-    if (!app && (action !== 'install' || protectedApp && !cardId || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
+    if (!app && (action !== 'install' || protectedApp && !cardId && !unattended || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
     if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
     if (action === 'prepare-replacement' && app.sha256 && !app.split) approval.check({ restoreSha256: app.sha256 });
@@ -1019,6 +1037,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = approval.check({ installedSha256, allowInstalledRestore });
     }
+    if (unattended) logAccountAction(action, bundle, undefined, ` unattended-branch=${unattended.branch} job=${unattended.jobId}`);
     if (cardId && (approvedUiActions.has(action) || ['alert', 'screenrecord'].includes(action))) onApproval?.(approval.decision);
     else if (cardId && !packageOperation || leaseUi && ['wake', 'launch', 'open-url', 'screenshot'].includes(action)) {
       logAccountAction(action, bundle, cardId);
@@ -3078,17 +3097,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       const identity = device.ios && iosInstallIdentity(actual);
-      if (device.ios && opts['approved-card']) {
-        const proof = { schema: 1, sha256, cardId: opts['approved-card'], project: recipient, task: recipientTask,
+      if (device.ios && (opts['approved-card'] || opts['unattended-proof'])) {
+        const proof = { schema: 1, sha256, cardId: opts['approved-card'] ?? 'unattended-branch', project: recipient, task: recipientTask,
           identity: installedProofIdentity(actual, await device.signingIdentity(actual)), observedAt: receipt.observedAt };
         if (!matchesInstallProof(proof, proof.identity)) fail('INSTALL_UNVERIFIED', 'installed signing/container identity could not be bound', receipt);
         const { bundle, ...expected } = registryRow(actual.bundle) ?? {};
         if (expected.project !== recipient || expected.task !== recipientTask || expected.name !== actual.name || expected.version !== actual.version) {
           fail('INSTALL_UNVERIFIED', 'registry changed before install proof binding', receipt);
         }
-        try { await updateDeviceApp(actual.bundle, expected, current => { current.installProof = proof; }); }
+        const proofField = opts['unattended-proof'] ? 'unattendedInstallProof' : 'installProof';
+        try { await updateDeviceApp(actual.bundle, expected, current => { current[proofField] = proof; }); }
         catch (error) { fail('INSTALL_UNVERIFIED', `install proof binding failed: ${error.message}`, receipt); }
-        if (JSON.stringify(registryRow(actual.bundle)?.installProof) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'install proof registry readback failed', receipt);
+        if (JSON.stringify(registryRow(actual.bundle)?.[proofField]) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'install proof registry readback failed', receipt);
         receipt.installProof = proof;
       }
       if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, developerSigned: candidate.developerSigned });
