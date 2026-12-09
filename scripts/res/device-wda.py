@@ -26,7 +26,8 @@ class RunnerMismatch(WdaUnavailable):
 
 class SessionFailure(WdaUnavailable):
     def __init__(self, status, stage, reason, **details):
-        self.result = dict(status=status, reasonCode=status, stage=stage, reason=reason, **details)
+        details.setdefault('reasonCode', status)
+        self.result = dict(status=status, stage=stage, reason=reason, **details)
 
 
 class InvalidSession(ReadbackError):
@@ -627,16 +628,20 @@ def manage_session(tool, target, override, config, width, height):
                     errors.seek(0)
                     diagnostic = errors.read(65536).decode('utf-8', errors='replace')
                     reason = 'XCTest exited before WDA was ready'
+                    reason_code = 'XCTEST_EXITED'
                     if 'No such option' in diagnostic or 'Usage:' in diagnostic:
                         reason = 'XCTest command rejected its arguments'
+                        reason_code = 'XCTEST_ARGUMENTS_REJECTED'
                     elif 'Tunnel' in diagnostic or 'tunnel' in diagnostic:
                         reason = 'XCTest device tunnel unavailable'
+                        reason_code = 'XCTEST_TUNNEL_UNAVAILABLE'
                     elif 'trust' in diagnostic.lower() or 'provision' in diagnostic.lower():
                         reason = 'XCTest developer trust or provisioning unavailable'
+                        reason_code = 'XCTEST_TRUST_OR_PROVISIONING_UNAVAILABLE'
                     safe = '\n'.join('[sensitive XCTest diagnostic omitted]' if re.search(
                         r'password|passwd|secret|token|api_?key|access_?key|credential|auth|key|账号密码|密码|口令|密钥|令牌', line, re.I)
                         else line for line in diagnostic.splitlines())[-2048:]
-                    raise SessionFailure('WDA_START_FAILED', 'xctest', reason, exitCode=process.returncode, diagnostic=safe)
+                    raise SessionFailure('WDA_START_FAILED', 'xctest', reason, reasonCode=reason_code, exitCode=process.returncode, diagnostic=safe)
                 try:
                     status = client.verify_runner(runner)
                     break
@@ -644,7 +649,7 @@ def manage_session(tool, target, override, config, width, height):
                     raise SessionFailure('RUNNER_IDENTITY_MISMATCH', 'runner-status', 'WDA status does not match the registered runner bundle') from None
                 except (WdaUnavailable, OSError, http.client.HTTPException):
                     if not process or time.monotonic() >= deadline:
-                        raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready') from None
+                        raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY') from None
                     time.sleep(0.25)
             def checked(session):
                 if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
@@ -674,7 +679,7 @@ def manage_session(tool, target, override, config, width, height):
                         session = create()
                         configure(session)
             except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
-                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session') from None
+                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session', reasonCode='SESSION_BIND_FAILED') from None
             print(session, flush=True)
             sys.stdin.read(1)
         finally:

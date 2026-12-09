@@ -1084,7 +1084,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       // Retry only unreadable runner/session state, before any app action.
       // Identity and configuration mismatches remain explicit refusals.
-      const recoverable = ['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE'].includes(failure.status)
+      const recoverable = (['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE'].includes(failure.status)
+        || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
         && !['RUNNER_IDENTITY_MISMATCH'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
       if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
@@ -1223,7 +1224,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
-          ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y (display points; inspect a fresh screenshot)` }),
+          ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
         });
       }
