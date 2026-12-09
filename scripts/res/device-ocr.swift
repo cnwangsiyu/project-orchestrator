@@ -14,11 +14,26 @@ do {
     recognition.recognitionLevel = .accurate
     recognition.usesLanguageCorrection = false
     try VNImageRequestHandler(cgImage: image).perform([recognition])
-    let matches = (recognition.results ?? []).compactMap { row -> [String: Double]? in
+    let matches = try (recognition.results ?? []).flatMap { row -> [[String: Double]] in
         guard let candidate = row.topCandidates(1).first,
-              candidate.confidence >= 0.5, candidate.string == text else { return nil }
-        let box = row.boundingBox
-        return ["x": box.minX, "y": 1 - box.maxY, "width": box.width, "height": box.height]
+              candidate.confidence >= 0.5, !text.isEmpty else { return [] }
+        // Vision can group adjacent controls into one line. Match a complete
+        // text span and use its own box, rather than tapping the line centre.
+        var boxes: [[String: Double]] = []
+        var search = candidate.string.startIndex..<candidate.string.endIndex
+        while let span = candidate.string.range(of: text, options: .literal, range: search) {
+            let left = span.lowerBound == candidate.string.startIndex
+                || !candidate.string[candidate.string.index(before: span.lowerBound)].isLetter
+                && !candidate.string[candidate.string.index(before: span.lowerBound)].isNumber
+            let right = span.upperBound == candidate.string.endIndex
+                || !candidate.string[span.upperBound].isLetter && !candidate.string[span.upperBound].isNumber
+            if left && right, let rectangle = try candidate.boundingBox(for: span) {
+                let box = rectangle.boundingBox
+                boxes.append(["x": box.minX, "y": 1 - box.maxY, "width": box.width, "height": box.height])
+            }
+            search = span.upperBound..<candidate.string.endIndex
+        }
+        return boxes
     }
     let output = try JSONSerialization.data(withJSONObject: ["matches": matches])
     FileHandle.standardOutput.write(output)

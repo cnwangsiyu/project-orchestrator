@@ -111,7 +111,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
 
   update({ wdaMatches: 0, ocrMatches: [{ x: 0.1, y: 0.2, width: 0.1, height: 0.05 }], ocrReads: 0 });
   const ocrStart = calls().length;
-  const hit = pass(...tapArgs, '--element-text', '60s');
+  const hit = pass(...tapArgs, '--target', 'text:60s');
   assert.equal(hit.resolution, 'screenshot-vision');
   assert.equal(hit.point.x, 62.1);
   assert.ok(Math.abs(hit.point.y - 201.6) < 0.0001);
@@ -141,7 +141,9 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   update({ wdaMatches: 0 });
   blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--element-id', '60s');
   assert.equal(read().ocrReads, 0, 'identifier does not trigger OCR');
-  const coordinates = pass(...tapArgs, '--x', '20', '--y', '40');
+  blocked('USAGE', ...tapArgs, '--target', 'point:20,40', '--x', '20', '--y', '40');
+  blocked('USAGE', ...tapArgs, '--target', 'point:bad');
+  const coordinates = pass(...tapArgs, '--target', 'point:20,40');
   assert.equal(coordinates.resolution, 'coordinates');
   assert.deepEqual(coordinates.point, { x: 20, y: 40 });
 });

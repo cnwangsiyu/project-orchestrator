@@ -64,7 +64,7 @@ const options = {
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
+  tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
@@ -2412,6 +2412,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: opts.bundle, out, foreground: true, ...(!approved && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     },
     tap: async opts => {
+      if (opts.target !== undefined) {
+        if (['x', 'y', 'element-text', 'element-desc', 'element-id'].some(key => opts[key] !== undefined)) {
+          fail('USAGE', '--target cannot be combined with another tap selector');
+        }
+        const selector = /^(text|desc|id):(.+)$/.exec(opts.target);
+        const point = /^point:(\d{1,5}),(\d{1,5})$/.exec(opts.target);
+        if (selector) opts = { ...opts, ['element-' + selector[1]]: selector[2] };
+        else if (point) opts = { ...opts, x: point[1], y: point[2] };
+        else fail('USAGE', '--target needs text:/desc:/id:VALUE or point:X,Y');
+      }
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
       const pointTap = opts.x !== undefined || opts.y !== undefined;
       if (pointTap ? kinds.length || opts['row-text'] || ![opts.x, opts.y].every(v => /^\d{1,5}$/.test(v ?? '')) : kinds.length !== 1) {
