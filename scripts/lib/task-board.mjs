@@ -261,7 +261,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   project = resolveProject(project, facts.launches);
   const groups = new Map(), launchMap = new Map(facts.launches.map(launch => [workerKey(launch), launch]));
   for (const event of [...facts.events].sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))) {
-    if (isOwnerAlert(event)) continue;
+    if (isOwnerAlert(event) || event.account === 'monitor' || event.kind === 'hook-health' || !event.thread && !event.runId) continue;
     if (thread && event.thread !== thread || account && event.account !== account) continue;
     const key = workerKey(event);
     if (!groups.has(key)) groups.set(key, []);
@@ -285,7 +285,8 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const inferredId = manual?.id ?? defaults.task ?? latest?.task ?? existing?.id ?? defaults.name ?? latest?.name;
       const id = canonicalTask(board, inferredId)?.id ?? inferredId;
       if (!id) continue;
-      publicId(id, 'task');
+      try { publicId(id, 'task'); }
+      catch { console.warn('board: skipping worker event with invalid task id'); continue; }
       const stateRows = events.filter(event => stateEvent(event.event)), stateRow = stateRows.at(-1);
       const eventAt = stateRow?.t ?? launch?.t ?? 0;
       if (!existing && !manual && archived.has(id) && eventAt <= archived.get(id)) continue;
