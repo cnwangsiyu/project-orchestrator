@@ -89,10 +89,11 @@ def parse_tree_ps(listing):
 
 
 class TreeUsage:
-    def __init__(self, run_id, cores, *, emit=None):
+    def __init__(self, run_id, cores, *, emit=None, alert_suppressed=None):
         self.run_id = run_id
         self.cores = cores
         self.emit = emit if emit is not None else self.stream
+        self.alert_suppressed = alert_suppressed
         self.warning = None
         self.last_sample = self.over_since = None
         self.samples = self.missed = 0
@@ -131,7 +132,9 @@ class TreeUsage:
             if offender["cpuPercent"] > self.top.get(name, {}).get("cpuPercent", -1):
                 self.top[name] = offender
         self.top = dict(sorted(self.top.items(), key=lambda item: -item[1]["cpuPercent"])[:5])
-        if usage["cpuPercent"] > self.cores * 200:
+        if self.alert_suppressed and self.alert_suppressed(at):
+            self.over_since = None
+        elif usage["cpuPercent"] > self.cores * 200:
             if self.over_since is None or now - self.last_sample > TREE_SAMPLE_SECONDS * 2:
                 self.over_since = now
             if self.warning is None and now - self.over_since >= TREE_ALERT_SECONDS:

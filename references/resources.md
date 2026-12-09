@@ -88,6 +88,64 @@ Preserve the exact controller verdict at rounded bounds when contexts match; alt
 
 ## Choosing the execution host
 
+### Simulator boot costs
+
+Both Darwin controllers use `scripts/res/simulator-costs.json`. These are
+reservations for admission, not estimates of peak runnable-process count.
+Memory and disk keep the task's declared weights throughout.
+
+| Phase | CPU reservation | Duration / exit condition | Test readiness |
+| --- | --- | --- | --- |
+| Cold create/prewarm | Exclusive host; admission charge of 8 cores, bounded by host size | At least 180 s, then matching successful boot/quiet receipt with load1 < 4; no automatic time expiry | Ensure records success only after verified shutdown and quiet host |
+| Retained warm boot | Exclusive host; admission charge of 8 cores, bounded by host size | 300 s from execution phase start, then declared cores | Tests start after 180 s; lease remains priced through 300 s |
+| Already built tests after warm window | Declared cores | Normal lease lifetime and measured headroom | Same retained UDID |
+| Compile only (`--sim-boot none`) | Declared cores | Normal lease lifetime | No simulator boot |
+
+An unstarted simulator phase retains the host reservation. New boot admission
+requires an empty host. Warm expiry permits ordinary compute against measured
+headroom; a new simulator boot still waits for the host to empty. The owner
+alert timer ignores the priced phase and 30 s grace, then requires 30 continuous
+seconds above 2× declared CPU. CPU telemetry remains visible during boot.
+
+Measured 2026-12-08 on the 10-core Mini2: VAK W1446 run `ceb249e8`, two-core
+lease, one retained device, build first and fixed 180 s settle, 59 samples at
+5 s. Load5 at +1/+2/+3 min was 36.2/33.1/27.4; load1 returned below 4 at
+294.44 s. All 12 scenarios passed; the test-phase load1/load5 peak was 13.4/8.1
+(old combined build/boot flow 251/88). Host `mds_stores` peaked at 267.8% CPU,
+about 2.7 cores. Earlier cold creation peaked at load1/load5 190.8/72.8 and did
+not prove a finite quiet settle time. Cold therefore remains exclusive until
+verified quiet completion. Source: video-agent task
+`W1446-ios-host-gate-one-simulator/report.md`; VAK retained/serial-lock commit
+`040d57e6b`. These measurements do not justify treating boot as a two-core job.
+
+The owned `kit-sim-probe` on macOS 27.2.1 / Xcode 27.1 / iOS 27.1 compared the
+same warm device before and after moving only its custom set to a `.noindex`
+path. Peak load1/load5 was 117.5/53.6 before and 71.1/38.9 after. Host
+`mds_stores` appeared in the top 15 for two 5 s samples before (peak 1.5%) and
+one after (peak 0.3%); this blank device supplied little measurable Spotlight
+work in either 300 s window. Unequal starting load confounds the load comparison,
+so no causal whole-host speedup or VAK indexing fraction is claimed.
+
+A separate positive control proved exclusion: an owned text file was indexed
+before the folder was renamed `.noindex`; its result disappeared after rename,
+new content stayed unindexed, and an outside control indexed. Cleanup verified
+all owned probe devices/folders absent, within a total lease budget below
+15 minutes. Evidence: rules task `R-mini2-sim-lease-cost/spotlight-comparison.json`
+and `noindex-positive-control.json`. The retained helper now creates only its
+own per-project device sets under `KitSimulators.noindex` and selects them with
+`simctl --set`; it never moves the default device set or another project's
+device.
+
+Apple [QA1497](https://developer.apple.com/library/archive/qa/qa1497/_index.html)
+documents `.noindex` names, while warning that exclusions can change. Installed
+`simctl` help documents custom `--set`, `create` and `bootstatus -d`.
+`mdutil(1)` documents volume controls, so it was not used for a directory.
+The current macOS positive control supplies the recursive/existing-index proof.
+No supported wallpaper/poster/widget disable switch or migration-warning repair
+was established; no guest service/defaults change was made. Bootstatus exit and
+host readiness are checked separately from warning text. See the retained
+workflow in [mini2-runner.md](../docs/mini2-runner.md#simulator-boot-pricing-and-retained-devices).
+
 For compute briefs, ask `res place` (or use `claim-any`) instead of naming a machine; name a machine only with a stated reason.
 
 ```sh

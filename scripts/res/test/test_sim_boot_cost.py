@@ -35,4 +35,12 @@ class BootCostTests(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(ValueError):m.sim_effective_cost(lease,100)
         self.assertEqual(m.sim_effective_cost({'weights':[.25,2,0]},100),[.25,2,0])
 
+    def test_alert_grace_is_separate_from_reservation_expiry(self):
+        lease=m.sim_begin(self.lease(),100)
+        self.assertEqual(m.sim_effective_cost(lease,400),[2,8,16])
+        self.assertTrue(m.sim_alert_suppressed(lease,429.9))
+        self.assertFalse(m.sim_alert_suppressed(lease,430))
+        self.assertFalse(m.sim_alert_suppressed({},100))
+        self.assertTrue(m.sim_alert_suppressed(self.lease('cold'),10000))
+
 if __name__=='__main__':unittest.main()

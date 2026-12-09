@@ -37,15 +37,72 @@ process group would delay non-CPU work too, miss external services and can
 hit the command's wall timeout. The fixture-safety `--idle-only` mode requires
 an empty queue, claims without waiting, and yields to a competing mini2 claimant.
 
-Simulator leases serialize the shared CoreSimulator service on this dedicated
-runner account; don't manually boot a simulator while one is held. The default
-limit is one newly booted UDID at ≤4 cores, two otherwise; inventory includes
+Simulator boot phases serialize the shared CoreSimulator service on this dedicated
+runner account; don't manually boot a simulator while one is held. The limit
+is one newly booted UDID per priced simulator lease; inventory includes
 Booting/Booted/Shutting Down. The monitor maps booted devices to `launchd_sim`
 via the device path or that simulator's service PID table and follows host
 PPIDs, not the build PGID. Unmapped UDIDs are explicit in the receipt; their CPU
 is not guessed. A count above the lease budget cancels the build and the runner
 shuts down only its observed new UDIDs, never a baseline device or an unproved
 post-run boot. Exit and shutdown readback are required for release.
+
+## Simulator boot pricing and retained devices
+
+`scripts/res/simulator-costs.json` is the shared policy for Mini2 and the main
+mini. Warm boot reserves the host's cores for 300 seconds, then uses the
+declared CPU/memory/disk weights. Cold creation reserves the host until a
+matching settled receipt is accepted or the run exits with verified shutdown.
+Admission requires room for eight cores (or all cores on a smaller host), an
+empty host for a new boot, and the usual memory/disk/pressure/freshness gates.
+An active boot excludes other compute; after the warm window, ordinary compute
+can use measured headroom. Starting another simulator boot still requires an
+empty host. The measured rationale and uncertainty are in
+[`references/resources.md`](../references/resources.md#simulator-boot-costs).
+
+`xcode-ios-sim-compile` conservatively carries a pending warm price by default.
+Use `--sim-boot none` for work that only compiles. An explicit `warm` or `cold`
+starts the phase just before execution, after upload; an implicit pending
+phase keeps the host reserved until it is explicitly started or returned.
+Compile first, then run simulator tests so dependency installation and builds
+do not consume the boot settle window.
+
+```sh
+# Create and prewarm once; subsequent calls return the same host/project UDID.
+scripts/res/res sim ensure --project example --runtime com.apple.CoreSimulator.SimRuntime.iOS-27-1 \
+  --device-type com.apple.CoreSimulator.SimDeviceType.iPhone-Duo
+scripts/res/res sim list --project example
+
+# Run already-built tests through the normal scanned Mini2 source runner.
+scripts/res/res sim run --project example --repo /absolute/test-source \
+  --allowlist /absolute/test-allowlist.json --out /absolute/simulator-evidence \
+  -- bash -c 'xcrun simctl --set "$KIT_SIM_DEVICE_SET" spawn "$KIT_SIM_UDID" /absolute/guest-test'
+```
+
+Use the quoted-shell form when referring to `KIT_SIM_UDID` or
+`KIT_SIM_DEVICE_SET`; these are injected for the test command on its host.
+`--host local` selects the same helper and pricing on the main mini for a
+recorded main-only requirement; local runs use the caller's working directory.
+Mini2 is the default for unsigned tests. `sim ensure` stages only the two
+tracked helper files; `sim run` uses the caller's scanned repo/allowlist.
+
+Devices live in the real account's
+`~/Library/Developer/CoreSimulator/KitSimulators.noindex/projects/<project-hash>/devices`.
+The helper uses `simctl --set`, a nonblocking host lock, and a host/project
+ownership record. It never erases, deletes or replaces a retained device.
+Changing the requested runtime or device type fails with a mismatch. Ensure
+boots once, waits at least 180 seconds, verifies shutdown and waits for host
+load1 below 4 before recording prewarm success. A warm run waits 180 seconds
+before tests and retains its lease through the full 300-second price window.
+Every run verifies shutdown; unverified shutdown retains the reservation.
+Custom device sets participate in run telemetry and owned-device cleanup.
+
+Over-lease owner alerts keep CPU samples but reset the sustained-use timer
+through the priced boot phase and a 30-second grace. A new warning needs
+30 continuous seconds above twice the declared cores after that grace. Other
+ownership, cleanup and host-health alerts keep their existing rules. Explicit
+cold completion requires the lease generation/run ID, `settled=true`, integer
+`bootStatusExit=0`, load1 below 4 and the minimum 180-second duration.
 
 ## Admission and lifetime
 
@@ -59,7 +116,7 @@ Clean completion removes the run's source workspace, uploaded bundle and cache w
 
 After the build exits, the runner signals individually attributed descendants and rechecks each recorded process identity before sending TERM or escalating to KILL. Only observed owned survivors extend the post-exit check, up to 60 seconds total. Once requested artifacts are verified, cleanup retries open-file checks with bounded backoff and runs reconciliation inline if cleanup remains unproved. The summary records each check and any holder PIDs and process names. A verified successful build returns 0 once cleanup is proved and the lease is returned. A persistent holder retains the run for later reconciliation.
 
-If SSH loses the execute reply (exit 255), the runner checks for the remote terminal receipt without replaying the build. On healthy monitor ticks, dead local holders are moved out of active holds and retried even when no new build is queued. Their reservations still count until the exact UUID and lease generation have a clean receipt. The monitor can confirm an existing clean receipt, clean a verifiably never-launched run, or recover a terminal run's build log and exact requested artifacts before guarded cleanup. It leaves launched runs with no receipt for manual reconciliation. A terminal `process-identity-changed` or `process-or-metric-evidence-unavailable` observation can be retried automatically only after every recorded PID has disappeared, on the original boot, with resolved ancestry and no open scratch. Live or reused PIDs and unreadable process evidence retain the reservation. `node scripts/mini2-run.mjs auto-reconcile <run-UUID>` resolves the exact dead pending holder; the monitor's full JSON candidate remains supported and checks the complete recorded identity. Other `cleanupReady:false` failures retain their existing reconciliation rules; it does not guess missing artifact lists or infer cleanup from a missing run directory. A failed recovery logs a typed reason and waits 5, 10, 20, 40, then 60 minutes between retries of that exact lease generation. A timeout stops the monitor's recovery process group, including its SSH child. `res status` shows each stale cleanup reservation's age, owner, run ID and latest reason without contacting mini2.
+If SSH loses the execute reply (exit 255), the runner checks for the remote terminal receipt without replaying the build. On healthy monitor ticks, dead local holders are moved out of active holds and retried even when no new build is queued. Their reservations still count until the exact UUID and lease generation have a clean receipt. The monitor can confirm an existing clean receipt, clean a verifiably never-launched run, or recover a terminal run's build log and exact requested artifacts before guarded cleanup. A launched run lacking a terminal receipt is recoverable only with a dead exact pending holder, an explicitly empty artifact request, the original boot/baseline, absent recorded PIDs, resolved ancestry and no open files. The checks repeat under the execution guard; its clean receipt records `abortedWithoutTerminal=true` and `terminalExit=null`, never a fabricated successful exit. Other missing evidence remains pending. A terminal `process-identity-changed` or `process-or-metric-evidence-unavailable` observation can be retried automatically only after every recorded PID has disappeared, on the original boot, with resolved ancestry and no open scratch. Live or reused PIDs and unreadable process evidence retain the reservation. `node scripts/mini2-run.mjs auto-reconcile <run-UUID>` resolves the exact dead pending holder; the monitor's full JSON candidate remains supported and checks the complete recorded identity. Other `cleanupReady:false` failures retain their existing reconciliation rules; it does not guess missing artifact lists or infer cleanup from a missing run directory. A failed recovery logs a typed reason and waits 5, 10, 20, 40, then 60 minutes between retries of that exact lease generation. A timeout stops the monitor's recovery process group, including its SSH child. `res status` shows each stale cleanup reservation's age, owner, run ID and latest reason without contacting mini2.
 
 Only the rules owner, from the owner session, may explicitly waive artifact retention for an exact pending run. This requires a documented reason, a dead local holder, a clean terminal receipt on the original boot, and absence of recorded processes and open scratch files. The runner records the approver, reason and timestamp before deleting anything. A separate remote readback must confirm the matching waiver receipt, terminal status and empty scratch before the reservation is released. A failed readback retains the reservation; repeat with the same reason. Do not put private data in a waiver reason.
 

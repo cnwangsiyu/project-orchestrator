@@ -126,6 +126,21 @@ function addBuildSetting(opts, assignment) {
 
 const treePrefix = '[mini2-tree] ';
 const nonnegative = value => Number.isFinite(value) && value >= 0;
+const simBootPolicy = JSON.parse(fs.readFileSync(path.join(here,'res/simulator-costs.json'),'utf8'));
+export function simBootAlertSuppressed(lease, warning) {
+  const boot=lease.simBoot, at=warning?.at;
+  if (!boot || !nonnegative(at) || boot.schema!==1 || !['warm','cold'].includes(boot.kind) ||
+      !nonnegative(boot.reserveCores) || boot.reserveCores<1) return false;
+  if (boot.startedAt===null) return boot.settledAt===null;
+  if (!nonnegative(boot.startedAt) || boot.startedAt>at) return false;
+  let end=boot.settledAt;
+  if (end===null) {
+    if (boot.kind==='cold') return true;
+    end=boot.startedAt+simBootPolicy.warm.seconds;
+  } else if (!nonnegative(end) || end<boot.startedAt+simBootPolicy[boot.kind].minimumSeconds) return false;
+  // A warning must contain a full sustained-use interval after the grace period.
+  return at-(warning.seconds||0)<end+simBootPolicy.alertGraceSeconds;
+}
 export function treeFrame(line, runId, cores) {
   if (!line.startsWith(treePrefix) || line.length > 1024) return null;
   try {
@@ -141,7 +156,7 @@ export function treeFrame(line, runId, cores) {
 }
 
 export function overLeaseAlert(runId, lease, warning) {
-  if (!warning || !lease.alertOwner) return null;
+  if (!warning || !lease.alertOwner || simBootAlertSuppressed(lease,warning)) return null;
   const taskLabel = [lease.project, lease.task].filter(Boolean).join('/');
   const text = `${lease.slot} run ${runId}${taskLabel ? ` (${taskLabel})` : ''}: tree ${warning.cpuPercent}% CPU ` +
     `on ${lease.weights[0]} leased cores for ${warning.seconds}s above 2× the reservation. See the run receipt for offenders.`;
@@ -310,6 +325,7 @@ export async function main(argv) {
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
+      ...(lease.simBoot ? {simBoot:lease.simBoot,simBootStartsOnExecute:!!opts.simBoot && opts.simBoot!=='none'} : {}),
       ...(lease.maxBootedSimulators ? {maxBootedSimulators:lease.maxBootedSimulators} : {}),
       ...(opts.idleOnly ? {idleOnly:true} : {}),
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),

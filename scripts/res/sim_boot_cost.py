@@ -55,6 +55,19 @@ def sim_effective_cost(lease, now=None):
     return [max(cost[0], lease["simBoot"]["reserveCores"]), *cost[1:]] if sim_boot_active(lease, now) else cost
 
 
+def sim_alert_suppressed(lease, now=None):
+    now = time.time() if now is None else now
+    if sim_boot_active(lease, now):
+        return True
+    boot = lease.get("simBoot")
+    if boot is None:
+        return False
+    end = boot.get("settledAt")
+    if end is None:
+        end = boot["startedAt"] + SIM_BOOT_POLICY[boot["kind"]]["seconds"]
+    return now < end + SIM_BOOT_POLICY["alertGraceSeconds"]
+
+
 def sim_admission_cost(cost, boot):
     return [max(cost[0], min(boot["reserveCores"], SIM_BOOT_POLICY[boot["kind"]]["admissionCores"])), *cost[1:]]
 

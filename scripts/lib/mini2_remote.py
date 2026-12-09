@@ -56,6 +56,23 @@ if "TreeUsage" not in globals():
     process_argv = _usage_module.process_argv
     job_flags = _usage_module.job_flags
 
+if "sim_alert_suppressed" not in globals():
+    _boot_spec = importlib.util.spec_from_file_location("sim_boot_cost", Path(__file__).parents[1]/"res/sim_boot_cost.py")
+    _boot_module = importlib.util.module_from_spec(_boot_spec)
+    _boot_spec.loader.exec_module(_boot_module)
+    sim_alert_suppressed = _boot_module.sim_alert_suppressed
+    sim_begin = _boot_module.sim_begin
+
+
+def managed_simulators(project):
+    if "SIM_DEVICE_SOURCE" in globals():
+        namespace={"__name__":"kit_sim_metadata","SIM_BOOT_POLICY":SIM_BOOT_POLICY}
+        exec(SIM_DEVICE_SOURCE,namespace)
+        return namespace["list_devices"](project)
+    spec=importlib.util.spec_from_file_location("sim_devices",Path(__file__).parents[1]/"res/sim_devices.py")
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module.list_devices(project)
+
 OFFLINE_PROFILE = """(version 1)
 (allow default)
 (deny network*)
@@ -658,17 +675,20 @@ def nested_sandbox_failed(file):
     return False
 
 
-def active_simulators():
+def active_simulators(project=None):
     devices = json.loads(command(["/usr/bin/xcrun", "simctl", "list", "devices", "--json"], timeout=4))["devices"]
     active = set()
     for group in devices.values():
         for device in group:
             if device["state"] in ("Booted", "Booting", "Shutting Down"):
                 active.add(str(uuid.UUID(device["udid"])).upper())
+    if project:
+        active.update(str(uuid.UUID(row["udid"])).upper() for row in managed_simulators(project)
+                      if row["state"] in ("Booted","Booting","Shutting Down"))
     return active
 
 
-def simulator_families(rows, own, known):
+def simulator_families(rows, own, known, project=None):
     """Map a simulator UDID to its launchd_sim, then walk host PPIDs."""
     candidates = {pid for pid, row in rows.items() if row["command"] == "launchd_sim"}
     if not candidates:
@@ -691,7 +711,9 @@ def simulator_families(rows, own, known):
         # Some runtimes omit the UDID from launchd_sim's argv. Resolve host
         # PIDs via this exact device's launchctl domain (no labels or args kept).
         try:
-            labels = command(["/usr/bin/xcrun", "simctl", "spawn", udid, "/bin/launchctl", "list"], timeout=2)
+            managed=[row for row in managed_simulators(project) if row["udid"].upper()==udid] if project else []
+            prefix=["--set",managed[0]["set"]] if managed else []
+            labels = command(["/usr/bin/xcrun", "simctl", *prefix, "spawn", udid, "/bin/launchctl", "list"], timeout=2)
         except (OSError, subprocess.SubprocessError):
             continue
         roots = set()
@@ -718,9 +740,10 @@ def simulator_families(rows, own, known):
 
 
 class RunSimulators:
-    def __init__(self, run, limit):
+    def __init__(self, run, limit, project=None):
         self.run, self.limit = run, limit
-        self.baseline = active_simulators() if limit else set()
+        self.project=project
+        self.baseline = active_simulators(project) if limit and project else active_simulators() if limit else set()
         self.owned = set()
         self.active = set()
         self.unmapped = set()
@@ -729,7 +752,7 @@ class RunSimulators:
             self.record()
 
     def refresh(self):
-        self.active = active_simulators() - self.baseline if self.limit else set()
+        self.active = ((active_simulators(self.project) if self.project else active_simulators()) - self.baseline) if self.limit else set()
         new = self.active - self.owned
         self.owned.update(new)
         self.roots = {udid: pid for udid, pid in self.roots.items() if udid in self.active}
@@ -738,7 +761,8 @@ class RunSimulators:
         return self.active
 
     def record(self):
-        atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned)))
+        atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
+               **({"managedProject":self.project} if self.project else {})))
 
     def summary(self):
         return dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
@@ -752,12 +776,16 @@ def clean_simulators(run):
     # Never issue a shutdown for a baseline or unobserved post-run boot.
     baseline = set(state["baseline"])
     owned = set(state["owned"]) - baseline
-    requested = sorted(active_simulators() & owned)
+    project=state.get("managedProject")
+    inventory=lambda: active_simulators(project) if project else active_simulators()
+    managed={row["udid"].upper():row for row in managed_simulators(project)} if project else {}
+    requested = sorted(inventory() & owned)
     for udid in requested:
-        try: command(["/usr/bin/xcrun", "simctl", "shutdown", udid], timeout=8)
+        prefix=["--set",managed[udid]["set"]] if udid in managed else []
+        try: command(["/usr/bin/xcrun", "simctl", *prefix, "shutdown", udid], timeout=8)
         except subprocess.SubprocessError: pass  # The exact post-state decides.
     deadline = time.monotonic() + 12
-    while (active := active_simulators() - baseline) & owned and time.monotonic() < deadline:
+    while (active := inventory() - baseline) & owned and time.monotonic() < deadline:
         time.sleep(0.5)
     if active:
         raise CleanupUnproved("new simulators still active or ownership unproved; retained")
@@ -819,9 +847,13 @@ def execute_owned(data):
     build_settings = data.get("buildSettings")
     cores = data.get("cores", 4)
     task_env = isolation(run, cores, offline=bool(snapshot), build_settings=build_settings)
-    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0))
+    managed_project=data.get("simProject") or data.get("simManagedProject")
+    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0),managed_project)
     task_env["MINI2_MAX_BOOTED_SIMULATORS"] = str(simulators.limit)
-    usage = TreeUsage(data["runId"], cores)
+    priced={"simBoot":data["simBoot"]} if data.get("simBoot") else {}
+    if priced and data.get("simBootStartsOnExecute"):
+        priced=sim_begin(priced)
+    usage = TreeUsage(data["runId"], cores,alert_suppressed=lambda at:sim_alert_suppressed(priced,at))
     simulator_over = False
     unknown_owned = set()
     # The account's toolchain setup may define cache/parallelism defaults. Task
@@ -887,7 +919,7 @@ def execute_owned(data):
                     table = tree_ps()
                     active = simulators.refresh()
                     simulator_over = len(active) > simulators.limit
-                    sim_family, matched = simulator_families(table, active, simulators.roots) if active else (set(), set())
+                    sim_family, matched = simulator_families(table, active, simulators.roots,managed_project) if active else (set(), set())
                     simulators.unmapped.update(active - matched)
                     reused = leader and child.pid in table and child.poll() is not None
                     group = {pid for pid, row in table.items() if not reused and row["pgid"] == spawn["pgid"]}

@@ -465,7 +465,9 @@ def metrics(root, now):
 
 def exclusive_gate(root, *, require_empty=False):
     leases = reservation_leases(root)
-    if any(lease.get("idleOnly") or lease.get("maxBootedSimulators", 0) for lease in leases):
+    if any(lease.get("idleOnly") or
+           (sim_boot_active(lease) if lease.get("simBoot") is not None else lease.get("maxBootedSimulators",0))
+           for lease in leases):
         return "exclusive-mini2-run"
     if require_empty and (leases or pending_cleanup(root) or any((root/"mini2-pending").glob("*/pending.json"))):
         return "mini2-not-idle"
@@ -498,11 +500,11 @@ def refresh_metrics(root):
     return None
 
 
-def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
+def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None, sim_kind=None):
     if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
     if reason:=link_gate(root,cfg,now,qualification): return reason
     try:
-        if reason:=exclusive_gate(root, require_empty=SIM_CAP in need): return reason
+        if reason:=exclusive_gate(root, require_empty=SIM_CAP in need and sim_kind!='none'): return reason
     except ValueError: return "legacy-or-incomplete-hold"
     sample = metrics(root, now)
     if details is not None: details.update(evidence(sample))
@@ -689,7 +691,8 @@ def acquire(root, args):
     declared = weights(args)
     cost = declared
     idle_only = getattr(args, "idle_only", False)
-    sim_limit = (1 if declared[0] <= 4 else 2) if SIM_CAP in args.need.split(",") else 0
+    kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if SIM_CAP in args.need.split(",") else "none")
+    sim_limit = 1 if SIM_CAP in args.need.split(",") and kind!='none' else 0
     pid_start = process_start(args.pid)
     if pid_start is None: raise ValueError("holder is dead")
     if not math.isfinite(args.timeout) or args.timeout < 0: raise ValueError("invalid timeout")
@@ -736,10 +739,9 @@ def acquire(root, args):
                             (hold/"yield-requested").touch(mode=0o600,exist_ok=True)
                 profile=args.profile or ("light" if set(required)<={"cmake-native"} else "heavy")
                 details=evidence({})
-                kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if "xcode-ios-sim-compile" in required else "none")
                 boot=None if kind=="none" else sim_boot(kind,metrics(root,time.time()).get("cores"))
                 cost=declared if boot is None else sim_admission_cost(declared,boot)
-                reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details)
+                reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details,sim_kind=kind)
                 if boot is not None and reservation_leases(root): reason="simulator-boot-exclusive"
                 stale=reason=="metrics-stale-or-foreign"
                 if stale:
