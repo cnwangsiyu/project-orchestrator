@@ -508,13 +508,14 @@ if (cmd === 'turn' && opts.thread) {
   if (hint) console.log(hint);
 }
 if (cmd === 'turn' && opts.thread && !opts['force-large']) {
-  let limits;
-  try { limits = sizeLimits(opts); } catch (e) { die(e.message, 2); }
   const exceededAt = readRequestBufferExceededAt(account ?? 'main', opts.thread);
   if (exceededAt != null) await guardedLargeThread(`provider request buffer exceeded on ${new Date(exceededAt).toISOString()}`);
   const size = await threadSize(PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex'), opts.thread);
+  let limits;
+  try { limits = sizeLimits(opts, process.env, size.contextWindow ?? traeContextWindow(PROF?.kind, opts.model, opts.context)); }
+  catch (e) { die(e.message, 2); }
   if (size.bytes > limits.bytes || size.inputTokens > limits.tokens) {
-    await guardedLargeThread(`${(size.bytes / 1024 / 1024).toFixed(2)} MB rollout, ${size.inputTokens} cumulative input tokens`);
+    await guardedLargeThread(`${(size.bytes / 1024 / 1024).toFixed(2)} MiB rollout (limit ${limits.bytes / 1024 / 1024} MiB), ${size.inputTokens} latest-request input tokens (limit ${limits.tokens})`);
   }
 }
 try { if (opts.owner !== undefined) opts.owner = resolveOwner(opts.owner); }

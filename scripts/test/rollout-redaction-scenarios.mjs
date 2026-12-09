@@ -30,7 +30,7 @@ try {
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `rollout-fixture-${thread}.jsonl`), copy = maskedRolloutFile(file);
     const initial = jsonl([{ output: `password=${fake}` },
-      { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1234 } } } },
+      { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 1234 } } } },
       { type: 'turn_context', payload: { turn_id: 'one', model: 'gpt-fixture', effort: 'high' } }]);
     fs.writeFileSync(file, initial, { mode: 0o644 });
     let stat = fs.statSync(file);
@@ -63,7 +63,7 @@ try {
 
     // The fake provider appends another turn, including after retirement.
     const addition = jsonl([{ output: `password=${fake}` },
-      { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 2345 } } } },
+      { method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 2345 }, modelContextWindow: 258400 } } },
       { type: 'turn_context', payload: { turn_id: 'two', model: 'gpt-second', effort: 'high' } }]);
     fs.appendFileSync(file, addition);
     const continued = initial + addition;
