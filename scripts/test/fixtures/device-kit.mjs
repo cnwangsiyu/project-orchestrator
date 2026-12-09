@@ -255,7 +255,7 @@ else if (tool === 'xcrun') {
       const [version, build] = (s.coreVersion ?? '1.0/1').split('/');
       json({ result: { apps: [
         ...(!s.coreMissing ? [{ bundleIdentifier: bundle, name: s.coreName ?? label, version, bundleVersion: build, url: s.coreAppURL ?? appURL }] : []),
-        ...(s.wdaBundle ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
+        ...(s.wdaBundle && !s.wdaMissing ? [{ bundleIdentifier: s.wdaBundle, name: 'Fixture WDA', version: '1.0', bundleVersion: '1',
           url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' }] : []),
         ...extra,
       ] } });
@@ -300,6 +300,8 @@ else if (tool === 'xcrun') {
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
     if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
+    if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
+    if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
     s.wdaRunnerPid = 201; save();
     const stop = () => {
       if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 }));
@@ -314,7 +316,7 @@ else if (tool === 'xcrun') {
     const apps = s.legacyMissing || s.legacyInventoryAfterTimeout === 'absent' ? {} : { [bundle]: {
       CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } };
-    if (s.wdaLegacy) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
+    if (s.wdaLegacy && !s.wdaMissing) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
       CFBundleVersion: '1', Path: '/Runner.app' };
     json(apps);
   }

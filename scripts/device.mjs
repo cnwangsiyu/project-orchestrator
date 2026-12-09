@@ -46,6 +46,7 @@ const options = {
   'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   info: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
+  'wda-status': wdaOptions,
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
@@ -1033,7 +1034,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
     }
     const wda = await device.installed(runner.bundle, { fresh: true });
-    if (!wda || wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
+    if (!wda) fail('RUNNER_MISSING', `registered WDA runner ${runner.bundle} is not installed; report to the rules owner: the shared runner must be rebuilt and re-registered`,
+      { bundle: runner.bundle, name: runner.name });
+    if (wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
     const cold = !(await device.pids(wda.bundle, wda)).length;
     let session = opts['wda-session'];
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
@@ -1057,7 +1060,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       };
       const response = await ready.promise;
-      if (!namePattern.test(response)) fail('WDA_UNAVAILABLE', 'could not start the registered XCTest runner or bind its session');
+      if (!namePattern.test(response)) {
+        let failure;
+        try { failure = JSON.parse(response); } catch {}
+        if (failure?.status === 'WDA_START_FAILED' || failure?.status === 'WDA_SESSION_UNAVAILABLE'
+          || failure?.status === 'RUNNER_IDENTITY_MISMATCH') fail(failure.status, failure.reason,
+            { stage: failure.stage, exitCode: failure.exitCode, diagnostic: failure.diagnostic });
+        pipe?.end();
+        const result = await job;
+        fail('WDA_UNAVAILABLE', 'could not start the registered XCTest runner or bind its session', result.failureDetails());
+      }
       session = response;
     }
     runnerBackend = async (mode, request) => {
@@ -1972,6 +1984,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } });
   const actions = {
     ...interactions,
+    'wda-status': async opts => {
+      const backend = await iosWda(opts);
+      const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
+      if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
+      return { status: 'PASS', sessionBound: true };
+    },
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
       if (!['iphone11', 'iphone8', 's21'].includes(id) || profile.forbiddenActions?.includes('reboot')) fail('DEVICE_FORBIDDEN', 'reboot unavailable on this device');
