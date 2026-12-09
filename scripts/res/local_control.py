@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 import time
 import uuid
 
-from host_records import decision, evidence, completion
+from host_records import decision, evidence, completion, label
 from host_samples import shared, basis
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp
 from mini2_control import atomic, guard, read, root_dir, process_start
@@ -28,6 +28,14 @@ DEFAULTS=dict(LOCAL_LOAD_LIMIT="derived",LOCAL_MIN_AVAILABLE_GIB="derived",LOCAL
               LOCAL_METRICS_TTL_SECONDS=5)
 
 
+class LocalConfigError(ValueError):
+    pass
+
+
+class MetricsUnavailable(ValueError):
+    pass
+
+
 def helpers():
     namespace={"__name__":"res_local_helpers"}
     exec(os.environ["RES_MACHINE_SOURCE"],namespace)
@@ -37,13 +45,20 @@ def helpers():
 def configuration(root):
     helper=helpers()
     file=root/"machine.conf"
-    parsed=helper["parse_config"](helper["regular_config"](file)) if file.exists() else helper["parse_config"]("# defaults\n")
+    try:
+        content=helper["regular_config"](file) if os.path.lexists(file) else "# defaults\n"
+        parsed=helper["parse_config"](content)
+    except (ValueError,OSError) as error:
+        raise LocalConfigError(f"{file}: {error}") from error
     return {**DEFAULTS,**parsed.get("local",{})},parsed
 
 
 def registry(root):
-    rows=[line.rstrip("\r\n").split("\t") for line in (root/"resources.tsv").read_text().splitlines() if line.startswith("heavy-build\t")]
-    if len(rows)!=1 or len(rows[0])!=5 or rows[0][1]!="slot" or rows[0][3]!="-": raise ValueError("invalid local host row")
+    file=root/"resources.tsv"
+    try: rows=[line.split("\t") for line in file.read_text().splitlines() if line.startswith("heavy-build\t")]
+    except (ValueError,OSError) as error: raise LocalConfigError(f"{file}: {error}") from error
+    if len(rows)!=1 or len(rows[0])!=5 or rows[0][1]!="slot" or rows[0][3]!="-":
+        raise LocalConfigError(f"{file}: invalid heavy-build host row")
     return rows[0]
 
 
@@ -59,7 +74,10 @@ def info(hold):
 def claims(root):
     result=[]
     for hold in holds(root):
-        value=read(hold/"lease.json",{})
+        try: value=read(hold/"lease.json",{})
+        except (ValueError,OSError):
+            # Do not drop a reservation merely because its metadata is unreadable.
+            value={}
         if value.get("ownerId") and value["ownerId"]!=hold.name[:-2]: continue
         result.append((hold,value))
     return result
@@ -81,47 +99,59 @@ def fixture_file(root,name):
 CPU_MARGIN_CORES = 1
 CPU_SAMPLE_SECONDS = 3
 CPU_STARTUP_SECONDS = 15
+REFRESH_TIMEOUT_SECONDS = 2
+PROBE_ERRORS = (ValueError,OSError,LookupError,AttributeError,subprocess.SubprocessError,RecursionError)
 
 
-def cpu_window():
-    # Darwin top's first row is cumulative since boot. The next three are
-    # one-second host counter deltas; ask for no process rows at all.
+def cpu_window(seconds=CPU_SAMPLE_SECONDS, timeout=8):
+    # Discard Darwin top's cumulative first row; use the following deltas only.
     started=time.time()
-    output=subprocess.check_output(["/usr/bin/top","-l","4","-s","1","-n","0","-stats","pid"],
-                                   env={**os.environ,"LC_ALL":"C"},text=True,timeout=8)
+    output=subprocess.check_output(["/usr/bin/top","-l",str(seconds+1),"-s","1","-n","0","-stats","pid"],
+                                   env={**os.environ,"LC_ALL":"C"},text=True,timeout=timeout)
     ended=time.time()
     idle=[float(v) for v in re.findall(r"(?m)^CPU usage:[^\n]*?([0-9]+(?:\.[0-9]+)?)% idle\b",output)]
-    if len(idle)!=4 or any(not 0<=v<=100 for v in idle) or ended-started<CPU_SAMPLE_SECONDS-0.25:
+    if len(idle)!=seconds+1 or any(not 0<=v<=100 for v in idle) or ended-started<seconds-0.25:
         raise ValueError("invalid CPU idle window")
     return dict(cpuIdleFraction=min(idle[1:])/100,cpuWindowAt=ended,cpuWindowStart=started)
 
 
-def measured(root,parsed,cpu=None):
+def measured(root,parsed):
     fixture=fixture_file(root,"RES_TEST_LOCAL_SAMPLE")
+    sample=read(fixture,{}) if fixture else {}
+    if not isinstance(sample,dict): raise ValueError("invalid sample object")
+    cached = shared(root, os.uname().nodename, time.time(), darwin=True)
+    if not cached: return sample
     if fixture:
-        sample=read(fixture,{})
         cpu=dict(cpuIdleFraction=sample.get("cpuIdleFraction"),cpuWindowAt=sample.get("cpuWindowAt",sample.get("at")))
         if "cpuWindowStart" in sample: cpu["cpuWindowStart"]=sample["cpuWindowStart"]
-    elif cpu is None: cpu=cpu_window()
-    cached = shared(root, os.uname().nodename, time.time(), darwin=True)
-    if cached:
-        # Reuse the local guard (including swapfile count and sustained pressure)
-        # with the same page totals as the original vm_stat/sysctl observation.
-        memory = helpers()["memory_probe"](str(root), parsed, sampled=cached, prefer_native=True)
-        if memory["memory"] == "HIGH": raise ValueError("memory-guard-high")
-        return {**cached,**cpu}
-    if fixture: return sample
+    else: cpu=cpu_window()
+    # Use the same observation for memory capacity and the sustained-pressure guard.
+    memory=helpers()["memory_probe"](str(root),parsed,sampled=cached,prefer_native=True)
+    return {**cached,**cpu,"memoryGuardHigh":memory["memory"]=="HIGH"}
+
+
+def refresh_metrics(root,parsed,cpu=None):
+    if fixture_file(root,"RES_TEST_LOCAL_SAMPLE"):
+        fixture=fixture_file(root,"RES_TEST_LOCAL_REFRESH_SAMPLE")
+        if not fixture: raise ValueError("fixture refresh unavailable")
+        return read(fixture,{})
+    # A single deadline across all subprocesses, with no lease guard held.
+    deadline=time.monotonic()+REFRESH_TIMEOUT_SECONDS
+    def remaining():
+        seconds=deadline-time.monotonic()
+        if seconds<=0: raise TimeoutError("local refresh deadline exceeded")
+        return seconds
+    if cpu is None: cpu=cpu_window(seconds=1,timeout=remaining())
     helper=helpers()
     at=time.time()
-    hardware=subprocess.check_output(["/usr/sbin/sysctl","-n","hw.physicalcpu","hw.memsize","kern.memorystatus_vm_pressure_level"],text=True,timeout=3).splitlines()
+    hardware=subprocess.check_output(["/usr/sbin/sysctl","-n","hw.physicalcpu","hw.memsize","kern.memorystatus_vm_pressure_level"],text=True,timeout=remaining()).splitlines()
     cores,total,pressure=(int(value) for value in hardware)
     pages,swap=helper["native_memory_readings"]()
     memory=helper["memory_probe"](str(root),parsed,readings=(pages,swap),prefer_native=True)
-    if memory["memory"]=="HIGH": raise ValueError("memory-guard-high")
-    size=int(re.search(r"page size of (\d+) bytes",pages)[1])
+    size=int(re.search(r"page size of (\d+) bytes",pages).group(1))
     counts={k:int(v) for k,v in re.findall(r"^([^:\n]+):\s*(\d+)\.",pages,re.M)}
     available=size*(counts["Pages free"]+counts["Pages inactive"])/2**30
-    level=subprocess.run(["/usr/sbin/sysctl","-n","kern.memorystatus_level"],capture_output=True,text=True,timeout=3)
+    level=subprocess.run(["/usr/sbin/sysctl","-n","kern.memorystatus_level"],capture_output=True,text=True,timeout=remaining())
     if level.returncode==0:
         percent=float(level.stdout)
         if not math.isfinite(percent) or not 0<=percent<=100: raise ValueError("invalid available memory")
@@ -129,8 +159,54 @@ def measured(root,parsed,cpu=None):
     elif "unknown oid" not in level.stderr.lower(): raise ValueError("available memory unavailable")
     disk=os.statvfs(root)
     sample=dict(at=at,host=os.uname().nodename,cores=cores,totalGiB=total/2**30,load5=os.getloadavg()[1],
-                availableGiB=available,pressure=pressure,compressedLogicalGiB=counts["Pages stored in compressor"]*size/2**30,freeGiB=disk.f_bavail*disk.f_frsize/2**30,compressorGiB=counts["Pages occupied by compressor"]*size/2**30,swapGiB=float(re.search(r"used = ([\d.]+)K",swap)[1])/1024**2)
+                availableGiB=available,pressure=pressure,compressedLogicalGiB=counts["Pages stored in compressor"]*size/2**30,freeGiB=disk.f_bavail*disk.f_frsize/2**30,compressorGiB=counts["Pages occupied by compressor"]*size/2**30,swapGiB=float(re.search(r"used = ([\d.]+)K",swap).group(1))/1024**2,
+                memoryGuardHigh=memory["memory"]=="HIGH")
+    remaining()
     return {**sample,**cpu}
+
+
+def cpu_times(sample):
+    ended=numeric_metric(sample.get("cpuWindowAt",sample.get("at")))
+    started=numeric_metric(sample.get("cpuWindowStart",ended-CPU_SAMPLE_SECONDS if ended is not None else None))
+    return started,ended
+
+
+def metrics_problem(cfg,sample,now):
+    if not isinstance(sample,dict) or not sample: return "missing or unreadable sample"
+    if sample.get("host")!=os.uname().nodename: return "foreign or missing sample host"
+    at=numeric_metric(sample.get("at"))
+    ttl=numeric_metric(sample.get("sampleTTL",cfg["LOCAL_METRICS_TTL_SECONDS"]),True)
+    if at is None or ttl is None or not 0<=now-at<ttl: return "stale or missing sample timestamp"
+    for name in ("cores","totalGiB","load5","availableGiB","pressure","freeGiB","swapGiB","compressorGiB"):
+        if numeric_metric(sample.get(name),name in ("cores","totalGiB")) is None: return "invalid-metrics field "+name
+    fraction=numeric_metric(sample.get("cpuIdleFraction"))
+    started,ended=cpu_times(sample)
+    if (fraction is None or fraction>1 or started is None or ended is None or
+            started>=ended or not 0<=now-ended<cfg["LOCAL_METRICS_TTL_SECONDS"]):
+        return "stale or missing CPU idle window"
+
+
+def probe_error(error):
+    if isinstance(error,(TimeoutError,subprocess.TimeoutExpired)): return "probe timed out"
+    if isinstance(error,subprocess.CalledProcessError): return f"probe exited {error.returncode}"
+    if isinstance(error,LookupError): return "incomplete probe fields"
+    if isinstance(error,AttributeError): return "unreadable probe fields"
+    return str(error)
+
+
+def sample_with_refresh(root,cfg,parsed,problem=None):
+    if problem is None:
+        try:
+            sample=measured(root,parsed)
+            problem=metrics_problem(cfg,sample,time.time())
+            if problem is None: return sample
+        except PROBE_ERRORS as error: problem=probe_error(error)
+    try:
+        sample=refresh_metrics(root,parsed)
+        retry_problem=metrics_problem(cfg,sample,time.time())
+        if retry_problem is None: return sample
+    except PROBE_ERRORS as error: retry_problem=probe_error(error)
+    raise MetricsUnavailable(f"{problem}; refresh: {retry_problem}")
 
 
 def limits(cfg,sample):
@@ -138,8 +214,12 @@ def limits(cfg,sample):
     return (value("LOCAL_LOAD_LIMIT",sample["cores"]),value("LOCAL_MIN_AVAILABLE_GIB",max(4,0.12*sample["totalGiB"])))
 
 
+def profile_for(args):
+    return args.profile or ("light" if args.resource=="local-light" else "heavy")
+
+
 def cost_for(args,cfg,sample):
-    profile=args.profile or ("light" if args.resource=="local-light" else "medium" if args.action=="wait-lane" else "heavy")
+    profile=profile_for(args)
     if profile not in ("heavy","medium","light"): raise ValueError("invalid profile")
     cpu=cfg["LOCAL_"+profile.upper()+"_CORES"]
     mem=cfg["LOCAL_"+profile.upper()+"_GIB"]
@@ -151,34 +231,28 @@ def cost_for(args,cfg,sample):
     return profile,cost
 
 
-def gate(root,cfg,sample,cost, details=None):
-    at=sample.get("at"); now=time.time()
-    if numeric_metric(at) is None or not 0<=now-at<sample.get("sampleTTL",cfg["LOCAL_METRICS_TTL_SECONDS"]): return "stale-or-missing-metrics"
-    if sample.get("host")!=os.uname().nodename: return "foreign-metrics"
-    for name in ("cores","totalGiB","load5","availableGiB","pressure","freeGiB","swapGiB","compressorGiB"):
-        value=sample.get(name)
-        if numeric_metric(value) is None: return "invalid-metrics"
-    if sample["cores"]<=0 or sample["totalGiB"]<=0: return "invalid-metrics"
-    if sample["pressure"]!=1: return "pressure"
-    if registry(root)[2]!="open": return "policy"
-    if not activated(root): return "dynamic-leases-draining"
+def gate(root,cfg,sample,cost,details=None,*,now=None):
+    if now is None: now=time.time()
+    if problem:=metrics_problem(cfg,sample,now): raise MetricsUnavailable(problem)
+    row=registry(root)
+    held=claims(root)
+    leases=[lease for _,lease in held]
+    if details is not None:
+        details.update(evidence(sample),
+                       holders=[holder_details(hold,lease) for hold,lease in held],
+                       cpu=dict(idleCores=round(sample["cpuIdleFraction"]*sample["cores"],3),
+                                neededCores=cost[0],marginCores=CPU_MARGIN_CORES))
     try:
-        leases=[v for _,v in claims(root)]
         amounts=reservation_totals(leases)
     except ValueError: return "legacy-or-incomplete-hold"
     load,floor=limits(cfg,sample)
     _, available, window = basis(root,sample["host"],sample,amounts,now,leases)
-    fraction=numeric_metric(sample.get("cpuIdleFraction"))
-    ended=numeric_metric(sample.get("cpuWindowAt",sample["at"]))
-    started=numeric_metric(sample.get("cpuWindowStart",ended-CPU_SAMPLE_SECONDS if ended is not None else None))
-    if (fraction is None or fraction>1 or started is None or ended is None or
-            started>=ended or not 0<=now-ended<cfg["LOCAL_METRICS_TTL_SECONDS"]):
-        return "stale-or-missing-cpu-idle"
+    started,_=cpu_times(sample)
     # Don't count established activity twice, but charge unbound/new reservations
     # which the measured window may not yet reflect. Keep the full declared cap.
     unseen=sum(lease["weights"][0] for lease in leases if lease.get("dispatch")=="unbound"
                or (start:=numeric_metric(lease.get("start"),True)) is None or start>=started-CPU_STARTUP_SECONDS)
-    idle=fraction*sample["cores"]
+    idle=sample["cpuIdleFraction"]*sample["cores"]
     cpu_budget=max(0,min(load-amounts[0],idle-CPU_MARGIN_CORES-unseen))
     busy=load-cpu_budget
     cpu=dict(idleCores=round(idle,3),neededCores=cost[0],marginCores=CPU_MARGIN_CORES,
@@ -187,14 +261,26 @@ def gate(root,cfg,sample,cost, details=None):
     if details is not None:
         details.update(evidence(sample,amounts,[load,floor,cfg["LOCAL_MIN_FREE_GIB"]],
                                 {**window,"cpuBasis":"short-idle"},busy,available),cpu=cpu)
+    if sample.get("memoryGuardHigh"): return "memory-guard-high"
+    if sample["pressure"]!=1: return "pressure"
+    if row[2]!="open": return "policy"
+    if "dynamic-local" not in row[4].split(): return "dynamic-leases-draining"
     return headroom(busy,available,sample["freeGiB"],(0,0,amounts[2]),cost,load,floor,cfg["LOCAL_MIN_FREE_GIB"])
+
+
+def holder_details(hold,lease):
+    weights=lease.get("weights")
+    return dict(id=hold.name[:-2],by=label(lease.get("by")),
+                cores=numeric_metric(weights[0]) if isinstance(weights,list) and weights else None)
 
 
 def cpu_summary(details):
     if not (cpu:=details.get("cpu")): return ""
-    return (" (idle_cores={idleCores:g} requested_cores={neededCores:g} margin_cores={marginCores:g}"
-            " available_cores={availableCores:.3f} reserved_cores={reservedCores:g}"
-            " starting_cores={unseenCores:g} admitted_builds={admittedBuilds})").format(**cpu)
+    summary=("idle_cores={idleCores:g} requested_cores={neededCores:g} margin_cores={marginCores:g}").format(**cpu)
+    if "availableCores" in cpu:
+        summary+=(" available_cores={availableCores:.3f} reserved_cores={reservedCores:g}"
+                  " starting_cores={unseenCores:g} admitted_builds={admittedBuilds}").format(**cpu)
+    return " ("+summary+" holders="+json.dumps(json_safe(details.get("holders",[])),separators=(",",":"))+")"
 
 
 def log(root,event,id,by,detail=""):
@@ -273,44 +359,37 @@ def acquire(root,args):
     born=process_start(args.pid)
     if born is None: raise ValueError("holder is dead")
     if not math.isfinite(args.timeout) or args.timeout<0: raise ValueError("invalid timeout")
+    if not args.profile and args.resource!="local-light" and all(v is None for v in (args.cores,args.mem_gib,args.disk_gib)):
+        print(f"res local: undeclared claim cost: {args.action} by={args.by} project={args.project} task={args.task or '-'}; using heavy",
+              file=sys.stderr)
     build=args.action in ("take-build","wait-build") or args.resource.startswith("heavy-build")
     checkout=checkout_identity(args)
     queue=root/"local-waiters"; queue.mkdir(parents=True,exist_ok=True)
     ticket=None
     hinted=False
     deadline=time.monotonic()+args.timeout*60
+    guard_problem=None
     try:
-        fixture=fixture_file(root,"RES_TEST_LOCAL_SAMPLE")
         while True:
-            # Never block return, status or other allocators for the sampling window.
-            cpu=None if fixture else cpu_window()
+            cfg,parsed=configuration(root)
+            registry(root)
+            sample=sample_with_refresh(root,cfg,parsed,guard_problem)
+            profile,cost=cost_for(args,cfg,sample)
             with guard(root,"local-capacity.guard"):
                 if process_start(args.pid)!=born: raise ValueError("holder exited or changed")
+                reap(root)
+                details={}
+                now=time.time()
+                try: reason=gate(root,cfg,sample,cost,details,now=now)
+                except MetricsUnavailable as error:
+                    if guard_problem is not None: raise MetricsUnavailable(f"{guard_problem}; refresh: {error}") from error
+                    guard_problem=str(error)
+                    continue
+                guard_problem=None
                 # Publish and price a ticket in the same transaction.
                 if ticket is None:
                     ticket=queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
-                    atomic(ticket,dict(pid=args.pid,controller=os.getpid(),cost=None,bypasses=0))
-                cfg,parsed=configuration(root)
-                try:
-                    sample=measured(root,parsed,cpu)
-                except (ValueError,OSError,subprocess.SubprocessError) as error:
-                    reason="memory-guard-high" if str(error)=="memory-guard-high" else "invalid-metrics"
-                    decision(root,os.uname().nodename,args.project,args.task,args.profile or "unknown",None,
-                             reason,False,evidence(shared(root,os.uname().nodename,time.time(),darwin=True)))
-                    if os.environ.get("RES_PLACEMENT_REQUEST"):
-                        from placement import reconsider
-                        reconsider()
-                    raise
-                # Validate hardware before deriving costs; stale evidence always
-                # closes admission even when a fixture is otherwise well formed.
-                if any(numeric_metric(sample.get(name),True) is None for name in ("cores","totalGiB")):
-                    decision(root,os.uname().nodename,args.project,args.task,args.profile or "unknown",None,
-                             "invalid-metrics",False,evidence(sample))
-                    raise ValueError("invalid hardware metrics")
-                profile,cost=cost_for(args,cfg,sample)
-                reap(root)
-                details=evidence(sample)
-                reason=gate(root,cfg,sample,cost,details)
+                    atomic(ticket,dict(pid=args.pid,controller=os.getpid(),cost=cost,bypasses=0))
                 if context := os.environ.get("RES_PLACEMENT_REQUEST"):
                     from placement import constraint, tags
                     fields=tags(registry(root)[4])
@@ -328,7 +407,7 @@ def acquire(root,args):
                 for file in sorted(p for p in queue.glob("*.json") if p<ticket):
                     older=read(file)
                     if older is None: continue
-                    if older["cost"] is None or not smaller_bypass(cost,older["cost"],gate(root,cfg,sample,older["cost"]),older["bypasses"],cfg["LOCAL_MAX_BYPASS"]): reason="fifo"; break
+                    if older["cost"] is None or not smaller_bypass(cost,older["cost"],gate(root,cfg,sample,older["cost"],now=now),older["bypasses"],cfg["LOCAL_MAX_BYPASS"]): reason="fifo"; break
                     bypass.append((file,older))
                 own=[(hold,lease) for hold,lease in claims(root) if lease.get("by")==args.by and lease.get("pid")==args.pid]
                 if own:
@@ -374,7 +453,7 @@ def acquire(root,args):
                     return
                 if time.monotonic()>=deadline:
                     ticket.unlink(missing_ok=True)
-                    raise ValueError("local admission closed: "+reason+cpu_summary(details))
+                    raise ValueError("local admission busy: "+reason+cpu_summary(details))
             if not hinted and args.action in ("wait-lane","wait-build"):
                 hinted=True
                 from placement import local_hint
@@ -383,6 +462,13 @@ def acquire(root,args):
                 from placement import reconsider
                 reconsider()
             time.sleep(1)
+    except MetricsUnavailable as error:
+        decision(root,os.uname().nodename,args.project,args.task,profile_for(args),None,
+                 "METRICS_UNAVAILABLE",False,{**evidence({}),"metricsReason":str(error)})
+        if os.environ.get("RES_PLACEMENT_REQUEST"):
+            from placement import reconsider
+            reconsider()
+        raise
     finally:
         if ticket is not None: ticket.unlink(missing_ok=True)
 
@@ -450,8 +536,8 @@ def status_rows(root,resource):
 
 def report(root,args):
     cfg,parsed=configuration(root)
-    sample=measured(root,parsed)
-    if any(numeric_metric(sample.get(name),True) is None for name in ("cores","totalGiB")): raise ValueError("invalid hardware metrics")
+    registry(root)
+    sample=sample_with_refresh(root,cfg,parsed)
     _,cost=cost_for(args,cfg,sample)
     details={}
     reason=gate(root,cfg,sample,cost,details)
@@ -463,10 +549,13 @@ def report(root,args):
     cpu=details.get("cpu")
     available=details.get("availableBeforeFloorGiB")
     count=0 if reason!="open" else max(0,min(math.floor(cpu["availableCores"]/cost[0]),math.floor((available-floor)/cost[1]),(math.floor((sample["freeGiB"]-cfg["LOCAL_MIN_FREE_GIB"]-amounts[2])/cost[2]) if cost[2] else math.inf)))
-    return {os.uname().nodename:dict(claims=count,gate="headroom" if reason=="open" else reason,
+    value=dict(claims=count,gate="headroom" if reason=="open" else reason,
                                    cores=numeric_metric(sample["cores"],True),memGiB=numeric_metric(sample["totalGiB"],True),loadLimit=load,memoryFloorGiB=floor,
                                    load5=numeric_metric(sample.get("load5")),availableGiB=numeric_metric(sample.get("availableGiB")),pressure=numeric_metric(sample.get("pressure")),freeGiB=numeric_metric(sample.get("freeGiB")),diskFloorGiB=cfg["LOCAL_MIN_FREE_GIB"],
-                                   reserved=amounts,cpu=cpu,held=len(claims(root)),dynamic=activated(root))}
+                                   reserved=amounts,cpu=cpu,held=len(details["holders"]),dynamic=activated(root))
+    # A single-resource status must not name holders of other resources.
+    if args.action!="status" or args.resource=="local": value["holders"]=details["holders"]
+    return {os.uname().nodename:value}
 
 
 def main():
@@ -501,7 +590,8 @@ def main():
     elif args.action=="devbox-registry": print(json.dumps(json_safe(registry_slots(root)),allow_nan=False))
     elif args.action in ("status","pool-capacity","heavy-check"):
         try: value=report(root,args)
-        except (ValueError,OSError,subprocess.SubprocessError): value={os.uname().nodename:dict(claims=0,gate="invalid-config-or-metrics")}
+        except (LocalConfigError,MetricsUnavailable) as error:
+            value={os.uname().nodename:dict(claims=0,gate=failure_gate(error),reason=str(error))}
         if args.action=="heavy-check":
             detail=value[os.uname().nodename]
             opened=detail["gate"]=="headroom" and detail["claims"]>0
@@ -509,9 +599,11 @@ def main():
                   " dynamic_claims="+str(detail["claims"])+" dynamic_reserved="+json.dumps(json_safe(detail.get("reserved")),separators=(",",":"))+
                   " dynamic_memory_floor_gib="+str(detail.get("memoryFloorGiB"))+
                   " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB"))+cpu_summary(detail))
+            if "reason" in detail: print("res local: "+detail["gate"]+": "+detail["reason"],file=sys.stderr)
             sys.exit(0 if opened else 5)
         if args.action=="status" and not args.json:
-            status_rows(root,args.resource)
+            try: status_rows(root,args.resource)
+            except LocalConfigError: pass  # The capacity record already identifies the invalid file.
             print("\nLocal capacity: "+json.dumps(json_safe(value),allow_nan=False))
         else: print(json.dumps(json_safe(value),allow_nan=False))
     elif args.action in ("take-build","wait-build","wait-lane","wait-pool","take","wait"):
@@ -554,7 +646,13 @@ def main():
     else: raise ValueError("unsupported local action")
 
 
+def failure_gate(error):
+    return "invalid-config" if isinstance(error,LocalConfigError) else "METRICS_UNAVAILABLE"
+
+
 if __name__=="__main__":
     try: main()
+    except (LocalConfigError,MetricsUnavailable) as error:
+        print("res local: "+failure_gate(error)+": "+str(error),file=sys.stderr); sys.exit(2)
     except (ValueError,OSError,subprocess.SubprocessError) as error:
         print("res local: "+str(error),file=sys.stderr); sys.exit(2)

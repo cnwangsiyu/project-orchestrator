@@ -832,7 +832,14 @@ Acquired IDs are opaque: resolve them with `res slot-host <id>`, inspect
 `res return-build --by <holder> --pid <wrapper-pid>`. Mini2 uses `wait-pool mini2`
 with `--profile heavy|light` and explicit core/memory/disk weights. A pin selects an ID, not capacity:
 named takes and `HEAVY_BUILD_LANE` use the same weighted gate. Old unweighted holds, if any, must drain.
-Unknown or stale measurements close admission; the live controller verdict governs.
+Declare the cost at the caller. Short QR/OCR/image conversions that take a local lane use
+`--profile light --cores 1 --mem-gib 2` (and an appropriate disk weight); use `res pool-capacity local-light`
+to check that class. `status local` shows heavy capacity by default. An undeclared claim defaults to
+heavy and names its holder, project and task on stderr. Light costs 1 core plus the same 1-core host
+margin, not 4 cores; the usual pending reservations and memory, disk, pressure and FIFO gates still apply.
+Capacity refusals show measured idle, requested cores, margin and holders. Missing, incomplete or stale
+evidence triggers a direct refresh (2-second budget) outside the lease guard. A failed refresh returns
+`METRICS_UNAVAILABLE` with the reason; `invalid-config` identifies the malformed configuration file or setting.
 
 Set `HEAVY_BUILD_LOG` to a fresh absolute `.log`, `.txt` or `.out` path when the wrapper should retain
 combined build output. After the command and log writer close, the wrapper atomically masks credential-like

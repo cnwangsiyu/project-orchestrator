@@ -96,7 +96,9 @@ class LocalCapacityTests(unittest.TestCase):
     def test_stale_or_missing_cpu_window_closes(self):
         for changes in ({"cpuWindowAt":time.time()-10},{"cpuIdleFraction":None},{"cpuIdleFraction":1.1}):
             self.write("sample.json",{**self.sample,"at":time.time(),**changes})
-            self.assertEqual(self.capacity()["gate"],"stale-or-missing-cpu-idle")
+            value=self.capacity()
+            self.assertEqual(value["gate"],"METRICS_UNAVAILABLE")
+            self.assertIn("CPU idle window",value["reason"])
 
     def test_real_memory_boundary_pressure_and_stale_close(self):
         for changes,reason in (({"availableGiB":15.67},"memory"),({"pressure":2},"pressure"),
@@ -408,6 +410,55 @@ class LocalCapacityTests(unittest.TestCase):
         result=subprocess.run([str(backup/"res"),"devbox-registry"],env=self.env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIsInstance(json.loads(result.stdout),list)
+
+    def test_partial_sample_refreshes_for_preflight_and_admission(self):
+        self.write("sample.json",{**self.sample,"compressorGiB":None})
+        self.write("retry.json",{**self.sample,"at":time.time()})
+        env={"RES_TEST_LOCAL_REFRESH_SAMPLE":str(self.root/"retry.json")}
+        checked=self.cli("pool-capacity","local-light",env=env)
+        self.assertEqual(checked.returncode,0,checked.stderr)
+        self.assertEqual(json.loads(checked.stdout)[os.uname().nodename]["gate"],"headroom")
+        result=self.cli("wait-lane",*self.args("qr-refresh","light"),env=env)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.release("qr-refresh")
+
+    def test_refresh_failure_and_bad_configuration_are_distinct(self):
+        self.write("sample.json",{**self.sample,"freeGiB":None})
+        value=self.capacity()
+        self.assertEqual(value["gate"],"METRICS_UNAVAILABLE")
+        self.assertIn("freeGiB; refresh: fixture refresh unavailable",value["reason"])
+        result=self.cli("wait-lane",*self.args("qr-closed","light"))
+        self.assertEqual(result.returncode,2)
+        self.assertIn("METRICS_UNAVAILABLE: invalid-metrics field freeGiB; refresh:",result.stderr)
+        self.assertFalse(list((self.root/"locks").glob("*.d")))
+        self.assertFalse(list((self.root/"local-waiters").glob("*.json")))
+        (self.root/"machine.conf").write_text("LOCAL_LIGHT_CORES=invalid\n")
+        value=self.capacity()
+        self.assertEqual(value["gate"],"invalid-config")
+        self.assertIn("machine.conf:",value["reason"])
+        self.assertIn("LOCAL_LIGHT_CORES",value["reason"])
+        self.assertNotIn("refresh",value["reason"])
+
+    def test_light_cost_fits_with_2_2_idle_and_heavy_does_not(self):
+        self.take("existing","heavy")
+        hold=self.root/"locks/heavy-build.d/lease.json"
+        self.write(str(hold.relative_to(self.root)),{**json.loads(hold.read_text()),"start":time.time()-60})
+        self.write("sample.json",{**self.sample,"at":time.time(),"cpuIdleFraction":2.2/14,"load5":24.6})
+        heavy=self.cli("wait-lane",*self.args("unpriced"))
+        self.assertEqual(heavy.returncode,2)
+        self.assertIn("undeclared claim cost: wait-lane by=unpriced project=unpriced task=local; using heavy",heavy.stderr)
+        self.assertIn("busy: load (idle_cores=2.2 requested_cores=4 margin_cores=1",heavy.stderr)
+        self.assertIn('holders=[{"id":"heavy-build","by":"existing","cores":4}]',heavy.stderr)
+        light=self.cli("wait-lane",*self.args("qr","light"),"--cores","1","--mem-gib","2")
+        self.assertEqual(light.returncode,0,light.stderr)
+        self.assertNotIn("undeclared",light.stderr)
+        self.assertEqual(self.capacity("local-light")["reserved"],[5,10,18])
+        blocked=self.cli("wait-lane",*self.args("qr-second","light"))
+        self.assertEqual(blocked.returncode,2)
+        self.assertIn("busy: load (idle_cores=2.2 requested_cores=1 margin_cores=1",blocked.stderr)
+        self.assertIn('"by":"qr","cores":1',blocked.stderr)
+        self.release("qr")
+        self.release("existing")
 
 
 if __name__=="__main__": unittest.main()

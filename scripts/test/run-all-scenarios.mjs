@@ -19,7 +19,7 @@ const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
 const calls = path.join(tmp, 'calls');
 const mini2Calls = path.join(tmp, 'mini2-calls.jsonl');
 const devboxCalls = path.join(tmp, 'devbox-calls.jsonl');
-fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  status) if [ -n "$FAKE_MINI2_STATUS" ]; then printf '%s\\n' "$FAKE_MINI2_STATUS"; else printf '{"held":0,"pending":0,"queued":0,"reason":"open"}\\n'; fi ;;\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane) printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
+fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  status) if [ -n "$FAKE_MINI2_STATUS" ]; then printf '%s\\n' "$FAKE_MINI2_STATUS"; else printf '{"held":0,"pending":0,"queued":0,"reason":"open"}\\n'; fi ;;\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane)\n    if [ "\${FAKE_RES_BUSY:-0}" = 1 ]; then\n      printf 'res local: local admission busy: load (idle_cores=1 requested_cores=1 margin_cores=1 holders=[])\\n' >&2; exit 2\n    fi\n    printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
 fs.writeFileSync(fakeDevbox, `
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -109,6 +109,12 @@ for (const gate of ['memory', 'pressure', 'disk', 'stale']) {
   assert.doesNotMatch(result.stdout, /PASS \[/);
 }
 assert.doesNotMatch(fs.readFileSync(calls, 'utf8'), /wait-lane/);
+
+fs.writeFileSync(calls, '');
+result = run(['--on', 'local', '--files', repeated], { FAKE_RES_BUSY: '1' });
+assert.notEqual(result.status, 0);
+assert.match(result.stderr, /local admission busy: load \(idle_cores=1 requested_cores=1 margin_cores=1 holders=\[\]\)/);
+assert.equal(fs.readFileSync(calls, 'utf8').match(/^pool-capacity local --profile medium --cores 1 --mem-gib 2$/gm)?.length, 2);
 
 fs.writeFileSync(calls, '');
 result = run(['--on', 'local', '--files', repeated, '--no-claim']);
