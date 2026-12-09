@@ -66,6 +66,46 @@ try {
   assert.throws(() => setTask('alpha', 'T1', { state: 'invalid' })); assert.throws(() => setTask('alpha', 'T1', { deadline: 'tomorrow' }));
   console.log('PASS board set/show/archive, schema and orchestrator-only validation');
 
+  const healthAlert = { id: 'hook-health-fixture', account: 'monitor', event: 'message', kind: 'hook-health',
+    runId: `hook-heartbeat-stale:${owner}:${now}`, name: 'Video Agent Kit 主对话', project: 'video-agent', owner, t: now };
+  const ignoredEvents = [healthAlert,
+    { ...healthAlert, id: 'rules-health-fixture', name: '全局规则主对话', project: 'orchestrator' },
+    event('video-agent', 'monitor-alert', 'monitor-thread', 'message', now, { account: 'monitor' }),
+    event('video-agent', 'health-alert', 'health-thread', 'message', now, { kind: 'hook-health' }),
+    event('video-agent', 'identity-free', undefined, 'message', now, { runId: '' })];
+  for (const project of ['video-agent', 'orchestrator']) {
+    const board = await refreshBoard(project, { facts: facts([], ignoredEvents), now });
+    assert.deepEqual(board.tasks, [], 'session/monitor alerts and identity-free events are not tasks');
+  }
+  const eventFixture = path.join(shared, 'worker-events.jsonl');
+  fs.writeFileSync(eventFixture, ignoredEvents.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const readCommands = [['board.mjs', ['show']], ['board.mjs', ['refresh']], ['status.mjs', []]];
+  for (const project of ['video-agent', 'orchestrator']) for (const [script, args] of readCommands) {
+    const page = JSON.parse(cli(script, [...args, '--project', project, '--json']));
+    assert.deepEqual((page.board ?? page).tasks, [], `${script} ignores hook-health alerts`);
+  }
+  const invalidEvents = [event('video-agent', 'Invalid worker name', 'invalid-thread', 'running', now),
+    event('video-agent', 'valid-name', 'invalid-task-thread', 'running', now, { task: '../escape' })];
+  const validEvent = event('video-agent', 'valid-worker', 'valid-thread', 'running', now);
+  const warnings = [], warn = console.warn;
+  try {
+    console.warn = message => warnings.push(message);
+    const board = await refreshBoard('video-agent', { facts: facts([], [...ignoredEvents, ...invalidEvents, validEvent]), now });
+    assert.deepEqual(board.tasks.map(row => row.id), ['valid-worker']);
+  } finally { console.warn = warn; }
+  assert.deepEqual(warnings, invalidEvents.map(() => 'board: skipping worker event with invalid task id'));
+  fs.writeFileSync(eventFixture, [...ignoredEvents, ...invalidEvents, validEvent].map(row => JSON.stringify(row)).join('\n') + '\n');
+  for (const [script, args] of readCommands) {
+    const result = spawnSync(process.execPath, [path.join(scripts, script), ...args, '--project', 'video-agent', '--json'],
+      { env, encoding: 'utf8', timeout: 20000 });
+    assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stderr);
+    const page = JSON.parse(result.stdout);
+    assert.deepEqual((page.board ?? page).tasks.map(row => row.id), ['valid-worker']);
+    assert.deepEqual(result.stderr.trim().split('\n'), warnings, 'each invalid inferred id emits one warning');
+  }
+  fs.unlinkSync(eventFixture);
+  console.log('PASS board show/refresh/status ignore monitor/session alerts and skip invalid inferred task ids');
+
   const log = path.join(tmp, 'codex.jsonl'), out = path.join(tmp, 'codex-last.md');
   fs.writeFileSync(log, [
     { type: 'response_item', timestamp: iso(now), payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm test -w app-ui --token fake-secret-123' }) } },
