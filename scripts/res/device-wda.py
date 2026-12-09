@@ -1,5 +1,6 @@
 """Narrow, USB-bound adapter for a registered WDA runner and calibrated display."""
 from contextlib import contextmanager
+import base64
 import hashlib
 import http.client
 import json
@@ -54,7 +55,7 @@ class BoundWda:
     def call(self, route, data=None, *, no_alert_ok=False):
         return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
 
-    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False):
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
         try:
             conn.connect()
@@ -63,8 +64,8 @@ class BoundWda:
             conn.request('GET' if data is None else 'POST', route,
                          json.dumps(data) if data is not None else None, {'Content-Type': 'application/json'})
             response = conn.getresponse()
-            raw = response.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
+            raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes:
                 raise ReadbackError('WDA response unavailable')
             payload = json.loads(raw)
             value = payload['value']
@@ -72,7 +73,7 @@ class BoundWda:
             if error == 'invalid session id':
                 raise InvalidSession('WDA session is no longer active')
             if bound and payload.get('sessionId') != self.session_id:
-                raise ReadbackError('WDA session changed')
+                raise InvalidSession('WDA session changed')
             if no_alert_ok and response.status == 404 and error == 'no such alert':
                 return no_alert
             if response.status != 200 or error:
@@ -534,6 +535,55 @@ def run_alert(target, session, request, width, height):
         return dict(status=status)
 
 
+def observe_bound(target, session, request, width, height):
+    op, bundle = request['op'], request['bundle']
+    issue = 'WDA_UNAVAILABLE'
+    try:
+        # Only read from an existing USB-bound session. No XCTest setup, session
+        # creation or settings write is permitted on this path.
+        with usb_wda(TestTap, target, session, width, height, bootstrap=True) as client:
+            client.verify_runner(request['runnerBundle'])
+            issue = 'WDA_SESSION_UNAVAILABLE'
+            try:
+                client.binding(bundle)
+            except TapRefused:
+                raise InvalidSession('WDA session settings are not safe for observation') from None
+
+            def focus(expected):
+                apps = client.call('/wda/apps/list')
+                front = apps[0] if isinstance(apps, list) and len(apps) == 1 else None
+                if (not isinstance(front, dict) or front.get('bundleId') != bundle
+                        or type(front.get('pid')) is not int or front['pid'] <= 0
+                        or (expected is not None and front['pid'] != expected)
+                        or client.call('/wda/locked') is not False):
+                    raise TapRefused('FOREGROUND_MISMATCH')
+                return front['pid']
+
+            issue = 'UI_DUMP_UNAVAILABLE' if op == 'tree' else 'UNVERIFIED_CAPTURE'
+            pid = focus(request.get('pid'))
+            if op == 'tree':
+                result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
+                if not result['ownedRoot']:
+                    raise TapRefused('FOREGROUND_MISMATCH')
+                windows = [n for n in result['hierarchy'] if n['type'] == 'XCUIElementTypeWindow' and n['visible']]
+                result['window'] = (windows[0]['id'] or 'window@' + windows[0]['path']) if len(windows) == 1 else None
+            else:
+                png = client.request(client.session + '/screenshot', bound=True, max_bytes=20 * 1024 * 1024)
+                if not isinstance(png, str) or not base64.b64decode(png, validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
+                    raise ReadbackError('WDA did not return a PNG')
+                result = dict(png=png)
+            focus(pid)
+            return dict(status='PASS', pid=pid, **result)
+    except TapRefused as exc:
+        return exc.result
+    except RunnerMismatch:
+        return dict(status='RUNNER_IDENTITY_MISMATCH')
+    except InvalidSession:
+        return dict(status='WDA_SESSION_UNAVAILABLE')
+    except wda_errors + (ET.ParseError, RecursionError):
+        return dict(status=issue, reason='bound WDA observation unavailable')
+
+
 def manage_session(tool, target, override, config, width, height):
     import os
     import signal
@@ -634,6 +684,8 @@ if __name__ == '__main__':
             print(json.dumps(run_tap(*args)))
         elif sys.argv[6:] == ['interaction']:
             print(json.dumps(wda_interaction(*args)))
+        elif sys.argv[6:] == ['observe']:
+            print(json.dumps(observe_bound(*args)))
         elif sys.argv[6:] == ['alert']:
             print(json.dumps(run_alert(*args)))
         else:

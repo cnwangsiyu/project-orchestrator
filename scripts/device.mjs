@@ -63,13 +63,13 @@ const options = {
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
-  'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
+  'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir', ...wdaOptions],
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card'],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -439,8 +439,8 @@ function commandEvidence(result, command, privateValues = []) {
     console: '[stdout]\n' + stdout + '\n[stderr]\n' + stderr + '\n',
   };
 }
-const seconds = (value = '8') => {
-  if (!/^[1-9][0-9]?$/.test(value) || Number(value) > 60) fail('USAGE', '--seconds must be 1–60');
+const seconds = (value = '8', max = 60) => {
+  if (!/^[1-9][0-9]{0,3}$/.test(value) || Number(value) > max) fail('USAGE', `--seconds must be 1–${max}`);
   return Number(value) * 1000;
 };
 function outputAvailable(file) {
@@ -1012,14 +1012,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  let closeRunner, runnerBackend;
+  let closeRunner, runnerBackend, reusableSession;
   const registeredRunners = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
 
-  async function iosWda(opts, targetBundle, registered) {
-    if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
-    if (runnerBackend) return runnerBackend;
+  async function selectIosRunner(opts, targetBundle, registered) {
+    if (!profile.wda) fail('WDA_UNAVAILABLE', 'no WDA backend for this device');
     const rows = (registered ?? registeredRunners()).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
       && (!opts['wda-name'] || row.name === opts['wda-name']));
     if (!rows.length) fail('OWNER_UNVERIFIED', 'expected a registered WDA runner distinct from the target');
@@ -1037,10 +1036,37 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!wda) fail('RUNNER_MISSING', `registered WDA runner ${runner.bundle} is not installed; report to the rules owner: the shared runner must be rebuilt and re-registered`,
       { bundle: runner.bundle, name: runner.name });
     if (wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
-    const cold = !(await device.pids(wda.bundle, wda)).length;
+    return { wda, source };
+  }
+
+  function wdaHelper({ wda, source }, session) {
+    const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
+    return async (mode, request) => {
+      const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
+      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
+        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
+      { timeout: mode === 'observe' ? 20_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      const unverified = mode === 'observe' ? (request.op === 'tree' ? 'UI_DUMP_UNAVAILABLE' : 'UNVERIFIED_CAPTURE')
+        : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
+      if (result.code !== 0 || result.timedOut) {
+        fail(unverified, 'WDA did not return a verified result; do not retry blindly');
+      }
+      let view;
+      try { view = JSON.parse(result.stdout); }
+      catch { fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
+      if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason);
+      return view;
+    };
+  }
+
+  async function iosWda(opts, targetBundle, registered) {
+    if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
+    if (runnerBackend) return runnerBackend;
     let session = opts['wda-session'];
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
-    const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
+    const selected = await selectIosRunner(opts, targetBundle, registered);
+    const { wda, source } = selected;
+    const cold = !(await device.pids(wda.bundle, wda)).length;
     if (!session || cold) {
       const ready = Promise.withResolvers();
       let pipe, buffer = '';
@@ -1072,21 +1098,27 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       session = response;
     }
-    runnerBackend = async (mode, request) => {
-      const extra = mode === 'interaction' ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
-      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
-        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
-      { timeout: 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
-      if (result.code !== 0 || result.timedOut) {
-        fail(mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
-      }
-      let view;
-      try { view = JSON.parse(result.stdout); }
-      catch { fail('IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
-      if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason);
-      return view;
-    };
+    if (!cold) reusableSession = { session, bundle: wda.bundle };
+    runnerBackend = wdaHelper(selected, session);
     return runnerBackend;
+  }
+
+  async function boundWda(opts, bundle) {
+    const session = opts['wda-session'];
+    if (!namePattern.test(session ?? '')) fail('USAGE', 'invalid or missing --wda-session');
+    return wdaHelper(await selectIosRunner(opts, bundle), session);
+  }
+
+  async function observeWda(backend, op, bundle, pid) {
+    const view = await backend('observe', { op, bundle, pid });
+    if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`);
+    return view;
+  }
+
+  async function wdaShot(backend, bundle, pid) {
+    const view = await observeWda(backend, 'screenshot', bundle, pid);
+    if (typeof view.png !== 'string') fail('UNVERIFIED_CAPTURE', 'missing WDA PNG');
+    return Buffer.from(view.png, 'base64');
   }
 
   function iosAlerts(opts, app, pid, wda, verifyForeground = false) {
@@ -1975,11 +2007,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const interactions = interactionActions({ id, device, owned, isAccountHost, iosWda, approvedUiRead, approvedUiFocus, approvedUiInput,
-    fail, outputAvailable, checkLease, unicodeText: device.unicodeText, capture: async (out, verify) => {
-      const result = await device.screenshot(false, { retry: false });
-      requireResult(result, 'interaction screenshot');
-      await verify();
-      screenCapture(result.stdout); writeNew(out, result.stdout);
+    fail, outputAvailable, checkLease, boundWda, observeWda, unicodeText: device.unicodeText, capture: async (out, verify, bound) => {
+      let png;
+      if (bound) png = await wdaShot(bound.backend, bound.bundle, bound.pid);
+      else {
+        const result = await device.screenshot(false, { retry: false });
+        requireResult(result, 'interaction screenshot');
+        await verify();
+        png = result.stdout;
+      }
+      screenCapture(png); writeNew(out, png);
       return path.resolve(out);
     } });
   const actions = {
@@ -1988,7 +2025,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const backend = await iosWda(opts);
       const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
       if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
-      return { status: 'PASS', sessionBound: true };
+      return { status: 'PASS', sessionBound: true, ...(reusableSession && { reusableSession }) };
     },
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
@@ -2144,11 +2181,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     screenshot: async opts => {
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
-      if (opts.bundle || opts.name || opts['approved-card']) {
+      const scoped = opts.bundle || opts.name || opts['approved-card'];
+      if (device.ios && opts['wda-session'] !== undefined) {
+        const app = scoped && await owned(opts, 'screenshot');
+        const png = await wdaShot(await boundWda(opts, app?.bundle), app?.bundle ?? 'com.apple.springboard');
+        const evidence = screenCapture(png);
+        writeNew(opts.out, png);
+        return { ...evidence, out: path.resolve(opts.out), source: 'bound-wda' };
+      }
+      if (scoped) {
         const app = await owned(opts, 'screenshot');
         if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
       }
-      if (device.ios) return shot(opts.out);
+      if (device.ios) return { ...await shot(opts.out), source: 'dvt' };
       const screenReadiness = await androidScreenReady(sharedRead);
       let screenBeforeScreenshot = screenReadiness.after;
       if (approvedAndroid) {
@@ -2370,8 +2415,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         evidence: paths, capture: image };
     },
     'ui-dump': async opts => {
-      if (device.ios) fail('USAGE', 'ui-dump is Android-only');
       const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
+      if (device.ios) {
+        if (opts['approved-card'] || protectedIdentity(opts.bundle, opts.name)) {
+          fail('PROTECTED_APP', 'iOS ui-dump requires an owned non-account test app');
+        }
+        const app = await owned(opts, 'ui-dump');
+        const warm = opts['wda-session'] !== undefined;
+        const backend = await (warm ? boundWda : iosWda)(opts, app.bundle);
+        const { hierarchy } = await observeWda(backend, 'tree', app.bundle);
+        if (!Array.isArray(hierarchy) || !hierarchy.length) fail('UI_DUMP_UNAVAILABLE', 'missing owned WDA tree');
+        writeNew(out, json({ bundle: app.bundle, hierarchy }));
+        return { bundle: app.bundle, out, foreground: true, source: warm ? 'bound-wda' : 'wda' };
+      }
       const { labels, approved } = await approvedUiGrant(opts, 'ui-dump');
       const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels }, undefined, !approved);
       logAccountAction('ui-dump', opts.bundle, approved ? opts['approved-card'] : undefined);
@@ -2940,10 +2996,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('USAGE', '--tag and --since-receipt require the approved Android log path');
       }
       if (opts.tag && !/^[A-Za-z0-9_.-]{1,80}$/.test(opts.tag)) fail('USAGE', 'invalid exact logcat tag');
+      // Both the lease deadline and the native output budget still bound the capture.
+      const timeout = seconds(opts.seconds, 7200);
+      if (Date.now() + timeout >= lease.deadline) fail('USAGE', 'log duration must fit within the current device lease');
       const app = await owned(opts, 'logs');
       const [pid] = await device.pids(opts.bundle, app);
       if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
-      const capture = { timeout: seconds(opts.seconds), operation: true,
+      const capture = { timeout, operation: true,
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result, receiptSince;
       if (device.ios) {
@@ -3044,6 +3103,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     executedAt = firstDispatch = undefined;
     let failed, result, receiptFd;
     try {
+      if (['screenshot', 'ui-dump'].includes(action)) {
+        const hasWdaFlag = wdaOptions.some(name => opts[name] !== undefined);
+        if (hasWdaFlag && !device.ios) fail('USAGE', 'WDA flags apply only to iOS');
+        if (hasWdaFlag && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
+      }
       if (!device.ios && ['tap', 'text', 'keyevent'].includes(action)) {
         const unsupported = wdaOptions.find(name => opts[name] !== undefined);
         if (unsupported) fail('USAGE', `--${unsupported} applies only to iOS`);
@@ -3071,7 +3135,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (receiptFd !== undefined) fs.closeSync(receiptFd);
       if (!deferRunnerCleanup || !runnerBackend) {
         const close = closeRunner;
-        closeRunner = runnerBackend = undefined;
+        closeRunner = runnerBackend = reusableSession = undefined;
         if (close) {
           try { await close(); }
           catch (error) {
@@ -3306,7 +3370,8 @@ async function operate(verb, id, opts, profile, context, leased) {
     const start = await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 10_000 });
     if (verb !== 'netroute') requireResult(start, 'ADB server startup');
   }
-  const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, async (setAction, fds) => {
+  const iosLogs = profile.platform === 'ios' && verb === 'logs' && !plan;
+  const run = async (mode, setAction, fds) => {
     const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared', fds);
     if (leased) return actions[verb](opts);
     if (!plan) {
@@ -3334,9 +3399,17 @@ async function operate(verb, id, opts, profile, context, leased) {
       }
     }
     emit({ completed });
+  };
+  const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, (setAction, endpointFds) => {
+    // Syslog relay and the already-running USB WDA server use separate services.
+    // Keep a single iOS relay client and exclude cold DVT, mutations and hand-back.
+    return iosLogs ? lock('ios-syslog-' + id, checkLease, (_label, fds) => run(mode, setAction, [...endpointFds, ...fds]), { label: 'logs' })
+      : run(mode, setAction, endpointFds);
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
-  if (profile.platform === 'android' && !plan) {
+  if (iosLogs) mode = 'passive';
+  else if (profile.platform === 'ios' && !plan && ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined) mode = 'shared';
+  else if (profile.platform === 'android' && !plan) {
     if (['logs', 'screenrecord', 'record', 'perf'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';
     // App mutations still perform all existing ownership and approval checks.
