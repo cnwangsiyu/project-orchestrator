@@ -94,7 +94,11 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
     child.stdout.resume(); return { child, exited: once(child, 'exit'), error: () => errors };
   };
   const waitFile = async (file, run) => {
-    for (let i = 0; i < 100 && !fs.existsSync(file) && run.child.exitCode === null; i++) await tick(20);
+    // Parallel fixture load can delay an owned child's first scheduled turn.
+    // Use the same bounded readiness budget as waitLog, and stop on child exit.
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(file) && run.child.exitCode === null && run.child.signalCode === null
+      && Date.now() < deadline) await tick(20);
     assert.ok(fs.existsSync(file), run.error()); await tick(100);
   };
   const waitLog = async (account, error, offset, text, run) => {
