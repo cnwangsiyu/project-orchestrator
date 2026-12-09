@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { git, gitRun } from './lib/landing-git.mjs';
 import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
@@ -15,6 +16,10 @@ import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
 import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from './lib/suite-receipts.mjs';
+import { processIdentityActive } from './lib/process-identity.mjs';
+import { landingChainFile, followLandingChain, ownLandingChain } from './lib/landing-chain.mjs';
+import { registerLanding, claimLandingBatch, finishLandingBatch, isolateLandingBatch } from './lib/landing-batch.mjs';
 
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
@@ -92,7 +97,7 @@ function integrate(integration, base, sha) {
   const merge = gitRun(integration, ['merge', '--no-edit', '--no-autostash', sha]);
   if (merge.status !== 0) {
     const conflicts = paths(git(integration, 'diff', '--name-only', '--diff-filter=U', '-z'));
-    if (conflicts.length) throw Error(`CONFLICT ${conflicts.join(', ')}; inspect ${integration}`);
+    if (conflicts.length) throw Object.assign(Error(`CONFLICT ${conflicts.join(', ')}; inspect ${integration}`), { code: 'BATCH_CONFLICT' });
     throw Error(`merge failed (exit ${merge.status}); inspect ${integration}`);
   }
   return head(integration);
@@ -128,7 +133,7 @@ async function explainGateFailures(root, run, base, tip, rows, env, round, signa
   try {
     git(root, 'worktree', 'add', '--quiet', '--detach', clean, mergeBase);
     const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry',
-      '--files', failed.join(','), '--shards', '1', '--parallel', '1', '--report', report];
+      '--files', failed.join(','), '--shards', '1', '--parallel', String(Math.min(6, failed.length)), '--report', report];
     result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
     const checked = await executeGate(clean, argv.slice(1), env, signal);
     signal.throwIfAborted();
@@ -191,20 +196,27 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   const expected = list ?? defaults;
   for (const name of expected) if (!registry.some(s => s.name === name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
   const report = path.join(run, `suites-${round}.json`);
-  const plan = devboxSuitePlan(expected.filter(name => suiteTarget(name) === 'devbox').length,
+  const receipts = path.join(path.dirname(run), 'receipts');
+  const snapshots = suiteInputSnapshots(root, tip, registry.filter(suite => expected.includes(suite.name)));
+  const reused = findSuiteReceipts(receipts, root, tip, snapshots);
+  for (const row of reused.values()) result('SUITES', 'REUSED', `${row.file}; receipt: ${row.reusedFrom}`);
+  const pending = expected.filter(name => !reused.has(name));
+  const plan = devboxSuitePlan(pending.filter(name => suiteTarget(name) === 'devbox').length,
     cores => openSuiteHosts(path.join(live, 'scripts/res/res'), cores));
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
-    '--shards', String(opts['keep-going'] ? plan.shards : 1), '--parallel', String(opts['keep-going'] ? plan.parallel : 1)];
+    '--shards', String(plan.shards), '--parallel', String(plan.parallel)];
   if (!opts['keep-going']) argv.push('--stop-on-failure');
-  if (list) argv.push('--files', list.join(','));
+  argv.push('--files', pending.join(','));
   result('SUITES', 'RUN', `node ${argv.join(' ')}`);
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
-  const r = await executeGate(root, argv.slice(1), env, signal);
+  const r = pending.length ? await executeGate(root, argv.slice(1), env, signal) : { status: 0 };
   signal.throwIfAborted();
   if (r.error?.code === 'ETIMEDOUT') throw Error(`run-all timed out; receipt: ${report}`);
-  const rows = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : null;
+  const executed = pending.length && fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : pending.length ? null : [];
+  const rows = Array.isArray(executed) ? [...reused.values(), ...executed] : null;
+  if (rows) fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
   if (r.status !== 0) {
     if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
       await explainGateFailures(root, run, base, tip, rows, env, round, signal);
@@ -212,7 +224,8 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
     } else if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false) {
       result('BASELINE', 'INFO', 'UNCONFIRMED: gate returned no suite receipt');
     }
-    throw Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`);
+    throw Object.assign(Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`),
+      { code: Array.isArray(rows) && rows.some(row => row.pass === false && row.status !== 'NOT RUN' && ['devbox','mini2'].includes(row.place) && (!row.error || row.error === 'ETIMEDOUT')) ? 'GATE_FAILED' : 'GATE_UNAVAILABLE' });
   }
   const outstanding = new Set(expected);
   if (!Array.isArray(rows) || rows.some(row => !(row.pass === true || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
@@ -229,6 +242,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   }
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
+  saveSuiteReceipts(receipts, tip, snapshots, rows);
   result('SUITES', 'OK', `${rows.length - notRun.length} passing remote receipts${notRun.length ? `; ${notRun.length} accepted NOT RUN` : ''}`);
   result('GATE', notRun.length ? 'PASS with NOT RUN:' : 'OK', notRun.length ? `${notRun.join(', ')}; ${tip}` : tip);
 }
@@ -331,16 +345,49 @@ export async function land(opts, { signal = new AbortController().signal, live, 
   const rulesMode = landingRulesMode(shared);
   result('RESOLVE', 'OK', `${sha} ${tree}`);
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
   const state = path.join(fs.realpathSync(shared), 'kit-landings');
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
-  const release = await waitFor('LOCK', () => acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true }), { signal, pause: 500, timeout: 4 * 60 * 60 * 1000 });
+  const submission = registerLanding(state, { tree, sha, taskId, project, message }, { live, rulesMode, opts });
+  let release, items = [], accepted = [], rejected = new Map();
+  const lock = async () => {
+    const disposition = await waitFor('LOCK', () => {
+      const own = submission.read();
+      if (['done', 'failed'].includes(own.status)) return { own };
+      if (own.status === 'claimed') {
+        if (!processIdentityActive(own.leader)) throw Error(`claimed landing owner exited; inspect ${submission.file}`);
+        return null;
+      }
+      const unlock = acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true });
+      return unlock ? { unlock } : null;
+    }, { signal, pause: 100, timeout: 4 * 60 * 60 * 1000 });
+    if (disposition.own) return disposition.own;
+    release = disposition.unlock;
+    return null;
+  };
+  // Give callers already ready in this scheduling turn a chance to register.
+  await sleep(100, undefined, { signal });
+  const completed = await lock();
+  if (completed) {
+    if (completed.status === 'failed') throw Error(completed.error);
+    result('BATCH', 'DONE', completed.revision);
+    return completed.revision;
+  }
+  const unlockGate = () => { release?.(); release = null; };
+  const relock = async () => {
+    release = await waitFor('LOCK', () => acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true }),
+      { signal, pause: 100, timeout: 4 * 60 * 60 * 1000 });
+  };
   const updateLocks = [];
-  let step = 'LOCK', pushed = null;
+  const unlockUpdates = async () => { for (const unlock of updateLocks.splice(0).reverse()) await unlock(); };
+  let step = 'LOCK', pushed = null, batchFinished = false;
   try {
+    items = claimLandingBatch(state, submission);
+    if (!items.some(item => item.file === submission.file)) throw Error('landing submission was not claimed');
+    result('BATCH', 'OK', items.map(item => item.taskId).join(', '));
     result(step, 'OK');
     step = 'INTEGRATE';
     const run = fs.mkdtempSync(path.join(state, `${taskId}-`));
@@ -348,30 +395,44 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     const hooks = path.join(run, 'hooks');
     installPushHint(hooks);
     let base = cloneForLanding(git(live, 'rev-parse', '--show-toplevel'), integration, hooks);
-    git(integration, 'fetch', '--quiet', '--no-tags', '--', tree, sha);
-    const previous = head(live);
-    let tip = integrate(integration, base, sha);
-    const comparisonBase = base === tip && previous !== tip && ancestor(integration, previous, tip) ? previous : base;
-    result(step, 'OK', `${tip} on ${base}; ${integration}`);
-    step = 'ASSERTIONS';
-    auditAssertions(integration, comparisonBase, tip);
-    step = 'RULES_LINT';
-    checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
-    step = 'GATE';
-    await runGate(integration, live, run, comparisonBase, tip, opts, 1, signal);
-
+    for (const item of items) git(integration, 'fetch', '--quiet', '--no-tags', '--', item.tree, item.sha);
+    let previous = head(live), tip, gateRound = 0;
+    const mergeItems = group => {
+      // A previous failing merge belongs only to this private checkout.
+      if (gitRun(integration, ['rev-parse', '--verify', 'MERGE_HEAD']).status === 0) git(integration, 'merge', '--abort');
+      git(integration, 'checkout', '--quiet', '--detach', base);
+      let current = base;
+      for (const item of group) current = integrate(integration, current, item.sha);
+      return current;
+    };
+    const gateOptions = group => {
+      const all = group.some(item => item.opts.all);
+      const registry = suiteRegistry(integration, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
+        .filter(([file]) => fs.existsSync(path.join(integration, 'scripts/res/test', file)))));
+      const selected = group.flatMap(item => item.opts.suites ? item.opts.suites.split(',') : landingSuites(registry, delta(integration, base, item.sha)) ?? []);
+      const full = all || group.some(item => !item.opts.suites && landingSuites(registry, delta(integration, base, item.sha)) === null);
+      return { ...opts, all: full, suites: full ? undefined : [...new Set(selected)].join(',') };
+    };
+    const evaluate = async group => {
+      if (!release) await relock();
+      step = 'INTEGRATE';
+      tip = mergeItems(group);
+      const comparisonBase = base === tip && previous !== tip && ancestor(integration, previous, tip) ? previous : base;
+      result(step, 'OK', `${tip} on ${base}; ${integration}`);
+      step = 'ASSERTIONS'; auditAssertions(integration, comparisonBase, tip);
+      step = 'RULES_LINT'; checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
+      unlockGate();
+      step = 'GATE';
+      await runGate(integration, live, run, comparisonBase, tip, gateOptions(group), ++gateRound, signal);
+    };
+    ({ accepted, rejected } = await isolateLandingBatch(items, evaluate));
+    for (const item of items.filter(item => rejected.has(item.file))) result('BATCH', 'REJECTED', `${item.taskId}: ${rejected.get(item.file)}`);
+    if (!accepted.length) throw Error('no passing landings remain after batch split');
+    // The private candidate is now the passing union. Gates of other callers
+    // may have advanced main; acquire the publication lock and check again.
+    await relock();
     const install = opts['no-switch'] ? null : installation(live);
     const parent = install?.parent;
-    if (!opts['no-switch']) {
-      step = 'SWITCH_PRECHECK';
-      for (const checkout of [live, parent].filter(Boolean)) {
-        updateLocks.push(await waitFor(step, () => acquireCheckoutUpdateLock(shared, checkout), { signal }));
-      }
-      requireClean(live, previous);
-      if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
-      if (currentRelease(install) !== previous) throw Error('live release changed');
-      result(step, 'OK', previous);
-    }
     const hold = landingHoldFile(fs.realpathSync(shared), live);
     let pushAttempted = false;
     for (let round = 2; round <= 9; round++) {
@@ -382,18 +443,27 @@ export async function land(opts, { signal = new AbortController().signal, live, 
         if (!ancestor(integration, base, current)) throw Error('origin/main was rewritten; refusing to land');
         const touched = new Set(delta(integration, base, tip));
         const overlap = delta(integration, base, current).filter(file => touched.has(file));
-        tip = integrate(integration, current, sha);
+        result(step, 'OK', `re-merged on ${current}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap'}; checking suite receipts`);
         base = current;
-        result(step, 'OK', `re-merged on ${base}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap; reusing suite receipts'}`);
-        auditAssertions(integration, base, tip);
-        step = 'RULES_LINT';
-        checkLandingRules(integration, delta(integration, base, tip), shared, rulesMode);
-        if (overlap.length) { step = 'GATE'; await runGate(integration, live, run, base, tip, opts, round, signal); continue; }
-        git(integration, 'diff', '--check', base, tip, '--');
+        previous = head(live);
+        await evaluate(accepted);
+        await relock();
+        continue;
       } else {
         result(step, 'OK', base);
       }
       signal.throwIfAborted();
+      if (!opts['no-switch']) {
+        step = 'SWITCH_PRECHECK';
+        previous = head(live);
+        for (const checkout of [live, parent].filter(Boolean)) {
+          updateLocks.push(await waitFor(step, () => acquireCheckoutUpdateLock(shared, checkout), { signal }));
+        }
+        requireClean(live, previous);
+        if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
+        if (currentRelease(install) !== previous) throw Error('live release changed');
+        result(step, 'OK', previous);
+      }
       step = 'PUSH';
       if (!opts['no-switch']) {
         requireClean(live, previous);
@@ -405,6 +475,8 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       // Non-force push is still the final guard if main moved after the fetch.
       git(integration, ...fetchMain);
       if (head(integration, mainRef) === base) throw Error('push rejected without origin/main advancing; check Git access and branch policy');
+      await unlockUpdates();
+      if (!opts['no-switch'] && fs.existsSync(hold)) fs.unlinkSync(hold);
       result(step, 'RETRY', 'origin/main advanced before push');
     }
     if (!pushed) throw Error(`origin/main kept moving; stopping without a successful push${pushAttempted && !opts['no-switch'] ? `; check pending hold ${hold}` : ''}`);
@@ -430,6 +502,8 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       fs.unlinkSync(hold);
       step = 'DUTY_BOARD'; refresh();
     }
+    await unlockUpdates();
+    unlockGate();
     const runWorker = (name, argv) => {
       const r = command(live, 'scripts/codex-worker.mjs', argv, { liveState: true, timeout: 120_000 });
       if (r.status !== 0) throw Error(`${name} failed (${r.error?.code || r.status || r.signal})`);
@@ -447,39 +521,59 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     const ledger = path.join(fs.realpathSync(shared), 'rules-owner-ledger.md');
     withLock(ledger, () => {
       const old = fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8') : '';
-      if (!old.split('\n').some(line => line.includes(` landed ${pushed} (${taskId}) `))) {
-        const line = `- ${new Date().toISOString()} landed ${pushed} (${taskId}) — ${message.replace(/\s+/g, ' ').trim()}; ${opts['no-switch'] ? 'live switch skipped' : 'live smoke passed'}; hubs ${opts['reload-hubs'] ? 'reload requested' : 'not reloaded'}.\n`;
+      for (const item of accepted) if (!old.split('\n').some(line => line.includes(` landed ${pushed} (${item.taskId}) `))) {
+        const line = `- ${new Date().toISOString()} landed ${pushed} (${item.taskId}) — ${item.message.replace(/\s+/g, ' ').trim()}; ${opts['no-switch'] ? 'live switch skipped' : 'live smoke passed'}; hubs ${opts['reload-hubs'] ? 'reload requested' : 'not reloaded'}.\n`;
         replaceRegularFile(ledger, (old && !old.endsWith('\n') ? '\n' : '') + line, { append: true });
       }
     }, { ownerPid: true });
     result(step, 'OK', ledger);
     step = 'BOARD';
-    const board = command(opts['no-switch'] ? integration : live, 'scripts/board.mjs', ['set', taskId, '--project', project, '--state', 'done', '--note', `Landed ${pushed}${opts['no-switch'] ? ' (--no-switch)' : ''}`], { liveState: true });
-    if (board.status !== 0) throw Error(`board update failed (${board.error?.code || board.status || board.signal})`);
-    result(step, 'OK', `${project}/${taskId} ${pushed}`);
+    for (const item of accepted) {
+      const board = command(opts['no-switch'] ? integration : live, 'scripts/board.mjs', ['set', item.taskId, '--project', item.project, '--state', 'done', '--note', `Landed ${pushed}${opts['no-switch'] ? ' (--no-switch)' : ''}`], { liveState: true });
+      if (board.status !== 0) throw Error(`board update failed (${board.error?.code || board.status || board.signal})`);
+      result(step, 'OK', `${item.project}/${item.taskId} ${pushed}`);
+    }
+    finishLandingBatch(items, pushed, rejected);
+    batchFinished = true;
+    if (rejected.has(submission.file)) throw Error(`this landing was rejected; passing peers landed ${pushed}`);
     return pushed;
   } catch (error) {
     result(step, 'FAIL', error.message);
     if (pushed) result('ORIGIN_MAIN', 'PUBLISHED', pushed);
+    if (!batchFinished) finishLandingBatch(items.length ? items : [{ ...submission.read(), file: submission.file }], pushed, rejected, error.message);
     throw Error(`landing stopped at ${step}`);
   } finally {
-    for (const unlock of updateLocks.reverse()) await unlock();
-    release();
+    await unlockUpdates();
+    unlockGate();
   }
 }
 
 async function main(argv) {
+  if (argv.length === 2 && argv[0] === '--chain-owner') {
+    await ownLandingChain(argv[1], (request, signal) => land(request.opts, { live: request.live, shared: request.shared, signal }));
+    return;
+  }
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }
   const { opts, pos } = parseOptions(argv, { values: ['task', 'commit', 'suites', 'message', 'project', 'accept-not-run'],
-    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going'] });
+    booleans: ['changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going', 'cancel'] });
   if (pos.length || !opts.task || [opts.suites, opts.changed, opts.all].filter(Boolean).length > 1 ||
       (opts.commit && !/^[a-f\d]{4,64}$/i.test(opts.commit)) ||
       (opts.suites !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts.suites)) ||
       (opts['accept-not-run'] !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts['accept-not-run'])) ||
       (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
       (opts['explain-failures'] && opts['no-explain-failures'])) throw Error(usage);
-  const { signal, dispose } = suiteCancellation();
-  try { await land(opts, { signal }); }
+  const { signal, dispose } = suiteCancellation({ independent: true });
+  try {
+    if (opts['dry-run']) { await land(opts, { signal }); return; }
+    const { tree } = resolveTask(opts.task);
+    const shared = path.resolve(process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'));
+    fs.mkdirSync(shared, { recursive: true });
+    const live = fs.realpathSync(path.join(os.homedir(), '.agents/skills/project-orchestrator'));
+    const pinned = { ...opts, task: tree, commit: head(tree, opts.commit ?? 'HEAD') };
+    delete pinned.cancel;
+    const request = { tree, live, shared: fs.realpathSync(shared), opts: pinned };
+    await followLandingChain(landingChainFile(request.shared, request), request, fileURLToPath(import.meta.url), { cancel: opts.cancel, signal });
+  }
   catch (error) { throw signal.aborted ? signal.reason : error; }
   finally { dispose(); }
 }
