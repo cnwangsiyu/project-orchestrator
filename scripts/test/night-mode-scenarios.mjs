@@ -33,7 +33,9 @@ const root = fileURLToPath(new URL('../../', import.meta.url)), shared = path.jo
 process.env.RULES_SHARED = shared;
 process.env.ORCH_ROOT = temp;
 const clockFile = path.join(temp, 'clock.mjs');
-fs.writeFileSync(clockFile, `const real = Date.now; const offset = Number(process.env.FIXTURE_CLOCK) - real(); Date.now = () => real() + offset;`);
+// Each call represents one event at an explicit instant. Startup and I/O time
+// must not move a recorded card past the next call's synthetic timestamp.
+fs.writeFileSync(clockFile, `const now = Number(process.env.FIXTURE_CLOCK); Date.now = () => now;`);
 const spawn = (script, args, clock, input) => spawnSync(process.execPath, ['--import', clockFile, path.join(root, script), ...args], {
   env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', FIXTURE_CLOCK: `${clock}` },
   input: input == null ? undefined : JSON.stringify(input), encoding: 'utf8',
@@ -82,6 +84,7 @@ try {
   assert.equal(hook(card, morning + 60).status, 0);
   const post = { ...card, hook_event_name: 'PostToolUse', tool_response: { answers: { [question]: '暂缓（推荐）' } } };
   assert.equal(hook(post, morning + 61).status, 0);
+  assert.equal((await readCardLog(data, morning + 61)).cards.size, 1, 'the card is visible at its supplied event time');
   assert.equal(hook(card, morning + 62).status, 2, 'same batch cannot send again after recording');
   assert.equal(hook(post, morning + 63).status, 0, 'duplicate post is harmless');
   const { cards } = await readCardLog(data, morning + 1000);
