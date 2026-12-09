@@ -12,6 +12,7 @@ const scripts = fileURLToPath(new URL('../', import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'launch-contract-')));
 const taskDir = path.join(root, 'tasks', 'W1449'), cwd = path.join(root, 'repo');
 fs.mkdirSync(taskDir, { recursive: true }); fs.mkdirSync(cwd);
+assert.equal(spawnSync('git', ['init', '--quiet', cwd]).status, 0);
 const owner = '12345678-abcd-1234-abcd-123456789abc';
 const routeArgs = ['implement', '--impact', 'throwaway', '--sandbox', 'workspace-write', '--project', 'fixture', '--name', 'W1449',
   '--cwd', cwd, '--task-dir', taskDir, '--owner', owner];

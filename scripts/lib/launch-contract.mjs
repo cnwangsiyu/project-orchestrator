@@ -50,7 +50,13 @@ export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskD
   const context = { category, routeArgs, cwd, taskDir, owner, name, project };
   const brief = readBriefContract(taskDir);
   const instructions = (role === 'primary' ? brief.text ?? '' : '').split('\n').filter(line => !/^\s*(?:[-*]\s*)?(?:never|do not|no)\b/i.test(line)).join('\n');
-  const gitWrite = needsGitWrite(category, flags) || /\b(?:git\s+(?:worktree\s+add|commit|cherry-pick|rebase)|(?:create|make|add)\b[^\n.]{0,60}\bworktree|local commits? only)\b/i.test(instructions);
+  let repository = false;
+  for (let dir = cwd && canonicalPath(cwd); dir; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) { repository = true; break; }
+    if (dir === path.dirname(dir)) break;
+  }
+  const gitWrite = Boolean(flags['needs-git-write']) || repository && needsGitWrite(category, flags)
+    || /\b(?:git\s+(?:worktree\s+add|commit|cherry-pick|rebase)|(?:create|make|add)\b[^\n.]{0,60}\bworktree|local commits? only)\b/i.test(instructions);
   if (vendor !== 'claude' && bounded(sandbox) && gitWrite)
     throw contractError('GIT_WRITE_SANDBOX_UNSUPPORTED', `${sandbox} protects repository Git metadata; commits and worktree creation require the route's full-access default`, repairLaunch(context, { sandbox: null, 'read-only': null }));
   if (sandbox === 'read-only' && taskDir && cwd) {
