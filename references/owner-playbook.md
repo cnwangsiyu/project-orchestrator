@@ -7,6 +7,7 @@ node scripts/new-brief.mjs --kind kit-change --task "$task" --dir "$task_dir"
 node scripts/codex-worker.mjs watch --owner "$ORCHESTRATOR_OWNER"  # arm in the background
 scripts/launch --strict-brief --route implement --impact service --project "$project" --name "$task" --cwd "$workspace" --task-dir "$task_dir" --owner "$ORCHESTRATOR_OWNER"
 node scripts/board.mjs show --project "$project" --task "$task"
+node scripts/tiktok-unattended.mjs run --dry-run --help  # frozen host patch + Bits carrier; references/tiktok-unattended.md
 node scripts/codex-worker.mjs rules-push --owner "$ORCHESTRATOR_OWNER"
 less ~/.claude/orchestrator/_shared/rules-owner-ledger.md
 ```

@@ -132,6 +132,8 @@ Card-scoped operations require the current `answered` board event to contain the
 
 ## Signed-in account apps
 
+For compiled TikTok unattended test packages, use the [resumable branch → Bits carrier → package → device pipeline](tiktok-unattended.md). Host branch acceptance in ttbuild `-tb` is pending live proof. Its device proof grants only same-owner in-place install/cold-stop; the existing account launch guard still rejects custom arguments and environment.
+
 Wake, launch, open a URL, tap, type test input, handle alerts and take a screenshot without a card on the same lease-scoped path. Follow **only the exact path in the brief**; if the entry is missing, stop. No credentials, messages, posts, follows, likes, purchases, or fallback to the account app after an install failure. No custom launch arguments, environment or activity. Logs, diagnostics, stop, recording and replacement retain their separate card rules. If explicitly using a scoped card, its applicable target, task, URL and artifact constraints still apply.
 
 ## Uninstall, fresh container and empty slots
