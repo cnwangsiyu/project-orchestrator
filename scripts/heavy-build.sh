@@ -1,19 +1,14 @@
 #!/bin/bash
 # Acquire, run and return in ONE long-lived wrapper; never nest this wrapper.
 # Do not reuse an already-held heavy lock.
-# Scope: LOCAL heavy compute only (compilers, linkers, packaging on this machine). PPE/staging/TCE/BITS/SCM deploys,
-# remote pipelines and CI runs are not heavy local work: never wrap them here, never take a heavy-build/lane lock for
-# them, and never pass --shared-lock. A shared remote/CI entry script stays unthrottled; local locks live only in a
-# local-only wrapper (route.mjs --no-local-build documents the remote case).
-# Under contract v1.4, wait-build acquires the slot plus a free admitted lane together or holds neither before retry.
-# Migrated hosts choose weighted dynamic lane IDs; legacy hosts keep their registered lane order.
-# HEAVY_BUILD_LANE pins without hold-and-wait. Return in reverse on every exit.
-# Res owns measured admission and the legacy fallback gates; this wrapper does not bypass them.
+# Run actual package compute, not remote pipeline submissions or CI triggers.
+# Portable recipes use claim-any; only the selected main-mini branch takes a build pair.
 set -u
 set -m
 # Stock CocoaPods otherwise searches public GitHub with the failing (possibly internal) dependency text.
 export COCOA_PODS_ENV=development
 res="${RES_COMMAND:-$HOME/.claude/orchestrator/_shared/res}"
+export RES_DIR="${RES_DIR:-${RULES_SHARED:-$HOME/.claude/orchestrator/_shared}}"
 by="${HEAVY_BUILD_BY:?set HEAVY_BUILD_BY to a unique session holder name}"
 project="${HEAVY_BUILD_PROJECT:?set HEAVY_BUILD_PROJECT}"
 task="${HEAVY_BUILD_TASK:?set HEAVY_BUILD_TASK}"
@@ -21,17 +16,20 @@ timeout="${HEAVY_BUILD_TIMEOUT:-60}"
 preferred_lane="${HEAVY_BUILD_LANE:-}"
 build_log="${HEAVY_BUILD_LOG:-}"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-watch_pid=''
-if [ "${1:-}" = --watch-pid ]; then
-  [ "$#" -ge 2 ] || { echo 'heavy-build: --watch-pid needs a PID' >&2; exit 2; }
-  watch_pid="$2"; shift 2
-fi
-[ "${1:-}" != -- ] || shift
+watch_pid='' needs=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --watch-pid) [ "$#" -ge 2 ] || { echo 'heavy-build: --watch-pid needs a PID' >&2; exit 2; }; watch_pid="$2"; shift 2 ;;
+    --needs) [ "$#" -ge 2 ] || { echo 'heavy-build: use --needs signing|device|private-inputs|simulator-gui' >&2; exit 2; }; needs="$2"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
 if [ "$#" -eq 0 ] || ! [[ "$timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
    { [ -n "$preferred_lane" ] && ! [[ "$preferred_lane" =~ ^heavy-lane-[1-9][0-9]*$ ]]; } ||
    { [ -n "$watch_pid" ] && ! [[ "$watch_pid" =~ ^[1-9][0-9]*$ ]]; } ||
    { [ -n "$build_log" ] && { [[ "$build_log" != /* ]] || ! [[ "$build_log" =~ \.(log|txt|out)$ ]]; }; }; then
-  echo 'usage: heavy-build.sh [--watch-pid <long-lived worker PID>] [--] <command...>; finite timeout minutes, optional HEAVY_BUILD_LANE=heavy-lane-N and absolute HEAVY_BUILD_LOG=*.log/*.txt/*.out' >&2
+  echo 'usage: heavy-build.sh [--watch-pid <long-lived worker PID>] [--needs signing|device|private-inputs|simulator-gui] -- <command...>; finite timeout minutes, optional HEAVY_BUILD_LANE=heavy-lane-N and absolute HEAVY_BUILD_LOG=*.log/*.txt/*.out' >&2
   exit 2
 fi
 if [ -n "$watch_pid" ] && ! kill -0 "$watch_pid" 2>/dev/null; then
@@ -40,34 +38,53 @@ fi
 if [ -n "$build_log" ]; then
   node "$script_dir/lib/masking-scope.mjs" check-new-file "$build_log" || exit 2
 fi
-placement="${HEAVY_BUILD_PLACE:-local}"
-remote_form=0
-mini2_input=()
-case "$placement" in
-  local) ;;
-  auto)
-    if [ -n "${HEAVY_BUILD_MINI2_COMMAND:-}${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}${HEAVY_BUILD_MINI2_ARTIFACT:-}${HEAVY_BUILD_MINI2_OUT:-}${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
-      : "${HEAVY_BUILD_MINI2_COMMAND:?unsigned remote command required}" "${HEAVY_BUILD_MINI2_ARTIFACT:?artifact required}" "${HEAVY_BUILD_MINI2_OUT:?output directory required}"
-      if [ -n "${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
-        : "${HEAVY_BUILD_MINI2_SNAPSHOT:?snapshot manifest required}" "${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:?snapshot pin required}"
-        if [ -n "${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}" ]; then
-          echo 'heavy-build: mini2 snapshot is exclusive with the repo, ref and allowlist' >&2; exit 2
-        fi
-        mini2_input=(--snapshot "$HEAVY_BUILD_MINI2_SNAPSHOT" --snapshot-sha256 "$HEAVY_BUILD_MINI2_SNAPSHOT_SHA256")
-      else
-        : "${HEAVY_BUILD_MINI2_REPO:?repo required}" "${HEAVY_BUILD_MINI2_REF:?ref required}" "${HEAVY_BUILD_MINI2_ALLOWLIST:?allowlist required}"
-        mini2_input=(--repo "$HEAVY_BUILD_MINI2_REPO" --ref "$HEAVY_BUILD_MINI2_REF" --allowlist "$HEAVY_BUILD_MINI2_ALLOWLIST")
-      fi
-      case "${HEAVY_BUILD_NEED:-}" in
-        cmake-native|xcode-ios-sim-compile|xcode-ios-device-compile-unsigned) ;;
-        *) echo 'heavy-build: remote form requires one qualified unsigned compile capability' >&2; exit 2 ;;
-      esac
-      remote_form=1
-    fi ;;
-  *) echo 'heavy-build: HEAVY_BUILD_PLACE must be local or auto' >&2; exit 2 ;;
+placement=auto
+purpose='full-package build'
+case "$needs" in
+  '') ;;
+  signing|device|private-inputs|simulator-gui) placement=local; purpose="$purpose needs=$needs" ;;
+  *) echo 'heavy-build: use --needs signing|device|private-inputs|simulator-gui' >&2; exit 2 ;;
 esac
-child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0 build_finished=0
-dynamic_bind='' dispatch_fifo='' remote_running=0
+case "${HEAVY_BUILD_PLACE:-auto}" in
+  auto) ;;
+  local) [ "$placement" = local ] || { echo 'heavy-build: replace HEAVY_BUILD_PLACE=local with heavy-build.sh --needs signing|device|private-inputs|simulator-gui -- COMMAND' >&2; exit 2; } ;;
+  *) echo 'heavy-build: unset HEAVY_BUILD_PLACE and provide a portable recipe or use heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2 ;;
+esac
+if [ "$placement" = auto ] && [ -n "$preferred_lane" ]; then
+  echo 'heavy-build: unset HEAVY_BUILD_LANE for portable builds; a main lane pin requires heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
+fi
+mini2_input=() runners='' devbox_artifact=()
+if [ -n "${HEAVY_BUILD_DEVBOX_REPO:-}${HEAVY_BUILD_DEVBOX_COMMAND:-}${HEAVY_BUILD_DEVBOX_OUT:-}${HEAVY_BUILD_DEVBOX_REF:-}${HEAVY_BUILD_DEVBOX_ARTIFACT:-}" ]; then
+  : "${HEAVY_BUILD_DEVBOX_REPO:?devbox recipe needs repository root}" "${HEAVY_BUILD_DEVBOX_COMMAND:?devbox recipe needs a command}" "${HEAVY_BUILD_DEVBOX_OUT:?devbox recipe needs an output directory}"
+  [ -z "${HEAVY_BUILD_DEVBOX_ARTIFACT:-}" ] || devbox_artifact=(--artifact "$HEAVY_BUILD_DEVBOX_ARTIFACT")
+  runners=devbox
+fi
+if [ -n "${HEAVY_BUILD_MINI2_COMMAND:-}${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}${HEAVY_BUILD_MINI2_ARTIFACT:-}${HEAVY_BUILD_MINI2_OUT:-}${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
+  : "${HEAVY_BUILD_MINI2_COMMAND:?unsigned remote command required}" "${HEAVY_BUILD_MINI2_ARTIFACT:?artifact required}" "${HEAVY_BUILD_MINI2_OUT:?output directory required}"
+  if [ -n "${HEAVY_BUILD_MINI2_SNAPSHOT:-}${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:-}" ]; then
+    : "${HEAVY_BUILD_MINI2_SNAPSHOT:?snapshot manifest required}" "${HEAVY_BUILD_MINI2_SNAPSHOT_SHA256:?snapshot pin required}"
+    if [ -n "${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_MINI2_REF:-}${HEAVY_BUILD_MINI2_ALLOWLIST:-}" ]; then
+      echo 'heavy-build: mini2 snapshot is exclusive with the repo, ref and allowlist' >&2; exit 2
+    fi
+    mini2_input=(--snapshot "$HEAVY_BUILD_MINI2_SNAPSHOT" --snapshot-sha256 "$HEAVY_BUILD_MINI2_SNAPSHOT_SHA256")
+  else
+    : "${HEAVY_BUILD_MINI2_REPO:?repo required}" "${HEAVY_BUILD_MINI2_REF:?ref required}" "${HEAVY_BUILD_MINI2_ALLOWLIST:?allowlist required}"
+    mini2_input=(--repo "$HEAVY_BUILD_MINI2_REPO" --ref "$HEAVY_BUILD_MINI2_REF" --allowlist "$HEAVY_BUILD_MINI2_ALLOWLIST")
+  fi
+  case "${HEAVY_BUILD_NEED:-}" in
+    cmake-native|xcode-ios-sim-compile|xcode-ios-device-compile-unsigned) ;;
+    *) echo 'heavy-build: mini2 recipe requires HEAVY_BUILD_NEED=cmake-native|xcode-ios-sim-compile|xcode-ios-device-compile-unsigned' >&2; exit 2 ;;
+  esac
+  runners="${runners:+$runners,}mini2"
+fi
+if [ "$placement" = auto ] && { [ -z "$runners" ] || [ -z "${HEAVY_BUILD_NEED:-}" ]; }; then
+  echo 'heavy-build: portable builds require HEAVY_BUILD_NEED=CAP HEAVY_BUILD_DEVBOX_REPO=ROOT HEAVY_BUILD_DEVBOX_COMMAND=COMMAND HEAVY_BUILD_DEVBOX_OUT=DIR heavy-build.sh -- COMMAND (or configure the mini2 recipe); main-only builds use heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
+fi
+if [ "$placement" = local ] && [ -n "$runners" ]; then
+  echo 'heavy-build: omit remote recipe variables when using heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
+fi
+child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0
+dynamic_bind='' dispatch_fifo='' remote_running=0 local_candidate=0
 stop_group() {
   [ -n "$1" ] || return 0
   kill -TERM -- "-$1" 2>/dev/null || true
@@ -92,10 +109,20 @@ cleanup() {
   # The capture child masks before every write, including interrupted runs.
   # Never re-open a caller-named file here: it may predate this invocation.
   # Return by ownership even if interrupted before acquisition reports success.
-  if [ "$placement" = auto ] && [ "$remote_form" = 1 ]; then
+  if [[ ",$runners," = *,mini2,* ]] && { [ -z "$output" ] || ! grep -q '^machine=\(main\|devbox:\)' "$output"; }; then
     "$res" mini2 cancel-unbound --by "$by" --pid "$$" || status=1
   fi
-  if [ "$modern" -eq 1 ]; then
+  if [[ ",$runners," = *,devbox,* ]] && [ -n "$output" ] && [ ! -e "$output.handoff" ]; then
+    # The runner is responsible only after it hands the claim to a shard.
+    # Before then no remote workload can exist; recover even if stdout was interrupted.
+    for info in "$RES_DIR"/locks/devbox-cn-*.d/info; do
+      [ -f "$info" ] || continue
+      grep -Fxq "$(printf 'by\t%s' "$by")" "$info" && grep -Fxq "$(printf 'pid\t%s' "$$")" "$info" || continue
+      slot=${info%/info}; slot=${slot##*/}; "$res" return "${slot%.d}" --by "$by" || status=1
+    done
+  fi
+  if [ "$modern" -eq 1 ] && [ "$local_candidate" -eq 1 ] &&
+     { [ -z "$output" ] || ! grep -q '^machine=\(devbox:\|mini2 \)' "$output"; }; then
     "$res" return-build --by "$by" --pid "$$" || status=1
   elif [ "$acquiring" -eq 1 ] || [ "$build_held" -eq 1 ] || [ "$lane_held" -eq 1 ]; then
     if [ "$lane_held" -eq 1 ]; then "$res" return "$lane" --by "$by" || status=1
@@ -107,7 +134,7 @@ cleanup() {
       "$res" return heavy-build --by "$by" 2>/dev/null || true
     fi
   fi
-  [ -z "$output" ] || rm -f "$output" "$output.err"
+  [ -z "$output" ] || rm -f "$output" "$output.err" "$output.handoff"
   exit "$status"
 }
 wrapper_signal() {
@@ -145,7 +172,7 @@ run_wait() {
   local status
   acquiring_id="${2:-}"
   spawning=1
-  "$res" "$@" --by "$by" --project "$project" --for 'full-package build' --task "$task" --pid "$$" >"$output" &
+  "$res" "$@" --by "$by" --project "$project" --for "$purpose" --task "$task" --pid "$$" >"$output" &
   child=$!; spawning=0
   wait "$child"; status=$?; child=''
   cat "$output"
@@ -192,11 +219,11 @@ legacy_pair() {
 if [ "$modern" -eq 1 ]; then
   args=(wait-build --timeout "$timeout")
   if [ "$placement" = auto ]; then
-    args=(claim-any --timeout "$timeout" --wrapper --profile "${HEAVY_BUILD_PROFILE:-heavy}")
-    if [ "$remote_form" = 0 ] || [ -n "$preferred_lane" ]; then
-      args+=(--pin main)
-    else
-      args+=(--darwin-build --os darwin --disk-gib "${HEAVY_BUILD_DISK_GIB:-16}")
+    args=(claim-any --timeout "$timeout" --wrapper --profile "${HEAVY_BUILD_PROFILE:-heavy}" --build-runners "$runners")
+    if [ "$runners" = mini2 ]; then
+      args+=(--os darwin --disk-gib "${HEAVY_BUILD_DISK_GIB:-16}")
+    elif [ -n "${HEAVY_BUILD_DISK_GIB:-}" ]; then
+      args+=(--disk-gib "$HEAVY_BUILD_DISK_GIB")
     fi
   elif [[ "$capability" = *dynamic-local* ]]; then
     args+=(--wrapper)
@@ -209,10 +236,11 @@ if [ "$modern" -eq 1 ]; then
   [ -z "${HEAVY_BUILD_NEED:-}" ] || args+=(--need "$HEAVY_BUILD_NEED")
   [ -z "$preferred_lane" ] || args+=(--lane "$preferred_lane")
   acquiring=1
+  local_candidate=1
   run_wait "${args[@]}" || exit $?
   remote_lease=$(sed -n 's/^machine=mini2 lease=\(mini2-exec-[1-9][0-9]*\)$/\1/p' "$output")
   if [ -n "$remote_lease" ]; then
-    [ "$remote_form" = 1 ] || exit 1
+    [[ ",$runners," = *,mini2,* ]] || exit 1
     acquiring=0
     remote_running=1
     spawning=1
@@ -225,7 +253,24 @@ if [ "$modern" -eq 1 ]; then
     if [ -n "$build_log" ] && [ -f "$HEAVY_BUILD_MINI2_OUT/build.log" ] && ! [ "$HEAVY_BUILD_MINI2_OUT/build.log" -ef "$build_log" ]; then
       cp "$HEAVY_BUILD_MINI2_OUT/build.log" "$build_log" || exit 1
     fi
-    build_finished=1
+    exit "$status"
+  fi
+  devbox_lease=$(sed -n 's/^machine=devbox:[A-Za-z0-9.-]* lease=\(devbox-cn-[A-Za-z0-9_.-]*\)$/\1/p' "$output")
+  if [ -n "$devbox_lease" ]; then
+    [[ ",$runners," = *,devbox,* ]] || exit 1
+    acquiring=0; remote_running=1
+    pool=devbox-cn
+    [ "${HEAVY_BUILD_PROFILE:-heavy}" != light ] || pool=devbox-cn-light
+    spawning=1
+    RES_COMMAND="$res" node "$script_dir/devbox-run.mjs" --parent-slot "$devbox_lease" --parent-by "$by" --handoff-file "$output.handoff" \
+      --project "$project" --task "$task" --repo "$HEAVY_BUILD_DEVBOX_REPO" --ref "${HEAVY_BUILD_DEVBOX_REF:-worktree}" \
+      --pool "$pool" --out "$HEAVY_BUILD_DEVBOX_OUT" --need "$HEAVY_BUILD_NEED" \
+      ${devbox_artifact[@]+"${devbox_artifact[@]}"} -- "$HEAVY_BUILD_DEVBOX_COMMAND" &
+    child=$!; spawning=0
+    wait "$child"; status=$?; child=''
+    if [ -n "$build_log" ] && [ -f "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" ] && ! [ "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" -ef "$build_log" ]; then
+      cp "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" "$build_log" || exit 1
+    fi
     exit "$status"
   fi
   lane=$(sed -n 's/^build-lane=\(heavy-lane-[1-9][0-9]*\)$/\1/p' "$output")
@@ -266,6 +311,5 @@ if [ -n "$dynamic_bind" ]; then
   rm -f "$dispatch_fifo"; dispatch_fifo=''
 fi
 wait "$child"; status=$?
-build_finished=1
 # Cleanup terminates descendants before releasing the pair and reaps the watcher.
 exit "$status"

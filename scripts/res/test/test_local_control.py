@@ -392,7 +392,7 @@ class LocalCapacityTests(unittest.TestCase):
         for index in range(3): self.take("hold-"+str(index),"light")
         wrapper=self.source/"heavy-build.sh"
         env={**self.env,"RES_COMMAND":str(self.res),"HEAVY_BUILD_BY":"wrapped","HEAVY_BUILD_PROJECT":"wrapped","HEAVY_BUILD_TASK":"local","HEAVY_BUILD_PROFILE":"light","HEAVY_BUILD_TIMEOUT":"0"}
-        result=subprocess.run(["/bin/bash",str(wrapper),"--","/usr/bin/true"],env=env,capture_output=True,text=True,timeout=10)
+        result=subprocess.run(["/bin/bash",str(wrapper),"--needs","private-inputs","--","/usr/bin/true"],env=env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr+result.stdout)
         self.assertIn("build-lane=heavy-lane-4",result.stdout)
         self.assertFalse((self.root/"locks/heavy-lane-4.d").exists())

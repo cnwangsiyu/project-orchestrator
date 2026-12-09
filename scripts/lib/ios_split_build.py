@@ -65,7 +65,8 @@ def arguments():
         group.add_argument("--" + name)
     parser.add_argument("--scheme")
     parser.add_argument("--configuration", default="Debug")
-    parser.add_argument("--local-control", action="store_true", help="pin main for a same-ref timing control")
+    parser.add_argument("--local-control", choices=("private-inputs", "simulator-gui"),
+                        help="pin the unsigned control only for a real main-mini constraint")
     parser.add_argument("--baseline", help="owner-attested JSON with commit and local signed app path")
     mode = parser.add_mutually_exclusive_group()
     for name in ("dry-run", "unsigned-only", "resume-sign", "verify-returned"):
@@ -119,10 +120,10 @@ COPYFILE_DISABLE=1 tar -cf {ARCHIVE} -C "$(dirname "$p")" "$(basename "$p")"
     return cmd
 
 
-def wrapped(args, env, argv, phase):
+def wrapped(args, env, argv, phase, needs=None):
     # The wrapper owns the claim and its process group, including signal cleanup.
     child = subprocess.Popen([SCRIPTS / "heavy-build.sh", "--watch-pid", str(os.getpid()),
-                              "--", *argv], cwd=args.out, env=env)
+                             *(["--needs", needs] if needs else []), "--", *argv], cwd=args.out, env=env)
     try:
         require(child.wait() == 0, phase + " failed; see the phase log in " + str(args.out))
     finally:
@@ -133,7 +134,7 @@ def wrapped(args, env, argv, phase):
 
 def environment(args, need, profile):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_BUILD_")}
-    env.update(HEAVY_BUILD_PLACE="auto", HEAVY_BUILD_NEED=need, HEAVY_BUILD_PROFILE=profile,
+    env.update(HEAVY_BUILD_NEED=need, HEAVY_BUILD_PROFILE=profile,
                HEAVY_BUILD_TASK=args.task, HEAVY_BUILD_PROJECT=args.project,
                HEAVY_BUILD_BY=f"ios-split-{os.getpid()}-{profile}")
     return env
@@ -163,7 +164,7 @@ bash -ec "$4"
 mv .ios-split-product.tar "$5"
 '''
         wrapped(args, env, ["bash", "-c", local, "local", str(args.repo), scratch, commit,
-                            cmd, str(archive)], "unsigned compile")
+                            cmd, str(archive)], "unsigned compile", needs=args.local_control)
     if remote.exists():
         summary = read(remote / "summary.json")
         require(summary["clean"] and summary["commit"] == commit, "remote receipt mismatch")
@@ -329,7 +330,7 @@ def sign(args, build, entry):
         env = environment(args, "ios-sign", "light")
         env["HEAVY_BUILD_LOG"] = str(args.out / "sign.log")
         started = time.monotonic()
-        wrapped(args, env, argv, "project signing")
+        wrapped(args, env, argv, "project signing", needs="signing")
         signed_sec = time.monotonic() - started
     check = time.monotonic()
     result = read(receipt)

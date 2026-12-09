@@ -2482,8 +2482,33 @@ async function reviewRegressions() {
   console.log('PASS review regressions: newly allocated retirement IDs returned on success/failure; old active dynamic reservations enforce readback disk floor');
 }
 
+async function parentSlotScenario() {
+  const f = fixture(), slot = 'devbox-cn-2', by = 'package-wrapper';
+  const lock = path.join(f.shared, 'locks', `${slot}.d`), handoff = path.join(f.dir, 'handoff');
+  fs.mkdirSync(lock);
+  const info = path.join(lock, 'info');
+  const fields = { by, pid: process.pid, host: os.hostname(), project: 'fixture' };
+  const writeHold = task => fs.writeFileSync(info, Object.entries({ ...fields, task }).map(([k,v]) => `${k}\t${v}\n`).join(''));
+  const flags = ['--parent-slot', slot, '--parent-by', by, '--handoff-file', handoff];
+  writeHold('other-task');
+  const rejected = await run(f, flags);
+  assert.match(rejected.stderr, /parent slot is not held by this wrapper for this task/);
+  assert.ok(fs.existsSync(info));
+  assert.ok(!fs.existsSync(handoff));
+
+  writeHold('scenario');
+  const placed = await run(f, flags, 'test -f source.txt');
+  ok(placed);
+  assert.equal(placed.summary.shards[0].slot, slot);
+  assert.ok(fs.existsSync(handoff));
+  assert.ok(!f.events().some(e => e.op === 'acquire-call'), 'no second admission');
+  assert.ok(f.events().some(e => e.op === 'return' && e.slot === slot && e.by === by));
+  returned(f);
+}
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }

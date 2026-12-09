@@ -137,17 +137,32 @@ If the main registry already has a pre-placement backup, add `node` to the
 existing `caps=` list on the `heavy-build` row rather than rerunning the initial
 migration or replacing its backup.
 
-## Automatic unsigned build placement
+## Full-package build placement
 
-`scripts/heavy-build.sh` defaults to `HEAVY_BUILD_PLACE=local`. Set
-`HEAVY_BUILD_PLACE=auto` to let the wrapper claim capacity. Without a remote
-form it claims main and executes its command there. A pinned build lane also
-requires main. A local waiter can pass `--need` (the wrapper forwards
-`HEAVY_BUILD_NEED`) so its one-time alternative-host hint reflects the work.
+`heavy-build.sh` uses `res claim-any` by default. Declare a capability with
+`HEAVY_BUILD_NEED` and supply the recipes for hosts that can run the work. It
+prefers a compatible devbox, then mini2, then main among hosts that can admit
+now. If none can admit now, it queues on the first eligible host and can move
+when another opens. The local command after `--` is the main-mini fallback.
+Remote execution uses the selected lease with the matching runner and takes
+no main-mini build or lane hold.
 
-To allow mini2, provide **all** of the following in addition to the ordinary
-holder, project, task and local command. Keep the command after `--` valid for
-main. The wrapper executes exactly one of the two commands.
+For devbox, set `HEAVY_BUILD_DEVBOX_REPO` (Git root),
+`HEAVY_BUILD_DEVBOX_COMMAND` (shell command run in the isolated checkout), and
+`HEAVY_BUILD_DEVBOX_OUT` (fresh task output directory). Use
+`HEAVY_BUILD_DEVBOX_REF` to pin a commit; the default `worktree` includes tracked
+local changes. Set `HEAVY_BUILD_DEVBOX_ARTIFACT` if you need a returned artifact.
+The runner applies its normal source and transfer checks. A recipe may also
+provide its mini2 form, below, when the same capability is qualified there.
+
+A main-only package must say `heavy-build.sh --needs signing|device|private-inputs|simulator-gui -- COMMAND`
+with the one applicable reason. Supply no remote recipe variables. `HEAVY_BUILD_LANE`
+is optional for an explicitly pinned main build, not a capacity setting. The
+reason is recorded as `needs=<reason>` in the resource log; it grants no signing
+or device authorization. A command without a remote recipe or main-only reason
+is rejected rather than silently pinned.
+
+For the mini2 form, set the following:
 
 | Variable | Required value for the mini2 form |
 | --- | --- |
@@ -174,8 +189,8 @@ the project permits it. Other nested sandbox users require a different build
 workflow.
 
 The remote build time limit is `HEAVY_BUILD_MINI2_TIMEOUT` minutes (default 10,
-maximum 120). The two-host claim reserves `HEAVY_BUILD_DISK_GIB` (default
-16 GiB). The mini2 runner binds the wrapper's existing lease, snapshots the
+maximum 120). `HEAVY_BUILD_DISK_GIB` overrides the claim disk weight;
+mini2 package builds default to 16 GiB for the snapshot and build outputs. The mini2 runner binds the wrapper's existing lease, snapshots the
 specified inputs, and verifies the returned artifact hash before receipt-matched
 cleanup. Keep signing, provisioning and attached-device steps on main.
 
@@ -806,7 +821,8 @@ Moved from SKILL.md (2026-11-16). The installed shared `res` and [maintained con
 are authoritative; staged v1.7 source is not evidence of a live owner switch. Run
 `res take-build --help` for controller flags. heavy-build.sh has no help flag: set HEAVY_BUILD_BY
 (unique holder), HEAVY_BUILD_PROJECT, HEAVY_BUILD_TASK and finite HEAVY_BUILD_TIMEOUT (minutes), then
-run `scripts/heavy-build.sh [--watch-pid <worker PID>] [--] <command...>`. Optional RES_COMMAND selects
+run `scripts/heavy-build.sh [--watch-pid <worker PID>] [--needs <reason>] -- <command...>`
+with the [placement recipe above](#full-package-build-placement). Optional RES_COMMAND selects
 the shared entry. On migrated hosts, local `take-build`/`wait-build`/`wait-lane` accept
 `--profile heavy|medium|light --cores N --mem-gib GiB --disk-gib GiB`; profile defaults
 are hardware-derived and every claim retains its full declared reservation for life.
@@ -827,13 +843,18 @@ No path refuses instead of using cwd; `--force` bypasses only the age check. Dir
 run output directory/ownership marker. The masker skips symlinks, binaries, files above 256 MiB and JSONL rollouts,
 refuses tracked targets without exception, and retains rewritten names in a task-dir `mask-rewrites-*.txt` inventory.
 
-Full local packages use one watched `heavy-build.sh` or equivalent process for atomic pair acquisition,
-compute, owned-child cleanup and reverse return. Other local heavy work uses wait-lane. Install exit/
-signal cleanup before acquisition, use a unique holder and long-lived PID, finite timeout and worker
-liveness watch. Do not nest wrappers/adopt existing holds. Timeout means queue/report, never bypass.
-A same-task successor verifies predecessor project/task, local host and dead PID, returns its STALE
-lane then slot under coordinated ownership and re-takes with its own identity/PID. Never reclaim an
-active/unverified hold or kill another task's process. Detailed release/reclaim semantics are in the contract.
+When main is selected, one watched wrapper atomically acquires the build and
+lane pair, runs the command, cleans up its children and returns the pair by
+holder and PID. It holds neither half while waiting. Other local heavy work
+uses `res wait-lane`. Use a unique holder, finite timeout and worker liveness
+watch; never nest wrappers or adopt someone else's hold. Return a stale claim
+only after verifying the same task, host, dead holder and absence of its
+workload; see the contract. A timeout means queue or report, not bypass.
+
+Set temporary capacity overrides with [`res cap`](res-contract.md#temporary-capacity-limits),
+not direct edits. Review dates and lift conditions create a task on the rules
+owner's board. Sampler and full `res status` report overdue or unmanaged values
+without changing the gate or automatically lifting a cap.
 
 Approved build discipline (user, 2026-11-13): compile 6, link 1, Xcode `-jobs 6`, Gradle 2 workers.
 Use fixed per-base incremental directories, one cold build before acceptance, affected tests in fixes,

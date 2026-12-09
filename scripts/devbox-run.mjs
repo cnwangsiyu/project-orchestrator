@@ -47,7 +47,7 @@ export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
-  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'serial-units-file', 'command', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
+  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'serial-units-file', 'command', 'parent-slot', 'parent-by', 'handoff-file', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
@@ -121,6 +121,11 @@ export function parseArgs(args) {
   if (!Number.isFinite(opts.timeout) || opts.timeout <= 0 || opts.timeout > 120) throw Error('--timeout must be >0 and <=120 minutes');
   opts.queueTimeout = opts.queueTimeout === undefined ? Math.max(opts.timeout, 30) : Number(opts.queueTimeout);
   if (!Number.isFinite(opts.queueTimeout) || opts.queueTimeout <= 0 || opts.queueTimeout > 120) throw Error('--queue-timeout must be >0 and <=120 minutes');
+  if (opts.parentSlot || opts.parentBy || opts.handoffFile) {
+    if (!/^devbox-cn-[A-Za-z0-9_.-]+$/.test(opts.parentSlot || '') || !opts.parentBy || !path.isAbsolute(opts.handoffFile || '')
+        || opts.shards !== 1 || opts.workers || opts.prewarm || opts.inputs.length)
+      throw Error('parent claim requires one ordinary shard, --parent-slot, --parent-by and absolute --handoff-file');
+  }
   if (opts.waitIdle !== undefined) {
     opts.waitIdle = Number(opts.waitIdle);
     if (!(opts.waitIdle > 0 && opts.waitIdle <= 120)) throw Error('--wait-idle must be >0 and <=120 minutes');
@@ -2986,7 +2991,7 @@ async function shard(opts) {
   const localBy = `${opts.task}-s${opts.shard}-${process.pid}`;
   let assigned = opts.assignedLease;
   let by = assigned?.by || localBy;
-  let holdPid = assigned ? opts.parentPid : process.pid;
+  let holdPid = assigned ? (assigned.pid ?? opts.parentPid) : process.pid;
   const recordRun = (row, data) => {
     const hold = readHold(row);
     if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)) throw Error('slot ownership changed before remote preparation');
@@ -3047,7 +3052,7 @@ async function shard(opts) {
     while (!state.cancel || assigned) {
       opts.deadline = budgets.queue();
       const attempt = { slot: assigned?.slot || null, host: null, exit: 1, durationSec: 0, log, returned: false };
-      const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true;
+      const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true, ownsParentSlot = false;
       const phases = attemptTiming(); state.currentAttemptTiming = phases;
       attempt.phaseTimings = phases.data;
       for (const input of opts.inputs) phases.addInput(input.name, 'verifySec', 0);
@@ -3080,8 +3085,15 @@ async function shard(opts) {
         if (assigned) {
           row = choices.find(item => item.slot === assigned.slot && item.host === assigned.host);
           const hold = row && readHold(row);
-          if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid))
-            throw Error('group lease ownership or eligibility changed before preparation');
+          if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)
+              || (opts.parentSlot && (hold.fields.project !== opts.project || hold.fields.task !== opts.task))) {
+            if (opts.parentSlot) { attempt.slot = null; clean = false; }
+            throw Error('parent or group lease ownership or eligibility changed before preparation');
+          }
+          if (opts.parentSlot) {
+            fs.writeFileSync(opts.handoffFile, '', { flag: 'wx', mode: 0o600 });
+            ownsParentSlot = true;
+          }
           if (opts.batchInputs) {
             attempt.inputPlan = { slots: { [row.slot]: opts.batchInputs[row.host] } };
           }
@@ -3633,7 +3645,7 @@ async function shard(opts) {
             } else attempt.artifact = archive;
           }
         }
-        if (attempt.slot && clean) {
+        if (attempt.slot && clean && (!opts.parentSlot || ownsParentSlot)) {
           phases.phase('cleanup');
           try {
             await release(attempt.slot); attempt.returned = true;
@@ -3642,7 +3654,7 @@ async function shard(opts) {
         }
         if (launched && clean) await refreshHostMetrics([row], state, { force: true });
         // Interrupted res can acquire before publishing slot=. Recover only this PID/holder.
-        if (!attempt.slot) {
+        if (!attempt.slot && !opts.parentSlot) {
           for (const member of runRows(opts)) {
             const info = path.join(sharedDir(), 'locks', `${member.slot}.d`, 'info');
             try {
@@ -3657,6 +3669,7 @@ async function shard(opts) {
         phases.finish(); state.currentAttemptTiming = null;
         emit(`[shard ${opts.shard}] attempt phases ${timingLine(attempt.phaseTimings)}\n`);
       }
+      if (opts.parentSlot) break; // A placement-owned run may not acquire a replacement slot.
       assigned = undefined;
       by = localBy;
       holdPid = process.pid;
@@ -4321,6 +4334,13 @@ async function main(args) {
     else try { process.kill(watchPid, 0); } catch { stop(143); }
   }, 1000);
   try {
+    if (opts.parentSlot) {
+      const row = runRows(opts).find(item => item.slot === opts.parentSlot && hasCapabilities(opts, item));
+      const hold = row && readHold(row)?.fields;
+      if (!hold || hold.by !== opts.parentBy || hold.pid !== String(process.ppid) || hold.host !== os.hostname()
+          || hold.project !== opts.project || hold.task !== opts.task) throw Error('parent slot is not held by this wrapper for this task');
+      opts.parentClaim = { slot: row.slot, host: row.host, pid: process.ppid };
+    }
     opts.snapshot = await snapshot(opts, temp, state);
     await prepareSeeds(opts,temp,state);
     if (state.cancel) return state.cancel;
@@ -4433,6 +4453,7 @@ async function main(args) {
           Object.values(batch.inputs?.slots || {}).find(entry => entry.host === lease.host && entry.eligible) },
       });
       if (lease && child.pid) handedOff.add(lease.slot);
+      if (opts.parentSlot) extra.assignedLease = { ...opts.parentClaim, by: opts.parentBy };
       if (prewarm) Object.assign(extra, { prewarmSlots: prewarm.plans[index].slots,
         queueTimeout: Math.max(0, opts.queueTimeout - prewarm.waitedMs / 60000) });
       child.send({ ...opts, ...extra, runId, units: plan.groups[index], shard: index + 1, parentPid: process.pid });
