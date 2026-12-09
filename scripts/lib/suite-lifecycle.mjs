@@ -12,14 +12,14 @@ const signals = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const cleanupMs = 240_000;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-export function suiteCancellation({ watchParent = false } = {}) {
+export function suiteCancellation({ watchParent = false, independent = false } = {}) {
   const controller = new AbortController();
   const stop = (code, why) => controller.abort(Object.assign(Error(why), { exitCode: code }));
   const handlers = Object.entries(signals).map(([signal, code]) => [signal, () => stop(code, signal)]);
   for (const [signal, handler] of handlers) process.on(signal, handler);
   const disconnected = () => stop(143, 'landing gate owner disconnected');
   const parent = process.ppid;
-  const watch = !watchParent && parent > 1 ? setInterval(() => {
+  const watch = !independent && !watchParent && parent > 1 ? setInterval(() => {
     // Kernel reparenting proves our original parent disappeared; a PID
     // existence probe alone can miss this after reuse.
     if (process.ppid !== parent) stop(143, 'suite owner exited');

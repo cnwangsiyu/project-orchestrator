@@ -10,14 +10,66 @@ node scripts/land.mjs --task /absolute/path/to/task-or-worktree --commit SHA --s
 
 `land` is the rules owner's publishing command, not a worker test command. It uses normal Git access, pushes to kit `origin/main` without force, and, for the installed submodule, updates the parent skills gitlink only after live smoke passes. Give it a task directory with a `worktree` child or one unambiguous Git checkout. Pass the intended worktree explicitly if there are multiple candidates. The commit defaults to its HEAD; an abbreviation resolves to a full commit once, before integration. The board defaults to `orchestrator`; use `--project` for a different board. `--message` records the landing summary and parent pin commit message; it does not rewrite the task commit.
 
-- The queue and isolated integration checkouts are under `$RULES_SHARED/kit-landings` (default shared dir: `~/.claude/orchestrator/_shared`). Checkouts and named suite receipts remain there for diagnostics. The checkout paths in a conflict message contain the conflicted index; do not resolve it in the live kit.
+- The ready queue, detached chain state and isolated integration checkouts are under `$RULES_SHARED/kit-landings` (default shared dir: `~/.claude/orchestrator/_shared`). Checkouts and named suite receipts remain there for diagnostics. The checkout paths in a conflict message contain the conflicted index; do not resolve it in the live kit.
 - The default `--changed` gate selects related tests and falls back to the full gate for unclassified code changes. `--all` requests the full registry; `--suites` selects exact names from `run-all.mjs --list-suites`. For example, `res:build.mjs` uses the res harness, while `res:test_placement.py` uses isolated unittest discovery. All landing suites go through run-all with remote placement, explicit placement-sized shards and workers, and no local retries. One devbox is preferred; split only when two eligible smaller claims increase concurrency. Removed or changed assertion lines are advisory; review them before accepting the change.
-- A moving `main` is re-merged. A same-file overlap reruns the gate; a disjoint update reuses the receipt. A Git non-fast-forward rejection is still a guard after recheck. No source from the task's dirty working directory is merged.
+- A moving `main` is re-merged under the publication lock. Every selected suite is checked against its recorded input fingerprint after re-merge, including dependencies changed by an upstream commit. Only missing or changed inputs run again. A Git non-fast-forward rejection is still a guard after recheck. No source from the task's dirty working directory is merged.
 - `--no-switch` publishes kit main only; it neither installs a release nor publishes the parent pin. A normal landing requires the versioned installation below. It never waits for project runners or checks out files in place.
 - The exact pushed commit gets a detached, read-only worktree. Help probes and the two `res` readbacks run **there, before it is visible**. Failed smoke leaves the old release serving, no ledger success or parent pin, and an updater hold. Successful smoke exchanges the public directory with a prepared directory in one filesystem operation, verifies the new HEAD, then publishes the skills gitlink. An exchange readback failure exchanges back; a later parent-publish failure leaves the hold for inspection (the remote pin might already have advanced). Remote main is never rewound.
 - `--rules-push` sends the verified live rules digest. Hubs are left alone unless `--reload-hubs` is explicitly given; tell VAK first. Successful completion writes the ledger and marks the task done with the full SHA. Once a push succeeds a later failure names the published revision even if local smoke, pin, or bookkeeping failed.
 
 On the main mini, direct Node suite entries warn when at least two peers are running. The warning does not take a resource, change admission, or stop a suite. The runner preloads the hint for every registered Node suite; existing source-level imports also cover bare `node` invocations outside the runner. Manual origin/main pushes from a retained integration checkout also warn; only land’s own push child gets `KIT_LAND=1`.
+
+
+## Concurrent landing gates and receipts
+
+The CLI pins the task commit and starts a detached `land.mjs` owner. Its request,
+verified process identity, terminal result and log live under
+`$RULES_SHARED/kit-landings/chains`. Repeating the same command follows the same
+owner and prints `CHAIN FOLLOW` with its state file. Closing or killing the caller
+leaves that owner and its gate running. `--cancel` on the same command signals only
+the verified owner, waits for the gate's existing cleanup path and records failure.
+A failed terminal chain is not automatically retried. A missing owner without a
+terminal receipt requires inspection of the named state and transport receipts;
+a fresh command must not duplicate potentially unfinished work.
+
+Compatible ready requests registered while the landing lock is occupied are
+claimed together. Compatibility includes installation, switch/publication options,
+digest lint and accepted native skips. The owner integrates their pinned commits,
+runs the union of their requested gates once, then updates every passing task's
+board and ledger with the same published SHA. A definitive merge conflict or test
+failure splits the batch into smaller groups. Passing groups are checked together;
+an interaction failure isolates the conflicting addition. Rejected tasks retain
+failure receipts while passing peers can publish. Missing transport evidence,
+resource admission and lint failures stop the batch without test bisection.
+
+The landing lock protects integration and final recheck, push and atomic switch.
+It is released for every suite gate, including split and moving-main gates, so
+other ready candidates can test concurrently. Checkout update locks are acquired
+only after the gate and final main check. A main advance triggers another short
+integration/recheck and input validation; the non-force push remains the last race
+guard. Rules publication, hub reload and task bookkeeping run after those locks
+are returned.
+
+Passing remote suite receipts are content-addressed, read-only JSON files under
+`kit-landings/receipts`. A suite can print `SUITES REUSED` only when its suite source,
+transitive literal imports, subprocess/fixture paths, runner closure, invocation
+and Node version match a receipt from an ancestor commit or identical tree. Opaque
+module expressions and Python sibling imports use conservative wider closures.
+Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
+failed, local, flaky and NOT RUN receipts cannot supply a passing result. A partial
+native gate therefore reuses passing devbox suites and still dispatches the missing
+native checks; owner acceptance remains necessary for resource-busy native skips.
+
+The suite runner also supports this cache directly, using a clean committed source:
+
+```sh
+node scripts/test/run-all.mjs --on devbox --files land-scenarios.mjs,landing-concurrency-scenarios.mjs,run-all-scenarios.mjs --shards 1 --parallel 3 --receipt-dir /absolute/task/receipts --report /absolute/task/suites.json
+```
+
+It prints `REUSED` with the immutable receipt path and includes reused rows in its
+report. Selected suites and fail-fast gates preserve placement-sized fanout;
+fail-fast stops further work in each executing lane after a definite failure.
+Already running independent placements can finish and return their leases.
 
 ## One-time owner migration
 
@@ -61,7 +113,7 @@ test "$(git -C "$live" rev-parse --show-toplevel)" = "$live"
 
 Collection is a **separate, offline owner operation**, never on the landing critical path. `node "$live/scripts/kit-release.mjs" gc --dry-run --hours 48` shows eligible releases; after pausing admission and draining callers, substitute `--quiesced` for `--dry-run` to collect. Original, current, and immediate predecessor are retained. Last use must predate **both** the age threshold and this boot (verified by kernel boot ID, not inferred from wall time): Node can close all source FDs while still holding a physical helper path. `lsof` (files and cwd) and PID-only `pgrep` check both physical trees and their parked views; busy or inconclusive evidence retains the release. Worktree registration, generation inode, detached SHA, cleanliness (including ignored files) and view contents are checked before removal. Never use a wildcard `rm`, `git worktree remove --force`, or `git submodule update` on the serving checkout.
 
-Public vs. physical paths: hooks, the launchd service arguments (including newly rendered hub/session-health templates), skill discovery, and the public `res` aliases continue to use the stable path. Per-run Node entrypoints, shard forks, Mini2 Python payloads, the `res` command used for claim/return, hub/watch children, launch supervision, and board/sampler probes use the physical checkout. The hub keeps its public launchd identity for reload comparisons but runs probes from its loaded release. `land` observes the public deployment under its queue lock; it never edits the old release. See `scripts/test/kit-release-scenarios.mjs` and `scripts/test/land-scenarios.mjs` for executable examples.
+Public vs. physical paths: hooks, the launchd service arguments (including newly rendered hub/session-health templates), skill discovery, and the public `res` aliases continue to use the stable path. Per-run Node entrypoints, shard forks, Mini2 Python payloads, the `res` command used for claim/return, hub/watch children, launch supervision, and board/sampler probes use the physical checkout. The hub keeps its public launchd identity for reload comparisons but runs probes from its loaded release. `land` observes the public deployment under its publication lock; it never edits the old release. See `scripts/test/kit-release-scenarios.mjs` and `scripts/test/land-scenarios.mjs` for executable examples.
 
 ## Digest lint mode
 

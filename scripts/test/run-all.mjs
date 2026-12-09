@@ -13,13 +13,14 @@ import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openS
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 const coordinator = path.dirname(path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))));
 const watchLand = process.env.SUITE_LAND_GATE === '1';
 const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
   ? fs.realpathSync(process.env.SUITE_GATE_SOURCE) : coordinator;
 const base = path.join(root, 'scripts/test');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
 const registry = suiteRegistry(root, RES_SUITE_TIMEOUTS);
@@ -28,6 +29,7 @@ const noClaim = args.includes('--no-claim');
 const filesAt = args.indexOf('--files');
 let selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
 const changed = args.includes('--changed'), baseAt = args.indexOf('--base'), baseRef = baseAt < 0 ? 'origin/main' : args[baseAt + 1];
+const receiptAt = args.indexOf('--receipt-dir'), receiptDir = receiptAt < 0 ? null : args[receiptAt + 1];
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
 const onAt = args.indexOf('--on'), onArg = onAt < 0 ? null : args[onAt + 1];
 const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel');
@@ -42,10 +44,11 @@ const requestedParallel = positiveLimit(parallelAt, '--parallel');
 if (filesAt >= 0 && (!selected?.length || selected.some(name => !name))) throw Error('--files needs comma-separated suite names');
 if (changed && selected) throw Error('--changed and --files are mutually exclusive');
 if (baseAt >= 0 && (!changed || !baseRef || baseRef.startsWith('-'))) throw Error('--base needs a commit or ref and requires --changed');
+if (receiptAt >= 0 && (!receiptDir || receiptDir.startsWith('--'))) throw Error('--receipt-dir needs a directory');
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -113,6 +116,7 @@ if (explicitOn && !['local', 'devbox'].includes(explicitOn)) throw Error('SUITE_
 const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
 let remoteResults = [];
+let snapshots, receiptRevision, receiptRows;
 let remoteHead;
 const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
 const requireOffload = !remoteChild && (!selected || suites.length > 3);
@@ -125,6 +129,10 @@ if (changed && suites.length && chosenOn === 'devbox' && git('status', '--porcel
 const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
 const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL', localLog = true) => {
+  if (result.status === 'REUSED') {
+    console.log(`REUSED [${place}] ${result.file}: receipt=${result.reusedFrom} revision=${result.reusedRevision}`);
+    return;
+  }
   if (result.status === 'NOT RUN') {
     console.log(`NOT RUN [${place}] ${result.file}: reason=${result.reason}`);
     return;
@@ -142,9 +150,8 @@ const execute = (exe, argv, options) => new Promise(resolve => {
 });
 
 function devboxLayout(count) {
-  if (stopOnFailure) return { shards: 1, parallel: 1 };
-  if (!selected && !requestedShards && !requestedParallel) return devboxSuitePlan(count, cores => openSuiteHosts(res, cores));
-  const workers = requestedParallel ?? (selected ? 1 : 6);
+  if (!requestedShards && !requestedParallel) return devboxSuitePlan(count, cores => openSuiteHosts(res, cores));
+  const workers = requestedParallel ?? 6;
   const shards = Math.min(requestedShards ?? 1, count);
   return { shards, parallel: requestedParallel ?? Math.max(1, Math.ceil(workers / shards)) };
 }
@@ -228,7 +235,7 @@ async function runRemote(place, remoteSuites) {
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
         '--mem-gib', String(2 * cores), '--disk-gib', '2', '--out', out,
-        '--timeout', '120', '--queue-timeout', '30', '--watch-pid', String(process.pid), '--', command];
+        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', '--watch-pid', String(process.pid), '--', command];
     } else {
       const source = await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
       const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(coordinator, 'scripts/mini2-run.mjs');
@@ -297,24 +304,19 @@ async function runRemote(place, remoteSuites) {
 }
 
 async function runAll() {
+  if (receiptDir && !remoteChild && chosenOn === 'devbox') {
+    if (git('status', '--porcelain', '--untracked-files=normal')) throw Error('suite receipt reuse requires a clean committed source');
+    receiptRevision = git('rev-parse', '--verify', 'HEAD');
+    snapshots = suiteInputSnapshots(root, receiptRevision, originalSuites);
+    const reused = findSuiteReceipts(path.resolve(receiptDir), root, receiptRevision, snapshots);
+    remoteResults.push(...reused.values());
+    for (const row of reused.values()) printResult(row, row.place);
+    suites = suites.filter(suite => !reused.has(suite.name));
+  }
   if (chosenOn === 'devbox' && suites.length) {
     remoteHead = git('rev-parse', '--verify', 'HEAD');
     const places = ['devbox', 'mini2'].map(place => [place, suites.filter(suite => suiteTarget(suite.name) === place)]);
-    let batches;
-    if (stopOnFailure) {
-      batches = [];
-      let definitiveFailure = false;
-      for (const [place, batch] of places.filter(([, batch]) => batch.length)) {
-        if (definitiveFailure) {
-          batches.push({ status: 'fulfilled', value: { finished: batch.map(suite => ({ file: suite.name, place,
-            pass: false, status: 'NOT RUN', reason: 'prior-failure', exit: null, error: null, durationSec: 0, log: null })), fallback: [] } });
-          continue;
-        }
-        const value = await runRemote(place, batch);
-        definitiveFailure = value.finished.some(row => !row.pass && row.status !== 'NOT RUN');
-        batches.push({ status: 'fulfilled', value });
-      }
-    } else batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
+    const batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
       .map(([place, batch]) => runRemote(place, batch)));
     suites = [];
     for (const batch of batches) {
@@ -409,10 +411,10 @@ async function runAll() {
   }
   const writeResults = () => {
     fs.writeFileSync(path.join(tmp, 'results.json'), JSON.stringify(results, null, 2) + '\n');
-    if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, results }, null, 2) + '\n', { mode: 0o600 });
+    if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision, results }, null, 2) + '\n', { mode: 0o600 });
   };
   let failed = results.filter(result => !result.pass && result.status !== 'NOT RUN').length;
-  if (results.length) writeResults();
+  writeResults();
   const record = result => {
     result.place = location;
     results.push(result);
@@ -441,10 +443,12 @@ async function runAll() {
   if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=0x${Buffer.from(JSON.stringify(results)).toString('hex')}`);
   const flaky = results.filter(result => result.status === 'FLAKY-SHARD').length;
   const notRun = results.filter(row => row.status === 'NOT RUN');
+  const reusedCount = results.filter(row => row.status === 'REUSED').length;
   if (!process.env.SUITE_REMOTE_CHILD) {
-    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
+    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - reusedCount}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
     if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
   }
+  if (snapshots) receiptRows = results;
   return failed ? 1 : 0;
 }
 
@@ -455,7 +459,11 @@ try {
   process.exitCode = signal.reason.exitCode;
   console.error(`suite run cancelled: ${signal.reason.message}; evidence: ${tmp}`);
 } finally {
-  try { await broker.close(); }
+  try {
+    await broker.close();
+    if (receiptRows && !signal.aborted && git('rev-parse', 'HEAD') === receiptRevision && !git('status', '--porcelain', '--untracked-files=normal'))
+      saveSuiteReceipts(path.resolve(receiptDir), receiptRevision, snapshots, receiptRows);
+  }
   catch (error) {
     console.error(error.message);
     if (!process.exitCode) process.exitCode = 70;
