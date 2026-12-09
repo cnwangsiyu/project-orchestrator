@@ -210,6 +210,13 @@ globalThis.WebSocket = class {
         : m.method === 'thread/list' && config.mode==='size' ? {data:[{id:'fixture',status:{type:'idle'}}]}
         : m.method === 'thread/start' ? { thread: { id: threadId } }
         : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:m.params.threadId,turns: [externalTurn??turn] } } : {};
+      const profile = m.params.config?.default_permissions;
+      const permission = m.params.config?.permissions?.[profile];
+      if (permission && ['thread/start', 'thread/resume'].includes(m.method)) {
+        result.activePermissionProfile = { id: profile, extends: permission.extends };
+        result.sandbox = { type: permission.extends === ':read-only' ? 'readOnly' : 'workspaceWrite',
+          writableRoots: Object.keys(permission.filesystem), networkAccess: permission.network?.enabled ?? false };
+      }
       if (m.method==='thread/read' && this.readyDuringRead) { const notify=this.readyDuringRead;this.readyDuringRead=null;notify(); }
       this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) });
       if (m.method !== 'turn/start') return;
