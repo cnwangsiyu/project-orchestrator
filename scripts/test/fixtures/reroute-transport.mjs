@@ -1,3 +1,4 @@
+import { seedFixtureWorkerRoute } from './worker-route.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
@@ -460,3 +461,5 @@ globalThis.WebSocket = class {
     });
   }
 };
+
+seedFixtureWorkerRoute();

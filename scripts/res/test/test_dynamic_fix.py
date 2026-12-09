@@ -365,7 +365,7 @@ class DynamicFixTests(unittest.TestCase):
             args=argparse.Namespace(action="wait-lane",resource="",by="immediate-"+str(index),
                                     project="fixture",task="fixture",purpose="true",pid=os.getpid(),
                                     timeout=0,checkout=str(self.root),profile="light",cores=None,
-                                    mem_gib=None,disk_gib=None,lane="",wrapper=True)
+                                    mem_gib=None,disk_gib=None,lane="",wrapper=True,need="")
             local.acquire(self.root,args)
         with patch.object(local,"guard",side_effect=simultaneous_guard), \
              patch.object(local,"configuration",return_value=(local.DEFAULTS,{})), \

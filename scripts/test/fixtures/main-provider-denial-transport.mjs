@@ -1,3 +1,4 @@
+import { seedFixtureWorkerRoute } from './worker-route.mjs';
 // In-memory hub and scratch public metadata only; no network or real accounts.
 import fs from 'node:fs';
 import childProcess from 'node:child_process';
@@ -45,3 +46,5 @@ globalThis.WebSocket = class {
     });
   }
 };
+
+seedFixtureWorkerRoute();

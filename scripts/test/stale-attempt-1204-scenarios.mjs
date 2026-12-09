@@ -76,6 +76,9 @@ try {
     assert.equal(liveAttempts(acquire().task)[0].turn,'new-turn');
   });
   for(const drain of [null,0,1])check('fresh low-priority queue overrides ready/priority fallback with drain '+drain,()=>{
+    // Low-priority queue evidence applies after priority quota is exhausted.
+    const priority=structuredClone(quota.codexAccounts[0].quota.daily[old]);
+    quota.codexAccounts[0].quota.daily[old]={...priority,used:priority.limit,remaining:0,depleted:true};write('quota.json',quota);
     ledger('route.jsonl',[]);ledger('worker-events.jsonl',[]);
     fs.writeFileSync(path.join(home,'lane-state.json'),JSON.stringify({[old]:{t:now,state:'ready',position:0,lastProgressAt:now,
       lowQueue:{t:now,position:780,drainPerMin:drain}}}));
@@ -86,6 +89,7 @@ try {
     assert.equal(e.stalled,drain===0);
     if(drain===null)assert.equal(e.balance.admission.startUnconfirmed,true);
     if(drain===1)assert.equal(e.startDelayMin,780);
+    quota.codexAccounts[0].quota.daily[old]=priority;write('quota.json',quota);
   });
   check('numeric exhaustion selects the low-priority mode even without a depleted flag',()=>{
     quota.codexAccounts[0].quota.daily[old]={used:58,limit:58,remaining:0,resetsAt:now+12*60*min};write('quota.json',quota);

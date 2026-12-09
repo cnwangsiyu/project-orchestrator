@@ -24,6 +24,7 @@ try {
   fs.symlinkSync(path.join(live, 'scripts/res/res'), path.join(shared, 'res'));
   g(seed, 'init', '-b', 'main');
   fs.cpSync(path.join(scripts, 'lib'), path.join(seed, 'scripts/lib'), { recursive: true });
+  for (const file of ['simulator-costs.json','sim_boot_cost.py','sim_devices.py']) fs.copyFileSync(path.join(scripts,'res',file),path.join(seed,'scripts/res',file));
   for (const file of ['devbox-run.mjs', 'mini2-run.mjs', 'skill-autoupdate.mjs', 'render-hub-launchd.mjs', 'install-session-health-launchd.mjs']) fs.copyFileSync(path.join(scripts, file), path.join(seed, 'scripts', file));
   fs.writeFileSync(path.join(seed, 'scripts/probe.mjs'), `import { execFileSync } from 'node:child_process';
 import { runnerRes } from './devbox-run.mjs'; import { remoteSource } from './mini2-run.mjs';

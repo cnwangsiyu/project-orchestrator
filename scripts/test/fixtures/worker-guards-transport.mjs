@@ -1,3 +1,4 @@
+import { seedFixtureWorkerRoute } from './worker-route.mjs';
 import fs from 'node:fs';
 const config = JSON.parse(process.env.WORKER_GUARDS_FIXTURE);
 if (config.quiet) {
@@ -19,6 +20,7 @@ globalThis.WebSocket = class {
   }
   send(raw) {
     const m = JSON.parse(raw);
+    if (m.method === 'turn/start' && config.writeReport) fs.writeFileSync(config.writeReport.file, config.writeReport.text);
     if (m.id == null) return;
     fs.appendFileSync(config.rpc, JSON.stringify(m) + '\n');
     if (m.method === config.hang) return;
@@ -64,3 +66,5 @@ globalThis.WebSocket = class {
     });
   }
 };
+
+if (config.seedRoute) seedFixtureWorkerRoute();

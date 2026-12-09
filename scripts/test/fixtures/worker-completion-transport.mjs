@@ -1,3 +1,4 @@
+import { seedFixtureWorkerRoute } from './worker-route.mjs';
 import './worker-guards-transport.mjs';
 import fs from 'node:fs';
 import { readEvents } from '../../lib/worker-events.mjs';
@@ -33,3 +34,5 @@ globalThis.WebSocket = class extends Base {
     super.notify(message);
   }
 };
+
+seedFixtureWorkerRoute();

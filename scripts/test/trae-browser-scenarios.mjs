@@ -24,7 +24,8 @@ const profiles = path.join(tmp, 'profiles.json');
 fs.writeFileSync(profiles, JSON.stringify({ trae: { kind: 'trae', home: traeHome, hub: 'ws://127.0.0.1:1', bin: '/fixture/traex',
   modelIds: { 'gpt-6.1-sol': 'GPT-6.1-Sol' } } }));
 const transport = path.join(tmp, 'transport.mjs');
-fs.writeFileSync(transport, `import fs from 'node:fs';
+fs.writeFileSync(transport, `import { seedFixtureWorkerRoute } from ${JSON.stringify(path.join(root,'scripts/test/fixtures/worker-route.mjs'))};
+import fs from 'node:fs';
 globalThis.WebSocket=class { constructor(){setImmediate(()=>this.onopen?.());} close(){} send(raw){
 const m=JSON.parse(raw);if(m.id==null)return;fs.appendFileSync(process.env.CAPTURE,JSON.stringify(m)+'\\n');
 if(['thread/start','thread/resume'].includes(m.method)&&m.params.config?.mcp_servers?.playwright?.enabled){
@@ -37,6 +38,7 @@ const result=m.method==='thread/start'?{thread:{id:'fixture-thread'}}:m.method==
  m.method==='mcpServerStatus/list'?{data:[{name:'playwright',runtimeStatus:this.status==='delayed'?'starting':this.status,tools:{browser_navigate:{},browser_snapshot:{}}}]}:{};
 setImmediate(()=>{if(m.method==='turn/start'&&this.browser&&this.status!=='ready')throw Error('turn sent before MCP ready');
 this.onmessage?.({data:JSON.stringify({id:m.id,result})});if(m.method==='turn/start')setImmediate(()=>this.onmessage?.({data:JSON.stringify({method:'turn/completed',params:{threadId:'fixture-thread',turn:{id:'fixture-turn',status:'completed',items:[{type:'agentMessage',text:'DONE fixture'}]}}})}));});}};
+seedFixtureWorkerRoute();
 `);
 const fakeBin=path.join(tmp,'bin');fs.mkdirSync(fakeBin);
 fs.writeFileSync(path.join(fakeBin,'npx'), `#!${process.execPath}

@@ -150,7 +150,7 @@ try {
   const env = { ...process.env, HOME: shared, RULES_SHARED: shared, RES_DIR: shared, CODEX_ACCOUNTS: queueProfiles,
     CODEX_HOME: home, NODE_OPTIONS: '', PERSONAL_FALLBACK_FILE: queuePolicy, QUOTA_CACHE: quota, ROUTE_SNAPSHOT_FILE: badSnapshot,
     ROUTE_LOG_FILE: path.join(shared, 'route.log'), CLAUDE_JOB_DIR: '', CLAUDECODE: '', ORCHESTRATOR_OWNER: '',
-    WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc, quiet: true,queueClockOffsets:[0,300000],
+    WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc, seedRoute:true, quiet: true,queueClockOffsets:[0,300000],
       messages: [{ method: 'queue/status', params: { threadId: 'guard-thread', turnId: 'guard-turn',
         state: 'waiting', position: 1399, modelQuotaLowPriority: true } }] }) };
   active = spawn(process.execPath, ['--import', path.join(scripts, 'test/fixtures/worker-guards-transport.mjs'), path.join(scripts, 'codex-worker.mjs'),

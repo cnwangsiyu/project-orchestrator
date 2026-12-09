@@ -1,3 +1,4 @@
+import { seedFixtureWorkerRoute } from './worker-route.mjs';
 // Entirely synthetic transport and rollout data. No real hub or account state.
 import fs from 'node:fs';
 const config = JSON.parse(process.env.WORKER_REDACTION_FIXTURE);
@@ -43,3 +44,5 @@ globalThis.WebSocket = class {
     });
   }
 };
+
+seedFixtureWorkerRoute();

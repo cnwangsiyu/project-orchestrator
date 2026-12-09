@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { seedFixtureWorkerRoute } from './fixtures/worker-route.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Capture launch argv and RPC fixtures only; never contact providers or real workers.
@@ -142,6 +143,8 @@ try {
     assert.doesNotMatch(r.pick.command,/Global worker rules/);
     const digestFile=path.join(dir,'launch-digest.md'),latest=loadDigest().text.replace('## Details','- Fixture launch-time marker.\n\n## Details');
     fs.writeFileSync(digestFile,latest);
+    const auditSeat=JSON.parse(r.pick.command.match(/'--routed-seat' '([^']+)'/)[1]);
+    seedFixtureWorkerRoute(['start','--name',auditSeat.name,'--project',auditSeat.project,'--account',auditSeat.account,'--model',auditSeat.model,'--effort',auditSeat.effort,'--sandbox',auditSeat.sandbox,'--routed-seat',JSON.stringify(auditSeat)],env);
     execFileSync('/bin/sh',['-c',r.pick.command],{env:{...env,RULES_DIGEST:digestFile},encoding:'utf8',stdio:['ignore','pipe','pipe']});
     const argv=JSON.parse(fs.readFileSync(capture)),prompt=argv[argv.indexOf('--append-system-prompt')+1],digest=parseDigest(latest);
     assert.match(prompt,/Fixture launch-time marker/);
