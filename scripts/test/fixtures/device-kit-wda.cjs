@@ -89,7 +89,7 @@ module.exports = ({ port, bundle, s }) => {
         (scene.secure ? '<XCUIElementTypeSecureTextField visible="true"/>' : '') +
         '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';
     } else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
-    else if (route === '/screenshot' && s.wdaObservation) value = s.wdaBadImage ? 'not png' :
+    else if (route === '/screenshot' && (s.wdaObservation || state.interactionXml)) value = s.wdaBadImage ? 'not png' :
       Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex').toString('base64');
     else if (route === '/screenshot') value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
