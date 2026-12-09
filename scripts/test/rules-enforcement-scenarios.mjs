@@ -19,9 +19,11 @@ const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-enforcement-'));
 const shared = path.join(tmp, '.claude/orchestrator/_shared'), log = path.join(shared, 'route-log.jsonl');
 const env = { ...process.env, NODE_OPTIONS: `--import=${path.join(scripts, 'test/fixtures/hook-autoupdate.mjs')}`, HOME: tmp, RULES_SHARED: shared, ROUTE_LOG_FILE: log, TRAE_PROBE: '0', QUOTA_LOG: '0' };
-const append = (row) => fs.appendFileSync(log, JSON.stringify(row) + '\n');
+const append = (row) => fs.appendFileSync(log, JSON.stringify({ ...row,
+  ...(row.pick ? { pick: { effort: 'high', sandbox: 'read-only', ...row.pick } } : {}) }) + '\n');
 const rows = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
-const cli = (script, args = [], overrides = {}) => execFileSync(process.execPath, [path.join(scripts, script), ...args],
+const cli = (script, args = [], overrides = {}) => execFileSync(process.execPath, [path.join(scripts, script), ...args,
+  ...(script === 'launch-audit.mjs' ? [...(!args.includes('--effort') ? ['--effort', 'high'] : []), ...(!args.includes('--sandbox') ? ['--sandbox', 'read-only'] : [])] : [])],
   { env: { ...env, ...overrides }, encoding: 'utf8', timeout: 10000, stdio: ['pipe', 'pipe', 'pipe'] });
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
 const wrapperChildren = new Map();
@@ -127,12 +129,12 @@ fs.realpath=(file,...args)=>process.env.STALL_PHASE==='transcript'?stalled():rea
   assert.equal(rows().at(-1).sandbox, 'read-only');
   assert.equal(rows().filter((row) => row.kind === 'unrouted').length, 0);
   const missing = spawnSync(process.execPath, [path.join(scripts, 'launch-audit.mjs'), '--name', 'T10', '--account', 'main', '--model', 'gpt-6.1-sol'], { env, encoding: 'utf8' });
-  assert.equal(missing.status, 0); assert.match(missing.stderr, /unrouted-launch/);
+  assert.equal(missing.status, 2); assert.match(missing.stderr, /UNROUTED_LAUNCH/);
   assert.equal(rows().filter((row) => row.kind === 'unrouted').length, 1);
   append({ t: now - 25 * 3600000, name: 'old', category: 'lookup' });
-  cli('launch-audit.mjs', ['--name', 'old', '--account', 'main', '--model', 'gpt-6.1-sol']);
+  assert.throws(() => cli('launch-audit.mjs', ['--name', 'old', '--account', 'main', '--model', 'gpt-6.1-sol']), /UNROUTED_LAUNCH/);
   assert.equal(rows().filter((row) => row.kind === 'unrouted').length, 2);
-  console.log('ok   launch detection: exact/project/task prefix, word boundaries, stale decisions and nonblocking warning');
+  console.log('ok   launch admission: project/task prefixes work; missing and stale decisions refuse');
 
   const transport = path.join(tmp, 'transport.mjs'), captured = path.join(tmp, 'instructions.json');
   fs.writeFileSync(transport, `import fs from 'node:fs';
@@ -141,6 +143,7 @@ const m=JSON.parse(raw);if(m.id==null)return;if(m.method==='thread/start')fs.wri
 setImmediate(()=>{this.onmessage({data:JSON.stringify({id:m.id,result:m.method==='thread/start'?{thread:{id:'fixture'}}:m.method==='turn/start'?{turn:{id:'turn'}}:{}})});
 if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify({method:'turn/completed',params:{threadId:'fixture',turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE'}]}}})}));});}};`);
   const profiles = path.join(tmp, 'profiles.json'); fs.writeFileSync(profiles, JSON.stringify({ main: { home: tmp, hub: 'ws://127.0.0.1:1' } }));
+  append({ t: Date.now() - 1, name: 'digest-fixture', category: 'lookup', pick: { account: 'main', model: 'gpt-6.1-sol' } });
   execFileSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', 'main', 'start',
     '--cwd', tmp, '--effort', 'high', '--sandbox', 'read-only', '--model', 'gpt-6.1-sol', '--name', 'digest-fixture', '--log', path.join(tmp, 'worker.jsonl'), 'reply DONE'],
   { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured }, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -307,16 +310,19 @@ ${cleanupShield}`));
   cli('launch-audit.mjs', ['--name', 'approved', '--vendor', 'codex', '--account', 'main', '--model', 'gpt-6.1-sol', '--user-ok', 'card-123']);
   append({ t: personal.t + 2, name: 'security', project: 'p', category: 'review', security: true,
     pick: { vendor: 'codex', account: 'trae', model: 'deepseek-v4.1-flash' } });
-  cli('launch-audit.mjs', ['--name', 'security', '--vendor', 'codex', '--account', 'trae', '--model', 'GPT-6.1-Sol']);
+  assert.throws(() => cli('launch-audit.mjs', ['--name', 'security', '--vendor', 'codex', '--account', 'trae', '--model', 'GPT-6.1-Sol']), /ROUTE_LAUNCH_MISMATCH/);
   append({t:Date.now()-10,kind:'route',name:'company-replacement',project:'p',category:'analysis',
     pick:{vendor:'codex',account:'trae',company:true,model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'}});
   const unapproved=spawnSync(process.execPath,[path.join(scripts,'launch-audit.mjs'),'--name','company-replacement','--project','p',
     '--vendor','codex','--account','main','--model','gpt-6.1-sol','--effort','high','--sandbox','read-only'],{env,encoding:'utf8'});
-  assert.equal(unapproved.status,1);assert.match(unapproved.stderr,/launch-mismatch/);
+  assert.equal(unapproved.status,2);assert.match(unapproved.stderr,/launch-mismatch/);
   append({t:Date.now()-5,kind:'route',name:'approved-replacement',project:'p',category:'analysis',approvalRef:'owner yes: personal fallback',
     pick:{vendor:'codex',account:'trae',company:true,model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'}});
-  cli('launch-audit.mjs',['--name','approved-replacement','--project','p','--vendor','claude','--account','claude','--model','opus','--effort','medium','--sandbox','workspace-write']);
+  assert.throws(() => cli('launch-audit.mjs',['--name','approved-replacement','--project','p','--vendor','claude','--account','claude','--model','opus','--effort','medium','--sandbox','workspace-write']), /ROUTE_LAUNCH_MISMATCH/);
   assert.equal(rows().at(-1).userOK,'owner yes: personal fallback');
+  append({t:Date.now()-1,kind:'route',name:'approved-new-tuple',project:'p',category:'analysis',approvalRef:'owner yes: personal fallback',
+    pick:{vendor:'claude',account:'claude',model:'opus',effort:'medium',sandbox:'workspace-write'}});
+  cli('launch-audit.mjs',['--name','approved-new-tuple','--project','p','--vendor','claude','--account','claude','--model','opus','--effort','medium','--sandbox','workspace-write']);
   append({t:Date.now()-4,kind:'route',name:'same-name',project:'other',category:'analysis',pick:{vendor:'codex',account:'trae',model:'gpt-6.1-sol'}});
   append({t:Date.now()-3,kind:'route',name:'same-name',project:'p',category:'analysis',pick:{vendor:'codex',account:'ttadk',model:'gpt-6.1-sol'}});
   cli('launch-audit.mjs',['--name','same-name','--project','other','--account','trae','--model','gpt-6.1-sol']);assert.equal(rows().at(-1).project,'other');
@@ -334,7 +340,7 @@ ${cleanupShield}`));
   const report = JSON.parse(cli('review-data.mjs', ['--json'], { PATH: `${bin}:${process.env.PATH}`, CODEX_ACCOUNTS: profiles,
     QUOTA_CACHE: cache, QUOTA_LOG_FILE: path.join(tmp, 'empty-quota') }));
   assert.equal(fs.readFileSync(log, 'utf8'), before);
-  assert.equal(report.globalRules.unrouted.length, 3); // includes the isolated digest-fixture launch
+  assert.equal(report.globalRules.unrouted.length, 2);
   assert.deepEqual(report.globalRules.personalQuotaWithoutOK.map((row) => row.name), ['personal','company-replacement']);
   assert.deepEqual(report.globalRules.traeGPTOnSecurity.map((row) => row.name), ['security']);
   assert.equal(report.globalRules.acknowledgements[0].current, false);

@@ -93,20 +93,23 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
   let admissionError;
   try { assertExclusiveNewThread({ account: account ?? 'main', vendor, continuation, profiles, shared: rulesShared(), name }); }
   catch (error) { admissionError = error; }
-  const unrouted = !decision && !continuation;
-  const blocked=!!admissionError||!!mismatch||unrouted;
+  const unrouted = !continuation && (!decision || decision.executable === false);
+  const incomplete = !continuation && vendor !== 'claude' && ['account', 'model', 'effort', 'sandbox']
+    .some(field => typeof expected?.[field] !== 'string' || typeof base[field] !== 'string');
+  const blocked=!!admissionError||!!mismatch||unrouted||incomplete;
   const fix = repairLaunch({ category: decision?.category ?? seat?.category, name, project, cwd, taskDir, routeArgs: routeArgs ?? decision?.routeArgs, owner });
   if(mismatch) process.stderr.write(`launch-mismatch: ${name??'(unnamed)'} ${mismatch.differences.map(d=>`${d.field} ${d.routed} -> ${d.actual}`).join('; ')}${blocked?'; re-route or pass the approval recorded on the route decision':''}\n`);
-  if (!expected && !continuation) process.stderr.write(`unrouted-launch: ${name ?? '(unnamed)'} ${account ?? '?'} ${model ?? '?'}; route it first\n`);
+  if (unrouted) process.stderr.write(`unrouted-launch: ${name ?? '(unnamed)'} ${account ?? '?'} ${model ?? '?'}; route it first\n`);
   try {
     fs.mkdirSync(path.dirname(log), { recursive: true });
-    const rows = [...(!expected && !continuation ? [{ kind: 'unrouted', ...base }] : []),
+    const rows = [...(unrouted ? [{ kind: 'unrouted', ...base }] : []),
       ...(mismatch?[{kind:'launch-mismatch',...base,...mismatch,blocked}]:[]),{ kind: 'launch', ...base,blocked,
         ...(admissionError ? { admissionReason: admissionError.code } : {}), ...(continuation?{continuation}:{}) }];
     fs.appendFileSync(log, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
   } catch { process.stderr.write('launch-audit: route log unavailable; launch evidence not recorded\n'); }
   if(admissionError) throw admissionError;
   if(unrouted) throw contractError('UNROUTED_LAUNCH', 'no recorded route decision matches this task and seat', fix);
+  if(incomplete) throw contractError('ROUTE_LAUNCH_MISMATCH', 'new starts require a complete recorded and actual account/model/effort/sandbox tuple', fix);
   if(mismatch) throw contractError('ROUTE_LAUNCH_MISMATCH', 'account/model/effort/sandbox must match the recorded route; scoped approval does not change its tuple', fix);
   return decision??(supplied?{project:supplied.project,category:supplied.category,pick:supplied}:null);
 };

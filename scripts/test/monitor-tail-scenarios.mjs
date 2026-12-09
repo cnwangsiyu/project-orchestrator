@@ -133,8 +133,8 @@ try {
   assert.equal(audit.unrouted[0].attributedOwner, 'owner-full'); assert.equal(audit.byOrchestrator['owner-full'][0].violation, 'unrouted launch');
   assert.notEqual(spawnSync(process.execPath, [path.join(scripts, 'launch-audit.mjs'), '--attribute', 'absent', '--owner', 'owner-full', '--note', 'test'], { env }).status, 0);
   const approval = 'User card: 2026-11-14\n  exact approval reference';
-  fs.appendFileSync(routeFile, JSON.stringify({ kind: 'route', t: now, name: 'approved', project: 'p', category: 'analysis', approvalRef: approval, pick: { account: 'personal', model: 'm', vendor: 'codex' } }) + '\n');
-  auditLaunch({ name: 'approved', project: 'p', account: 'personal', model: 'm', log: routeFile, time: now + 1 });
+  fs.appendFileSync(routeFile, JSON.stringify({ kind: 'route', t: now, name: 'approved', project: 'p', category: 'analysis', approvalRef: approval, pick: { account: 'personal', model: 'm', effort: 'high', sandbox: 'read-only', vendor: 'codex' } }) + '\n');
+  auditLaunch({ name: 'approved', project: 'p', account: 'personal', model: 'm', effort: 'high', sandbox: 'read-only', log: routeFile, time: now + 1 });
   const launch = fs.readFileSync(routeFile, 'utf8').trim().split('\n').map(JSON.parse).at(-1);
   assert.equal(launch.routeApprovalRef, approval); assert.equal(launch.userOK, approval);
   console.log('PASS NR-03 append-only attribution and NR-04 existing verbatim approval-reference preservation');

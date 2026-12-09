@@ -36,7 +36,9 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
   const name = field('name', path.basename(f.dir));
   if (cmd === 'start' && !fs.existsSync(f.log) && !config.unrouted) {
     const seat = field('routed-seat');
-    fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name, project: field('project'), category: 'lookup',
+    const routeArgs = JSON.parse(field('route-args', '[]')), projectAt = routeArgs.indexOf('--project');
+    fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name,
+      project: field('project', projectAt < 0 ? (seat ? JSON.parse(seat).project : undefined) : routeArgs[projectAt + 1]), category: routeArgs[0] ?? 'lookup',
       ...(seat ? { routeId: JSON.parse(seat).routeId } : {}),
       pick: { account: f.account ?? 'fixture', model: field('model', 'gpt-6.1-sol'), effort: field('effort', 'high'), sandbox: field('sandbox', 'read-only'), company: true } }) + '\n');
   }
@@ -218,6 +220,27 @@ try {
     assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /UNROUTED_LAUNCH.*\nFix:/);
     assert.deepEqual(r.calls, []);
   });
+  check('a supplied seat alone cannot replace a recorded route', () => {
+    const f = fixture('unrecorded-seat');
+    const r = run(f, 'start', { unrouted: true }, ['--routed-seat', JSON.stringify({ name: 'unrecorded-seat',
+      routeId: 'route:12345678', account: 'fixture', model: 'gpt-6.1-sol', effort: 'high', sandbox: 'read-only' })]);
+    assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /UNROUTED_LAUNCH/);
+    assert.ok(r.records.some(row => row.kind === 'unrouted')); assert.deepEqual(r.calls, []);
+  });
+  check('an incomplete recorded tuple refuses before provider work', () => {
+    const f = fixture('incomplete-route');
+    fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name: 'incomplete-route', category: 'lookup',
+      pick: { account: 'fixture', model: 'gpt-6.1-sol' } }) + '\n');
+    const r = run(f);
+    assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /complete recorded and actual/); assert.deepEqual(r.calls, []);
+  });
+  check('a non-executable decision cannot launch a worker', () => {
+    const f = fixture('blocked-route');
+    fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name: 'blocked-route', category: 'lookup', executable: false,
+      pick: { account: 'fixture', model: 'gpt-6.1-sol', effort: 'high', sandbox: 'read-only' } }) + '\n');
+    const r = run(f);
+    assert.equal(r.status, 2, r.stderr); assert.match(r.stderr, /UNROUTED_LAUNCH/); assert.deepEqual(r.calls, []);
+  });
   check('TTADK res workers grant and retain only scratch and the task report directory', () => {
     for (const routed of [false, true]) {
       const f = fixture('res-report-' + routed, 'ttadk');
@@ -383,7 +406,7 @@ try {
     const f=fixture('guarded-infra-relaunch'), owner='72e55e02-312b-48c5-ab26-90f667ed7bea';
     const route=['implement','--impact','service','--project','guards','--name','oversized','--owner',owner,
       '--cwd',f.dir,'--task-dir',f.dir,'--failure-kind','infra'];
-    const flags=['--name','oversized','--owner',owner,'--task-dir',f.dir,'--route-args',JSON.stringify(route),'--no-auto-handoff'];
+    const flags=['--name','oversized','--owner',owner,'--task-dir',f.dir,'--sandbox','danger-full-access','--route-args',JSON.stringify(route),'--no-auto-handoff'];
     const stopReceipt=path.join(f.dir,'stopped'), ready=path.join(f.dir,'ready'), lock=path.join(f.dir,'build.lock');
     const launchDir=path.join(f.dir,'worker-launches','fixture');fs.mkdirSync(launchDir,{recursive:true});
     fs.writeFileSync(path.join(launchDir,'guard-thread.json'),JSON.stringify({account:'fixture',thread:'guard-thread',turn:'guard-turn',
@@ -638,4 +661,4 @@ fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=
   assert.equal(modelFamily('doubao-pro'), modelFamily('Seed-2.1-Pro'));
   assert.equal(modelObservation(delegated('DeepSeek-V4.1-Flash', { item: { type: 'collabAgentToolCall', senderThreadId: 'other', receiverThreadIds: ['child'], model: 'DeepSeek-V4.1-Flash' } }), 'guard-thread', 'guard-turn'), null);
   console.log(`Worker guards: ${passed}/${passed} passed`);
-} finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+} finally { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); }
