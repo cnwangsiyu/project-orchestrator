@@ -29,6 +29,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker steer  --thread ID                                                                     "<message>"
 //   codex-worker note [--kind progress|risk|scope|info] [--wake] "<text>"         (worker: notify without ending the turn)
 //   codex-worker ask [--timeout-min N] [--default TEXT] "<question>"    (worker: wait for an orchestrator answer)
+//   codex-worker ack --note ID [--owner SESSION_ID]                    (dismiss one handled note)
 //   codex-worker reply --thread ID [--question ID] "<text>"            (orchestrator: answer, or fall back to steer)
 //   codex-worker interrupt --thread ID [--turn ID]
 //   codex-worker status --thread ID
@@ -82,19 +83,20 @@ import { runHubReload } from './lib/hub-reload.mjs';
 import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
-import { parseRouteArgs, routeFlag, rerouteWorker, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
+import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
-import { queueHandoffDue,queueHasNotMoved,queueRetryDelayMs } from './lib/queue-patience.mjs';
+import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
-import { sharedCliEnv, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
+import { sharedCliEnv, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
 import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
 import { writeJson, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { acquireQueueDispatch } from './lib/queue-dispatch.mjs';
+import { settleLargeThread } from './lib/large-thread-settle.mjs';
 import { completedQueueItems } from './lib/queue-cutover.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
@@ -110,7 +112,7 @@ import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.m
 import { CONTEXT_MODES, traeContextWindow } from './lib/trae-context.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
-import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
+import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, acknowledgeNote, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
   saveWorkerContext, workerContext, answerQuestion, followerAlive, retiredWorkers, workerKey, retireWorker, validWorkerIdentifier, workerRunStates, processWorker } from './lib/worker-events.mjs';
 import { runningWorker, trackedWorkers } from './lib/worker-running.mjs';
 import { pollWorkerQuota } from './lib/worker-quota-refresh.mjs';
@@ -135,7 +137,7 @@ const writeAccounts = (reg) => {
 };
 const argv = process.argv.slice(2);
 const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
-  'mine', 'watch', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
+  'mine', 'watch', 'ack', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
 const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
@@ -269,6 +271,13 @@ try {
     }
   }
   if (earlyOpts.owner !== undefined) earlyOpts.owner = resolveOwner(earlyOpts.owner);
+  // An oversized source with a durable handoff claim is not a new turn.
+  // Refuse before registering a worker or trying to settle the source again.
+  if (argv[0] === 'turn' && !earlyOpts['force-large']
+    && Object.hasOwn(savedLaunch(account ?? 'main', earlyOpts.thread)?.handoffClaims ?? {}, 'thread-too-large')) {
+    console.log('reroute-skipped: oversized thread handoff already claimed; reconcile the prior attempt before replacement');
+    process.exit(REROUTE_EXIT.stopped);
+  }
   let routeArgs = []; try { routeArgs = JSON.parse(earlyOpts['route-args'] ?? '[]'); } catch {}
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
@@ -411,11 +420,13 @@ const die = (msg, code = 2) => {
   if (tracker && !tracker.metadata().reason) tracker.set({ reason: msg });
   process.stderr.write(`codex-worker: ${msg}\n`); process.exit(code);
 };
-const largeThreadMessage = (thread, reason) => {
+const largeThreadMessage = (thread, reason, settlement) => {
   const args = parseRouteArgs(opts['route-args']);
   const command = freshThreadRoute(args, path.dirname(fileURLToPath(import.meta.url)));
-  const line = `large-thread: ${thread ?? '<not created>'}: ${reason}; start a fresh thread with a handoff brief. Route with the same arguments and --failure-kind infra:\n${command}${args ? '' : '\nNo saved --route-args: add the original route arguments to this command.'}\nUse --force-large only to bypass this guard.`;
-  tracker?.result('needs-user', { thread: thread ?? null, settled: true, mayRun: false, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
+  const line = `large-thread: ${thread ?? '<not created>'}: ${reason}; ` + (settlement.ok
+    ? `start a fresh thread with a handoff brief. Route with the same arguments and --failure-kind infra:\n${command}${args ? '' : '\nNo saved --route-args: add the original route arguments to this command.'}\nUse --force-large only to bypass this guard.`
+    : `old turn or wrapper is not settled (${settlement.reason}). Do not relaunch until it is reconciled.`);
+  tracker?.result('needs-user', { thread: thread ?? null, settled: settlement.ok, mayRun: !settlement.ok, phase: 'thread-size', reason: 'thread-too-large', finalLine: line });
   return line;
 };
 const originalBrief = args => {
@@ -424,7 +435,8 @@ const originalBrief = args => {
   const dir = routeFlag(args, 'task-dir');
   if (typeof dir === 'string' && dir !== '<task dir>') return path.resolve(dir, 'brief.md');
   if (typeof opts['task-dir'] === 'string') return path.join(opts['task-dir'], 'brief.md');
-  return typeof opts.log === 'string' ? path.resolve(path.dirname(opts.log), 'brief.md') : null;
+  const output = [opts.log, opts.out].find(file => typeof file === 'string');
+  return output ? path.resolve(path.dirname(output), 'brief.md') : null;
 };
 const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, beforeRoute } = {}) => {
   const args = parseRouteArgs(opts['route-args']);
@@ -432,14 +444,7 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
     || (opts.role ?? 'primary') !== 'primary' || routeFlag(args, 'signing')) return 9;
   const depth = Number(opts['auto-reroute-depth'] ?? routeFlag(args, 'auto-reroute-depth') ?? 0);
   if (!Number.isInteger(depth) || depth < 0) die('--auto-reroute-depth takes a whole number >= 0');
-  const source = account ?? 'main', runId = tracker?.metadata().runId;
-  const sourceBusy = [...workerRunStates(readEvents()).values()].some(({ row }) => row.runId !== runId
-    && row.account === source && row.thread === thread && !row.settled && !row.reporting
-    && (row.mayRun || row.event === 'running' && followerAlive(row)));
-  if (sourceBusy) {
-    console.log('reroute-skipped: another follower may still be running on the source thread');
-    return 9;
-  }
+  const source = account ?? 'main';
   const brief = originalBrief(args);
   await beforeRoute?.();
   const from = { vendor: 'codex', account: source, model: (opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
@@ -449,16 +454,30 @@ const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, bef
     claim: () => claimWorkerHandoff(source, thread, null, opts),
     onHandoff: successor => {
       outcomeSkip = true;
-      tracker?.result('re-routed', { ...successor, finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
+      tracker?.result('re-routed', { ...successor, reason:'thread-too-large', phase:'thread-size', finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
       tracker?.end(0);
     } });
 };
+const settleOversized = async (thread, terminalTurn) => {
+  const source=account??'main';
+  try {
+    const settlement=await settleLargeThread({account:source,thread,hub:process.env.CODEX_HUB||'ws://127.0.0.1:47321',
+      owner:tracker?.owner??opts.owner,self:tracker?.metadata(),terminalTurn,
+      priorSettlement:thread?savedLaunch(source,thread)?.requestBufferSettlement:null});
+    if(!settlement.ok)return settlement;
+    const args=parseRouteArgs(opts['route-args'])??[];
+    const held=heldTaskResources(args,opts.name);
+    if(held)return {ok:false,reason:held};
+    if(thread)recordRequestBufferSettlement(source,thread,settlement);
+    return settlement;
+  } catch { return {ok:false,reason:'terminal state or wrapper cleanup could not be verified'}; }
+};
 const guardedLargeThread = async reason => {
-  const hint = largeThreadMessage(opts.thread, reason);
-  let code = 7;
-  try { code = await largeThreadHandoff(opts.thread); }
-  catch (e) { console.error('reroute-failed: ' + e.message); }
-  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  const settlement=await settleOversized(opts.thread);
+  let code = 9;
+  if(settlement.ok) try { code = await largeThreadHandoff(opts.thread,{turn:settlement.turn}); }
+  catch (e) { console.error('reroute-failed: ' + e.message);code=7; }
+  if (!outcomeSkip) console.error('codex-worker: ' + largeThreadMessage(opts.thread,reason,settlement));
   process.exit(code);
 };
 if (cmd === 'turn' && opts.thread) {
@@ -485,6 +504,11 @@ if (cmd === 'note' || cmd === 'ask') {
       report: (line) => process.stderr.write(line + '\n'),
       awaitCommand: (metadata, id) => `RULES_SHARED=${shellQuote(path.resolve(rulesShared()))} ${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(import.meta.url))} --account ${metadata.account} ask --thread ${metadata.thread} --await ${id}` }));
   } catch (e) { die(e.message, e.exitCode ?? 1); }
+}
+if (cmd === 'ack') {
+  if (!validWorkerIdentifier(opts.note) || text.trim()) die('ack needs --note <note-id> and --owner <session-id> (or ORCHESTRATOR_OWNER)');
+  try { acknowledgeNote(resolveOwner(opts.owner),opts.note); console.log(`acknowledged note ${opts.note}`); process.exit(0); }
+  catch (error) { die(error.message,error.exitCode??2); }
 }
 if (cmd === 'reply') {
   if (!opts.thread || !text.trim()) die('reply needs --thread and text');
@@ -718,6 +742,17 @@ let outBaseline;
 const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
 const launchDecision = cmd === 'start' && account !== 'cursor' ? auditStart() : null;
+const claimTaskDispatch = (args,category=args?.[0]) => {
+  let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
+    ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
+  const dispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(args??[],'project'),
+    taskDir:opts['task-dir']??routeFlag(args??[],'task-dir'),cwd:opts.cwd,name:opts.name,
+    role:opts.role,category:category??args?.[0]},{inherited});
+  if(!dispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
+  opts.queueDispatchReceipt=dispatch.receipt;
+  process.env.WORKER_TASK_DISPATCH=JSON.stringify(dispatch.receipt);
+  return dispatch;
+};
 if (account === 'cursor' && cmd !== 'note-failure') {
   if (cmd === 'interrupt') {
     const owner = resolveOwner(opts.owner);
@@ -768,6 +803,8 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     tracker.set({ settled: true });
     die(`Cursor admission unavailable: ${error.message}\nWORKER-RESULT: blocked-environment`, 1);
   }
+  try { process.once('exit',claimTaskDispatch(ROUTE_ARGS,category).release); }
+  catch(error) { claim.finish(false);die(error.message,7); }
   const paths = [opts.log, opts.out];
   const maskAudit = captureMaskAudit({ cwd: opts.cwd, paths, taskDirectory: path.dirname(opts.log) });
   try {
@@ -1440,15 +1477,8 @@ const cleanups = new Set();
 let taskDispatch;
 const ensureTaskDispatch = () => {
   if(taskDispatch)return;
-  let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
-    ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
-  taskDispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(ROUTE_ARGS??[],'project'),
-    taskDir:opts['task-dir']??routeFlag(ROUTE_ARGS??[],'task-dir'),cwd:opts.cwd,name:opts.name,
-    role:opts.role,category:ROUTE_ARGS?.[0]},{inherited});
-  if(!taskDispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
-  opts.queueDispatchReceipt=taskDispatch.receipt;
-  process.env.WORKER_TASK_DISPATCH=JSON.stringify(taskDispatch.receipt);
-  cleanups.add(()=>taskDispatch.release());
+  taskDispatch=claimTaskDispatch(ROUTE_ARGS,routedMetadata?.category);
+  cleanups.add(taskDispatch.release);
 };
 let exitCode = null;
 let activeTurn = null, attemptThreadId = null, workStarted = false, hopProgressRecorded = false, preserveQueueNotice = false;
@@ -1629,10 +1659,10 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
   // Buffer rejection must not issue a recovery read of the oversized thread.
   redactionStatusOnly = true;
   const at = thread ? markRequestBufferExceeded(account ?? 'main', thread, opts) : Date.now();
-  const hint = largeThreadMessage(thread, `provider request buffer exceeded on ${new Date(at).toISOString()}`);
+  const settlement=await settleOversized(thread,evidence.terminalTurn);
   let prepared = false, code = 9;
   try {
-    if (thread) code = await largeThreadHandoff(thread, { ...evidence, beforeRoute: async () => {
+    if (thread && settlement.ok) code = await largeThreadHandoff(thread, { ...evidence, turn:settlement.turn, beforeRoute: async () => {
       prepared = true;
       printFinal(evidence.final);
       await redactEndedTurn(thread);
@@ -1642,7 +1672,7 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
     console.error('reroute-failed: ' + e.message);
     code = 7;
   }
-  if (!outcomeSkip) console.error('codex-worker: ' + hint);
+  if (!outcomeSkip) console.error('codex-worker: ' + largeThreadMessage(thread,`provider request buffer exceeded on ${new Date(at).toISOString()}`,settlement));
   if (!prepared) printFinal(evidence.final);
   return finish(code);
 };
@@ -2007,7 +2037,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     // Do not wait for another hub read while retry/reroute timers are still armed.
     outcomeTurn = turn; outcomeFinal = final ?? lastMessage(turn.items) ?? '';
     return rejectRequestBuffer(threadId, { turn: turn.id, workStarted: workStarted || turnHasWork(turn),
-      final: outcomeFinal, allow: !observation.unconfirmed && !rawPolicyBlock });
+      final: outcomeFinal, terminalTurn: observation.unconfirmed?null:turn, allow: !observation.unconfirmed && !rawPolicyBlock });
   }
   const policyBlock = rawPolicyBlock;
   if (policyBlock) {
@@ -2357,7 +2387,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         deferQueueChoice(ownerRow,state.choice);handingOff=false;return;
       }
       const beforeError=reconcile(before);if(beforeError)throw Error(beforeError);
-      const sourceArgs = option?.type === 'switch' ? queueSourceArgs(ownerRow,ownerLaunch).args : ROUTE_ARGS;
+      const sourceArgs = queueSourceArgs(ownerRow,ownerLaunch).args;
       const source=sourceArgs??[];
       const held=heldTaskResources(source,opts.name);if(held)throw Error(held);
       if (routeFlag(source,'signing') || opts.signing) throw Error('signing work is protected; original queue retained');
@@ -2385,10 +2415,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const current=await readSourceTurn();
         const error=reconcile(current);
         if(error || itemRevision!==startRevision || busy(current)) throw Error(error??'source became active before interruption');
-        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,currentQueue(),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
+        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,withQueueDrain(currentQueue(),Date.now()),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
           throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
         checkSuccessor.assertCurrent?.();
-        const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch',
+        const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch'&&!midTurn,
           onSent:()=>{markInterrupting();cancelSent=true;},started:()=>itemRevision!==startRevision||!midTurn&&workStarted});
         if (!after.result) {
           terminalTurn=after.turn??null;
@@ -2404,14 +2434,25 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         return cutoverResult;
       };
       if(option?.type==='park') {
-        await interrupt();
-        settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
-        console.log('queue-choice: parked; no replacement launched');finish(0);return;
+        const result=await interrupt();
+        const stopped=deferredCompletion?.turn??await readSourceTurn();
+        if(!Array.isArray(stopped?.items)||turnHasRunningTools(stopped)||!['interrupted','cancelled'].includes(stopped.status)
+          || !['confirmed-interrupted','confirmed-interrupted-no-work'].includes(result))
+          throw Object.assign(Error('park could not verify the interrupted source and its tool state'),{sourceTurn:stopped});
+        const relaunchCommand=await queueParkRelaunch({args:sourceArgs,depth:Math.min(REROUTE_DEPTH,1),turn:stopped,
+          from:{account:ownerRow.account,model:ownerRow.model,effort:ownerRow.effort,threadId,turnId,workStarted:midTurn,
+            waitedMin:(now-state.since)/60000,predictedStartMin:queueRemainingWait(sourceQueue,now),cancellationResult:result},
+          opts:{...opts,owner:ownerRow.owner},prompt:text|| (opts.brief ? 'Read '+opts.brief+' and follow it.' : '')});
+        // Release the stopped follower's claim and finish its log work before
+        // the owner can paste the relaunch command from the applied receipt.
+        try {await redactEndedTurn();} catch {console.error('redaction warning: turn-end redaction could not complete');}
+        settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id,relaunchCommand});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
+        console.log(`queue-choice: parked; no replacement launched. To relaunch:\n${relaunchCommand}`);finish(0);return;
       }
       const code = await rerouteWorker({args:sourceArgs,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
         prompt:text || (opts.brief ? 'Read ' + opts.brief + ' and follow it.' : ''),
         from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
-          waitedMin:(now-state.since)/60000,predictedStartMin:sourceQueue.drainPerMin>0&&sourceQueue.position>0?sourceQueue.position/sourceQueue.drainPerMin:null,
+          waitedMin:(now-state.since)/60000,predictedStartMin:queueRemainingWait(sourceQueue,now),
           threadId,turnId,workStarted:midTurn,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
         opts:{...opts,...overlapOptions,owner:ownerRow.owner,
           revalidateQueueRoute:()=>{

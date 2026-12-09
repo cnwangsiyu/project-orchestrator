@@ -140,7 +140,7 @@ export const companyUnavailableQueueGrant = (pick, policy, waitedMin) => policy?
   && pick.personalFallback?.quotaApproved === true && pick.personalFallback.approvalRef === pick.approvalRef;
 
 
-const hardCompanyCanServe = (snapshot, row) => [ASTRA, SOL].includes(policyModel(row.candidate.modelId))
+const hardCompanyCanServe = (snapshot, row) => [ASTRA, SOL, 'gpt-5.6-sol'].includes(policyModel(row.candidate.modelId))
   && companyRowCanServe(snapshot, row);
 
 // Quota permission does not change candidate qualification or any separate gate.

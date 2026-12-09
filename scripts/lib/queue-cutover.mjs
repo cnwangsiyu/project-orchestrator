@@ -196,9 +196,9 @@ export async function reconcileQueueCutover(record, controls={}) {
   return null;
 }
 
-export function reportQueueLateInterrupt(record, reason) {
+export function reportQueueLateInterrupt(record, reason, {wake=true}={}) {
   appendWorkerAlert({...record.source,owner:record.owner,name:record.name,project:record.project,
-    runId:record.sourceWorker?.runId??record.id,event:'message',kind:'queue-late-interrupt',severity:'risk',wake:true,
+    runId:record.sourceWorker?.runId??record.id,event:'message',kind:'queue-late-interrupt',severity:wake?'risk':'info',wake,
     text:maskLogText(`Queue rollback recovery: source ${label(record.source)}, successor ${label(record.successor)}. ${reason}\nWork: ${record.cwd??'the task worktree'}. Recheck the saved route before a manual relaunch:\n${record.relaunchCommand??'See the recorded reroute.json recovery command.'}`).text},
     `queue-late-interrupt:${record.id}:${record.recoveryStatus??'detected'}`);
 }
@@ -264,7 +264,7 @@ export async function reconcileQueueCutovers(owner) {
   for (const name of names) {
     const id=name.match(/^([a-f0-9-]{36})\.json$/)?.[1];
     if (!id) continue;
-    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed','rolled-back-following'].includes(record.status)
+    const actionable = record => record?.owner===owner && (['starting','accepted','interrupting','source-unconfirmed','rolled-back-following','source-first-interrupting','source-first-stopped'].includes(record.status)
         || record.status==='late-interrupt-recovering'&&(!record.recoveredBy||!readQueueCutover(owner,record.recoveredBy))
         || ['committed','rolled-back'].includes(record.status)&&!['completed','failed','interrupted','cancelled'].includes(record.delivery?.[record.status==='committed'?'successor':'source']))
       && !(record.controller?sameProcessIdentity(record.controller):processAlive(record.pid));
@@ -276,6 +276,8 @@ export async function reconcileQueueCutovers(owner) {
       if (!actionable(record)) continue;
       if(record.status==='interrupting'&&Date.now()-(record.interruptingAt??0)<7000) continue;
       if(['rolled-back-following','late-interrupt-recovering'].includes(record.status)) {
+        if(record.recoveredBy && readQueueCutover(owner,record.recoveredBy))continue; // The linked cutover owns dispatch and result recovery.
+        const dispatchStatus=record.recoveredBy ? `Replacement attempt ${record.recoveredBy} has no verified dispatch receipt; reconcile it before relaunching.` : 'No replacement is dispatched.';
         const source=await read(record.source),next=await read(record.successor);
         const refusal=queueLateInterruptRefusal(record,source);
         if(next?.status==='completed'&&ended(source)) {
@@ -286,12 +288,12 @@ export async function reconcileQueueCutovers(owner) {
         } else if (!refusal && ['interrupted','cancelled'].includes(source?.status) && ended(next)) {
           record.status='late-interrupt-blocked';record.recoveryStatus='follower-lost';writeQueueCutover(record);
           record.sourceInterruptOutstanding=false;writeQueueCutover(record);
-          reportQueueLateInterrupt(record,'Both turns ended while the recovery follower was absent. Interruption attribution cannot be confirmed after follower loss; no automatic replacement is dispatched. Use the exact relaunch command below.');
+          reportQueueLateInterrupt(record,'Both turns ended while the recovery follower was absent. Interruption attribution cannot be confirmed after follower loss. ${dispatchStatus} See the exact relaunch command below.');
           await settleRecoveredChoice(record,'blocked',{exitCode:7,reason:'both turns stopped after a late source interrupt; recovery follower is absent; see the recorded relaunch command'});
         } else {
           if(refusal) {
             record.sourceInterruptOutstanding=false;record.recoveryStatus='ineligible';record.status='rolled-back';writeQueueCutover(record);
-            reportQueueLateInterrupt(record,`Automatic recovery disabled: ${refusal}. The recovery follower is absent; no replacement is dispatched. Collect the source result or use the relaunch command after confirming its state.`);
+            reportQueueLateInterrupt(record,`Automatic recovery disabled: ${refusal}. The recovery follower is absent. ${dispatchStatus} Collect the source result or use the relaunch command after confirming its state.`,{wake:ended(source)});
           }
           if(next?.status==='completed') {
             const successorDelivery=await publishRecoveredTurn(record,'successor');
@@ -304,6 +306,27 @@ export async function reconcileQueueCutovers(owner) {
           }
           if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,source:delivery}});
         }
+        continue;
+      }
+      if (record.sourceFirst && ['source-first-interrupting','source-first-stopped','starting'].includes(record.status)) {
+        const source=await read(record.source);
+        const turns=record.starting ? await readQueueCutoverTurns(record.starting).catch(()=>null) : [];
+        if (!source || record.starting && (!turns || turns.length>1)) {
+          alertQueueCutover(record,'same-worktree handoff is unconfirmed; do not relaunch');continue;
+        }
+        if (ended(source) && turns.length===1) {
+          record.successor={...record.starting,turn:turns[0].id};
+          record.status='committed';writeQueueCutover(record);
+          const delivery=await publishRecoveredTurn(record,'successor');
+          if(delivery)writeQueueCutover({...record,delivery:{...record.delivery,successor:delivery}});
+          await settleRecoveredChoice(record,'selected');
+        } else if (ended(source)) {
+          record.status='rolled-back';writeQueueCutover(record);
+          alertQueueCutover(record,'source stopped before the replacement launched; see reroute.json for the checked route and handoff');
+          await settleRecoveredChoice(record,'blocked',{exitCode:7,reason:'source ended before replacement launch'});
+        } else if (!record.starting && record.status==='source-first-interrupting') {
+          await publishRecoveredTurn(record,'source'); // The interrupt may still settle; keep the record actionable.
+        } else alertQueueCutover(record,'same-worktree source stop is not confirmed; do not relaunch');
         continue;
       }
       if(record.status==='starting') {

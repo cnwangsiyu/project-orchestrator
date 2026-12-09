@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, indep
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -92,7 +92,8 @@ export function orderCandidates(task, snapshot, rows) {
   // Admission and the actual quality floor have already filtered these rows.
   if (task.queueOwnerChoice?.requireFloor && !interactive && !adversarial(task) && !mandatoryClaude.length) {
     const serving = cohort.filter(r => r.ok && companyRowCanServe(snapshot, r)
-      && ['sol', 'astra'].includes(policyModel(r.candidate.modelId)) && company(parts(r).account));
+      && (['sol', 'astra'].includes(policyModel(r.candidate.modelId)) || hardAstraQueueSol(task,r.candidate,parts(r).account))
+      && company(parts(r).account));
     if (serving.length) cohort = serving;
   }
   // Resolve the two TRAE Sol releases before the immediate-start and finish races.
@@ -125,7 +126,8 @@ export function orderCandidates(task, snapshot, rows) {
     const models = hardPreference(task);
     const hubs = models.flatMap(rung => rung === ASTRA
       ? [match('trae', [ASTRA])] : [match('trae', [SOL]), match('ttadk', [SOL])]);
-    const preferred = [...hubs, ...models.map(rung => match('cursor', [rung])), match('ttadk', [ASTRA])].find(rows => rows.length);
+    const queueSol = serving.filter(r => r.candidate.modelId === 'gpt-5.6-sol' && hardAstraQueueSol(task,r.candidate,parts(r).account));
+    const preferred = [...hubs, ...models.map(rung => match('cursor', [rung])), queueSol, match('ttadk', [ASTRA])].find(rows => rows.length);
     if (preferred) cohort = preferred;
     else {
       const personal = cohort.filter(r => r.ok && ready(r) && parts(r).account.kind === 'chatgpt'

@@ -8,6 +8,7 @@ if (config.quiet) {
 globalThis.WebSocket = class {
   constructor() { if (config.hang !== 'websocket/open') setImmediate(() => this.onopen?.()); }
   close() { clearInterval(this.chatter); }
+  addEventListener(event, listener) { this['on'+event]=listener; }
   notify(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
   notifyMessages() {
     const base=Date.now();
@@ -22,14 +23,15 @@ globalThis.WebSocket = class {
     fs.appendFileSync(config.rpc, JSON.stringify(m) + '\n');
     if (m.method === config.hang) return;
     const failure = typeof config.failure === 'string' ? { message: config.failure } : config.failure;
-    const turn = { id: config.turn ?? 'guard-turn', status: this.interrupted ? 'interrupted' : config.status ?? 'inProgress',
+    const stopped=this.interrupted||config.stopReceipt&&fs.existsSync(config.stopReceipt);
+    const turn = { id: config.turn ?? 'guard-turn', status: stopped ? 'interrupted' : config.status ?? 'inProgress',
       ...(failure ? { error: failure } : {}),
       items: config.status === 'completed' ? [{ type: 'agentMessage', text: config.final ?? 'DONE guard fixture' }] : [] };
     const result = ['thread/start', 'thread/resume'].includes(m.method) ? { thread: { id: config.thread, path: config.rollout,
       model: config.metadataModel ?? 'metadata-is-not-execution-evidence' } }
       : m.method === 'thread/list' ? { data: config.listData ?? [], nextCursor: config.listCursor ?? null }
       : m.method === 'account/rateLimits/read' ? config.rateLimits ?? {}
-      : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { name: 'guard-fixture', turns: [turn] } } : {};
+      : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:config.thread,name:'guard-fixture',turns:[turn] } } : {};
     if (['thread/start', 'thread/resume'].includes(m.method) && config.resSandbox) {
       const profile = m.params.config?.default_permissions;
       const permission = m.params.config?.permissions?.[profile];
@@ -39,7 +41,10 @@ globalThis.WebSocket = class {
         result.sandbox = { type: 'workspaceWrite', writableRoots: Object.keys(permission.filesystem) };
       }
     }
-    if (m.method === 'turn/interrupt') this.interrupted = true;
+    if (m.method === 'turn/interrupt' && !config.refuseInterrupt) {
+      this.interrupted=true;
+      if(config.stopReceipt)fs.writeFileSync(config.stopReceipt,'interrupted');
+    }
     setImmediate(() => {
       if (m.method === 'turn/start' && config.beforeReply) this.notifyMessages();
       if (m.method === config.rpcFailure) { this.notify({ id: m.id, error: config.rpcError ?? { message: 'fixture launcher failure' } }); return; }

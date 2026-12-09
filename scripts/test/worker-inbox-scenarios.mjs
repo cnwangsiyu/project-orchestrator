@@ -262,6 +262,20 @@ try {
   record('d64c0df5-e473-5bde-89e1-ef3e50df1846', 'answered', 'live-start', { thread: 'start-thread', questionId: question.questionId, text: 'Proceed' });
   assert.equal(hookRun(input('d64c0df5-e473-5bde-89e1-ef3e50df1846', { background_tasks: followers })).output, null);
 
+  const noteOwner='701face0-bc5e-5591-9d2c-56b11845479c', otherOwner='701face0-bc5e-5591-9d2c-56b11845479d';
+  const earlier=record(noteOwner,'message','earlier-info',{kind:'info',text:'Unrelated earlier note',wake:false});
+  const handled=record(noteOwner,'message','handled-info',{kind:'info',text:'Already handled fixture note',wake:false});
+  const ack=id=>ownerCommand('ack',noteOwner,{},['--note',id]);
+  assert.notEqual(ownerCommand('ack',otherOwner,{},['--note',handled.id]).status,0);
+  assert.equal(ack(handled.id).status,0);
+  assert.equal(ack(handled.id).status,0,'ack is idempotent');
+  assert.deepEqual(inbox(readEvents(),noteOwner,readAck(noteOwner)).pending.map(row=>row.id),[earlier.id]);
+  const nextStop=hookRun(input(noteOwner)).output;
+  assert.match(nextStop.reason,/Unrelated earlier note/);
+  assert.match(nextStop.reason,new RegExp(earlier.id),'the Stop hook displays the ID needed to acknowledge a note');
+  assert.doesNotMatch(nextStop.reason,/Already handled fixture note/);
+  assert.equal(hookRun(input(noteOwner)).output,null,'a handled note is not re-shown');
+
   // One process exit batches three completions; default notes join the batch without triggering it.
   const burst = start(worker, ['watch', '--owner', '9788877b-1811-5b8a-9707-0047ae923d8e', '--debounce-sec', '0.8']);
   await until(() => hasWatcher('9788877b-1811-5b8a-9707-0047ae923d8e'), 'burst watcher armed');

@@ -1,5 +1,7 @@
 # Model and effort routing
 
+Use `build-run` to execute a procedure and monitor a long run without code changes; duration alone does not make it `implement-hard`.
+
 Why `scripts/route.mjs` routes the way it does, and the quota policy behind it. The script is the source of truth;
 this file is its rationale. Researched 2026-11-03 (Claude Code 2.1.317,
 codex-cli 0.166); re-check `claude --help`, `codex debug models` and the sources at the bottom when a model changes.
@@ -253,9 +255,12 @@ interruption. Once sent, read back through the settlement deadline; transient wo
 Same-account switches need a fresh thread because the source is still in flight.
 Automatic selection may use personal only when it is genuinely next under the
 standing company-cannot-serve grant. Explicit waits, active/mid-turn work,
-signing, review gates and the two-hop limit remain protected. A mid-turn switch
-needs a separate successor worktree; otherwise the paused original is retained
-and the choice returns exit 8. An explicit park may stop a safely paused turn. Legacy fallback
+signing, review gates and the two-hop limit remain protected. For a paused mid-turn switch, validate
+the route and confirm the source interrupted with no tools running before
+starting a new thread in the same worktree with a handoff. Hard Astra with an
+unknown or longer-than-15-minute queue can continue on serving company Sol at
+the same or higher effort; prior genuine quality retries keep their floors.
+An explicit park may stop a safely paused turn and returns an exact relaunch command. Legacy fallback
 policy disabled or optimistic unknown-capacity routes use a bounded patience
 calculation with a **30-minute maximum**; it never extends the enabled initial
 no-work deadline or terminates a working turn.
