@@ -24,12 +24,13 @@ try {
   fs.symlinkSync(path.join(live, 'scripts/res/res'), path.join(shared, 'res'));
   g(seed, 'init', '-b', 'main');
   fs.cpSync(path.join(scripts, 'lib'), path.join(seed, 'scripts/lib'), { recursive: true });
-  for (const file of ['devbox-run.mjs', 'mini2-run.mjs', 'skill-autoupdate.mjs']) fs.copyFileSync(path.join(scripts, file), path.join(seed, 'scripts', file));
+  for (const file of ['devbox-run.mjs', 'mini2-run.mjs', 'skill-autoupdate.mjs', 'render-hub-launchd.mjs', 'install-session-health-launchd.mjs']) fs.copyFileSync(path.join(scripts, file), path.join(seed, 'scripts', file));
   fs.writeFileSync(path.join(seed, 'scripts/probe.mjs'), `import { execFileSync } from 'node:child_process';
 import { runnerRes } from './devbox-run.mjs'; import { remoteSource } from './mini2-run.mjs';
 const probe = () => [execFileSync(runnerRes(), {encoding:'utf8'}).trim(), remoteSource().split('\\n')[0]];
 if (process.send) {process.send('ready'); process.once('message', () => {process.send([...probe(),execFileSync('./scripts/res/res',{encoding:'utf8'}).trim()]);process.disconnect()})}
 else console.log(JSON.stringify(probe()));`);
+  fs.cpSync(path.join(scripts, '../templates/launchd'), path.join(seed, 'templates/launchd'), { recursive: true });
   const commit = name => {
     fs.writeFileSync(path.join(seed, 'scripts/res/res'), `#!/bin/sh\nprintf '%s\\n' '${name}'\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(seed, 'scripts/res/dynamic_capacity.py'), `# ${name}\n`);
@@ -62,6 +63,14 @@ else console.log(JSON.stringify(probe()));`);
   assert.deepEqual(JSON.parse(fresh), ['B', '# B']);
   const reply = once(child, 'message'), exit = once(child, 'exit'); child.send('go');
   assert.deepEqual((await reply)[0], ['A', '# A', 'A']); await exit; child = null;
+  const stage = path.join(home, 'staged-agents');
+  execFileSync(process.execPath, [path.join(live, 'scripts/render-hub-launchd.mjs'), '--out', stage, '--accounts', 'main'], { env });
+  const group = execFileSync(process.execPath, [path.join(live, 'scripts/install-session-health-launchd.mjs'), '--stage', stage], { env, encoding: 'utf8' });
+  assert.ok(group.includes(live) && !group.includes(store));
+  for (const name of fs.readdirSync(stage)) {
+    const plist = fs.readFileSync(path.join(stage, name), 'utf8');
+    assert.ok(plist.includes(live + '/scripts/') && !plist.includes(store), 'new service uses the stable entry');
+  }
   const updates = execFileSync(process.execPath, [path.join(live, 'scripts/skill-autoupdate.mjs'), '--run'], { env, encoding: 'utf8' });
   assert.match(updates, /versioned landing owns checkout/); assert.equal(currentRelease(i), b);
   assert.match(passes('rollback', '--expect', b, '--to', a, '--dry-run'), /would rollback/);
@@ -84,6 +93,9 @@ else console.log(JSON.stringify(probe()));`);
   assert.equal(currentRelease(i), a);
   const old = JSON.parse(fs.readFileSync(record));
   fs.writeFileSync(record, JSON.stringify({ ...old, lastUse: 1 }));
+  assert.deepEqual(collect(i, 1), [], 'same boot retains a release even when wall-clock age is large');
+  const retired = { ...old, lastUse: 1, boot: '00000000-0000-0000-0000-000000000000' };
+  fs.writeFileSync(record, JSON.stringify(retired));
   // Deterministic evidence for missing / busy / positively idle tools. GC never signals PIDs.
   const bin = path.join(home, 'bin'); fs.mkdirSync(bin); const savedPath = process.env.PATH;
   const fake = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
@@ -94,9 +106,9 @@ else console.log(JSON.stringify(probe()));`);
     fake('lsof', 'case "$4" in */views/*) printf "p321\\n";; *) exit 1;; esac');
     assert.match(collect(i, 1, false).join(), /retain/); assert.ok(fs.existsSync(unused));
     fake('lsof', 'exit 1'); assert.match(collect(i, 1).join(), /would collect/); assert.ok(fs.existsSync(unused));
-    fs.writeFileSync(record, JSON.stringify({ ...old, lastUse: 1, id: 'foreign' }));
+    fs.writeFileSync(record, JSON.stringify({ ...retired, id: 'foreign' }));
     assert.throws(() => collect(i, 1, false), /not a recorded generated/);
-    fs.writeFileSync(record, JSON.stringify({ ...old, lastUse: 1 }));
+    fs.writeFileSync(record, JSON.stringify(retired));
     assert.match(collect(i, 1, false).join(), /collected/); assert.equal(fs.existsSync(unused), false);
   } finally { process.env.PATH = savedPath; }
   assert.ok(fs.existsSync(path.join(store, 'trees', b)), 'previous release retained');

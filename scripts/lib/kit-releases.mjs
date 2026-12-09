@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { git, gitRun } from './landing-git.mjs';
@@ -19,6 +18,16 @@ const top = repo => git(repo, 'rev-parse', '--show-toplevel');
 const head = repo => git(repo, 'rev-parse', 'HEAD');
 const recordFile = (i, sha) => path.join(i.store, 'records', `${sha}.json`);
 const tree = (i, sha) => { insist(oid.test(sha), 'expected a full commit ID'); return path.join(i.store, 'trees', sha); };
+// Wall-clock adjustments must not make a running process look older than a
+// reboot. An unavailable boot identity disables deletion, not installation.
+const bootFormat = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+function bootId() {
+  try {
+    const id = process.platform === 'linux' ? fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8') :
+      process.platform === 'darwin' ? spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 2000 }).stdout : '';
+    return bootFormat.test(id.trim()) ? id.trim().toLowerCase() : null;
+  } catch { return null; }
+}
 function clean(repo, sha, ignored = false) {
   insist(head(repo) === sha && gitRun(repo, ['symbolic-ref', '-q', 'HEAD']).status === 1 &&
     !git(repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...(ignored ? ['--ignored'] : [])),
@@ -91,7 +100,7 @@ export function prepareRelease(i, source, sha) {
   git(dir, 'config', '--worktree', 'core.worktree', dir);
   clean(dir, sha, true);
   permissions(dir, true);
-  write(recordFile(i, sha), { id: identity(dir), lastUse: Date.now() });
+  write(recordFile(i, sha), { id: identity(dir), lastUse: Date.now(), boot: bootId() });
   return verified(i, sha);
 }
 function makeView(where, dir) {
@@ -109,7 +118,7 @@ function removeView(view, target) {
 }
 function touch(i, sha, extra = {}) {
   const file = recordFile(i, sha);
-  write(file, { ...json(file), lastUse: Date.now(), ...extra });
+  write(file, { ...json(file), lastUse: Date.now(), boot: bootId(), ...extra });
 }
 export function activateRelease(i, previous, next) {
   insist(currentRelease(i) === previous, 'live changed before release activation');
@@ -278,13 +287,13 @@ export function undo(i, expected) {
 // age alone, PID files alone, and lsof alone are each insufficient evidence.
 export function collect(i, hours = 48, dryRun = true) {
   insist(Number.isSafeInteger(hours) && hours >= 1, 'retention must be a positive integer number of hours');
-  const live = currentRelease(i), now = Date.now(), boot = now - os.uptime() * 1000;
+  const live = currentRelease(i), now = Date.now(), boot = bootId();
   const previous = json(recordFile(i, live)).prior, results = [];
   for (const name of fs.readdirSync(path.join(i.store, 'records'))) {
     const sha = name.replace(/\.json$/, '');
     if (!oid.test(sha) || name !== sha + '.json' || sha === live || sha === previous || sha === i.original) continue;
     const record = json(recordFile(i, sha));
-    if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || record.lastUse >= boot) continue;
+    if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || !boot || !bootFormat.test(record.boot) || record.boot.toLowerCase() === boot) continue;
     const dir = verified(i, sha);
     const views = [];
     for (const name of fs.readdirSync(path.join(i.store, 'views'))) {

@@ -11,7 +11,11 @@ sys.dont_write_bytecode = True
 import time
 
 ENTRY = Path(__file__).resolve()
-if __name__ == "__main__" and Path(__file__) != ENTRY and "trees" in ENTRY.parts and ENTRY.parents[4].name.endswith("-releases"):
+_store = ENTRY.parents[4] if len(ENTRY.parents) > 4 and ENTRY.parents[3].name == "trees" else None
+PUBLIC_ENTRY = ENTRY
+if _store and _store.name.startswith(".") and _store.name.endswith("-releases"):
+    PUBLIC_ENTRY = _store.parent / _store.name[1:-len("-releases")] / ENTRY.relative_to(ENTRY.parents[2])
+if __name__ == "__main__" and Path(__file__) != ENTRY and PUBLIC_ENTRY != ENTRY:
     os.execv(sys.executable, [sys.executable, "-B", str(ENTRY), *sys.argv[1:]])
 
 from mini2_control import root_dir, config, guard, read, atomic, observe, pending_reconciles, record_retry, recovery_reason, stored_lease, MONITOR_INTERVAL
@@ -125,7 +129,7 @@ def main():
         if target.exists(): raise ValueError("mini2 launch agent already exists")
         target.parent.mkdir(parents=True,exist_ok=True)
         payload=dict(Label="com.bytedance.orchestrator.mini2-link",
-                     ProgramArguments=[sys.executable,"-B",str(Path(__file__).resolve()),"--once"],
+                     ProgramArguments=[sys.executable,"-B",str(PUBLIC_ENTRY),"--once"],
                      EnvironmentVariables={"RES_DIR":str(root)}, StartInterval=MONITOR_INTERVAL, RunAtLoad=True,
                      StandardOutPath=str(root/"mini2-monitor.log"), StandardErrorPath=str(root/"mini2-monitor-error.log"))
         with target.open("xb") as stream: plistlib.dump(payload,stream)

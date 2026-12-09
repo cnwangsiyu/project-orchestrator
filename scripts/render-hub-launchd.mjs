@@ -4,6 +4,7 @@ import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { publicKitPath } from './lib/is-main.mjs';
 import { SKILL_ROOT } from './lib/global-rules.mjs';
 
 const argv = process.argv.slice(2), opts = {};
@@ -18,7 +19,7 @@ if (out === path.join(home, 'Library/LaunchAgents') || out.startsWith(`${path.jo
   throw Error('render to a staging directory, never install automatically');
 const node = opts.node ?? process.execPath;
 if (!path.isAbsolute(node)) throw Error('--node must be an absolute binary path; omit it to use process.execPath');
-const skill = path.resolve(opts.skill ?? SKILL_ROOT);
+const skill = path.resolve(opts.skill ?? publicKitPath(SKILL_ROOT));
 let accounts;
 if (opts.accounts !== undefined) accounts = opts.accounts.split(',').map((name) => name.trim());
 else {

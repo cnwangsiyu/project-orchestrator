@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { publicKitPath } from './lib/is-main.mjs';
 import { SKILL_ROOT } from './lib/global-rules.mjs';
 
 const [mode, stage, ...rest] = process.argv.slice(2);
@@ -13,11 +14,11 @@ const out = install ? path.join(home, 'Library/LaunchAgents') : path.resolve(sta
 const label = 'dev.project-orchestrator.session-health';
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   .replaceAll('"', '&quot;').replaceAll("'", '&apos;');
-const replacements = { HOME: home, NODE: node, NODE_DIR: path.dirname(node), SKILL: SKILL_ROOT };
+const replacements = { HOME: home, NODE: node, NODE_DIR: path.dirname(node), SKILL: publicKitPath(SKILL_ROOT) };
 const template = fs.readFileSync(path.join(SKILL_ROOT, 'templates/launchd', 'dev.project-orchestrator.hook-health.plist.in'), 'utf8');
 const plist = template.replace(/__([A-Z_]+)__/g, (_, name) => escape(replacements[name]));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-const command = [node, path.join(SKILL_ROOT, 'scripts/session-health-rewake-hook.mjs')].map(quote).join(' ');
+const command = [node, path.join(publicKitPath(SKILL_ROOT), 'scripts/session-health-rewake-hook.mjs')].map(quote).join(' ');
 const group = { matcher: 'resume', hooks: [{ type: 'command', command, timeout: 3, asyncRewake: true }] };
 if (install) fs.mkdirSync(path.join(home, '.claude/orchestrator/_shared/session-health'), { recursive: true, mode: 0o700 });
 fs.mkdirSync(out, { recursive: true });
