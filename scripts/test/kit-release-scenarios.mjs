@@ -28,7 +28,7 @@ try {
   for (const file of ['devbox-run.mjs', 'mini2-run.mjs', 'skill-autoupdate.mjs', 'render-hub-launchd.mjs', 'install-session-health-launchd.mjs']) fs.copyFileSync(path.join(scripts, file), path.join(seed, 'scripts', file));
   fs.writeFileSync(path.join(seed, 'scripts/probe.mjs'), `import { execFileSync } from 'node:child_process';
 import { runnerRes } from './devbox-run.mjs'; import { remoteSource } from './mini2-run.mjs';
-const probe = () => [execFileSync(runnerRes(), {encoding:'utf8'}).trim(), remoteSource().split('\\n')[0]];
+const probe = () => [execFileSync(runnerRes(), {encoding:'utf8'}).trim(), remoteSource().split('\\n').find(line=>/^# [ABC]$/.test(line))];
 if (process.send) {process.send('ready'); process.once('message', () => {process.send([...probe(),execFileSync('./scripts/res/res',{encoding:'utf8'}).trim()]);process.disconnect()})}
 else console.log(JSON.stringify(probe()));`);
   fs.cpSync(path.join(scripts, '../templates/launchd'), path.join(seed, 'templates/launchd'), { recursive: true });

@@ -12,17 +12,14 @@ export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.e
   const name=flag('name'),project=flag('project'),now=Date.now();
   let rows=[];
   try {rows=fs.readFileSync(log,'utf8').split('\n').filter(Boolean).map(JSON.parse);} catch(error) {if(error.code!=='ENOENT')throw error;}
-  const prior=rows.filter(row=>row.kind==='route'&&row.name===name&&row.t<=now&&row.t>=now-86400000)
-    .sort((a,b)=>b.t-a.t)[0];
   const seat=flag('routed-seat')?JSON.parse(flag('routed-seat')):undefined;
-  const source=(flag('role')==='second'?prior?.second:prior?.pick)??seat;
-  if(prior&&['account','model','effort','sandbox'].every(k=>typeof source?.[k]==='string'))return;
+  const prior=rows.filter(row=>row.kind==='route'&&row.name===name&&row.t<=now&&row.t>=now-86400000
+    &&(!seat?.routeId||row.routeId===seat.routeId)).sort((a,b)=>b.t-a.t)[0];
   const account=flag('account')||'main';
-  const pick={...source,account:source?.account??account,model:source?.model??flag('model'),
-    effort:source?.effort??flag('effort'),sandbox:source?.sandbox??flag('sandbox'),
-    company:source?.company??['ttadk','trae','cursor'].includes(account)};
+  const pick={account,model:flag('model'),effort:flag('effort'),sandbox:flag('sandbox'),
+    company:['ttadk','trae','cursor'].includes(account)};
   fs.mkdirSync(path.dirname(log),{recursive:true});
-  fs.appendFileSync(log,JSON.stringify({...prior,kind:'route',t:now-1,name,project:prior?.project??project,
-    routeId:prior?.routeId??seat?.routeId,category:prior?.category??seat?.category??'lookup',pick,
+  fs.appendFileSync(log,JSON.stringify({...prior,kind:'route',t:now-1,name,project:project??prior?.project,
+    routeId:seat?.routeId??prior?.routeId,category:seat?.category??(flag('route-args')&&JSON.parse(flag('route-args'))[0])??prior?.category??'lookup',pick,
     ...(flag('role')==='second'?{second:pick}:{})})+'\n');
 }

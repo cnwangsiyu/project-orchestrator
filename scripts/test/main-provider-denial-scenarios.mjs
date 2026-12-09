@@ -82,14 +82,15 @@ try {
       from:new Date(now-1000).toISOString(), until:null, userDecisionRef:'standing:personal-priority-fixture',
       quote:'fixture account selection', revoked:false }));
     if (bothDenied) recordPersonalProviderDenial({ shared:dir, account:'b', personalAccounts: accounts.filter(a => a.kind === 'chatgpt').map(a => a.name), observation:accounts[2], error:denied, now });
-    const routeArgs = ['implement', '--impact', 'service', '--project', 'p', '--name', 'denial', '--cwd', dir, '--task-dir', dir, '--no-local-build'];
+    const workspace=path.join(dir,'workspace'),taskDir=path.join(dir,'task');fs.mkdirSync(workspace);fs.mkdirSync(taskDir);
+    const routeArgs = ['implement', '--impact', 'service', '--project', 'p', '--name', 'denial', '--cwd', workspace, '--task-dir', taskDir, '--no-local-build'];
     const env = { ...process.env, HOME: dir, CODEX_HOME: accounts[0].home, CODEX_ACCOUNTS: registry, CODEX_HUB: 'ws://127.0.0.1:1',
       RULES_SHARED: dir, QUOTA_CACHE: cache, ROUTE_LOG_FILE: path.join(dir, 'routes.jsonl'), QUOTA_LOG_FILE: path.join(dir, 'empty-quota'),
       ROUTE_NOW: String(now + 1), QUOTA_LOG: '0', ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', NODE_OPTIONS: '',
       ORCHESTRATOR_OWNER: '', CLAUDE_SESSION_ID: '', CLAUDE_JOB_DIR: '', CLAUDECODE: '', PATH: `${bin}:${process.env.PATH}`,
       MAIN_DENIAL_FIXTURE: JSON.stringify({ rpc, unknownHub, deniedAccount: source }) };
     const result = spawnSync(process.execPath, ['--import', path.join(scripts, 'test/fixtures/main-provider-denial-transport.mjs'),
-      path.join(scripts, 'codex-worker.mjs'), '--account', source, 'start', '--cwd', dir, '--project', 'p', '--name', 'denial',
+      path.join(scripts, 'codex-worker.mjs'), '--account', source, 'start', '--cwd', workspace, '--project', 'p', '--name', 'denial',
       '--sandbox', 'read-only', '--model', 'gpt-6.2-sol', '--effort', 'high', '--route-args', JSON.stringify(routeArgs),
       '--owner', '053283ad-1bc8-5a31-ad44-d68e6b199eb6', '--out', path.join(dir, 'final.md'), 'Continue scoped fixture work.'],
     { encoding: 'utf8', env, timeout: 20000 });
@@ -100,7 +101,7 @@ try {
     assert.deepEqual(starts.map(row => row.account), unknownHub ? [source] : [source, target], `worker exit=${result.status}`);
     if (!unknownHub) {
       assert.equal(result.status, 0, result.stderr + result.stdout);
-      const recovery = JSON.parse(fs.readFileSync(path.join(dir, 'reroute.json')));
+      const recovery = JSON.parse(fs.readFileSync(path.join(taskDir, 'reroute.json')));
       assert.equal(recovery.route.pick.company, target === 'trae');
       assert.equal(recovery.route.plan.task.qualityFailures, 0);
       assert.match(recovery.recovery.instructions, /preserve its completed and uncommitted work/i);

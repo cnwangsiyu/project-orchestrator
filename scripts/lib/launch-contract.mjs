@@ -32,7 +32,7 @@ export function repairLaunch({ routeArgs, category = 'implement', project, name,
 export function readBriefContract(taskDir) {
   if (!taskDir) return {};
   let text;
-  try { text = readRegularFile(path.join(taskDir, 'brief.md')).toString('utf8'); }
+  try { text = readRegularFile(canonicalPath(path.join(taskDir, 'brief.md'))).toString('utf8'); }
   catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
   const result = {};
   for (const line of text.split('\n')) {

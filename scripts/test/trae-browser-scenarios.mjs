@@ -49,7 +49,8 @@ const baseEnv = { ...process.env, RULES_SHARED:tmp, PATH:`${fakeBin}:${process.e
   ROUTE_LOG_FILE: path.join(tmp, 'route-log.jsonl'), ORCHESTRATOR_WORKER_EVENTS: path.join(tmp, 'worker-events.jsonl') };
 const run = (capture, args, env = {}) => {
   fs.writeFileSync(capture, '');
-  const result = spawnSync(process.execPath, ['--import', transport, worker, '--account', 'trae', ...args], {
+  const launch=args[0]==='start'?[...args,'--name','fixture-browser',...(args.includes('--model')?[]:['--model','gpt-6.1-sol']),...(args.includes('--effort')?[]:['--effort','high']),...(args.includes('--sandbox')?[]:['--sandbox','read-only'])]:args;
+  const result = spawnSync(process.execPath, ['--import', transport, worker, '--account', 'trae', ...launch], {
     cwd: root, env: { ...baseEnv, CAPTURE: capture, ...env }, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
