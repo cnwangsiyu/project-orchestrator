@@ -29,7 +29,8 @@ const cached = accounts => {
 };
 const route = (category, name, extra = [], dry = true) => {
   const r = call('route.mjs', [category, '--name', name, '--project', 'cursor-fixture', '--cwd', task, '--task-dir', task,
-    ...(category.startsWith('implement') ? ['--impact', 'throwaway'] : []), ...extra, ...(dry ? ['--dry'] : []), '--json']);
+    ...(category.startsWith('implement') ? ['--impact', 'throwaway'] : []),
+    ...(!extra.includes('--sandbox') ? ['--sandbox', 'workspace-write'] : []), ...extra, ...(dry ? ['--dry'] : []), '--json']);
   assert.equal(r.status, 0, r.stderr);
   return parseRouteJSON(r.stdout);
 };
@@ -47,6 +48,7 @@ const id = resume || 'chat-' + process.pid;
 const send = row => console.log(JSON.stringify({ session_id: id, ...row }));
 const success = result => {
   const report = 'DONE\\n\\n## Summary\\n\\n' + result + '\\n';
+  fs.writeFileSync(${JSON.stringify(file('report.md'))}, report);
   send({ type: 'result', subtype: 'success', is_error: false, result: report });
 };
 send({ type: 'system', subtype: 'init', model });
@@ -105,7 +107,10 @@ try {
   assert.equal(route('review', 'before-personal', ['--exclude-account', 'trae,ttadk']).pick.account, 'cursor');
   cached([]);
 
-  const start = route('lookup', 'cursor-unit', ['--sandbox', 'read-only', '--exclude-account', 'trae,ttadk'], false).pick.workerArgs;
+  const impossible = call('route.mjs', ['lookup', '--name', 'cursor-read-only', '--project', 'cursor-fixture', '--cwd', task,
+    '--task-dir', task, '--sandbox', 'read-only', '--exclude-account', 'trae,ttadk', '--json']);
+  assert.equal(impossible.status, 2); assert.match(impossible.stderr, /TASK_DIRECTORY_SANDBOX_UNSUPPORTED/);
+  const start = route('lookup', 'cursor-unit', ['--sandbox', 'workspace-write', '--exclude-account', 'trae,ttadk'], false).pick.workerArgs;
   // A stale saved route or a directly constructed launch cannot bypass the router.
   for (const [category, flags] of [['implement', []], ['lookup', ['--needs-git-write']]]) {
     const oldRoute = [...start], index = oldRoute.indexOf('--route-args') + 1;
@@ -115,7 +120,7 @@ try {
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stderr, /cannot write Git metadata/);
   }
-  const launch = cursor(start, 'Read fixture read-only');
+  const launch = cursor(start, 'Read fixture');
   assert.equal(launch.status, 0, launch.stderr);
   const completed = events().findLast(row => row.event === 'finished');
   assert.equal(completed.owner, owner);
@@ -152,7 +157,7 @@ try {
   assert.ok(events().some(row => row.event === 'cancelled' && row.thread === completed.thread));
   running = null;
 
-  const rejected = route('lookup', 'cursor-missing-model', ['--sandbox', 'read-only', '--exclude-account', 'trae'], false).pick.workerArgs;
+  const rejected = route('lookup', 'cursor-missing-model', ['--sandbox', 'workspace-write', '--exclude-account', 'trae'], false).pick.workerArgs;
   cached([{ ...company('ttadk'), hub: 'ws://127.0.0.1:1' }]);
   env.REROUTE_FIXTURE = JSON.stringify({ source: 'gpt-6.1-terra', sourceAccount: 'cursor', rpc: file('rpc.jsonl') });
   const replaced = call('codex-worker.mjs', [...rejected, 'fixture missing-model'], ['--import', path.join(here, 'fixtures/reroute-transport.mjs')]);
@@ -168,7 +173,7 @@ try {
   assert.equal(route('review', 'cursor-other-model').pick.account, 'cursor');
   fs.unlinkSync(file('model-availability.json'));
 
-  const quota = route('lookup', 'quota-test', ['--sandbox', 'read-only', '--exclude-account', 'trae'], false).pick.workerArgs;
+  const quota = route('lookup', 'quota-test', ['--sandbox', 'workspace-write', '--exclude-account', 'trae'], false).pick.workerArgs;
   cached([{ ...company('ttadk'), hub: 'ws://127.0.0.1:1' }]);
   env.REROUTE_FIXTURE = JSON.stringify({ source: 'gpt-6.1-terra', sourceAccount: 'cursor', mode: 'quota', rpc: file('rpc.jsonl') });
   const recovered = call('codex-worker.mjs', [...quota, 'fixture quota'], ['--import', path.join(here, 'fixtures/reroute-transport.mjs')]);

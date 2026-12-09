@@ -30,7 +30,7 @@ import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude, traeBrowserReady }
 import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
-import { modelPreference, policyEffort, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
+import { modelPreference, policyEffort, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { readQueue } from './worker-queue.mjs';
 import { readLeases } from './resource-data.mjs';
 import { publishPersonalQuota, readRoutingObservations, saveRoutingObservations } from './routing-observations.mjs';
@@ -396,7 +396,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
         ...(r.decision === traeStrongDecision && r.reason === 'queue-too-slow' && r.from.workStarted === false
-          && r.from.waitedMin >= TRAE_QUEUE_SKIP_MIN && evidenceId.startsWith('cancelled-no-work:')
+          && r.from.waitedMin >= QUEUE_NO_WORK_DEADLINE_MIN && evidenceId.startsWith('cancelled-no-work:')
           && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           ? { rerouteDecision: traeStrongDecision } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,predictedStartMin:r.from.predictedStartMin??null,
@@ -450,7 +450,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       Object.assign(a, { queueState: queue.state, queueSince: queue.since, queueWaitMinutes: (now-queue.since)/60000 });
   }
   const writes = parsed.writes || !!flags.signing;
-  const sandbox = flags['needs-res'] || flags['needs-device'] ? parsed.sandbox
+  const sandbox = flags['needs-res'] || flags['needs-device'] || flags['needs-git-write'] ? parsed.sandbox
     : flags.sandbox ?? (writes ? 'danger-full-access' : parsed.runsTests ? 'workspace-write' : 'read-only');
   let task = createTaskSpec({ ...parsed, taskId: id, writes, sandbox, sandboxCeiling: 'danger-full-access', previousAttempts: attempts,
     ...(savedQueueChoice?{queueOwnerChoice:savedQueueChoice}:{}),
@@ -700,8 +700,7 @@ export async function acquireDispatchRoute(parsed, options = {}) {
       if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
       const account = snapshot.accounts.find(a => a.id === lane.accountId);
       if (account.hubDrain) continue;
-      const short = baseline.trace?.candidates.find(r => r.candidate.laneId === lane.id && r.estimate.headroom?.allowed === false);
-      const resetsAt = dayExhaustion(account,lane,now)?.until ?? short?.estimate.headroom.resetsAt;
+      const resetsAt = dayExhaustion(account,lane,now)?.until;
       if (!(resetsAt > now)) continue;
       const evidence = key => traeQueueValue(lane[key],now);
       if (evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')

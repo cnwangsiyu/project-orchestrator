@@ -1,6 +1,6 @@
 import { company, policyModel, adversarial, known } from './common.mjs';
 import { candidateParts } from './candidates.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 
 // Dispatch, queue choices and personal approval use the same evaluated capacity.
 // An unknown low-priority start cannot establish that company can serve.
@@ -8,10 +8,10 @@ export function companyRowCanServe(snapshot, row) {
   const account = candidateParts(snapshot, row.candidate).account;
   const estimate = row.estimate, admission = estimate.balance?.admission;
   return company(account) && row.predicates.every(p => p.ok) && !estimate.capacityReset && !estimate.stalled
-    && (estimate.startDelayMin === null || estimate.startDelayMin <= TRAE_QUEUE_SKIP_MIN)
+    && (estimate.startDelayMin === null || estimate.startDelayMin <= QUEUE_NO_WORK_DEADLINE_MIN)
     && (account.kind !== 'trae' || admission?.allowed === true
       && (admission.highPriority || Number.isFinite(admission.queueEstimateMin)
-        && admission.queueEstimateMin <= TRAE_QUEUE_SKIP_MIN));
+        && admission.queueEstimateMin <= QUEUE_NO_WORK_DEADLINE_MIN));
 }
 
 export const normalCompanyOrder = task => task.tier === 'normal' && !task.background

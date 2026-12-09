@@ -183,7 +183,9 @@ else if (tool === 'iproxy') {
     const route = request.url.split('/FWDA')[1];
     let value = {};
     if (route === '/window/size') value = { width: 414, height: 896 };
-    else if (route === '/appium/settings') value = {};
+    else if (route === '/appium/settings') value = {
+      defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '',
+    };
     else if (route === '/source') value = source();
     else if (route === '/wda/apps/launch') page = 'root';
     else if (route === '/wda/dragfromtoforduration') page = 'volume';
@@ -230,7 +232,14 @@ else if (tool === 'iproxy') {
   out('Signer #1 certificate SHA-256 digest: ' + signer.repeat(32));
 }
 else if (tool === 'xcrun') {
-  if (args[0] === 'xctrace') {
+  if (args[0] === 'swift') {
+    const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (!request.image || typeof request.text !== 'string') error('invalid OCR request');
+    s.ocrReads = (s.ocrReads ?? 0) + 1; save();
+    if (s.ocrUnavailable) error('fixture OCR unavailable');
+    json({ matches: s.ocrMoved && s.ocrReads % 2 === 0
+      ? [{ x: 0.5, y: 0.5, width: 0.1, height: 0.05 }] : s.ocrMatches ?? [] });
+  } else if (args[0] === 'xctrace') {
     if (args[1] === 'export') out('<trace><state fmt="' + (s.thermal || 'Nominal') + '"/></trace>');
   } else {
     const legacy = after('--device') === 'FAKEIOS8';
@@ -266,12 +275,18 @@ else if (tool === 'xcrun') {
           executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
       ] } });
     } else if (args[3] === 'terminate') {
-      s.iosPID = 0;
+      if (after('--pid') === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0;
+      else s.iosPID = 0;
       save();
     } else if (args[2] === 'uninstall') {
       if (args.at(-1) !== bundle) error('unexpected removal');
       if (!s.keepAfterUninstall) s.coreMissing = true; s.iosPID = 0; save();
     } else if (args[2] === 'install') {
+      if (s.coreInstallError) error(s.coreInstallError);
+      const item = args.at(-1);
+      if (path.basename(path.dirname(path.dirname(item))).startsWith('res-device-ipa-')) {
+        s.ipaScratchMode = fs.statSync(path.dirname(path.dirname(item))).mode & 0o777;
+      }
       if (s.enforceTeam && !s.coreMissing && s.iosTeam !== s.candidateTeam) error('application-identifier differs from installed build');
       if (s.enforceTeam) s.iosTeam = s.iosPrefix = s.candidateTeam;
       s.coreMissing = false;
@@ -302,7 +317,7 @@ else if (tool === 'xcrun') {
     if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
     if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
     if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
-    s.wdaRunnerPid = 201; save();
+    s.wdaRunnerPid = 201; s.wdaUnhealthy = s.wdaRecoveryFails ?? false; s.wdaStaleSession = false; s.wdaCreated = false; save();
     const stop = () => {
       if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 }));
       process.exit(0);
@@ -330,11 +345,6 @@ else if (tool === 'xcrun') {
     if (after('--udid') !== 'FAKEIOS8' || args.at(-1) !== bundle) error('unexpected legacy removal');
     s.legacyMissing = true; s.legacyPID = 0; save();
   } else if (args[1] === 'install') {
-    if (after('--udid') === 'FAKEIOS11') {
-      if (!args.at(-1).endsWith('.ipa')) error('unexpected CoreDevice IPA path');
-      s.coreMissing = false; s.coreName = label; s.coreVersion = '2.0/2'; save(); console.error('Installation succeed');
-      process.exit(0);
-    }
     if (after('--udid') !== 'FAKEIOS8') error('unexpected legacy install target');
     if (s.enforceTeam && !s.legacyMissing && s.iosTeam !== s.candidateTeam) error('application-identifier differs from installed build');
     const finish = () => { if (s.enforceTeam) s.iosTeam = s.iosPrefix = s.candidateTeam; s.legacyMissing = false; s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed'); };
@@ -360,11 +370,13 @@ else if (tool === 'xcrun') {
   } else if (args[2] === 'launch') {
     s.legacyPID = 120; save(); console.error('legacy stderr receipt');
   } else if (args[2] === 'process-id-for-bundle-id') out(s.wdaLegacy && args[3] === s.wdaBundle ? (s.wdaRunnerPid ?? 0) : s.legacyPID);
-  else if (args[2] === 'kill') { s.legacyPID = 0; save(); }
+  else if (args[2] === 'kill') { if (args[3] === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0; else s.legacyPID = 0; save(); }
   else if (args[2] === 'screenshot') {
     s.captureBlack = after('--udid') === 'FAKEIOS8' && s.legacyBlack;
     save();
-    fs.writeFileSync(args.at(-1), png);
+    const shot = () => fs.writeFileSync(args.at(-1), png);
+    if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
+    else shot();
   } else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {

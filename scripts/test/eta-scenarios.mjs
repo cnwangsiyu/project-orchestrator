@@ -67,8 +67,8 @@ try {
     lanes:{[SOL]:lane(null,null,{state:'ready',lastProgressAt:now,itemsPerMin:2}),[ASTRA]:lane(537,0.7)}});
   assert.equal(r.eta.find((x)=>x.model===SOL&&x.account==='trae').basis,'observed-start',
     'Astra family queue cannot hide fresh Sol progress');
-  r = route({ttAvailable:true,lanes:{[SOL]:lane(16,1),[ASTRA]:lane(16,1)}});
-  assert.equal(r.pick.account,'ttadk','ready TTADK Sol wins when both TRAE queues exceed fifteen minutes');
+  r = route({ttAvailable:true,lanes:{[SOL]:lane(21,1),[ASTRA]:lane(21,1)}});
+  assert.equal(r.pick.account,'ttadk','ready TTADK Sol wins when both TRAE queues exceed 20 minutes');
   r = route({ttAvailable:true,lanes:{[SOL]:lane(500,0.5),[ASTRA]:lane(500,0.5)}});
   assert.equal(r.pick.account,'ttadk','available TTADK beats measured queued lanes');
   r = route({lanes:{[SOL]:lane(10,1),[ASTRA]:lane(20,20)},resetMin:100});
@@ -119,7 +119,7 @@ try {
   assert.equal(solEta(r).startDelayMin,0);
   assert.equal(solEta(r).unknown,false);
   assert.equal(solEta(r).basis,'observed-start');
-  assert.equal(r.queuePatienceMin,15,'the admitted low-priority lane uses the confirmed no-work deadline');
+  assert.equal(r.queuePatienceMin,20,'the admitted low-priority lane uses the confirmed no-work deadline');
   const measured = {lanes:{[SOL]:lane(4,1)}};
   for (const percent of [100,101]) {
     r=route({...normal,...measured,load:{[SOL]:{t:now,percent}}});
@@ -166,7 +166,7 @@ try {
   assert.equal(r.pick.model,'gpt-5.6-terra'); assert.equal(r.deferred,null,'the qualified light ladder remains unchanged');
   r = route({lanes:slow,resetMin:600}); assert.equal(r.pick.account,'trae');assert.equal(r.deferUntil,null);
   r = route({args:['implement'], ttAvailable:true, daily:{[SOL]:bucket(),[ASTRA]:bucket(),'gpt-5.6-sol':bucket(false)},
-    lanes:{[SOL]:lane(16,1),'gpt-5.6-sol':lane(500,0.5)}});
+    lanes:{[SOL]:lane(21,1),'gpt-5.6-sol':lane(500,0.5)}});
   assert.deepEqual([r.pick.account,r.pick.model],['ttadk',SOL],'free same-model TTADK keeps quality before queued TRAE alternatives');
   r = route({args:['implement','--failures','1','--actual',`codex:${SOL}:high@trae`]});
   assert.equal(r.deferred,null,'retry dispatches are not held for reset');

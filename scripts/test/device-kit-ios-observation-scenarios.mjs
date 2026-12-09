@@ -1,0 +1,168 @@
+import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, lease, register, registryPath, update, pass, blocked, calls, read, setupAndroid }) => {
+  if (process.platform === 'linux') {
+    // Exercise the production WDA helper; only its Darwin listener probe is supplied by the fixture.
+    env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
+    env.PYTHONDONTWRITEBYTECODE = '1';
+  }
+  const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
+  fs.mkdirSync(taskDir, { recursive: true });
+  const runner = 'org.example.shared.wda';
+  const wda = ['--wda-session', 'FWDA', '--wda-bundle', runner];
+  const home = { wdaForeground: 'com.apple.springboard', wdaDefault: 'auto', wdaForegroundPid: 150 };
+  const tree = '<AppiumAUT><XCUIElementTypeApplication><XCUIElementTypeWindow width="414" height="896">' +
+    '<XCUIElementTypeButton label="Record" width="50" height="40"/>' +
+    '<XCUIElementTypeSecureTextField name="excluded-name" value="excluded-value"/>' +
+    '</XCUIElementTypeWindow></XCUIElementTypeApplication></AppiumAUT>';
+  const live = new Map();
+  const start = (verb, id, ...args) => {
+    const child = spawn(res, ['device', verb, id, ...context, ...args], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const done = new Promise((resolve, reject) => {
+      let stdout = '', stderr = '';
+      child.stdout.on('data', bytes => { stdout += bytes; });
+      child.stderr.on('data', bytes => { stderr += bytes; });
+      child.on('error', reject);
+      child.on('close', status => { live.delete(child); resolve({ status, stdout, stderr }); });
+    });
+    live.set(child, done);
+    return { child, done };
+  };
+  const waitStarted = async (marker, done) => {
+    let early;
+    done.then(result => { early = result; });
+    const until = Date.now() + 20_000;
+    while (!fs.existsSync(marker)) {
+      assert.ok(!early && Date.now() < until, early?.stderr || 'syslog did not start');
+      await delay(20);
+    }
+  };
+  const configure = name => {
+    const marker = path.join(dir, name + '.start'), release = path.join(dir, name + '.release');
+    update({ logStartFile: marker, logReleaseFile: release });
+    return { marker, release };
+  };
+  const timed = callback => {
+    const start = performance.now(), result = callback();
+    return { ...result, ms: Math.round(performance.now() - start) };
+  };
+  try {
+    for (const id of ['iphone8', 'iphone11']) {
+      lease(id); register(id);
+      const registry = JSON.parse(fs.readFileSync(registryPath));
+      registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+      fs.writeFileSync(registryPath, JSON.stringify(registry));
+      update({ wdaLegacy: id === 'iphone8', wdaTap: true, wdaObservation: true, wdaBundle: runner, wdaRunnerPid: 201,
+        wdaCreated: true, iosPID: 200, legacyPID: 200, dvtScreenshotDelayMs: 1200, interactionXml: tree, ...home });
+      const coldStart = calls().length;
+      const cold = timed(() => pass('screenshot', id, '--out', path.join(dir, id + '-dvt.png')));
+      assert.equal(cold.source, 'dvt');
+      assert.equal(calls().slice(coldStart).filter(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot')).length, 1);
+      const warmStart = calls().length;
+      const warm = timed(() => pass('screenshot', id, ...wda, '--out', path.join(dir, id + '-wda.png')));
+      assert.equal(warm.source, 'bound-wda');
+      assert.equal(warm.width, 1);
+      assert.equal(fs.statSync(warm.out).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(warm.out).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+
+      update({ wdaForeground: bundle, wdaForegroundPid: 200 });
+      const opts = [...app, ...wda, '--task-dir', taskDir];
+      const { marker, release } = configure(id);
+      const log = path.join(dir, id + '.log');
+      const stream = start('logs', id, ...app, '--seconds', '90', '--out', log);
+      await waitStarted(marker, stream.done);
+      const status = pass('wda-status', id, '--reuse-only');
+      assert.deepEqual(status.reusableSession, { session: 'FWDA', bundle: runner });
+      const shot = pass('screenshot', id, ...app, ...wda, '--out', path.join(dir, id + '-overlap.png'));
+      const dump = timed(() => pass('ui-dump', id, ...opts, '--out', path.join(taskDir, id + '-ui.json')));
+      assert.equal(shot.source, 'bound-wda');
+      assert.equal(dump.source, 'bound-wda');
+      const snapshot = pass('snapshot', id, ...app, ...wda, '--out', path.join(dir, id + '-snapshot.png'));
+      assert.ok(fs.existsSync(snapshot.screenshot));
+      pass('screenshot', id, ...app, ...wda, '--out', path.join(dir, id + '-overlap-later.png'));
+      assert.ok(live.has(stream.child), 'all WDA observations must finish during the live syslog stream');
+      const hierarchy = fs.readFileSync(dump.out, 'utf8');
+      assert.equal(fs.statSync(dump.out).mode & 0o777, 0o600);
+      assert.match(hierarchy, /Record/);
+      assert.doesNotMatch(hierarchy, /excluded-(?:name|value)/);
+      const routes = calls().slice(warmStart).filter(row => row.tool === 'wda');
+      assert.ok(routes.some(({ args }) => args[1] === '/screenshot'));
+      assert.ok(routes.some(({ args }) => args[1] === '/source'));
+      assert.ok(routes.every(({ args }) => args[0] === 'GET'), 'warm mode must not configure or create WDA state');
+      assert.ok(!calls().slice(warmStart).some(({ tool, args }) => tool === 'pymobiledevice3' &&
+        args[1] === 'dvt' && args[2] !== 'process-id-for-bundle-id'), 'only the legacy log startup can need a DVT PID probe');
+      assert.equal(routes.filter(({ args }) => args[1] === '/screenshot').length, 4);
+      fs.writeFileSync(release, '');
+      const result = await stream.done;
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(fs.readFileSync(log, 'utf8'), /fixture app syslog/);
+      console.log(`observation ${id} fixture milliseconds: DVT=${cold.ms} (1200ms injected native delay) bound-screenshot=${warm.ms} bound-ui-dump=${dump.ms}`);
+    }
+
+    const id = 'iphone11', bad = path.join(dir, 'must-not-exist.png');
+    const receipt = pass('wda-status', id);
+    assert.deepEqual(receipt.reusableSession, { session: 'FWDA', bundle: runner });
+    update({ wdaCreated: false, wdaRunnerPid: 0, wdaRequireUserspace: true });
+    const beforeCold = calls().length;
+    blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only');
+    assert.ok(!calls().slice(beforeCold).some(({ args }) => args.includes('xcuitest')));
+    const coldDump = timed(() => pass('ui-dump', id, ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'cold-ui.json')));
+    assert.equal(coldDump.source, 'wda');
+    assert.equal(read().wdaRunnerPid, 0);
+    console.log(`observation iphone11 fixture cold-ui-dump=${coldDump.ms}ms (managed XCTest startup)`);
+    update({ wdaRunnerPid: 201 });
+    const refuse = (kind, state) => {
+      update({ ...home, wdaStatusBuild: undefined, wdaMissing: false, wdaLocked: false, wdaWrongSession: false,
+        wdaStaleSession: false, wdaBadImage: false, ...state });
+      const offset = calls().length;
+      blocked(kind, 'screenshot', id, ...wda, '--out', bad);
+      assert.ok(!fs.existsSync(bad));
+      assert.ok(!calls().slice(offset).some(({ tool, args }) => tool === 'pymobiledevice3' && args[1] === 'dvt'), 'no unscoped DVT fallback after an explicit binding fails');
+    };
+    refuse('WDA_SESSION_UNAVAILABLE', { wdaStaleSession: true });
+    refuse('WDA_SESSION_UNAVAILABLE', { wdaWrongSession: true });
+    refuse('RUNNER_IDENTITY_MISMATCH', { wdaStatusBuild: { bundleId: 'org.example.other' } });
+    refuse('RUNNER_MISSING', { wdaMissing: true });
+    refuse('FOREGROUND_MISMATCH', { wdaForeground: bundle });
+    refuse('FOREGROUND_MISMATCH', { wdaLocked: true });
+    refuse('UNVERIFIED_CAPTURE', { wdaBadImage: true });
+    update({ ...home, wdaForeground: undefined, wdaSwitchAt: 2, wdaBadImage: false });
+    const switchStart = calls().length;
+    blocked('FOREGROUND_MISMATCH', 'screenshot', id, ...app, ...wda, '--out', bad);
+    assert.ok(calls().slice(switchStart).some(({ tool, args }) => tool === 'wda' && args[1] === '/screenshot'));
+    assert.ok(!fs.existsSync(bad), 'post-shot foreground loss must not publish the PNG');
+
+    const log = path.join(dir, 'cancelled.log');
+    const { marker } = configure('cancelled');
+    const cancelled = start('logs', id, ...app, '--seconds', '150', '--out', log);
+    await waitStarted(marker, cancelled.done);
+    cancelled.child.kill('SIGINT');
+    assert.equal(JSON.parse((await cancelled.done).stdout).status, 'CANCELLED');
+    assert.ok(!fs.existsSync(log));
+    assert.equal(pass('screenshot', id, '--out', path.join(dir, 'after-cancel.png')).source, 'dvt');
+    blocked('USAGE', 'logs', id, ...app, '--seconds', '7201', '--out', log);
+    lease(id, { until: '+1m' });
+    blocked('USAGE', 'logs', id, ...app, '--seconds', '90', '--out', log);
+    setupAndroid();
+    blocked('USAGE', 'screenshot', 's21', ...wda, '--out', bad);
+    update({ awake: false, uiXml: `<hierarchy><node package="${bundle}" bounds="[0,0][400,700]"/></hierarchy>` });
+    const dark = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-dark.png')));
+    const awake = timed(() => pass('screenshot', 's21', '--out', path.join(dir, 's21-awake.png')));
+    const dump = timed(() => pass('ui-dump', 's21', ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 's21-ui.xml')));
+    assert.ok(dark.screenReadiness.actions.includes('KEYCODE_WAKEUP'));
+    assert.deepEqual(awake.screenReadiness.actions, []);
+    console.log(`observation s21 fixture milliseconds: dark-screenshot=${dark.ms} awake-screenshot=${awake.ms} ui-dump=${dump.ms}`);
+  } finally {
+    for (const child of live.keys()) child.kill('SIGTERM');
+    await Promise.allSettled([...live.values()]);
+  }
+});
+console.log('device-kit iOS observation scenarios passed');

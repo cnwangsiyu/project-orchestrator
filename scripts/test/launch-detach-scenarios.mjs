@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ackFile, readEvents } from '../lib/worker-events.mjs';
 import { refreshBoard } from '../lib/task-board.mjs';
 import { shellQuote } from '../lib/pipeline/presentation.mjs';
+import { launchContract } from '../lib/launch-contract.mjs';
 
 const scripts = fileURLToPath(new URL('../', import.meta.url));
 const launch = path.join(scripts, 'launch');
@@ -60,8 +61,14 @@ function fixture(name, command, providerMode) {
   const dir = path.join(root, name);
   fs.mkdirSync(dir);
   tasks.push(dir);
-  const pick = { command: command ?? quote(['node', fakeWorker, dir, ...(providerMode ? [providerMode] : [])]) };
-  fs.writeFileSync(path.join(dir, 'route.out'), JSON.stringify({ executable: true, pick, detachedLaunch: { taskDir: dir, owner } }));
+  const pick = { vendor: 'codex', account: 'fixture', model: 'gpt-6.1-sol', effort: 'high', sandbox: 'danger-full-access',
+    command: command ?? quote(['node', fakeWorker, dir, ...(providerMode ? [providerMode] : [])]) };
+  const contract = launchContract(pick, { cwd: dir, taskDir: dir, category: 'lookup', project: 'fixture', flags: { name } }, owner,
+    { out: path.join(dir, 'codex-last.md'), log: path.join(dir, 'codex.jsonl') });
+  const routeId = `route:${Buffer.from(name).toString('hex')}`;
+  fs.mkdirSync(env.RULES_SHARED, { recursive: true });
+  fs.appendFileSync(path.join(env.RULES_SHARED, 'route-log.jsonl'), JSON.stringify({ kind: 'route', routeId, launchContract: contract }) + '\n');
+  fs.writeFileSync(path.join(dir, 'route.out'), JSON.stringify({ routeId, executable: true, pick, launchContract: contract, detachedLaunch: { taskDir: dir, owner } }));
   return dir;
 }
 const eventsFor = dir => readEvents().filter(row => row.name === path.basename(dir));
@@ -82,6 +89,25 @@ try {
   heartbeat();
   const refreshWatcher = setInterval(heartbeat, 5000);
   refreshWatcher.unref();
+
+  for (const [field, value] of [['model', 'gpt-6.2-sol'], ['effort', 'xhigh'], ['sandbox', 'workspace-write'], ['account', 'trae']]) {
+    const dir = fixture(`brief-mismatch-${field}`);
+    fs.writeFileSync(path.join(dir, 'brief.md'), `${field}: ${value}\n`);
+    await assert.rejects(cli(dir), error => /BRIEF_ROUTE_MISMATCH/.test(error.stderr) && /Fix:/.test(error.stderr));
+    assert.equal(fs.existsSync(path.join(dir, '.launches')), false);
+    assert.equal(eventsFor(dir).length, 0);
+  }
+  const edited = fixture('edited-command');
+  const editedRoute = JSON.parse(fs.readFileSync(path.join(edited, 'route.out')));
+  editedRoute.pick.command = 'exit 0';
+  fs.writeFileSync(path.join(edited, 'route.out'), JSON.stringify(editedRoute));
+  await assert.rejects(cli(edited), /ROUTE_LAUNCH_MISMATCH/);
+  assert.equal(fs.existsSync(path.join(edited, '.launches')), false);
+  const unrouted = fixture('unrouted');
+  fs.unlinkSync(path.join(unrouted, 'route.out'));
+  await assert.rejects(cli(unrouted), /UNROUTED_LAUNCH/);
+  assert.equal(fs.existsSync(path.join(unrouted, '.launches')), false);
+  console.log('PASS brief tuple mismatches, edited commands and unrouted tasks stop before reservation or provider work');
 
   const badBrief = fixture('bad-brief');
   fs.writeFileSync(path.join(badBrief, 'brief.md'), 'Run node scripts/test/route-scenarios.mjs. No push.');

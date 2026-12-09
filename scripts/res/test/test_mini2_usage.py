@@ -57,6 +57,29 @@ class TreeUsageTests(unittest.TestCase):
             self.assertEqual(remote.simulator_families(rows, {a}, known), ({4, 6, 8}, {a}))
         self.assertEqual(known, {a: 4})
 
+    def test_boot_window_does_not_seed_a_later_owner_warning(self):
+        frames=[]
+        priced={'simBoot':control.sim_boot('warm',10)}
+        priced=control.sim_begin(priced,100)
+        usage=remote.TreeUsage('run',2,emit=frames.append,
+                              alert_suppressed=lambda at:remote.sim_alert_suppressed(priced,at))
+        rows=[dict(pid=1,cpu=800,command='fixture',rss=0)]
+        for t in range(100,460,5):
+            usage.sample(rows,20,lambda row:[],now=t,at=t)
+        self.assertIsNone(usage.warning)
+        usage.sample(rows,20,lambda row:[],now=460,at=460)
+        self.assertEqual(usage.warning,dict(at=460,cpuPercent=800,seconds=30))
+        self.assertEqual(usage.peak['cpuPercent'],800)
+
+    def test_pending_cold_price_keeps_usage_but_does_not_warn(self):
+        priced={'simBoot':control.sim_boot('cold',10)}
+        usage=remote.TreeUsage('run',2,emit=lambda row:None,
+                              alert_suppressed=lambda at:remote.sim_alert_suppressed(priced,at))
+        for t in (100,1000,10000):
+            usage.sample([dict(pid=1,cpu=900,command='fixture',rss=0)],20,lambda row:[],now=t,at=t)
+        self.assertEqual(usage.summary()['peak']['cpuPercent'],900)
+        self.assertIsNone(usage.warning)
+
     def test_inventory_excludes_baseline_and_keeps_observed_boots_for_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(remote, 'active_simulators', side_effect=[
                 {'already-up'}, {'already-up', 'boot-a'}, {'already-up', 'boot-a', 'boot-b'}, {'already-up'}]):
@@ -74,6 +97,28 @@ class TreeUsageTests(unittest.TestCase):
             with self.assertRaises(remote.CleanupUnproved):
                 remote.clean_simulators(Path('/fixture'))
             command.assert_called_once_with(['/usr/bin/xcrun', 'simctl', 'shutdown', 'b'], timeout=8)
+
+    def test_managed_custom_set_is_counted_and_shutdown_in_its_own_set(self):
+        udid='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'
+        row=dict(udid=udid,state='Booted',set='/fixture/KitSimulators.noindex/project/devices')
+        with patch.object(remote,'command',return_value='{"devices":{}}'), \
+             patch.object(remote,'managed_simulators',return_value=[row]):
+            self.assertEqual(remote.active_simulators('fixture'),{udid})
+        with patch.object(remote,'run_file',return_value=dict(limit=1,baseline=[],owned=[udid],managedProject='fixture')), \
+             patch.object(remote,'managed_simulators',return_value=[row]), \
+             patch.object(remote,'active_simulators',side_effect=[{udid},set()]), \
+             patch.object(remote,'command') as command:
+            self.assertEqual(remote.clean_simulators(Path('/fixture'))['remaining'],[])
+            command.assert_called_once_with(['/usr/bin/xcrun','simctl','--set',row['set'],'shutdown',udid],timeout=8)
+
+    def test_warm_price_releases_exclusion_but_new_boot_requires_empty_host(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(control.time,'time',return_value=400):
+            root=Path(tmp)
+            lease=dict(simBoot=control.sim_boot('warm',10),maxBootedSimulators=1,weights=[2,8,16])
+            lease=control.sim_begin(lease,100)
+            control.atomic(root/'locks/mini2-exec-1.d/lease.json',lease)
+            self.assertIsNone(control.exclusive_gate(root))
+            self.assertEqual(control.exclusive_gate(root,require_empty=True),'mini2-not-idle')
 
     def test_parallel_env_and_real_ninja_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

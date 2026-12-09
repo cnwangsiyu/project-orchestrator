@@ -1,0 +1,101 @@
+import '../lib/suite-direct-hint.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { TikTokPipeline } from '../tiktok-unattended.mjs';
+import { fileDigest } from '../lib/tiktok-unattended-proof.mjs';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unattended-verification-'));
+const script = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url));
+const descriptor = 'Lcom/ss/android/ugc/aweme/offline/feedbacker/BuildConfig;';
+const python = (args, input) => {
+  const result = spawnSync('python3', args, { input, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr); return result.stdout;
+};
+// A minimal DEX fixture with a class-data field and encoded static initializer.
+// The decoy variant keeps the flag text without defining that field.
+function dex({ enabled = true, field = true, coverage = false, type = 'Z' } = {}) {
+  const strings = [descriptor, type, field ? 'TTK_UNATTENDED_TEST' : 'UNRELATED', 'TTK_UNATTENDED_TEST'];
+  const stringsOff = 112, typesOff = stringsOff + strings.length * 4, fieldsOff = typesOff + 8, classesOff = fieldsOff + 8, dataOff = classesOff + 32;
+  const chunks = [], offsets = []; let length = dataOff;
+  const uleb = value => { const bytes = []; do { let b = value & 127; value >>>= 7; if (value) b |= 128; bytes.push(b); } while (value); return Buffer.from(bytes); };
+  for (const value of strings) { offsets.push(length); const data = Buffer.concat([uleb(value.length), Buffer.from(value), Buffer.from([0])]); chunks.push(data); length += data.length; }
+  const classData = length; chunks.push(Buffer.from([1, 0, 0, 0, 0, 0x19])); length += 6;
+  const staticValues = length; const value = type === 'Z' ? Buffer.from([1, enabled ? 0x3f : 0x1f]) : Buffer.from([1, 4, 1]);
+  chunks.push(value); length += value.length;
+  if (coverage) { chunks.push(Buffer.from('$jacocoInit\0')); length += chunks.at(-1).length; }
+  const buf = Buffer.alloc(dataOff); buf.write('dex\n035\0');
+  for (const [at, value] of [[32, length], [36, 112], [40, 0x12345678], [56, strings.length], [60, stringsOff], [64, 2], [68, typesOff],
+    [80, 1], [84, fieldsOff], [96, 1], [100, classesOff], [104, length - dataOff], [108, dataOff]]) buf.writeUInt32LE(value, at);
+  offsets.forEach((value, i) => buf.writeUInt32LE(value, stringsOff + i * 4));
+  buf.writeUInt32LE(0, typesOff); buf.writeUInt32LE(1, typesOff + 4);
+  buf.writeUInt16LE(0, fieldsOff); buf.writeUInt16LE(1, fieldsOff + 2); buf.writeUInt32LE(2, fieldsOff + 4);
+  buf.writeUInt32LE(0, classesOff); buf.writeUInt32LE(1, classesOff + 4); buf.writeUInt32LE(0xffffffff, classesOff + 8);
+  buf.writeUInt32LE(classData, classesOff + 24); buf.writeUInt32LE(staticValues, classesOff + 28);
+  const result = Buffer.concat([buf, ...chunks]); createHash('sha1').update(result.subarray(32)).digest().copy(result, 12);
+  let a = 1, b = 0; for (const byte of result.subarray(12)) { a = (a + byte) % 65521; b = (b + a) % 65521; }
+  result.writeUInt32LE(((b << 16) | a) >>> 0, 8); return result;
+}
+function artifact(name, platform, code, { frameworkCoverage = false, resourceMarker = false } = {}) {
+  const file = path.join(root, name + (platform === 'ios' ? '.ipa' : '.apk'));
+  const input = JSON.stringify({ code: code.toString('base64'), frameworkCoverage, resourceMarker });
+  python(['-c', `import sys,json,zipfile,base64,plistlib
+d=json.load(sys.stdin)
+with zipfile.ZipFile(sys.argv[1],'w') as z:
+ if sys.argv[2]=='ios':
+  z.writestr('Payload/Test.app/Info.plist',plistlib.dumps({'CFBundleIdentifier':'org.example.fixture','CFBundleShortVersionString':'1.2.3'}))
+  z.writestr('Payload/Test.app/Test',base64.b64decode(d['code']))
+  z.writestr('Payload/Test.app/embedded.mobileprovision',b'not read by verifier')
+  if d['frameworkCoverage']: z.writestr('Payload/Test.app/Frameworks/Other.framework/Other.debug',bytes.fromhex('cffaedfe')+bytes(28)+b'__llvm_prf_cnts')
+  if d['resourceMarker']: z.writestr('Payload/Test.app/marker.txt',b'TTK_UNATTENDED_TEST')
+ else:
+  z.writestr('AndroidManifest.xml','<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.fixture" android:versionName="1.2.3"/>')
+  z.writestr('classes.dex',base64.b64decode(d['code']))`, file, platform], input);
+  return file;
+}
+function verify(file, platform) {
+  const report = path.join(root, path.basename(file) + '.verification.json');
+  return JSON.parse(python([script, '--artifact', file, '--platform', platform, '--report', report,
+    ...(platform === 'ios' ? ['--marker', 'TTK_UNATTENDED_TEST'] : []), '--expected-bundle', 'org.example.fixture']));
+}
+try {
+  const macho = suffix => Buffer.concat([Buffer.from('cffaedfe', 'hex'), Buffer.alloc(28), Buffer.from(suffix)]);
+  const pass = verify(artifact('ios-good', 'ios', macho('TTK_UNATTENDED_TEST')), 'ios');
+  assert.equal(pass.passed, true); assert.equal(pass.version, '1.2.3'); assert.equal(pass.coverage.checked, true);
+  const missing = verify(artifact('ios-marker-missing', 'ios', macho('ordinary code'), { resourceMarker: true }), 'ios');
+  assert.equal(missing.marker.passed, false, 'a resource string cannot satisfy a compiled-code marker');
+  assert.equal(missing.coverage.passed, true);
+  const instrumented = verify(artifact('ios-coverage', 'ios', macho('TTK_UNATTENDED_TEST'), { frameworkCoverage: true }), 'ios');
+  assert.equal(instrumented.marker.passed, true); assert.equal(instrumented.coverage.passed, false);
+  assert.equal(instrumented.coverage.instrumented.length, 1);
+  const both = verify(artifact('ios-t498', 'ios', macho('__llvm_prf_data')), 'ios');
+  assert.equal(both.marker.passed, false); assert.equal(both.coverage.passed, false);
+  const androidGood = verify(artifact('android-good', 'android', dex()), 'android');
+  assert.equal(androidGood.passed, true); assert.equal(androidGood.androidBuildConfig.fields[0].class, descriptor);
+  for (const [name, options] of [['false', { enabled: false }], ['decoy', { field: false }], ['wrong-type', { type: 'I' }]]) {
+    const report = verify(artifact('android-' + name, 'android', dex(options)), 'android');
+    assert.equal(report.androidBuildConfig.passed, false); assert.equal(report.coverage.passed, true); assert.equal(report.passed, false);
+  }
+  const androidCoverage = verify(artifact('android-coverage', 'android', dex({ coverage: true })), 'android');
+  assert.equal(androidCoverage.androidBuildConfig.passed, true); assert.equal(androidCoverage.coverage.passed, false);
+
+  // The actual verify subcommand persists both failed checks and never takes a device lease.
+  const out = path.join(root, 'pipeline'); fs.mkdirSync(out);
+  const patches = path.join(root, 'patches'); fs.mkdirSync(patches); fs.writeFileSync(path.join(patches, 'README.md'), 'Required binary marker: TTK_UNATTENDED_TEST\n');
+  const file = artifact('pipeline-bad', 'ios', macho('__llvm_prf_data'));
+  const localArtifact = path.join(out, 'bad.ipa'); fs.copyFileSync(file, localArtifact);
+  const state = path.join(out, 'unattended-state.json');
+  fs.writeFileSync(state, JSON.stringify({ schema: 2, config: { platform: 'ios', task: 'T498-Fixture', patches, bundle: 'org.example.fixture', device: 'iphone11', project: 'fixture' },
+    steps: { fetch: { artifact: localArtifact, sha256: fileDigest(localArtifact), jobId: '700' } } }));
+  const commands = [], pipeline = new TikTokPipeline({ state }, { print: c => commands.push(c) });
+  await assert.rejects(pipeline.run('verify'), /package verification failed/);
+  assert.equal(pipeline.state.steps.verify, undefined); assert.equal(pipeline.state.verificationFailure.coverage.passed, false);
+  await assert.rejects(pipeline.run('install'), /run verify first/);
+  assert.ok(!commands.some(c => c.includes("'take'")));
+  assert.ok(commands.some(c => c.includes('marker=FAIL') && c.includes('coverage=FAIL')));
+} finally { fs.rmSync(root, { recursive: true, force: true }); }
+console.log('TikTok package verification scenarios passed');

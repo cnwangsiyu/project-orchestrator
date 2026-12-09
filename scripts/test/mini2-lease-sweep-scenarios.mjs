@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { sweepMini2Leases } from '../lib/mini2-lease-sweep.mjs';
 import { suiteParallelism } from '../lib/suite-placement.mjs';
 import { reconcileRun, cancelAndCollect } from '../mini2-run.mjs';
@@ -38,12 +39,19 @@ try {
   const {directory:out,runId}=claimOutputDirectory(path.join(root,'recovery'));
   const candidate={out,runId,slot:'mini2-exec-1',generation:randomUUID(),by:'fixture'};
   const lease={...candidate};
+  for (const selector of [runId,JSON.stringify(candidate)]) {
+    const result=spawnSync(process.execPath,[path.resolve('scripts/mini2-run.mjs'),'auto-reconcile',selector],
+      {env:{...process.env,RES_DIR:root},encoding:'utf8'});
+    assert.equal(result.status,1);
+    assert.equal(JSON.parse(result.stdout).reason,'holder-unverified',
+      'both UUID and legacy candidate inputs reach the exact pending-holder lookup');
+  }
   fs.writeFileSync(path.join(out,'intent.json'),JSON.stringify({runId,lease,requestedArtifacts:[]}));
   const calls=[],control=[];
-  let collectFails=true;
+  let collectFails=true, failure='process-identity-changed';
   const runRemote=async(op,data,options)=>{
     calls.push(op);
-    if(op==='inspect') return JSON.stringify([{runId,state:'terminal',terminal:{exit:1,cleanupReady:false,failure:'process-identity-changed'}}]);
+    if(op==='inspect') return JSON.stringify([{runId,state:'terminal',terminal:{exit:1,cleanupReady:false,failure}}]);
     if(op==='collect') {
       assert.deepEqual(data.artifacts,[]);
       if(collectFails) throw Error('fixture collect failed');
@@ -64,12 +72,15 @@ try {
   assert.ok(control[0].includes('return-pending'));
   assert.deepEqual(calls,['inspect','collect','inspect','collect','fetch','reconcile']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(out,'summary.json'),'utf8')).clean,true);
+  failure='process-or-metric-evidence-unavailable';
+  assert.equal(await reconcileRun(out,'fixture',{candidate,runRemote,runControl}),0);
+  assert.equal(control.length,2,'dead terminal evidence failure uses the guarded automatic retry');
   const missing=async(op)=>{assert.equal(op,'inspect');return JSON.stringify([{runId,state:'missing'}]);};
   assert.equal(await reconcileRun(out,'fixture',{candidate,runRemote:missing,runControl}),0);
-  assert.equal(control.length,2,'matching prior clean receipt permits return after remote directory retirement');
+  assert.equal(control.length,3,'matching prior clean receipt permits return after remote directory retirement');
   fs.writeFileSync(path.join(out,'reconciled.json'),JSON.stringify({runId:randomUUID(),clean:true}));
   await assert.rejects(reconcileRun(out,'fixture',{candidate,runRemote:missing,runControl}),/cleanup evidence missing/);
-  assert.equal(control.length,2,'foreign receipt cannot release a missing run');
+  assert.equal(control.length,3,'foreign receipt cannot release a missing run');
   const cancellation=[]; let reads=0;
   const cancelled=await cancelAndCollect(async(op,data)=>{
     cancellation.push(op); assert.equal(data.runId,runId);
@@ -82,6 +93,37 @@ try {
   await assert.rejects(cancelAndCollect(async()=>JSON.stringify({runId:randomUUID(),requested:true}),runId,candidate.slot),/cancel identity mismatch/);
   await assert.rejects(cancelAndCollect(async op=>op==='request_cancel'?JSON.stringify({runId,requested:true}):Promise.reject(Error('no terminal')),
     runId,candidate.slot,{timeoutMs:0,pollMs:1}),/cancel terminal evidence unavailable/);
+  for (const requestedArtifacts of [[],['result.zip']]) {
+    const claimed=claimOutputDirectory(path.join(root,'abort-'+requestedArtifacts.length));
+    const aborted={out:claimed.directory,runId:claimed.runId,slot:'mini2-exec-1',generation:randomUUID(),by:'fixture'};
+    fs.writeFileSync(path.join(aborted.out,'intent.json'),JSON.stringify({runId:aborted.runId,lease:aborted,requestedArtifacts}));
+    const abortedReceipt={runId:aborted.runId,clean:true,abortedWithoutTerminal:true,terminalExit:null};
+    const abortCalls=[],abortReturns=[];
+    let recovered=false;
+    const abortRemote=async(op,data,options)=>{
+      abortCalls.push(op);
+      if(op==='inspect') return JSON.stringify([{runId:aborted.runId,state:recovered?'clean':'launched',
+        receipt:recovered?abortedReceipt:null,sameBoot:true,scratch:recovered?[]:['work'],
+        recorded:{leader:{alive:false},supervisor:{alive:false}},openFiles:{status:'clear'}}]);
+      if(op==='fetch') {fs.writeFileSync(options.outputFile,'retained fixture diagnostic\n');return {};}
+      assert.equal(op,'recover_aborted');
+      assert.deepEqual(data,{runId:aborted.runId,slot:aborted.slot,artifactRequestEmpty:true});
+      recovered=true;return JSON.stringify(abortedReceipt);
+    };
+    const abortControl=async(exe,args)=>{abortReturns.push(args);return {code:0,stdout:'',stderr:''};};
+    const recover=()=>reconcileRun(aborted.out,'fixture',{candidate:aborted,runRemote:abortRemote,runControl:abortControl});
+    if(requestedArtifacts.length) {
+      await assert.rejects(recover(),{recoveryReason:'artifact-request-unknown'});
+      assert.deepEqual(abortCalls,['inspect']);assert.equal(abortReturns.length,0);
+    } else {
+      assert.equal(await recover(),0);
+      assert.deepEqual(abortCalls,['inspect','fetch','recover_aborted','inspect']);
+      assert.equal(abortReturns.length,1);
+      assert.ok(abortReturns[0].includes('return-pending'));
+      const result=JSON.parse(fs.readFileSync(path.join(aborted.out,'summary.json'),'utf8'));
+      assert.equal(result.abortedWithoutTerminal,true);assert.equal(result.terminalExit,null);
+    }
+  }
   console.log('PASS Mini2 sweep retries, project owner routing, daily deduplication, delivery retry, and admitted suite parallelism');
 } finally {
   for(const [name,value] of Object.entries(saved)) {if(value===undefined) delete process.env[name]; else process.env[name]=value;}

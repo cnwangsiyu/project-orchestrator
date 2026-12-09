@@ -62,7 +62,7 @@ function pick(label, setup, model, account = 'trae') {
   assert.equal(result.plan.primary.candidate.modelId, model, label);
   assert.equal(result.view.needsUserOK.length, 0, label);
   if (result.task.tier === 'normal' && ['trae', 'ttadk', 'cursor'].includes(account))
-    assert.equal(result.view.queuePatienceMin, 15, 'serving modern Sol retains the no-work handoff deadline');
+    assert.equal(result.view.queuePatienceMin, 20, 'serving modern Sol retains the no-work handoff deadline');
   assert.ok(validatePlan(result.plan, result.snapshot).ok, label);
   console.log(`PASS ${label}: ${model}@${account}`);
   return result;
@@ -74,11 +74,12 @@ try {
   assert.ok(!tonight.view.why.some(s => /using the company downgrade order/.test(s)));
   assert.equal(tonight.view.why.filter(s => s.startsWith(`trae/${LEGACY} priority quota:`)).length, 1);
   assert.ok(tonight.plan.rejected.some(r => r.reason?.code === 'NORMAL_ASTRA_SOL_SERVING'));
-  pick('5.6-Sol short of headroom uses priority 6.2-Astra', { legacy: 1 }, ASTRA);
-  const personal = pick('both fallback priority buckets short and long Sol queue uses standing personal fallback', { legacy: 1, astra: 1 }, SOL, 'main');
+  pick('5.6-Sol with positive quota retains priority over 6.2-Astra', { legacy: 1 }, LEGACY);
+  pick('exhausted 5.6-Sol uses priority 6.2-Astra', { legacy: 0 }, ASTRA);
+  const personal = pick('both fallback priority buckets empty and long Sol queue uses standing personal fallback', { legacy: 0, astra: 0 }, SOL, 'main');
   assert.equal(personal.view.pick.approvalRef, 'standing:personal-when-company-cannot-serve-2026-12-03');
-  pick('queued 5.6-Sol without priority does not displace priority Astra', { legacy: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, ASTRA);
-  pick('queued 5.6-Sol without priority does not displace authorized personal', { legacy: 1, astra: 1, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, SOL, 'main');
+  pick('queued 5.6-Sol without priority does not displace priority Astra', { legacy: 0, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, ASTRA);
+  pick('queued 5.6-Sol without priority does not displace authorized personal', { legacy: 0, astra: 0, telemetry: { [SOL]: queue(30), [OLD]: queue(30), [LEGACY]: queue(5) } }, SOL, 'main');
   const slow = pick('no serving lane and no standing grant preserves the best company queue', { latest:80, older:80, legacy:0, astra:0, grant:false, telemetry:{ [SOL]:queue(45), [OLD]:queue(45) } }, SOL);
   assert.match(slow.view.why.join(' '), /no granted alternative.*best qualified company queue/);
   pick('TTADK up precedes 5.6-Sol', { ttadk: true }, OLD, 'ttadk');
@@ -97,15 +98,18 @@ try {
   assert.match(hardLogin.view.why.join(' '), /login unavailable \(expired or denied\)/);
   pick('HARD retains priority older Sol before depleted newer Sol', { older: 80, astra: 0, telemetry: { [SOL]: queue(5) }, category: 'implement-hard' }, OLD);
   for (const latest of [0, 1]) {
-    pick(`${latest} units and fresh 15-minute queue keeps 6.2 ahead of priority 6.1 and TTADK`,
-      { latest, older: 80, ttadk: true, telemetry: { [SOL]: queue(15) } }, SOL);
+    pick(`${latest} units and fresh 20-minute queue keeps 6.2 ahead of priority 6.1 and TTADK`,
+      { latest, older: 80, ttadk: true, telemetry: { [SOL]: queue(20) } }, SOL);
     pick(`${latest} units with fresh probe restart keeps 6.2 ahead of priority 6.1 and TTADK`, { latest, older:80, ttadk:true, telemetry:{}, probe:true }, SOL);
     pick(`${latest} units with fresh observed restart keeps 6.2 ahead of TTADK`,
       { latest, ttadk: true, telemetry: { [SOL]: { t: now, state: 'ready', position: 0, lowStart: { t: now, minutes: 0 } } } }, SOL);
     pick(`${latest} units with both fallback buckets short still uses fresh short Sol queue first`,
       { latest, legacy: 1, astra: 1, telemetry: { [SOL]: queue(10), [OLD]: queue(30) } }, SOL);
-    for (const telemetry of [{}, { [SOL]: queue(16), [OLD]: queue(30) }, { [SOL]: queue(5, now - 11 * minute), [OLD]: queue(30) }]) {
-      pick(`${latest} units with absent/long/stale start goes to TTADK`, { latest, ttadk: true, telemetry }, OLD, 'ttadk');
+    pick(`${latest} units with a measured 21-minute start goes to TTADK`,
+      { latest, ttadk: true, telemetry: { [SOL]: queue(21), [OLD]: queue(30) } }, OLD, 'ttadk');
+    for (const telemetry of [{}, { [SOL]: queue(5, now - 11 * minute), [OLD]: queue(30) }]) {
+      pick(`${latest} units with absent/stale queue evidence ${latest ? 'keeps priority 6.2' : 'goes to TTADK'}`,
+        { latest, ttadk: true, telemetry }, latest ? SOL : OLD, latest ? 'trae' : 'ttadk');
     }
   }
   pick('depleted 6.2 with zero drain skips to priority 6.1 at initial routing',
@@ -139,19 +143,19 @@ try {
   const hardFlags = ['--task-dir', tmp, '--auto-reroute-depth', '1', '--exclude-lane', `trae:${ASTRA}`];
   fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, category: 'implement-hard', status: 'following',
     cancellationEvidenceId: evidenceId, from: { ...receipt.from, model: ASTRA, cancellationResult: 'confirmed-interrupted-no-work' } }));
-  for (const minutes of [0, 15, 16, null]) {
+  for (const minutes of [0, 20, 21, null]) {
     const result = fixture({ category: 'implement-hard', flags: hardFlags, latest: minutes === 0 ? 80 : 0,
       telemetry: minutes ? { [SOL]: queue(minutes) } : {}, grant: false });
     const sol = result.plan.trace.candidates.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === SOL && r.candidate.effort === 'xhigh');
     assert.equal(sol.predicates.find(p => p.ruleId === 'pPreviousFloor').ok, true, 'no unused Astra quality floor');
     const availability = sol.predicates.find(p => p.ruleId === 'pAvailable');
-    if (minutes === 0 || minutes === 15) assert.equal(availability.ok, true, `HARD Sol start: ${minutes}`);
+    if (minutes === 0 || minutes === 20) assert.equal(availability.ok, true, `HARD Sol start: ${minutes}`);
     else assert.equal(availability.reason.code, 'QUEUE_SUCCESSOR_NOT_STARTABLE', `HARD Sol start: ${minutes}`);
   }
   // A queue switch evaluates exactly the same NORMAL capacity and Astra guard.
   for (const result of [tonight, fixture({ legacy: 1 }), fixture({ legacy: 1, astra: 1 })]) {
     const row = { owner: 'fixture-owner', account: 'trae', model: SOL, effort: 'high', thread: 'fixture', turn: 'turn', runId: 'run' };
-    const waiting = { state: 'queued', since: now - 16 * minute, position: 900, drainPerMin: 30, workStarted: false };
+    const waiting = { state: 'queued', since: now - 21 * minute, position: 900, drainPerMin: 30, workStarted: false };
     const context = { ...result, profiles: result.profiles, root, now };
     for (const model of [LEGACY, ASTRA, OLD]) {
       const candidateRow = result.plan.trace.candidates.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === model && r.candidate.effort === 'high');
@@ -162,14 +166,16 @@ try {
     }
   }
   for (const left of [0, 1]) {
-    const deadEnd = pick(`${left} units and no standing grant launches the best Sol queue`,
-      { latest:left, older:left, legacy:left, astra:left, grant:false }, SOL);
-    assert.match(deadEnd.view.why.join(' '), /headroom-short or depleted buckets/);
+    const expected = left === 0 ? SOL : LEGACY;
+    const deadEnd = pick(left === 0 ? 'all buckets empty and no standing grant launches the best Sol queue'
+      : 'slow modern queues and a positive legacy balance launches the servable legacy lane',
+      { latest:left, older:left, legacy:left, astra:left, grant:false }, expected);
+    if (left===0) assert.match(deadEnd.view.why.join(' '), /including depleted buckets/);
     const companyOnly = createSnapshot({ ...deadEnd.snapshot, accounts:deadEnd.snapshot.accounts.filter(a => a.id !== 'main'),
       lanes:deadEnd.snapshot.lanes.filter(l => l.accountId !== 'main') });
     const companyPlan = routePure(deadEnd.task, companyOnly);
     assert.equal(companyPlan.kind, 'launch');
-    assert.equal(companyPlan.primary.candidate.modelId, SOL);
+    assert.equal(companyPlan.primary.candidate.modelId, expected);
     assert.ok(validatePlan(companyPlan, companyOnly).ok);
     pick(`${left} units and excluded modern Sol queues selects legacy Sol next`,
       { latest:left, older:left, legacy:left, astra:left, grant:false, flags:['--exclude-model', `${SOL},${OLD}`] }, LEGACY);

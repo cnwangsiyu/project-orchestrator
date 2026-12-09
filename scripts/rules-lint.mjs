@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { orchestratorTitle } from './lib/hook-context.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { rulesShared } from './lib/global-rules.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from './lib/pipeline/policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from './lib/pipeline/policy.mjs';
 import { TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT } from './lib/pipeline/estimate.mjs';
 
 export const digestPath = 'references/global-rules.md';
@@ -26,10 +26,10 @@ const queuePatterns = [
 ];
 const queueContext = /TRAE|company (?:provider|lane)|predicted start|exhausted quota/i;
 const thresholdSpecs = [
-  { name: 'company queue admission', expected: TRAE_QUEUE_SKIP_MIN, unit: 'min', patterns: queuePatterns,
+  { name: 'company queue admission', expected: QUEUE_NO_WORK_DEADLINE_MIN, unit: 'min', patterns: queuePatterns,
     include: (s, match) => queueContext.test(s) && !/remaining wait|without work|no-work|expires after|probes/i.test(s)
       && /queue|start|waiting|within.*(?:load|confirmed)/i.test(match[0] + ' ' + s) },
-  { name: 'confirmed no-work handoff', expected: TRAE_QUEUE_SKIP_MIN, unit: 'min', patterns: [
+  { name: 'confirmed no-work handoff', expected: QUEUE_NO_WORK_DEADLINE_MIN, unit: 'min', patterns: [
     /(\d+)\s*-\s*minute\s+(?:automatic patience|(?:confirmed\s+)?no-work(?:\s+handoff|\s+deadline)?)/gi,
     /\bat\s+(\d+)\s+minutes?\s*without work/gi,
   ] },

@@ -107,29 +107,27 @@ per-turn rate. All work is prorated to time before the bucket reset; post-reset
 work is not charged to the expiring bucket. Counter age is accounted separately.
 JSON includes the estimates, remaining turn-minutes, rate basis and required units.
 
-`QUOTA_HEADROOM` is per-task depletion. It falls through to the same low-priority
-admission as a physically empty bucket: fresh exact-model queue/start/probe facts,
-the 15-minute threshold, or `--allow-low-priority-queue`. The planner's `quotaMode`
-records that capacity class; it does not force a provider mode or redeem quota.
-A short priority bucket is eligible for the same probe and cached evidence paths.
-Only when this fallback cannot serve does pAvailable reject it with QUOTA_HEADROOM
-and the low-priority reason. Release, company and personal capacity decisions use
-that same result. Text distinguishes low-priority admission from remaining units;
-reset deferrals show one relevant effort per lane rather than repeating all stages.
+`QUOTA_HEADROOM` is an advisory forecast, not a priority admission gate. A lane with
+priority quota left is not rejected for load or projected shortfall; observed stalls
+and starts beyond 20 minutes can still skip it. If the bucket runs out, low-priority
+admission uses fresh exact-model queue/start/probe facts and the 20-minute threshold,
+or `--allow-low-priority-queue`. The planner's `quotaMode` records that capacity class;
+it does not force a provider mode or redeem quota. If the exhausted lane cannot serve,
+`pAvailable` reports `DAY_QUOTA_EXHAUSTED` and the low-priority reason.
 TTADK's account-unit capacity and personal approval policies remain independent.
 
 NORMAL uses `company-service.mjs` for dispatch, Astra's Sol guard, queue-option
 qualification and personal fallback. Serving modern TRAE Sol ranks 6.2 before
-6.1, including fresh <=15-minute low-priority starts after exhaustion or a
-headroom miss. Then TTADK Sol, scoped Cursor Sol, priority 5.6-Sol, priority
+6.1, including fresh <=20-minute low-priority starts after exhaustion. Then
+TTADK Sol, scoped Cursor Sol, priority 5.6-Sol, priority
 Astra and eligible personal. 5.6-Sol is a qualified NORMAL company rung; it
 does not justify personal quota as a company downgrade. HARD keeps its prior
 order. Unknown company status still cannot establish personal permission.
 
 When no company row meets admission and no granted alternative can start,
 NORMAL retains the best qualified company queue and explains that fallback.
-Every NORMAL company launch keeps automatic 15-minute no-work patience.
-LIGHT retains Terra/Flash preference; within Sol, fresh <=15-minute depleted
+Every NORMAL company launch keeps automatic 20-minute no-work patience.
+LIGHT retains Terra/Flash preference; within Sol, fresh <=20-minute depleted
 starts rank by release just like NORMAL. HARD order stays unchanged, while
 known-negative company login can establish its existing personal grant.
 Active overdue turns reserve at least one remaining minute, prorated to reset.

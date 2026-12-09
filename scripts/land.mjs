@@ -14,6 +14,7 @@ import { devboxSuitePlan, openSuiteHosts, suiteTarget } from './lib/suite-placem
 import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
+import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
 
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        [--message TEXT] [--project SLUG] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
@@ -109,7 +110,16 @@ function auditAssertions(integration, base, tip) {
   for (const line of lines) console.log(line);
 }
 
-function explainGateFailures(root, run, base, tip, rows, env, round) {
+async function executeGate(source, args, env, signal) {
+  // A legacy pin still runs its own suites and remote fixture entry point,
+  // but its local coordinator must not be able to strand those transports.
+  const legacy = fs.existsSync(path.join(source, 'scripts/devbox-run.mjs')) &&
+    !fs.existsSync(path.join(source, 'scripts/lib/suite-lifecycle.mjs'));
+  const file = legacy ? new URL('./test/run-all.mjs', import.meta.url) : path.join(source, 'scripts/test/run-all.mjs');
+  return runLandingGate(file, args, { cwd: source, env: { ...env, SUITE_GATE_SOURCE: legacy ? source : '' } }, signal);
+}
+
+async function explainGateFailures(root, run, base, tip, rows, env, round, signal) {
   const failed = [...new Set(rows.filter(row => row.pass === false && row.status !== 'NOT RUN').map(row => row.file))];
   if (!failed.length) return;
   const mergeBase = git(root, 'merge-base', base, tip);
@@ -120,8 +130,8 @@ function explainGateFailures(root, run, base, tip, rows, env, round) {
     const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry',
       '--files', failed.join(','), '--shards', '1', '--parallel', '1', '--report', report];
     result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
-    const checked = spawnSync(process.execPath, argv, { cwd: clean, env, timeout: 4 * 60 * 60 * 1000,
-      killSignal: 'SIGTERM', stdio: 'inherit' });
+    const checked = await executeGate(clean, argv.slice(1), env, signal);
+    signal.throwIfAborted();
     const baseline = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : [];
     if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
       throw Error(`baseline suite changed its checkout; retained: ${clean}`);
@@ -172,7 +182,7 @@ function checkLandingRules(root, changedFiles, shared, mode) {
   }
 }
 
-function runGate(root, live, run, base, tip, opts, round) {
+async function runGate(root, live, run, base, tip, opts, round, signal) {
   const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
   const defaults = registry.filter(s => !s.targeted).map(s => s.name);
@@ -191,11 +201,14 @@ function runGate(root, live, run, base, tip, opts, round) {
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
-  const r = spawnSync(process.execPath, argv, { cwd: root, env, timeout: 4 * 60 * 60 * 1000, killSignal: 'SIGTERM', stdio: 'inherit' });
+  const r = await executeGate(root, argv.slice(1), env, signal);
+  signal.throwIfAborted();
+  if (r.error?.code === 'ETIMEDOUT') throw Error(`run-all timed out; receipt: ${report}`);
   const rows = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : null;
   if (r.status !== 0) {
     if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
-      explainGateFailures(root, run, base, tip, rows, env, round);
+      await explainGateFailures(root, run, base, tip, rows, env, round, signal);
+      signal.throwIfAborted();
     } else if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false) {
       result('BASELINE', 'INFO', 'UNCONFIRMED: gate returned no suite receipt');
     }
@@ -227,16 +240,17 @@ function requireClean(live, expected) {
   if (gitRun(live, ['symbolic-ref', '-q', 'HEAD']).status !== 1) throw Error('live kit must be detached; refusing to switch a branch');
 }
 
-async function waitFor(label, probe, pause = 5000, timeout = 30 * 60 * 1000) {
+async function waitFor(label, probe, { signal, pause = 5000, timeout = 30 * 60 * 1000 } = {}) {
   const until = Date.now() + timeout;
   let queued = false;
   for (;;) {
+    signal?.throwIfAborted();
     const value = await probe();
     if (value) return value;
     if (Date.now() >= until) throw Error(`${label} wait timed out`);
     if (!queued) result(label, 'WAIT');
     queued = true;
-    await sleep(pause);
+    await sleep(pause, undefined, { signal });
   }
 }
 
@@ -304,7 +318,7 @@ function refreshDutyBoard() {
   }
 }
 
-export async function land(opts, { live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
+export async function land(opts, { signal = new AbortController().signal, live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
   live = fs.realpathSync(live ?? path.join(os.homedir(), '.agents/skills/project-orchestrator'));
   const { tree, task } = resolveTask(opts.task);
   if (tree === live || tree === git(live, 'rev-parse', '--show-toplevel')) throw Error('task cannot be the live kit checkout');
@@ -323,7 +337,7 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
   fs.mkdirSync(shared, { recursive: true });
   const state = path.join(fs.realpathSync(shared), 'kit-landings');
   fs.mkdirSync(state, { recursive: true, mode: 0o700 });
-  const release = await waitFor('LOCK', () => acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true }), 500, 4 * 60 * 60 * 1000);
+  const release = await waitFor('LOCK', () => acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true }), { signal, pause: 500, timeout: 4 * 60 * 60 * 1000 });
   const updateLocks = [];
   let step = 'LOCK', pushed = null;
   try {
@@ -344,14 +358,14 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     step = 'RULES_LINT';
     checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
     step = 'GATE';
-    runGate(integration, live, run, comparisonBase, tip, opts, 1);
+    await runGate(integration, live, run, comparisonBase, tip, opts, 1, signal);
 
     const install = opts['no-switch'] ? null : installation(live);
     const parent = install?.parent;
     if (!opts['no-switch']) {
       step = 'SWITCH_PRECHECK';
       for (const checkout of [live, parent].filter(Boolean)) {
-        updateLocks.push(await waitFor(step, () => acquireCheckoutUpdateLock(shared, checkout)));
+        updateLocks.push(await waitFor(step, () => acquireCheckoutUpdateLock(shared, checkout), { signal }));
       }
       requireClean(live, previous);
       if (parent && git(parent, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all')) throw Error('parent skills checkout has tracked edits');
@@ -374,11 +388,12 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
         auditAssertions(integration, base, tip);
         step = 'RULES_LINT';
         checkLandingRules(integration, delta(integration, base, tip), shared, rulesMode);
-        if (overlap.length) { step = 'GATE'; runGate(integration, live, run, base, tip, opts, round); continue; }
+        if (overlap.length) { step = 'GATE'; await runGate(integration, live, run, base, tip, opts, round, signal); continue; }
         git(integration, 'diff', '--check', base, tip, '--');
       } else {
         result(step, 'OK', base);
       }
+      signal.throwIfAborted();
       step = 'PUSH';
       if (!opts['no-switch']) {
         requireClean(live, previous);
@@ -463,9 +478,12 @@ async function main(argv) {
       (opts['accept-not-run'] !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts['accept-not-run'])) ||
       (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
       (opts['explain-failures'] && opts['no-explain-failures'])) throw Error(usage);
-  await land(opts);
+  const { signal, dispose } = suiteCancellation();
+  try { await land(opts, { signal }); }
+  catch (error) { throw signal.aborted ? signal.reason : error; }
+  finally { dispose(); }
 }
 if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => {
   console.error(`land: ${error.message}`);
-  process.exitCode = 1;
+  process.exitCode = error.exitCode ?? 1;
 });

@@ -486,6 +486,30 @@ class DynamicMini2Tests(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("slot-host",second["slot"]).stdout)["category"],"LIGHT")
         self.release(second); self.release(third)
 
+    def test_owned_dead_reconcile_never_promotes_another_lease(self):
+        first=self.take(); second=self.take()
+        own=self.root/"locks"/(first["slot"]+".d")
+        other=self.root/"locks"/(second["slot"]+".d")
+        dead=subprocess.Popen(["/usr/bin/true"]); dead.wait()
+        out=str(self.root/"suite-run")
+        run="00000000-0000-0000-0000-000000000001"
+        lease={**first["lease"],"pid":dead.pid,"by":"our-run","dispatch":"bound","runId":run,"out":out}
+        m.atomic(own/"lease.json",lease)
+        m.atomic(other/"lease.json",{**second["lease"],"pid":dead.pid})
+        args=("pending-candidate","--by","our-run","--pid",str(dead.pid),"--out",out,"--run-id",run)
+        def candidate(generation):
+            return subprocess.run([sys.executable,"-B",m.__file__,*args,"--generation",generation],
+                env={**os.environ,"RES_DIR":str(self.root)},capture_output=True,text=True)
+        mismatch=candidate(second["lease"]["generation"])
+        self.assertNotEqual(mismatch.returncode,0)
+        self.assertIn("suite runner receipt identity mismatch",mismatch.stderr)
+        self.assertTrue(own.exists())
+        result=candidate(lease["generation"])
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)["slot"],first["slot"])
+        self.assertFalse(own.exists())
+        self.assertTrue(other.exists(),"the foreign dead lease must not be promoted")
+
     def test_stale_foreign_unknown_and_pressure_close(self):
         with patch.object(m,"refresh_metrics",return_value="timeout"):
             for changes,reason in (({"at":self.now-m.METRICS_TTL},"metrics-stale"),({"host":"other"},"metrics-stale"),

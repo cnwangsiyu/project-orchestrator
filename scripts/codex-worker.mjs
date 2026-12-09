@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
+import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError, repairLaunch } from './lib/launch-contract.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
@@ -7,7 +8,7 @@ import { runCursor } from './lib/cursor-worker.mjs';
 import { loginToolProblemText, probeCompanyLogin } from './lib/company-login.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
-import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource} from './lib/pipeline/policy.mjs';
+import {modelPreference, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, strongQueueSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // codex-worker: run and steer Codex workers through a shared Codex app-server ("hub") over WebSocket.
 //
@@ -85,7 +86,7 @@ import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admissi
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
-import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice,
+import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
@@ -188,7 +189,7 @@ if (argv[0] === 'queue-choice') {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
-      option, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
+      option, choiceId:result.choiceId, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
       resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
       reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
     process.exitCode = exitCode;
@@ -200,7 +201,8 @@ if (argv[0] === 'queue-choice') {
       : noticeRow(earlyOpts.notice,owner);
     if ((account && row.account!==account) || (earlyOpts.thread && row.thread!==earlyOpts.thread) || (earlyOpts.turn && row.turn!==earlyOpts.turn))
       throw Error('notice does not match the requested source turn');
-    const result=requestQueueChoice(row,earlyOpts.notice,earlyOpts.best ? 'best' : earlyOpts.option,earlyOpts['user-ok']);
+    const result=requestQueueChoice(row,earlyOpts.notice,earlyOpts.best ? 'best' : earlyOpts.option,
+      earlyOpts['user-ok'],Date.now(),{deferSwitchValidation:true});
     if (!result.pending) respond(result);
     else {
       const state=pendingQueueChoice(row);
@@ -211,18 +213,24 @@ if (argv[0] === 'queue-choice') {
           if(typeof defaults[k]==='string'||typeof defaults[k]==='number')args.push(`--${k}`,String(defaults[k]));
         // The reattached follower has its own lifecycle/log/output; don't give
         // it the caller's pipes or wait for the successor's entire turn.
-        child=spawn(process.execPath,[...process.execArgv,workerScript,...args],{stdio:'ignore'});
+        child=spawn(process.execPath,[...process.execArgv,workerScript,...args],
+          {stdio:'ignore',detached:result.option?.type==='switch'});
         child.on('error',e=>{followerExit=e.message;});
         child.on('exit',(code,signal)=>{followerExit=`reattached follower exited ${code??signal}`;});
       }
-      let receipt;
-      const deadline = Date.now() + 8000;
-      while (!(receipt=queueChoiceResult(row,result.choiceId,earlyOpts.option??'best')) && !followerExit && Date.now()<deadline) {
-        await new Promise(resolve=>setTimeout(resolve,50));
+      if (result.option?.type==='switch') {
+        child?.unref();
+        respond(result);
+      } else {
+        let receipt;
+        const deadline = Date.now() + 8000;
+        while (!(receipt=queueChoiceResult(row,result.choiceId,earlyOpts.option??'best')) && !followerExit && Date.now()<deadline) {
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        child?.unref();
+        respond({ ...result, ...receipt, ...(followerExit && !receipt ? {
+          reason:`${followerExit}; choice recorded but not confirmed, reconcile the source turn` } : {}) });
       }
-      child?.unref();
-      respond({ ...result, ...receipt, ...(followerExit && !receipt ? {
-        reason:`${followerExit}; choice recorded but not confirmed, reconcile the source turn` } : {}) });
     }
   } catch(e) { respond({exitCode:e.exitCode??2,reason:e.message,reasonCode:e.reasonCode,
     optionDiagnostics:e.optionDiagnostics,currentOptions:e.currentOptions,availableActions:e.availableActions}); }
@@ -426,7 +434,7 @@ const announceSuccessor = thread => {
 };
 if (cmd === 'start') opts.brief ??= /^Read ([^\n]+?brief\.md) and follow it\./.exec(text)?.[1];
 // Ordinary read-only workers deliver through --out; res workers have bounded writable roots.
-if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res']) {
+if (cmd === 'start' && opts.sandbox === 'read-only' && !opts['needs-res'] && !opts['task-dir']) {
   const named = [...new Set((text.match(/\b(?:write|save|create|put|output)\b[^.\n]{0,60}?\b([\w./-]+\.(?:md|txt|json|csv|html))\b/gi) ?? [])
     .map(m => m.match(/([\w./-]+\.(?:md|txt|json|csv|html))\b$/i)?.[1]).filter(Boolean))].filter(f => !opts.out || path.basename(f) !== path.basename(String(opts.out)));
   if (named.length) process.stderr.write(`read-only-output: the prompt asks for ${named.join(', ')} but a read-only worker cannot write files; its final message goes to --out. Reword the brief or start with a writable sandbox.\n`);
@@ -622,9 +630,13 @@ if (cmd === 'rules-push') {
         for (const line of lines) console.log(line);
       } catch { console.error('NOT DELIVERED worker rules (digest or tracking state unavailable)'); }
     };
-    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:()=>reconcileQueueCutovers(owner) })); } catch (e) { die(e.message, 1); }
+    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:async()=>{
+      await reconcileQueueCutovers(owner);
+      flushQueueChoiceEvents(owner);
+    } })); } catch (e) { die(e.message, 1); }
   }
   await reconcileQueueCutovers(owner);
+  flushQueueChoiceEvents(owner);
   const events = reconcileTurnEvents(readEvents()), current = inbox(events, owner, readAck(owner));
   const retired = retiredWorkers(events.filter(row => row.owner === owner));
   const visible = row => opts.all || !retired.has(workerKey(row));
@@ -708,7 +720,8 @@ const projectWorkerInstructions = (digest) => [workerInstructions(digest, {
 }), workerResultInstructions, kitSuitePreamble, reportHowTo].filter(Boolean).join('\n');
 const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
   try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
-    account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata});}
+    account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata,
+    cwd:opts.cwd,taskDir:opts['task-dir'],routeArgs:ROUTE_ARGS,owner:opts.owner});}
   catch(e) {die(e.message,e.exitCode??1);}
 };
 const recordMissingModel = (model, thread, turn) => {
@@ -917,8 +930,8 @@ if (PROF?.kind === 'trae' && ['start','turn'].includes(cmd)) {
 tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
-  && (traeStrongSource(PROF?.kind, String(opts.model).toLowerCase()) || REROUTE_DEPTH > 0 && ['trae','ttadk'].includes(PROF?.kind))
-  && PATIENCE_MIN === TRAE_QUEUE_SKIP_MIN && !BACKGROUND;
+  && strongQueueSource(PROF?.kind, modelId(opts.model), REROUTE_DEPTH)
+  && PATIENCE_MIN != null && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
 if (cmd === 'start') tracker?.warning();
@@ -937,6 +950,18 @@ const sandboxPolicy = (mode) => mode === 'workspace-write'
   : { type: SANDBOX_POLICY[mode], ...(mode==='read-only'&&opts.network!==undefined?{networkAccess:opts.network==='on'}:{}) };
 
 let resSandboxConfig;
+if (cmd === 'start') {
+  try {
+    opts['task-dir'] ??= ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir') || undefined;
+    const context = { category: ROUTE_ARGS?.[0] ?? routedMetadata?.category, flags: { 'needs-git-write': routedMetadata?.needsGitWrite },
+      sandbox: opts.sandbox, cwd: opts.cwd, taskDir: opts['task-dir'], account: account ?? 'main',
+      role: opts.role, routeArgs: ROUTE_ARGS, owner: opts.owner, name: opts.name, project: opts.project };
+    const { brief } = validateTaskContract(context);
+    if (!opts.role || opts.role === 'primary')
+      assertBriefTuple(brief, { model: opts.model, effort: opts.effort, sandbox: opts.sandbox, account: account ?? 'main' }, context);
+    assertArtifactContract({ taskDir: opts['task-dir'], out: opts.out, log: opts.log, reportFile: opts['report-file'], brief });
+  } catch (error) { die(error.message); }
+}
 if (opts['needs-res']) {
   try {
     const taskDir = opts['task-dir'] ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'task-dir')) ?? undefined;
@@ -962,13 +987,18 @@ if (opts['needs-res']) {
     if (taskDir !== undefined) opts['task-dir'] = taskDir;
   } catch (error) { die(error.message); }
 }
+if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {
+  try { resSandboxConfig = taskWorkerSandbox(opts.sandbox, opts['task-dir'], opts.network === undefined
+    ? (opts.sandbox === 'workspace-write' ? configNetwork() : undefined) : opts.network === 'on'); }
+  catch (error) { die(error.message); }
+}
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
 const contextWindow = traeContextWindow(PROF?.kind, opts.model, opts.context);
 const workerConfig = (config, env) => ({
   ...config, ...workerShellConfig(),
   ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
-  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },
+  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy?.set } },
 });
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {
@@ -985,7 +1015,8 @@ const callWithWorkerSandbox = async (method, params, { allowMissingRollout = fal
   if (resWorkerSandboxVerified(response, resSandboxConfig) === null)
     response = await call(method, { ...params, sandbox: opts.sandbox });
   if (resWorkerSandboxVerified(response, resSandboxConfig) !== true)
-    throw Error('--needs-res hub did not confirm the bounded res permission profile');
+    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', `hub did not confirm the bounded ${opts['needs-res'] ? 'res' : 'task'} permission profile`,
+      repairLaunch({ routeArgs: ROUTE_ARGS, cwd: opts.cwd, taskDir: opts['task-dir'], name: opts.name, project: opts.project, owner: opts.owner }, { sandbox: 'workspace-write' }));
   return response;
 };
 
@@ -2368,7 +2399,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     runId:tracker?.metadata().runId,name:opts.name??context.metadata.name};
   const saved = savedLaunch(account??'main',threadId);
   const ownerLaunch = {...saved,defaults:{...saved?.defaults,...opts}};
-  ownerRow.model=String(opts.model??tracker?.metadata().model??ownerLaunch.model??(PROF?.home?threadModel(PROF.home,threadId):null)??'unknown').toLowerCase();
+  ownerRow.model=modelId(opts.model??tracker?.metadata().model??ownerLaunch.model??(PROF?.home?threadModel(PROF.home,threadId):null)??'unknown');
   ownerRow.effort=opts.effort??ownerLaunch.effort??tracker?.metadata().effort??'unknown';
   const currentQueue = () => PROF?.home ? readQueue(PROF.home,threadId) : null;
   const recentNoteAt = () => {
@@ -2427,7 +2458,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if (routeFlag(source,'signing') || opts.signing) throw Error('signing work is protected; original queue retained');
       if (option?.type==='switch' && REROUTE_DEPTH>=2) throw Object.assign(Error('at most two reroute hops; original queue retained'),{exitCode:10});
       const automatic=state.choice.decidedBy==='auto';
-      const requireFloor=automatic || state.choice.requestedOptionId==='best' || option?.bestEligible;
+      const requireFloor=automatic || option?.bestEligible;
       const now = Date.now();
       const sourceQueue = withQueueDrain(currentQueue(), now);
       if (automatic) {
@@ -2562,8 +2593,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         if (queueBusy(candidate,t,recentNoteAt())) return false;
         const decision=recoverQueueChoice(ownerRow);
         if (decision?.since===queue.since && decision.retryAt>t) return false;
-        if (decision?.since===queue.since && (decision.status==='blocked'
-          || decision.status==='waiting' && decision.explicitWait?.until>t)) return false;
+        if (decision?.since===queue.since && decision.status==='blocked') return false;
         if (decision?.since===queue.since && decision.choice) {
           const choice=claimQueueChoice(ownerRow,{policy,since:queue.since,now:t});if(choice)void chooseQueued(choice);
           return false;
@@ -2599,10 +2629,14 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           ).catch(error=>{if(!done)console.error(`queue notice check: ${error.message}`);}).finally(()=>{noticeCheck=false;if(noticePublished)checkPatience(Date.now(),queuePosition,false);});
         }
       }
-      if (!STRONG_QUEUE || noticeCheck) return false;
+      // With automatic choices enabled, do not bypass the checked company-only
+      // option via the legacy generic reroute.
+      if (!STRONG_QUEUE || noticeCheck || ownerRow.owner && policy.queueAutoChoiceAfterNotices>0) return false;
     }
     if(workStarted||BACKGROUND||PATIENCE_MIN==null||!ROUTE_ARGS||t<legacyRetryAt)return false;
-    const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
+    // A saved strong launch can carry the patience hint from an older policy.
+    const patienceMin = STRONG_QUEUE ? QUEUE_NO_WORK_DEADLINE_MIN : PATIENCE_MIN;
+    const deadlineMin = STRONG_QUEUE ? patienceMin : Math.min(patienceMin, QUEUE_ALT_START_MIN ?? Infinity);
     const elapsed = waitedMin >= deadlineMin;
     if (STRONG_QUEUE) {
       const queued={...withQueueDrain(currentQueue(),t),since:queueSince,position:pos,lastAdvanceAt,workStarted};
@@ -2617,7 +2651,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     // Latch before printing or sending the RPC: further queue/completion notifications must not race this handoff.
     handingOff = true; exitCode = 7;
     const alt = QUEUE_ALT ?? `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} and the same --failures`;
-    const limit = deadlineMin < PATIENCE_MIN ? `alternative start ${deadlineMin} (patience ${PATIENCE_MIN})` : `patience ${PATIENCE_MIN}`;
+    const limit = deadlineMin < patienceMin ? `alternative start ${deadlineMin} (patience ${patienceMin})` : `patience ${patienceMin}`;
     const trigger=elapsed?`elapsed wait ${waitedMin.toFixed(1)} min >= ${limit}`
       :predicted!=null?`predicted start in ${Math.round(predicted)} min > ${limit}`
       :queueHasNotMoved({since:queueSince,position:pos,lastAdvanceAt},t)?`no queue movement for at least 5 min (${limit})`
@@ -2625,7 +2659,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const line = `queue-too-slow: position ${pos ?? '?'}, drain ${drain == null ? 'unknown' : drain.toFixed(1)}/min, ${trigger} — re-route: ${alt}`;
     try { fs.writeSync(1, `${line}\n`); } catch { console.log(line); }
     if (opts.log) try { appendWorkerLog(JSON.stringify({ queueTooSlow: { position: pos, drainPerMin: drain,
-      predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin: PATIENCE_MIN, alt, at: t } }) + '\n'); } catch {}
+      predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin, alt, at: t } }) + '\n'); } catch {}
     const cancel = async () => {
       let cancellationSent = false, cancellationConfirmed = false, cutoverResult = null, claimAt = null, replacementStarting = false, replacementRollbackVerified=false;
       const rpc = async (fn) => {

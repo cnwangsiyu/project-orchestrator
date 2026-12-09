@@ -52,7 +52,7 @@ def owned_tree(root, package, ios=False):
 def wda_interaction(target, session, request, width, height):
     bundle, pid, name = (request[k] for k in ('bundle', 'pid', 'name'))
     try:
-        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle']) as client:
+        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
             guard = lambda: client.guard(bundle, pid, name)
             guard()
             op = request['op']

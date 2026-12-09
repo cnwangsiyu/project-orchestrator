@@ -31,6 +31,11 @@ const lookup = extra => spawnSync('/bin/bash', ['-c', '. "$1"; res_device_tool a
   { env: { ...env, ...extra }, encoding: 'utf8' });
 try {
   for (const file of [pathAdb, local, sdkAdb, sdkRootAdb, homeSdk, pinned]) makeTool(file);
+  const proxy = path.join(home, '.local/bin/iproxy');
+  makeTool(proxy);
+  const proxyLookup = spawnSync('/bin/bash', ['-c', '. "$1"; res_device_tool iproxy', 'lookup', helper], { env, encoding: 'utf8' });
+  assert.equal(proxyLookup.status, 0);
+  assert.equal(proxyLookup.stdout.trim(), proxy);
   assert.equal(lookup({ RES_ADB: pinned }).stdout.trim(), pinned);
   assert.equal(lookup().stdout.trim(), pathAdb);
   assert.notEqual(lookup({ RES_ADB: path.join(root, 'missing') }).status, 0);

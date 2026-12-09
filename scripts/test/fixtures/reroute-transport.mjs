@@ -129,7 +129,14 @@ globalThis.WebSocket = class {
     }
     const replacementStarted=source && config.acceptedReplacementFailure && m.method==='thread/read'
       && fs.readFileSync(config.rpc,'utf8').split('\n').some(line=>{try{const row=JSON.parse(line);return row.method==='turn/start'&&row.account!==account;}catch{return false;}});
-    const schedule=replacementStarted ? callback=>setTimeout(callback,150)
+    const schedule=!source && config.waitForPendingReceipt && m.method==='turn/start' ? callback=>{
+      const timer=setInterval(()=>{
+        if (!fs.existsSync(config.rpc+'.choice-returned')) return;
+        clearInterval(timer);
+        fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/released-replacement'})+'\n');
+        callback();
+      },25);
+    } : replacementStarted ? callback=>setTimeout(callback,150)
       : m.method==='turn/interrupt' && source && config.sourceInterruptDelayMs
       ? callback=>setTimeout(callback,config.sourceInterruptDelayMs) : setImmediate;
     schedule(() => {
@@ -210,6 +217,13 @@ globalThis.WebSocket = class {
         : m.method === 'thread/list' && config.mode==='size' ? {data:[{id:'fixture',status:{type:'idle'}}]}
         : m.method === 'thread/start' ? { thread: { id: threadId } }
         : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { id:m.params.threadId,turns: [externalTurn??turn] } } : {};
+      const profile = m.params.config?.default_permissions;
+      const permission = m.params.config?.permissions?.[profile];
+      if (permission && ['thread/start', 'thread/resume'].includes(m.method)) {
+        result.activePermissionProfile = { id: profile, extends: permission.extends };
+        result.sandbox = { type: permission.extends === ':read-only' ? 'readOnly' : 'workspaceWrite',
+          writableRoots: Object.keys(permission.filesystem), networkAccess: permission.network?.enabled ?? false };
+      }
       if (m.method==='thread/read' && this.readyDuringRead) { const notify=this.readyDuringRead;this.readyDuringRead=null;notify(); }
       this.onmessage?.({ data: JSON.stringify({ id: m.id, result }) });
       if (m.method !== 'turn/start') return;
@@ -335,11 +349,16 @@ globalThis.WebSocket = class {
               fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
               choice+=` --user-ok ${granted.stdout.trim()}`;
             }
-            const chooser=spawn('/bin/sh',['-c',choice],{env:process.env,stdio:['ignore','pipe','pipe']});
+            const choiceStarted=performance.now();
+            const chooser=config.queueChooseBest
+              ? spawn(process.execPath,[process.argv[1],'queue-choice','--notice',state.noticeId,'--best','--owner',state.row.owner],
+                {env:process.env,stdio:['ignore','pipe','pipe']})
+              : spawn('/bin/sh',['-c',choice],{env:process.env,stdio:['ignore','pipe','pipe']});
             let stdout='',stderr='';
             chooser.stdout.on('data',chunk=>{stdout+=chunk;});chooser.stderr.on('data',chunk=>{stderr+=chunk;});
             chooser.on('close',status=>{
-              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/choice-result',status,stdout,stderr,decisionStatus:config.rejectSelectedOptionBeforeInterrupt?JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'}))).status:null,queueState:config.rejectSelectedOptionBeforeInterrupt?readQueue(queueHome({account}), 'fixture').state:null})+'\n');
+              fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/choice-result',status,stdout,stderr,elapsedMs:performance.now()-choiceStarted})+'\n');
+              if(config.waitForPendingReceipt)fs.writeFileSync(config.rpc+'.choice-returned','returned');
               if(config.chooseDuringTool && !config.endWithPending) {
                 // A new waiting notification, not the cached sample during the
                 // tool, is the authority to attempt the recorded choice.
@@ -350,7 +369,16 @@ globalThis.WebSocket = class {
                 Date.now=realNow;
                 if(!config.noFreshQueue)notify('queue/status',{state:'queued',position:490});
               }
-              if(config.completeAfterOwnerChoice) completeOriginal();
+              if(config.completeAfterOwnerChoice) {
+                let receipt;
+                try {receipt=JSON.parse(stdout);} catch {}
+                if (!receipt?.pending || receipt.option?.type!=='switch') return completeOriginal();
+                const settled=setInterval(()=>{
+                  const state=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'})));
+                  if (!state.choiceResults?.[receipt.choiceId]) return;
+                  clearInterval(settled);completeOriginal();
+                },25);
+              }
             });
           },50);timer.unref();
         }

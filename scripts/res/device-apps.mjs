@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Private storage helper for `res device-app`.  The public interface and lease
 // check live in res; keeping JSON I/O here makes updates atomic and testable.
+import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
 import { logDeviceAppVersion } from './device-app-history.mjs';
@@ -17,6 +18,8 @@ const text = (value, label) => {
   return value;
 };
 const deviceId = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? value : fail('invalid device id');
+const digest = value => /^[a-f0-9]{64}$/.test(value ?? '');
+const ipaPath = value => typeof value === 'string' && path.isAbsolute(value) && path.extname(value) === '.ipa' && !/[\r\n\0]/.test(value);
 const project = value => /^[A-Za-z0-9._-]{1,120}$/.test(value ?? '') ? resolve(value) : fail('invalid project');
 const bundle = value => /^[A-Za-z0-9._-]{1,255}$/.test(value ?? '') && value.includes('.') ? value : fail('invalid bundle id');
 function record(state, device, id) {
@@ -97,7 +100,7 @@ if (action === 'check') {
     writeState(state);
   });
 } else if (action === 'claim') {
-  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = '', windowEnd = '', ...schemes] = args;
+  const [deviceValue, idValue, projectValue, nameValue, versionValue, taskValue, transferValue = '', reasonValue = '', prepareHash = '', finishValue = '', windowEnd = '', loanArtifact = '', swapPins = '', ...schemes] = args;
   if (args.length < 6 || schemes.length > 16) fail('device-app claim internal arguments invalid');
   const device = deviceId(deviceValue), id = bundle(idValue), caller = project(projectValue);
   const name = text(nameValue, 'app name'), version = text(versionValue, 'app version'), task = text(taskValue, 'task');
@@ -105,6 +108,11 @@ if (action === 'check') {
   const reason = reasonValue && text(reasonValue, 'transfer reason');
   if ((transfer && !reason) || (!transfer && reason)) fail('transfer needs approver and reason');
   if (windowEnd && (!prepareHash || !Number.isFinite(loanWindowInstant(windowEnd)))) fail('invalid prepared loan window end');
+  const swaps = swapPins ? swapPins.split(',') : [];
+  if (loanArtifact && (!prepareHash || !ipaPath(loanArtifact))
+    || swaps.length && (!prepareHash || swaps.length > 16 || swaps.some(value => !digest(value)))) {
+    fail('loan artifact must be an absolute IPA path and swap pins must be SHA-256 digests');
+  }
   const urlSchemes = [...new Set(schemes.map(normalizeUrlScheme))];
   if (urlSchemes.includes(null) || (urlSchemes.length && (transfer || prepareHash || finishValue))) {
     fail('URL schemes must be valid and registered on an ordinary claim');
@@ -119,19 +127,25 @@ if (action === 'check') {
         fail('replacement preparation requires the current owner, recipient, reason and SHA-256');
       }
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
-        approvedBy: transfer, reason, ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
+        approvedBy: transfer, reason, ...(loanArtifact && { artifact: loanArtifact }),
+        ...(swaps.length && { swapShas: [...new Set([prepareHash, ...swaps])] }),
+        ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
     } else if (finishValue) {
-      const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners } = JSON.parse(finishValue);
+      const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners, artifact, swapping } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
         fail('replacement registry changed before readback could be committed');
       }
       const loan = old.replacement;
+      if (artifact !== undefined && !ipaPath(artifact)) fail('invalid installed IPA path');
       if (reclaiming) {
         if (loan.phase !== 'active' || loan.owner !== caller || old.reclaim?.project !== caller || old.reclaim.task !== task
           || old.reclaim.name !== name || old.reclaim.version !== version || old.reclaim.sha256 !== sha256
           || old.reclaim.approvedCard !== approvedCard) fail('owner reclaim readback does not match preparation');
       } else if (loan.phase === 'pending' && loan.project === caller && loan.task === task
         && loan.name === name && loan.version === version) {
+        if ((artifact || loan.artifact || loan.swapShas) && (sha256 !== loan.sha256 || loan.artifact && artifact !== loan.artifact)) {
+          fail('replacement readback does not match the prepared artifact pin');
+        }
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason,
           ...(loan.loanWindowEndsAt && { loanWindowEndsAt: loan.loanWindowEndsAt }),
@@ -139,7 +153,16 @@ if (action === 'check') {
             && apkSigners.every(signer => /^[a-f0-9]{64}$/.test(signer)) && { apkSigners }),
           ...(original && { original: loan.original ?? original }), ...(sha256 && { sha256 }),
           ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }),
-          ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }) };
+          ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }),
+          ...(artifact && { artifact }), ...(!approvedCard && loan.swapShas && { swapShas: loan.swapShas }) };
+      } else if (swapping) {
+        if (loan.phase !== 'active' || old.project !== caller || old.task !== task || old.reclaim
+          || loan.approvedCard || approvedCard || !loan.original || !digest(sha256) || !Array.isArray(loan.swapShas) || !loan.swapShas.includes(sha256)) {
+          fail('swap readback does not match the recorded loan and pin');
+        }
+        replacement = { ...loan, sha256 };
+        if (artifact) replacement.artifact = artifact;
+        else delete replacement.artifact;
       } else if (!(loan.phase === 'active' && loan.owner === caller && loan.task === task && loan.name === name
         && (!loan.approvedCard || loan.original.version === version))) {
         fail('replacement readback does not match the recorded transfer');

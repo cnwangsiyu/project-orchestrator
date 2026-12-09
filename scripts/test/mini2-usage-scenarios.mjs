@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { overLeaseAlert, treeFrame } from '../mini2-run.mjs';
+import { overLeaseAlert, treeFrame, simBootAlertSuppressed } from '../mini2-run.mjs';
 import { continuationIssues } from '../lib/continuation.mjs';
 import { refreshBoard } from '../lib/task-board.mjs';
 import { appendWorkerAlert, deliver, hookEventLine, inbox, readEvents, workerRunStates } from '../lib/worker-events.mjs';
@@ -23,6 +23,11 @@ Object.assign(process.env, { RULES_SHARED: path.join(tmp, '_shared'), ORCH_ROOT:
 try {
   const owner = '36f5a9fd-1a0a-49b7-8baa-165a6cba0995';
   const lease = { alertOwner: owner, slot: 'mini2-exec-1', project: 'fixture-project', task: 'T123', weights: [2, 1, 8] };
+  const priced={...lease,simBoot:{schema:1,kind:'warm',reserveCores:10,startedAt:100,settledAt:null}};
+  assert.equal(overLeaseAlert('boot-run',priced,{at:399,cpuPercent:800,seconds:30}),null);
+  assert.equal(simBootAlertSuppressed(priced,{at:459,seconds:30}),true);
+  assert.equal(simBootAlertSuppressed(priced,{at:460,seconds:30}),false);
+  assert.equal(readEvents().length,0);
   const id = overLeaseAlert('fixture-run', lease, row.warning);
   assert.equal(overLeaseAlert('fixture-run', lease, row.warning), id);
   let events = readEvents();

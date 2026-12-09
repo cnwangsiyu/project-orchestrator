@@ -62,6 +62,12 @@ const run = (label, config = {}, flags = [], options = {}) => {
     tr.quota.daily[source] = { used: sourceDepleted ? 80 : 17, limit: 80,
       remaining: sourceDepleted ? 0 : 63, depleted: sourceDepleted, resetsAt: now + 360 * min };
     tr.load = { [source]: { percent: 150, t: now }, 'gpt-5.6-terra': { percent: 30, t: now } };
+    if (options.queueThirdLane) {
+      const third = 'gpt-5.6-sol';
+      tr.models.push(third);
+      tr.quota.daily[third] = { used: 0, limit: 80, remaining: 80, resetsAt: now + 360 * min };
+      tr.load[third] = { percent: 10, t: now };
+    }
   }
   if (options.strong && options.ttName) {
     assert.equal(source, SOL);
@@ -182,8 +188,13 @@ const run = (label, config = {}, flags = [], options = {}) => {
   if (options.strong) {
     const routed = JSON.parse(execFileSync(process.execPath, [path.join(scripts, 'route.mjs'),
       ...routeArgs, '--owner', 'c2987dae-1fac-5a84-a312-a29117f1b8c7', '--json'], { env, encoding: 'utf8' }));
-    assert.equal(routed.queuePatienceMin, 15, JSON.stringify(routed.shortWhy));
+    assert.equal(routed.queuePatienceMin, 20, JSON.stringify(routed.shortWhy));
     assert.deepEqual([routed.pick.account, routed.pick.model], [sourceAccount, source]);
+    if (options.savedPatience != null) {
+      const flag = routed.pick.workerArgs.indexOf('--queue-patience-min');
+      assert.ok(flag >= 0);
+      routed.pick.workerArgs[flag + 1] = String(options.savedPatience);
+    }
     command.splice(3, command.length - 3, ...routed.pick.workerArgs, 'Read brief.md and follow it.');
   }
   const r = spawnSync(process.execPath, command, childOptions);
@@ -201,19 +212,20 @@ const run = (label, config = {}, flags = [], options = {}) => {
 };
 const verifySecondQueue = companyNextOptions => {
   const secondQueue = run('strong-second-company-deadline', {
-    queueAgeMin:15,samples:[[0,780],[15*min,780]],queueAccounts:[companyNextOptions.ttName],
+    queueAgeMin:20,samples:[[0,780],[20*min,780]],queueAccounts:[companyNextOptions.ttName],
     readyOnHop:true,metadataOnHop:true,sourceInterruptDelayMs:250,
-  },[],{...companyNextOptions,timeoutMs:45000});
+  },[],{...companyNextOptions,queueThirdLane:true,timeoutMs:45000});
   assert.equal(secondQueue.status,0,secondQueue.stderr+secondQueue.stdout);
   const secondHops=secondQueue.rows.filter(row=>row.kind==='reroute');
   assert.deepEqual(secondHops.map(row=>row.depth),[1,2]);
   assert.equal(secondHops[1].from.account,companyNextOptions.ttName);
+  assert.deepEqual([secondHops[1].to.account, secondHops[1].to.model], ['trae', 'gpt-5.6-sol']);
   assert.equal(secondHops[1].from.workStarted,false,'ready and metadata do not disarm the second deadline');
-  assert.ok(secondHops[1].from.waitedMin>=15&&secondHops[1].from.waitedMin<16);
+  assert.ok(secondHops[1].from.waitedMin>=20&&secondHops[1].from.waitedMin<21);
   assert.equal(secondQueue.calls.filter(call=>call.method==='turn/interrupt').length,2);
 };
 const verifyStrongRetry = (options,timeout=false) => {
-  const retried=run(timeout?'strong-timeout-then-retry':'strong-rejected-then-retry',{queueAgeMin:15,samples:[[0,100],[15*min,100]],
+  const retried=run(timeout?'strong-timeout-then-retry':'strong-rejected-then-retry',{queueAgeMin:20,samples:[[0,100],[20*min,100]],
     rejectReplacementOnce:!timeout,startTimeoutOnce:timeout,retryAfterRejection:true},[],{...options,disableAutoChoice:true,timeoutMs:45000});
   assert.equal(retried.status,0,retried.stderr+retried.stdout);
   assert.equal(retried.calls.find(row=>row.method==='fixture/retry-before-backoff')?.count,1,'a one-minute tick cannot shorten the two-minute backoff');
@@ -303,7 +315,7 @@ try {
   const retry = JSON.parse(fs.readFileSync(path.join(hopped.task, 'reroute.json'))).route;
   const cursorRows = retry.plan.trace.candidates.filter(r => r.candidate.accountId === 'cursor');
   assert.ok(cursorRows.length && cursorRows.every(r => r.predicates.some(p => p.reason?.code === 'CAPABILITY_GIT_WRITE')));
-  for (const capacity of ['priority', 15, 16]) {
+  for (const capacity of ['priority', 20, 21]) {
     const latest='gpt-6.2-sol';
     const switched=run(`early-sol-switch-${capacity}`,{queueAgeMin:5,samples:[[0,71],[5*min,71]]},
       [],{source:latest,earlySolSwitch:capacity,canonical:true,ttReady:true,category:'implement'});
@@ -313,17 +325,18 @@ try {
     assert.equal(cancellationResult,'confirmed-interrupted-no-work');
     const recovery=JSON.parse(fs.readFileSync(path.join(switched.task,'reroute.json')));
     const older = recovery.candidateTrace.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === SOL && r.candidate.effort === 'high');
-    assert.deepEqual([to.account,to.model],capacity===16?['ttadk',latest]:['trae',SOL],
+    assert.deepEqual([to.account,to.model],capacity===21?['ttadk',latest]:['trae',SOL],
       `6.1 capacity: ${capacity}; start: ${older?.estimate.startDelayMin}; ${older?.predicates.filter(p => !p.ok).map(p => p.reason?.code)}`);
     assert.equal(routeFlag(recovery.routeArgs,'actual'),null,'the queue source is not a prior quality tuple');
   }
   const strongOptions = { strong: true, source: 'gpt-6.2-sol' };
-  const strong = run('strong-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], strongOptions);
+  const strong = run('strong-20-minutes', { queueAgeMin: 20, samples: [[0, 100], [20 * min, 100]] }, [],
+    { ...strongOptions, disableAutoChoice:true, savedPatience:15 });
   assert.equal(strong.status, 0, strong.stderr + strong.stdout);
   const strongHop = strong.rows.find(row => row.kind === 'reroute');
   assert.equal(strongHop.automatic, true);
   assert.equal(strongHop.decision, 'C-20261201-25');
-  assert.ok(strongHop.from.waitedMin>=15&&strongHop.from.waitedMin<16);
+  assert.ok(strongHop.from.waitedMin>=20&&strongHop.from.waitedMin<21);
   assert.equal(strongHop.from.workStarted, false);
   assert.equal(strongHop.waitMinutes,strongHop.from.waitedMin);
   assert.equal(strongHop.cancellationResult,'confirmed-interrupted-no-work');
@@ -340,46 +353,55 @@ try {
   assert.equal(routeFlag(strongRecovery.routeArgs, 'failures'), '0');
   assert.equal(routeFlag(strongRecovery.routeArgs, 'exclude-lane'), `trae:${strongOptions.source}`);
   verifyStrongRetry(strongOptions);
-  const hard = run('strong-hard-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [],
-    { strong: true, source: ASTRA });
+  const personalExplicit = run('strong-personal-explicit-only',
+    { queueAgeMin:20, samples:[[0,100],[20*min,100]], complete:true }, [], strongOptions);
+  assert.equal(personalExplicit.status,0,personalExplicit.stderr+personalExplicit.stdout);
+  assert.ok(personalExplicit.calls.every(call=>call.method!=='turn/interrupt'));
+  assert.ok(personalExplicit.rows.every(row=>row.kind!=='reroute'));
+  const personalNotice = fs.readFileSync(path.join(personalExplicit.dir,'worker-events.jsonl'),'utf8')
+    .trim().split('\n').map(JSON.parse).find(row=>row.options?.some(option=>option.account==='main'));
+  assert.ok(personalNotice,'standing personal quota remains available as an explicit option');
+  const hard = run('strong-hard-20-minutes', { queueAgeMin: 20, samples: [[0, 100], [20 * min, 100]] }, [],
+    { strong: true, source: ASTRA, disableAutoChoice:true });
   assert.equal(hard.status, 0, hard.stderr + hard.stdout);
   const hardHop = hard.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([hardHop.from.model, hardHop.to.account, hardHop.to.model], [ASTRA, 'main', 'gpt-6.2-astra']);
-  const fallbackSol = run('strong-61-sol-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [],
-    { strong: true, source: 'gpt-6.1-sol' });
+  const fallbackSol = run('strong-61-sol-20-minutes', { queueAgeMin: 20, samples: [[0, 100], [20 * min, 100]] }, [],
+    { strong: true, source: 'gpt-6.1-sol', disableAutoChoice:true });
   assert.equal(fallbackSol.status, 0, fallbackSol.stderr + fallbackSol.stdout);
   const fallbackSolHop = fallbackSol.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([fallbackSolHop.from.model, fallbackSolHop.to.account, fallbackSolHop.to.model], ['gpt-6.1-sol', 'main', 'gpt-6.2-sol']);
   const ttOptions = { strong: true, source: SOL, ttName: 'ttadk-strong', ttReady: true, traeQueuePosition:9 };
   const ttBeforeDeadline = run('strong-ttadk-before-deadline', {
-    queueAgeMin: 14, samples: [[0, 1000], [14 * min, 999]], complete: true,
+    queueAgeMin: 16, samples: [[0, 1000], [16 * min, 999]], complete: true,
   }, [], ttOptions);
   assert.equal(ttBeforeDeadline.status, 0, ttBeforeDeadline.stderr + ttBeforeDeadline.stdout);
   assert.equal(ttBeforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
-  const ttStrong = run('strong-ttadk-15-minutes', { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], ttOptions);
+  const ttStrong = run('strong-ttadk-20-minutes', { queueAgeMin: 20, samples: [[0, 100], [20 * min, 100]] }, [],
+    { ...ttOptions, disableAutoChoice:true });
   assert.equal(ttStrong.status, 0, ttStrong.stderr + ttStrong.stdout);
-  assert.match(ttStrong.stdout, /C-20261201-25: TTADK confirmed-interrupted-no-work after 15\.[0-9] min/);
+  assert.match(ttStrong.stdout, /C-20261201-25: TTADK confirmed-interrupted-no-work after 20\.[0-9] min/);
   const ttStrongHop = ttStrong.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([ttStrongHop.from.account,ttStrongHop.from.model,ttStrongHop.from.workStarted],[ttOptions.ttName,SOL,false]);
-  assert.ok(ttStrongHop.from.waitedMin>=15&&ttStrongHop.from.waitedMin<16);
+  assert.ok(ttStrongHop.from.waitedMin>=20&&ttStrongHop.from.waitedMin<21);
   assert.deepEqual([ttStrongHop.to.account, ttStrongHop.to.model, ttStrongHop.decision, ttStrongHop.automatic],
     ['main', 'gpt-6.2-sol', 'C-20261201-25', true], 'personal is used when no company lane remains eligible');
   assert.equal(ttStrong.calls.filter(call => call.method === 'turn/interrupt').length, 1);
   const companyNextOptions = { strong: true, source: SOL, sourceAccount: 'trae', ttName: 'ttadk-next',
     ttReady: true, traeQueuePosition: 7 };
-  const companyNext = run('strong-company-next-15-minutes',
-    { queueAgeMin: 15, samples: [[0, 100], [15 * min, 100]] }, [], companyNextOptions);
+  const companyNext = run('strong-company-next-20-minutes',
+    { queueAgeMin: 20, samples: [[0, 100], [20 * min, 100]] }, [], companyNextOptions);
   assert.equal(companyNext.status, 0, companyNext.stderr + companyNext.stdout);
   const companyNextHop = companyNext.rows.find(row => row.kind === 'reroute');
   assert.deepEqual([companyNextHop.from.account, companyNextHop.to.account, companyNextHop.to.model],
     ['trae', companyNextOptions.ttName, SOL], 'a confirmed no-work lane advances to the next company candidate');
   verifySecondQueue(companyNextOptions);
   const measuredLegacy=run('strong-measured-remaining-wait',{
-    queueAgeMin:5,samples:[[0,21],[5*min,16]],
+    queueAgeMin:5,samples:[[0,26],[5*min,21]],
   },[],{...companyNextOptions,disableAutoChoice:true});
   assert.equal(measuredLegacy.status,0,measuredLegacy.stderr+measuredLegacy.stdout);
   assert.equal(measuredLegacy.calls.filter(call=>call.method==='turn/interrupt').length,1,
-    'a five-minute drain measurement with 16 minutes remaining switches on the legacy strong path');
+    'a five-minute drain measurement with 21 minutes remaining switches on the legacy strong path');
   const strongNotice=run('strong-notice-before-deadline',{
     queueAgeMin:5,samples:[[0,780]],quiet:true,quietKeepAliveMs:1200,complete:true,
   },[],strongOptions);
@@ -399,13 +421,13 @@ try {
   const midNoticeEvents=fs.readFileSync(path.join(strongMidNotice.dir,'worker-events.jsonl'),'utf8').split('\n').filter(Boolean).map(JSON.parse);
   assert.ok(midNoticeEvents.some(row=>row.kind==='queue-stalled'&&row.phase==='mid-turn'));
   assert.equal(strongMidNotice.calls.some(call=>call.method==='turn/interrupt'),false,'real work stays protected during requeue');
-  const beforeDeadline = run('strong-before-deadline', {
-    queueAgeMin: 14, samples: [[0, 1000], [14 * min, 999]], complete: true,
-  }, [], strongOptions);
+  const beforeDeadline = run('strong-before-deadline-with-old-patience', {
+    queueAgeMin: 16, samples: [[0, 1000], [16 * min, 999]], complete: true,
+  }, [], { ...strongOptions, disableAutoChoice:true, savedPatience:15 });
   assert.equal(beforeDeadline.status, 0, beforeDeadline.stderr + beforeDeadline.stdout);
   assert.equal(beforeDeadline.calls.some(call => call.method === 'turn/interrupt'), false);
   const started = run('strong-started', {
-    queueAgeMin: 16, samples: [[0, 100], [16 * min, 100]], readWork: true, complete: true,
+    queueAgeMin: 21, samples: [[0, 100], [21 * min, 100]], readWork: true, complete: true,
   }, [], strongOptions);
   assert.equal(started.status, 0, started.stderr + started.stdout);
   assert.equal(started.calls.some(call => call.method === 'turn/interrupt'), false);
@@ -748,14 +770,14 @@ try {
   verifyStrongRetry({strong:true,source:'gpt-6.2-sol'},true);
   for(const sourceWorkInterruptDelayMs of [0,700,1500]) {
     const r=run(`strong-work-then-interrupt-${sourceWorkInterruptDelayMs}`,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs,
-      queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+      queueAgeMin:20,samples:[[0,100],[20*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
     assert.equal(r.status,0,r.stderr+r.stdout);
     assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'interrupted-work-unconfirmed');
     assert.deepEqual(r.calls.filter(c=>c.method==='turn/interrupt').map(c=>c.params.threadId),['fixture']);
     assert.match(r.stdout,/final: DONE automatic replacement/);
   }
   const late=run('strong-work-then-interrupt-4600',{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:4600,lateInterruptRecovery:true,
-    queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+    queueAgeMin:20,samples:[[0,100],[20*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
   assert.equal(late.status,0,late.stderr+late.stdout);
   assert.equal(late.rows.find(row=>row.kind==='reroute')?.cancellationResult,'confirmed-late-interrupt');
   assert.equal(recovery(late).depth,1,'re-dispatch is the same hop');
@@ -773,7 +795,7 @@ try {
   ]) {
     const r=run('strong-late-'+label,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:8000,lateInterruptRecovery:true,
       lateGuard,virtualLateMs,completedFirstSuccessor,idleLookingSource:label.startsWith('idle'),
-      queueAgeMin:15,samples:[[0,100],[15*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
+      queueAgeMin:20,samples:[[0,100],[20*min,100]]},[],{strong:true,source:'gpt-6.2-sol',disableAutoChoice:true});
     const recovers=label.startsWith('idle');
     assert.equal(r.status,recovers||completedFirstSuccessor?0:1,r.stderr+r.stdout);
     assert.equal(r.calls.filter(c=>c.method==='turn/start').length,recovers?3:2,label);

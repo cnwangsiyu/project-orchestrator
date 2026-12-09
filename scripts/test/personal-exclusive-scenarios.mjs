@@ -108,10 +108,10 @@ try {
     const raw = fixture(0, true);
     raw.accounts.find(a => a.id === 'ttadk').providerDenied = true;
     for (const l of raw.lanes.filter(l => l.accountId === 'trae')) {
-      Object.assign(l, { mode: 'low-priority', readyAt: null, position: 15, drainPerMin: 1, queueState: 'queued' });
+      Object.assign(l, { mode: 'low-priority', readyAt: null, position: 20, drainPerMin: 1, queueState: 'queued' });
     }
     assert.equal(run(raw).plan.primary.candidate.accountId, 'trae');
-    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 16;
+    for (const l of raw.lanes.filter(l => l.accountId === 'trae')) l.position = 21;
     assert.equal(run(raw).plan.primary.candidate.accountId, 'main');
   });
   check('W746 infra retry: unavailable company capacity overflows to healthy main, not b', () => {
@@ -146,10 +146,10 @@ try {
     Object.assign(astra, { readyAt: NOW, position: 0, drainPerMin: 1, queueState: 'ready' });
     Object.assign(sol, { position: null, drainPerMin: null, queueState: null });
     checkOverflow(); // Unknown start no longer admits a low-priority Sol lane.
-    Object.assign(sol, { position: 16, drainPerMin: 1, queueState: 'queued' });
+    Object.assign(sol, { position: 21, drainPerMin: 1, queueState: 'queued' });
     checkOverflow();
-    sol.position = 15;
-    assert.equal(run(raw, retry).view.pick.model, companySol, 'fifteen minutes remains eligible');
+    sol.position = 20;
+    assert.equal(run(raw, retry).view.pick.model, companySol, '20 minutes remains eligible');
     Object.assign(sol, { loadPercent: 42, position: 0, queueState: 'ready' });
     const ready = run(raw, retry).view.pick;
     assert.equal(ready.account, 'trae'); assert.equal(ready.model, companySol);

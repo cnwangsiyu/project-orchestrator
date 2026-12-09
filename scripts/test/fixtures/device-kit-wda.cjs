@@ -31,6 +31,7 @@ module.exports = ({ port, bundle, s }) => {
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+    if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
       if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
@@ -88,6 +89,9 @@ module.exports = ({ port, bundle, s }) => {
         (scene.secure ? '<XCUIElementTypeSecureTextField visible="true"/>' : '') +
         '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';
     } else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
+    else if (route === '/screenshot' && s.wdaObservation) value = s.wdaBadImage ? 'not png' :
+      Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex').toString('base64');
+    else if (route === '/screenshot') value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
       require('node:assert/strict').match(body.value, /^\/\/XCUIElementTypeApplication\[@name='SpringBoard'\]\/\/XCUIElementTypeAlert/);
       preciseSwitch = body.value.includes('//XCUIElementTypeSwitch');

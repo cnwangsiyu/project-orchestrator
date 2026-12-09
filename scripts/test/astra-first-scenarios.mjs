@@ -135,7 +135,7 @@ try {
     const o = routePure(task, createSnapshot(measured(base)));
     assert.equal(o.primary.candidate.modelId, ASTRA, 'records outside the actual retry floor do not displace free Astra'); checks++;
   }
-  console.log('PASS hard: priority-aware Astra admission, exact daily units, 100% load/15-minute queue/stall thresholds, Sol TRAE/TTADK fallback, exclusions/capabilities/expiry');
+  console.log('PASS hard: priority-aware Astra admission, exact daily units, 100% load/20-minute queue/stall thresholds, Sol TRAE/TTADK fallback, exclusions/capabilities/expiry');
 
   for (const [previous, expected] of [['high', 'xhigh'], ['xhigh', 'max']]) {
     const args = [...hard, '--failures', '1', '--actual', `codex:${ASTRA}:${previous}@trae`];

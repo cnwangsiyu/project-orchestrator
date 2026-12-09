@@ -56,6 +56,23 @@ if "TreeUsage" not in globals():
     process_argv = _usage_module.process_argv
     job_flags = _usage_module.job_flags
 
+if "sim_alert_suppressed" not in globals():
+    _boot_spec = importlib.util.spec_from_file_location("sim_boot_cost", Path(__file__).parents[1]/"res/sim_boot_cost.py")
+    _boot_module = importlib.util.module_from_spec(_boot_spec)
+    _boot_spec.loader.exec_module(_boot_module)
+    sim_alert_suppressed = _boot_module.sim_alert_suppressed
+    sim_begin = _boot_module.sim_begin
+
+
+def managed_simulators(project):
+    if "SIM_DEVICE_SOURCE" in globals():
+        namespace={"__name__":"kit_sim_metadata","SIM_BOOT_POLICY":SIM_BOOT_POLICY}
+        exec(SIM_DEVICE_SOURCE,namespace)
+        return namespace["list_devices"](project)
+    spec=importlib.util.spec_from_file_location("sim_devices",Path(__file__).parents[1]/"res/sim_devices.py")
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module.list_devices(project)
+
 OFFLINE_PROFILE = """(version 1)
 (allow default)
 (deny network*)
@@ -475,6 +492,9 @@ def isolation(run, cores, offline=False, *, build_settings=None):
     jobs = str(max(1,math.floor(cores)))
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
     for folder in paths.values(): folder.mkdir(mode=0o700,exist_ok=True)
+    if "SIM_DEVICE_SOURCE" in globals():
+        (paths["bin"]/"kit-sim.py").write_text(SIM_DEVICE_SOURCE)
+        (paths["bin"]/"simulator-costs.json").write_text(json.dumps(SIM_BOOT_POLICY))
     wrapper = paths["bin"]/"xcodebuild"
     script = '''#!/bin/bash
 passthrough=0
@@ -655,17 +675,20 @@ def nested_sandbox_failed(file):
     return False
 
 
-def active_simulators():
+def active_simulators(project=None):
     devices = json.loads(command(["/usr/bin/xcrun", "simctl", "list", "devices", "--json"], timeout=4))["devices"]
     active = set()
     for group in devices.values():
         for device in group:
             if device["state"] in ("Booted", "Booting", "Shutting Down"):
                 active.add(str(uuid.UUID(device["udid"])).upper())
+    if project:
+        active.update(str(uuid.UUID(row["udid"])).upper() for row in managed_simulators(project)
+                      if row["state"] in ("Booted","Booting","Shutting Down"))
     return active
 
 
-def simulator_families(rows, own, known):
+def simulator_families(rows, own, known, project=None):
     """Map a simulator UDID to its launchd_sim, then walk host PPIDs."""
     candidates = {pid for pid, row in rows.items() if row["command"] == "launchd_sim"}
     if not candidates:
@@ -688,7 +711,9 @@ def simulator_families(rows, own, known):
         # Some runtimes omit the UDID from launchd_sim's argv. Resolve host
         # PIDs via this exact device's launchctl domain (no labels or args kept).
         try:
-            labels = command(["/usr/bin/xcrun", "simctl", "spawn", udid, "/bin/launchctl", "list"], timeout=2)
+            managed=[row for row in managed_simulators(project) if row["udid"].upper()==udid] if project else []
+            prefix=["--set",managed[0]["set"]] if managed else []
+            labels = command(["/usr/bin/xcrun", "simctl", *prefix, "spawn", udid, "/bin/launchctl", "list"], timeout=2)
         except (OSError, subprocess.SubprocessError):
             continue
         roots = set()
@@ -715,9 +740,10 @@ def simulator_families(rows, own, known):
 
 
 class RunSimulators:
-    def __init__(self, run, limit):
+    def __init__(self, run, limit, project=None):
         self.run, self.limit = run, limit
-        self.baseline = active_simulators() if limit else set()
+        self.project=project
+        self.baseline = active_simulators(project) if limit and project else active_simulators() if limit else set()
         self.owned = set()
         self.active = set()
         self.unmapped = set()
@@ -726,7 +752,7 @@ class RunSimulators:
             self.record()
 
     def refresh(self):
-        self.active = active_simulators() - self.baseline if self.limit else set()
+        self.active = ((active_simulators(self.project) if self.project else active_simulators()) - self.baseline) if self.limit else set()
         new = self.active - self.owned
         self.owned.update(new)
         self.roots = {udid: pid for udid, pid in self.roots.items() if udid in self.active}
@@ -735,7 +761,8 @@ class RunSimulators:
         return self.active
 
     def record(self):
-        atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned)))
+        atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
+               **({"managedProject":self.project} if self.project else {})))
 
     def summary(self):
         return dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
@@ -749,12 +776,16 @@ def clean_simulators(run):
     # Never issue a shutdown for a baseline or unobserved post-run boot.
     baseline = set(state["baseline"])
     owned = set(state["owned"]) - baseline
-    requested = sorted(active_simulators() & owned)
+    project=state.get("managedProject")
+    inventory=lambda: active_simulators(project) if project else active_simulators()
+    managed={row["udid"].upper():row for row in managed_simulators(project)} if project else {}
+    requested = sorted(inventory() & owned)
     for udid in requested:
-        try: command(["/usr/bin/xcrun", "simctl", "shutdown", udid], timeout=8)
+        prefix=["--set",managed[udid]["set"]] if udid in managed else []
+        try: command(["/usr/bin/xcrun", "simctl", *prefix, "shutdown", udid], timeout=8)
         except subprocess.SubprocessError: pass  # The exact post-state decides.
     deadline = time.monotonic() + 12
-    while (active := active_simulators() - baseline) & owned and time.monotonic() < deadline:
+    while (active := inventory() - baseline) & owned and time.monotonic() < deadline:
         time.sleep(0.5)
     if active:
         raise CleanupUnproved("new simulators still active or ownership unproved; retained")
@@ -816,9 +847,13 @@ def execute_owned(data):
     build_settings = data.get("buildSettings")
     cores = data.get("cores", 4)
     task_env = isolation(run, cores, offline=bool(snapshot), build_settings=build_settings)
-    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0))
+    managed_project=data.get("simProject") or data.get("simManagedProject")
+    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0),managed_project)
     task_env["MINI2_MAX_BOOTED_SIMULATORS"] = str(simulators.limit)
-    usage = TreeUsage(data["runId"], cores)
+    priced={"simBoot":data["simBoot"]} if data.get("simBoot") else {}
+    if priced and data.get("simBootStartsOnExecute"):
+        priced=sim_begin(priced)
+    usage = TreeUsage(data["runId"], cores,alert_suppressed=lambda at:sim_alert_suppressed(priced,at))
     simulator_over = False
     unknown_owned = set()
     # The account's toolchain setup may define cache/parallelism defaults. Task
@@ -828,6 +863,8 @@ def execute_owned(data):
               + ' '.join(name+'='+shlex.quote(value) for name,value in task_env.items())
               + ' HOME="$MINI2_TASK_HOME" PATH="$MINI2_TASK_BIN:$PATH" && exec "$@"')
     shell = ["/bin/bash", "-e", "-c", data["command"]]
+    if data.get("simProject"):
+        shell=["/usr/bin/python3",str(run/"bin/kit-sim.py"),"run","--project",data["simProject"],"--",*shell]
     if snapshot:
         shell = [*OFFLINE_SANDBOX, *shell]
     with (run/"build.log").open("xb") as log:
@@ -882,7 +919,7 @@ def execute_owned(data):
                     table = tree_ps()
                     active = simulators.refresh()
                     simulator_over = len(active) > simulators.limit
-                    sim_family, matched = simulator_families(table, active, simulators.roots) if active else (set(), set())
+                    sim_family, matched = simulator_families(table, active, simulators.roots,managed_project) if active else (set(), set())
                     simulators.unmapped.update(active - matched)
                     reused = leader and child.pid in table and child.poll() is not None
                     group = {pid for pid, row in table.items() if not reused and row["pgid"] == spawn["pgid"]}
@@ -1211,7 +1248,7 @@ def require_terminal_absence(run, run_id):
     """Retry an old identity observation only after every recorded PID is gone."""
     receipt=run_file(run,"receipt.json")
     if (receipt.get("runId") != run_id or type(receipt.get("exit")) is not int
-            or receipt.get("cleanupReady") is not False or receipt.get("failure") != "process-identity-changed"
+            or receipt.get("cleanupReady") is not False or receipt.get("failure") not in ("process-identity-changed", "process-or-metric-evidence-unavailable")
             or receipt.get("remaining") != []):
         raise RuntimeError("terminal identity evidence missing; retained")
     tracked=run_file(run,"tracked.json")
@@ -1367,6 +1404,66 @@ def inspect_run(run_id, expected, *, probe=True):
     return dict(result, boot=boot, sameBoot=process.get("boot")==boot if process else None, recorded=current, openFiles=probe)
 
 
+def aborted_run_absence(run, run_id):
+    baseline = reconciliation_baseline(run)
+    captured = baseline.get("capturedAtUsec")
+    process = run_file(run, "process.json")
+    if type(captured) is not int or captured <= 0 or process.get("boot") != baseline["boot"]:
+        raise RuntimeError("aborted run baseline missing; retained")
+    records = [process.get(role) for role in ("leader", "supervisor")]
+    if any(not isinstance(row, dict) or type(row.get("pid")) is not int or row["pid"] <= 1 for row in records):
+        raise RuntimeError("aborted process record missing; retained")
+    if (run/"tracked.json").exists():
+        tracked = run_file(run, "tracked.json")
+        if not isinstance(tracked, list): raise RuntimeError("invalid aborted tracking evidence")
+        records += tracked
+    for row in records:
+        if stable_identity(row["pid"]) is not None:
+            raise RuntimeError("aborted PID still present or reused; retained")
+    current = processes()
+    ownership = {version: False for row in baseline["processes"].values()
+                 for version in (row["version"], row["originalParentVersion"])}
+    for row in records: ownership[row["version"]] = True
+    ancestors = set()
+    pid = os.getpid()
+    while pid in current and pid not in ancestors:
+        ancestors.add(pid)
+        ownership[current[pid]["version"]] = False
+        pid = current[pid]["ppid"]
+    remaining = attributed(current, ownership)
+    if any(pid not in ancestors for pid in remaining):
+        raise RuntimeError("aborted descendants still present; retained")
+    if any(pid not in ancestors and row["uid"] == os.getuid() and row["version"] not in ownership
+           and row["start"][0]*1000000 + row["start"][1] > captured for pid, row in current.items()):
+        raise RuntimeError("aborted process ancestry unresolved; retained")
+    return baseline
+
+
+def recover_aborted(data):
+    run = location(data["runId"], create=False)
+    intent = run_file(run, "intent.json")
+    if intent.get("runId") != data["runId"] or intent.get("slot") != data.get("slot") or data.get("artifactRequestEmpty") is not True:
+        raise RuntimeError("aborted recovery requires exact empty artifact request")
+    if (run/"receipt.json").exists() or not (run/"launched").exists():
+        raise RuntimeError("aborted recovery requires a launched run without a terminal receipt")
+    aborted_run_absence(run, data["runId"])
+    with execution_guard(run, intent.get("dynamic", False)):
+        done = run_file(run, "clean.json", optional=True)
+        if done is not None:
+            if done.get("runId") != data["runId"] or done.get("abortedWithoutTerminal") is not True:
+                raise RuntimeError("aborted cleanup receipt mismatch")
+            print(json.dumps(done)); return
+        baseline = aborted_run_absence(run, data["runId"])
+        uploads = owned_uploads(intent)
+        prove_no_open_files(run, None, False, uploads=uploads)
+        for name in SCRATCH: remove_owned_scratch(run, name)
+        for name in uploads: (run/name).unlink(missing_ok=True)
+        receipt = dict(runId=data["runId"], clean=True, at=time.time(), boot=baseline["boot"],
+                       abortedWithoutTerminal=True, terminalExit=None)
+        atomic(run/"clean.json", receipt)
+        print(json.dumps(receipt))
+
+
 def inspect(data):
     print(json.dumps([inspect_run(item["runId"],item["slot"],probe=data.get("probe",True)) for item in data["runs"]]))
 
@@ -1379,6 +1476,10 @@ if __name__ == "__main__":
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
     elif operation == "inspect": inspect(data)
-    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel"):
+    elif operation == "sim-list":
+        namespace={"__name__":"kit_sim_metadata","SIM_BOOT_POLICY":SIM_BOOT_POLICY}
+        exec(SIM_DEVICE_SOURCE,namespace)
+        print(json.dumps(namespace["list_devices"](data.get("project"))))
+    elif operation in ("prepare", "receive", "execute", "collect", "fetch", "clean", "finish", "reconcile", "waive_cleanup", "request_cancel", "recover_aborted"):
         globals()[operation](data)
     else: raise RuntimeError("unknown operation")

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Mismatches are observational except an unapproved company-to-personal replacement.
+// Refuse unrouted or mismatched worker starts before contacting a provider.
 import fs from 'node:fs';
 import path from 'node:path';
 import { auditLaunch, readRecords, rulesLog } from './lib/global-rules.mjs';
@@ -20,9 +20,9 @@ try {
     if (rows.length) fs.appendFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
     console.log(JSON.stringify({ attributed: rows.length, name: opts.attribute, owner: opts.owner }));
   } else {
-  if (!opts.name) throw Error('needs --name (nothing recorded); usage: --name <worker> --account <a> --model <m> [--project --effort --vendor --sandbox --role --routed-seat], or --attribute <name> --owner <id> --note <text>');
+  if (!opts.name) throw Error('needs --name (nothing recorded); usage: --name <worker> --account <a> --model <m> --effort <e> --sandbox <s> [--project --vendor --role --routed-seat], or --attribute <name> --owner <id> --note <text>');
   let seat;try {seat=opts['routed-seat']?JSON.parse(opts['routed-seat']):undefined;} catch {console.error('launch-audit: routed seat metadata invalid');}
   auditLaunch({ name: opts.name, project:opts.project, account: opts.account, model: opts.model, effort:opts.effort,vendor: opts.vendor,
-    sandbox: opts.sandbox, userOK: opts['user-ok'],role:opts.role,seat });
+    sandbox: opts.sandbox, userOK: opts['user-ok'],role:opts.role,seat,cwd:opts.cwd,taskDir:opts['task-dir'],owner:opts.owner });
   }
-} catch(e) { console.error(`launch-audit: ${e.message}`); process.exitCode=1; }
+} catch(e) { console.error(`launch-audit: ${e.message}`); process.exitCode=e.exitCode??1; }

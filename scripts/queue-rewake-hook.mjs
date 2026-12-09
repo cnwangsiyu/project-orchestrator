@@ -52,7 +52,7 @@ async function listen(input) {
   };
   const watchLogin = owner === LOGIN_ALERT_OWNER;
   const isWakeNotice = row => (watchLogin && isCompanyStatusWake(row) && !isLegacyCompanyOutageWake(row))
-    || (['queue-stalled','queue-waiting','queue-choice-failed','queue-cutover-blocked','queue-cutover-recovery'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
+    || (['queue-stalled','queue-waiting','queue-choice-applied','queue-choice-failed','queue-cutover-blocked','queue-cutover-recovery'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
   const hasNotice = state => state.pending.some(isWakeNotice);
   const initial = await snapshot();
   if (!check && !watchLogin && !hasNotice(initial) && !initial.running.some(row => !row.stale)) return;

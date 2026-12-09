@@ -294,9 +294,10 @@ class LocalCapacityTests(unittest.TestCase):
         for count in range(1,4):
             self.take("small-"+str(count),"light"); self.release("small-"+str(count))
             self.assertEqual(json.loads((self.root/"local-waiters/0000-head.json").read_text())["bypasses"],count)
+        self.write("sample.json",{**self.sample,"at":time.time(),"load5":9,"cpuIdleFraction":0.4})
         result=self.cli("take-build",*self.args("fourth","light"))
         self.assertNotEqual(result.returncode,0); self.assertIn("fifo",result.stderr)
-        self.write("sample.json",self.sample)
+        self.write("sample.json",{**self.sample,"at":time.time()})
         result=self.cli("take-build",*self.args("fitting","light"))
         self.assertNotEqual(result.returncode,0); self.assertIn("fifo",result.stderr)
 
@@ -402,7 +403,7 @@ class LocalCapacityTests(unittest.TestCase):
 
     def test_code_backup_bundles_helpers_for_runnable_rollback(self):
         backup=self.root/"code-backup"; backup.mkdir()
-        for name in ("res","host_records.py","host_samples.py","dynamic_capacity.py","mini2_control.py","mini2_link.py","mini2_monitor.py","local_control.py"):
+        for name in ("res","host_records.py","host_samples.py","dynamic_capacity.py","sim_boot_cost.py","simulator-costs.json","mini2_control.py","mini2_link.py","mini2_monitor.py","local_control.py"):
             shutil.copy2(self.res.parent/name,backup/name)
         result=subprocess.run([str(backup/"res"),"pool-capacity","local"],env=self.env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)

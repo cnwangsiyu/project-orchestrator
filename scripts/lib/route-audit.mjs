@@ -1,7 +1,7 @@
 import { candidateParts } from './pipeline/candidates.mjs';
 import { known } from './pipeline/common.mjs';
 import { traeQuotaBucket } from './trae-quota-aliases.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 
 // Persist names, reason codes and numeric observations, never raw provider data.
 export function candidateAudit(plan, snapshot) {
@@ -11,7 +11,7 @@ export function candidateAudit(plan, snapshot) {
     const admission = row.estimate.balance?.admission;
     const failures = row.predicates.filter(p => !p.ok);
     const schedulingCodes = row.estimate.stalled ? ['QUEUE_STALLED'] : admission && !admission.allowed ? ['TRAE_ADMISSION_DENIED']
-      : account.company && row.estimate.startDelayMin > TRAE_QUEUE_SKIP_MIN ? ['QUEUE_START_TOO_LATE'] : [];
+      : account.company && row.estimate.startDelayMin > QUEUE_NO_WORK_DEADLINE_MIN ? ['QUEUE_START_TOO_LATE'] : [];
     return { account: c.accountId, model: c.modelId, effort: c.effort, lane: c.laneId,
       result: failures.length || schedulingCodes.length ? 'exclude' : 'pass', reasonCodes: [...failures.map(p => p.reason.code),...schedulingCodes],
       ...(account.hubDrain ? { hubDrainExpiresAt: account.hubDrain.expiresAt } : {}),
