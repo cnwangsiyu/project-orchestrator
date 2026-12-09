@@ -111,7 +111,7 @@ const keys = ['route-args', 'auto-reroute-depth', 'owner', 'name', 'cwd', 'brief
   'queue-patience-min', 'alt', 'queue-alternative', 'queue-alt-start-min', 'background', 'require-model', 'no-auto-continue', 'model', 'effort', 'context',
   // Browser/desktop scope must survive a continuation: without it the hub answers every site approval with a decline
   // and the worker reports "The user declined approval" (VAK W304-queue-cancel-2, 2026-11-15).
-  'browser-origins', 'computer-use-apps', 'chrome-profile-dir','project','task','task-dir','role','routed-seat','sandbox','network','needs-res'];
+  'browser-origins', 'computer-use-apps', 'chrome-profile-dir','project','task','task-dir','report-file','role','routed-seat','sandbox','network','needs-res'];
 const launchFile = (account, thread) => {
   if (![account, thread].every((v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/.test(v)))
     throw Error('invalid public account/thread identifier');
@@ -123,7 +123,7 @@ const readLaunch = (file) => {
 };
 const launchDefaults = (opts, owner = opts.owner) => {
   const defaults = Object.fromEntries(keys.filter((key) => opts[key] !== undefined).map((key) => [key,
-    ['cwd', 'brief', 'log', 'out', 'task-dir'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
+    ['cwd', 'brief', 'log', 'out', 'task-dir', 'report-file'].includes(key) ? canonicalPath(opts[key]) : opts[key]]));
   if (owner) defaults.owner = owner;
   return defaults;
 };

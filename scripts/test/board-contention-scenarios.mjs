@@ -77,6 +77,11 @@ fs.readSync = (...args) => {
   assert.ok(elapsed < 5000, `16 sequential sets took ${elapsed}ms`);
   // A completion written after discovery must be caught by the coalesced follow-up.
   fs.appendFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify({ ...running, id: 'finished', event: 'finished', t: now + 1 }) + '\n');
+  // All eight initial requests may coalesce before the leader starts parsing.
+  // Request the follow-up after writing the late event, while that parse is
+  // still paused; child startup timing must not decide whether it is requested.
+  assert.ok(fs.existsSync(`${boardFile('contention')}.refresh.lock`));
+  fs.writeFileSync(`${boardFile('contention')}.refresh.pending`, '');
   fs.writeFileSync(parseRelease, 'ready\n');
   await completed;
   const board = readBoard('contention');

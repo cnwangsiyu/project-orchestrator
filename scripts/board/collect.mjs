@@ -206,7 +206,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     const project = row.project ?? projectForTitle(row.title, projectIds);
     if (row.hooksDead) {
       const since = Date.parse(row.hooksDeadSince);
-      issues.push({ level: 'bad', reason: `Hook 已失效${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
     }
     const unresolved = Date.parse(row.unresolvedSince);
     if (row.manualRespawnReason) {

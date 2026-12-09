@@ -7,7 +7,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CONTINUATION_POLL_MS as POLL, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
-  typedBlocker, waitForContinuation } from '../lib/continuation.mjs';
+  waitForContinuation } from '../lib/continuation.mjs';
+import { typedBlocker } from '../lib/board-blocker.mjs';
 import { readBoard, setTask, mutateBoard, refreshBoard } from '../lib/task-board.mjs';
 import { continuationProject, projectForTitle } from '../lib/continuation-context.mjs';
 import { appendEvent, readAck } from '../lib/worker-events.mjs';
@@ -35,9 +36,9 @@ assert.equal(projectForTitle('Webview unrelated 主对话', []), null, 'aliases 
 assert.equal(projectForTitle('VAK 主对话', ['VAK']), null, 'ambiguous names stay unresolved');
 
 for (const type of ['user', 'device:iphone11', 'dep:build.1', 'external:QA approval', 'time:2026-12-02T12:00:00Z'])
-  assert.ok(typedBlocker(type), type);
+  assert.ok(typedBlocker(type, { legacy: true }), type);
 for (const type of ['', 'waiting for previous step', 'dep:', 'dep:no id', 'device: ', 'external:', 'time:tomorrow', 'time:2026-12-02'])
-  assert.equal(typedBlocker(type), null, type);
+  assert.equal(typedBlocker(type, { legacy: true }), null, type);
 
 assert.deepEqual(issues([
   task('queued', { next: '' }), task('manual', { state: 'review' }), task('free-text', { state: 'blocked', blocker: 'previous step' }),
@@ -45,7 +46,7 @@ assert.deepEqual(issues([
   task('external', { blocker: 'external:QA approval' }),
 ]).filter(row => row.ready).map(row => row.task), ['queued', 'manual', 'free-text']);
 assert.equal(issues([task('incomplete', { ...active, state: 'running', next: '' })])[0].incomplete, true);
-assert.deepEqual(issues([task('parked', { state: 'parked', note: 'deferred by owner' })]), []);
+assert.deepEqual(issues([task('parked', { state: 'parked', note: 'deferred by owner', blocker: 'external:deferred by owner' })]), []);
 assert.equal(issues([task('parked', { state: 'parked' })])[0].parkedReasonMissing, true);
 
 assert.deepEqual(issues([
@@ -53,7 +54,7 @@ assert.deepEqual(issues([
   task('failed', { state: 'blocked', auto: { workers: [run('failed')] } }),
   task('peer', { ...active, state: 'running', auto: { workers: [run('running'), run('finished')] } }),
   task('ack', { auto: { workers: [run('finished')] }, orchestratorUpdatedAt: iso(now) }),
-]).filter(row => row.pendingResult).map(row => row.task), ['review', 'failed', 'peer']);
+]).filter(row => row.invalidBlocker).map(row => row.task), ['review', 'failed']);
 
 const released = issues([
   task('done', { state: 'done' }), task('dependency', { state: 'blocked', blocker: 'dep:done' }),
@@ -65,7 +66,7 @@ const released = issues([
 assert.deepEqual(released.map(row => row.task), ['dependency', 'elapsed', 'archived']);
 assert.ok(released.every(row => row.ready && row.released));
 assert.deepEqual(issues([task('cancelled', { state: 'cancelled' }), task('done', { state: 'done' }),
-  task('device', { state: 'blocked', blocker: 'device:s21' }), task('live', active)]), []);
+  task('device', { state: 'blocked', blocker: 'resource:s21' }), task('live', active)]), []);
 
 assert.deepEqual(issues([wait])[0].items, [null]);
 assert.deepEqual(issues([task('ask', { state: 'blocked', blocker: 'user' })])[0].items, [null]);
@@ -137,7 +138,7 @@ try {
   setTask(project, taskId, { next: 'a new action' }, now + 2 * HOUR + 1);
   assert.equal(continuationCounts(await readContinuation(project, { now: now + 2 * HOUR + 1 })).nudgedWithoutProgress, 0);
   assert.equal(await nudgeContinuation(project, now + 2 * HOUR + 1), '', 'editing does not bypass the cooldown');
-  setTask(project, taskId, { state: 'parked', note: 'deferred by owner' }, now + 2 * HOUR + 2);
+  setTask(project, taskId, { state: 'parked', note: 'deferred by owner', blocker: 'external:deferred' }, now + 2 * HOUR + 2);
   assert.equal(await nudgeContinuation(project, now + 3 * HOUR), '', 'parked with reason stops reminders');
 
   mutateBoard('cap', board => { board.tasks = Array.from({ length: 25 }, (_, i) => task(`cap-${i}`)); });
@@ -196,7 +197,7 @@ try {
   const auto = readBoard('busy').tasks.find(row => row.id === 'auto-result');
   assert.equal(auto.title, auto.id);
   assert.equal(auto.orchestratorUpdatedAt, null, 'launch-created task was never edited by its orchestrator');
-  assert.ok((await readContinuation('busy', { now })).issues.find(row => row.task === auto.id)?.pendingResult);
+  assert.deepEqual((await readContinuation('busy', { now })).workerItems, [], 'board projections alone cannot create dispositions');
   const emit = name => appendEvent({ owner, event: 'finished', runId: name, name, account: 'fixture' });
   const event = emit('fresh-worker-event');
   const busyInput = { session_id: owner, session_title: 'busy 主对话' };
@@ -206,7 +207,7 @@ try {
   const reason = JSON.parse(delivered.stdout).reason;
   assert.match(reason, /fresh-worker-event/);
   assert.match(reason, /ready.*start it now/);
-  assert.match(reason, /auto-result.*process the finished worker result/);
+  assert.match(reason, /Undisposed worker items.*\n- fresh-worker-event/);
   assert.equal(reason.split('Task board continuation.').length - 1, 1);
   assert.ok(readAck(owner).delivered[event.id], 'worker event is acknowledged alongside its reminder');
   const states = JSON.parse(await fs.readFile(path.join(process.env.RULES_SHARED, 'board/continuation/busy.json')));

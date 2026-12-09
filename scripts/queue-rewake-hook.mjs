@@ -38,9 +38,8 @@ async function listen(input) {
   let project = boardOwner ? resolveProject() : null;
   const check = boardOwner ? async () => {
     project ??= resolveProject();
-    if (!project) return '';
     return withWake(async () => {
-      const reason = await nudgeContinuation(project).catch(() => '');
+      const reason = await nudgeContinuation(project, Date.now(), { owner }).catch(() => '');
       if (reason) await writeReason(reason);
       return reason;
     }, '');

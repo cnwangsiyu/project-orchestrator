@@ -45,6 +45,10 @@ if (!args.includes('--sandbox') || args[args.indexOf('--sandbox') + 1] !== 'enab
   || !args.includes('--trust') || !['-low', '-medium', '-high', '-xhigh', '-max'].some(suffix => model.endsWith(suffix)) || (prompt.endsWith('read-only') && !args.includes('ask'))) process.exit(18);
 const id = resume || 'chat-' + process.pid;
 const send = row => console.log(JSON.stringify({ session_id: id, ...row }));
+const success = result => {
+  fs.writeFileSync(${JSON.stringify(path.join(task, 'report.md'))}, 'DONE\\n\\n## Summary\\n\\n' + result + '\\n');
+  send({ type: 'result', subtype: 'success', is_error: false, result });
+};
 send({ type: 'system', subtype: 'init', model });
 if (prompt.endsWith('wait')) {
   const sub = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -61,9 +65,8 @@ if (prompt.endsWith('wait')) {
   console.error('Not logged in');
   process.exit(1);
 } else if (prompt.endsWith('fail')) send({ type: 'result', subtype: 'error', is_error: true, result: 'Invalid request' });
-else if (prompt.endsWith('successor')) send({ type: 'result', subtype: 'success', is_error: false,
-  result: prompt.includes('# Fresh-thread handoff') ? 'fixture successor context' : 'missing handoff' });
-else send({ type: 'result', subtype: 'success', is_error: false, result: resume ? 'resumed ' + resume : 'fixture result' });
+else if (prompt.endsWith('successor')) success(prompt.includes('# Fresh-thread handoff') ? 'fixture successor context' : 'missing handoff');
+else success(resume ? 'resumed ' + resume : 'fixture result');
 `;
 fs.writeFileSync(bin, fake, { mode: 0o700 });
 write('cursor-worker/lane.json', { concurrency: 1, cooldownMinutes: 15 });

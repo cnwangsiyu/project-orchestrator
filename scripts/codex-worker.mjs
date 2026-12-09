@@ -120,6 +120,8 @@ import { activePersonalProviderDenial, isUsageLimitExceeded, recordPersonalProvi
 import { readQuotaCache } from './lib/routing-observations.mjs';
 import { completionEvidence, classifyCompletion, completionLeases, continuationCommand, TRUNCATED_EXIT, isCompletedFinalItem } from './lib/worker-completion.mjs';
 import { appendWorkerAlert } from './lib/worker-events.mjs';
+import { disposeWorkerItem, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
+import { reportInstruction } from './lib/worker-report.mjs';
 setEventObserver(requestBoardRefresh);
 // What a TRAE pause covers: one model family (route.mjs moves to the next family) or the whole account.
 const pausedWhat = (p) => (p.pool ? `TRAE's ${p.pool} models are paused` : 'TRAE is paused');
@@ -137,10 +139,10 @@ const writeAccounts = (reg) => {
 };
 const argv = process.argv.slice(2);
 const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
-  'mine', 'watch', 'ack', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
+  'mine', 'watch', 'ack', 'dispose', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
-const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
+const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
@@ -286,6 +288,7 @@ try {
   }
   let routeArgs = []; try { routeArgs = JSON.parse(earlyOpts['route-args'] ?? '[]'); } catch {}
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
+  if (earlyOpts['report-file'] !== undefined && typeof earlyOpts['report-file'] !== 'string') throw Error('--report-file needs a report path');
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
   tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: account === 'cursor' ? 'cursor' : argv[0],
     project: earlyOpts.project ?? null, task: earlyOpts.task ?? earlyOpts.name ?? null,
@@ -293,6 +296,8 @@ try {
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
     mayRun: argv[0] === 'wait' && typeof earlyOpts.thread === 'string',
     outFile: typeof earlyOpts.out === 'string' ? path.resolve(earlyOpts.out) : null,
+    reportFile: earlyOpts['report-file'] ?? null,
+    reportSince: argv[0] === 'wait' ? undefined : followerStartedAt,
     logFile: typeof earlyOpts.log === 'string' ? path.resolve(earlyOpts.log) : null }, {staged:stagedQueueSuccessor}) : null;
 }
 catch (e) { process.stderr.write(`codex-worker: ${e.message}\n`); process.exit(e.exitCode ?? 2); }
@@ -347,7 +352,7 @@ const recordOutcome = exit => {
       account: account ?? 'main', model: state.model, effort: state.effort, actualModel: state.actualModel,
       startedAt: followerStartedAt, command: argv[0], thread: state.thread, turn: outcomeTurn?.id ?? state.turn,
       exit, final: outcomeFinal, terminal: !!outcomeTurn, status: outcomeTurn?.status, error: outcomeTurn?.error,
-      cumulativeInput: outcomeInput, skip: outcomeSkip || state.signal });
+      cumulativeInput: outcomeInput, reportStatus: tracker.terminal()?.reportStatus, skip: outcomeSkip || state.signal });
   } catch (e) { process.stderr.write(`auto-outcome: NOT RECORDED: ${e.message}\n`); }
 };
 if (tracker) process.on('exit', recordOutcome);
@@ -411,7 +416,9 @@ if (['start', 'turn', 'wait'].includes(cmd)) {
 const text = ['start', 'turn'].includes(cmd) ? canonicalBriefPrompt(pos.join(' '), opts.cwd) : pos.join(' ');
 const freshReroute = cmd === 'start' && opts['reroute-hop-at'];
 const preamble = freshReroute && typeof opts['reroute-preamble'] === 'string' ? opts['reroute-preamble'] : null;
-const initialPrompt = preamble ? `${preamble}\n\n${text}` : text;
+const reportHowTo = opts['report-file'] && reportInstruction(opts['report-file'], opts['report-file'] === opts.out);
+const turnPrompt = text && [reportHowTo, text].filter(Boolean).join('\n\n');
+const initialPrompt = [preamble, turnPrompt].filter(Boolean).join('\n\n');
 const announceSuccessor = thread => {
   if (freshReroute && process.connected) process.send({ kind: 'reroute-successor', thread }, () => {});
 };
@@ -591,10 +598,16 @@ if (cmd === 'rules-push') {
     console.log(`retired account=${row.account} ${opts.run !== undefined ? 'run=' + row.runId : 'thread=' + row.thread} (${opts.reason ?? state.reason})`);
     process.exit(0);
   } catch (e) { die(e.message, e.exitCode ?? 1); }
-} else if (cmd === 'watch' || cmd === 'mine') {
+} else if (['watch', 'mine', 'dispose'].includes(cmd)) {
   let owner;
   try { owner = resolveOwner(opts.owner); } catch (e) { die(e.message, e.exitCode ?? 2); }
   if (!validOwner(owner)) die(`${cmd} needs --owner <session-id> (or ORCHESTRATOR_OWNER)`);
+  if (cmd === 'dispose') {
+    if (pos.length !== 1) usageError('dispose needs one item id; find it with codex-worker mine');
+    try { console.log(JSON.stringify(disposeWorkerItem(owner, pos[0], opts))); }
+    catch (error) { die(error.message); }
+    process.exit(0);
+  }
   if (cmd === 'watch') {
     const debounceSec = opts['debounce-sec'] === undefined ? 45 : typeof opts['debounce-sec'] === 'string' ? Number(opts['debounce-sec']) : NaN;
     let lastVersion;
@@ -613,10 +626,17 @@ if (cmd === 'rules-push') {
   const events = reconcileTurnEvents(readEvents()), current = inbox(events, owner, readAck(owner));
   const retired = retiredWorkers(events.filter(row => row.owner === owner));
   const visible = row => opts.all || !retired.has(workerKey(row));
+  const items = await readWorkerItems({ owner });
+  const open = new Map(current.questions.map(row => [row.dispositionId, row]));
+  for (const row of items) {
+    const question = open.get(row.id);
+    console.log(`${workerItemLine(row)}${question ? `\n  ${eventLine(question)}` : ''}`);
+  }
+  if (items.length) console.log(`Disposition: codex-worker dispose <item-id> --owner ${owner} --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT]`);
   for (const row of current.unresolved) console.log(`unresolved owner ${row.ownerOriginal}: ${row.ownerResolution} (${row.ownerMatches?.join(', ')||'no full owner in events'}) event=${row.id}`);
-  for (const row of current.pending.filter(visible)) console.log(eventLine(row));
+  for (const row of current.pending.filter(row => visible(row) && !row.dispositionId)) console.log(eventLine(row));
   const pendingIds = new Set(current.pending.map((row) => row.id));
-  for (const row of current.questions.filter(visible)) if (!pendingIds.has(row.id)) console.log(eventLine(row));
+  for (const row of current.questions.filter(visible)) if (!row.dispositionId && !pendingIds.has(row.id)) console.log(eventLine(row));
   if (opts.all) for (const row of retired.values()) console.log(`${row.name}\tretired\tthread=${row.thread} account=${row.account} owner=${row.owner} reason=${row.reason ?? '-'}`);
   // Only query already-known threads; never start a hub or a replacement from mine.
   let rulesVersion, claude;
@@ -726,6 +746,7 @@ const talkbackContext = (thread) => {
   const metadata = { account: account ?? 'main', thread, owner: tracker.owner, name: opts.name ?? prior?.name ?? state.name,
     project: opts.project ?? prior?.project ?? state.project, task: opts.task ?? prior?.task ?? state.task,
     runId: state.runId, pid: state.pid, model: state.model, effort: state.effort, turn: state.turn ?? null,
+    reportFile: state.reportFile, reportSince: state.reportSince,
     cwd: path.resolve(opts.cwd ?? prior?.cwd ?? process.cwd()), startedAt: followerStartedAt,
     taskDir: opts['task-dir'] ?? prior?.taskDir ?? state.taskDir ?? (opts.log || opts.out ? path.dirname(opts.log || opts.out) : null),
     maskAuditStartedAt: maskAudit?.startedAt ?? followerStartedAt };
@@ -2176,6 +2197,11 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     await finish(1);
     return;
   }
+  if (cmd === 'wait' && tracker?.metadata().reportFile) {
+    const prior = readEvents().findLast(row => row.account === (account ?? 'main') && row.thread === threadId
+      && row.turn === turn.id && Number.isFinite(row.reportSince));
+    if (prior) tracker.set({ reportSince: prior.reportSince });
+  }
   const continuation = truncated ? continuationCommand({ script: fileURLToPath(import.meta.url), account: account ?? 'main',
     thread: threadId, owner: tracker?.owner, out: opts.out, log: opts.log }) : null;
   if (truncated && tracker?.owner) appendWorkerAlert({ ...tracker.metadata(), thread: threadId, turn: turn.id,
@@ -2933,7 +2959,7 @@ try {
     markOutputStart();
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
-      threadId: opts.thread, input: textInput(resumed ? text : `${talkback.instructions}\n\n${text}`), effort: opts.effort, model: opts.model,
+      threadId: opts.thread, input: textInput(resumed ? turnPrompt : `${talkback.instructions}\n\n${turnPrompt}`), effort: opts.effort, model: opts.model,
       sandboxPolicy: turnSandbox(), approvalPolicy: CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined,
     });
     if (PROF?.kind === 'trae' && opts.model) rememberThreadModel(PROF.home, opts.thread, opts.model);

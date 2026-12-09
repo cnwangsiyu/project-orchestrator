@@ -14,6 +14,7 @@ import { classifyBoardHealth, collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
 import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
+import { recordWorkerItem } from '../lib/worker-disposition.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'duty-board-'));
 const data = path.join(root, 'data');
@@ -28,7 +29,7 @@ const firstOverdueAt = offset => new Date(now - halfHour - offset).toISOString()
 const healthy = { title: 'VAK 主对话', project, overdue: 0 };
 for (const [fields, level, reason] of [
   [{}, 'ok'],
-  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /Hook 已失效（自 .+）/],
+  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未成功运行（自 .+）/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(1) }, 'bad', /超过 30 分钟未解决/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(0), recoveryPending: true }, 'warn', /等待重启/],
   [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(1) }, 'bad', /2 个结果逾期.*超过 30 分钟/],
@@ -78,7 +79,7 @@ for (const [input, level, reasons] of [
   [{ machines: [{ name: '测试机', faults: ['res-failed'] }], cards: [{}] }, 'bad',
     ['资源状态读取失败（测试机）', '1 件事等你确认']],
   [{ sessionHealth: [{ ...healthy, recoveryPending: true }, { title: '测试主对话', hooksDead: true }] }, 'bad',
-    ['测试主对话（Hook 已失效）', 'VAK 主对话（等待重启后的对话轮次完成）']],
+    ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
 ]) assert.deepEqual(classifyBoardHealth(input, now).health, { level, reasons });
 
 const reset = now + 2 * 3600_000;
@@ -302,6 +303,11 @@ try {
   const healthRows = [{ title: 'Fixture 主对话', hooksDead: true, hooksDeadSince: new Date(now - 1800_000).toISOString(),
     overdue: 1, overdueWorkers: ['Fixture worker'], recoveryWorkers: [], needsAttention: true }];
   await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
+  const aged = now - 3 * 3600_000;
+  const itemOwner = 'board-owner-fixture';
+  process.env.RULES_SHARED = shared;
+  recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'newer', name: 'newer', project, t: now - 1000 });
+  recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'oldest', name: 'oldest', project, t: aged });
   const first = await collect(options);
   assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
@@ -354,7 +360,9 @@ try {
     ['orphan', '', null],
   ]);
   assert.deepEqual(first.continuation.find(row => row.project === project), {
-    project, readyNotStarted: 1, resultsUnprocessed: 1, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
+    project, readyNotStarted: 1, resultsUnprocessed: 2, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
+    workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); owner ${itemOwner}` },
+      { at: now - 1000, label: `newer — finished (account=fixture, thread=-); owner ${itemOwner}` }],
   });
   assert.equal(first.cardMalformed, 1);
   const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));

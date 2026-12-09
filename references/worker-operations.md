@@ -91,7 +91,7 @@ only when the prior follower is gone and the hub evidence calls for it. An armed
 finished workers first. Info/progress notes do not wake, risk/scope/ask do; default debounce is 45 s.
 Use [worker inbox](worker-inbox.md) for identity, `mine`, reply and durable recovery.
 
-A report opens with `## Summary` (<=20 lines); `report-summary.mjs <task dir>` prints <=3 KB. Delegate
+A report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines); `report-summary.mjs <task dir>` prints <=3 KB. Delegate
 full transcripts, multi-file evidence and long reports to a worker. The nightly `orch-usage.mjs`
 measures own output, edits, tests/builds, browser/screenshots, polling and compactions. No foreground
 sleep loops. A tracked exit watcher is notification, not an excuse to poll from the main session.
@@ -211,7 +211,7 @@ source for the generator:
 - <!-- brief:git-readonly --> Do not commit; no push.
 - <!-- brief:device-lease --> Take and return the device through `res` with a lease of at most 2 hours; yield when another project queues, restoring and reading back the declared baseline before return.
 
-A task keeps brief.md/report.md; report starts with <=20-line Summary: outcome, changes/commits,
+A task keeps brief.md/report.md; the report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines): outcome, changes/commits,
 verification, user decisions and risks. Final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED`,
 with concrete model/effort/account. --out is separate from requested deliverables. A QUESTION or
 BLOCKED report is not an accepted result; resume eligible context with the resolved answer.

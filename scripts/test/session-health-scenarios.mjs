@@ -9,7 +9,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanSessionHealth } from '../session-health.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
-import { ackFile, appendEvent, deliver } from '../lib/worker-events.mjs';
+import { ackFile, appendEvent, deliver, ownerKey, readEvents, saveWorkerContext } from '../lib/worker-events.mjs';
+import { readWorkerItems } from '../lib/worker-disposition.mjs';
 import { wakeRequestFile } from '../lib/session-health-paths.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-health-'));
@@ -76,7 +77,7 @@ globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 || ms === 20 ? 1
     assert.ok(Number.isFinite(Date.parse(stamp)));
     assert.deepEqual(value, { sessionId: heartbeatSession, event });
   }
-  assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [path.basename(heartbeatFile(heartbeatSession))]);
+  assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [`${heartbeatSession}.json`]);
   invokeHook('worker-inbox-hook', { session_id: 'worker-fixture', hook_event_name: 'Stop', session_title: 'Worker', cwd: root });
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).event, 'Input');
   assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).identityVerified, false,
@@ -97,12 +98,14 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.ok(unblocked.stdout.includes(pendingWorker));
 
   const dead = agent(1, '全局规则主对话');
-  writeHeartbeat(dead, now - 30 * M); // The most recent completed turn is 20 min after its last heartbeat.
+  writeHeartbeat(dead, now - 41 * M); // A completed turn is 31 min after the last successful hook.
+  const beforeUpgrade = path.join(path.dirname(heartbeatFile(dead.sessionId)), `${ownerKey(dead.sessionId)}.json`);
+  fs.renameSync(heartbeatFile(dead.sessionId), beforeUpgrade);
   const overdue = agent(2, 'Roster entry', { queued: 1 });
   writeHeartbeat(overdue, now - 9 * M);
   fs.writeFileSync(path.join(shared, 'orchestrators.txt'), '# fixture\nRoster entry\n');
   const busy = agent(3, 'Busy 主对话', { state: 'working', tasks: 1 });
-  writeHeartbeat(busy, now - 30 * M);
+  writeHeartbeat(busy, now - 41 * M);
   const worker = agent(4, 'Worker ignored');
   const workerWithTitle = agent(5, 'Worker masquerading as 主对话');
   write(path.join(shared, 'worker-context', 'fixture', `${workerWithTitle.sessionId}.json`),
@@ -167,9 +170,9 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.deepEqual(respawns, [dead.id], 'no bootstrap respawn of idle sessions without a heartbeat');
   assert.equal(forAgent(first, dead).hooksDead, true);
   assert.equal(forAgent(first, dead).project, 'orchestrator');
-  assert.equal(forAgent(first, dead).hooksDeadSince, at(now - 30 * M));
+  assert.equal(forAgent(first, dead).hooksDeadSince, at(now - 41 * M));
   assert.equal(forAgent(first, dead).lastActivity, at(now - 3 * M));
-  assert.equal(forAgent(first, dead).lastHeartbeat, at(now - 30 * M));
+  assert.equal(forAgent(first, dead).lastHeartbeat, at(now - 41 * M));
   assert.equal(forAgent(first, overdue).overdue, 6);
   assert.equal(forAgent(first, overdue).overdueResults, 2);
   assert.equal(forAgent(first, overdue).oldestOverdueResultAt, at(rendered.t));
@@ -191,28 +194,27 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
 
   const lateStart = agent(13, 'Started after rollout 主对话', { state: 'working', tasks: 1 });
   lateStart.startedAt = now + 5 * M;
-  silentTurn(now + 20 * M - 1);
-  silentTurn(now + 20 * M, { isSidechain: true });
-  silentTurn(now + 20 * M, { sessionId: healthyWatch.sessionId });
-  silentTurn(now + 20 * M, { subtype: 'other' });
-  silentTurn(now + 30 * M + 1);
-  const beforeDead = await scan(20 * M - 1);
-  assert.equal(forAgent(beforeDead, silent).hooksDead, false);
-  const beforeMainTurn = await scan(20 * M);
+  silentTurn(now + 30 * M);
+  silentTurn(now + 30 * M + 1, { isSidechain: true });
+  silentTurn(now + 30 * M + 1, { sessionId: healthyWatch.sessionId });
+  silentTurn(now + 30 * M + 1, { subtype: 'other' });
+  const boundary = await scan(30 * M);
+  assert.equal(forAgent(boundary, silent).hooksDead, false, 'exactly 30 minutes is not an outage');
+  const beforeMainTurn = await scan(30 * M + 1);
   assert.equal(forAgent(beforeMainTurn, silent).hooksDead, false, 'only a completed turn from this conversation counts');
-  silentTurn(now + 20 * M);
-  healthyTurn(now + 20 * M);
-  writeHeartbeat(healthyWatch, now + 20 * M);
-  recordEnd(lateStart, now + 20 * M);
-  const atDead = await scan(20 * M);
+  silentTurn(now + 30 * M + 1);
+  healthyTurn(now + 30 * M + 1);
+  writeHeartbeat(healthyWatch, now + 30 * M + 1);
+  recordEnd(lateStart, now + 30 * M + 1);
+  const atDead = await scan(30 * M + 1);
   assert.equal(forAgent(atDead, silent).hooksDead, true);
   assert.equal(forAgent(atDead, silent).hooksDeadSince, at(now));
   assert.equal(forAgent(atDead, silent).busy, true);
   assert.equal(forAgent(atDead, healthyWatch).hooksDead, false);
-  assert.equal(forAgent(atDead, healthyWatch).lastHeartbeat, at(now + 20 * M));
+  assert.equal(forAgent(atDead, healthyWatch).lastHeartbeat, at(now + 30 * M + 1));
   assert.equal(forAgent(atDead, lateStart).hooksDead, false);
-  recordEnd(lateStart, now + 25 * M);
-  const thirty = await scan(30 * M);
+  recordEnd(lateStart, now + 35 * M + 1);
+  const thirty = await scan(35 * M + 1);
   assert.deepEqual(respawns, [dead.id]);
   assert.equal(forAgent(thirty, rolloutIdle).hooksDead, false, 'no post-rollout completed turn');
   assert.equal(forAgent(thirty, lateStart).hooksDead, true);
@@ -253,8 +255,8 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
 
   const watch = agent(14, 'Artifact watch 主对话', { tasks: 2, queued: 1, kinds: ['artifact_watch'] });
   const cron = agent(15, 'Session cron 主对话', { tasks: 1, kinds: ['session_cron'] });
-  writeHeartbeat(watch, now - 30 * M);
-  writeHeartbeat(cron, now - 30 * M);
+  writeHeartbeat(watch, now - 41 * M);
+  writeHeartbeat(cron, now - 41 * M);
   const unsafe = [
     ['Shell and cron', { tasks: 2, kinds: ['session_cron', 'local_bash'] }],
     ['Shell and watch', { tasks: 2, kinds: ['artifact_watch', 'local_bash'] }],
@@ -265,7 +267,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
     ['Working with watch', { state: 'working', kinds: ['artifact_watch'] }],
   ].map(([name, fields], index) => {
     const row = agent(23 + index, `${name} 主对话`, { tasks: 1, ...fields });
-    writeHeartbeat(row, now - 30 * M);
+    writeHeartbeat(row, now - 41 * M);
     return row;
   });
   const beforeKinds = respawns.length;
@@ -279,7 +281,7 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.deepEqual(respawns.slice(beforeKinds), [watch.id, cron.id]);
 
   untrusted = agent(30, 'Home cwd 主对话');
-  writeHeartbeat(untrusted, now - 30 * M);
+  writeHeartbeat(untrusted, now - 41 * M);
   const trustFailure = await scan(126 * M);
   const reason = `needs manual \`claude respawn ${untrusted.id}\` (home cwd not trusted)`;
   const board = path.join(shared, 'board', 'session-health.json');
@@ -297,9 +299,10 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(pastCooldown, untrusted).needsAttention, true);
   assert.equal(forAgent(pastCooldown, untrusted).manualRespawnReason, reason);
   assert.deepEqual(respawns.filter(id => id === untrusted.id), [untrusted.id]);
-  writeHeartbeat(untrusted, now + 248 * M, 'Input');
+  write(heartbeatFile(untrusted.sessionId), { sessionId: untrusted.sessionId, event: 'Input',
+    at: at(now + 248 * M), lastSuccessAt: at(now - 41 * M) });
   const streamingInput = await scan(248.5 * M);
-  assert.equal(forAgent(streamingInput, untrusted).hooksDead, false, 'streaming input proves hook activity');
+  assert.equal(forAgent(streamingInput, untrusted).hooksDead, true, 'input alone is not a successful hook');
   assert.equal(forAgent(streamingInput, untrusted).manualRespawnReason, reason,
     'an incomplete input heartbeat cannot confirm a successful Stop or clear recovery');
   assert.equal(forAgent(streamingInput, untrusted).recoveryPending, true);
@@ -311,6 +314,44 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   assert.equal(forAgent(manuallyRecovered, untrusted).confirmedRecoveryAt, result.at,
     'a fresh Stop heartbeat confirms the failed trust attempt without respawning again');
   assert.deepEqual(respawns.filter(id => id === untrusted.id), [untrusted.id]);
+  // A refused identity and a hook crash both leave arrival evidence but no
+  // successful stamp. An untrusted workspace never invokes the hook at all.
+  const refused = agent(31, 'Unrecognized inside hook 主对话', { kind: 'interactive' });
+  const crashed = agent(32, 'Hook crash 主对话', { kind: 'interactive' });
+  const crashModule = path.join(root, 'crash-after-input.mjs');
+  fs.writeFileSync(crashModule, `import fs from 'node:fs/promises';
+const rename = fs.rename;
+fs.rename = async (src, dest) => {
+  await rename(src, dest);
+  if (dest.includes('/hook-heartbeat/')) process.exit(77);
+};`);
+  const stop = row => ({ session_id: row.sessionId, hook_event_name: 'Stop', cwd: root });
+  writeHeartbeat(refused, now - 41 * M);
+  writeHeartbeat(crashed, now - 41 * M);
+  assert.equal(invokeHook('worker-inbox-hook', stop(refused), ['--import', functionalClock]).stdout, '');
+  assert.equal(invokeHook('worker-inbox-hook', { ...stop(crashed), session_title: crashed.name }, ['--import', crashModule]).status, 77);
+  for (const row of [refused, crashed]) {
+    const heartbeat = JSON.parse(fs.readFileSync(heartbeatFile(row.sessionId), 'utf8'));
+    assert.equal(heartbeat.event, 'Input');
+    assert.equal(heartbeat.lastSuccessAt, at(now - 41 * M));
+  }
+  for (const row of [untrusted, refused, crashed]) {
+    const result = add(row, 'fixture result', 'finished');
+    deliver(row.sessionId, () => {});
+    assert.deepEqual((await readWorkerItems({ owner: row.sessionId })).map(item => item.id), [result.dispositionId]);
+  }
+  const native = agent(33, 'Native Claude worker');
+  saveWorkerContext({ owner: refused.sessionId, thread: native.sessionId, account: 'claude', followerCommand: 'claude',
+    runId: 'native-fixture', name: native.name, project: 'fixture' });
+  const beforeScenarios = respawns.length;
+  await scan(250 * M);
+  await scan(251 * M);
+  assert.equal(respawns.length, beforeScenarios, 'hook failures do not dispatch another worker');
+  for (const row of [untrusted, refused, crashed]) {
+    assert.equal(readEvents().filter(event => event.owner === row.sessionId && event.kind === 'hook-health').length, 1);
+    assert.equal(readEvents().filter(event => event.owner === row.sessionId && event.event === 'running').length, 0);
+  }
+  assert.equal((await readWorkerItems({ owner: refused.sessionId })).filter(item => item.thread === native.sessionId).length, 1);
   console.log('PASS hook heartbeat, rollout grace, read-only overdue inbox, guarded respawn, restart-safe kinds, cooldown, busy escalation, trust failure and resume verification');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

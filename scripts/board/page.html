@@ -390,12 +390,16 @@ function renderCards(cards, recent, missing) {
 function renderContinuation(rows) {
   const visible = rows.filter(row => selected === 'all' || row.project === selected);
   if (!visible.length) return [el('small', 'empty', '暂无项目任务板数据')];
-  return visible.map(row => {
+  const items = visible.flatMap(row => row.workerItems ?? []).sort((first, second) => first.at - second.at);
+  const list = items.length ? el('ul', '', ...items.map(item => el('li', '', item.label))) : null;
+  const summaries = visible.filter(row => row.project).map(row => {
     const label = Object.hasOwn(projects, row.project) ? projects[row.project] : row.project;
     if (row.unavailable) return el('p', 'notice', label, ' · 任务板数据不可用');
     const counts = `待启动 ${row.readyNotStarted} · 结果待处理 ${row.resultsUnprocessed} · 待发卡 ${row.waitingUserUncarded} · 提醒 ${row.nudgedWithoutProgress} 次未推进`;
     return el('p', '', label, ' · ', counts);
   });
+  return list ? [el('b', '', '待处置的工作结果（最早在前）'), list,
+    el('small', '', '用 codex-worker mine --owner <session-id> 查询处置编号。'), ...summaries] : summaries;
 }
 
 function renderEvents(events) {

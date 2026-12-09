@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { sharedDir, publicId, iso, readText, jsonLines, appendLogLocked, withLock, oneLine } from './task-storage.mjs';
 import { boardFile, readBoard, mutateBoard, setTask } from './task-board.mjs';
 
+import { invalidBoardBlocker, typedBlocker, workerBlocker } from './board-blocker.mjs';
+
 export const queueFile = () => path.join(sharedDir(), 'user-queue.jsonl');
 export const foldQueue = rows => {
   const items = new Map();
@@ -37,15 +39,15 @@ const waitTask = (board, item, now) => {
 const resumeTask = (board, item, items, now) => {
   const task = board.tasks.find(row => row.id === item.task);
   if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && sameProject(row.project, item.project) && row.task === item.task && queueOpen(row))) return;
-  if (task.blocker?.trim() === 'user') task.blocker = '';
+  if (typedBlocker(task.blocker, { legacy: true })?.type === 'user') task.blocker = '';
   delete task.userWaitSince;
   const workers = task.auto.workers.filter(worker => worker.state !== 'rerouted');
   task.state = workers.some(worker => worker.state === 'running') ? 'running'
     : workers.some(worker => ['failed', 'stalled', 'blocked'].includes(worker.state)) ? 'blocked'
       : workers.length && workers.every(worker => worker.state === 'finished') ? 'review' : task.queueWait?.state ?? 'queued';
-  if (task.state === 'blocked' && !task.blocker) {
-    const failed = workers.find(worker => ['failed', 'stalled', 'blocked'].includes(worker.state));
-    task.blocker = oneLine(failed ? `worker ${failed.state}: ${failed.result?.summary ?? 'see worker result'}` : task.queueWait?.blocker ?? '', 500);
+  if (invalidBoardBlocker(task)) {
+    task.blocker = typedBlocker(task.queueWait?.blocker) && typedBlocker(task.queueWait?.blocker)?.type !== 'user'
+      ? task.queueWait.blocker : workerBlocker(task.state);
   }
   task.stateSource = 'queue'; task.stateUpdatedAt = task.updatedAt = iso(now); delete task.queueWait;
 };
