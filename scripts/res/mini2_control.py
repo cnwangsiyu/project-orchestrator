@@ -30,6 +30,7 @@ LEASE_ID = re.compile(r"mini2-exec-[1-9][0-9]*\Z")
 MAX_BYPASS = 3
 MONITOR_INTERVAL = 300
 METRICS_TTL = 2 * MONITOR_INTERVAL
+SIM_CAP = "xcode-ios-sim-compile"
 DEVICE_CAP = "xcode-ios-device-compile-unsigned"
 DEFAULT = dict(enabled=False, maintenance=False, load5Limit="derived", minAvailableGiB="derived",
                minFreeGiB=20, owner="9850afbb-edd7-492b-b885-913ccbf40020", generation=0)
@@ -461,6 +462,15 @@ def metrics(root, now):
     return cached
 
 
+def exclusive_gate(root, *, require_empty=False):
+    leases = reservation_leases(root)
+    if any(lease.get("idleOnly") or lease.get("maxBootedSimulators", 0) for lease in leases):
+        return "exclusive-mini2-run"
+    if require_empty and (leases or pending_cleanup(root) or any((root/"mini2-pending").glob("*/pending.json"))):
+        return "mini2-not-idle"
+    return None
+
+
 def link_gate(root, cfg, now, qualification):
     if not cfg["enabled"] and not qualification: return "disabled"
     if cfg["maintenance"]: return "maintenance"
@@ -487,17 +497,12 @@ def refresh_metrics(root):
     return None
 
 
-def exclusive_gate(root, *, require_empty=False):
-    leases=reservation_leases(root)
-    if any(lease.get("idleOnly") for lease in leases): return "exclusive-mini2-run"
-    if require_empty and (leases or pending_cleanup(root) or any((root/"mini2-pending").glob("*/pending.json"))):
-        return "mini2-not-idle"
-    return None
-
-
 def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None):
     if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
     if reason:=link_gate(root,cfg,now,qualification): return reason
+    try:
+        if reason:=exclusive_gate(root, require_empty=SIM_CAP in need): return reason
+    except ValueError: return "legacy-or-incomplete-hold"
     sample = metrics(root, now)
     if details is not None: details.update(evidence(sample))
     if not metrics_fresh(sample,now,max(METRICS_TTL,numeric_metric(sample.get("sampleTTL")) or 0)):
@@ -548,6 +553,30 @@ def journal(root, event, holder, detail="", slot=SLOT):
         file.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")+"\t"+event+"\t"+slot+"\t"+holder+"\t"+detail+"\n")
 
 
+def live_runs(root, now):
+    result = []
+    for hold in lease_holds(root):
+        try:
+            lease = read(hold/"lease.json", {})
+            if lease.get("dispatch") != "bound" or not local_alive(lease): continue
+            run = dict(slot=hold.name[:-2], runId=lease["runId"], cores=lease["weights"][0],
+                       maxBootedSimulators=lease.get("maxBootedSimulators", 0),
+                       treeCpuPercent=None, processCount=None, simulatorCount=None, warning=False)
+            if lease.get("out") and Path(lease["out"]).is_absolute():
+                telemetry = read(Path(lease["out"])/"tree-usage.json", {})
+                if (telemetry.get("runId") == run["runId"] and telemetry.get("generation") == lease["generation"]
+                        and telemetry.get("cores") == run["cores"]):
+                    run["warning"] = telemetry.get("warning") is not None
+                    if fresh(telemetry.get("observedAt"), now, 15):
+                        for dest, src in (("treeCpuPercent", "cpuPercent"), ("processCount", "processCount"),
+                                          ("simulatorCount", "simulatorCount")):
+                            run[dest] = numeric_metric(telemetry.get(src))
+            result.append(run)
+        except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError):
+            continue
+    return result
+
+
 def status(root, now=None):
     now = time.time() if now is None else now
     try:
@@ -579,7 +608,8 @@ def status(root, now=None):
                 maintenance=cfg["maintenance"] or link.get("maintenance", True),
                 link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, MONITOR_INTERVAL) else "UNKNOWN",
                 lastSuccess=link.get("lastSuccess") if iso_timestamp(link.get("lastSuccess")) is not None else None, reason="held" if reason == "open" and held and not dynamic else reason,
-                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), queued=queued, pendingReservations=reservations,
+                slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), queued=queued,
+                pendingReservations=reservations, currentRuns=live_runs(root,now),
                 capacity=capacity(root,cfg,sample,dynamic), takes24h=takes, metricsAge=age(sample,now),
                 factsAge=age(facts,now), caps=facts.get("caps", []),
                 alert=link.get("alert", "UNCONFIGURED"))
@@ -655,7 +685,8 @@ def acquire(root, args):
     for value in (args.by, args.project, args.task, args.purpose):
         if any(c in value for c in "\t\r\n\0"): raise ValueError("invalid hold field")
     cost = weights(args)
-    idle_only=getattr(args,"idle_only",False)
+    idle_only = getattr(args, "idle_only", False)
+    sim_limit = (1 if cost[0] <= 4 else 2) if SIM_CAP in args.need.split(",") else 0
     pid_start = process_start(args.pid)
     if pid_start is None: raise ValueError("holder is dead")
     if not math.isfinite(args.timeout) or args.timeout < 0: raise ValueError("invalid timeout")
@@ -750,7 +781,9 @@ def acquire(root, args):
                                     slot=resource,dynamic=dynamic,weights=cost,dispatch="unbound" if getattr(args,"resource",None)=="mini2" else "legacy",
                                     limits=dict(loadLimit=details["limits"][0],memoryFloorGiB=details["limits"][1],diskFloorGiB=cfg["minFreeGiB"]),
                                     generation=str(uuid.uuid4()), remote_host=HOST, remote_cleanup_required="1", purpose=args.purpose)
-                        if idle_only: values["idleOnly"]=True
+                        if idle_only: values["idleOnly"] = True
+                        if sim_limit: values["maxBootedSimulators"] = sim_limit
+                        values["alertOwner"] = cfg["owner"]
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
                         atomic(hold/"lease.json", values)
                         (hold/"info").write_text("".join(str(k)+"\t"+str(v)+"\n" for k,v in values.items()))
@@ -873,7 +906,14 @@ def main():
             print(json.dumps(json_safe(value),allow_nan=False))
         else:
             rows=value.pop("pendingReservations")
-            print("mini2 "+" ".join(k+"="+str(v) for k,v in value.items()))
+            runs=value.pop("currentRuns")
+            live=[]
+            for run in runs:
+                cpu = "UNKNOWN" if run["treeCpuPercent"] is None else f'{run["treeCpuPercent"]:.0f}%'
+                sims = "UNKNOWN" if run["simulatorCount"] is None else f'{run["simulatorCount"]:.0f}'
+                live.append(f'{run["slot"]}:{run["runId"][:8]} lease={run["cores"]}c tree={cpu} '
+                            f'simulators={sims}/{run["maxBootedSimulators"]}' + (" OVER-LEASE" if run["warning"] else ""))
+            print("mini2 "+" ".join(k+"="+str(v) for k,v in value.items()) + (" runs=[" + "; ".join(live) + "]" if live else ""))
             for row in rows:
                 print("  mini2 reservation "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
     elif args.action == "pending-candidate":

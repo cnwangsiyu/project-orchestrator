@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { sameProject } from './lib/project-aliases.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { appendOwnerAlert } from './lib/worker-events.mjs';
 // Cable-only Darwin execution. Remote work never acquires a main-mini lane.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -42,7 +43,7 @@ export async function squashSnapshot(source, state) {
   return commit;
 }
 
-export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_remote.py']
+export const remoteSource = () => ['res/dynamic_capacity.py', 'lib/owned_rmtree.py', 'lib/mini2_snapshot.py', 'lib/mini2_usage.py', 'lib/mini2_remote.py']
   .map(file => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 const control = path.join(here, 'res/mini2_control.py');
 const write = (file, value) => {
@@ -123,6 +124,31 @@ function addBuildSetting(opts, assignment) {
   opts.buildSettings[name] = assignment.slice(separator + 1);
 }
 
+const treePrefix = '[mini2-tree] ';
+const nonnegative = value => Number.isFinite(value) && value >= 0;
+export function treeFrame(line, runId, cores) {
+  if (!line.startsWith(treePrefix) || line.length > 1024) return null;
+  try {
+    const row = JSON.parse(line.slice(treePrefix.length));
+    if (row.runId !== runId || row.cores !== cores ||
+        !['at', 'cpuPercent', 'load1', 'processCount', 'simulatorCount', 'unknown'].every(name => nonnegative(row[name]))) return null;
+    const { at, cpuPercent, load1, processCount, simulatorCount, unknown, warning } = row;
+    return { runId, cores, at, cpuPercent, load1, processCount, simulatorCount, unknown,
+      warning: warning && nonnegative(warning.at) && nonnegative(warning.cpuPercent) &&
+        warning.cpuPercent > cores * 200 && nonnegative(warning.seconds) && warning.seconds >= 30
+        ? { at: warning.at, cpuPercent: warning.cpuPercent, seconds: warning.seconds } : null };
+  } catch { return null; }
+}
+
+export function overLeaseAlert(runId, lease, warning) {
+  if (!warning || !lease.alertOwner) return null;
+  const taskLabel = [lease.project, lease.task].filter(Boolean).join('/');
+  const text = `${lease.slot} run ${runId}${taskLabel ? ` (${taskLabel})` : ''}: tree ${warning.cpuPercent}% CPU ` +
+    `on ${lease.weights[0]} leased cores for ${warning.seconds}s above 2× the reservation. See the run receipt for offenders.`;
+  return appendOwnerAlert({ runId, owner: lease.alertOwner, project: lease.project, task: lease.task,
+    kind: 'mini2-over-lease', text }, `mini2-over-lease:${runId}`).id;
+}
+
 export function args(argv) {
   const opts = { profile: '', timeout: 10, claimTimeout: 0, artifacts: [], need:'cmake-native' };
   for (let i = 0; i < argv.length; i++) {
@@ -153,6 +179,7 @@ export function args(argv) {
   }
   opts.diskGiB ??= opts.profile==='heavy' || opts.need.split(',').some(cap=>cap!=='cmake-native') ? 16 : 8;
   for (const field of ['timeout', 'diskGiB', ...['cores','memGib'].filter(name=>opts[name]!==undefined)]) if (!Number.isFinite(+opts[field]) || +opts[field] <= 0) throw Error('invalid ' + field);
+  if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
   if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (!Number.isFinite(+opts.claimTimeout) || +opts.claimTimeout<0 || +opts.claimTimeout>120) throw Error('invalid claim timeout');
@@ -193,7 +220,7 @@ export async function main(argv) {
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
   const state = { cancel: 0, children: new Set(), values: [] }, runId = maskScope.runId;
-  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch, resourceYield = false;
+  let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch, yieldRequest, resourceYield = false;
   const requestCancel = () => cancelRequest ??= remote('request_cancel', { runId, slot: lease.slot }).catch(error => ({ error: error.message }));
   const stop = () => {
     state.cancel = 143;
@@ -275,6 +302,8 @@ export async function main(argv) {
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
+      ...(lease.maxBootedSimulators ? {maxBootedSimulators:lease.maxBootedSimulators} : {}),
+      ...(opts.idleOnly ? {idleOnly:true} : {}),
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
       ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
       ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
@@ -290,12 +319,30 @@ export async function main(argv) {
     for (const [file, inputFile] of Object.entries(uploads)) await operation('receive', { ...data, file }, { state, inputFile, timeout: 600000 });
     evidence.syncSec = (performance.now()-syncStart)/1000;
     const operationLog = path.join(opts.out, 'operation.log');
+    const alert = warning => {
+      if (!warning || evidence.overLeaseAlertId) return;
+      try { evidence.overLeaseAlertId = overLeaseAlert(runId, lease, warning); }
+      catch { evidence.overLeaseAlertDelivery = 'FAILED'; return; }
+      evidence.overLeaseAlertDelivery = evidence.overLeaseAlertId ? 'DELIVERED' : 'UNCONFIGURED';
+    };
+    const interceptStderr = line => {
+      if (!line.startsWith(treePrefix)) return false;
+      const row = treeFrame(line, runId, lease.weights[0]);
+      if (row) {
+        try {
+          write(path.join(opts.out, 'tree-usage.json'), {...row, generation:lease.generation, observedAt: Date.now()/1000});
+        } catch { evidence.liveTreeUsageWrite = 'FAILED'; }
+        alert(row.warning);
+      }
+      return true;
+    };
     const terminal = await terminalAfterExecute(async () => {
       executing = true; executionStarted = true;
-      try { await operation('execute', data, { state, outputFile: operationLog, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
+      try { await operation('execute', data, { state, outputFile: operationLog, interceptStderr, timeout: (+opts.timeout*60+(opts.snapshot ? 600 : 150))*1000 }); }
       finally { executing = false; if (fs.existsSync(operationLog)) redactLogFile(operationLog, { force: true, scope: maskScope }); }
     }, operation, runId, evidence, () => state.cancel);
     evidence.receipt = terminal.receipt;
+    alert(terminal.receipt.treeUsage?.warning);
     if (!isDeepStrictEqual(terminal.receipt.buildSettings, opts.buildSettings)) {
       throw Error('mini2 build settings receipt mismatch');
     }
@@ -347,6 +394,8 @@ export async function main(argv) {
         clean = true;
       } catch (error) { evidence.cancelCleanupError = error.message; }
     }
+    clearInterval(yieldWatch);
+    if (yieldRequest) await yieldRequest;
     if (lease && !clean && !evidence.receipt) {
       try {
         const receipt = prepared ? JSON.parse(await remote('clean', { runId, artifactsVerified: false, neverLaunchedOnly:true })) : { runId, clean: true, neverDispatched: true };

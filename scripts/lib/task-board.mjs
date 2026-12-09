@@ -1,7 +1,7 @@
 import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readEvents, workerKey } from './worker-events.mjs';
+import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
 import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
@@ -253,6 +253,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   project = resolveProject(project, facts.launches);
   const groups = new Map(), launchMap = new Map(facts.launches.map(launch => [workerKey(launch), launch]));
   for (const event of [...facts.events].sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))) {
+    if (isOwnerAlert(event)) continue;
     if (thread && event.thread !== thread || account && event.account !== account) continue;
     const key = workerKey(event);
     if (!groups.has(key)) groups.set(key, []);

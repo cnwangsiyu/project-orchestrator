@@ -224,6 +224,8 @@ async function runRemote(place, remoteSuites) {
     } else {
       const source = await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
       const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(root, 'scripts/mini2-run.mjs');
+      const claim = process.env.SUITE_MINI2_IDLE_ONLY === '1' ? ['--idle-only']
+        : ['--claim-timeout', String(Math.min(120, Number(claimTimeout)))];
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', `suite-mini2-${process.pid}-${Date.now()}`,
         '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', out,
         '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', '2', '--disk-gib', '2',
