@@ -118,11 +118,12 @@ def boot_settle(directory,row,seconds,deadline, log=None):
     if device_state(directory,row)!="Shutdown": raise RuntimeError("retained simulator is already in use")
     started=time.monotonic()
     sim_command(directory,"boot",row["udid"],timeout=45)
-    if device_state(directory,row)!="Booted": raise RuntimeError("simulator boot readback failed")
+    if device_state(directory,row) not in ("Booting","Booted"): raise RuntimeError("simulator boot readback failed")
     result=subprocess.run(["/usr/bin/xcrun","simctl","--set",str(directory/"devices"),"bootstatus",row["udid"],"-d"],
                           capture_output=True,text=True,timeout=max(1,min(300,deadline-time.monotonic())))
     if log: log.write(result.stdout+result.stderr);log.flush()
     if result.returncode: raise RuntimeError("simulator bootstatus failed")
+    if device_state(directory,row)!="Booted": raise RuntimeError("simulator boot completion readback failed")
     warning="Data Migration Failed" in result.stdout+result.stderr
     while time.monotonic()-started<seconds:
         if time.monotonic()>=deadline: raise TimeoutError("simulator settle window exceeded task deadline")
@@ -133,7 +134,9 @@ def boot_settle(directory,row,seconds,deadline, log=None):
 def ensure_device(project,runtime=None,device_type=None,root=None,timeout=780):
     root=root or sim_root();directory=project_directory(project,root)
     with host_serial(root):
+        if directory.is_symlink() or directory.parent.is_symlink(): raise RuntimeError("unsafe simulator project directory")
         directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if (directory/"devices").is_symlink(): raise RuntimeError("unsafe simulator device set")
         (directory/"devices").mkdir(mode=0o700,exist_ok=True)
         row=read_record(project,root)
         selected,type_id=resolve_type(directory,runtime or (row["runtime"] if row else None),

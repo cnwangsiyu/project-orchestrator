@@ -90,4 +90,18 @@ class SimulatorTests(unittest.TestCase):
                 with self.assertRaises(ValueError):m.project_directory(project,root)
             self.assertEqual(m.list_devices(root=root),[])
 
+    def test_ensure_refuses_linked_project_parent_before_creating_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)/'root';outside=Path(temporary)/'outside'
+            root.mkdir();outside.mkdir();(root/'projects').symlink_to(outside,target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError,'unsafe simulator project directory'):
+                m.ensure_device('fixture',root=root)
+            self.assertEqual(list(outside.iterdir()),[])
+
+    def test_booting_state_waits_for_completion_readback(self):
+        result=Mock(returncode=0,stdout='',stderr='')
+        with patch.object(m,'device_state',side_effect=['Shutdown','Booting','Booted']), \
+             patch.object(m,'sim_command'),patch.object(m.subprocess,'run',return_value=result):
+            self.assertEqual(m.boot_settle(Path('/fixture'),{'udid':'fixture'},0,m.time.monotonic()+10)['bootStatusExit'],0)
+
 if __name__=='__main__':unittest.main()
