@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Bounded SessionStart probes with synthetic transcripts and Git; no network or shared writes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

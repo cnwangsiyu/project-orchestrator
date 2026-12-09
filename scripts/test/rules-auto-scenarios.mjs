@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Fixture-only hook delivery, acknowledgement and audit coverage. No settings or live shared-state writes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

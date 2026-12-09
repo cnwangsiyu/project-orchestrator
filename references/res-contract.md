@@ -10,19 +10,33 @@ in `scripts/res/test/fixtures/contract-v1.2.md`. v1.10 takes effect at the owner
 `res holder <id> [--by <holder>]` is the cheap lease-guard query. It prints exactly one
 JSON line with `id`, `state` (`held`, `free`, or `pending`), `holder`, `project`, `task`,
 `since`, `until`, `mine` (`yes`/`no`), `waiters`, `oldest-waiter` (`holder` and `since`),
-and `yield-requested` (`yes` when `waiters > 0`, otherwise `no`). Free metadata is null.
+and `yield-requested` (`yes` when a waiter or a device preempt notice is present). Free metadata is null.
+New device leases also report `priority`, and a notice adds `preempted` and `preemptWaiter`.
 It reads the registry, that resource's lock directory, and only the applicable
-build/lane/pool waiter records. It never enumerates devices, reads host health,
+build/lane/pool/device waiter records. It never enumerates devices, reads host health,
 checks build processes, takes an admission guard, or modifies leases/queues. Counted
 build holds remain individually named: `holder heavy-build` does not adopt the
 different lease at `heavy-build-2` or `heavy-build-3`.
 
-There is no yield-request marker or new lease metadata. The count means existing
-live queued requests compatible with that resource (including a pool containing it),
-not an eviction order. Direct `res wait <id>` does not publish a waiter record today,
-so such a caller is not visible in this count. Dead/expired waiters are ignored, not
-removed. A guard uses `mine=yes` to confirm ownership, treats `waiters>0` as someone
-asking, and coordinates a yield with the owner rather than reclaiming a lease.
+The count means live queued requests compatible with that resource, not an eviction
+order. Direct `res wait <id>` publishes a waiter for registered devices. Dead/expired
+waiters are ignored. A guard uses `mine=yes` to confirm ownership; a waiter never grants ownership.
+
+### Cooperative device priority
+
+`res take <device> … --priority low` is for measurements, acceptance and tool tests.
+Kit/fixture projects default to `low`; other projects default to `normal`. When a normal
+request queues behind a low hold, `res take` prints the waiter message, publishes a
+notice scoped to that hold and waits up to 120 seconds. `res wait … --timeout <minutes>`
+uses its explicit bound (up to 120 minutes). Normal waiters precede low waiters; FIFO
+applies within a priority. A timeout never steals, deletes or replaces the current lease.
+
+The low holder gets `PREEMPTED` (exit 75) from `res check <device> --by <holder>` and
+new `res device` commands. In-flight native commands retain their ownership checks;
+the notice does not force-stop them. Use the existing exact restore/readback or verified
+`hand-back` path, then return the lease. Untested cleanup readbacks remain UNVERIFIED.
+`res status <device>` shows the recorded priority, first waiter and any notice. No
+side message is needed in place of queueing.
 
 Status/holder exit **0** means an observation was answered, not that the resource is
 free, connected, or owned by the caller. Exit **1** is a real usage/read/state error

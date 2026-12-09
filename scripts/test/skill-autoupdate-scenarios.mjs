@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Local bare remotes, synthetic install paths/shared storage, no real user state.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

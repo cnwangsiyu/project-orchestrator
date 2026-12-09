@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Exercise the real nightly launcher with fixture CLIs; no live accounts, sessions or files.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

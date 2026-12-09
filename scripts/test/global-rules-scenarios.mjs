@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // User, 2026-11-13: explicit Claude Bypass/Remote Control and >=2-day SSO notice.
 // Synthetic homes/settings/quota only; never launch a worker or read live credentials.
 import fs from 'node:fs';
@@ -22,10 +23,13 @@ try {
   const { loadDigest } = await import('../lib/global-rules.mjs');
   const digest = loadDigest();
   const digestText = fs.readFileSync(path.join(path.dirname(root), 'references/global-rules.md'), 'utf8');
+  const { readSmall } = await import('../lib/hook-context.mjs');
+  assert.equal(Buffer.byteLength(await readSmall(path.join(path.dirname(root), 'references/global-rules.md'))),
+    Buffer.byteLength(digestText), 'the hook reader must accept the complete merged digest');
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-08.3');
+  assert.equal(digest.version, '2026-12-08.4');
   assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
   // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
   assert.match(digest.text, /serving TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*priority TRAE 5\.6-Sol.*priority TRAE Astra/);

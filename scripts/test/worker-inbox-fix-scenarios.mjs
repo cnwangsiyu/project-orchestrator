@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Review reproductions: fixtures only, no real hubs/accounts/credentials.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';

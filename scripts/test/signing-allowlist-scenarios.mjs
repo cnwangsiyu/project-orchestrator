@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Policy text only: never open the live signing registry, allowlist, receipts or any signing material.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

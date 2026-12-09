@@ -129,7 +129,20 @@ function credentialBlocks(text) {
 const headers = /(?:(?<![\w-])|(?<=^[+-]))(set-cookie|cookie|authorization|proxy-authorization|x-[\w-]*(?:token|api-key|auth)[\w-]*)([\t ]*:[\t ]*)([^\r\n"]+)/gim;
 
 // tosutil takes its key pair as `-i <AK> -k <SK>`; these short flags are too generic to mask elsewhere.
-const tosutilKeys = /(?<=\btosutil\b[^\r\n]*[\t ])-([ik])([\t ]+)([^\s"']+)/gi;
+function* tosutilKeyMatches(text) {
+  const tool = /\btosutil\b/gi, newline = /[\r\n]/g, flag = /(?<=[\t ])-([ik])([\t ]+)([^\s"']+)/gi;
+  for (let command; (command = tool.exec(text));) {
+    newline.lastIndex = tool.lastIndex;
+    const end = newline.exec(text)?.index ?? text.length;
+    const line = text.slice(tool.lastIndex, end);
+    flag.lastIndex = 0;
+    for (let match; (match = flag.exec(line));) {
+      match.index += tool.lastIndex;
+      yield match;
+    }
+    tool.lastIndex = end;
+  }
+}
 
 function visitSecrets(text, visit) {
   const jsonStrings = jsonStringRanges(text);
@@ -138,7 +151,7 @@ function visitSecrets(text, visit) {
   hits.push(...propertiesLogFindings(text, publicValue, fileBlocks, labelRanges));
   for (const hit of buildLogFindings(text, credentialBlocks(text), publicValue, labelRanges)) hits.push(hit);
   collectSecrets(text, (hit) => hits.push(hit), labelRanges);
-  for (const match of text.matchAll(tosutilKeys)) {
+  for (const match of tosutilKeyMatches(text)) {
     const start = match.index + 1 + match[1].length + match[2].length;
     hits.push({ line: 0, field: `tosutil -${match[1]}`, start, end: start + match[3].length });
   }

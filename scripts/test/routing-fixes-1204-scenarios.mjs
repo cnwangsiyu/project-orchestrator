@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Frozen public quota/queue fixtures; no provider calls, login data or live writes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

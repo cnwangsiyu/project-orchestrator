@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Synthetic catalogs and public status fixtures only; no provider calls or launches.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

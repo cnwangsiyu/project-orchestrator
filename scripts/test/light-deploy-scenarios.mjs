@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Light/procedural deploy tier and escalation against synthetic catalogs and quota only; never contact a provider.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

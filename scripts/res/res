@@ -23,7 +23,7 @@ RES_PYTHON=python3
 # the system Bash creates here-document files in the working directory.
 if [ -n "${RES_QUERY_SCRATCH:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}:${2:-}" in
-    status:*|holder:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
+    status:*|holder:*|check:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
       RES_PYTHON="${RES_QUERY_PYTHON:-python3}"
       if [ "$PWD" != "$RES_QUERY_SCRATCH" ]; then
         case "$0" in /*) query_res="$0" ;; *) query_res="$PWD/$0" ;; esac
@@ -695,8 +695,28 @@ def device_link(root, id, row):
         return link
 
 
+def device_priority_state(root, id, value):
+    if not value or value.get('_observation'): return {}
+    directory = os.path.join(root, 'locks', id + '.d')
+    try:
+        with os.fdopen(os.open(os.path.join(directory, 'priority'),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)) as file:
+            prio = file.read(12).strip()
+    except FileNotFoundError: return {}
+    result = {'priority': prio if prio in ('low', 'normal') else 'normal'}
+    if prio != 'low': return result
+    try:
+        with os.fdopen(os.open(os.path.join(directory, 'preempt.json'),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)) as file:
+            notice = json.loads(file.read(4096))
+        if (isinstance(notice, dict) and isinstance(notice.get('waiter'),str)
+                and all(notice.get(field) == value.get(field) for field in ('by','pid','start'))):
+            result.update(preempted=True, preemptWaiter=notice['waiter'])
+    except (OSError, ValueError): pass
+    return result
+
+
 def guard_waiters(root, id, row):
     parents = []
+    if row[0] == 'device': parents.append(os.path.join(root, 'device-waiters', id))
     if id.startswith('heavy-'):
         parents.append(os.path.join(root, 'build-waiters'))
         if id.startswith('heavy-lane-'): parents.append(os.path.join(root, 'lane-waiters'))
@@ -708,7 +728,7 @@ def guard_waiters(root, id, row):
         else: parents.append(os.path.join(root, 'pool-waiters', pool))
     waiters = []
     host = os.uname().nodename
-    ttl = int(os.environ.get('RES_WAITER_STALE_SECONDS', '300'))
+    ttl = 30 if row[0] == 'device' else int(os.environ.get('RES_WAITER_STALE_SECONDS', '300'))
     for parent in parents:
         try: names = os.listdir(parent)
         except FileNotFoundError: continue
@@ -730,7 +750,7 @@ def guard_waiters(root, id, row):
             remote_host = re.search(r'[A-Za-z0-9_.-]+@([A-Za-z0-9][A-Za-z0-9.-]*)', row[3])
             if remote_host and remote_host[1].rstrip('.') in set(value.get('exclude_hosts', '').split(',')): continue
             waiters.append(value)
-    waiters.sort(key=lambda value: (value.get('order', value.get('start', '')), value.get('holder', '')))
+    waiters.sort(key=lambda value: (row[0] == 'device' and value.get('priority') != 'normal', value.get('order', value.get('start', '')), value.get('holder', '')))
     return waiters
 
 
@@ -756,7 +776,7 @@ def observation_main(root, action, id, by=''):
             value=json.loads(result.stdout)
             rows[id]=['remote',value['policy'],'-',value['target']+' caps='+','.join(value['caps'])+' dynamic-host-row']
     if id and id not in rows: raise ValueError("unknown resource '%s'" % id)
-    if action == 'device-lease':
+    if action in ('device-lease', 'check'):
         kind, policy, target, _ = rows[id]
         if kind != 'device' or policy not in ('open', 'ask-user') or target == '-':
             raise ValueError('device operation forbidden by resource policy')
@@ -780,9 +800,14 @@ def observation_main(root, action, id, by=''):
             raise ValueError('invalid device lease start for ' + id)
         if now - int(start) >= 7200:
             raise ValueError('device lease for ' + id + ' is 2 h old or older')
+        priority = device_priority_state(root, id, value)
+        if action == 'check' and priority.get('preempted'):
+            import sys
+            print('res: PREEMPTED by ' + priority['preemptWaiter'] + '; restore the declared baseline and res return ' + id, file=sys.stderr)
+            sys.exit(75)
         print(json.dumps(dict(id=id, target=target, policy=policy, holder=by,
                               project=value.get('project'), task=value.get('task'),
-                              pid=int(pid), start=int(start), until=value.get('until'))))
+                              pid=int(pid), start=int(start), until=value.get('until'), **priority)))
         return
     if action == 'holder':
         value = read_hold(os.path.join(root, 'locks', id + '.d'))
@@ -793,10 +818,11 @@ def observation_main(root, action, id, by=''):
         if id.startswith('heavy-'):
             namespace = {}; exec(os.environ['RES_MACHINE_SOURCE'], namespace)
             memory['memory'] = namespace['memory_probe'](root, namespace['machine_config'](root, readonly=bool(os.environ.get('RES_QUERY_SCRATCH'))), prefer_native=True)['memory']
-        print(json.dumps({**memory, 'id': id, 'state': state, 'holder': value.get('by'), 'project': value.get('project'),
+        priority = device_priority_state(root, id, value) if rows[id][0] == 'device' else {}
+        print(json.dumps({**memory, **priority, 'id': id, 'state': state, 'holder': value.get('by'), 'project': value.get('project'),
                           'task': value.get('task'), 'since': value.get('since'), 'until': value.get('until'),
                           'mine': 'yes' if by and value.get('by') == by else 'no',
-                          'yield-requested': 'yes' if waiters else 'no', 'waiters': len(waiters),
+                          'yield-requested': 'yes' if waiters or priority.get('preempted') else 'no', 'waiters': len(waiters),
                           'oldest-waiter': {'holder': oldest.get('holder'), 'since': oldest.get('since')}}))
         return
     radio_devices = []
@@ -823,6 +849,12 @@ def observation_main(root, action, id, by=''):
                 if short: print('res: short-lived holder PID; use scripts/heavy-build.sh <command...>; lock, build and return must share one long-lived process', file=__import__('sys').stderr)
             detail = value.get('since', '?') + ' \u2192 ' + (value.get('until') or '?') + ' \u00b7 ' + value.get('for', '?')
             if value.get('remote_cleanup_required'): detail += ' \u00b7 remote cleanup required'
+        if row[0] == 'device' and row[1] != 'never':
+            priority = device_priority_state(root, name, value)
+            if priority: detail += ' · priority=' + priority['priority']
+            waiting = guard_waiters(root, name, row)
+            if waiting: detail += ' · waiter=' + waiting[0]['holder']
+            if priority.get('preempted'): detail += ' · PREEMPTED by ' + priority['preemptWaiter']
         if row[2] != '-' and row[1] != 'never': radio_devices.append(name)
         link = device_link(root, name, row) if id else '-'
         if not id and row[2] != '-':
@@ -1034,6 +1066,8 @@ res pool-capacity local|local-light|mini2   JSON measured headroom and declared 
                                       named local takes and HEAVY_BUILD_LANE pins use the same weighted gate;
                                       an old unweighted hold closes admission until returned
 res heavy-check [--pid <pid>]         print local admission verdict; 5 if closed
+res check <device> --by <holder>      read active lease; exit 75 on PREEMPTED
+                                      take/wait accept --priority low|normal for registered devices
 res extend <id> --by <session> --until <when>
 res return <id> --by <session> [--note "<text>"]
 res return <id> --by <session> --force --note "<why>"   reclaim a hold whose holder is gone
@@ -1407,14 +1441,14 @@ reclaim_stale_heavy() (
 
 cmd_wait() {
   local id="${1:-}"; shift || true; need_id "$id"
-  local timeout= args=() duration deadline remaining delay=1 rc reading load_poll ALLOW_PID=1
+  local timeout= args=() duration deadline remaining delay=1 rc reading load_poll ALLOW_PID=1 ALLOW_DEVICE_PRIORITY=1
   while [ $# -gt 0 ]; do
     case "$1" in
       --timeout)
         [ $# -ge 2 ] || die "--timeout needs minutes"
         [ -z "$timeout" ] || die "duplicate --timeout"
         timeout="$2"; shift 2 ;;
-      --by|--project|--for|--task|--until|--note|--device|--policy|--pid)
+      --by|--project|--for|--task|--until|--note|--device|--policy|--pid|--priority)
         [ $# -ge 2 ] || die "$1 needs a value"
         args+=("$1" "$2"); shift 2 ;;
       *) args+=("$1"); shift ;;
@@ -1424,6 +1458,11 @@ cmd_wait() {
   parse ${args[@]+"${args[@]}"}
   [ -n "$BY" ] && [ -n "$PROJECT" ] && [ -n "$PURPOSE" ] || die "wait needs --by, --project and --for"
   validate_pid
+  if registry_record "$id" && [ "$REG_KIND" = device ] && [ -f "$(device_priority_bin)" ]; then
+    DEVICE_WAIT_MIN="$timeout" cmd_take "$id" ${args[@]+"${args[@]}"}
+    return $?
+  fi
+  [ -z "$DEVICE_PRIORITY" ] || die 'device priority requires the device controller'
   duration=$(awk -v t="$timeout" 'BEGIN {s=t*60; printf "%.0f\n", int(s)+(s>int(s))}')
   deadline=$((SECONDS + duration))
   WAIT_CONFIG_FILE=$(mktemp "$RES_DIR/.wait-config.XXXXXX")
@@ -2034,7 +2073,7 @@ show_build_waiters() {
 }
 
 parse() {
-  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= CLAIM_CORES= CLAIM_MEM=
+  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= CLAIM_CORES= CLAIM_MEM= DEVICE_PRIORITY=
   while [ $# -gt 0 ]; do
     case "$1" in
       --by) BY="$2"; shift 2 ;;
@@ -2051,6 +2090,10 @@ parse() {
         [ $# -ge 2 ] || die "$1 needs a value"
         [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid claim weight"
         if [ "$1" = --cores ]; then CLAIM_CORES="$2"; else CLAIM_MEM="$2"; fi; shift 2 ;;
+      --priority)
+        [ "${ALLOW_DEVICE_PRIORITY:-}" = 1 ] && [ "$#" -ge 2 ] && [ -z "$DEVICE_PRIORITY" ] || die '--priority needs one low|normal value on device take/wait'
+        [[ "$2" = low || "$2" = normal ]] || die '--priority must be low or normal'
+        DEVICE_PRIORITY="$2"; shift 2 ;;
       --maintenance) MAINTENANCE=1; shift ;;
       --placement-file) [ $# -ge 2 ] || die "$1 needs a value"; PLACEMENT_FILE="$2"; shift 2 ;;
       --extra-disk-gib) [ $# -ge 2 ] || die "$1 needs a value"; EXTRA_DISK_GIB="$2"; shift 2 ;;
@@ -4783,12 +4826,17 @@ cmd_add() {
   echo "added $id ($kind, $POLICY)"
 }
 
+device_priority_bin() {
+  printf '%s/device-priority.py\n' "$(dirname "$(realpath "$RES_SELF_COMMAND")")"
+}
+
 cmd_take() {
-  local id="${1:-}" ALLOW_PID=1; shift || true
+  local id="${1:-}" ALLOW_PID=1 ALLOW_DEVICE_PRIORITY=1; shift || true
   registry_record "$id" || die "unknown resource '$id'"
   parse "$@"
   [ -n "$BY" ] && [ -n "$PROJECT" ] && [ -n "$PURPOSE" ] || die "take needs --by, --project and --for"
   validate_pid
+  [ "$REG_KIND" = device ] || [ -z "$DEVICE_PRIORITY" ] || die '--priority is for device takes only'
   if [ "$REG_KIND" = remote ] && [ "$REG_DEVICE" = - ] && [ "${POOL_ACQUIRE:-0}" != 1 ]; then
     local POOL_NEED= prefer_host= prefer_slot= excluded_slots= excluded_hosts=
     pool_controller take "$id" 0 0
@@ -4799,6 +4847,26 @@ cmd_take() {
     never) echo "res: '$id' is off limits (policy never): $REG_DESCRIPTION" >&2; exit 3 ;;
     ask-user) [ -n "$FORCE" ] || { echo "res: '$id' needs the user's OK first (policy ask-user); once given, retry with --force" >&2; exit 3; } ;;
   esac
+  local priority_helper selected_priority= field_value
+  if [ "$REG_KIND" = device ] && [ "$dev" != - ]; then
+    priority_helper=$(device_priority_bin)
+    if [ "${RES_DEVICE_PRIORITY_INNER:-0}" = 1 ]; then
+      selected_priority="${RES_DEVICE_SELECTED_PRIORITY:-normal}"
+      [ -n "$PID_EXPLICIT" ] || PID="${RES_DEVICE_ORIGINAL_PID:-$PID}"
+    elif [ -f "$priority_helper" ]; then
+      for field_value in "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$UNTIL"; do
+        [[ "$field_value" != *[$'\r\n\t']* ]] || die 'invalid device lease field'
+      done
+      if [ -z "$DEVICE_PRIORITY" ]; then
+        case "$PROJECT" in project-orchestrator|global-rules|fixture) DEVICE_PRIORITY=low ;; *) DEVICE_PRIORITY=normal ;; esac
+      fi
+      "$RES_PYTHON" -B "$priority_helper" "$RES_DIR" "$id" "$BY" "$PROJECT" "$TASK" "$DEVICE_PRIORITY" "$PID" "${DEVICE_WAIT_MIN:--}" \
+        /bin/bash "$RES_SELF_COMMAND" take "$id" "$@"
+      return $?
+    elif [ -n "$DEVICE_PRIORITY" ]; then
+      die 'device priority controller unavailable'
+    fi
+  fi
   case "$id" in heavy-*) (machine_thresholds) || return $? ;; esac
   case "$id" in heavy-*)
     if [ "${TAKE_FRESH_ONLY:-0}" != 1 ] && [ "$(field "$id" by)" = "$BY" ]; then
@@ -4903,6 +4971,7 @@ print(device_profile_host(name) or '-', 'ios' if is_ios_device(name, device) els
   mkdir -p "$LOCKS"
   if take_mkdir "$LOCKS/$id.d"; then
     TAKE_CREATED=1
+    if [ -n "$selected_priority" ]; then printf '%s\n' "$selected_priority" >"$LOCKS/$id.d/priority"; fi
     write_info "$(now)" "$id" || return $?
     # Recheck the health snapshot after mkdir; a losing pool transaction unwinds.
     if [ "${POOL_ACQUIRE:-0}" = 1 ]; then
@@ -5209,6 +5278,9 @@ case "${1:-}" in
   return) shift; cmd_return "$@" ;;
   add) shift; cmd_add "$@" ;;
   note) shift; cmd_note "$@" ;;
+  check)
+    shift; [ "$#" -eq 3 ] && [ "$2" = --by ] && [ -n "$3" ] || die 'check needs <device> --by <holder>'
+    observe_resource check "$1" "$3" ;;
   device-lease)
     shift; [ "$#" -eq 2 ] || die 'device-lease needs ID and holder'
     observe_resource device-lease "$@" ;;

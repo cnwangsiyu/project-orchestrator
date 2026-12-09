@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Temporary homes and fake hub only; run independently from worker-inbox.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

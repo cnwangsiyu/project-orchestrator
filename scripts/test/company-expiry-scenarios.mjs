@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Company quota expiry is advisory, never a reason to spend TTADK before free TRAE.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

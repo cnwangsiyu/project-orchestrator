@@ -299,6 +299,8 @@ for (const command of ['res take-build|wait-build', 'res wait-lane', 'res return
   'an old unweighted hold closes admission until returned', 'res device-app check',
   'res device-app claim', 'res device-app list', 'res device <verb> <id>']) ok(currentHelp.includes(command));
 const addedDeviceHelp = [
+  'res check <device> --by <holder>      read active lease; exit 75 on PREEMPTED',
+  '                                      take/wait accept --priority low|normal for registered devices',
   'res device artifact-digest <path>    print the local artifact SHA-256; no lease required',
   'res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered',
 ];

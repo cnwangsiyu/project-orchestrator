@@ -49,6 +49,8 @@ class LocalCapacityTests(unittest.TestCase):
         return values
 
     def take(self,by,profile=None,*extra):
+        sample=json.loads((self.root/"sample.json").read_text())
+        self.write("sample.json",{**sample,"at":time.time()})
         result=self.cli("take-build",*self.args(by,profile),*extra)
         self.assertEqual(result.returncode,0,result.stderr)
         values=dict(line.split("=",1) for line in result.stdout.splitlines() if "=" in line)
@@ -101,11 +103,11 @@ class LocalCapacityTests(unittest.TestCase):
                                ({"pressure":4},"pressure"),({"at":time.time()-5},"stale"),
                                ({"host":"foreign"},"foreign"),({"freeGiB":35.99},"disk"),
                                ({"availableGiB":float("nan")},"invalid-metrics")):
-            self.write("sample.json",{**self.sample,**changes})
+            self.write("sample.json",{**self.sample,"at":time.time(),**changes})
             result=self.cli("take-build",*self.args("closed"))
             self.assertNotEqual(result.returncode,0)
             self.assertIn(reason,result.stderr)
-        self.write("sample.json",{**self.sample,"availableGiB":15.68,"freeGiB":36})
+        self.write("sample.json",{**self.sample,"at":time.time(),"availableGiB":15.68,"freeGiB":36})
         self.take("boundary"); self.release("boundary")
 
     def test_kind_defaults_derive_from_hardware(self):
@@ -353,7 +355,10 @@ class LocalCapacityTests(unittest.TestCase):
         try:
             deadline=time.time()+5
             while not list((self.root/"local-waiters").glob("*.json")) and time.time()<deadline: time.sleep(0.02)
-            child.terminate(); child.communicate(timeout=5)
+            with (self.root/"kit-suites"/"builds-waiting.lock").open("a") as marker:
+                with self.assertRaises(BlockingIOError): fcntl.flock(marker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                child.terminate(); child.communicate(timeout=5)
+                fcntl.flock(marker,fcntl.LOCK_EX|fcntl.LOCK_NB)
             self.assertFalse(list((self.root/"locks").glob("*.d")))
             self.assertFalse(list((self.root/"local-waiters").glob("*.json")))
         finally:

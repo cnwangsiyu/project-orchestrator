@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Public fixture records only. Never use live hubs, accounts, registries or worker commands.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

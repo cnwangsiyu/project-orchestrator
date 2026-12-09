@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // cyberPolicy classification and the kind:'policy-block' record (2026-11-13): a blocked GPT security review must be
 // recognised, recorded for the nightly review, and never paused or retried as an infrastructure failure.
 import assert from 'node:assert/strict';

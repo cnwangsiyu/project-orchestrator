@@ -101,7 +101,7 @@ export function resWorkerSandboxVerified(response, config) {
   return null;
 }
 
-export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
+export const kitSuitePreamble = 'For project-orchestrator kit tests use node scripts/test/run-all.mjs --changed or --files NAME,..., not direct suite commands. Keep main-mini checks to the 1–3 closest suites, at most two concurrently per worker; larger selections and whole-kit sweeps use leased devboxes and Mini2, never the main mini.';
 
 export const claudeWorkspacePreamble = (workspace, review = false) => [(review
   ? `The repository under review is ${workspace}. Read it with git -C or absolute paths. Make your own worktree for tests.`

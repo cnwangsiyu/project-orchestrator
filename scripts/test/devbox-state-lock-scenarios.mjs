@@ -1,4 +1,5 @@
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Regression for BC-145: waiters outlast a slow holder; a dead holder's lock is recovered.
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';

@@ -173,6 +173,7 @@ Directory walks require the run's freshly claimed output directory and matching 
 The masker refuses git worktree targets, except untracked git-ignored files under that owned run directory; tracked files are never allowed.
 It follows no symlinks, skips binaries/files above 256 MiB, and never rewrites JSONL rollouts. Dry-run prints names/counts without writes;
 normal mode prints rewritten names and retains a `mask-rewrites-*.txt` inventory in the task directory.
+The named-log CLI caps regex input at 64 Ki characters per physical line and 64 MiB per file. It runs only the existing private-key marker pass on overlong lines (or the entire file above 64 MiB), streaming the large-file case. A `not fully masked` warning is a coverage limit, not evidence that the file is safe to publish or read unfiltered.
 Before commits after any masking incident, run `node scripts/find-mask-artifacts.mjs --repo <repo> --untracked-dir <named-directory>`.
 For a non-git source snapshot, use `node scripts/find-mask-artifacts.mjs --snapshot-dir /absolute/path/to/source` to list affected filenames and matching-line counts across text file extensions.
 Named directories include ignored dependency fixtures; the detector prints names/counts and directory totals only. Turn-end checks

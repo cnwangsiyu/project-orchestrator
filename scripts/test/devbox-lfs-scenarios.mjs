@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Real bundles and the runner's remote patch executor, with local fixture data only.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

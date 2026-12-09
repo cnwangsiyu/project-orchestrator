@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Synthetic XML only. Never inspect a real application manifest or credential store.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

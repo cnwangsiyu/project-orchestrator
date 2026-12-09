@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
 // Scratch quota/account metadata and loopback health probes only; no real hubs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

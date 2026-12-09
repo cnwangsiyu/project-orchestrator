@@ -144,11 +144,14 @@ function leaseReader(id, context, profile) {
   if (!['main-mini', 'mini2'].includes(profile.host) || profile.policy === 'never') fail('DEVICE_FORBIDDEN', `${id} is forbidden`);
   if (profile.forbiddenProjects?.some(project => projectView().same(project, context.project))) fail('DEVICE_FORBIDDEN', `${id} is unavailable to this project`);
   let generation;
-  return () => {
+  return ({ cleanup = false, inFlight = false } = {}) => {
     let observed;
     try { observed = JSON.parse(runLocal(res, ['device-lease', id, context.by])); }
     catch (error) { fail('LEASE_REQUIRED', error.message.replace(/^res: /, '')); }
     if (!projectView().same(observed.project, context.project) || observed.task !== context.task) fail('LEASE_REQUIRED', 'lease project or task mismatch');
+    if (observed.preempted && !cleanup && !inFlight) {
+      fail('PREEMPTED', `queued normal-priority holder ${observed.preemptWaiter}; restore the declared baseline and res return ${id}`);
+    }
     if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
     const relative = observed.until?.match(/^\+(\d+)([mh])$/);
     const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
@@ -261,7 +264,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     const timer = setTimeout(() => expire('total'), timeout);
     if (progress) armIdle();
     const watcher = checkLease && setInterval(() => {
-      try { checkLease(); } catch (caught) { error ??= caught; kill(); }
+      try { checkLease({ inFlight: true }); } catch (caught) { error ??= caught; kill(); }
     }, 2000);
     const interrupt = () => cancel('SIGINT'), terminate = () => cancel('SIGTERM');
     process.on('SIGINT', interrupt);
@@ -3064,7 +3067,7 @@ async function main() {
   process.on('SIGTERM', interrupt); process.on('SIGINT', interrupt);
   try {
     runLocal(res, ['take', id, '--by', by, '--project', context.project, '--task', task, '--for', verb,
-      '--until', '+90m', '--pid', String(process.pid)], { env: { ...process.env, TAKE_FRESH_ONLY: '1' }, timeout: 45_000 });
+      '--until', '+90m', '--pid', String(process.pid)], { env: { ...process.env, TAKE_FRESH_ONLY: '1' }, timeout: 150_000 });
     taken = true;
     step = 'lease-readback';
     const read = leaseReader(id, context, profile);
@@ -3072,9 +3075,9 @@ async function main() {
     takenInstance = ownedLease.radioLeaseInstance;
     if (Number(ownedLease.pid) !== process.pid) fail('LEASE_REQUIRED', 'one-shot did not acquire its own lease');
     step = 'preflight';
-    result = await operate(verb, id, opts, profile, context, () => {
+    result = await operate(verb, id, opts, profile, context, access => {
       if (interrupted) fail('CANCELLED', `interrupted by ${interrupted}`);
-      return read();
+      return read(access);
     });
   } catch (error) { issue = error; }
   finally {
@@ -3110,7 +3113,12 @@ async function main() {
 async function operate(verb, id, opts, profile, context, leased) {
   const host = os.hostname();
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
-  const checkLease = leased ?? leaseReader(id, context, profile);
+  // Do not begin new work after a preempt notice. The existing exact-restore
+  // paths and verified hand-back are still available to the yielding holder.
+  const cleanup = verb === 'hand-back' || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
+    || verb === 'install' && Boolean(opts['restore-for']);
+  const readLease = leased ?? leaseReader(id, context, profile);
+  const checkLease = options => readLease({ ...options, cleanup });
   const lease = checkLease();
   if (!profile.transport) fail('DEVICE_UNQUALIFIED', `${id} has no qualified device backend`);
   if (controllerHost === 'mini2') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
@@ -3177,5 +3185,5 @@ async function operate(verb, id, opts, profile, context, leased) {
 main().catch(error => {
   console.error(error.message.startsWith('needs human:') ? error.message : `res device: ${error.message}`);
   emit({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
-  process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : 1;
+  process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : error.kind === 'PREEMPTED' ? 75 : 1;
 });
