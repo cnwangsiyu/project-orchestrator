@@ -294,9 +294,10 @@ class LocalCapacityTests(unittest.TestCase):
         for count in range(1,4):
             self.take("small-"+str(count),"light"); self.release("small-"+str(count))
             self.assertEqual(json.loads((self.root/"local-waiters/0000-head.json").read_text())["bypasses"],count)
+        self.write("sample.json",{**self.sample,"at":time.time(),"load5":9,"cpuIdleFraction":0.4})
         result=self.cli("take-build",*self.args("fourth","light"))
         self.assertNotEqual(result.returncode,0); self.assertIn("fifo",result.stderr)
-        self.write("sample.json",self.sample)
+        self.write("sample.json",{**self.sample,"at":time.time()})
         result=self.cli("take-build",*self.args("fitting","light"))
         self.assertNotEqual(result.returncode,0); self.assertIn("fifo",result.stderr)
 
