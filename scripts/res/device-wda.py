@@ -1,6 +1,7 @@
 """Narrow, USB-bound adapter for a registered WDA runner and calibrated display."""
 from contextlib import contextmanager
 import hashlib
+import math
 import http.client
 import json
 import re
@@ -25,7 +26,7 @@ class RunnerMismatch(WdaUnavailable):
 
 class SessionFailure(WdaUnavailable):
     def __init__(self, status, stage, reason, **details):
-        self.result = dict(status=status, stage=stage, reason=reason, **details)
+        self.result = dict(status=status, reasonCode=status, stage=stage, reason=reason, **details)
 
 
 class InvalidSession(ReadbackError):
@@ -72,7 +73,7 @@ class BoundWda:
             if error == 'invalid session id':
                 raise InvalidSession('WDA session is no longer active')
             if bound and payload.get('sessionId') != self.session_id:
-                raise ReadbackError('WDA session changed')
+                raise InvalidSession('WDA session changed')
             if no_alert_ok and response.status == 404 and error == 'no such alert':
                 return no_alert
             if response.status != 200 or error:
@@ -355,7 +356,7 @@ class TestTap(BoundWda):
         expr = ".//*[@{} = {} and @visible = 'true' and @enabled = 'true' and not(self::XCUIElementTypeApplication)]"
         matches = self.call('/element/' + root + '/elements', {'using': 'xpath', 'value': expr.format(attr, literal(value))})
         if not isinstance(matches, list) or len(matches) != 1:
-            raise TapRefused('UI_TARGET_UNRESOLVED')
+            raise TapRefused('UI_TARGET_UNRESOLVED', ocrEligible=kind == 'text' and matches == [])
         handle = element_id(matches[0])
         route = '/element/' + handle
         if (self.call(route + '/attribute/' + attr) != value
@@ -370,6 +371,32 @@ class TestTap(BoundWda):
         return root, handle, rect
 
 
+    def text_ocr(self, value, helper):
+        # Fresh WDA screenshot from the same bound device. Vision runs locally;
+        # only exact candidate boxes leave the helper, never the OCR transcript.
+        screenshot = self.call('/screenshot')
+        try:
+            result = subprocess.run(['xcrun', 'swift', helper],
+                                    input=json.dumps(dict(image=screenshot, text=value)).encode(),
+                                    capture_output=True, timeout=20)
+            if result.returncode != 0:
+                raise ValueError()
+            matches = json.loads(result.stdout)['matches']
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='OCR_UNAVAILABLE') from None
+        if not isinstance(matches, list) or len(matches) != 1:
+            raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='OCR_NO_MATCH' if matches == [] else 'OCR_AMBIGUOUS')
+        box = matches[0]
+        try:
+            x, y, w, h = (float(box[field]) for field in ('x', 'y', 'width', 'height'))
+            if not (all(math.isfinite(n) for n in (x, y, w, h)) and w > 0 and h > 0
+                    and 0 <= x < x + w <= 1 and 0 <= y < y + h <= 1):
+                raise ValueError()
+        except (ValueError, KeyError, TypeError):
+            raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='OCR_INVALID_BOUNDS') from None
+        return (x * self.width, y * self.height, w * self.width, h * self.height)
+
+
 wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -379,13 +406,14 @@ def run_tap(target, session, request, width, height):
             with usb_wda(TestTap, target, session, width, height, calibrate=False, runner=request['runnerBundle']) as client:
                 client.binding(request['bundle'])
                 return dict(status='PASS')
-        except WdaUnavailable as exc:
-            return dict(status='WDA_UNAVAILABLE', reason=str(exc))
-        except (TapRefused,) + wda_errors:
-            return dict(status='IOS_TAP_UNAVAILABLE')
+        except TapRefused as exc:
+            return exc.result
+        except wda_errors as exc:
+            return readback_failure(exc, 'bound-readback')
     bundle, pid, name, kind, value = (request[field] for field in ('bundle', 'pid', 'name', 'kind', 'value'))
     status = 'IOS_TAP_UNAVAILABLE'
     tapped = False
+    resolution = 'coordinates' if kind == 'point' else 'accessibility'
     try:
         with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle']) as client:
             client.guard(bundle, pid, name)
@@ -408,24 +436,48 @@ def run_tap(target, session, request, width, height):
                     raise TapRefused('UI_TARGET_CHANGED')
                 route, payload = base + '/value', {'value': list(value)}
             else:
-                first = client.sample(kind, value)
-                time.sleep(0.3)
-                client.guard(bundle, pid, name)
-                second = client.sample(kind, value)
-                if first != second:
-                    raise TapRefused('UI_TARGET_CHANGED')
-                route, payload = '/element/' + second[1] + '/click', {}
+                try:
+                    first = client.sample(kind, value)
+                except TapRefused as exc:
+                    if not exc.result.get('ocrEligible') or not request.get('ocrHelper'):
+                        raise
+                    client.guard(bundle, pid, name)
+                    first = client.text_ocr(value, request['ocrHelper'])
+                    client.guard(bundle, pid, name)
+                    time.sleep(0.3)
+                    # Require the tree still to have no match before the second
+                    # fresh screenshot; do not combine two different UI states.
+                    try:
+                        client.sample(kind, value)
+                    except TapRefused as second_error:
+                        if not second_error.result.get('ocrEligible'):
+                            raise TapRefused('UI_TARGET_CHANGED') from None
+                    else:
+                        raise TapRefused('UI_TARGET_CHANGED')
+                    second = client.text_ocr(value, request['ocrHelper'])
+                    if first != second:
+                        raise TapRefused('UI_TARGET_CHANGED')
+                    x, y, w, h = second
+                    route, payload = '/wda/tap/0', dict(x=x + w / 2, y=y + h / 2)
+                    resolution = 'screenshot-vision'
+                else:
+                    time.sleep(0.3)
+                    client.guard(bundle, pid, name)
+                    second = client.sample(kind, value)
+                    if first != second:
+                        raise TapRefused('UI_TARGET_CHANGED')
+                    route, payload = '/element/' + second[1] + '/click', {}
             client.guard(bundle, pid, name)
             status = 'TAP_UNVERIFIED'
             client.call(route, payload)
             tapped = True
             client.guard(bundle, pid, name)
-        return dict(status='PASS')
+        return dict(status='PASS', resolution=resolution, point=payload if route == '/wda/tap/0' else None)
     except TapRefused as exc:
         return dict(exc.result, tapped=tapped)
-    except WdaUnavailable as exc:
-        return dict(status='WDA_UNAVAILABLE', reason=str(exc), tapped=tapped)
-    except wda_errors:
+    except wda_errors as exc:
+        if not tapped and status == 'IOS_TAP_UNAVAILABLE':
+            return dict(readback_failure(exc, 'tap-readback'), tapped=False)
         return dict(status=status, tapped=tapped)
 
 
@@ -532,6 +584,25 @@ def run_alert(target, session, request, width, height):
         return dict(status='WDA_UNAVAILABLE', reason=str(exc))
     except wda_errors + (ET.ParseError,):
         return dict(status=status)
+
+
+def readback_failure(error, stage):
+    if isinstance(error, RunnerMismatch):
+        code = 'RUNNER_IDENTITY_MISMATCH'
+    elif isinstance(error, InvalidSession):
+        code = 'SESSION_STALE'
+    elif isinstance(error, (socket.timeout, TimeoutError)):
+        code = 'ENDPOINT_TIMEOUT'
+    elif isinstance(error, ConnectionError):
+        code = 'ENDPOINT_UNREACHABLE'
+    elif isinstance(error, WdaUnavailable):
+        code = 'RUNNER_READBACK_UNAVAILABLE'
+    elif isinstance(error, (ValueError, KeyError, TypeError, AttributeError)):
+        code = 'INVALID_WDA_RESPONSE'
+    else:
+        code = 'BOUND_READBACK_FAILED'
+    reason = str(error) if isinstance(error, ReadbackError) else code
+    return dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason)
 
 
 def manage_session(tool, target, override, config, width, height):
@@ -641,5 +712,6 @@ if __name__ == '__main__':
     except SessionFailure as error:
         print(json.dumps(error.result), flush=True)
         sys.exit(1)
-    except (ReadbackError, OSError, ValueError, KeyError):
-        sys.exit('bound WDA readback unavailable')
+    except wda_errors as error:
+        print(json.dumps(readback_failure(error, 'runner-bind')), flush=True)
+        sys.exit(1)
