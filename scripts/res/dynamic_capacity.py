@@ -5,6 +5,13 @@ gates. Keeping this arithmetic common prevents host allocators from drifting.
 """
 import math
 import datetime
+if "sim_effective_cost" not in globals():
+    import importlib.util
+    from pathlib import Path
+    _sim_spec = importlib.util.spec_from_file_location("sim_boot_cost", Path(__file__).with_name("sim_boot_cost.py"))
+    _sim_module = importlib.util.module_from_spec(_sim_spec)
+    _sim_spec.loader.exec_module(_sim_module)
+    sim_effective_cost = _sim_module.sim_effective_cost
 
 
 def numeric_metric(value, positive=False):
@@ -46,7 +53,7 @@ def reservation_totals(leases):
     """Retain every declared peak until return or ownership-proven reclamation."""
     costs=[]
     for lease in leases:
-        cost=lease.get("weights")
+        cost=sim_effective_cost(lease)
         if not isinstance(cost,list) or len(cost)!=3 or any(numeric_metric(v) is None for v in cost) or cost[0]<=0 or cost[1]<=0:
             raise ValueError("legacy-or-incomplete-hold")
         costs.append(list(cost))

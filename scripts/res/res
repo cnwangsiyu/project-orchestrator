@@ -48,7 +48,7 @@ fi
 # This also preserves sourcing callers' traps and protects copied legacy res.
 allocator_kind=
 case "${1:-}:${2:-}" in
-  take-build:*|wait-build:*|wait-lane:*|take:heavy-*|wait:heavy-*|wait-pool:local|wait-pool:local-light|wait-pool:local-build) allocator_kind=local ;;
+  take-build:*|wait-build:*|wait-lane:*|take:heavy-*|wait:heavy-*|wait-pool:local|wait-pool:local-light|wait-pool:local-build|sim-boot-start:heavy-*|sim-boot-complete:heavy-*) allocator_kind=local ;;
   take:mini2-exec-*|wait:mini2-exec-*|wait-pool:mini2|mini2:take|mini2:wait|mini2:wait-pool) allocator_kind=mini2 ;;
 esac
 if [ -n "$allocator_kind" ]; then
@@ -67,6 +67,9 @@ mini2_controller() {
   "$RES_PYTHON" -B "$resolved" "$@"
 }
 case "${1:-}:${2:-}" in
+  sim:*)
+    sim_entry=$("$RES_PYTHON" -B -c 'import os,sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))),"sim-run.mjs"))' "${BASH_SOURCE[0]}")
+    shift; exec node "$sim_entry" "$@" ;;
   mini2:*) shift; mini2_controller "$@"; exit $? ;;
   take:mini2-exec-*|wait:mini2-exec-*|wait-pool:mini2|return:mini2-exec-*|holder:mini2-exec-*|retain-remote:mini2-exec-*|release-dead:mini2-exec-*|bind:mini2-exec-*|slot-host:mini2-exec-*|pool-capacity:mini2|status:mini2)
     mini2_controller "$@"; exit $? ;;
@@ -968,7 +971,7 @@ case "${1:-}:${2:-}" in
     if [ -f "$local_hold/lease.json" ] || { [ -d "$local_hold" ] && [ ! -e "$local_hold/info" ] && local_registry_dynamic; }; then
       local_mode=1
     fi ;;
-  return:heavy-build*|bind:heavy-build*|bind:heavy-lane-*|holder:heavy-build*|holder:heavy-lane-*)
+  return:heavy-build*|bind:heavy-build*|bind:heavy-lane-*|holder:heavy-build*|holder:heavy-lane-*|sim-boot-start:heavy-*|sim-boot-complete:heavy-*)
     [ ! -f "$LOCKS/${2:-}.d/lease.json" ] || local_mode=1 ;;
   status:heavy-build*|status:heavy-lane-*)
     local_controller enabled && local_mode=1 ;;
