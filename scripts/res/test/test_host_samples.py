@@ -31,9 +31,15 @@ class SamplerTests(unittest.TestCase):
                      freeGiB=128,load1=1,load5=13.2,load15=1,sampleSource="shared")
             file=root/"host-samples/history/box/1970-01-01.ndjson"
             file.parent.mkdir(parents=True)
+            revision=0
             def write(ages):
+                nonlocal revision
                 file.write_text("".join(json.dumps(dict(row,at=now-age,load5=14 if age else 13.2,
                                                          memAvailableGiB=32 if age else 48))+"\n" for age in ages))
+                # Distinguish rapid A/B/A rewrites on coarse-mtime filesystems,
+                # as in the neighboring fixture: the cache keys include mtime.
+                revision+=1
+                os.utime(file,(revision,revision))
             for ages in ([0,300],[0,299,100],[0,0,300]):
                 write(ages)
                 self.assertEqual(basis(root,"box",row,(4,8,0),now)[:2],(17.2,40))
