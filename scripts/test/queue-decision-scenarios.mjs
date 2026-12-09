@@ -38,7 +38,7 @@ const {companyCannotServeApprovalRef}=await import('../lib/pipeline/personal-fal
 const {readEvents,eventLine,hookEventLine,saveWorkerContext}=await import('../lib/worker-events.mjs');
 const {linkTask,readBoard}=await import('../lib/task-board.mjs');
 fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(policy));fs.writeFileSync(process.env.QUOTA_CACHE,'{}');
-function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false,fixtureAt=now) {
+function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','high','xhigh','max'],bothPersonal=false,fixtureAt=now,artifactDir=path.join(tmp,'task-artifacts')) {
   const now=fixtureAt;
   const caps={search:true,vision:true},accounts=[['trae','trae',[SOL,TERRA]],['ttadk','ttadk',[SOL]],['main','chatgpt',models],...(bothPersonal ? [['b','chatgpt',models]] : []),['claude','claude',['opus','fable']]];
   const raw={schemaVersion:'pipeline-v1',collectedFrom:now,collectedThrough:now,decisionAt:now,personalFallback:policy,
@@ -53,7 +53,7 @@ function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','hig
   const profiles=Object.fromEntries(accounts.filter(a=>a[0]!=='claude').map(([id,kind])=>{
     const home=path.join(tmp,id);fs.mkdirSync(home,{recursive:true});return[id,{kind,home,hub:'ws://127.0.0.1:1',id:`fixture-${id}`,email:`${id}@example.com`,plan:'prolite'}];}));
   fs.writeFileSync(process.env.CODEX_ACCOUNTS,JSON.stringify(profiles));fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(raw));
-  const artifactDir=path.join(tmp,'task-artifacts');fs.mkdirSync(artifactDir,{recursive:true});
+  fs.mkdirSync(artifactDir,{recursive:true});
   const args=['analysis','--impact','service','--name','queue-test','--project','fixture','--cwd',tmp,'--task-dir',artifactDir,'--owner',owner];
   const task=parseTaskSpec(args,{taskId:'queue-test',requestId:'fixture-request',sandboxCeiling:'danger-full-access'});
   const row={owner,account:'trae',model:SOL,effort:'high',thread:'fixture',turn:'turn',runId:'fixture-run',name:'queue-test',project:'fixture',pid:process.pid};
@@ -768,7 +768,9 @@ try {
     process.env.ROUTE_APPROVAL_FILE=path.join(process.env.RULES_SHARED,'route-approvals.json');
     const episodeNow=Date.now();
     process.env.ROUTE_NOW=String(episodeNow);
-    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady,undefined,undefined,undefined,episodeNow);
+    const taskDir=path.join(process.env.RULES_SHARED,'task');
+    const rerouteFile=path.join(taskDir,'reroute.json');
+    fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(ttReady,undefined,undefined,undefined,episodeNow,taskDir);
     // These independent scenarios reuse one public fixture turn ID. Do not
     // inherit an earlier scenario's durable owner-interrupt evidence.
     if(label.startsWith('late-interrupt'))fs.rmSync(path.join(tmp,'worker-launches','trae','fixture.json'),{force:true});
@@ -776,7 +778,7 @@ try {
     const log=path.join(tmp,`${label}.log`),rpc=path.join(tmp,`${label}.rpc.jsonl`),out=path.join(tmp,`${label}.md`);
     if (label==='claude-approved') {
       linkTask('fixture','claude-link-fixture','fixture','trae');
-      fs.writeFileSync(path.join(tmp,'task.md'),'Do not inline this task prose across providers.\nLocal commit only; no push.\n');
+      fs.writeFileSync(path.join(taskDir,'task.md'),'Do not inline this task prose across providers.\nLocal commit only; no push.\n');
     }
     const transport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
     const rejectedDispatch=['dispatch-rejected','thread-dispatch-rejected','accepted-dispatch-rejected'].includes(label);
@@ -810,9 +812,9 @@ try {
       ? {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[SOL]:depletedBucket}}}]} : {}));
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',sourceModel,
-      '--effort',sourceEffort,'--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
+      '--effort',sourceEffort,'--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture','--task-dir',taskDir,
       ...(bestSecondHop?['--auto-reroute-depth','1']:[]),
-      ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
+      ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high',sandbox:'workspace-write'})]
         : ['--route-args',f.launch.defaults['route-args'],'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'20':'30']),
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const lateInterrupt=label.startsWith('late-interrupt'), workRace=label.startsWith('work-then-interrupt-'), overlap=label.startsWith('overlap-');
@@ -861,7 +863,7 @@ try {
     if(r.error?.code==='ETIMEDOUT') {
       let state, dispatch;
       try {state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));} catch {}
-      try {dispatch=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));} catch {}
+      try {dispatch=JSON.parse(fs.readFileSync(rerouteFile));} catch {}
       if(dispatch?.t<episodeNow)dispatch=undefined;
       console.error(`${label} watchdog: ${JSON.stringify({notice:state?.status, auto:state?.autoOption?.id,
         options:state?.options?.map(option=>option.id), dispatch:dispatch?.status, error:dispatch?.error?.message})}`);
@@ -917,7 +919,7 @@ try {
       }
     }
     if(rejectedDispatch) {
-      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const diagnostic=JSON.parse(fs.readFileSync(rerouteFile));
       assert.ok(diagnostic.selection.option.model);assert.ok(diagnostic.candidateTrace);
       assert.ok(calls.some(c=>c.method===(label==='thread-dispatch-rejected'?'thread/start':'turn/start')&&c.account==='ttadk'));
       assert.match(r.stderr,label==='accepted-dispatch-rejected'?/replacement (?:failed before source interruption|turn failed or is unconfirmed before source interruption|exited .* before source interruption)/:/replacement exited .* before hub acceptance/);
@@ -928,11 +930,11 @@ try {
     if(label==='work-during-readback'){assert.equal(sourceInterrupts.length,0);assert.match(fs.readFileSync(out,'utf8'),/DONE original/);}
     if(label==='cancel-failed') {
       assert.match(fs.readFileSync(out,'utf8'),/DONE automatic replacement/,'failed original never rolls back the accepted successor');
-      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const diagnostic=JSON.parse(fs.readFileSync(rerouteFile));
       assert.equal(diagnostic.from.cancellationResult,'confirmed-failed-no-work');
     }
     if(label==='cancel-unverified-rollback') {
-      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const diagnostic=JSON.parse(fs.readFileSync(rerouteFile));
       const {readQueueCutover}=await import('../lib/queue-cutover.mjs');
       assert.equal(readQueueCutover(owner,diagnostic.queueCutoverId).status,'blocked');
       const {readEventHistory}=await import('../lib/worker-events.mjs');const blocked=readEventHistory().filter(e=>e.kind==='queue-cutover-blocked');assert.ok(blocked.some(e=>e.text.includes('fixture')&&e.text.includes('fresh-successor')),JSON.stringify({error:diagnostic.error,alerts:blocked.map(e=>({kind:e.kind,thread:e.thread,hasSource:e.text?.includes('fixture'),hasNext:e.text?.includes('fresh-successor')}))}));
@@ -943,7 +945,7 @@ try {
       assert.equal(state.decision.decidedBy,'auto'); assert.equal(state.decision.option.account,hardAuto?'trae':'ttadk');
       if(hardAuto) assert.deepEqual([state.decision.option.model,state.decision.option.effort],[SOL,'xhigh']);
       if (strongQueue) {
-        const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+        const recovery=JSON.parse(fs.readFileSync(rerouteFile));
         assert.equal(recovery.route.queuePatienceMin,20,'the successor keeps the confirmed no-work deadline');
       }
       const audit=fs.readFileSync(process.env.ROUTE_LOG_FILE,'utf8').trim().split('\n').map(JSON.parse);
@@ -989,7 +991,7 @@ try {
     if(label==='trae-resume')assert.ok(calls.some(c=>c.method==='thread/start'&&c.model===TERRA),'chosen TRAE model starts separately');
     if(label==='personal'){
       assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='main'));
-      const reroute=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const reroute=JSON.parse(fs.readFileSync(rerouteFile));
       assert.ok(reroute.route.pick.approvalRef?.startsWith('standing:'));assert.equal(reroute.route.needsUserOK.length,0);
     }
     if(label==='dispatch-filter-rejected') {
@@ -1022,7 +1024,7 @@ try {
       assert.equal(receipt.pending,true);
       assert.equal(receipt.option.id,decision.options.find(o=>o.account==='ttadk').id);
       assert.equal(decision.choiceResults[receipt.choiceId].successorThread,'fresh-successor-ttadk');
-      assert.equal(JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json'))).depth,2);
+      assert.equal(JSON.parse(fs.readFileSync(rerouteFile)).depth,2);
     }
     if(label==='claude-approved') {
       assert.equal(decision.status,'selected');
@@ -1033,11 +1035,11 @@ try {
       const thread=launch.match(/--session-id\n([^\n]+)\n/)[1];
       assert.deepEqual(readBoard('fixture').tasks.find(task=>task.id==='claude-link-fixture').links,
         [{thread:'fixture',account:'trae'},{thread,account:'claude'}]);
-      fs.unlinkSync(path.join(tmp,'task.md'));
+      fs.unlinkSync(path.join(taskDir,'task.md'));
     }
     if(label==='cancel-delayed') {
       assert.equal(decision.status,'selected');
-      const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const recovery=JSON.parse(fs.readFileSync(rerouteFile));
       assert.equal(recovery.from.cancellationResult,'confirmed-interrupted-no-work');
     }
     if(label==='cancel-late-work') {
@@ -1048,12 +1050,12 @@ try {
     if(label==='cancel-unconfirmed') {
       assert.ok(interrupts.length>=2,'unknown source status must keep the follower retrying');
       assert.equal(decision.status,'selected');
-      const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const recovery=JSON.parse(fs.readFileSync(rerouteFile));
       assert.equal(recovery.from.cancellationResult,'confirmed-after-reconciliation');
       assert.equal(recovery.cancellationEvidenceId,null);
     }
     if(lateInterrupt) {
-      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const diagnostic=JSON.parse(fs.readFileSync(rerouteFile));
       const turns=JSON.parse(fs.readFileSync(rpc+'.turns.json'));
       const completed=Object.values(turns).filter(turn=>turn.status==='completed');
       const inProgress=Object.values(turns).filter(turn=>turn.status==='inProgress');
@@ -1099,7 +1101,7 @@ try {
     }
     if(workRace || overlap) {
       const {readQueueCutover}=await import('../lib/queue-cutover.mjs');
-      const diagnostic=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
+      const diagnostic=JSON.parse(fs.readFileSync(rerouteFile));
       assert.equal(readQueueCutover(owner,diagnostic.queueCutoverId).status,overlapRetainsSource?'rolled-back':'committed');
       const failures=Object.values(decision.choiceResults);
       assert.equal(failures.length,1,'work-start cannot write a second receipt');

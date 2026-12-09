@@ -101,8 +101,8 @@ const run = (label, config = {}, flags = [], options = {}) => {
   if (options.defer) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({ [SOL]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
   if (options.canonical && !options.earlySolSwitch) fs.writeFileSync(path.join(traeHome, 'lane-state.json'), JSON.stringify({
     [ASTRA]: { t: now - 3 * min, state: 'queued', position: 1000, drainPerMin: 0.01 } }));
-  fs.writeFileSync(log, JSON.stringify({ t: now, project: 'reroute', name: label, category: 'analysis',
-    pick: { vendor: 'codex', model: SOL, effort: 'high', account: options.personalSource ? sourceAccount : 'trae' } }) + '\n');
+  fs.writeFileSync(log, JSON.stringify({ kind: 'route', t: now, project: 'reroute', name: label, category: 'analysis',
+    pick: { vendor: 'codex', model: source, effort: 'high', account: sourceAccount, sandbox: 'workspace-write' } }) + '\n');
   if (options.hold) {
     const locks = path.join(dir, 'locks', 'heavy-build.d'); fs.mkdirSync(locks, { recursive: true });
     fs.writeFileSync(path.join(dir, 'resources.tsv'), 'heavy-build\tslot\t1\tbuild\n');

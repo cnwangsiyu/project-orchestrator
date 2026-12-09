@@ -92,7 +92,8 @@ try {
     const result = spawnSync(process.execPath, ['--import', path.join(scripts, 'test/fixtures/main-provider-denial-transport.mjs'),
       path.join(scripts, 'codex-worker.mjs'), '--account', source, 'start', '--cwd', workspace, '--project', 'p', '--name', 'denial',
       '--sandbox', 'read-only', '--model', 'gpt-6.2-sol', '--effort', 'high', '--route-args', JSON.stringify(routeArgs),
-      '--owner', '053283ad-1bc8-5a31-ad44-d68e6b199eb6', '--out', path.join(dir, 'final.md'), 'Continue scoped fixture work.'],
+      '--owner', '053283ad-1bc8-5a31-ad44-d68e6b199eb6', '--out', path.join(dir, 'final.md'),
+      '--report-file', path.join(taskDir, 'report.md'), 'Continue scoped fixture work.'],
     { encoding: 'utf8', env, timeout: 20000 });
     assert.equal(result.error, undefined, result.stderr + result.stdout);
     assert.match(result.stdout, new RegExp(`${source} provider usageLimitExceeded denial`));
