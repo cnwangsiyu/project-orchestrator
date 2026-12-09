@@ -207,7 +207,8 @@ try {
   assert.equal(events[0].wrapUp, true);
   console.log('PASS the real watcher exits via owner risk-note delivery and quota --running shows the active queue');
   const coalesce = { ...row, owner:'coalesce-owner',thread:'coalesce-thread',runId:'coalesce-run' };
-  const flat = {...wait(now-15*min),lastAdvanceAt:now-15*min};
+  // Start at the deadline so the next notice is only a reminder, not a deadline wake.
+  const flat = wait(now-20*min);
   saveQueue(tmp,coalesce.thread,flat);
   appendEvent({...coalesce,event:'running'});
   const options = {policy,validate:()=>true};
