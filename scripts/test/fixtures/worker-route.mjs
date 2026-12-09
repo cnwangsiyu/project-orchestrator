@@ -21,7 +21,9 @@ export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.e
   for(const field of ['account','model','effort','sandbox'])
     if(typeof pick[field]!=='string')throw Error('mock worker route lacks '+field);
   fs.mkdirSync(path.dirname(log),{recursive:true});
-  fs.appendFileSync(log,JSON.stringify({...prior,kind:'route',t:now-1,name,project:project??prior?.project,
-    routeId:seat?.routeId??prior?.routeId,category:seat?.category??(flag('route-args')&&JSON.parse(flag('route-args'))[0])??prior?.category??'lookup',pick,
-    ...(flag('role')==='second'?{second:pick}:{})})+'\n');
+  const record={...prior,kind:'route',t:now,name,project:project??prior?.project,
+    routeId:seat?.routeId??prior?.routeId,category:seat?.category??prior?.category??(flag('route-args')&&JSON.parse(flag('route-args'))[0])??'lookup',pick,
+    ...(flag('role')==='second'?{second:pick}:{})};
+  // Frozen fixture clocks can tie the old record; replace that mock decision.
+  fs.writeFileSync(log,[...rows.filter(row=>row!==prior),record].map(row=>JSON.stringify(row)).join('\n')+'\n');
 }

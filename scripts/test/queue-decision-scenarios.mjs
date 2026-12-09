@@ -53,7 +53,8 @@ function fixture(ttReady=false,models=[SOL,ASTRA],personalEfforts=['medium','hig
   const profiles=Object.fromEntries(accounts.filter(a=>a[0]!=='claude').map(([id,kind])=>{
     const home=path.join(tmp,id);fs.mkdirSync(home,{recursive:true});return[id,{kind,home,hub:'ws://127.0.0.1:1',id:`fixture-${id}`,email:`${id}@example.com`,plan:'prolite'}];}));
   fs.writeFileSync(process.env.CODEX_ACCOUNTS,JSON.stringify(profiles));fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(raw));
-  const args=['analysis','--impact','service','--name','queue-test','--project','fixture','--cwd',tmp,'--task-dir',tmp,'--owner',owner];
+  const artifactDir=path.join(tmp,'task-artifacts');fs.mkdirSync(artifactDir,{recursive:true});
+  const args=['analysis','--impact','service','--name','queue-test','--project','fixture','--cwd',tmp,'--task-dir',artifactDir,'--owner',owner];
   const task=parseTaskSpec(args,{taskId:'queue-test',requestId:'fixture-request',sandboxCeiling:'danger-full-access'});
   const row={owner,account:'trae',model:SOL,effort:'high',thread:'fixture',turn:'turn',runId:'fixture-run',name:'queue-test',project:'fixture',pid:process.pid};
   const queue={state:'queued',since:now-6*min,turnId:'turn',position:100,drainPerMin:0,lastAdvanceAt:now-6*min};
