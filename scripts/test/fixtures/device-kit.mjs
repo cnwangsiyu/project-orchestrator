@@ -183,7 +183,9 @@ else if (tool === 'iproxy') {
     const route = request.url.split('/FWDA')[1];
     let value = {};
     if (route === '/window/size') value = { width: 414, height: 896 };
-    else if (route === '/appium/settings') value = {};
+    else if (route === '/appium/settings') value = {
+      defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '',
+    };
     else if (route === '/source') value = source();
     else if (route === '/wda/apps/launch') page = 'root';
     else if (route === '/wda/dragfromtoforduration') page = 'volume';
