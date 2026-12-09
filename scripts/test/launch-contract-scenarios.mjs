@@ -19,7 +19,7 @@ const snapshot = fileURLToPath(new URL('./fixtures/free-trae-fresh-ttadk-2026-11
 const raw = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
 const env = { ...process.env, HOME: root, RULES_SHARED: path.join(root, '_shared'), ROUTE_SNAPSHOT_FILE: snapshot,
   ROUTE_NOW: String(raw.decisionAt), ROUTE_LOG: '1', ROUTE_LOG_FILE: path.join(root, 'route-log.jsonl'), ORCHESTRATOR_OWNER: owner };
-const route = args => spawnSync(process.execPath, [path.join(scripts, 'route.mjs'), ...args, '--json'], { env, encoding: 'utf8', timeout: 10_000 });
+const route = args => spawnSync(process.execPath, [path.join(scripts, 'route.mjs'), ...args, '--json'], { env, encoding: 'utf8', timeout: 10_000, maxBuffer: 16 * 1024 * 1024 });
 
 try {
   const rejected = route(routeArgs);
@@ -52,6 +52,8 @@ try {
   fs.writeFileSync(path.join(taskDir, 'brief.md'), 'No commits; no push.');
   assert.throws(() => validateTaskContract({ category: 'review', flags: { 'needs-git-write': true }, sandbox: 'workspace-write', cwd, taskDir, routeArgs }), { code: 'GIT_WRITE_SANDBOX_UNSUPPORTED' });
   assert.doesNotThrow(() => validateTaskContract({ category: 'review', sandbox: 'workspace-write', cwd, taskDir }));
+  assert.throws(() => validateTaskContract({ category: 'lookup', sandbox: 'read-only', cwd, taskDir: cwd, routeArgs }), { code: 'TASK_DIRECTORY_SANDBOX_UNSUPPORTED' });
+  assert.doesNotThrow(() => validateTaskContract({ category: 'lookup', sandbox: 'read-only', cwd, taskDir }));
   assert.throws(() => validateTaskContract({ category: 'lookup', sandbox: 'workspace-write', cwd, taskDir, account: 'cursor', routeArgs }), { code: 'TASK_DIRECTORY_SANDBOX_UNSUPPORTED' });
   console.log('PASS worktree briefs and explicit Git writes refuse bounded modes; ordinary checks keep the bounded task grant');
 

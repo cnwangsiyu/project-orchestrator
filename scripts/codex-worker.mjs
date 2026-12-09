@@ -985,7 +985,7 @@ const workerConfig = (config, env) => ({
   ...config, ...workerShellConfig(),
   ...(contextWindow === undefined ? {} : { model_context_window: contextWindow }),
   ...resSandboxConfig,
-  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy.set } },
+  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy?.set } },
 });
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {

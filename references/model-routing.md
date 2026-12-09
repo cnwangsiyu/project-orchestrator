@@ -374,7 +374,8 @@ selects another tuple. Old or edited route files require a fresh route. The
 launcher prints the effective tuple and writable roots before starting work.
 Bounded hub workers receive a scoped task-directory grant, retained on later
 turns, including read-only workers writing reports and notes. Keep worker reports
-separate from launcher `--out` and `--log`. Bounded Git-write contracts (including
+separate from launcher `--out` and `--log`; a read-only task directory must also
+be separate from any source workspace it would otherwise cover. Bounded Git-write contracts (including
 commits and worktree creation) are refused because the harness protects Git
 metadata; the error prints a route command without explicit sandbox narrowing.
 `--needs-cli` still selects full access for the named CLIs; `--impact` does not

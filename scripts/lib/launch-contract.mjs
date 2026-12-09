@@ -53,6 +53,11 @@ export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskD
   const gitWrite = needsGitWrite(category, flags) || /\b(?:git\s+(?:worktree\s+add|commit|cherry-pick|rebase)|(?:create|make|add)\b[^\n.]{0,60}\bworktree|local commits? only)\b/i.test(instructions);
   if (vendor !== 'claude' && bounded(sandbox) && gitWrite)
     throw contractError('GIT_WRITE_SANDBOX_UNSUPPORTED', `${sandbox} protects repository Git metadata; commits and worktree creation require the route's full-access default`, repairLaunch(context, { sandbox: null, 'read-only': null }));
+  if (sandbox === 'read-only' && taskDir && cwd) {
+    const dir = canonicalPath(taskDir), workspace = canonicalPath(cwd);
+    if (workspace === dir || workspace.startsWith(dir + path.sep))
+      throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', 'a writable task directory would cover the read-only source workspace; place task artifacts outside that workspace or explicitly request workspace-write', repairLaunch(context, { sandbox: 'workspace-write' }));
+  }
   if (account === 'cursor' && taskDir && bounded(sandbox)) {
     const dir = canonicalPath(taskDir), workspace = canonicalPath(cwd);
     if (dir !== workspace && !dir.startsWith(workspace + path.sep))
