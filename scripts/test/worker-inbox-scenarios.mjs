@@ -21,11 +21,7 @@ const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: prof
 const worker = path.join(scripts, 'codex-worker.mjs'), hook = path.join(scripts, 'worker-inbox-hook.mjs');
 const fixture = path.join(scripts, 'test/fixtures/worker-events-transport.mjs');
 // Functional checks do not race the host's ps/IO scheduling; the idle and stalled-IO probes below use the real budget.
-const functionalClock = path.join(tmp, 'hook-functional-clock.mjs');
-fs.writeFileSync(functionalClock, `const timeout = globalThis.setTimeout, wall = Date.now, origin = wall();
-Date.now = () => origin + Math.floor((wall() - origin) / 8);
-globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);
-`);
+const functionalClock = path.join(scripts, 'test/fixtures/worker-inbox-functional-clock.mjs');
 const children = new Set();
 const start = (script, args, extra = {}) => {
   const child = spawn(process.execPath, [script, ...args], { env: { ...env, ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
