@@ -7,6 +7,10 @@ import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 
 const [metadata, command, ...args] = process.argv.slice(2);
+if (metadata === '--help' || metadata === '-h') {
+  console.log('Usage: launch-claude-worker.mjs METADATA_JSON COMMAND [ARGS...] | --stop SESSION_ID');
+  process.exit(0);
+}
 if (metadata === '--stop') {
   const env={...process.env,...sharedCliEnv};
   const list=()=>{

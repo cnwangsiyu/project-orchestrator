@@ -389,6 +389,9 @@ def approved_ui(root, package, mode, selection):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] in ('--help', '-h'):
+        print('Usage: device-debug-dialog.py PACKAGE MODE [SELECTION_JSON] < hierarchy.xml')
+        sys.exit(0)
     try:
         package, mode = sys.argv[1:3]
         source = sys.argv[4] if len(sys.argv) > 4 else None

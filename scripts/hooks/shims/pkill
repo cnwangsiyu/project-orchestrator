@@ -1,4 +1,5 @@
 #!/bin/sh
+case ${1:-} in --help|-h) printf '%s\n' 'Usage: this guard rejects pattern termination; use kill with an exact owned PID. No underlying pkill is invoked.'; exit 0 ;; esac
 # Both names use the same dispatcher. On allow (including an internal error),
 # continue the original PATH search, excluding this wrapper.
 name=${0##*/}

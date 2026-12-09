@@ -1372,6 +1372,9 @@ def inspect(data):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+        print("Usage: mini2_remote.py OPERATION JSON; operations: metrics facts inspect prepare receive execute collect fetch clean finish reconcile waive_cleanup request_cancel")
+        sys.exit(0)
     operation, data = sys.argv[1], json.loads(sys.argv[2])
     if operation == "metrics": print(json.dumps(metrics()))
     elif operation == "facts": print(json.dumps(facts()))
