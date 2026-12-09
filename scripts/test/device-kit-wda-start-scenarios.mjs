@@ -75,4 +75,92 @@ withWdaFixture(({ lease, register, update, blocked, registryPath, calls }) => {
   assert.deepEqual(transportArgs(calls()), ['--udid', 'FAKEIOS8', '--no-mobdev2']);
 });
 
+withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle, dir }) => {
+  const id = 'iphone11', runner = 'org.example.shared.wda';
+  lease(id); register(id);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'runner-owner', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ wdaBundle: runner, wdaTap: true, wdaRunnerPid: 201, iosPID: 200, wdaUnhealthy: true });
+  const start = calls().length;
+  const recovered = pass('wda-status', id);
+  assert.equal(recovered.sessionBound, true);
+  assert.equal(recovered.recovery.attempts, 1);
+  const recoveryCalls = calls().slice(start);
+  assert.equal(recoveryCalls.filter(row => row.tool === 'pymobiledevice3' && row.args[2] === 'xcuitest').length, 1);
+  const stopped = recoveryCalls.filter(row => row.tool === 'xcrun' && row.args[3] === 'terminate');
+  assert.equal(stopped.length, 1);
+  assert.equal(stopped[0].args[stopped[0].args.indexOf('--pid') + 1], '201');
+  assert.equal(read().iosPID, 200, 'recovery leaves target app untouched');
+  assert.equal(read().wdaRunnerPid, 0, 'recovered runner cleanup read back');
+
+  update({ wdaRunnerPid: 201, wdaUnhealthy: true, wdaRecoveryFails: true });
+  const failedStart = calls().length;
+  const failed = JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout);
+  assert.equal(failed.details.reasonCode, 'RUNNER_NOT_READY');
+  assert.equal(failed.details.stage, 'runner-status');
+  assert.equal(failed.details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+  assert.match(failed.details.nextCommand, /res device wda-status iphone11/);
+  assert.equal(calls().slice(failedStart).filter(row => row.tool === 'pymobiledevice3' && row.args[2] === 'xcuitest').length, 1);
+  assert.equal(read().wdaRunnerPid, 0);
+
+  update({ wdaUnhealthy: false, wdaRecoveryFails: false, wdaRunnerPid: 201, wdaStaleSession: true });
+  assert.equal(pass('wda-status', id).sessionBound, true, 'stale session is recreated and configured');
+  const tapArgs = ['tap', id, '--bundle', bundle, '--no-auto-alerts'];
+  update({ wdaRunnerPid: 201, wdaUnhealthy: true });
+  assert.equal(pass(...tapArgs, '--x', '20', '--y', '40').recovery.attempts, 1);
+
+  update({ wdaMatches: 0, ocrMatches: [{ x: 0.1, y: 0.2, width: 0.1, height: 0.05 }], ocrReads: 0 });
+  const ocrStart = calls().length;
+  const hit = pass(...tapArgs, '--target', 'text:60s');
+  assert.equal(hit.resolution, 'screenshot-vision');
+  assert.ok(Math.abs(hit.point.x - 62.1) < 0.0001);
+  assert.ok(Math.abs(hit.point.y - 201.6) < 0.0001);
+  assert.equal(read().ocrReads, 2);
+  assert.equal(calls().slice(ocrStart).filter(row => row.tool === 'wda' && row.args[1] === '/screenshot').length, 2);
+  const taps = () => calls().filter(row => row.tool === 'wda' && row.args[0] === 'POST' && /tap|click/.test(row.args[1]));
+  for (const [state, reason] of [
+    [{ ocrMatches: [] }, 'OCR_NO_MATCH'],
+    [{ ocrMatches: [{ x: 0.1, y: 0.2, width: 0.1, height: 0.05 }, { x: 0.2, y: 0.3, width: 0.1, height: 0.05 }] }, 'OCR_AMBIGUOUS'],
+    [{ ocrMatches: [{ x: 2, y: 0.2, width: 0.1, height: 0.05 }] }, 'OCR_INVALID_BOUNDS'],
+    [{ ocrUnavailable: true }, 'OCR_UNAVAILABLE'],
+  ]) {
+    update({ ocrUnavailable: false, ...state });
+    const before = taps().length;
+    const failure = JSON.parse(blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--element-text', '60s').stdout);
+    assert.equal(failure.details.reasonCode, reason);
+    assert.match(failure.details.nextCommand, /--x X --y Y/);
+    assert.equal(taps().length, before);
+  }
+  update({ ocrUnavailable: false, ocrMoved: true, ocrReads: 0, ocrMatches: [{ x: 0.1, y: 0.2, width: 0.1, height: 0.05 }] });
+  const beforeMoved = taps().length;
+  blocked('UI_TARGET_CHANGED', ...tapArgs, '--element-text', '60s');
+  assert.equal(taps().length, beforeMoved);
+  update({ ocrMoved: false, ocrReads: 0, wdaMatches: 2 });
+  blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--element-text', '60s');
+  assert.equal(read().ocrReads, 0, 'ambiguity does not trigger OCR');
+  update({ wdaMatches: 0 });
+  blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--element-id', '60s');
+  assert.equal(read().ocrReads, 0, 'identifier does not trigger OCR');
+  blocked('USAGE', ...tapArgs, '--target', 'point:20,40', '--x', '20', '--y', '40');
+  blocked('USAGE', ...tapArgs, '--target', 'point:bad');
+  const coordinates = pass(...tapArgs, '--target', 'point:20,40');
+  assert.equal(coordinates.resolution, 'coordinates');
+  assert.deepEqual(coordinates.point, { x: 20, y: 40 });
+  blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--target', 'point:414,40');
+  update({ wdaLocked: true, ocrReads: 0 });
+  blocked('FOREGROUND_MISMATCH', ...tapArgs, '--target', 'text:60s');
+  assert.equal(read().ocrReads, 0, 'locked screen prevents OCR and input');
+  update({ wdaLocked: false, wdaMatches: 1, wdaLabel: '60s' });
+  assert.equal(pass(...tapArgs, '--target', 'text:60s').resolution, 'accessibility');
+  assert.equal(read().ocrReads, 0);
+
+  // Reproduce the live host lookup defect without changing any real tool:
+  // iproxy exists under the fixture home, but is absent from its PATH.
+  fs.mkdirSync(dir + '/.local/bin', { recursive: true });
+  fs.symlinkSync(dir + '/bin/fixture', dir + '/.local/bin/iproxy');
+  fs.unlinkSync(dir + '/bin/iproxy');
+  assert.equal(pass('wda-status', id).sessionBound, true);
+});
+
 console.log('device kit WDA startup scenarios passed');

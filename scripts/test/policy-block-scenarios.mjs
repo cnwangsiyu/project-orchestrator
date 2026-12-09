@@ -34,7 +34,11 @@ check('record shape carries account/model/vendor and the capped error text', () 
   assert.match(rec.why, /cyberPolicy/);
   const long = policyBlockRecord({ error: 'x'.repeat(2000) });
   assert.equal(long.why.length, 500);
-  assert.deepEqual(policyBlockRecord({}), { kind: 'policy-block', t: policyBlockRecord({}).t, account: null, vendor: 'codex', model: null, why: '""' });
+  const before = Date.now();
+  const empty = policyBlockRecord({});
+  const after = Date.now();
+  assert.deepEqual({ ...empty, t: undefined }, { kind: 'policy-block', t: undefined, account: null, vendor: 'codex', model: null, why: '""' });
+  assert.ok(Number.isInteger(empty.t) && before <= empty.t && empty.t <= after);
 });
 
 check('appends one JSONL row and creates the log directory', () => {

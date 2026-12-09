@@ -14,7 +14,7 @@ res_device_tool() {
         [ -z "${ANDROID_HOME:-}" ] || candidates+=("$ANDROID_HOME/platform-tools/adb")
         [ -z "${ANDROID_SDK_ROOT:-}" ] || candidates+=("$ANDROID_SDK_ROOT/platform-tools/adb")
         [ -z "${HOME:-}" ] || candidates+=("$HOME/Library/Android/sdk/platform-tools/adb") ;;
-      idevice_id|ideviceinfo|pymobiledevice3)
+      idevice_id|ideviceinfo|pymobiledevice3|iproxy)
         candidates+=("/opt/homebrew/bin/$name" "/usr/local/bin/$name") ;;
     esac
   fi

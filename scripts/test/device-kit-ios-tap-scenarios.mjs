@@ -69,9 +69,9 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   for (const [state, kind] of [
     [{ wdaDefault: 'auto', wdaDefaultAlert: 'accept' }, 'IOS_TAP_UNAVAILABLE'],
     [{ wdaAutoSelector: 'any' }, 'IOS_TAP_UNAVAILABLE'],
-    [{ wdaWrongSession: true }, 'IOS_TAP_UNAVAILABLE'],
-    [{ wdaWidth: 400 }, 'IOS_TAP_UNAVAILABLE'],
-    [{ wdaAlertUnknown: true }, 'IOS_TAP_UNAVAILABLE'],
+    [{ wdaWrongSession: true }, 'WDA_SESSION_UNAVAILABLE'],
+    [{ wdaWidth: 400 }, 'WDA_UNAVAILABLE'],
+    [{ wdaAlertUnknown: true }, 'WDA_UNAVAILABLE'],
     [{ wdaForeground: 'com.apple.Preferences' }, 'FOREGROUND_MISMATCH'],
     [{ wdaForeground: 'com.apple.springboard' }, 'FOREGROUND_MISMATCH'],
     [{ wdaForeground: 'org.example.other' }, 'FOREGROUND_MISMATCH'],
@@ -91,7 +91,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   ]) {
     update(state);
     notTapped(kind, ...args);
-    update(Object.fromEntries(Object.keys(state).map(name => [name, undefined])));
+    update({ ...Object.fromEntries(Object.keys(state).map(name => [name, undefined])), wdaRunnerPid: 201 });
   }
 
   update({ wdaAlert: 'password=fixture-value\nsecond line', wdaAlertAt: 3, wdaSwitchAt: 3 });

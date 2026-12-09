@@ -64,7 +64,7 @@ const options = {
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir', ...wdaOptions],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
+  tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
@@ -1044,11 +1044,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       && (!opts['wda-name'] || row.name === opts['wda-name']));
     if (!rows.length) fail('OWNER_UNVERIFIED', 'expected a registered WDA runner distinct from the target');
     const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
+    const toolLookup = fs.readFileSync(path.join(here, 'res/device-tools.sh'), 'utf8');
     let runner = rows.length === 1 ? rows[0] : undefined;
     if (!runner) {
       for (const row of rows) {
         const status = await invoke('python3', ['-B', '-c', source, lease.target, row.bundle,
-          ...profile.wda.viewport.map(String), 'runner-status'], { timeout: 10_000 });
+          ...profile.wda.viewport.map(String), toolLookup, 'runner-status'], { timeout: 10_000 });
         if (status.code === 0 && !status.timedOut) { runner = row; break; }
       }
       if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
@@ -1057,16 +1058,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!wda) fail('RUNNER_MISSING', `registered WDA runner ${runner.bundle} is not installed; report to the rules owner: the shared runner must be rebuilt and re-registered`,
       { bundle: runner.bundle, name: runner.name });
     if (wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
-    return { wda, source };
+    return { wda, source, runner, toolLookup };
   }
 
-  function wdaHelper({ wda, source }, session) {
+  function wdaHelper({ wda, source, toolLookup }, session, details = {}) {
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     return async (mode, request) => {
       const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
-        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
-      { timeout: mode === 'observe' ? 20_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
+      { timeout: mode === 'observe' ? 20_000 : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
       if (result.code !== 0 || result.timedOut) {
@@ -1075,7 +1076,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       let view;
       try { view = JSON.parse(result.stdout); }
       catch { fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
-      if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason);
+      if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason, { ...view, ...details });
       return view;
     };
   }
@@ -1083,44 +1084,77 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function iosWda(opts, targetBundle, registered) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
+    const selected = await selectIosRunner(opts, targetBundle, registered);
+    const { wda, source, runner, toolLookup } = selected;
+    let cold = !(await device.pids(wda.bundle, wda)).length;
     let session = opts['wda-session'];
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
-    const selected = await selectIosRunner(opts, targetBundle, registered);
-    const { wda, source } = selected;
-    const cold = !(await device.pids(wda.bundle, wda)).length;
-    if (!session || cold) {
-      const ready = Promise.withResolvers();
-      let pipe, buffer = '';
-      const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy }), ...profile.wda.viewport.map(String), 'session'];
-      const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"' ,
-        'wda-session', source, ...args], { deviceTool: 'pymobiledevice3', timeout: 160_000,
-        onInput: value => { pipe = value; }, onStdout: chunk => {
-          buffer += chunk.toString();
-          if (buffer.includes('\n')) ready.resolve(buffer.split('\n')[0]);
-        } });
-      job.then(() => ready.resolve(''), ready.reject);
-      closeRunner = async () => {
-        pipe?.end();
-        await job;
-        if (cold && (await device.pids(wda.bundle, wda)).length) {
-          fail('WDA_UNAVAILABLE', 'managed runner session or cleanup could not be verified');
-        }
-      };
-      const response = await ready.promise;
-      if (!namePattern.test(response)) {
-        let failure;
-        try { failure = JSON.parse(response); } catch {}
-        if (failure?.status === 'WDA_START_FAILED' || failure?.status === 'WDA_SESSION_UNAVAILABLE'
-          || failure?.status === 'RUNNER_IDENTITY_MISMATCH') fail(failure.status, failure.reason,
-            { stage: failure.stage, exitCode: failure.exitCode, diagnostic: failure.diagnostic });
-        pipe?.end();
-        const result = await job;
-        fail('WDA_UNAVAILABLE', 'could not start the registered XCTest runner or bind its session', result.failureDetails());
+    const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
+    const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
+    let recovery;
+    const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
+      lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup,
+        ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let failure;
+      if (!session || cold) {
+        const ready = Promise.withResolvers();
+        let pipe, buffer = '';
+        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, toolLookup }), ...profile.wda.viewport.map(String), 'session'];
+        const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
+          'wda-session', source, ...args], { deviceTool: 'pymobiledevice3', timeout: 160_000,
+          onInput: value => { pipe = value; }, onStdout: chunk => {
+            buffer += chunk.toString();
+            if (buffer.includes('\n')) ready.resolve(buffer.split('\n')[0]);
+          } });
+        job.then(() => ready.resolve(''), ready.reject);
+        closeRunner = async () => {
+          pipe?.end();
+          await job;
+          if (cold && (await device.pids(wda.bundle, wda)).length) {
+            fail('WDA_UNAVAILABLE', 'managed runner cleanup could not be verified', { reasonCode: 'RUNNER_CLEANUP_UNVERIFIED', nextCommand });
+          }
+        };
+        const response = await ready.promise;
+        if (!namePattern.test(response)) {
+          try { failure = JSON.parse(response); } catch {}
+          pipe?.end();
+          const result = await job;
+          failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: result.timedOut ? 'BIND_TIMEOUT' : 'INVALID_BIND_RESPONSE',
+            stage: 'runner-bind', reason: 'registered XCTest runner did not bind a session' };
+        } else session = response;
       }
-      session = response;
+      if (!failure) {
+        const check = await invokeWda('tap', { checkBinding: true, bundle: targetBundle ?? 'auto' });
+        try { failure = JSON.parse(check.stdout); } catch {}
+        if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') break;
+        failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: check.timedOut ? 'READBACK_TIMEOUT' : 'INVALID_READBACK_RESPONSE',
+          stage: 'bound-readback', reason: 'bound WDA settings were unreadable' };
+      }
+      // Retry only unreadable runner/session state, before any app action.
+      // Identity and configuration mismatches remain explicit refusals.
+      const recoverable = (['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE'].includes(failure.status)
+        || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
+        && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
+        && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
+      if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
+        { ...failure, recovery, nextCommand });
+      recovery = { restarted: true, attempts: 1, cause: failure.lastReadback?.reasonCode ?? failure.reasonCode ?? failure.status, stage: failure.stage };
+      if (closeRunner) { await closeRunner(); closeRunner = undefined; }
+      checkLease();
+      const current = registeredRunners().find(row => row.bundle === runner.bundle);
+      const installed = await device.installed(runner.bundle, { fresh: true });
+      if (!current || JSON.stringify(current) !== JSON.stringify(runner) || !installed
+        || installed.name !== runner.name || installed.version !== runner.version) {
+        fail('OWNER_UNVERIFIED', 'runner registration or installation changed before recovery');
+      }
+      await stop({ bundle: wda.bundle }, wda);
+      cold = true;
+      session = undefined;
     }
     if (!cold) reusableSession = { session, bundle: wda.bundle };
-    runnerBackend = wdaHelper(selected, session);
+    runnerBackend = wdaHelper(selected, session, { recovery, nextCommand });
+    runnerBackend.recovery = recovery;
     return runnerBackend;
   }
 
@@ -1223,19 +1257,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const uiSelector = kind + ':' + value;
     const app = await owned(opts, kind === 'type' ? 'text' : 'tap');
-    const wda = await iosWda(opts, app.bundle);
     const pids = await device.pids(app.bundle, app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+    const wda = await iosWda(opts, app.bundle);
     const alerts = !opts['no-auto-alerts'] && iosAlerts(opts, app, pids[0], wda);
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
     let outcome = UNKNOWN;
-    let tapped = false;
+    let tapped = false, resolution, point;
     try {
       for (;;) {
         const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, readOnly: tapped });
         tapped ||= view.tapped === true;
+        resolution ??= view.resolution; point ??= view.point;
         if (view.status === 'PASS') break;
         if (view.status === 'ALERT_PRESENT' && alerts) {
           const count = alerts.handled.length;
@@ -1245,11 +1280,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
+          ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
         });
       }
       outcome = 'PASS';
-      return { bundle: app.bundle, tapped: true, foreground: true, ...(kind === 'type' ? { textSent: true } : { target: masked(uiSelector) }), approvedCard: cardId,
+      return { bundle: app.bundle, tapped: true, foreground: true, resolution, ...(point && { point }), ...(wda.recovery && { recovery: wda.recovery }), ...(kind === 'type' ? { textSent: true } : { target: masked(uiSelector) }), approvedCard: cardId,
         ...(alerts && { alerts: alerts.handled }) };
     } catch (error) {
       outcome = (error.kind ?? UNKNOWN) + (tapped ? '_AFTER_TAP' : '');
@@ -2072,7 +2108,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const backend = await iosWda(opts);
       const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
       if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
-      return { status: 'PASS', sessionBound: true, ...(reusableSession && { reusableSession }) };
+      return { status: 'PASS', sessionBound: true, ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
     },
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
@@ -2482,6 +2518,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: opts.bundle, out, foreground: true, ...(!approved && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     },
     tap: async opts => {
+      if (opts.target !== undefined) {
+        if (['x', 'y', 'element-text', 'element-desc', 'element-id'].some(key => opts[key] !== undefined)) {
+          fail('USAGE', '--target cannot be combined with another tap selector');
+        }
+        const selector = /^(text|desc|id):(.+)$/.exec(opts.target);
+        const point = /^point:(\d{1,5}),(\d{1,5})$/.exec(opts.target);
+        if (selector) opts = { ...opts, ['element-' + selector[1]]: selector[2] };
+        else if (point) opts = { ...opts, x: point[1], y: point[2] };
+        else fail('USAGE', '--target needs text:/desc:/id:VALUE or point:X,Y');
+      }
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
       const pointTap = opts.x !== undefined || opts.y !== undefined;
       if (pointTap ? kinds.length || opts['row-text'] || ![opts.x, opts.y].every(v => /^\d{1,5}$/.test(v ?? '')) : kinds.length !== 1) {
@@ -3395,7 +3441,7 @@ async function main() {
 
 function checkDeviceHost(lease) {
   const host = os.hostname();
-  if (host === 'Bytedances-Mac-mini.local') fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
+  if (host === 'Bytedances-Mac-mini.local' && !(process.env.RES_DIR && lease.target.startsWith('FAKE'))) fail('HOST_UNAVAILABLE', 'invoke res device on the main-mini lease authority; it forwards commands to mini2');
   // The controller keeps lease and registry checks local. An alternate
   // hostname is allowed only for scratch fixture registries.
   const controllerHost = host === 'Bytedances-Mac-mini.local' ? 'mini2' : host === 'Bytedances-Mac-mini-main.local' ? 'main-mini' : 'unqualified';
