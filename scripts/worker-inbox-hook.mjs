@@ -15,6 +15,8 @@ import { deliverAnswers, answerLine } from './lib/user-queue.mjs';
 import { projectForOwner } from './lib/task-board.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 import { nudgeContinuation } from './lib/continuation.mjs';
+import { isLegacyCompanyOutageWake } from './lib/company-login.mjs';
+import { deliverCompanyLoginOutages } from './lib/company-login-delivery.mjs';
 import { pushWorkerRules } from './lib/worker-rules-push.mjs';
 
 process.on('uncaughtException', () => process.exit(0));
@@ -95,9 +97,12 @@ try {
     };
     const output = async (notice) => {
       const reminder = await boardReason();
-      const reason = [notice, reminder, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
-      await hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
-        : { decision: 'block', reason });
+      const print = login => {
+        const reason = [login, notice, reminder, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
+        return hookOutput(start ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: reason } }
+          : { decision: 'block', reason });
+      };
+      if (start || !await deliverCompanyLoginOutages(owner, print).catch(() => false)) await print('');
       if (reminder) continuationDelivered = true;
       if (rules) rules.delivered = true;
     };
@@ -110,7 +115,7 @@ try {
     };
     let visible = false;
     const delivery = scanned.complete ? await deliverAsync(owner, async (rows) => {
-      rows = rows.filter((row) => !background.suppressed.has(row.id));
+      rows = rows.filter((row) => !background.suppressed.has(row.id) && !isLegacyCompanyOutageWake(row));
       if (!rows.length) return;
       visible = true;
       const reason = rows.map(hookEventLine).join('\n')
@@ -122,9 +127,13 @@ try {
     if (rules) { await output(rulesReason); return; }
     const continueBoard = async () => {
       const reason = await boardReason();
-      if (!reason) return;
-      await new Promise((resolve, reject) => process.stderr.write(`${reason}\n\n${REPLY_LANGUAGE_REMINDER}\n`, error => error ? reject(error) : resolve()));
-      process.exitCode = 2;
+      const print = async login => {
+        const text = [login, reason, REPLY_LANGUAGE_REMINDER].filter(Boolean).join('\n\n');
+        await new Promise((resolve, reject) => process.stderr.write(`${text}\n`, error => error ? reject(error) : resolve()));
+        process.exitCode = 2;
+      };
+      if (!start && await deliverCompanyLoginOutages(owner, print).catch(() => false)) return;
+      if (reason) await print('');
     };
     const running = snapshot.running.filter((row) => !row.stale);
     if (!running.length) {

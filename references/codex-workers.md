@@ -140,9 +140,8 @@ card gains about `used + time-left/window − 1` windows:
   - every account is at ≥99%, or
   - a card would otherwise expire. A card that expires before its window resets sets a deadline to spend that
     account by, with a break-even usage below which the card isn't worth redeeming.
-- Redeem with `codex-worker.mjs [--account <name>] reset-credit-use --key <new uuid> --credit <id> --user-ok <approval-id>`. Reuse the same key if you retry
-  the same attempt. Redeeming is irreversible: ask the user every time and redeem only after an explicit yes; there is no
-  standing approval (user, 2026-12-01). Record the user’s card approval with `approval.mjs add --reset-redemption`; if unanswered, do not redeem.
+- Send a separate decision card for each reset. On its `asked` row in `board/cards.ndjson`, set `action: "reset-redemption"` and `scope: {"account": "<name>", "cardId": "<credit-id>"}`. Record the user's actual choice with `node scripts/user-queue.mjs answer <card-id> --choice "<user's words>" --approved yes|no`. Do not redeem if unanswered or declined.
+- Redeem with `codex-worker.mjs [--account <name>] reset-credit-use --key <new uuid> --credit <id> --user-ok <card-id>` within 24 hours of approval. Reuse the same key only to retry that exact attempt. `approval.mjs add --reset-redemption` is optional for recording the approval against a route; the redemption command takes the board card ID, not the route grant ID.
 - After redeeming, run `quota.mjs --fresh`.
 
 ## TTADK (company gateway) as a Codex account (user, 2026-11-07)

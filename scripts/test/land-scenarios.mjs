@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { land } from '../land.mjs';
+import { land, landingRulesMode } from '../land.mjs';
 import { devboxSuitePlan } from '../lib/suite-placement.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
 
@@ -17,7 +17,7 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'land-fixture
 const initial = Array.from({length: 20}, (_, i) => `line ${i}`).join('\n') + '\n';
 const g = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const log = (base, file) => fs.existsSync(path.join(base, file)) ? fs.readFileSync(path.join(base, file), 'utf8') : '';
-function fixture(name, behavior = '', location = 'task.txt') {
+function fixture(name, behavior = '', location = 'task.txt', content) {
   const dir = path.join(root, name);
   fs.mkdirSync(dir);
   const remote = path.join(dir, 'bare.git'), live = path.join(dir, 'live'), shared = path.join(dir, 'shared');
@@ -34,6 +34,14 @@ function fixture(name, behavior = '', location = 'task.txt') {
     return g(cwd, 'rev-parse', 'HEAD');
   };
   write(live, 'task.txt', initial);
+  write(live, 'references/global-rules.md', '# Legacy digest\n' + 'legacy '.repeat(70) + '\n');
+  write(live, 'scripts/rules-lint.mjs', `import fs from 'node:fs';
+import { checkRulesDigestChange, formatRulesFinding } from ${JSON.stringify(new URL('../rules-lint.mjs', import.meta.url).href)};
+fs.appendFileSync(process.env.LAND_FIXTURE_ROOT+'/lint-log','lint\\n');
+const issues = checkRulesDigestChange({ repo: process.cwd(), changedFiles: ['references/global-rules.md'], orchestrators: [] });
+for (const finding of issues) console.log(formatRulesFinding(finding));
+if (issues.length) process.exitCode=1;
+`);
   write(live, 'scripts/res/test/.keep', '');
   write(live, 'scripts/test/pipeline-invariants.mjs', '');
   write(live, 'scripts/res/res', '#!/bin/sh\nprintf "ok %s\\n" "$1"\n', 0o755);
@@ -67,7 +75,7 @@ if (failed) process.exit(1);
   g(live, 'checkout', '--detach', previous);
   fs.mkdirSync(task);
   g(dir, 'clone', remote, w);
-  write(w, location, location === 'task.txt' ? initial.replace('line 0', 'changed 0') : '#!/usr/bin/env node\nthrow new ReferenceError("fixture smoke crash");\n');
+  write(w, location, content ?? (location === 'task.txt' ? initial.replace('line 0', 'changed 0') : '#!/usr/bin/env node\nthrow new ReferenceError("fixture smoke crash");\n'));
   const sha = commit(w, 'fixture change');
   fs.writeFileSync(path.join(dir, 'behavior'), behavior);
   g(dir, 'clone', remote, advance);
@@ -109,6 +117,8 @@ try {
   assert.match(log(normal.dir, 'board-log'), new RegExp(`set R-short-sha --project orchestrator --state done --note Landed ${normal.sha}`));
   assert.match(done.lines, /SMOKE OK scripts\/res\/res place-devboxes/);
   assert.match(done.lines, /HUBS SKIP not reloaded/);
+  assert.equal(log(normal.dir, 'lint-log'), '', 'unchanged legacy findings do not dispatch lint');
+  assert.equal(landingRulesMode(normal.shared), 'advisory');
 
   const managed = fixture('R-managed');
   const parentRemote = path.join(managed.dir, 'skills.git'), parent = path.join(managed.dir, 'skills');
@@ -184,6 +194,38 @@ try {
     assert.equal(g(moving.advance, 'show', '-s', '--format=%P', newBase), moving.previous);
     assert.equal(g(moving.live, 'rev-parse', 'HEAD'), moving.previous);
   }
+  for (const mode of ['advisory', 'blocking']) {
+    const linted = fixture(`R-lint-${mode}`, '', 'references/global-rules.md', '# Bad changed digest\n' + 'x'.repeat(401) + '\n');
+    fs.mkdirSync(linted.shared, { recursive: true });
+    fs.writeFileSync(path.join(linted.shared, 'kit-landing.json'), JSON.stringify({ rulesLint: mode }));
+    const checked = await linted.invoke({ 'no-switch': true });
+    assert.match(checked.lines, new RegExp(`RULES_LINT ${mode.toUpperCase()} 1 finding`));
+    assert.match(checked.lines, /\[line-bytes\]/);
+    assert.equal(log(linted.dir, 'lint-log'), 'lint\n');
+    if (mode === 'blocking') {
+      assert.match(checked.lines, /RULES_LINT FAIL global digest lint failed before suite dispatch or push/);
+      assert.equal(linted.remoteHead(), linted.previous);
+      assert.equal(log(linted.dir, 'gate-log'), '');
+    } else {
+      assert.equal(checked.error, undefined, checked.lines);
+      assert.equal(linted.remoteHead(), linted.sha);
+      assert.equal(log(linted.dir, 'gate-log'), 'gate\n');
+    }
+  }
+  const cleanRules = fixture('R-lint-clean', '', 'references/global-rules.md', '# Global Rules\n- Read the routing policy for current thresholds.\n');
+  fs.mkdirSync(cleanRules.shared, { recursive: true });
+  fs.writeFileSync(path.join(cleanRules.shared, 'kit-landing.json'), JSON.stringify({ rulesLint: 'blocking' }));
+  const cleanChecked = await cleanRules.invoke({ 'no-switch': true });
+  assert.equal(cleanChecked.error, undefined, cleanChecked.lines);
+  assert.match(cleanChecked.lines, /RULES_LINT BLOCKING 0 finding/);
+  assert.equal(cleanRules.remoteHead(), cleanRules.sha);
+  const movingRules = fixture('R-lint-moving', 'move', 'references/global-rules.md', '# Changed digest\n' + 'x'.repeat(401) + '\n');
+  movingRules.move('separate');
+  const movingChecked = await movingRules.invoke({ 'no-switch': true });
+  assert.equal(movingChecked.error, undefined, movingChecked.lines);
+  assert.match(movingChecked.lines, /no overlap; reusing suite receipts/);
+  assert.equal(log(movingRules.dir, 'lint-log'), 'lint\nlint\n', 'advancing candidate is checked even when suites are reused');
+  assert.equal(log(movingRules.dir, 'gate-log'), 'gate\n');
   const broken = fixture('R-smoke', '', 'scripts/crash.mjs');
   const failure = await broken.invoke();
   assert.match(failure.lines, /SMOKE FAIL smoke failed: scripts\/crash.mjs --help/);

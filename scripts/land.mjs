@@ -158,6 +158,32 @@ function explainGateFailures(root, run, base, tip, rows, env, round) {
   }
 }
 
+export function landingRulesMode(shared) {
+  let config;
+  try { config = JSON.parse(fs.readFileSync(path.join(shared, 'kit-landing.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const mode = config?.rulesLint ?? 'advisory';
+  if (!['advisory', 'blocking'].includes(mode)) throw Error('kit-landing.json rulesLint must be advisory or blocking');
+  return mode;
+}
+
+function checkLandingRules(root, changedFiles, shared, mode) {
+  if (!changedFiles.includes('references/global-rules.md')) return;
+  // The candidate CLI calls checkRulesDigestChange and loads its own policy.
+  const check = spawnSync(process.execPath, ['scripts/rules-lint.mjs'], {
+    cwd: root, env: { ...process.env, RULES_SHARED: shared }, encoding: 'utf8', timeout: 10_000,
+  });
+  const findings = (check.stdout ?? '').trim().split('\n').filter(Boolean);
+  result('RULES_LINT', mode.toUpperCase(), `${findings.length} finding(s)`);
+  for (const line of findings) console.log(masked(line));
+  if (check.error || check.signal || ![0, 1].includes(check.status)) {
+    result('RULES_LINT', 'ERROR', masked(check.stderr?.trim() || check.error?.code || check.signal || `exit ${check.status}`));
+  }
+  if (mode === 'blocking' && (check.status !== 0 || check.error || check.signal)) {
+    throw Error('global digest lint failed before suite dispatch or push');
+  }
+}
+
 function runGate(root, live, run, base, tip, opts, round) {
   const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
@@ -308,9 +334,10 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
   const taskId = publicId(task, 'task');
   const message = opts.message ?? git(tree, 'show', '-s', '--format=%s', sha);
   const mode = opts.suites ? `--files ${opts.suites}` : opts.all ? '(full gate)' : '(suites selected from the merged diff)';
+  const rulesMode = landingRulesMode(shared);
   result('RESOLVE', 'OK', `${sha} ${tree}`);
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `switch ${live} to the tested SHA, smoke and restore on failure; then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'wait for the kit landing queue', INTEGRATE: 'fetch origin/main; merge the pinned commit in an isolated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main, retest overlaps', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `switch ${live} to the tested SHA, smoke and restore on failure; then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line', BOARD: `mark ${project}/${taskId} done with SHA` })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -334,6 +361,8 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
     result(step, 'OK', `${tip} on ${base}; ${integration}`);
     step = 'ASSERTIONS';
     auditAssertions(integration, comparisonBase, tip);
+    step = 'RULES_LINT';
+    checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
     step = 'GATE';
     runGate(integration, live, run, comparisonBase, tip, opts, 1);
 
@@ -362,6 +391,8 @@ export async function land(opts, { live, shared = process.env.RULES_SHARED ?? pa
         base = current;
         result(step, 'OK', `re-merged on ${base}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap; reusing suite receipts'}`);
         auditAssertions(integration, base, tip);
+        step = 'RULES_LINT';
+        checkLandingRules(integration, delta(integration, base, tip), shared, rulesMode);
         if (overlap.length) { step = 'GATE'; runGate(integration, live, run, base, tip, opts, round); continue; }
         git(integration, 'diff', '--check', base, tip, '--');
       } else {

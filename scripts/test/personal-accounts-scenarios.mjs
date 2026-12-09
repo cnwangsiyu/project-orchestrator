@@ -123,6 +123,17 @@ try {
     assert.match(plan.needsUserOK.join(' '), /ask the user \(card\).*If unanswered, do not redeem/);
     assert.equal(route(...args, '--no-redeem').redeemFirst, null);
   }
+  const board = path.join(tmp, 'board');
+  fs.mkdirSync(board, { recursive: true });
+  const at = delta => new Date(Date.now() + delta).toISOString();
+  const ask = (id, account = 'c', delta = -60_000, cardId = cCard) => ({ id, event: 'asked', at: at(delta),
+    action: 'reset-redemption', scope: { account, cardId } });
+  const answer = (id, choice = '同意', delta = -1000) => ({ id, event: 'answered', at: at(delta), answer: choice });
+  const boardRows = [ask('C-fixture'), answer('C-fixture'), ask('C-unanswered'), ask('C-declined'), answer('C-declined', '不同意'),
+    ask('C-conflict'), { ...answer('C-conflict', '不同意'), approved: true }, ask('C-old', 'c', -90_000_000), answer('C-old', '同意', -89_000_000), ask('C-future'), answer('C-future', '同意', 60_000),
+    ask('C-wrong-account', 'b'), answer('C-wrong-account'), ask('C-withdrawn'), answer('C-withdrawn'),
+    { id: 'C-withdrawn', event: 'withdrawn', at: at(-500) }, ask('C-direct', 'main', -60_000, 'fixture-card-main'), answer('C-direct')];
+  fs.writeFileSync(path.join(board, 'cards.ndjson'), boardRows.map(row => JSON.stringify(row)).join('\n') + '\n');
   const approved = status([path.join(scripts, 'approval.mjs'), 'add', '--account', 'c', '--ref', 'C-fixture',
     '--until', new Date(reset).toISOString(), '--reset-redemption', '--', ...taskArgs, '--exclude-account', 'main,b']);
   assert.equal(approved.status, 0, approved.stderr);
@@ -131,21 +142,27 @@ try {
   env.ROUTE_NOW = String(Date.now());
   const blocked = route('--exclude-account', 'main,b', '--user-ok', approvalRef);
   assert.equal(blocked.pick.command, null);
-  assert.equal(blocked.redeemFirst.approvalRef, approvalRef);
+  assert.equal(blocked.redeemFirst.approvalRef, 'C-fixture');
   assert.deepEqual(blocked.needsUserOK, []);
   const consume = (account, card, key, ...ok) => status([path.join(scripts, 'codex-worker.mjs'), '--account', account,
     'reset-credit-use', '--credit', card, '--key', key, ...ok], ['--import', path.join(scripts, 'test/fixtures/main-provider-denial-transport.mjs')]);
   const key = '00000000-0000-4000-8000-000000000001';
-  const withApproval = ['--user-ok', approvalRef];
-  assert.match(consume('c', cCard, key).stderr, /ask the user \(card\)/);
-  assert.notEqual(consume('c', cCard, key, '--user-ok', 'standing:old-reset').status, 0);
+  const withApproval = ['--user-ok', 'C-fixture'];
+  assert.match(consume('c', cCard, key).stderr, /send the card first:/);
+  for (const ref of ['arbitrary free text', approvalRef, 'standing:old-reset', 'C-unanswered', 'C-declined', 'C-conflict',
+    'C-old', 'C-future', 'C-wrong-account', 'C-withdrawn']) {
+    const result = consume('c', cCard, key, '--user-ok', ref);
+    assert.equal(result.status, 2, ref);
+    assert.match(result.stderr, /send the card first:/, ref);
+  }
   assert.notEqual(consume('b', cCard, key, ...withApproval).status, 0);
   assert.notEqual(consume('c', `${cCard}-later`, key, ...withApproval).status, 0);
   assert.equal(consume('c', cCard, key, ...withApproval).status, 0);
   assert.notEqual(consume('c', cCard, 'different-key', ...withApproval).status, 0);
   assert.equal(consume('c', cCard, key, ...withApproval).status, 0);
+  assert.equal(consume('main', 'fixture-card-main', key, '--user-ok', 'C-direct').status, 0);
   assert.deepEqual(fs.readFileSync(rpc, 'utf8').trim().split('\n').map(JSON.parse).filter(r => r.method.endsWith('/consume'))
-    .map(r => [r.account, r.params.creditId, r.params.idempotencyKey]), [['c', cCard, key], ['c', cCard, key]]);
-  assert.equal(route('--exclude-account', 'main,b', ...withApproval).redeemFirst.approvalRef, null);
+    .map(r => [r.account, r.params.creditId, r.params.idempotencyKey]), [['c', cCard, key], ['c', cCard, key], ['main', 'fixture-card-main', key]]);
+  assert.equal(route('--exclude-account', 'main,b', '--user-ok', approvalRef).redeemFirst.approvalRef, null);
   console.log('ok   every personal reset asks first; a real scoped ref allows only the approved account/card/key');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collect } from '../board/collect.mjs';
 import { companyLoginBanner, LOGIN_ALERT_OWNER, loginStateFile, parseCompanyLogin, probeCompanyLogin } from '../lib/company-login.mjs';
+import { deliverCompanyLoginOutages } from '../lib/company-login-delivery.mjs';
 import { monitorCompanyLogins } from '../lib/company-login-monitor.mjs';
 import { inbox, readAck, readEvents } from '../lib/worker-events.mjs';
 import { VERSION } from '../lib/pipeline/common.mjs';
@@ -64,21 +65,23 @@ try {
   assert.deepEqual(companyLoginBanner(temp, now), [], 'early warning is not a red outage');
   now += 11 * hour;
   raw.ttadk = ttadk('expired');
-  assert.equal(tick(), 1, 'expiry is a separate incident from early warning');
+  assert.equal(tick(), 0, 'expiry is cached, not sent only to the rules-owner inbox');
   assert.equal(tick(), 0);
   assert.equal(inbox(readEvents(), 'another-owner').pending.length, 0);
-  assert.equal(inbox(readEvents(), LOGIN_ALERT_OWNER).pending.length, 2);
+  assert.equal(inbox(readEvents(), LOGIN_ALERT_OWNER).pending.length, 1);
   const expected = `company lane ttadk: login expired since ${expiredAt}; fix: ! ttadk auth login sso`;
   const red = companyLoginBanner(temp, now)[0];
   assert.equal(red.severity, 'outage');
   assert.match(red.text, /^公司通道 ttadk：登录已过期（自 .*）；最近确认：.*；修复：! ttadk auth login sso$/);
-  now += 2 * hour;
-  assert.equal(tick(), 0, 'UTC midnight is still the same Pacific day');
-  now += 8 * hour;
-  assert.equal(tick(), 0, 'Pacific midnight alone does not wake the owner');
-  now += 7 * hour;
-  assert.equal(tick(), 1, 'the first confirmed Pacific morning check repeats the notice');
-  assert.equal(tick(), 0, 'no second notice that morning');
+  const deliver = (owner, emit) => deliverCompanyLoginOutages(owner, emit, { shared: temp, now });
+  const notices = [];
+  await assert.rejects(deliver('delivery-a', () => { throw Error('fixture output interrupted'); }), /fixture output interrupted/);
+  assert.equal(await deliver('delivery-a', text => notices.push(text)), true);
+  now += 17 * hour;
+  assert.equal(tick(), 0, 'the same expiry does not repeat the next morning');
+  assert.equal(await deliver('delivery-a', text => notices.push(text)), false);
+  assert.equal(await deliver('delivery-b', text => notices.push(text)), true);
+  assert.deepEqual(notices, [expected, expected]);
   const confirmedAt = JSON.parse(fs.readFileSync(loginStateFile(temp))).accounts.ttadk.checkedAt;
   now += hour;
   raw.ttadk = { status: 127, stderr: `env: node: No such file or directory\n${canary}` };
@@ -89,21 +92,31 @@ try {
   assert.match(toolAlerts[0].text, /CLI not runnable \(cli-not-runnable\)/);
   assert.doesNotMatch(toolAlerts[0].text, /ttadk auth login sso/);
   assert.equal(JSON.parse(fs.readFileSync(loginStateFile(temp))).accounts.ttadk.checkedAt, confirmedAt);
-  const unknown = companyLoginBanner(temp, now)[0];
-  assert.equal(unknown.severity, 'unknown');
-  assert.match(unknown.text, /^公司通道 ttadk：上次确认 .*：登录已过期；当前状态未知（.* 检查失败）$/);
-  assert.doesNotMatch(unknown.text, /修复|! ttadk/);
+  const lastOutage = companyLoginBanner(temp, now)[0];
+  assert.equal(lastOutage.severity, 'outage');
+  assert.match(lastOutage.text, /登录已过期.*当前状态未知.*检查失败.*! ttadk auth login sso/);
 
   const board = await collect({ data: path.join(temp, 'board-fixture'), shared: temp, home: temp, now, prune: false,
     command: async () => { throw Error('fixture has no live quota or resource commands'); },
     quotaSource: async () => { throw Error('fixture quota unavailable'); } });
-  assert.deepEqual(board.companyLogins, [unknown]);
+  assert.deepEqual(board.companyLogins, [lastOutage]);
   assert.match(fs.readFileSync(path.join(root, 'scripts/board/page.html'), 'utf8'), /row\.severity === 'outage' \? 'notice login-notice' : 'notice'/);
 
-  const wake = cli('queue-rewake-hook.mjs', [], {}, JSON.stringify({ hook_event_name: 'Stop', session_id: LOGIN_ALERT_OWNER }));
+  const stop = (id, title) => JSON.stringify({ hook_event_name: 'Stop', session_id: id, session_title: title });
+  const wake = cli('queue-rewake-hook.mjs', [], {}, stop('login-wake-fixture', '项目主对话'));
   assert.equal(wake.status, 2, wake.stderr);
-  assert.ok(wake.stderr.includes(expected), 'idle rules-owner Stop listener wakes without any worker');
-  assert.ok(!wake.stderr.includes(canary));
+  assert.ok(wake.stderr.includes(expected), 'an idle project orchestrator wakes without any worker');
+  const stopOutput = result => `${result.stdout}\n${result.stderr}`;
+  const firstStop = cli('worker-inbox-hook.mjs', [], {}, stop('login-stop-fixture', '另一个主对话'));
+  assert.ok(stopOutput(firstStop).includes(expected), stopOutput(firstStop));
+  const secondStop = cli('worker-inbox-hook.mjs', [], {}, stop('login-stop-fixture', '另一个主对话'));
+  assert.ok(!stopOutput(secondStop).includes(expected), 'a later Stop does not repeat the expiry');
+  const unrecognised = cli('worker-inbox-hook.mjs', [], {}, stop('login-worker-fixture', 'ordinary worker'));
+  assert.ok(!stopOutput(unrecognised).includes(expected));
+  const ownerWake = cli('queue-rewake-hook.mjs', [], {}, stop(LOGIN_ALERT_OWNER));
+  assert.equal(ownerWake.status, 2, ownerWake.stderr);
+  assert.match(ownerWake.stderr, /login expires at/);
+  assert.ok(!wake.stderr.includes(canary) && !stopOutput(firstStop).includes(canary));
   assert.equal(inbox(readEvents(), LOGIN_ALERT_OWNER, readAck(LOGIN_ALERT_OWNER)).pending.length, 0);
 
   raw.ttadk = ttadk('active', new Date(now + 48 * hour).toISOString());
@@ -114,20 +127,24 @@ try {
   assert.deepEqual(recoveredBoard.companyLogins, []);
   const older = now - 3000;
   assert.equal(tick({ probe: (kind, bin) => kind === 'ttadk' ? { login: { state: 'expired', checkedAt: older } } : sample(kind, bin) }), 0);
-  raw.ttadk = ttadk('expired');
-  assert.throws(() => tick({ emit: () => { throw Error('fixture delivery interrupted'); } }), /fixture delivery interrupted/);
-  let interruptedId;
-  assert.throws(() => tick({ emit: (row, id) => { interruptedId = id; throw Error('fixture delivery interrupted'); } }), /fixture delivery interrupted/);
-  assert.equal(tick(), 1, 'new incident and retry even on the same day');
-  assert.equal(messages().at(-1).alertId, interruptedId);
+  now += 2 * hour;
+  const nextExpiry = new Date(now - hour).toISOString();
+  raw.ttadk = ttadk('expired', nextExpiry);
   assert.equal(tick(), 0);
+  assert.equal(await deliver('delivery-a', text => assert.match(text, new RegExp(`login expired since ${nextExpiry}`))), true);
+  assert.equal(await deliver('delivery-a', () => assert.fail('new event repeated')), false);
   raw.trae = { status: 1, stderr: `Not currently logged in. ${canary}` };
   raw.cursor = { status: 1, stdout: 'Authentication status: unauthenticated' };
   raw.ttadk = { status: 1, stderr: `Not logged in. ${canary}` };
-  assert.equal(tick(), 3);
-  assert.match(messages().filter(row => row.account === 'ttadk').at(-1).text, /not logged in.*! ttadk auth login sso/);
-  assert.match(messages().find(row => row.account === 'trae').text, /! traecli login --sso/);
-  assert.match(messages().find(row => row.account === 'cursor').text, /cursor-worker\/bin\/run-cursor" login/);
+  assert.equal(tick(), 0);
+  assert.equal(await deliver('delivery-a', text => {
+    assert.match(text, /not logged in.*! ttadk auth login sso/);
+    assert.match(text, /! traecli login --sso/);
+    assert.match(text, /cursor-worker\/bin\/run-cursor" login/);
+  }), true);
+  raw.ttadk = ttadk('expired', nextExpiry);
+  assert.equal(tick(), 0);
+  assert.equal(await deliver('delivery-a', () => assert.fail('the same expiry reappeared after a signed-out sample')), false);
 
   const model = 'gpt-6.1-sol';
   const fixture = path.join(temp, 'snapshot.json'), log = path.join(temp, 'routes.jsonl');
@@ -181,7 +198,7 @@ else if (process.argv.slice(2).join(' ') === '-p /usage') {
     RULES_SHARED: scheduled, CODEX_ACCOUNTS: accounts, PATH: `${bin}:/usr/bin:/bin` });
   assert.equal(healthRun.status, 0, healthRun.stderr);
   assert.match(companyLoginBanner(scheduled, Date.now())[0].text, /公司通道 trae：未登录/);
-  assert.ok(fs.existsSync(path.join(scheduled, 'worker-events.jsonl')));
+  assert.ok(!fs.existsSync(path.join(scheduled, 'worker-events.jsonl')));
 
   const fakeTtadk = path.join(bin, 'ttadk'), brokenTtadk = path.join(bin, 'ttadk-broken');
   fs.writeFileSync(fakeTtadk, `#!/usr/bin/env node

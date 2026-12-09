@@ -12,6 +12,8 @@ export const LOGIN_ALERT_OWNER = '9850afbb-edd7-492b-b885-913ccbf40020';
 export const isCompanyStatusWake = row => row.owner === LOGIN_ALERT_OWNER && row.event === 'message'
   && row.kind === 'risk' && row.wake === true && typeof row.alertId === 'string'
   && /^(?:company-login|company-cli):/.test(row.alertId);
+export const isLegacyCompanyOutageWake = row => isCompanyStatusWake(row) && /:\d{4}-\d\d-\d\d$/.test(row.alertId)
+  && row.alertId.startsWith('company-login:');
 export const companyLoginKind = kind => Object.hasOwn(probes, kind);
 export const loginAccountId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(value);
 const time = value => Number.isFinite(value) && value >= 0 && value <= 8.64e15 ? value : null;
@@ -116,6 +118,16 @@ export function readCompanyLogins(shared) {
   }
 }
 
+// Use the same definitive facts as routing. A failed probe is not evidence of
+// a new outage or recovery. A known expiry carries its own stable event time.
+export function companyLoginOutages(shared, now) {
+  return Object.entries(readCompanyLogins(shared)).flatMap(([account, row]) => {
+    const issue = loginIssue(row?.kind, account, row, now);
+    if (!issue || issue.state === 'expiring') return [];
+    return [{ ...issue, event: `${issue.kind}:${issue.state}:${issue.since}` }];
+  });
+}
+
 export function companyLoginBanner(shared, now) {
   return Object.entries(readCompanyLogins(shared)).flatMap(([account, row]) => {
     if (!companyLoginKind(row?.kind) || !loginAccountId(account)) return [];
@@ -124,13 +136,15 @@ export function companyLoginBanner(shared, now) {
     const prefix = `公司通道 ${account}：`;
     const fact = loginFact(row);
     const states = { active: '已登录', expired: '登录已过期', 'signed-out': '未登录' };
-    if (loginToolProblem(row.problem) && time(row.failedAt) !== null && row.failedAt <= now && (!fact || row.failedAt >= fact.checkedAt)) {
+    const failed = loginToolProblem(row.problem) && time(row.failedAt) !== null && row.failedAt <= now && (!fact || row.failedAt >= fact.checkedAt);
+    const issue = loginIssue(row?.kind, account, row, now);
+    if (!issue) {
+      if (!failed) return [];
       const last = fact ? `上次确认 ${date(fact.checkedAt)}：${states[fact.state]}` : '尚无已确认的登录状态';
       return [{ severity: 'unknown', text: `${prefix}${last}；当前状态未知（${date(row.failedAt)} 检查失败）` }];
     }
-    const issue = loginIssue(row?.kind, account, row, now);
-    if (!issue) return [];
-    const detail = issue.state === 'expired' ? `登录已过期（自 ${date(issue.since)}）` : '未登录';
-    return [{ severity: 'outage', text: `${prefix}${detail}；最近确认：${date(fact.checkedAt)}；修复：${probes[row.kind].fix}` }];
+    const detail = issue.state === 'expired' ? `登录已过期（自 ${date(issue.since)}）` : `未登录（自 ${date(issue.since)}）`;
+    const caveat = failed ? `；当前状态未知（${date(row.failedAt)} 检查失败）` : '';
+    return [{ severity: 'outage', text: `${prefix}${detail}；最近确认：${date(fact.checkedAt)}${caveat}；修复：${probes[row.kind].fix}` }];
   });
 }

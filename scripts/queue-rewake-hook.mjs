@@ -10,7 +10,8 @@ import { orchestrator } from './lib/hook-context.mjs';
 import { readSeen } from './lib/rules-delivery.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 import { nudgeContinuation, waitForContinuation } from './lib/continuation.mjs';
-import { isCompanyStatusWake, LOGIN_ALERT_OWNER } from './lib/company-login.mjs';
+import { isCompanyStatusWake, isLegacyCompanyOutageWake, LOGIN_ALERT_OWNER } from './lib/company-login.mjs';
+import { deliverCompanyLoginOutages } from './lib/company-login-delivery.mjs';
 
 import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
 
@@ -51,7 +52,7 @@ async function listen(input) {
     return inbox(tail.rows(), owner, readAck(owner));
   };
   const watchLogin = owner === LOGIN_ALERT_OWNER;
-  const isWakeNotice = row => (watchLogin && isCompanyStatusWake(row))
+  const isWakeNotice = row => (watchLogin && isCompanyStatusWake(row) && !isLegacyCompanyOutageWake(row))
     || (['queue-stalled','queue-waiting','queue-choice-failed','queue-cutover-blocked','queue-cutover-recovery'].includes(row.kind) && row.wake && currentQueueNotice(row, tail.rows()));
   const hasNotice = state => state.pending.some(isWakeNotice);
   const initial = await snapshot();
@@ -67,13 +68,14 @@ async function listen(input) {
       check, cancelled,
       queueTick: async () => {
         if (recovery()) return 2000;
+        if (boardOwner && await withWake(() => deliverCompanyLoginOutages(owner, writeReason).catch(() => false), false)) return 0;
         const state = await snapshot();
         if (hasNotice(state)) return withWake(async () => {
           // Deliver the pending prefix together, preserving the shared inbox cursor.
           let woke = false;
           await deliverAsync(owner, async rows => {
             if (!rows.some(isWakeNotice)) return;
-            await writeReason(rows.map(hookEventLine).join('\n'));
+            await writeReason(rows.filter(row => !isLegacyCompanyOutageWake(row)).map(hookEventLine).join('\n'));
             woke = true;
           }, Infinity, { rows: tail.rows() });
           if (woke) return 0;

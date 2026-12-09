@@ -18,3 +18,13 @@ node scripts/land.mjs --task /absolute/path/to/task-or-worktree --commit SHA --s
 - `--rules-push` sends the verified live rules digest. Hubs are left alone unless `--reload-hubs` is explicitly given; tell VAK first. Successful completion writes the ledger and marks the task done with the full SHA. Once a push succeeds a later failure names the published revision even if local smoke, pin, or bookkeeping failed.
 
 On the main mini, direct Node suite entries warn when at least two peers are running. The warning does not take a resource, change admission, or stop a suite. The runner preloads the hint for every registered Node suite; existing source-level imports also cover bare `node` invocations outside the runner. Manual origin/main pushes from a retained integration checkout also warn; only land’s own push child gets `KIT_LAND=1`.
+# Digest lint mode
+
+When the merged candidate changes `references/global-rules.md`, landing runs
+`checkRulesDigestChange` through that candidate's `scripts/rules-lint.mjs` and
+prints every finding and the count. It checks advancing candidates again even
+when suite receipts can be reused. `_shared/kit-landing.json` has one switch:
+`{"rulesLint":"advisory"}` (default) or `{"rulesLint":"blocking"}`. Advisory
+findings continue; blocking findings stop before suites or push. The existing
+digest-budget scenario remains a blocking suite in either mode. The rules owner
+owns the later digest rewrite and switch; this integration changes no live config.
