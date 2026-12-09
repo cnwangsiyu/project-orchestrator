@@ -1,0 +1,8 @@
+{
+  "nightMode": {
+    "enabled": true,
+    "start": "23:00",
+    "end": "07:00",
+    "tz": "America/Los_Angeles"
+  }
+}

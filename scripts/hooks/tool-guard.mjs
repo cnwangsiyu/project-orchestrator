@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../lib/tool-guard-rules.mjs';
 import { settings, count, hookError } from '../lib/tool-guard-state.mjs';
+import { isNightMode, nightCardDenial } from '../lib/night-mode.mjs';
 
 export function bashDecision(toolInput, cwd, { config, native = false, host = os.hostname(), env = process.env } = {}) {
   if (typeof toolInput?.command !== 'string' || !path.isAbsolute(cwd ?? '')) throw Error('bad Bash input');
@@ -24,25 +25,31 @@ async function main() {
   let stage = 'input';
   const timer = setTimeout(() => { if (!replay) hookError('deadline'); process.exit(0); }, 850);
   try {
-    const config = settings();
-    if (native && !config.nativeHooks) return;
+    const readConfig = () => settings();
+    if (native && !readConfig().nativeHooks) return;
     let result;
     if (mode === '--shim') {
-      result = evaluate({ tool: 'Bash', argv: [arg], env: { KIT_ALLOW_PATTERN_KILL: process.env.KIT_ALLOW_PATTERN_KILL } }, config);
+      result = evaluate({ tool: 'Bash', argv: [arg], env: { KIT_ALLOW_PATTERN_KILL: process.env.KIT_ALLOW_PATTERN_KILL } }, readConfig());
     } else if (mode === '--pre-push') {
       const refs = (await stdin()).trim().split('\n').map(line => line.split(' ')[2]);
-      result = evaluate({ tool: 'pre-push', remote: arg, refs, env: { KIT_LAND: process.env.KIT_LAND } }, config);
+      result = evaluate({ tool: 'pre-push', remote: arg, refs, env: { KIT_LAND: process.env.KIT_LAND } }, readConfig());
     } else {
       const input = JSON.parse(await stdin());
       if (!input || !['PreToolUse','PostToolUse'].includes(input.hook_event_name)) return;
       const pre = input.hook_event_name === 'PreToolUse';
-      if (input.tool_name === 'Bash' && pre) result = bashDecision(input.tool_input, input.cwd, { config, native });
-      else if (input.tool_name === 'AskUserQuestion' && config.H4 && !native) {
-        const { cardOwner, recordCard } = await import('../lib/tool-guard-cards.mjs');
+      if (input.tool_name === 'Bash' && pre) result = bashDecision(input.tool_input, input.cwd, { config: readConfig(), native });
+      else if (input.tool_name === 'AskUserQuestion' && !native) {
+        const { cardOwner, checkMorningCard, recordCard, nightBatchMarker } = await import('../lib/tool-guard-cards.mjs');
         const owner = await cardOwner(input);
         if (!owner) return;
-        if (pre) result = evaluate({ tool: input.tool_name, sessionKind: 'orchestrator', questions: input.tool_input.questions }, config);
-        else if (!replay && recordCard(input, owner.project())) result = { action: 'allow', rule: 'H4', kind: 'card-recorded' };
+        const now = new Date(Date.now()), questions = input.tool_input?.questions;
+        if (pre && isNightMode(now)) result = { action: 'block', rule: 'night-mode', kind: 'user-card', message: nightCardDenial };
+        else if (pre) {
+          if (nightBatchMarker(questions)) result = checkMorningCard(questions, owner.project(), now);
+          if (!result) result = evaluate({ tool: input.tool_name, sessionKind: 'orchestrator', questions }, readConfig());
+        } else if (!replay && (nightBatchMarker(questions) || readConfig().H4) && recordCard(input, owner.project(), now)) {
+          result = { action: 'allow', rule: 'H4', kind: 'card-recorded' };
+        }
       }
     }
     if (!result) return;
@@ -50,7 +57,7 @@ async function main() {
     stage = 'counters';
     // The independent command/git adapters must work even in worker sandboxes
     // with a read-only shared directory. Their anonymous counters are best effort.
-    if (mode === '--shim' || mode === '--pre-push') { try { count(result); } catch { hookError(stage); } }
+    if (mode === '--shim' || mode === '--pre-push' || result.rule === 'night-mode') { try { count(result); } catch { hookError(stage); } }
     else count(result);
     if (result.action === 'block') {
       if (native) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: result.message } }));

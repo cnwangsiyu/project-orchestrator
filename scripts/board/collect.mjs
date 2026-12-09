@@ -11,6 +11,7 @@ import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
+import { isNightMode } from '../lib/night-mode.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
@@ -198,7 +199,7 @@ const cooldownEnd = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'n
 
 export function classifyBoardHealth({ sessionHealth = [], continuation = [], machines = [], releases = {},
   cards = [], blocks = {}, modelCooldowns = [] }, now) {
-  const headerIssues = [];
+  const headerIssues = [], night = isNightMode(now);
   const byProject = new Map(continuation.map(row => [row.project, row]));
   const projectIds = [...byProject.keys()];
   const sessions = sessionHealth.map(row => {
@@ -223,7 +224,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     if (row.recoveryPending && !row.manualRespawnReason) issues.push({ level: 'warn', reason: '等待重启后的对话轮次完成' });
     const followUp = byProject.get(project);
     for (const [field, format] of Object.entries(continuationReasons)) {
-      if (followUp?.[field] > 0) issues.push({ level: 'warn', reason: format(followUp[field]) });
+      if (!(night && field === 'waitingUserUncarded') && followUp?.[field] > 0) issues.push({ level: 'warn', reason: format(followUp[field]) });
     }
     const health = classify(issues);
     if (health.level !== 'ok') headerIssues.push({ level: health.level, reason: `${row.title}（${health.reasons.join('，')}）` });
@@ -235,7 +236,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     if (block.stale) headerIssues.push({ level: 'warn', reason: `${sourceLabel(id)}数据未更新` });
   }
   if (releases.nightly?.failed === true) headerIssues.push({ level: 'warn', reason: '夜间回归有失败' });
-  if (cards.length) headerIssues.push({ level: 'warn', reason: `${cards.length} 件事等你确认` });
+  if (!night && cards.length) headerIssues.push({ level: 'warn', reason: `${cards.length} 件事等你确认` });
   for (const { accountId, modelId, until } of modelCooldowns) if (until > now)
     headerIssues.push({ level: 'warn', reason: `${accountId} / ${modelId}：供应商不支持此模型，暂停路由至 ${cooldownEnd.format(until)}` });
   return { sessionHealth: sessions, health: classify(headerIssues) };
@@ -316,7 +317,7 @@ function derive(blocks, now) {
   const continuation = get('continuation');
   const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
     modelCooldowns: get('modelCooldowns') }, now);
-  return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
+  return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, nightDeferredCards: cardData.nightDeferred ?? [], nightMode: isNightMode(now), recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
     continuation, ...health, releases, events };
 }
 

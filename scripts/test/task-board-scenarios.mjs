@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isNightMode } from '../lib/night-mode.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -45,7 +46,9 @@ const until = async (test, label) => {
   while (!test()) { if (Date.now() >= deadline) throw Error(`timeout: ${label}`); await new Promise(resolve => setTimeout(resolve, 20)); }
 };
 const asyncCli = (script, args) => {
-  const child = spawn(process.execPath, [path.join(scripts, script), ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const clock = script === 'user-queue.mjs' ? ['--import', 'data:text/javascript,' + encodeURIComponent(
+    `const real = Date.now; const offset = ${Date.parse('2026-12-09T17:00:00Z')} - real(); Date.now = () => real() + offset;`)] : [];
+  const child = spawn(process.execPath, [...clock, path.join(scripts, script), ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child); let stderr = '';
   child.stderr.on('data', bytes => { stderr += bytes; }); child.stdout.resume();
   return new Promise((resolve, reject) => {
@@ -288,7 +291,13 @@ try {
 
   // Real hook subprocess, isolated from autoupdate/hubs; functional deadlines widened only for this check.
   const clock = path.join(tmp, 'hook-clock.mjs');
-  fs.writeFileSync(clock, 'const timeout = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);\n');
+  fs.writeFileSync(clock, `const startup = Date.now();
+    Date.now = () => startup;
+    const timeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);
+    const abort = AbortSignal.timeout;
+    AbortSignal.timeout = ms => abort(Math.max(ms, 1000));
+  `);
   const hookQuestion = addQuestion({ ...questionArgs, task: 'Q-hook' }); updateQuestion(hookQuestion, 'answer', { choice: 'Hook answer' });
   const hookInput = { session_id: owner, hook_event_name: 'Stop', session_title: 'Board Fixture 主对话', project: 'queue-project', cwd: tmp, stop_hook_active: false };
   const runHook = (input, exit = 0) => {
@@ -316,17 +325,19 @@ try {
   setTask('status-project', 'S-overdue', { deadline: iso(now - 10000) });
   const live = [{ name: 'orphan', thread: 'orphan-thread', account: 'fixture', startedAt: now, lastActivityAt: now }];
   const mismatches = statusMismatches({ board: readBoard('status-project'), live, queue: [], now });
-  assert.deepEqual(new Set(mismatches.map(row => row.kind)), new Set(['running-without-worker', 'old-review', 'waiting-without-question', 'overdue', 'unlinked-worker']));
+  const night = isNightMode(now);
+  assert.deepEqual(new Set(mismatches.map(row => row.kind)), new Set(['running-without-worker', 'old-review', 'overdue', 'unlinked-worker',
+    ...(night ? [] : ['waiting-without-question'])]));
   assert.equal(statusMismatches({ board: { tasks: [{ id: 'fresh', state: 'running', stateUpdatedAt: iso(now - 1000), auto: { workers: [] } }] }, live: [], queue: [], now }).length, 0);
   const holdText = 'heavy-lane-1 slot manual - owner (status-project/S-running) 2026-11-16 10:00 - test\niphone11 device allow connected somebody (other) 2026-11-16 10:00\n';
   assert.equal(parseResourceHolds(holdText, 'status-project').length, 1); assert.equal(parseResourceHolds(holdText, 'status').length, 0);
   assert.equal(parseResourceHolds(holdText.replace('owner (status-project', 'owner (session) (status-project'), 'status-project').length, 1);
   const page = await projectStatus('status-project', { facts: facts([], [], []), queue: [], resources: { state: 'KNOWN', holds: parseResourceHolds(holdText, 'status-project') }, now });
-  assert.equal(page.mismatches.length, 4); assert.equal(page.resources.holds[0].id, 'heavy-lane-1');
+  assert.equal(page.mismatches.length, night ? 3 : 4); assert.equal(page.resources.holds[0].id, 'heavy-lane-1');
   const status = JSON.parse(cli('status.mjs', ['--project', 'status-project', '--json']));
   assert.equal(status.continuation.readyNotStarted, 1);
-  assert.equal(status.continuation.waitingUserUncarded, 1);
-  assert.equal(status.project, 'status-project'); assert.equal(status.resources.state, 'UNKNOWN'); assert.equal(status.mismatches.length, 4);
+  assert.equal(status.continuation.waitingUserUncarded, night ? 0 : 1);
+  assert.equal(status.project, 'status-project'); assert.equal(status.resources.state, 'UNKNOWN'); assert.equal(status.mismatches.length, night ? 3 : 4);
   assert.match(cli('status.mjs', ['--project', 'status-project']), /Live Workers:[\s\S]*User Queue:[\s\S]*Resource Holds[\s\S]*Mismatches:/);
   const resBin = path.join(tmp, 'res-fixture'), calls = path.join(tmp, 'res-calls');
   fs.writeFileSync(path.join(shared, 'resources.tsv'), 'fixture\n');

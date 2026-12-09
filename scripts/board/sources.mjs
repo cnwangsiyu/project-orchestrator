@@ -17,6 +17,7 @@ import { activeModelCooldowns, MODEL_NOT_FOUND } from '../lib/model-availability
 import { readQuotaSnapshots } from './quota-history.mjs';
 import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
+import { pendingNightItems } from '../lib/night-queue.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { readWorkerItems, workerItemLine } from '../lib/worker-disposition.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
@@ -551,8 +552,12 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
           label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },
     cards: async (signal) => {
-      const { open, recent, timeline, ...rest } = summarizeCards(await readCardLog(data, now, signal), now);
-      return { ...rest, open: open.map(projectRow), recent: recent.map(projectRow), timeline: timeline.map(projectRow) };
+      const state = await readCardLog(data, now, signal), queue = [];
+      await ndjson(path.join(data, 'night-queue.ndjson'), signal, row => queue.push(row), { optional: true });
+      const { open, recent, timeline, ...rest } = summarizeCards(state, now);
+      const nightDeferred = pendingNightItems(queue, state.cards, now).map(({ project, task, title, readyAt, id }) =>
+        ({ project: sanitize(aliases.resolve(project)), task: task ? sanitize(task) : null, title: sanitize(title), readyAt: iso(readyAt), id: sanitize(id), blocker: 'night-deferred' }));
+      return { ...rest, nightDeferred, open: open.map(projectRow), recent: recent.map(projectRow), timeline: timeline.map(projectRow) };
     },
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();

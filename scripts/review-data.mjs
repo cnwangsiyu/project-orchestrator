@@ -15,6 +15,10 @@ import { execFileSync } from 'node:child_process';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { policyModel } from './lib/pipeline/common.mjs';
 import { CACHE, SHARED, ROUTE_LOG, QUOTA_LOG, readState, analyze, leanLines, fmt, outcomeOwns as ownsOutcome, isReviewDecision, dedupeOutcomes, codexCatalog, readProfiles, compareHarness, harnessDrift, modelView, effectiveFirst, OUTCOME_OVERRIDES } from './lib/state.mjs';
+import { readCardLog, overdueUserCards } from './board/card-log.mjs';
+import { isNightMode, userCardDeadline } from './lib/night-mode.mjs';
+import { readQueue, queueOpen } from './lib/user-queue.mjs';
+import { oneLine } from './lib/task-storage.mjs';
 import { loadDigest, isRouteDecision, rulesShared } from './lib/global-rules.mjs';
 import { auditGlobalRules } from './lib/global-rules-audit.mjs';
 import { LOG as RESOURCE_LOG, readJsonl } from './lib/resource-data.mjs';
@@ -453,6 +457,18 @@ const answered = new Set(events.filter(row => row.event === 'answered').map(row 
 const overdueQuestions = events.filter(row => row.event === 'question' && row.expiresAt <= Date.now()
   && !answered.has(`${row.account}/${row.thread}/${row.questionId}`)).map(row => ({ owner: row.owner, account: row.account,
     thread: row.thread, name: row.name ?? null, questionId: row.questionId, askedAt: row.t, expiresAt: row.expiresAt, default: row.default ?? null }));
+// Worker-to-owner questions use their existing deadline and health rules.
+const cardNow = Date.now();
+if (!isNightMode(cardNow)) {
+  const state = await readCardLog(path.join(rulesShared(), 'board'), cardNow);
+  for (const card of overdueUserCards(state, cardNow)) overdueQuestions.push({ project: card.project, name: oneLine(card.title),
+    questionId: card.id, askedAt: card.at, expiresAt: Date.parse(card.defaultAt), default: oneLine(card.default), kind: 'user-card' });
+  for (const item of readQueue().filter(item => queueOpen(item) && item.status === 'open' && item.cardedAt)) {
+    const expiresAt = userCardDeadline(Date.parse(item.deadline));
+    if (expiresAt <= cardNow) overdueQuestions.push({ owner: item.raisedBy, project: item.project, name: oneLine(item.question),
+      questionId: item.id, askedAt: item.cardedAt, expiresAt, default: oneLine(item.default), kind: 'user-card' });
+  }
+}
 const residents = checkResidents();
 // A completed task without an outcome stays in the denominator. Follower-ended/stalled is not completion.
 const terminalEvents = events.filter(row => ['finished', 'failed'].includes(row.event) && !row.mayRun && row.t >= since).map(row => {

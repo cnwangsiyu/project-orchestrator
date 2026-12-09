@@ -1,3 +1,4 @@
+import { isNightMode } from './night-mode.mjs';
 import { canonicalProject, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,7 +48,7 @@ export const statusMismatches = ({ board, live, queue, now = Date.now() }) => {
       mismatches.push({ kind: 'running-without-worker', task: task.id, detail: 'board running but no live worker for >30m' });
     if (task.state === 'review' && now - timeOf(task.stateUpdatedAt ?? task.updatedAt) > 86400000)
       mismatches.push({ kind: 'old-review', task: task.id, detail: 'review older than 24h' });
-    if (task.state === 'waiting-user' && !queue.some(item => item.task === task.id && queueOpen(item)))
+    if (!isNightMode(now) && task.state === 'waiting-user' && !queue.some(item => item.task === task.id && queueOpen(item)))
       mismatches.push({ kind: 'waiting-without-question', task: task.id, detail: 'waiting-user without an open queue item' });
     if (task.deadline && timeOf(task.deadline) < now && !['done', 'cancelled'].includes(task.state))
       mismatches.push({ kind: 'overdue', task: task.id, detail: `deadline ${task.deadline}` });

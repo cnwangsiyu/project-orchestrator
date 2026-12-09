@@ -6,15 +6,17 @@ import { orchRoot, publicId } from './task-storage.mjs';
 
 const projects = JSON.parse(fs.readFileSync(new URL('../board/projects.json', import.meta.url), 'utf8'));
 
-export function projectForTitle(title, boards) {
+export function projectForTitle(title, boards, aliases = readProjectAliases()) {
   if (typeof title !== 'string' || !/主对话$/.test(title.trim())) return null;
   const name = title.trim().replace(/\s*主对话$/, '').toLowerCase();
   const matches = [...new Set([...Object.keys(projects), ...boards])].filter(project =>
     [project, projects[project]?.label, ...(projects[project]?.aliases ?? [])]
       .some(alias => alias?.toLowerCase() === name));
-  const canonical = [...new Set(matches.map(project => canonicalProject(project)))];
+  const canonical = [...new Set(matches.map(aliases.resolve))];
   return canonical.length === 1 ? canonical[0] : null;
 }
+
+export const cardProject = (project, aliases = readProjectAliases()) => aliases.resolve(projectForTitle(`${project} 主对话`, [], aliases) ?? project);
 
 export function continuationProject(input, seen) {
   const owner = input.session_id;

@@ -14,7 +14,7 @@ import { continuationProject, projectForTitle } from '../lib/continuation-contex
 import { appendEvent, readAck } from '../lib/worker-events.mjs';
 import { addQuestion, updateQuestion } from '../lib/user-queue.mjs';
 
-const HOUR = 3_600_000, now = Date.parse('2026-12-02T12:00:00Z');
+const HOUR = 3_600_000, now = Date.parse('2026-12-02T17:00:00Z');
 const iso = time => new Date(time).toISOString();
 const task = (id, fields = {}) => ({
   id, title: id, state: 'queued', next: 'dispatch', blocker: '', deps: [], stateUpdatedAt: iso(now - HOUR),
@@ -35,7 +35,7 @@ assert.equal(projectForTitle('Video Agent Kit worker', []), null);
 assert.equal(projectForTitle('Webview unrelated 主对话', []), null, 'aliases are exact, not prefix guesses');
 assert.equal(projectForTitle('VAK 主对话', ['VAK']), null, 'ambiguous names stay unresolved');
 
-for (const type of ['user', 'device:iphone11', 'dep:build.1', 'external:QA approval', 'time:2026-12-02T12:00:00Z'])
+for (const type of ['user', 'device:iphone11', 'dep:build.1', 'external:QA approval', 'time:2026-12-02T17:00:00Z'])
   assert.ok(typedBlocker(type, { legacy: true }), type);
 for (const type of ['', 'waiting for previous step', 'dep:', 'dep:no id', 'device: ', 'external:', 'time:tomorrow', 'time:2026-12-02'])
   assert.equal(typedBlocker(type, { legacy: true }), null, type);

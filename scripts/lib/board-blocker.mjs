@@ -1,11 +1,11 @@
 const id = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 const requiresBlocker = state => ['blocked', 'review', 'parked'].includes(state);
-export const BLOCKER_FORMS = 'dep:<task-id>, external:<reason>, user:<decision>, resource:<resource or wait condition>';
+export const BLOCKER_FORMS = 'dep:<task-id>, external:<reason>, user:<decision>, resource:<resource or wait condition>, night-deferred:<must-ask item>';
 
 export function typedBlocker(value, { legacy = false } = {}) {
   const text = typeof value === 'string' ? value.trim() : '';
   if (legacy && text === 'user') return { type: 'user' };
-  const [, type, raw] = /^(dep|external|user|resource|device|time):(.+)$/.exec(text) ?? [];
+  const [, type, raw] = /^(dep|external|user|resource|night-deferred|device|time):(.+)$/.exec(text) ?? [];
   const target = raw?.trim();
   if (!target || !legacy && ['time', 'device'].includes(type)) return null;
   if (type === 'time' && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/.test(target) || !Number.isFinite(Date.parse(target)))) return null;

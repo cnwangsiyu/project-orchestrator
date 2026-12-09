@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { isNightMode, userCardDeadline } from '../lib/night-mode.mjs';
 import { iso, ndjson } from './read-data.mjs';
 
 export const defaultBoardData = path.join(os.homedir(), '.claude/orchestrator/_shared/board');
@@ -61,8 +62,10 @@ export function cardSends(cards) {
 }
 
 export function summarizeCards({ cards, malformed }, now) {
+  const night = isNightMode(now);
   const detail = ({ asked, latest }) => ({ id: latest.row.id, title: string(asked?.row.title) || '待确认事项', project: string(asked?.row.project),
-    at: asked?.at ?? latest.at, default: string(asked?.row.default), defaultAt: iso(asked?.row.defaultAt),
+    at: asked?.at ?? latest.at, default: string(asked?.row.default), defaultAt: iso(asked?.row.defaultAt) ? new Date(userCardDeadline(Date.parse(asked.row.defaultAt))).toISOString() : null,
+    ...(night && latest.row.event === 'asked' && { deadlinePaused: true }),
     answeredAt: latest.row.event === 'answered' ? latest.at ?? asked?.at ?? null : null,
     answer: latest.row.event === 'answered' ? string(latest.row.answer) : '' });
   const open = [...cards.values()].filter((row) => row.latest.row.event === 'asked').map(detail).sort((a, b) => a.at.localeCompare(b.at));
@@ -78,6 +81,9 @@ export function summarizeCards({ cards, malformed }, now) {
   });
   return { open, recent, timeline, malformed };
 }
+
+export const overdueUserCards = (state, now) => isNightMode(now) ? []
+  : summarizeCards(state, now).open.filter(card => Date.parse(card.defaultAt) <= now);
 
 export async function readCardLog(data = defaultBoardData, now = Date.now(), signal) {
   const events = [];

@@ -115,7 +115,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
   </nav>
   <div class="grid">
     <div class="pane">
-      <section class="block" aria-labelledby="cardsTitle"><h2 class="sec" id="cardsTitle">等你处理 <span id="cardCount">—</span></h2><div id="cardsNotice"></div><div id="cards"></div></section>
+      <section class="block" aria-labelledby="cardsTitle"><h2 class="sec" id="cardsTitle">等你处理 <span id="cardCount">—</span></h2><div id="cardsNotice"></div><div id="cards"></div><div id="nightDeferredCards"></div></section>
       <section class="block" aria-labelledby="continuationTitle"><h2 class="sec" id="continuationTitle">项目跟进</h2><div id="continuationNotice"></div><div id="continuation"></div></section>
       <section class="block" aria-labelledby="sessionHealthTitle"><h2 class="sec" id="sessionHealthTitle">主对话健康</h2><div id="sessionHealthNotice"></div><div id="sessionHealth"></div></section>
       <div id="tasksNotice"></div><div id="lanes"></div>
@@ -372,11 +372,12 @@ function renderSessionHealth(rows) {
       workers.length ? el('div', '', workers.join('、')) : null);
   });
 }
-function renderCards(cards, recent, missing) {
+function renderCards(cards, recent, missing, night) {
   if (cards.length) return cards.map((card) => {
-    const until = card.defaultAt ? Date.parse(card.defaultAt) - Date.now() : null;
+    const paused = night || card.deadlinePaused;
+    const until = !paused && card.defaultAt ? Date.parse(card.defaultAt) - Date.now() : null;
     const urgent = until != null && until <= 30 * 60_000;
-    const applies = !card.defaultAt ? '生效时间未知' : until <= 0 ? `已于 ${time(card.defaultAt, fullClock)} 生效` : `${time(card.defaultAt, fullClock)} 生效${urgent ? ` · 还有 ${duration(until)}` : ''}`;
+    const applies = paused ? '夜间暂停计时' : !card.defaultAt ? '生效时间未知' : until <= 0 ? `已于 ${time(card.defaultAt, fullClock)} 生效` : `${time(card.defaultAt, fullClock)} 生效${urgent ? ` · 还有 ${duration(until)}` : ''}`;
     const project = projects[card.project] ?? '其他';
     return el('div', `ask${urgent ? ' urgent' : ''}`, el('b', '', `${project}：${card.title}`),
       el('span', '', `${time(card.at, fullClock)} 提出 · 已等 ${duration(age(card.at))}`),
@@ -456,14 +457,17 @@ function render() {
   $('healthReasons').textContent = reasons.join(' · ');
   $('healthReasons').hidden = reasons.length === 0;
   const count = (key, value) => blocks[key]?.stale && !blocks[key]?.updatedAt ? '—' : value;
-  $('verdict').textContent = [`${count('cards', cards.length)} 件事等你`, `${count('workers', running)} 个任务在跑`,
+  const { nightMode = false, nightDeferredCards = [] } = snapshot;
+  $('verdict').textContent = [nightMode ? '夜间不发卡' : `${count('cards', cards.length)} 件事等你`, `${count('workers', running)} 个任务在跑`,
     stalled ? `${stalled} 个队列卡住` : '', failed ? `${failed} 个任务失败` : '',
     spent ? `${spent} 条通道额度用完` : '', machineFaults ? `${machineFaults} 台机器需留意` : ''].filter(Boolean).join(' · ');
   $('fresh').textContent = historyTarget == null
     ? `${time(at, fullClock)} · ${old < 60_000 ? `${Math.floor(old / 1000)} 秒` : duration(old)}前更新${unavailable ? ' · 连接中断' : ''}`
     : `正在回看 · ${time(at, fullClock)} 的快照${unavailable ? ' · 读取失败' : ''}`;
-  $('cardCount').textContent = count('cards', cards.length);
-  update($('cards'), [cards, recentCards, blocks.cards?.stale && !blocks.cards.updatedAt], ([open, recent, missing]) => renderCards(open, recent, missing));
+  $('cardCount').textContent = nightMode ? '夜间暂停' : count('cards', cards.length);
+  update($('cards'), [cards, recentCards, blocks.cards?.stale && !blocks.cards.updatedAt, nightMode], ([open, recent, missing, night]) => renderCards(open, recent, missing, night));
+  update($('nightDeferredCards'), nightDeferredCards, rows => rows.map(row =>
+    el('div', 'ask', el('b', '', row.title), el('span', '', `${projects[row.project] ?? row.project}${row.task ? ` · ${row.task}` : ''} · 夜间暂缓（${row.blocker}）`))));
   update($('continuation'), [continuation, selected], ([rows]) => renderContinuation(rows));
   notices('continuationNotice', ['continuation']);
   update($('sessionHealth'), sessionHealth, renderSessionHealth);
