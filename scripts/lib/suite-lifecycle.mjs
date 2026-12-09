@@ -240,4 +240,8 @@ async function supervise(directory) {
   });
 }
 
-if (isMain(import.meta.url)) await supervise(process.argv[2]);
+if (isMain(import.meta.url)) {
+  const directory = process.argv[2];
+  if (directory === '--help') console.log('usage: suite-lifecycle.mjs <cleanup-directory> (internal suite broker)');
+  else await supervise(directory);
+}
