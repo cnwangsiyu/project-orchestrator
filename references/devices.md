@@ -67,6 +67,44 @@ Every step shares the current lease, host and app guard. A failure cancels the r
 
 Standalone Android `logs` and `screenrecord` are passive: multiple captures can run alongside `screenshot`, allowed `dumpsys` reads, and approved app mutations such as `open-url`, `launch`, `tap`, `text` and `keyevent`, only for the same holder, project, task and lease generation. Every invocation retains its lease and app checks. Mutations are exclusive against other mutations, screenshot and dumpsys. A screenshot shares the transport only while screen readiness requires reads. If it needs to wake or dismiss an insecure lock, it releases the shared lock and attempts full exclusivity immediately, then repeats ownership and readiness checks before changing state. If the lock is busy, it fails fast with `DEVICE_BUSY`, `reason: readiness-needs-exclusive`, and the holder action, mode and start time; retry after that holder finishes. Other transport contention retains the 15-second wait and reports the same holder fields in its error and receipt. The lock metadata records each active holder next to the lease generation. Other actions, ownership handoffs, and entire `run` plans hold a fully exclusive device transport lock, with the current plan step named in the metadata. iOS retains exclusive locking because DVT and CoreDevice sessions must remain separated. Live captures keep lock descriptors only in the controller and capture supervisor; native tools and their daemons receive no lock descriptors. Android starts its ADB server before taking the transport lock. Captures retain their locks until native work exits and cancel on lease loss or replacement. Screen recording keeps its native connection during ordinary interruption to stop its recorder and read back cleanup; its device supervisor also enforces a cleanup deadline if the controller dies.
 
+## Interact with an owned test app
+
+These commands use the current lease and infer the registered display name. New interactions are for **non-account** apps only; the existing account-app verbs and cards are unchanged. Use the shared registered WDA runner on iOS (distinct from the target); Android uses the focused app window and UiAutomator. No Appium server or new approval step.
+
+A selector is **`id:VALUE`, `text:VALUE` or `desc:VALUE`**, exact and case-sensitive. Android maps these to resource-id (use the full id shown), text and content-desc; iOS maps them to WDA name, label and label. Gestures and field operations need one visible enabled match; visibility checks accept any visible match. Gesture endpoints can instead be `X,Y` (Android pixels, iOS WDA points). Quote arguments containing spaces.
+
+```sh
+res device snapshot "$device" --bundle "$bundle" --out "$PWD/before.png"
+res device swipe "$device" --bundle "$bundle" --from 120,420 --to 120,160
+res device long-press "$device" --bundle "$bundle" --at 'desc:Start' --duration 800
+res device drag "$device" --bundle "$bundle" --from id:source --to id:destination
+res device scroll-until-visible "$device" --bundle "$bundle" --selector 'text:Finish'
+res device text "$device" --bundle "$bundle" --selector id:field --value '你好'
+res device clear "$device" --bundle "$bundle" --selector id:field
+res device press "$device" --bundle "$bundle" --key enter
+res device wait-for "$device" --bundle "$bundle" --selector 'text:Finish:15'
+res device assert-visible "$device" --bundle "$bundle" --selector id:field
+res device assert-text "$device" --bundle "$bundle" --value 'Finish'
+res device run-test "$device" --bundle "$bundle" --artifact "$artifact" \
+  --wait-for 'id:result:15' --assert-visible id:field --assert-text 'Finish'
+```
+
+`snapshot` returns the PNG path, `focus: {bundle, window}` (Android window ID or the unique visible iOS accessibility window; `null` if WDA cannot distinguish one) and `hierarchy`: nodes in display-tree order with parent indices, selectors and bounds `[left,top,right,bottom]`. Protected field values are omitted. With no `--out`, the kit picks a new PNG in the worker task directory or current directory. Scroll defaults to an upward swipe in the app viewport, at most 8 times; override with `--from`, `--to` and `--max-swipes 1..50`. Gesture duration is in milliseconds. `press` supports `home`/`enter` on both platforms and `back` on Android. It never maps iOS back to an arbitrary control.
+
+On Android, owned-app `ui-dump` and `snapshot` first use the gated wake and insecure-keyguard dismissal; `screenReadiness` records actions and readback. `KEYGUARD` means the lock is secure, unresolved, or still present. No unlock input is sent to a secure lock. If UIAutomator times out or reports that the app never became idle, the kit retries once with `dump --compressed`. If that also fails, it requests the focused activity's native **View Hierarchy** from `dumpsys activity` for that exact component, not a device-wide dump. `hierarchyInfo.source` is `uiautomator`, `uiautomator-compressed` or `activity-view`. The last source is degraded: class names, parentage and available resource IDs only, not text or screen coordinates. `NOT_IDLE` without an artifact means no usable fallback. A tree whose only exposed leaf is a WebView still returns its file, with `hierarchyInfo.reason: WEBVIEW_OPAQUE`; use the screenshot and the existing coordinate `tap`, not a guessed child selector. Account-card dumps and input selectors do not use the degraded source.
+
+Android `tap`, `text` and `keyevent` accept `--out FILE` for a JSON receipt, e.g. `res device tap s21 --bundle "$bundle" --x 90 --y 1045 --out "$task_dir/tap.json"`. Use a new file. The kit reserves it before input and writes the same JSON it prints, including timestamps or a dispatched action's failure status. This is not a screenshot; `ui-dump --out` still writes XML and `snapshot --out` still writes PNG. WDA transport flags are iOS-only; Android tap's existing automatic permission handling is unchanged.
+
+`run-test` checks after launch and the optional tap, in wait → visibility → text order, before the optional screenshot and terminate. A wait defaults to 10 seconds; a final `:1` through `:120` specifies seconds. A negative check stops the sequence and reports a fresh screenshot path while the owned app is still foreground. Loss of focus/lease is not treated as a missing element.
+
+Android selector text uses `input text` for printable ASCII. For Unicode or a literal `%s`, the kit compiles a tiny stock UiAutomator field test with the device host's existing JDK 17 and Android SDK (API 28+ platform and build-tools 34+), streams a scratch JAR under `/data/local/tmp`, inserts at the focused field's selection via `ACTION_SET_TEXT`, checks the value, and deletes the JAR and its directory. No APK or IME is installed, no clipboard or keyboard setting is changed, and no S21 uninstall is needed. A failed update/cleanup is not retried automatically.
+
+## Storage before an install
+
+`res device info ID` and `res device preflight ID` report `storage.freeBytes` and `totalBytes` for the data volume. Install compares available bytes **before stopping/removing the old app** against staging + payload: twice the file bytes in a `.app`, IPA archive bytes plus expanded `Payload/` bytes, or three times the APK bytes (staging, install and optimization), plus 64 MiB headroom. This is an estimate, not an OS reservation. If the probe is unavailable, storage is `UNVERIFIED` and the native installer checks as before.
+
+`INSUFFICIENT_STORAGE needed=… free=…` gives the next command: `res device apps ID --by-size`. It lists installed third-party bundles largest first with their registry project (`null` if unregistered). Sizes are static + dynamic on iOS, installed APKs including splits on Android user 0 (not data/cache). Missing measurements sort last as `UNVERIFIED`. Nothing is automatically removed. On iOS, use the existing `uninstall` verb only for an eligible old build of your project. S21 remains install-over-the-top only.
+
 ## Record an approved Android test
 
 From the caller's task directory, use `res device screenrecord ID --by HOLDER --project PROJECT --task TASK --bundle BUNDLE --approved-card CARD --seconds N --out FILE.mp4`. The display must already be on and unlocked. The exact installed APK must match a test or restore SHA pin on the card and the app must be running in the foreground. The command requires the current project and task's app registration; `--name` is optional and defaults to that registered name. Recording always needs `deviceTestScreenRecord: true`, including for an owned test app. A screenshot or navigation card alone does not grant it. Recording captures the entire screen.

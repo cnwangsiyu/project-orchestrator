@@ -341,7 +341,7 @@ class TestTap(BoundWda):
                 or locked is not False):
             raise TapRefused('FOREGROUND_MISMATCH')
 
-    def sample(self, kind, value):
+    def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
         if not isinstance(apps, list) or len(apps) != 1:
             raise TapRefused('UI_TARGET_UNRESOLVED')
@@ -355,7 +355,7 @@ class TestTap(BoundWda):
         route = '/element/' + handle
         if (self.call(route + '/attribute/' + attr) != value
                 # WDA exposes the label as the name when the identifier is absent.
-                or kind == 'id' and self.call(route + '/attribute/label') == value
+                or kind == 'id' and not name_fallback and self.call(route + '/attribute/label') == value
                 or self.call(route + '/attribute/hittable') is not True):
             raise TapRefused('UI_TARGET_UNRESOLVED')
         rect = self.call(route + '/rect')
@@ -606,6 +606,8 @@ if __name__ == '__main__':
         args = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
         if sys.argv[6:] == ['tap']:
             print(json.dumps(run_tap(*args)))
+        elif sys.argv[6:] == ['interaction']:
+            print(json.dumps(wda_interaction(*args)))
         elif sys.argv[6:] == ['alert']:
             print(json.dumps(run_alert(*args)))
         else:

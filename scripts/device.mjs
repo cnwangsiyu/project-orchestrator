@@ -11,6 +11,7 @@ import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagn
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
+import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
 import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
@@ -41,9 +42,10 @@ const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
 const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
 const options = {
-  'run-test': [...runOptions, 'tap', 'screenshot'],
+  ...interactionOptions(wdaOptions),
+  'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
-  info: [], reboot: [], netroute: ['clear'],
+  info: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
@@ -59,11 +61,11 @@ const options = {
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
-  keyevent: ['bundle', 'name', 'key', 'approved-card'],
+  keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
   tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
-  text: ['bundle', 'name', 'approved-card', 'value', 'submit', 'task-dir', ...wdaOptions],
+  text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
   screenshot: ['bundle', 'name', 'out', 'approved-card'],
@@ -103,9 +105,10 @@ function parse(verb, args, global = false, warn = console.error) {
     const alias = verb === 'prepare-reclaim' && args[i] === '--' + releaseAlias;
     const name = alias ? 'owner-attests-release' : args[i].slice(2);
     if (!args[i].startsWith('--') || ![...options[verb], ...(global ? ['by', 'project', 'task'] : [])].includes(name)) {
-      fail('USAGE', `unknown option for ${verb}`);
+      const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
+      fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'terminate', 'audio', 'perfetto', 'clear'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -334,6 +337,7 @@ function writeNew(file, value) {
 }
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const emit = value => process.stdout.write(json(value));
+const failureReceipt = error => ({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
 
 // Android can re-read the APK. On iOS a pinned test needs provenance from an
 // install we verified during this lease, tied to the live install location.
@@ -670,8 +674,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { cardId, check, decision, requiresInstalledSha: approval.requiresInstalledSha };
   }
 
-  const registryRow = bundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
-    .find(row => row.bundle === bundle);
+  const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
+  const registryRow = bundle => registryRows().find(row => row.bundle === bundle);
 
   async function updateDeviceApp(bundle, expected, update) {
     const { readState, withLock, writeState } = deviceAppState(root,
@@ -843,17 +847,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const matchesProtectedBundle = bundle => profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
 
+  function isAccountHost(bundle, name, project = context.project) {
+    return profile.accountBundleNames?.includes(bundle)
+      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent');
+  }
+
   function protectedIdentity(bundle, name, project = context.project) {
     return !!(profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle) || matchesProtectedBundle(bundle)
-      || profile.accountBundleNames?.includes(bundle)
-        && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent'));
+      || isAccountHost(bundle, name, project));
   }
 
   async function owned(opts, action, replacement, onApproval, stale) {
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
-    const accountHost = profile.accountBundleNames?.includes(bundle)
-      && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(context.project, 'video-agent') && name === 'VideoAgent');
+    const accountHost = isAccountHost(bundle, name);
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
     const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
       || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
@@ -1054,11 +1061,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       session = response;
     }
     runnerBackend = async (mode, request) => {
-      const result = await invoke('python3', ['-B', '-c', alerts + '\n' + source,
+      const extra = mode === 'interaction' ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
+      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle }), ...profile.wda.viewport.map(String), mode],
-      { timeout: 55_000, operation: mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { timeout: 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (result.code !== 0 || result.timedOut) {
-        fail(mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
+        fail(mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED', 'WDA did not return a verified result; do not retry blindly');
       }
       let view;
       try { view = JSON.parse(result.stdout); }
@@ -1304,11 +1312,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return null;
   }
 
-  async function approvedUiFocus(bundle, sameWindow, reportForeign = false) {
+  function inspectionError(error) {
+    if (['SCREEN_LOCKED_SECURE', 'SCREEN_LOCKED', 'SCREEN_LOCK_UNVERIFIED'].includes(error.kind)) {
+      fail('KEYGUARD', error.message, { ...error.details, screenStatus: error.kind });
+    }
+    throw error;
+  }
+
+  async function approvedUiFocus(bundle, sameWindow, reportForeign = false, inspect = false) {
     const issue = androidScreenIssue(await readAndroidScreen());
-    if (issue) throw issue;
+    if (issue) { if (inspect) inspectionError(issue); throw issue; }
     const { foreground, focus } = await device.launchForeground(bundle, { wait: false });
     const current = focus.mCurrentFocus, resumed = focus.topResumedActivity;
+    if (inspect && current?.dialog === 'KEYGUARD') fail('KEYGUARD', 'Android keyguard owns the focused window');
     if (reportForeign && current?.packageName && current.packageName !== bundle) {
       fail('FOREIGN_FOCUS', `focused Android package is ${current.packageName}, not ${bundle}`,
         { focusedPackage: current.packageName });
@@ -1318,16 +1334,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || (sameWindow && sameWindow !== current.window.id)) {
       fail('FOREGROUND_MISMATCH', 'the approved Android app does not own the focused window');
     }
-    return current.window.id;
+    return inspect ? current : current.window.id;
   }
 
-  async function approvedUiRead(bundle, mode, selection, sameWindow) {
+  async function approvedUiRead(bundle, mode, selection, sameWindow, inspect = false) {
     const reportForeign = mode === 'ui-owned-dump';
-    const window = await approvedUiFocus(bundle, sameWindow, reportForeign);
-    const view = await device.approvedUi(bundle, mode, selection);
-    await approvedUiFocus(bundle, window, reportForeign);
+    const screenReadiness = inspect && await androidScreenReady().catch(inspectionError);
+    const owner = await approvedUiFocus(bundle, sameWindow, reportForeign, inspect);
+    const window = inspect ? owner.window.id : owner;
+    const inspectFocus = inspect && (async () => (await approvedUiFocus(bundle, window, reportForeign, true)).activity);
+    const view = await device.approvedUi(bundle, mode, selection, inspectFocus);
+    await approvedUiFocus(bundle, window, reportForeign, inspect);
     if (!view.ownedRoot) fail('FOREGROUND_MISMATCH', 'the Android UI hierarchy does not belong to the approved app');
-    return { window, ...view };
+    return { window, ...view, ...(inspect && { screenReadiness }) };
   }
 
   const approvedUiGrant = async (opts, action) => {
@@ -1884,6 +1903,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       previous: { project: row.project, name: app.name, version: app.version } };
   }
 
+  async function storageView() {
+    try { return await device.storage(); }
+    catch (error) {
+      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      return { freeBytes: UNKNOWN, totalBytes: UNKNOWN };
+    }
+  }
+
   async function testRun(opts, reclaim) {
     const completed = [];
     let step = 'artifact';
@@ -1907,6 +1934,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const app = { bundle, name: candidate.name };
       const card = opts['approved-card'] && { 'approved-card': opts['approved-card'] };
       const alerts = Object.fromEntries(alertOptions.filter(k => opts[k]).map(k => [k, opts[k]]));
+      const checks = runChecks.filter(k => opts[k]).map(k => [k, interactionCheck(k, opts[k])]);
       let tap;
       if (opts.tap) {
         const xy = /^(\d{1,5}),(\d{1,5})$/.exec(opts.tap), selector = /^(text|desc|id):(.+)$/.exec(opts.tap);
@@ -1927,13 +1955,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (device.ios) await record('verify-developer', { ...app, ...alerts });
       await record('launch', { ...app, ...alerts });
       if (tap) await record('tap', { ...app, ...alerts, ...tap });
+      for (const [action, params] of checks) await record(action, { ...app, ...alerts, ...params });
       if (opts.screenshot) await record('screenshot', { ...app, out: opts.screenshot });
       if (opts.terminate) await record('terminate', app);
       return { device: id, bundle, sha256, completed };
     } catch (error) { fail(error.kind ?? 'STEP_FAILED', error.message, { step, completed, evidence: error.details }); }
   }
 
+  const interactions = interactionActions({ id, device, owned, isAccountHost, iosWda, approvedUiRead, approvedUiFocus, approvedUiInput,
+    fail, outputAvailable, checkLease, unicodeText: device.unicodeText, capture: async (out, verify) => {
+      const result = await device.screenshot(false, { retry: false });
+      requireResult(result, 'interaction screenshot');
+      await verify();
+      screenCapture(result.stdout); writeNew(out, result.stdout);
+      return path.resolve(out);
+    } });
   const actions = {
+    ...interactions,
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
       if (!['iphone11', 'iphone8', 's21'].includes(id) || profile.forbiddenActions?.includes('reboot')) fail('DEVICE_FORBIDDEN', 'reboot unavailable on this device');
@@ -2008,10 +2046,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     'run-test': opts => testRun(opts, false),
     'reclaim-run': opts => testRun(opts, true),
+    apps: async opts => {
+      if (!opts['by-size']) fail('USAGE', 'use apps --by-size');
+      const owners = new Map(registryRows().map(row => [row.bundle, row.project]));
+      const apps = (await device.appsBySize()).sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1) || a.bundle.localeCompare(b.bundle));
+      return { device: id, sizeBasis: device.ios ? 'static + dynamic' : 'installed APKs',
+        apps: apps.map(row => ({ ...row, sizeBytes: row.sizeBytes ?? UNKNOWN, project: owners.get(row.bundle) ?? null })) };
+    },
     info: async () => {
       const radio = radioView(radios.state(), expectedRadios);
       if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
-      return { device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(), radio };
+      return { device: id, profile, leaseStart: lease.start, leaseGeneration: lease.generation, observed: await device.connected(), storage: await storageView(), radio };
     },
     preflight: async opts => {
       const view = { device: id, host: profile.host, lease: 'held', leaseStart: lease.start };
@@ -2023,6 +2068,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (opts['offline-ok'] && !opts.wake) fail('USAGE', 'preflight --offline-ok requires --wake');
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
+        view.storage = await storageView();
         if (!device.ios && view.transport !== 'device') fail('TRANSPORT', 'Android device did not report ready USB transport');
         const evidence = observed(opts.observe, device.ios);
         if (device.ios && Object.keys(radioEvidence(evidence.fields)).length) {
@@ -2309,10 +2355,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (device.ios) fail('USAGE', 'ui-dump is Android-only');
       const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
       const { labels, approved } = await approvedUiGrant(opts, 'ui-dump');
-      const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels });
+      const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels }, undefined, !approved);
       logAccountAction('ui-dump', opts.bundle, approved ? opts['approved-card'] : undefined);
       writeNew(out, view.dump + '\n');
-      return { bundle: opts.bundle, out, foreground: true };
+      return { bundle: opts.bundle, out, foreground: true, ...(!approved && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     },
     tap: async opts => {
       const kinds = ['text', 'desc', 'id'].filter(kind => opts['element-' + kind] !== undefined);
@@ -2323,7 +2369,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const kind = pointTap ? 'point' : kinds[0], value = pointTap ? opts.x + ',' + opts.y : opts['element-' + kind], row = opts['row-text'];
       if (value.includes('@row:') || row?.includes('@row:')) fail('USAGE', 'use --row-text for the row anchor');
       if (device.ios) return iosTap(opts, kind, value);
-      if (opts.out || wdaOptions.some(name => opts[name])) fail('USAGE', 'WDA options apply only to iOS');
       const account = !!opts['approved-card'] && protectedIdentity(opts.bundle, opts.name);
       if (account && pointTap) fail('PROTECTED_APP', 'account apps require card-scoped element selectors');
       const uiSelector = kind + ':' + value + (row === undefined ? '' : '@row:' + row);
@@ -2394,6 +2439,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
     },
     text: async opts => {
+      if (opts.selector) {
+        if (opts.submit) fail('USAGE', 'use press --key enter after selector-based text');
+        return interactions.text(opts);
+      }
       if (!opts.value) fail('USAGE', 'text requires --value');
       if (device.ios) {
         if (opts.submit) fail('USAGE', 'iOS text does not submit');
@@ -2728,6 +2777,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('SIGNATURE_OR_VERSION', 'installed and candidate iOS team or application-identifier prefix differ');
         }
       }
+      const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
+        && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
+      if (!finishInstalledReclaim) {
+        const needed = await device.neededBytes(opts.artifact);
+        const { freeBytes: free } = await storageView();
+        if (free === UNKNOWN) console.error('res device: install space UNVERIFIED; native installer will check');
+        else if (free < needed) {
+          const next = `res device apps ${id} --by-size`;
+          fail('INSUFFICIENT_STORAGE', `INSUFFICIENT_STORAGE needed=${needed} free=${free}; next: ${next}`, { needed, free, next });
+        }
+      }
       await trustPreflight(candidate, 'install');
       const dvt = device.ios && device.legacy;
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
@@ -2740,8 +2800,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
       const pregrant = !device.ios && !opts['no-auto-alerts'] && !replacement?.restoreFor;
-      const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
-        && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
       if (previous) {
         if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(previous)
           || JSON.stringify(await device.installed(opts.bundle, { fresh: true })) !== JSON.stringify(app)) {
@@ -2966,19 +3024,33 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   };
   const guarded = Object.fromEntries(Object.entries(actions).map(([action, run]) => [action, async (opts, deferRunnerCleanup = false) => {
     executedAt = firstDispatch = undefined;
-    let failed, result;
+    let failed, result, receiptFd;
     try {
+      if (!device.ios && ['tap', 'text', 'keyevent'].includes(action)) {
+        const unsupported = wdaOptions.find(name => opts[name] !== undefined);
+        if (unsupported) fail('USAGE', `--${unsupported} applies only to iOS`);
+        if (opts.out) {
+          (opts['approved-card'] ? taskOutputAvailable : outputAvailable)(opts.out);
+          // Reserve before sending input, not after an irreversible tap or key.
+          receiptFd = fs.openSync(path.resolve(opts.out), 'wx', 0o600);
+        }
+      } else if (device.ios && action === 'text' && opts.out) {
+        fail('USAGE', '--out on text applies only to Android');
+      }
       if (!['uninstall', 'install', 'reclaim-run', 'run-test'].includes(action) && !opts.name && bundlePattern.test(opts.bundle ?? '')) {
         const registered = registryRow(opts.bundle)?.name;
         opts.name = profile.appRegistryNameAliases?.[opts.bundle]?.[registered] ?? registered;
       }
       const output = await run(opts);
       result = { ...timestamp(), ...output };
+      if (receiptFd !== undefined) fs.writeFileSync(receiptFd, json(result));
     } catch (error) {
       failed = error;
       if (executedAt) error.details = { ...error.details, ...timestamp() };
+      if (receiptFd !== undefined && !result) fs.writeFileSync(receiptFd, json(failureReceipt(error)));
       throw error;
     } finally {
+      if (receiptFd !== undefined) fs.closeSync(receiptFd);
       if (!deferRunnerCleanup || !runnerBackend) {
         const close = closeRunner;
         closeRunner = runnerBackend = undefined;
@@ -3267,6 +3339,6 @@ async function operate(verb, id, opts, profile, context, leased) {
 
 main().catch(error => {
   console.error(error.message.startsWith('needs human:') ? error.message : `res device: ${error.message}`);
-  emit({ status: error.kind ?? 'FAILED', ...(error.details && { details: error.details }) });
+  emit(failureReceipt(error));
   process.exitCode = error.kind === 'NEEDS_HUMAN' ? 6 : error.kind === 'USAGE' ? 2 : error.kind === 'PREEMPTED' ? 75 : 1;
 });
