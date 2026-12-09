@@ -75,7 +75,7 @@ withWdaFixture(({ lease, register, update, blocked, registryPath, calls }) => {
   assert.deepEqual(transportArgs(calls()), ['--udid', 'FAKEIOS8', '--no-mobdev2']);
 });
 
-withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle }) => {
+withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle, dir }) => {
   const id = 'iphone11', runner = 'org.example.shared.wda';
   lease(id); register(id);
   const registry = JSON.parse(fs.readFileSync(registryPath));
@@ -147,6 +147,19 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const coordinates = pass(...tapArgs, '--target', 'point:20,40');
   assert.equal(coordinates.resolution, 'coordinates');
   assert.deepEqual(coordinates.point, { x: 20, y: 40 });
+  blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--target', 'point:414,40');
+  update({ wdaLocked: true, ocrReads: 0 });
+  blocked('FOREGROUND_MISMATCH', ...tapArgs, '--target', 'text:60s');
+  assert.equal(read().ocrReads, 0, 'locked screen prevents OCR and input');
+  update({ wdaLocked: false, wdaMatches: 1, wdaLabel: '60s' });
+  assert.equal(pass(...tapArgs, '--target', 'text:60s').resolution, 'accessibility');
+  assert.equal(read().ocrReads, 0);
+
+  // Reproduce the live host lookup defect without changing any real tool:
+  // iproxy exists under the fixture home, but is absent from its PATH.
+  fs.mkdirSync(dir + '/.local/bin', { recursive: true });
+  fs.renameSync(dir + '/bin/iproxy', dir + '/.local/bin/iproxy');
+  assert.equal(pass('wda-status', id).sessionBound, true);
 });
 
 console.log('device kit WDA startup scenarios passed');
