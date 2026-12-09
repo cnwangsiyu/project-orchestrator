@@ -12,6 +12,13 @@ export function logDeviceAppVersion(root, device, bundle, project, version) {
   fs.appendFileSync(path.join(root, 'log.tsv'), line + '\n', { mode: 0o600 });
 }
 
+export function logDeviceAppLoanRefresh(root, device, bundle, previous, loan) {
+  const pin = ({ sha256, artifact }) => ({ sha256, artifact: artifact ?? null });
+  const detail = { bundle, task: loan.task, approvedBy: loan.approvedBy, previous: pin(previous), replacement: pin(loan) };
+  const line = [new Date().toISOString(), 'device-app-loan-refresh', device, loan.project, JSON.stringify(detail)].join('\t');
+  fs.appendFileSync(path.join(root, 'log.tsv'), line + '\n', { mode: 0o600 });
+}
+
 export async function lastDeviceAppVersion(root, device, bundle, owner) {
   const file = path.join(root, 'log.tsv');
   const prefixes = readProjectAliases(root).names(owner).map(project => `\t${event}\t${device}\t${project}\t`);

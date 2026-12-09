@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
-import { logDeviceAppVersion } from './device-app-history.mjs';
+import { logDeviceAppVersion, logDeviceAppLoanRefresh } from './device-app-history.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
@@ -122,14 +122,21 @@ if (action === 'check') {
     const state = readState(), old = record(state, device, id);
     let replacement;
     if (prepareHash) {
-      if (!old || old.replacement || old.project !== transfer || old.project === caller
-        || !/^[a-f0-9]{64}$/.test(prepareHash) || !reason) {
-        fail('replacement preparation requires the current owner, recipient, reason and SHA-256');
+      if (!old) fail('replacement preparation requires a registered installed owner');
+      if (old.project !== transfer) fail('replacement preparation approver does not match the registered owner');
+      if (old.project === caller) fail('cross-project replacement preparation requires a different recipient project');
+      if (!digest(prepareHash)) fail('replacement preparation needs a SHA-256 digest');
+      if (old.reclaim) fail('replacement preparation cannot supersede a prepared reclaim');
+      const pending = old.replacement;
+      if (pending && pending.phase !== 'pending') fail('replacement preparation cannot supersede an active loan');
+      if (pending && (pending.project !== caller || pending.task !== task || pending.approvedBy !== transfer)) {
+        fail('pending replacement refresh requires the recorded recipient project/task and owner approver');
       }
+      const loanWindowEndsAt = windowEnd ? new Date(windowEnd).toISOString() : pending?.loanWindowEndsAt;
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason, ...(loanArtifact && { artifact: loanArtifact }),
         ...(swaps.length && { swapShas: [...new Set([prepareHash, ...swaps])] }),
-        ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
+        ...(loanWindowEndsAt && { loanWindowEndsAt }) };
     } else if (finishValue) {
       const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners, artifact, swapping } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
@@ -180,7 +187,10 @@ if (action === 'check') {
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };
     writeState(state);
-    if (!prepareHash) {
+    if (prepareHash && old.replacement) {
+      try { logDeviceAppLoanRefresh(root, device, id, old.replacement, replacement); }
+      catch { console.error('res: replacement refreshed, but loan history could not be recorded'); }
+    } else if (!prepareHash) {
       try { logDeviceAppVersion(root, device, id, caller, version); }
       catch { console.error('res: app claim saved, but version history could not be recorded'); }
     }
