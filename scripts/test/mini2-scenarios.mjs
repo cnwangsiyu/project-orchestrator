@@ -593,7 +593,7 @@ try {
   write(path.join(pending,'pending.json'),{lease});
   write(path.join(out,'intent.json'),{runId,lease});
   const calls=[];
-  let state='launched';
+  let state='missing';
   const runRemote=async (op,data)=>{
     calls.push(op);
     if (op==='inspect') return JSON.stringify([{runId,state,terminal:state==='terminal'?
@@ -605,10 +605,12 @@ try {
   const runControl=(exe,args)=>execute(exe,args,{env:{...process.env,RES_DIR:root}});
   await assert.rejects(reconcileRun(out,by,{candidate:{...candidate,generation:randomUUID()},runRemote,runControl}),/identity mismatch/);
   await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),{recoveryReason:'no-receipt'});
+  state='launched';
+  await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),{recoveryReason:'artifact-request-unknown'});
   state='terminal';
   await assert.rejects(reconcileRun(out,by,{candidate,runRemote,runControl}),{recoveryReason:'cleanup-not-ready'});
   assert.ok(fs.existsSync(hold));
-  assert.deepEqual(calls,['inspect','inspect']);
+  assert.deepEqual(calls,['inspect','inspect','inspect']);
   state='prepared';
   assert.equal(await reconcileRun(out,by,{candidate,runRemote,runControl}),0);
   assert.equal(fs.existsSync(pending),false);
@@ -616,7 +618,7 @@ try {
   assert.equal(summary.clean,true);
   assert.equal(summary.autoReconciled,true);
   assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
-  assert.deepEqual(calls,['inspect','inspect','inspect','clean']);
+  assert.deepEqual(calls,['inspect','inspect','inspect','inspect','clean']);
 
   // Dead-owner recovery must cancel this exact launched run before returning
   // its pending generation; ordinary reconciliation above never cancels it.
