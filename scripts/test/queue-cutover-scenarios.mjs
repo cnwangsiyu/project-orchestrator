@@ -169,7 +169,7 @@ try {
     writeQueueCutover(cutover);
     const decision=queueDecisionFile(source);fs.mkdirSync(path.dirname(decision),{recursive:true});
     fs.writeFileSync(decision,JSON.stringify({row:{...source,owner,name:'fixture-recovery'},noticeId,status:'choosing',choicePid:99999999,
-      choice:{id:randomUUID(),owner,decidedBy:'auto',option:{id:'replacement',type:'switch'}},since:Date.now()-900000}));
+      choice:{id:randomUUID(),owner,decidedBy:'auto',option:{id:'replacement',type:'switch'}},since:Date.now()-20*60000}));
     const result=spawnSync(process.execPath,['--import',new URL('./fixtures/reroute-transport.mjs',import.meta.url).pathname,
       new URL('../codex-worker.mjs',import.meta.url).pathname,'mine','--owner',owner],{env,encoding:'utf8',timeout:10000});
     assert.equal(result.status,0,result.stderr);

@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { rulesLog, rulesShared } from './global-rules.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { readLeases } from './resource-data.mjs';
-import { traeStrongDecision, TRAE_QUEUE_SKIP_MIN, strongQueueSource } from './pipeline/policy.mjs';
+import { traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, strongQueueSource } from './pipeline/policy.mjs';
 import { companyUnavailableQueueGrant } from './pipeline/personal-fallback.mjs';
 import { freshThreadRoute, infraRouteArgs } from './worker-thread-size.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
@@ -231,7 +231,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !policy && (selection && !selection.midTurn || !selection && alternative?.decision === traeStrongDecision
-    && from.waitedMin >= TRAE_QUEUE_SKIP_MIN)
+    && from.waitedMin >= QUEUE_NO_WORK_DEADLINE_MIN)
     && strongQueueSource(sourceKind, from.model, depth)
     && from.workStarted === false && !routeFlag(args, 'signing');
   const queueSourceFromReceipt = reason === 'queue-too-slow' && typeof from.workStarted === 'boolean';

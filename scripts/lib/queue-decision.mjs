@@ -18,7 +18,7 @@ import { makePlan } from './pipeline/plan.mjs';
 import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-fallback.mjs';
 import { candidateParts } from './pipeline/candidates.mjs';
 import { companyDowngrade, normalTierOverflow, traeStrongDecision, strongQueueSource,
-  TRAE_QUEUE_SKIP_MIN } from './pipeline/policy.mjs';
+  QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
@@ -51,11 +51,11 @@ function capacitySkipReason(estimate) {
   const admission=estimate?.balance?.admission;
   if (estimate?.capacityReset) return 'quota unavailable until reset';
   if (estimate?.stalled) return 'queue stalled with no observed progress';
-  if (estimate?.startDelayMin > TRAE_QUEUE_SKIP_MIN)
-    return `predicted start ${Math.round(estimate.startDelayMin * 10) / 10} min exceeds ${TRAE_QUEUE_SKIP_MIN} min`;
+  if (estimate?.startDelayMin > QUEUE_NO_WORK_DEADLINE_MIN)
+    return `predicted start ${Math.round(estimate.startDelayMin * 10) / 10} min exceeds ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
   if (admission?.loadExceeded)
     return `load ${admission.loadPercent}% exceeds ${admission.loadThresholdPercent}% without a fresh model probe on a low-priority lane`;
-  if (admission?.startUnconfirmed) return `start cannot be confirmed within ${TRAE_QUEUE_SKIP_MIN} min`;
+  if (admission?.startUnconfirmed) return `start cannot be confirmed within ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
   return null;
 }
 export function queueChoiceSafety(turn, queue, {runningTools = 0, reporting = false, workStarted = false} = {}) {
@@ -124,7 +124,7 @@ export function queueRouteContext(row, launch, now = Date.now()) {
 
 export { QUEUE_NO_MOVEMENT_MIN } from './queue-patience.mjs';
 
-const handoffDeadlineAt = queue => queue.since + TRAE_QUEUE_SKIP_MIN * 60000;
+const handoffDeadlineAt = queue => queue.since + QUEUE_NO_WORK_DEADLINE_MIN * 60000;
 // Apply the cap on read as well as write so existing wait receipts cannot hide a deadline.
 const waitUntil = (until, queue) => queue.workStarted ? until : Math.min(until, handoffDeadlineAt(queue));
 
@@ -369,8 +369,8 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
     if (switchDue) {
       const remaining=queueRemainingWait(queue,now);
       skippedLanes.set(`${row.account}:${row.model}`,now>=handoffDeadlineAt(queue)
-        ? `${TRAE_QUEUE_SKIP_MIN} min without work`
-        : remaining>TRAE_QUEUE_SKIP_MIN ? `measured remaining wait exceeds ${TRAE_QUEUE_SKIP_MIN} min`
+        ? `${QUEUE_NO_WORK_DEADLINE_MIN} min without work`
+        : remaining>QUEUE_NO_WORK_DEADLINE_MIN ? `measured remaining wait exceeds ${QUEUE_NO_WORK_DEADLINE_MIN} min`
         : stalled ? `no queue movement for ${QUEUE_NO_MOVEMENT_MIN} min` : 'priority quota exhausted with unconfirmed start');
     }
     const byLane=new Map();

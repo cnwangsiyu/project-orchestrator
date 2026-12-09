@@ -18,12 +18,12 @@ process.env.REROUTE_FIXTURE=JSON.stringify({source:'fixture-only',rpc:path.join(
 const {rerouteWorker}=await import('../lib/worker-reroute.mjs');
 try {
   for (const [label,change,waitedMin] of [
-    ['strong-match',r=>{r.plan.primary.candidate.accountId='different-account';},15],
+    ['strong-match',r=>{r.plan.primary.candidate.accountId='different-account';},20],
     ['personal-authorization',r=>{r.pick.account='main';r.pick.company=false;r.plan.primary.candidate.accountId='main';},5],
-    ['vendor',r=>{r.pick.vendor='unsupported';},15],
-    ['worker-arguments',r=>{delete r.pick.workerArgs;},15],
-    ['signing',r=>{r.signing=true;},15],
-    ['approval',r=>{r.needsUserOK=['fixture approval'];},15],
+    ['vendor',r=>{r.pick.vendor='unsupported';},20],
+    ['worker-arguments',r=>{delete r.pick.workerArgs;},20],
+    ['signing',r=>{r.signing=true;},20],
+    ['approval',r=>{r.needsUserOK=['fixture approval'];},20],
   ]) {
     const dir=path.join(tmp,label);fs.mkdirSync(dir);
     const option={id:'selected-option',candidateId:'fixture-candidate',model:'gpt-6.1-sol',account:'ttadk',effort:'high',

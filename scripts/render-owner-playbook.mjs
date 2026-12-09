@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from './lib/pipeline/policy.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 export function ownerPlaybook() {
@@ -17,7 +18,7 @@ export function ownerPlaybook() {
     'less ~/.claude/orchestrator/_shared/rules-owner-ledger.md',
     '```',
     '',
-    'In a confirmed no-work queue, `queue-choice --option wait` is capped at 15 minutes from queue entry. An eligible company handoff proceeds automatically when due, even after a prior wait.',
+    `In a confirmed no-work queue, \`queue-choice --option wait\` is capped at ${QUEUE_NO_WORK_DEADLINE_MIN} minutes from queue entry. An eligible company handoff proceeds automatically when due, even after a prior wait.`,
     '',
     'When briefing a reviewer:',
     `- ${WORKER_NOTES.kitSuites}`,

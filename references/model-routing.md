@@ -60,11 +60,11 @@ older release with its own daily bucket. On TRAE, `gpt-6.2-sol` precedes
 `gpt-6.1-sol` (user decision 2026-12-07), even when 6.1 would finish sooner or
 its daily bucket is about to expire. Use 6.1 when 6.2 cannot serve: for example,
 6.2 has lost priority capacity and 6.1 has it, the predicted 6.2 wait exceeds
-15 minutes, the queue has stalled, or 6.2 is restricted, excluded, or fails
-another existing eligibility check. A wait of exactly 15 minutes is admitted.
+20 minutes, the queue has stalled, or 6.2 is restricted, excluded, or fails
+another existing eligibility check. A wait of exactly 20 minutes is admitted.
 An already queued 6.2 turn does not automatically switch to TRAE 6.1 for ETA
 alone; unless a capacity exception occurs sooner, confirm no work at the
-15-minute deadline, exclude the 6.2 lane and rerun. Explicit owner choices
+20-minute deadline, exclude the 6.2 lane and rerun. Explicit owner choices
 still apply. Expiry is not a TRAE Sol ranking signal. Astra and the other rungs keep their
 existing order; light and background work keep their existing model lists and
 use this precedence only when both TRAE Sol releases qualify. TTADK offers
@@ -94,7 +94,7 @@ company cannot serve; it must pass the same launch gates as initial routing.
 The standing personal Codex policy defaults to `references/personal-fallback.json`;
 `_shared/personal-fallback.json` overrides it (`PERSONAL_FALLBACK_FILE` selects an
 alternate or fixture). `enabled: false` revokes the policy. The stored
-`queueWaitMinutes` normalizes to the fixed enabled queue handoff deadline of 15 minutes.
+`queueWaitMinutes` normalizes to the fixed enabled queue handoff deadline of 20 minutes.
 `personalQueueWaitMinutes` preserves the historical five-minute threshold for
 the older personal fallback grants and forecasts. Older overrides that only
 set `queueWaitMinutes` keep that number for the historical grants, not as a
@@ -194,11 +194,11 @@ For ordinary normal work, the company ladder above precedes personal Sol; person
 Use the tier preference table to resolve equivalent qualified lanes. An admitted
 same-tier TRAE lane precedes TTADK even with a slower finish estimate, including when TTADK quota is projected to expire unused on the normal tier. Actual retry
 floors still apply to the hard-tier order. Admission is per TRAE model. With high-priority quota, ignore
-load; only a measured/estimated queue strictly above 15 minutes or an observed
+load; only a measured/estimated queue strictly above 20 minutes or an observed
 stall excludes the lane. With depleted, absent or unknown priority, a start
-within 15 minutes must be confirmed. Load strictly above 100% excludes the lane
+within 20 minutes must be confirmed. Load strictly above 100% excludes the lane
 only without a fresh probe for that account and model. With a fresh probe, use
-its start or queue result instead of load. Exactly 15 minutes and 100% remain
+its start or queue result instead of load. Exactly 20 minutes and 100% remain
 eligible if the other admission checks pass. Queue evidence expires after 10
 minutes; family rollups do not establish admission, ETA, or stall.
 
@@ -219,9 +219,9 @@ User decisions, 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧�
 “算服务不了” (exhausted Sol with a long low-priority queue); and
 “优先额度用完的 sol 如果 15 分钟内能开始就与有限额度没用完的 sol 优先级一样，不要靠后”.
 A modern TRAE Sol lane with fresh priority units serves unless current queue
-evidence shows a stall or a wait above 15 minutes. Ignore load and forecast
+evidence shows a stall or a wait above 20 minutes. Ignore load and forecast
 headroom while priority units remain. With zero priority units, fresh
-exact-model evidence must confirm a start within 15 minutes.
+exact-model evidence must confirm a start within 20 minutes.
 The same threshold applies on each no-work hop; useful work still requires
 an explicit continuation decision.
 Serving Sol ranks 6.2 before 6.1 regardless of priority class; there is no
@@ -237,16 +237,16 @@ fresh high-priority units plus healthy, non-stalled queue evidence can qualify i
 without a load reading. Recent queue and worker-health records keep model
 attribution; Sol progress does not clear an Astra stall.
 
-User, 2026-12-04: “把十分钟的排队等待时间改成 15 分钟吧”. For TRAE Sol,
-“只有排队超过 15 分钟、额度用完才优先 6.1 sol”. The **15-minute** admission
+Earlier decision, 2026-12-04: “把十分钟的排队等待时间改成 15 分钟吧”. For TRAE Sol,
+“只有排队超过 15 分钟、额度用完才优先 6.1 sol”. The 2026-12-09 **20-minute** admission
 boundary applies to all company providers; a supported forecast strictly above
-15 minutes can disqualify a lane before launch. An unknown forecast does not.
-A live initial company turn moves only after **15 minutes without work** (also
-on the second hop), or earlier when remaining wait strictly exceeds 15 minutes from non-zero drain
+20 minutes can disqualify a lane before launch. An unknown forecast does not.
+A live initial company turn moves only after **20 minutes without work** (also
+on the second hop), or earlier when remaining wait strictly exceeds 20 minutes from non-zero drain
 measured over at least five minutes, or after five minutes without movement.
 Exhausted priority quota permits an earlier switch when that measured wait is
 too long, the queue is stalled, or remaining wait is unknown after five minutes.
-A depleted lane with a measured remaining wait within 15 minutes still serves. A five-minute notice
+A depleted lane with a measured remaining wait within 20 minutes still serves. A five-minute notice
 for a moving queue is advisory. Notice count and a faster-lane comparison do not themselves
 authorize interrupting a live source.
 
@@ -256,11 +256,11 @@ interrupting the source, rechecking live work and tools immediately before
 interruption. Once sent, read back through the settlement deadline; transient work does not roll back a replacement when the source ends interrupted or failed. If the source remains unconfirmed, the follower keeps observing and resolves overlap before settling. A rejected dispatch retains the source and re-arms the notice.
 Same-account switches need a fresh thread because the source is still in flight.
 Automatic selection may use personal only when it is genuinely next under the
-standing company-cannot-serve grant. Explicit waits, active/mid-turn work,
+standing company-cannot-serve grant. Explicit initial-queue waits are capped at that deadline. Active/mid-turn work,
 signing, review gates and the two-hop limit remain protected. For a paused mid-turn switch, validate
 the route and confirm the source interrupted with no tools running before
 starting a new thread in the same worktree with a handoff. Hard Astra with an
-unknown or longer-than-15-minute queue can continue on serving company Sol at
+unknown or longer-than-20-minute queue can continue on serving company Sol at
 the same or higher effort; prior genuine quality retries keep their floors.
 An explicit park may stop a safely paused turn and returns an exact relaunch command. Legacy fallback
 policy disabled or optimistic unknown-capacity routes use a bounded patience
@@ -387,19 +387,19 @@ Historical benchmarks, bucket facts, Kimi-K3 rationale and dated user decisions 
 Round-2 restoration, owner 2026-12-07: if no company lane meets the service
 threshold and no granted alternative can start, keep the best qualified company
 queue and explain why it is being launched. Every foreground NORMAL company
-launch retains automatic 15-minute no-work patience. Actual availability,
+launch retains automatic 20-minute no-work patience. Actual availability,
 capability and quality predicates still apply; this does not override a provider
 denial. HARD's company order is unchanged; its existing personal grant accepts
 known-negative company login evidence and names the unavailable/expired login.
 LIGHT retains its Terra/Flash preference and expiry policy; within Sol, it now
-uses the same fresh <=15-minute release order as NORMAL. Active overdue turns
+uses the same fresh <=20-minute release order as NORMAL. Active overdue turns
 reserve at least one remaining minute of burn, still capped and prorated to reset.
 
 Owner 2026-12-07, NORMAL dead-end clarification: when no lane serves and no
 granted alternative can start, a qualified TRAE row blocked only by an exhausted
 bucket remains a fallback queue. Exhausted buckets use the same ladder:
 Sol 6.2 then 6.1, 5.6-Sol, Astra 6.2 then 6.
-The request is queued with automatic 15-minute no-work patience instead of an
+The request is queued with automatic 20-minute no-work patience instead of an
 8-hour reset defer. Login, provider denial, restriction, capability, actual-floor,
 resource and observed-stall failures still forbid launch. Validation and queue
 options recompute the same qualification from the snapshot.

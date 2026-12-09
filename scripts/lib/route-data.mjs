@@ -30,7 +30,7 @@ import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude, traeBrowserReady }
 import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
-import { modelPreference, policyEffort, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongSource } from './pipeline/policy.mjs';
+import { modelPreference, policyEffort, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { readQueue } from './worker-queue.mjs';
 import { readLeases } from './resource-data.mjs';
 import { publishPersonalQuota, readRoutingObservations, saveRoutingObservations } from './routing-observations.mjs';
@@ -396,7 +396,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ...(terminalProviderDenial ? { terminalProviderDenial: true } : {}),
         ...(terminalHandoff ? { terminalHandoff: true } : {}),
         ...(r.decision === traeStrongDecision && r.reason === 'queue-too-slow' && r.from.workStarted === false
-          && r.from.waitedMin >= TRAE_QUEUE_SKIP_MIN && evidenceId.startsWith('cancelled-no-work:')
+          && r.from.waitedMin >= QUEUE_NO_WORK_DEADLINE_MIN && evidenceId.startsWith('cancelled-no-work:')
           && traeStrongSource(profiles[r.from.account]?.kind, r.from.model)
           ? { rerouteDecision: traeStrongDecision } : {}),
         rerouteReason:r.reason,queueWaitMinutes:r.reason==='queue-too-slow'?r.from.waitedMin:null,predictedStartMin:r.from.predictedStartMin??null,

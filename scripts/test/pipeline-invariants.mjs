@@ -16,7 +16,7 @@ import { resWorkerSandbox, resWorkerSandboxVerified } from '../lib/worker-launch
 import { orderCandidates } from '../lib/pipeline/choose.mjs';
 import { normalCompanyOrder } from '../lib/pipeline/company-service.mjs';
 import { VERSION, EFFORTS, stable } from '../lib/pipeline/common.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const NOW = 1800000000000, SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', FLASH = 'deepseek-v4.1-flash', KIMI = 'kimi-k3';
 const clone = (x) => structuredClone(x);
@@ -385,9 +385,9 @@ test('equal-quality company ETA and explicit personal bypass', () => {
   assert.equal(run(t, raw).primary.candidate.accountId, 'personal');
 });
 test('light zero-priority and background expiring TTADK policy', () => {
-  const raw = fixture(); raw.lanes[1].mode = 'bucket-free'; raw.lanes[1].readyAt = NOW + 900000;
-  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-b'); // Exactly fifteen minutes remains inside the low-priority admission boundary.
-  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b','fifteen-minute bucket-free lane stays eligible');
+  const raw = fixture(); raw.lanes[1].mode = 'bucket-free'; raw.lanes[1].readyAt = NOW + 20 * 60000;
+  assert.equal(run(task('lookup'), raw).primary.candidate.accountId, 'company-b'); // Exactly 20 minutes remains inside the low-priority admission boundary.
+  assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b','20-minute bucket-free lane stays eligible');
   raw.accounts[0].quota = [{ bucketId: 'daily', unit: 'tokens', usage: { used: 10, limit: 100, resetsAt: NOW + 3600000 }, priority: 'available' }];
   raw.accounts[0].burn = { projectedAtReset: 40, resetsAt: NOW + 3600000 };
   assert.equal(run(task('analysis', { background: true }), raw).primary.candidate.accountId, 'company-b');
@@ -443,9 +443,9 @@ test('company routing prefers admitted same-tier TRAE and admitted Playwright', 
     for (const [label, wait, work, expiring, choice] of [
       ['equal', 0, 5, false, 'trae'],
       ['similar', 0, 7, false, 'trae'],
-      ['slow finish', TRAE_QUEUE_SKIP_MIN - 1, 40, false, 'trae'],
-      ['queue boundary', TRAE_QUEUE_SKIP_MIN, 40, false, 'trae'],
-      ['past boundary', TRAE_QUEUE_SKIP_MIN + 1, 40, false, 'ttadk'],
+      ['slow finish', QUEUE_NO_WORK_DEADLINE_MIN - 1, 40, false, 'trae'],
+      ['queue boundary', QUEUE_NO_WORK_DEADLINE_MIN, 40, false, 'trae'],
+      ['past boundary', QUEUE_NO_WORK_DEADLINE_MIN + 1, 40, false, 'ttadk'],
       // User 2026-12-07: serving TRAE Sol is first, then TTADK; expiry cannot displace it. LIGHT retains its expiry policy.
       ...(!browser && !desktop ? [['expiry', 0, 40, true, category === 'lookup' ? 'ttadk' : 'trae']] : []),
     ]) {
@@ -491,12 +491,12 @@ test('TRAE high-priority, low-priority and unknown admission use the user thresh
     return {account:plan.primary.candidate.accountId,admission:row.estimate.balance.admission};
   };
   let result=route({priority:'yes',load:150,queueMin:2});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
-  result=route({priority:'yes',load:150,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+  result=route({priority:'yes',load:150,queueMin:21});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
   result=route({priority:'no',load:100});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
   result=route({priority:'no',load:101});assert.equal(result.account,'ttadk');assert.equal(result.admission.loadExceeded,true);
   for (const priority of ['no', 'unknown']) {
-    result=route({priority,load:100,queueMin:15});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
-    result=route({priority,load:100,queueMin:16});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
+    result=route({priority,load:100,queueMin:20});assert.equal(result.account,'trae');assert.equal(result.admission.allowed,true);
+    result=route({priority,load:100,queueMin:21});assert.equal(result.account,'ttadk');assert.equal(result.admission.queueExceeded,true);
   }
   result=route({priority:'unknown',load:101});assert.equal(result.account,'ttadk');assert.equal(result.admission.highPriority,false);assert.equal(result.admission.loadThresholdPercent,100);
 });
@@ -617,12 +617,12 @@ test('hard company ladder precedes ETA even when personal work would finish soon
   assert.equal(slower.estimate.confidence, 'measured');
   assert.deepEqual(slower.pick, ['trae', ASTRA], 'the company hard rung precedes an earlier personal finish');
   assert.doesNotMatch(slower.why, /work time not compared/);
-  assert.deepEqual(replay({ companyStart: 16 }).pick, ['main', main], 'an over-boundary company start does not displace personal');
+  assert.deepEqual(replay({ companyStart: 21 }).pick, ['main', main], 'an over-boundary company start does not displace personal');
   for (const [lowStart, basis] of [[false, 'queue'], [true, 'observed-start']]) {
     const delayed = replay({ companyStart: 4, lowStart, pooled: [1, 2, 3] });
     assert.equal(delayed.estimate.basis, basis);
     assert.equal(delayed.estimate.startDelayMin, 4);
-    assert.deepEqual(delayed.pick, ['trae', ASTRA], 'TRAE retains the hard rung within the shared 15-minute boundary');
+    assert.deepEqual(delayed.pick, ['trae', ASTRA], 'TRAE retains the hard rung within the shared 20-minute boundary');
   }
 });
 test('incomparable costs omit term for the entire cohort and sort transitively', () => {

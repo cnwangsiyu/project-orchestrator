@@ -82,8 +82,8 @@ try {
   const solCases = [
     ['both startable', () => {}, sol, /user decision 2026-12-07/],
     ['5-minute queue', raw => queueSol(raw, 5), sol],
-    ['15-minute queue', raw => queueSol(raw, 15), sol],
-    ['16-minute queue', raw => queueSol(raw, 16), oldSol, /16 min exceeds 15 min/],
+    ['20-minute queue', raw => queueSol(raw, 20), sol],
+    ['21-minute queue', raw => queueSol(raw, 21), oldSol, /21 min exceeds 20 min/],
     // Same user decision: a fresh short depleted queue keeps the 6.2-before-6.1 order.
     ['depleted with short queue', raw => exhaust(raw, sol), sol],
     ['6.1 bucket expiring', raw => { quota(raw, oldSol).usage.resetsAt = now + 60 * min; }, sol],
@@ -99,8 +99,8 @@ try {
     assert.deepEqual([plan.primary.candidate.accountId, plan.primary.candidate.modelId], ['trae', expected]);
     const result = renderPlan(plan, { snapshot, root });
     if (why) assert.match(result.why.find(line => line.includes('2026-12-07')) ?? '', why);
-    if (name === '15-minute queue') {
-      assert.equal(result.queuePatienceMin, 15);
+    if (name === '20-minute queue') {
+      assert.equal(result.queuePatienceMin, 20);
       assert.equal(result.queueAlternative.routeArgs.at(-1), `trae:${sol}`);
       const reroute = spec({ flags: { 'exclude-lane': `trae:${sol}` }, autoRerouteDepth: 1, previousAttempts: [{
         id: 'queued-sol', taskId: 'routing-fixes', role: 'primary', actualStatus: 'KNOWN',
@@ -109,7 +109,7 @@ try {
       }] });
       const next = run(raw, reroute).plan;
       assert.deepEqual([next.primary.candidate.accountId, next.primary.candidate.modelId], ['trae', oldSol]);
-      assert.match(renderPlan(next, { snapshot, root }).why.join('\n'), /6\.2 did not start within 15 min/);
+      assert.match(renderPlan(next, { snapshot, root }).why.join('\n'), /6\.2 did not start within 20 min/);
     }
   });
   check('automatic queue choice keeps 6.2 until a capacity exception, not merely a faster 6.1', () => {
@@ -124,13 +124,14 @@ try {
     const previous = list => list.find(o => o.account === 'trae' && o.model === oldSol && o.type === 'switch');
     assert.equal(previous(options()).bestEligible, true, 'the owner can still explicitly switch');
     assert.notEqual(previous(options()).automaticDefault, true, 'do not auto-switch for a faster finish');
-    assert.notEqual(previous(options({ position: 15 })).automaticDefault, true);
-    assert.equal(previous(options({ position:16 })).automaticDefault,true,'remaining wait above 15 measured over five minutes cannot serve');
+    assert.notEqual(previous(options({ position: 20 })).automaticDefault, true);
+    assert.equal(previous(options({ position:21 })).automaticDefault,true,'remaining wait above 20 measured over five minutes cannot serve');
     assert.notEqual(previous(options({ drainPerMin: 0, sinceProgress: 2 })).automaticDefault, true);
     assert.equal(previous(options({ drainPerMin: 0, sinceProgress: 5 })).automaticDefault, true);
-    assert.equal(previous(options({ waited: 15 })).automaticDefault, true);
+    assert.notEqual(previous(options({ waited: 16 })).automaticDefault, true);
+    assert.equal(previous(options({ waited: 20 })).automaticDefault, true);
     exhaust(raw, sol);
-    assert.notEqual(previous(options()).automaticDefault,true,'exhausted quota with a measured five-minute remaining wait can still serve');
+    assert.notEqual(previous(options({ position:20 })).automaticDefault,true,'exhausted quota with exactly 20 measured minutes remaining can still serve');
     assert.equal(previous(options({drainPerMin:null})).automaticDefault,true,'unknown remaining wait after five minutes with exhausted quota may switch');
   });
   check('hard, light fallback and background use the Sol order only within that rung', () => {
@@ -153,8 +154,8 @@ try {
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
     assert.equal(pick(raw).modelId,sol);
   });
-  for (const wait of [null,14,15]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:16});
+  for (const wait of [null,14,20]) check(`admitted high-priority Sol ${wait ?? 'unknown'} start retains tier before Flash`,()=>{
+    const raw=fixture();exhaust(raw,sol,{wait:21});
     Object.assign(lane(raw,oldSol),{readyAt:null,position:wait,drainPerMin:wait===null?null:1,queueState:wait===null?null:'queued'});
     raw.etaHistory=[oldSol,flash].flatMap(modelId=>[1,2,3].map(i=>({attemptId:`${modelId}-${i}`,accountId:'trae',modelId,
       category:'implement',effort:'high',attributed:true,minutes:modelId===oldSol?100:1})));
@@ -171,7 +172,7 @@ try {
   check('hard release picks company Sol over a faster personal Astra, then falls back when company is out',()=>{
     const raw=fixture(),t=spec({category:'implement-hard',impact:'release'});
     raw.accounts.find(a=>a.id==='ttadk').providerDenied=false;
-    for (const model of [sol,oldSol,astra,oldAstra]) exhaust(raw,model,{wait:16});
+    for (const model of [sol,oldSol,astra,oldAstra]) exhaust(raw,model,{wait:21});
     raw.etaHistory=[['ttadk',oldSol,75],['main',astra,5]].flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({
       attemptId:`${accountId}-${i}`,accountId,modelId,category:'implement-hard',effort:'xhigh',attributed:true,minutes
     })));
@@ -183,13 +184,13 @@ try {
     assert.deepEqual([plan.primary.candidate.accountId,plan.primary.candidate.modelId],['main',astra]);
     assert.equal(plan.primary.personalFallback.astraApprovalRef,policy.hardAstraDecisionRef);
   });
-  for (const [account, model] of [['ttadk', oldSol], ['cursor', sol]]) for (const wait of [15,16,800])
+  for (const [account, model] of [['ttadk', oldSol], ['cursor', sol]]) for (const wait of [20,21,800])
   check(`${account} ${wait}-minute start observes the company service boundary`,()=>{
     const raw=fixture();denyCompany(raw);raw.accounts.find(a=>a.id===account).providerDenied=false;
     Object.assign(lane(raw,model,account),{readyAt:null,position:wait,queueState:'queued'});
     const {plan}=run(raw,spec({category:account==='cursor'?'review':'implement'}));
-    assert.equal(plan.primary.candidate.accountId,wait<=15?account:'main');
-    if(wait>15)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
+    assert.equal(plan.primary.candidate.accountId,wait<=20?account:'main');
+    if(wait>20)assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
   });
   for(const fallback of [flash,old,terra]) check(`ready Cursor Sol precedes company downgrade ${fallback} and personal`,()=>{
     const raw=fixture();denyCompany(raw);
@@ -203,7 +204,7 @@ try {
     const {plan}=run(raw,t);assert.equal(plan.kind,'launch');assert.equal(plan.primary.candidate.accountId,'main');assert.equal(plan.primary.candidate.modelId,sol);
     assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
     raw.accounts.find(a=>a.id==='trae').providerDenied=false;
-    exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
+    exhaust(raw,sol,{wait:21});exhaust(raw,oldSol,{wait:21});
     assert.equal(pick(raw,t).modelId,sol,'environment failure does not escalate to company Astra');
   });
   for (const [account, model] of [['trae', sol], ['ttadk', oldSol], ['cursor', sol], ['trae', astra]]) {
@@ -211,13 +212,13 @@ try {
       const raw=fixture();
       raw.accounts.filter(a=>['ttadk','cursor'].includes(a.kind)).forEach(a=>{a.providerDenied=false;});
       if (model!==sol || account!=='trae') {
-        exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
+        exhaust(raw,sol,{wait:21});exhaust(raw,oldSol,{wait:21});
       }
       if (account==='cursor' || model===astra) {
-        Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:16,queueState:'queued'});
+        Object.assign(lane(raw,oldSol,'ttadk'),{readyAt:null,position:21,queueState:'queued'});
       }
       // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; this fixture targets the later Astra rung.
-      if (model===astra) exhaust(raw,old,{wait:16});
+      if (model===astra) exhaust(raw,old,{wait:21});
       if (model===astra && category==='review') raw.accounts.find(a=>a.id==='cursor').providerDenied=true;
       raw.etaHistory=[['trae',sol,60],['ttadk',oldSol,40],['cursor',sol,5],['trae',astra,1]]
         .flatMap(([accountId,modelId,minutes])=>[1,2,3].map(i=>({attemptId:`${accountId}-${modelId}-${i}`,accountId,modelId,
@@ -259,23 +260,23 @@ try {
       }
       const view=renderPlan(plan,{snapshot,root});
       assert.doesNotMatch(view.why.join('\n'),/TRAE lane demoted by normal route order/);
-      assert.match(view.why.join('\n'),/gpt-6\.1-sol admission: .*queue estimate unknown; .*start cannot be confirmed within 15 min/);
+      assert.match(view.why.join('\n'),/gpt-6\.1-sol admission: .*queue estimate unknown; .*start cannot be confirmed within 20 min/);
     };
     route('trae',measured);
     current.lowQueue={position:1,drainPerMin:null};
     route('ttadk',null);
   });
   check('normal unavailable Sol pools choose high-priority 6.2-Astra before downgrades and personal',()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});
+    const raw=fixture();exhaust(raw,sol,{wait:21});exhaust(raw,oldSol,{wait:21});
     // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; make 5.6 unavailable to test Astra.
-    exhaust(raw,old,{wait:16});
+    exhaust(raw,old,{wait:21});
     Object.assign(quota(raw,astra).usage,{used:0,limit:58,remaining:58});
     assert.equal(pick(raw).modelId,astra);
   });
   check('normal Astra needs priority quota and light excludes Astra',()=>{
-    const raw=fixture();exhaust(raw,sol,{wait:16});exhaust(raw,oldSol,{wait:16});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
+    const raw=fixture();exhaust(raw,sol,{wait:21});exhaust(raw,oldSol,{wait:21});exhaust(raw,astra,{wait:0});exhaust(raw,oldAstra,{wait:0});
     // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”; personal follows unavailable 5.6 too.
-    exhaust(raw,old,{wait:16});
+    exhaust(raw,old,{wait:21});
     assert.equal(pick(raw).accountId,'main');
     const light=pick(fixture(),spec({category:'lookup'}));assert.ok(![astra,oldAstra].includes(light.modelId));
   });
@@ -286,10 +287,10 @@ try {
   });
   check('standing personal approval does not make a queue choice automatic',()=>{
     const approved={approvalRef:companyCannotServeApprovalRef,personalFallback:{approvalRef:companyCannotServeApprovalRef,quotaApproved:true}};
-    assert.equal(companyUnavailableQueueGrant(approved,policy,14),false);
-    assert.equal(companyUnavailableQueueGrant(approved,policy,15),true);
-    assert.equal(companyUnavailableQueueGrant(approved,{...policy,enabled:false},16),false);
-    assert.equal(companyUnavailableQueueGrant({...approved,approvalRef:'unscoped'},policy,16),false);
+    assert.equal(companyUnavailableQueueGrant(approved,policy,16),false);
+    assert.equal(companyUnavailableQueueGrant(approved,policy,20),true);
+    assert.equal(companyUnavailableQueueGrant(approved,{...policy,enabled:false},21),false);
+    assert.equal(companyUnavailableQueueGrant({...approved,approvalRef:'unscoped'},policy,21),false);
     const raw=fixture();denyCompany(raw);
     const profiles=Object.fromEntries(raw.accounts.map(a=>[a.id,{kind:a.kind,home:tmp,hub:'ws://127.0.0.1:1'}]));
     const row={owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',account:'trae',model:sol,effort:'high',thread:'fixture',turn:'turn',name:'routing-fixes',project:'fixture'};
@@ -297,20 +298,20 @@ try {
     const context={task:spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name}}),snapshot:createSnapshot(raw),profiles,root,now,args};
     const launch={defaults:{'route-args':JSON.stringify(args)}};
     const options=(age,extra={})=>queueOptions(row,{state:'queued',since:now-age*min,position:100,drainPerMin:0,...extra},launch,now,context);
-    assert.ok(!options(14).some(o=>o.automaticDefault));
-    const deadline=options(15);
+    assert.ok(!options(16).some(o=>o.automaticDefault));
+    const deadline=options(20);
     const personal=deadline.find(o=>o.account==='main'&&o.approvalRef===companyCannotServeApprovalRef);
     assert.ok(personal,'the standing grant still allows an explicit choice');
     assert.ok(!deadline.some(o=>o.automaticDefault));
-    assert.ok(!options(16,{workStarted:true}).some(o=>o.automaticDefault));
+    assert.ok(!options(21,{workStarted:true}).some(o=>o.automaticDefault));
     context.task=spec({flags:{cwd:tmp,'task-dir':tmp,name:row.name,signing:true}});
-    assert.ok(!options(16).some(o=>o.automaticDefault));
+    assert.ok(!options(21).some(o=>o.automaticDefault));
   });
   check('queue-choice does not offer Cursor for Git writes or revalidate a stale Cursor option',()=>{
     const raw=fixture();denyCompany(raw);
     raw.accounts.find(a=>a.id==='cursor').providerDenied=false;
     const row={owner:'c2987dae-1fac-5a84-a312-a29117f1b8c7',account:'trae',model:sol,effort:'high',thread:'fixture',turn:'turn',name:'routing-fixes',project:'fixture'};
-    const queue={state:'queued',since:now-15*min,position:100,drainPerMin:0};
+    const queue={state:'queued',since:now-20*min,position:100,drainPerMin:0};
     const profiles=Object.fromEntries(raw.accounts.map(a=>[a.id,{kind:a.kind,home:tmp,hub:'ws://127.0.0.1:1'}]));
     const context={task:spec({category:'review',flags:{cwd:tmp,'task-dir':tmp}}),snapshot:createSnapshot(raw),profiles,root,now};
     const options=()=>queueOptions(row,queue,null,now,context);

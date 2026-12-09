@@ -154,6 +154,7 @@ try {
     .flags['exclude-lane'], `trae:gpt-6.2-astra,trae:${row.model}`);
   const freshQuota = {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[row.model]:{depleted:true,resetsAt:now+min}}}}]};
   assert.match(depletedLaunchWarning('trae',row.model,freshQuota,now),/next eligible company lane.*--exclude-lane trae:/);
+  assert.match(depletedLaunchWarning('trae',row.model,freshQuota,now),/20 minutes without work, a remaining wait above 20 minutes measured over five minutes/);
   assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now+2*min),null,'expired bucket does not warn');
   freshQuota.codexAccounts[0].quota.sampledAt=now-31*min;
   assert.equal(depletedLaunchWarning('trae',row.model,freshQuota,now),null,'stale quota does not warn');

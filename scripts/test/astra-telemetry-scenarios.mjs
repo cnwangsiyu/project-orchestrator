@@ -62,7 +62,7 @@ try {
   assert.equal(shortQuota.plan.primary.estimate.headroom.allowed, false);
   assert.equal(shortQuota.plan.primary.estimate.balance.admission.highPriority, true);
   check('Sol retry uses free Astra when no Sol company lane is free', (tr, raw) => {
-    write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 16, drainPerMin: 1 } });
+    write('lane-state.json', { [SOL]: { t: now, state: 'queued', position: 21, drainPerMin: 1 } });
     raw.codexAccounts.find(a=>a.kind==='ttadk').healthy=false;
   }, ASTRA, 'trae',
     ['--failures', '1', '--actual', `codex:${SOL}:xhigh@trae`]);

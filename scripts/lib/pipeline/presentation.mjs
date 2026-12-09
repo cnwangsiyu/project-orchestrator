@@ -14,7 +14,7 @@ import { taskEstimateText, laneStartText } from '../eta.mjs';
 import { quotaHeadroomText } from './quota-headroom.mjs';
 import { normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './company-service.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
-  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, traeStrongRetry,
+  mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongRetry,
   traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision } from './policy.mjs';
 import { flagArgs } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
@@ -71,14 +71,14 @@ export function presentRoute(plan, view, context) {
     const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol'].includes(c.modelId)
       ? `NORMAL company ${c.accountId}/${c.modelId} under the routing decision 2026-12-07`
       : `${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision})`;
-    why.push(`${subject}; if it has not started in ${TRAE_QUEUE_SKIP_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
+    why.push(`${subject}; if it has not started in ${QUEUE_NO_WORK_DEADLINE_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
   }
   const strongRetry = plan.kind === 'launch' && traeStrongRetry(t);
   const earlySolSwitch = strongRetry?.actual?.modelId === traeSolPreferredModel && c.modelId === traeStrongFallbackModel
-    && Number.isFinite(strongRetry.queueWaitMinutes) && strongRetry.queueWaitMinutes < TRAE_QUEUE_SKIP_MIN;
+    && Number.isFinite(strongRetry.queueWaitMinutes) && strongRetry.queueWaitMinutes < QUEUE_NO_WORK_DEADLINE_MIN;
   if (strongRetry) {
     const source = snapshot.accounts.find(a => a.id === strongRetry.actual?.accountId)?.kind.toUpperCase() ?? strongRetry.actual?.accountId;
-    const wait = earlySolSwitch ? 'was switched before starting' : `did not start within ${TRAE_QUEUE_SKIP_MIN} min`;
+    const wait = earlySolSwitch ? 'was switched before starting' : `did not start within ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
     why.push(`${source} ${wait}; next lane ${c.accountId}/${c.modelId} selected by the normal route order under user decision ${traeStrongDecision}.`);
   }
   if(ownerQueue) {
@@ -120,8 +120,8 @@ export function presentRoute(plan, view, context) {
         : known(account.transport) === false ? 'transport unavailable'
         : row.predicates.find(p => !p.ok)?.reason.text;
       const short = e.quotaMode === 'low-priority' ? 'priority depleted/unknown' : null;
-      const wait = e.stalled ? 'queue stalled' : e.startDelayMin == null ? 'start unconfirmed within 15 min'
-        : e.startDelayMin > TRAE_QUEUE_SKIP_MIN ? `start ${Math.round(e.startDelayMin)} min > 15 min` : null;
+      const wait = e.stalled ? 'queue stalled' : e.startDelayMin == null ? `start unconfirmed within ${QUEUE_NO_WORK_DEADLINE_MIN} min`
+        : e.startDelayMin > QUEUE_NO_WORK_DEADLINE_MIN ? `start ${Math.round(e.startDelayMin)} min > ${QUEUE_NO_WORK_DEADLINE_MIN} min` : null;
       skipped.set(row.candidate.laneId, `${account.id}/${row.candidate.modelId}: ${short ? [short, wait].filter(Boolean).join(', ') : unavailable ?? wait ?? 'cannot serve'}`);
     }
     if (skipped.size) why.push(`${[...skipped.values()].join('; ')}; ${c.accountId}/${c.modelId} is the next company rung.`);
@@ -243,7 +243,7 @@ export function presentRoute(plan, view, context) {
     });
   const chosenEstimate = seat?.estimate;
   const low = !!strongDeadline || c && company(candidateParts(snapshot,c).account) && seat.estimate.patienceMin!==null;
-  let patience = strongDeadline ? TRAE_QUEUE_SKIP_MIN : low ? seat.estimate.patienceMin ?? 30 : null;
+  let patience = strongDeadline ? QUEUE_NO_WORK_DEADLINE_MIN : low ? seat.estimate.patienceMin ?? 30 : null;
   const altRows = estimatedRows.filter((r)=>r.candidate.accountId!==c?.accountId || r.candidate.modelId!==c?.modelId)
     .filter((r)=>company(candidateParts(snapshot,r.candidate).account) && r.predicates.every((p)=>p.ok || p.reason?.code==='PROVIDER_QUOTA_DENIED'));
   const alternative = altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
@@ -365,7 +365,7 @@ export function presentRoute(plan, view, context) {
         const cause = strongRetry?.actual?.modelId === traeSolPreferredModel
           && snapshot.accounts.some(a => a.id === strongRetry.actual.accountId && a.kind === 'trae')
           ? earlySolSwitch ? 'the queued 6.2 attempt was switched before starting and its lane was excluded'
-            : `6.2 did not start within ${TRAE_QUEUE_SKIP_MIN} min and its lane was excluded`
+            : `6.2 did not start within ${QUEUE_NO_WORK_DEADLINE_MIN} min and its lane was excluded`
           : rejection?.code === 'EXCLUDED' ? '6.2 was excluded by flag'
           : rejection?.code === 'ACTIVE_RESTRICTION' ? '6.2 is in a supplier cooldown or restriction'
           : rejection?.text

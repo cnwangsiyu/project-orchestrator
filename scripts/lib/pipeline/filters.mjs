@@ -5,7 +5,8 @@ import { cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAI
 import { policyModel, matchesModel, isAstra, newestRelease, VERSION, EFFORTS, array, company, companyDevice, known, modelId, familyOf, isReview, adversarial, result, reason, fingerprint, stable } from './common.mjs';
 import { candidateParts, enumerateCandidates } from './candidates.mjs';
 import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, tierDecision,
-  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, noWorkQueueHandoff, hardAstraQueueSource, hardAstraQueueSol } from './policy.mjs';
+  mandatoryClaudeSeat, mandatoryClaudeApprovalRef, mandatoryClaudeDecision, noWorkQueueHandoff, hardAstraQueueSource, hardAstraQueueSol,
+  QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
 import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
@@ -118,7 +119,8 @@ export function pAvailable(t, s, c, context = {}) {
     const estimate = estimateCandidate(t, s, c);
     if (!Number.isFinite(estimate.startDelayMin)
       || !companyRowCanServe(s, { candidate:c, estimate, predicates:[] }))
-      return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE', 'A HARD Astra queue can switch to company Sol only with a confirmed start within 15 minutes.', c);
+      return deny('pAvailable', 'QUEUE_SUCCESSOR_NOT_STARTABLE',
+        `A HARD Astra queue can switch to company Sol only with a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} minutes.`, c);
   }
   const exhausted = unavailableDayQuota(a, l, s);
   if (exhausted && a.kind === 'trae' && context.normalQueueFallbackIds?.includes(c.id))

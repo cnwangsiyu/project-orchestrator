@@ -3,7 +3,7 @@ import { traeQueueValue } from '../trae-queue-evidence.mjs';
 import { workMinutes, requestsFor, laneEta, ttadkEta, patienceMinutes, ETA } from '../eta.mjs';
 import { known, freeze, reason } from './common.mjs';
 import { company, policyModel, isAstra } from './common.mjs';
-import { modelPreference, TRAE_QUEUE_SKIP_MIN } from './policy.mjs';
+import { modelPreference, QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { candidateParts } from './candidates.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
 import { quotaHeadroom } from './quota-headroom.mjs';
@@ -21,18 +21,18 @@ export function traeLaneAdmission({ mode, usage, now, loadPercent, queueEstimate
   capacityReset = false, probe = null }) {
   const highPriority = availablePriorityQuota(mode, usage, now);
   const loadExceeded = !highPriority && !probe && finite(loadPercent) && loadPercent > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
-  const queueExceeded = finite(queueEstimateMin) && queueEstimateMin > TRAE_QUEUE_SKIP_MIN;
+  const queueExceeded = finite(queueEstimateMin) && queueEstimateMin > QUEUE_NO_WORK_DEADLINE_MIN;
   const startUnconfirmed = (!highPriority || unverifiedQueue) && !observedStall && !finite(queueEstimateMin);
   return {
     allowed: !capacityReset && !observedStall && !loadExceeded && !queueExceeded && !startUnconfirmed,
     highPriority, loadExceeded, queueExceeded, observedStall, startUnconfirmed, probe,
     loadPercent: finite(loadPercent) ? loadPercent : null,
     queueEstimateMin: finite(queueEstimateMin) ? queueEstimateMin : null,
-    queueThresholdMin: TRAE_QUEUE_SKIP_MIN,
+    queueThresholdMin: QUEUE_NO_WORK_DEADLINE_MIN,
     loadThresholdPercent: highPriority ? null : TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT,
     threshold: highPriority
-      ? `high-priority: ignore load; skip above ${TRAE_QUEUE_SKIP_MIN} min queue or on observed stall`
-      : `low-priority/unknown: require a confirmed start within ${TRAE_QUEUE_SKIP_MIN} min; skip on observed stall or above ${TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT}% load without a fresh model probe`,
+      ? `high-priority: ignore load; skip above ${QUEUE_NO_WORK_DEADLINE_MIN} min queue or on observed stall`
+      : `low-priority/unknown: require a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} min; skip on observed stall or above ${TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT}% load without a fresh model probe`,
   };
 }
 
@@ -180,8 +180,8 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     projectedOut,expiresSoon,triggers,eligible:reserveOK&&congestionOK&&triggers.length>0,reasons:[!reserveOK&&(l.mode==='low-priority'?'daily bucket depleted':'daily quota unknown (missing, stale or expired) or below 15% reserve'),
       !admission.highPriority&&'high-priority quota unavailable or unknown; low-priority thresholds apply',
       stalled&&'lane stalled in fresh telemetry',queued&&'queue observed',recentAstraQueue&&'recent Astra queue or stall observed',
-      admission.startUnconfirmed&&`start cannot be confirmed within ${TRAE_QUEUE_SKIP_MIN} min`,
-      admission?.queueExceeded&&`queue estimate ${Math.round(queueEstimateMin * 10) / 10} min exceeds ${TRAE_QUEUE_SKIP_MIN} min`,
+      admission.startUnconfirmed&&`start cannot be confirmed within ${QUEUE_NO_WORK_DEADLINE_MIN} min`,
+      admission?.queueExceeded&&`queue estimate ${Math.round(queueEstimateMin * 10) / 10} min exceeds ${QUEUE_NO_WORK_DEADLINE_MIN} min`,
       admission?.loadExceeded&&`${candidate.modelId} load ${load}% exceeds low-priority threshold ${TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT}% without a fresh model probe`,
       !triggers.length&&'no balancing trigger'].filter(Boolean)}:null;
   return freeze({ candidateId: candidate.id, startDelayMin, completionMin, stalled, basis, confidence: stalled ? 'STALLED' : unknown ? 'UNKNOWN'

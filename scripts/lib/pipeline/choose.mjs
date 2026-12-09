@@ -155,7 +155,7 @@ export function orderCandidates(task, snapshot, rows) {
   const tierOverflow = normalTierOverflow(task) && cohort.some(readyPersonal) && cohort.some(r => r.ok && belowTier(r));
   if (tierOverflow) cohort = cohort.filter(r => readyPersonal(r) || (company(parts(r).account) && !belowTier(r)));
   // Apply the confirmed NORMAL company ladder before ETA and personal spend.
-  // Admission already includes headroom or a fresh <=15-minute low-priority start.
+  // Admission already checks priority quota or a confirmed low-priority start.
   if (normalOrder && !mandatoryClaude.length) {
     const serving = cohort.filter(r => r.ok && !stalled(r) && normalCompanyCanServe(task, snapshot, r)
       && Number.isFinite(normalCompanyRank(snapshot, r)));
@@ -393,7 +393,7 @@ export function orderDispatch(task, snapshot, rows) {
       p.personalFallback?.approvalRef === snapshot.personalPriority.userDecisionRef)) return baseline;
 
   // NORMAL has already selected the company ladder. Retain its existing
-  // 15-minute no-work handoff annotation without running the older substitution.
+  // no-work handoff annotation without running the older substitution.
   if (normalCompanyOrder(task)) {
     const row = baseline.winner;
     const strong = row && company(candidateParts(snapshot, row.candidate).account);

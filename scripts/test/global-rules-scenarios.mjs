@@ -29,11 +29,11 @@ try {
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-08.4');
+  assert.equal(digest.version, '2026-12-09.1');
   assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
   // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
   assert.match(digest.text, /serving TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*priority TRAE 5\.6-Sol.*priority TRAE Astra/);
-  assert.match(digest.worker, /15-minute confirmed no-work deadline.*second hop.*5-minute notice.*30-minute maximum/);
+  assert.match(digest.worker, /20-minute confirmed no-work deadline.*second hop.*5-minute notice.*30-minute maximum/);
   assert.match(digest.worker, /dismiss-debug-dialog, and if that tap immediately raises the app's own .* confirmation, tap its Confirm once; log both\. Never tap CREATE A GROUP/);
   assert.match(digestText, /^- 2026-11-24\.\d+: /m);
   assert.match(digestText, /2026-11-24\.7: fail-closed masking scope/);
@@ -61,7 +61,7 @@ try {
   assert.match(digestText,/quality first across company accounts/);
   assert.match(digestText,/without a fixed working-worker wall timeout/);
   assert.match(digest.worker, /take-build\/wait-build inside ONE long-lived wrapper.*local heavy compute/);
-  assert.match(digest.worker, /one shared predicate: fifteen minutes elapsed, remaining wait strictly above fifteen minutes from non-zero drain measured over at least five minutes/);
+  assert.match(digest.worker, /one shared predicate: 20 minutes elapsed, remaining wait strictly above 20 minutes from non-zero drain measured over at least five minutes/);
   assert.match(digest.worker, /acknowledge successor dispatch, then recheck source work and route eligibility immediately before interruption/);
   const loginAt = digest.worker.indexOf('Forbidden for every worker: never read, copy, load or inject LOGIN material');
   const signingAt = digest.worker.indexOf("Allowed with the user's 2026-11-13 authorization: sign OUR OWN TEST packages");

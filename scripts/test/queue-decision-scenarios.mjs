@@ -172,10 +172,10 @@ try {
     fs.rmSync(queueDecisionFile(f.row));
   }
   f=fixture(true);
-  f.queue={...f.queue,since:now-15*min,position:null,drainPerMin:null};
+  f.queue={...f.queue,since:now-20*min,position:null,drainPerMin:null};
   Object.assign(f.raw.lanes.find(l=>l.accountId==='ttadk'),{readyAt:null,position:null,drainPerMin:null,queueState:null});
   f.context.snapshot=createSnapshot(f.raw);
-  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,since:now-14.9*min},f.context),false);
+  assert.equal(initialQueueSwitchDue(f.row,{...f.queue,since:now-19.9*min},f.context),false);
   assert.equal(initialQueueSwitchDue(f.row,f.queue,f.context),true);
   assert.equal(initialQueueSwitchDue(f.row,{...f.queue,workStarted:true},f.context),false);
   assert.equal(initialQueueSwitchDue(f.row,{...f.queue,workedMinutesBefore:1},f.context),false);
@@ -190,7 +190,7 @@ try {
   assert.equal(claimQueueChoice(f.row,{policy:deadlinePolicy,since:f.queue.since,now})?.choice.option.account,'ttadk');
   fs.rmSync(queueDecisionFile(f.row));
   for (const legacyWait of [false,true]) {
-    const atFive=now-10*min, atFourteen=now-min;
+    const atFive=now-15*min, atSixteen=now-4*min;
     const queue={...f.queue,position:20,lastAdvanceAt:atFive};
     saveQueue(f.profiles.trae.home,f.row.thread,queue);
     const advisory=notifyQueueOwner(f.row,queue,f.launch,{now:atFive,policy,context:f.context,emit});
@@ -200,12 +200,12 @@ try {
     assert.equal(waiting.explicitWait.until,now);
     if(legacyWait) fs.writeFileSync(file,JSON.stringify({...waiting,ownerAnswered:true,
       explicitWait:{...waiting.explicitWait,until:atFive+60*min}}));
-    const moving={...queue,position:11,lastAdvanceAt:atFourteen};
-    assert.equal(notifyQueueOwner(f.row,moving,f.launch,{now:atFourteen,policy,context:f.context,emit}),null);
-    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now:atFourteen}),null);
+    const moving={...queue,position:9,lastAdvanceAt:atSixteen};
+    assert.equal(notifyQueueOwner(f.row,moving,f.launch,{now:atSixteen,policy,context:f.context,emit}),null);
+    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now:atSixteen}),null,'16 minutes without work does not switch a moving queue');
     const deadline=notifyQueueOwner(f.row,moving,f.launch,{now,policy,context:f.context,emit});
     assert.equal(deadline.noticeId,advisory.noticeId);
-    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now})?.choice.option.account,'ttadk');
+    assert.equal(claimQueueChoice(f.row,{policy,since:queue.since,now})?.choice.option.account,'ttadk','20 minutes without work switches even after an explicit wait');
     fs.rmSync(file);
   }
   console.log('PASS current and persisted legacy waits cannot hide an initial queue deadline');
@@ -291,7 +291,7 @@ try {
   assert.equal(hardSolBest.option.model,SOL);
   fs.rmSync(queueDecisionFile(f.row));
   console.log('PASS hard --best chooses startable company Sol before personal Astra');
-  for (const capacity of ['priority', 'priority-short', 'priority-16-minute', '15-minute', '16-minute']) {
+  for (const capacity of ['priority', 'priority-short', 'priority-21-minute', '20-minute', '21-minute']) {
     f=fixture(true);
     const latest='gpt-6.2-sol';
     addLane(f,'trae',latest,{mode:'low-priority',readyAt:null,queueState:'queued',position:71,drainPerMin:0});
@@ -305,23 +305,23 @@ try {
     if(capacity==='priority')Object.assign(older,{mode:'priority',readyAt:now,position:0,queueState:'ready'});
     else if(priority) {
       Object.assign(older,{mode:'priority',readyAt:null,position:null,drainPerMin:null,queueState:null,loadPercent:108});
-      if(capacity==='priority-16-minute')older.lowQueue={position:16,drainPerMin:1};
+      if(capacity==='priority-21-minute')older.lowQueue={position:21,drainPerMin:1};
       f.raw.etaHistory=Array.from({length:3},(_,i)=>({attemptId:`short-${i}`,category:'implement',
         effort:'high',minutes:50,accountId:'trae',modelId:SOL,attributed:true}));
     }
-    else Object.assign(older,{lowQueue:{position:capacity==='15-minute'?15:16,drainPerMin:1}});
+    else Object.assign(older,{lowQueue:{position:capacity==='20-minute'?20:21,drainPerMin:1}});
     Object.assign(f.row,{model:latest});
     Object.assign(f.queue,{position:71,workStarted:false});
     const args=JSON.parse(f.launch.defaults['route-args']);
     args[0]='implement';
     f.launch.defaults['route-args']=JSON.stringify(args);
     fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
-    const context=queueRouteContext(f.row,f.launch,now), expected=capacity.endsWith('16-minute')?['ttadk',latest]:['trae',SOL];
+    const context=queueRouteContext(f.row,f.launch,now), expected=capacity.endsWith('21-minute')?['ttadk',latest]:['trae',SOL];
     const options=queueOptions(f.row,f.queue,f.launch,now,context);
     assert.deepEqual([options[0].account,options[0].model],expected);
     assert.equal(options[0].bestEligible,true);
     assert.equal(options[0].automaticDefault,true);
-    if (capacity==='priority-short' || capacity==='priority-16-minute') {
+    if (capacity==='priority-short' || capacity==='priority-21-minute') {
       const notice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context,emit});
       assert.equal(notice.skippedLanes[`trae:${latest}`],'no queue movement for 5 min');
       assert.equal(claimQueueChoice(f.row,{policy,since:f.queue.since,now}).choice.option.model,expected[1]);
@@ -334,16 +334,16 @@ try {
         assert.equal(estimate.balance.admission.loadExceeded,false);
         assert.equal(notice.skippedLanes[`trae:${SOL}`],undefined);
       } else {
-        assert.match(notice.text,/Skipped trae:gpt-6\.1-sol: predicted start 16 min exceeds 15 min/);
+        assert.match(notice.text,/Skipped trae:gpt-6\.1-sol: predicted start 21 min exceeds 20 min/);
         const second={...f.row,model:SOL};
         const secondArgs=[...args,'--exclude-lane',`trae:${latest}`,'--auto-reroute-depth','1'];
         const launch={defaults:{...f.launch.defaults,'route-args':JSON.stringify(secondArgs),'auto-reroute-depth':1}};
         const secondContext=queueRouteContext(second,launch,now);
-        const held={...f.queue,since:now-14*min,lastAdvanceAt:now,position:10};
+        const held={...f.queue,since:now-16*min,lastAdvanceAt:now,position:10};
         assert.equal(automaticQueueOption(second,held,launch,secondContext,'second-advisory'),null);
-        const deadline=notifyQueueOwner(second,{...held,since:now-15*min},launch,{now,policy,context:secondContext,emit});
-        assert.equal(deadline.skippedLanes[`trae:${SOL}`],'15 min without work');
-        assert.equal(claimQueueChoice(second,{policy,since:now-15*min,now}).choice.option.account,'ttadk');
+        const deadline=notifyQueueOwner(second,{...held,since:now-20*min},launch,{now,policy,context:secondContext,emit});
+        assert.equal(deadline.skippedLanes[`trae:${SOL}`],'20 min without work');
+        assert.equal(claimQueueChoice(second,{policy,since:now-20*min,now}).choice.option.account,'ttadk');
         fs.rmSync(queueDecisionFile(second));
       }
     }
@@ -420,12 +420,15 @@ try {
   assert.deepEqual(notice.options.slice(-2).map(o=>o.id),['wait','park']);
   for(const o of notice.options)assert.ok(o.command.includes('queue-choice')&&o.command.includes('--owner')&&o.command.includes('--option'));
   assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+8*min,policy,context:f.context,emit}),null);
-  const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+9*min,policy,context:f.context,emit});
-  assert.equal(second.wake,true,'the initial no-work deadline wakes the owner');
+  const second=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+10*min,policy,context:f.context,emit});
+  assert.equal(second.wake,true,'the ten-minute stalled-queue reminder wakes the owner');
   assert.equal(second.noticeCount,2);assert.match(second.text,/SECOND NOTICE/);
   assert.match(eventLine(second),/Your queue decision is still pending/);
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+18*min,policy,context:f.context,emit}),null);
-  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+19*min,policy,context:f.context,emit}).noticeCount,3);
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+13*min,policy,context:f.context,emit}),null);
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+14*min,policy,context:f.context,emit}).noticeCount,3,
+    'the 20-minute no-work deadline wakes before the next reminder');
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+23*min,policy,context:f.context,emit}),null);
+  assert.equal(notifyQueueOwner(f.row,f.queue,f.launch,{now:now+24*min,policy,context:f.context,emit}).noticeCount,4);
   assert.equal(requestQueueChoice(f.row,notice.noticeId,notice.options.find(o=>o.model==='opus').id,null,now).exitCode,8);
   const approvedOption=notice.options.find(o=>o.model==='opus');
   assert.equal(requestQueueChoice(f.row,notice.noticeId,approvedOption.id,null,now).exitCode,8);
@@ -633,11 +636,11 @@ try {
   assert.equal(initialQueueSwitchDue(f.row,flat,f.context),true);
   assert.equal(initialQueueSwitchDue(f.row,{...flat,lastAdvanceAt:flat.lastAdvanceAt+1},f.context),false);
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
-  const moving={...f.queue,since:now-14.9*min,lastAdvanceAt:now-min};
+  const moving={...f.queue,since:now-19.9*min,lastAdvanceAt:now-min};
   assert.equal(initialQueueSwitchDue(f.row,moving,f.context,{...policy,queueWaitMinutes:1}),false);
-  assert.equal(initialQueueSwitchDue(f.row,{...moving,since:now-15*min},f.context,{...policy,queueWaitMinutes:60}),true);
+  assert.equal(initialQueueSwitchDue(f.row,{...moving,since:now-20*min},f.context,{...policy,queueWaitMinutes:60}),true);
   assert.equal(initialQueueSwitchDue({...f.row,model:'missing-catalog-model'},{...moving,since:now-5*min},f.context),false);
-  const retryQueue={...f.queue,since:now-15*min};let clock=now,retryNotice;
+  const retryQueue={...f.queue,since:now-20*min};let clock=now,retryNotice;
   for (const delay of [2,4,8,16,30]) {
     const context={...f.context,now:clock,snapshot:createSnapshot({...f.raw,collectedFrom:clock,collectedThrough:clock,decisionAt:clock})};
     retryNotice=notifyQueueOwner(f.row,retryQueue,f.launch,{now:clock,policy,context,emit:e=>e});
@@ -652,7 +655,7 @@ try {
   const failures=readEvents().filter(e=>e.kind==='queue-choice-failed'&&e.noticeId===retryNotice.noticeId);
   assert.equal(failures.filter(e=>e.wake).length,1,'only the first failed automatic attempt wakes the owner');
   fs.rmSync(queueDecisionFile(f.row));
-  console.log('PASS shared 15-minute eligibility and exponential retry pacing preserve the queued source');
+  console.log('PASS shared 20-minute eligibility and exponential retry pacing preserve the queued source');
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
   const rooted=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
   const waitCommand=rooted.options.find(o=>o.id==='wait').command;
@@ -710,7 +713,7 @@ try {
   assert.equal(early,null,'quota exhaustion cannot produce a zero-minute notice or handoff');
   fs.rmSync(queueDecisionFile(f.row),{force:true});f=fixture(true);
   console.log('PASS fresh notice namespace, distinct rejection codes, unavailable option diagnostics and zero-minute waiting label');
-  const due={...f.queue,since:now-15*min,position:359,drainPerMin:null};
+  const due={...f.queue,since:now-20*min,position:359,drainPerMin:null};
   const ladder=fixture(true);
   const addTraeLane = (modelId, capacity) => {
     ladder.raw.accounts.find(a=>a.id==='trae').catalog.push(modelId);
@@ -790,7 +793,7 @@ try {
       f.launch.defaults['route-args']=JSON.stringify(sourceArgs);
       fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
     }
-    const age=rejectedDispatch||firstAuto&&label!=='depleted-first-auto' ? 15 : mid ? (label==='mid-threshold' ? 5 : strongQueue ? 16 : 6)
+    const age=rejectedDispatch||firstAuto&&label!=='depleted-first-auto' ? 20 : mid ? (label==='mid-threshold' ? 5 : strongQueue ? 21 : 6)
       : firstAuto ? 5 : ['no-switch','continued'].includes(label) ? 40 : 6;
     // Each integration episode starts with the requested age, independently
     // of how long the preceding scenarios took to run.
@@ -808,7 +811,7 @@ try {
       '--effort',sourceEffort,'--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture',
       ...(bestSecondHop?['--auto-reroute-depth','1']:[]),
       ...(label==='ttadk' ? ['--routed-seat',JSON.stringify({category:'analysis',role:'primary',name:f.row.name,project:f.row.project,account:'trae',model:SOL,effort:'high'})]
-        : ['--route-args',f.launch.defaults['route-args'],'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'15':'30']),
+        : ['--route-args',f.launch.defaults['route-args'],'--queue-patience-min',label==='legacy-disabled'?'0.01':strongQueue?'20':'30']),
       ...(strongQueue?['--queue-alternative',JSON.stringify({decision:'C-20261201-25'})]:[]),'--log',log,'--out',out,'Read the same brief.'];
     const lateInterrupt=label.startsWith('late-interrupt'), workRace=label.startsWith('work-then-interrupt-'), overlap=label.startsWith('overlap-');
     const overlapRetainsSource=overlap && !label.endsWith('source-stops');
@@ -835,7 +838,7 @@ try {
       ...(mid?{midTurn:true,midWorkMinutes:24,midToolRunning:label==='mid-tool-running',midToolType:'mcpToolCall',
         midReadRunning:label==='mid-tool-race',queueWhileReporting:label==='mid-reporting',
         midWithoutReady:['mid-items-only','mid-server-request'].includes(label),midServerRequest:label==='mid-server-request',
-        midSamples:strongQueue ? [5,15,16] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
+        midSamples:strongQueue ? [5,20,21] : midAuto||label==='mid-repeat' ? [5,5.01,15.01] : [5]}:{}),
       ...(fixtureCancel?{cancel:fixtureCancel}:{})};
     if(lateInterrupt)Object.assign(config,{cancel:'work-then-interrupt',sourceWorkInterruptDelayMs:label==='late-interrupt-4600'||label.endsWith('unavailable')?4600:8000,
       lateInterruptRecovery:true,rejectRecoveryLane:label.endsWith('unavailable'),completedFirstSuccessor:completedFirst,sourceTerminalStatus:sourceFailed?'failed':null,
@@ -887,7 +890,7 @@ try {
         assert.equal(calls.filter(c=>c.method==='turn/start').length,1,label);
         const reminder=readEvents().find(e=>e.noticeId===decision.noticeId && e.phase==='mid-turn' && e.wake && e.owner===owner);
         assert.ok(reminder,label);
-        if(strongQueue) assert.ok(reminder.queuedMinutes>=15,'a mid-turn requeue remains advisory past the initial deadline');
+        if(strongQueue) assert.ok(reminder.queuedMinutes>=20,'a mid-turn requeue remains advisory past the initial deadline');
       }
       if(config.chooseDuringTool) {
         const result=calls.find(c=>c.method==='fixture/choice-result');
@@ -939,7 +942,7 @@ try {
       if(hardAuto) assert.deepEqual([state.decision.option.model,state.decision.option.effort],[SOL,'xhigh']);
       if (strongQueue) {
         const recovery=JSON.parse(fs.readFileSync(path.join(tmp,'reroute.json')));
-        assert.equal(recovery.route.queuePatienceMin,15,'the successor keeps the confirmed no-work deadline');
+        assert.equal(recovery.route.queuePatienceMin,20,'the successor keeps the confirmed no-work deadline');
       }
       const audit=fs.readFileSync(process.env.ROUTE_LOG_FILE,'utf8').trim().split('\n').map(JSON.parse);
       for(const kind of ['route','launch','reroute']) assert.ok(audit.some(r=>r.kind===kind && r.decidedBy==='auto' && r.ownerDecision===state.noticeId),kind);

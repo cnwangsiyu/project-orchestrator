@@ -7,7 +7,7 @@ import { runCursor } from './lib/cursor-worker.mjs';
 import { loginToolProblemText, probeCompanyLogin } from './lib/company-login.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { normalizeTraeDaily } from './lib/trae-quota-aliases.mjs';
-import {modelPreference, traeStrongDecision, TRAE_QUEUE_SKIP_MIN, strongQueueSource} from './lib/pipeline/policy.mjs';
+import {modelPreference, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, strongQueueSource} from './lib/pipeline/policy.mjs';
 import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 // codex-worker: run and steer Codex workers through a shared Codex app-server ("hub") over WebSocket.
 //
@@ -927,7 +927,7 @@ tracker?.set({ routeArgs: ROUTE_ARGS, rerouteDepth: REROUTE_DEPTH });
 const BACKGROUND = !!opts.background || !!(ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'background'));
 const STRONG_QUEUE = opts.queueAlternative?.decision === traeStrongDecision
   && strongQueueSource(PROF?.kind, modelId(opts.model), REROUTE_DEPTH)
-  && PATIENCE_MIN === TRAE_QUEUE_SKIP_MIN && !BACKGROUND;
+  && PATIENCE_MIN != null && !BACKGROUND;
 const reviewHowTo = reviewSeat({ category: ROUTE_ARGS?.[0] ?? routedMetadata?.category ?? launchDecision?.category,
   role: opts.role ?? routedMetadata?.role, name: opts.name }) ? reviewInstructions : null;
 if (cmd === 'start') tracker?.warning();
@@ -2612,7 +2612,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       if (!STRONG_QUEUE || noticeCheck || ownerRow.owner && policy.queueAutoChoiceAfterNotices>0) return false;
     }
     if(workStarted||BACKGROUND||PATIENCE_MIN==null||!ROUTE_ARGS||t<legacyRetryAt)return false;
-    const deadlineMin = STRONG_QUEUE ? PATIENCE_MIN : Math.min(PATIENCE_MIN, QUEUE_ALT_START_MIN ?? Infinity);
+    // A saved strong launch can carry the patience hint from an older policy.
+    const patienceMin = STRONG_QUEUE ? QUEUE_NO_WORK_DEADLINE_MIN : PATIENCE_MIN;
+    const deadlineMin = STRONG_QUEUE ? patienceMin : Math.min(patienceMin, QUEUE_ALT_START_MIN ?? Infinity);
     const elapsed = waitedMin >= deadlineMin;
     if (STRONG_QUEUE) {
       const queued={...withQueueDrain(currentQueue(),t),since:queueSince,position:pos,lastAdvanceAt,workStarted};
@@ -2627,7 +2629,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     // Latch before printing or sending the RPC: further queue/completion notifications must not race this handoff.
     handingOff = true; exitCode = 7;
     const alt = QUEUE_ALT ?? `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} and the same --failures`;
-    const limit = deadlineMin < PATIENCE_MIN ? `alternative start ${deadlineMin} (patience ${PATIENCE_MIN})` : `patience ${PATIENCE_MIN}`;
+    const limit = deadlineMin < patienceMin ? `alternative start ${deadlineMin} (patience ${patienceMin})` : `patience ${patienceMin}`;
     const trigger=elapsed?`elapsed wait ${waitedMin.toFixed(1)} min >= ${limit}`
       :predicted!=null?`predicted start in ${Math.round(predicted)} min > ${limit}`
       :queueHasNotMoved({since:queueSince,position:pos,lastAdvanceAt},t)?`no queue movement for at least 5 min (${limit})`
@@ -2635,7 +2637,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     const line = `queue-too-slow: position ${pos ?? '?'}, drain ${drain == null ? 'unknown' : drain.toFixed(1)}/min, ${trigger} — re-route: ${alt}`;
     try { fs.writeSync(1, `${line}\n`); } catch { console.log(line); }
     if (opts.log) try { appendWorkerLog(JSON.stringify({ queueTooSlow: { position: pos, drainPerMin: drain,
-      predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin: PATIENCE_MIN, alt, at: t } }) + '\n'); } catch {}
+      predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin, alt, at: t } }) + '\n'); } catch {}
     const cancel = async () => {
       let cancellationSent = false, cancellationConfirmed = false, cutoverResult = null, claimAt = null, replacementStarting = false, replacementRollbackVerified=false;
       const rpc = async (fn) => {

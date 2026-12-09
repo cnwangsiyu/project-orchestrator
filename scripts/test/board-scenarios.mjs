@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { classifyBoardHealth, collect } from '../board/collect.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
-import { TRAE_QUEUE_SKIP_MIN } from '../lib/pipeline/policy.mjs';
+import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 import { recordWorkerItem } from '../lib/worker-disposition.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'duty-board-'));
@@ -104,8 +104,8 @@ const queueCase = (name, waited, observation) => ({
   queue: { state: 'waiting', position: 50, at: now - 1000, since: now - waited * 60_000, ...observation },
 });
 const moving = queueCase('W756-moving', 6, { lastAdvanceAt: now - 30_000 });
-const boundary = queueCase('W757-boundary', TRAE_QUEUE_SKIP_MIN, { drainPerMin: 4 });
-const expired = queueCase('W758-expired', TRAE_QUEUE_SKIP_MIN + 1, { drainPerMin: 4 });
+const boundary = queueCase('W757-boundary', QUEUE_NO_WORK_DEADLINE_MIN, { drainPerMin: 4 });
+const expired = queueCase('W758-expired', QUEUE_NO_WORK_DEADLINE_MIN + 1, { drainPerMin: 4 });
 const staleSample = queueCase('W759-stale', 8, { at: now - 3 * 60_000, drainPerMin: 0 });
 const observedFlat = queueCase('W760-observed-flat', 6, { at: now + 1000, lastAdvanceAt: now - 3 * 60_000 });
 const queueCases = [moving, boundary, expired, staleSample, observedFlat];
