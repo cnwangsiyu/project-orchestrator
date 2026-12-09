@@ -40,14 +40,14 @@ function dex({ enabled = true, field = true, coverage = false, type = 'Z' } = {}
   let a = 1, b = 0; for (const byte of result.subarray(12)) { a = (a + byte) % 65521; b = (b + a) % 65521; }
   result.writeUInt32LE(((b << 16) | a) >>> 0, 8); return result;
 }
-function artifact(name, platform, code, { frameworkCoverage = false, resourceMarker = false } = {}) {
+function artifact(name, platform, code, { frameworkCoverage = false, resourceMarker = false, bundle = 'org.example.fixture' } = {}) {
   const file = path.join(root, name + (platform === 'ios' ? '.ipa' : '.apk'));
-  const input = JSON.stringify({ code: code.toString('base64'), frameworkCoverage, resourceMarker });
+  const input = JSON.stringify({ code: code.toString('base64'), frameworkCoverage, resourceMarker, bundle });
   python(['-c', `import sys,json,zipfile,base64,plistlib
 d=json.load(sys.stdin)
 with zipfile.ZipFile(sys.argv[1],'w') as z:
  if sys.argv[2]=='ios':
-  z.writestr('Payload/Test.app/Info.plist',plistlib.dumps({'CFBundleIdentifier':'org.example.fixture','CFBundleShortVersionString':'1.2.3'}))
+  z.writestr('Payload/Test.app/Info.plist',plistlib.dumps({'CFBundleIdentifier':d['bundle'],'CFBundleShortVersionString':'1.2.3'}))
   z.writestr('Payload/Test.app/Test',base64.b64decode(d['code']))
   z.writestr('Payload/Test.app/embedded.mobileprovision',b'not read by verifier')
   if d['frameworkCoverage']: z.writestr('Payload/Test.app/Frameworks/Other.framework/Other.debug',bytes.fromhex('cffaedfe')+bytes(28)+b'__llvm_prf_cnts')
@@ -83,19 +83,24 @@ try {
   const androidCoverage = verify(artifact('android-coverage', 'android', dex({ coverage: true })), 'android');
   assert.equal(androidCoverage.androidBuildConfig.passed, true); assert.equal(androidCoverage.coverage.passed, false);
 
-  // The actual verify subcommand persists both failed checks and never takes a device lease.
-  const out = path.join(root, 'pipeline'); fs.mkdirSync(out);
-  const patches = path.join(root, 'patches'); fs.mkdirSync(patches); fs.writeFileSync(path.join(patches, 'README.md'), 'Required binary marker: TTK_UNATTENDED_TEST\n');
-  const file = artifact('pipeline-bad', 'ios', macho('__llvm_prf_data'));
-  const localArtifact = path.join(out, 'bad.ipa'); fs.copyFileSync(file, localArtifact);
-  const state = path.join(out, 'unattended-state.json');
-  fs.writeFileSync(state, JSON.stringify({ schema: 2, config: { platform: 'ios', task: 'T498-Fixture', patches, bundle: 'org.example.fixture', device: 'iphone11', project: 'fixture' },
-    steps: { fetch: { artifact: localArtifact, sha256: fileDigest(localArtifact), jobId: '700' } } }));
-  const commands = [], pipeline = new TikTokPipeline({ state }, { print: c => commands.push(c) });
-  await assert.rejects(pipeline.run('verify'), /package verification failed/);
-  assert.equal(pipeline.state.steps.verify, undefined); assert.equal(pipeline.state.verificationFailure.coverage.passed, false);
-  await assert.rejects(pipeline.run('install'), /run verify first/);
-  assert.ok(!commands.some(c => c.includes("'take'")));
-  assert.ok(commands.some(c => c.includes('marker=FAIL') && c.includes('coverage=FAIL')));
+  // Both producers reach the same verification gate; a carrier M package with
+  // a real compiled marker still fails coverage before taking a device lease.
+  for (const patchRepo of ['host', 'vesdk']) {
+    const out = path.join(root, 'pipeline-' + patchRepo); fs.mkdirSync(out);
+    const patches = path.join(out, 'patches'); fs.mkdirSync(patches); fs.writeFileSync(path.join(patches, 'README.md'), 'Required binary marker: TTK_UNATTENDED_TEST\n');
+    const file = artifact('pipeline-bad-' + patchRepo, 'ios', macho((patchRepo === 'vesdk' ? 'TTK_UNATTENDED_TEST\0' : '') + '__llvm_prf_data'), { bundle: 'com.zhiliaoapp.musically.ep' });
+    const localArtifact = path.join(out, 'bad.ipa'); fs.copyFileSync(file, localArtifact);
+    const state = path.join(out, 'unattended-state.json');
+    fs.writeFileSync(state, JSON.stringify({ schema: 2, config: { platform: 'ios', task: 'T498-Fixture', patches, 'patch-repo': patchRepo, bundle: 'com.zhiliaoapp.musically.ep', device: 'iphone11', project: 'fixture' },
+      steps: { fetch: { artifact: localArtifact, sha256: fileDigest(localArtifact), jobId: '700' } } }));
+    const commands = [], pipeline = new TikTokPipeline({ state }, { print: c => commands.push(c) });
+    assert.equal(pipeline.c['host-build'], patchRepo === 'host' ? 'package' : 'ttbuild');
+    await assert.rejects(pipeline.run('verify'), /package verification failed/);
+    assert.equal(pipeline.state.steps.verify, undefined); assert.equal(pipeline.state.verificationFailure.coverage.passed, false);
+    assert.equal(pipeline.state.verificationFailure.marker.passed, patchRepo === 'vesdk');
+    await assert.rejects(pipeline.run('install'), /run verify first/);
+    assert.ok(!commands.some(c => c.includes("'take'")));
+    assert.ok(commands.some(c => c.includes('marker=' + (patchRepo === 'vesdk' ? 'PASS' : 'FAIL')) && c.includes('coverage=FAIL')));
+  }
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 console.log('TikTok package verification scenarios passed');

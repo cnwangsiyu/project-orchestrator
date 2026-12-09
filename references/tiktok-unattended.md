@@ -2,50 +2,41 @@
 
 The pipeline is `prepare → mr → build → wait → fetch → verify → install → grant → launch`, with resumable `run` and standalone subcommands. Keep state and artifacts in the task directory outside every Git worktree. Preparation creates `unattended/<task-id lowercased>`; the resource task identity retains its original spelling. Git server rejection of uppercase branches is confirmed by Webview T498 and Lynx T342.
 
-Host-only patches default to **ttbuild through a separate tiktok_vesdk WIP carrier MR**. The user confirmed on 2026-12-09 that ttbuild trigger comments work only on tiktok_vesdk MRs. The host WIP MR tracks the prepared host branch; the carrier receives the command with `-tb unattended/<task-id lowercased>`. Host auto-CI and Build Package are explicit fallbacks. Both paths require `verify` before any device lease/install. Webview T498's automatic M producer omitted the guarded code and instrumented 14 binaries, so neither a successful CI job nor source build settings qualify the package.
+iOS host M packages default to the installed **host-MR Build Package CLI**. The verified selectors are:
+
+| Build configuration | Bundle | Product | Channel |
+| --- | --- | --- | --- |
+| `InhouseRelease` (default) | `com.zhiliaoapp.musically.ep` | `MusicallyInhouseRelease` | `Inhouse` |
+| `Release` | `com.zhiliaoapp.musically` | regular Musically | `Inhouse` |
+
+`--build-configuration InhouseRelease|Release` sets `TTX_BUILD_CONFIGURATION`; the bundle defaults to the corresponding slot. An explicit `--bundle com.zhiliaoapp.musically.ep --build-configuration Release` fails before any command. The channel remains `Inhouse`: the build configuration selects `.ep`. The other fixed inputs are `CUSTOM_CD_APP_NAME=Musically` and `CI_CODE_COVERAGE=0`.
+
+Webview T498c qualified job `1007202628` with `InhouseRelease`: bundle `.ep`, version `48.1.0`, all three retained macro markers and no `__llvm_prf*` or `__llvm_cov*` sections across 35 Mach-O files. The earlier same-channel `Release` job produced regular Musically and lacked the marker-owning frameworks. A successful build does not qualify an unattended package; both paths require verification before a device lease or install.
 
 ```sh
 node scripts/tiktok-unattended.mjs run --dry-run \
   --platform ios --repo ~/Code/TikTok_iOS --base alpha/48.1.0 \
   --patches /absolute/frozen/ios --task T-example --out /absolute/tasks/T-example \
   --group HOST_BITS_SPACE --project-id HOST_GITLAB_ID --codebase-repo ugc/TikTok \
-  --carrier-mr VESDK_BITS_WIP_ID \
   --device iphone11 --bundle com.zhiliaoapp.musically.ep --name M-Staff --project lynx-view
 ```
 
-Replace example IDs, branches and paths with checked inputs. The carrier must already be a Bits-linked WIP MR in tiktok_vesdk, supplied through `--carrier-mr ID`. `--carrier-repo tiktok_vesdk` is the default and resolves to `ies/tiktok_vesdk` for the CLI; that full name is also accepted. Every other repository, including `ies/vesdk`, is refused. The carrier is never inferred from the host MR or `--codebase-repo`. Its Bits/Codebase source linkage and WIP status are checked before comments. Dry-run uses a distinct carrier placeholder when no ID is provided.
-
-For host-only patches the comment is exactly `ttbuild <platform> pack -t TARGET -tb unattended/<task lowercased>`. A supplied `--host-branch` must equal that branch. Android can pin prebuilt SDK versions in the T340 form:
+The dry run prints this Build Package command for the prepared host WIP MR:
 
 ```sh
-node scripts/tiktok-unattended.mjs run --dry-run \
-  --platform android --repo /absolute/TikTok --base alpha/v4810 \
-  --patches /absolute/frozen/android --task T-example --out /absolute/tasks/T-example \
-  --group HOST_BITS_SPACE --project-id HOST_GITLAB_ID --codebase-repo ugc-android/TikTok \
-  --carrier-mr VESDK_BITS_WIP_ID --target MT \
-  --sdk-version vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4 \
-  --device s21 --bundle com.zhiliaoapp.musically --name M-Staff --project lynx-view
+bytedcli --no-auto-upgrade --json bits mr build-package --mr-id HOST_BITS_ID \
+  --custom-env '{"CUSTOM_CD_APP_NAME":"Musically","CD_CHANNEL_NAME":"Inhouse","TTX_BUILD_CONFIGURATION":"InhouseRelease","CI_CODE_COVERAGE":"0"}' --yes
 ```
 
-Those historical versions illustrate syntax; select checked prebuilt versions for the actual task. `--sdk-version name=VERSION` is repeatable or comma-separated and emits one `-dv name=VERSION,name=VERSION` argument. It is Android-only. Version pins and `--dependency name=BRANCH` must name different SDKs. Both pinned and unpinned ttbuild paths match the carrier bot receipt against the exact command, host branch/commit, carrier MR, job, version and package link. Existing triggers are read back and never blindly reposted. No IM messages or other comments are sent.
+The installed CLI supplies `source_type=package_trigger`. It resolves the host MR identity and returns a confirmed trigger response; it does not guarantee a pipeline ID. The pipeline records pre-trigger job IDs, then correlates a new package with the host MR, prepared branch/SHA, successful producer job and the job's own artifact URL. It rejects stale, wrong-commit, wrong-job and ambiguous packages. Version and bundle are read from the artifact. An uncertain trigger is never retried without reconciliation. No template ID or project URL is required.
 
-For the **host auto-CI fallback**, select `--host-build auto-ci` and omit carrier/dependency/version options. For another host producer, pin `--job-name NAME`; the default is `build_m`/`build_t` according to target. `wait` correlates the host MR, prepared branch/SHA, successful producer job and package link with the job's own artifacts. It rejects stale, wrong-commit, wrong-job and ambiguous packages. Host package records do not always expose an app version; verification reads version and bundle from the artifact.
+Other host targets default to `--host-build auto-ci`, which observes the host WIP MR without submitting a trigger. iOS M can also select it explicitly. `--job-name NAME` pins another checked producer; the default is `build_m`/`build_t` according to target. Route, bundle and build configuration are immutable on resume. Use a new state to change producers after reconciling the previous trigger.
 
-Choose the build route when creating the state; route and dependency options are immutable on resume. Use a new state file to select a fallback after a failed carrier build, reconciling the previous trigger first. The pipeline does not automatically trigger a second build.
+The **ttbuild-comment path is for SDK-repo changes only**, selected with `--patch-repo vesdk|effectsdk` and an explicit SDK `--repo`. Preparation verifies an SDK origin. It requires an already-open Bits-linked tiktok_vesdk WIP `--carrier-mr ID`. `--carrier-repo tiktok_vesdk` resolves to `ies/tiktok_vesdk`; that full name is also accepted. Every other carrier is refused. Its Bits/Codebase source linkage and WIP status are checked before commenting. The carrier is never a host MR. Host CI/Build Package requires host-only patches.
 
-For an explicitly selected **Build Package workflow template**, use `--host-build package --template-id CHECKED_ID --project-url REPO_URL`. The installed CLI contract is:
+The SDK command is `ttbuild <platform> pack -t TARGET -tb unattended/<task lowercased> -db <sdk>=unattended/<task lowercased>`. Prepare the host input at that same branch in its own repository. `--host-branch`, when supplied, must equal it. `--dependency name=BRANCH` adds other SDK branches. Android supports repeatable or comma-separated `--sdk-version name=VERSION`, emitting `-dv name=VERSION,name=VERSION`; a version pin cannot also name an SDK branch dependency. Both pinned and unpinned paths match the carrier bot receipt against the exact command, host branch/commit, carrier MR, job, version and package link. Existing triggers are read back and never blindly reposted. No IM messages or unrelated comments are sent.
 
-```sh
-bytedcli --no-auto-upgrade --json bits client workflow pipeline get-template-params --template-id CHECKED_ID
-bytedcli --no-auto-upgrade --json bits client workflow pipeline trigger-template \
-  --template-id CHECKED_ID --project-id HOST_PROJECT_ID \
-  --project-branch unattended/t-example --project-url REPO_URL \
-  --env '{"CI_CODE_COVERAGE":"0"}'
-```
-
-Select the correct Build Package template and non-secret inputs through the normal CLI before using this mode. The template ID is required; the pipeline does not guess it or issue HTTP requests itself. Triggered pipeline ID and requested coverage setting are recorded; uncertain trigger writes stop for reconciliation rather than retry. Coverage absence must still be proven from the package. This rework uses only dry-run and fixtures; it triggers no live build.
-
-For **SDK patches**, select `--patch-repo vesdk|effectsdk` and an explicit SDK `--repo`. Preparation verifies an SDK origin. The ttbuild route still uses a tiktok_vesdk WIP carrier, and adds `-db <sdk>=unattended/<task lowercased>` to the command. The host input must also be prepared at `unattended/<task lowercased>` in its own repository. `--dependency name=BRANCH` adds other SDK branch dependencies. Host CI/Build Package fallbacks require host-only patches.
+**`ttbuild ios pack -t m` forces `CI_CODE_COVERAGE=1`.** `build_m` ignores `CUSTOM_CI_CODE_COVERAGE=False`; `-cg cc` only enables coverage and `-tp` is Effect-only. There is no supported coverage-disable flag. This backend cannot produce a coverage-free M host package, so the pipeline warns for SDK M builds and verification rejects the resulting instrumentation before install. T498c's carrier job `1006987873` had the correct bundle and three markers but failed coverage in 14 of 35 Mach-O files.
 
 `verify` reads compiled package code directly from the archive, without extracting provisioning profiles, certificates, signing directories or app data. It writes a structured report of both feature evidence and coverage evidence, bound to the downloaded SHA-256:
 

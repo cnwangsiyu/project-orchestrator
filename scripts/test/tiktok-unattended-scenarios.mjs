@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { TikTokPipeline, parseArgs, ttbuildCommand, carrierRepository, parseReceipt, hostReceipt, deviceCommands, execute, help } from '../tiktok-unattended.mjs';
+import { TikTokPipeline, parseArgs, ttbuildCommand, carrierRepository, parseReceipt, hostReceipt, deviceCommands, execute, help, iosMBuildSelectors, ttbuildForcesCoverage, buildPackageArgs } from '../tiktok-unattended.mjs';
 import { unattendedBranch, unattendedDevice, fileDigest, readUnattendedProof } from '../lib/tiktok-unattended-proof.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tiktok-unattended-'));
@@ -29,7 +29,7 @@ fs.writeFileSync(path.join(remote, 'hooks/pre-receive'), '#!/bin/sh\nwhile read 
 const config = { platform: 'ios', repo, base: 'baseline', patches, task: 'Fixture-Prepare', out: path.join(dir, 'run'),
   group: 'fixture', 'project-id': '123', 'codebase-repo': 'fixture/host', target: 'm',
   'patch-repo': 'host', project: 'fixture', device: 'iphone11',
-  bundle: 'org.example.fixture', name: 'Fixture' };
+  bundle: 'com.zhiliaoapp.musically.ep', name: 'Fixture' };
 try {
   for (const task of ['../main', 'main/other', 'x..y', '-x', 'x.lock', 'x\n']) assert.throws(() => unattendedBranch(task));
   assert.equal(unattendedBranch('T123-test'), 'unattended/t123-test');
@@ -38,40 +38,65 @@ try {
   assert.throws(() => unattendedDevice('android', 'iphone11'));
   assert.throws(() => parseArgs(['run', '--arg', 'anything']));
   assert.throws(() => ttbuildCommand({ ...config, dependency: ['effectsdk=main | ttbuild ios pack -t t'] }));
-  assert.equal(ttbuildCommand(config), 'ttbuild ios pack -t m -tb unattended/fixture-prepare');
+  assert.throws(() => ttbuildCommand(config), /SDK-repo changes only/);
+  assert.throws(() => new TikTokPipeline({ ...config, 'host-build': 'ttbuild' }), /SDK-repo changes only/);
   assert.equal(carrierRepository(), 'ies/tiktok_vesdk');
-  assert.equal(new TikTokPipeline(config).c['host-build'], 'ttbuild');
-  assert.equal(new TikTokPipeline(config).c['carrier-repo'], 'tiktok_vesdk');
+  assert.equal(new TikTokPipeline(config).c['host-build'], 'package');
+  assert.equal(new TikTokPipeline(config).c['carrier-repo'], undefined);
+  const ep = iosMBuildSelectors({});
+  assert.equal(ep.bundle, 'com.zhiliaoapp.musically.ep');
+  assert.deepEqual(ep.env, { CUSTOM_CD_APP_NAME: 'Musically', CD_CHANNEL_NAME: 'Inhouse', TTX_BUILD_CONFIGURATION: 'InhouseRelease', CI_CODE_COVERAGE: '0' });
+  const regular = iosMBuildSelectors({ 'build-configuration': 'Release' });
+  assert.equal(regular.bundle, 'com.zhiliaoapp.musically');
+  assert.equal(regular.env.TTX_BUILD_CONFIGURATION, 'Release');
+  assert.equal(regular.env.CD_CHANNEL_NAME, 'Inhouse');
+  for (const selectors of [ep, regular]) assert.deepEqual(iosMBuildSelectors({ bundle: selectors.bundle, 'build-configuration': selectors.configuration }), selectors);
+  assert.throws(() => iosMBuildSelectors({ bundle: ep.bundle, 'build-configuration': 'Release' }), /an \.ep package requires InhouseRelease/);
+  assert.throws(() => new TikTokPipeline({ ...config, 'build-configuration': 'Release' }), /an \.ep package requires InhouseRelease/);
+  assert.throws(() => iosMBuildSelectors({ bundle: regular.bundle }), /--bundle must be/);
+  assert.throws(() => iosMBuildSelectors({ 'build-configuration': 'Debug' }), /InhouseRelease or Release/);
+  assert.equal(new TikTokPipeline({ ...config, bundle: undefined, 'build-configuration': 'Release' }).c.bundle, regular.bundle);
+  assert.equal(new TikTokPipeline({ ...config, bundle: undefined }).c.bundle, ep.bundle);
+  assert.deepEqual(parseArgs(['build', '--build-configuration', 'Release']).options, { 'build-configuration': 'Release' });
+  assert.equal(ttbuildForcesCoverage(config), true, 'ttbuild -t m cannot produce a coverage-free M-package backend');
+  assert.equal(ttbuildForcesCoverage({ ...config, target: 't' }), false);
+  assert.equal(ttbuildForcesCoverage({ ...config, platform: 'android' }), false);
   for (const carrier of ['fixture/host', 'ugc/TikTok', 'ugc-android/TikTok', 'ies/vesdk', 'other/tiktok_vesdk']) {
     assert.throws(() => new TikTokPipeline({ ...config, 'carrier-repo': carrier }), /must be tiktok_vesdk/);
-    assert.throws(() => ttbuildCommand({ ...config, 'carrier-repo': carrier }), /must be tiktok_vesdk/);
+    assert.throws(() => ttbuildCommand({ ...config, 'patch-repo': 'vesdk', 'carrier-repo': carrier }), /must be tiktok_vesdk/);
   }
-  assert.throws(() => ttbuildCommand({ ...config, 'host-branch': 'alpha/48.1.0' }), /unattended/);
+  assert.throws(() => ttbuildCommand({ ...config, 'patch-repo': 'vesdk', 'host-branch': 'alpha/48.1.0' }), /unattended/);
   const sdkConfig = { ...config, 'patch-repo': 'vesdk', 'host-branch': 'unattended/fixture-prepare', 'carrier-mr': '400', 'carrier-repo': 'ies/tiktok_vesdk' };
   assert.equal(ttbuildCommand(sdkConfig), 'ttbuild ios pack -t m -tb unattended/fixture-prepare -db vesdk=unattended/fixture-prepare');
-  const pinnedConfig = { ...config, platform: 'android', device: 's21', target: 'MT', 'carrier-mr': '400',
+  const pinnedConfig = { ...config, 'patch-repo': 'effectsdk', platform: 'android', device: 's21', target: 'MT', 'carrier-mr': '400',
     'sdk-version': ['vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4'] };
-  assert.equal(ttbuildCommand(pinnedConfig), 'ttbuild android pack -t MT -tb unattended/fixture-prepare -dv vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4');
+  assert.equal(ttbuildCommand(pinnedConfig), 'ttbuild android pack -t MT -tb unattended/fixture-prepare -db effectsdk=unattended/fixture-prepare -dv vesdk=22.8.0.368_b0099ef9calpha.1-mt,effect=22.8.0_feat_1054_mt_202612080526_b0099ef9cc4');
   assert.deepEqual(parseArgs(['build', '--sdk-version', 'vesdk=22.8.0', '--sdk-version', 'effect=22.8.0_feat_1']).options['sdk-version'], ['vesdk=22.8.0', 'effect=22.8.0_feat_1']);
   for (const versions of [['vesdk=main | extra'], ['vesdk=22.8.0,'], ['vesdk=22.8.0', 'vesdk=22.9.0'], ['unknown=1.0'], ['effect=main/branch']])
     assert.throws(() => ttbuildCommand({ ...pinnedConfig, 'sdk-version': versions }));
-  assert.throws(() => ttbuildCommand({ ...config, 'sdk-version': ['vesdk=22.8.0'] }), /only for Android/);
+  assert.throws(() => ttbuildCommand({ ...config, 'patch-repo': 'vesdk', 'sdk-version': ['vesdk=22.8.0'] }), /only for Android/);
   assert.throws(() => ttbuildCommand({ ...pinnedConfig, dependency: ['vesdk=main'] }), /duplicate/);
   assert.throws(() => new TikTokPipeline({ ...sdkConfig, 'host-build': 'auto-ci' }), /host-only/);
-  assert.throws(() => new TikTokPipeline({ ...pinnedConfig, 'host-build': 'auto-ci' }), /ttbuild path/);
+  assert.throws(() => new TikTokPipeline({ ...config, platform: 'android', target: 'MT', device: 's21', 'sdk-version': ['vesdk=22.8.0'], 'host-build': 'auto-ci' }), /ttbuild path/);
   assert.match(help, /host-only/);
 
   const commands = [], dry = new TikTokPipeline({ ...config, 'dry-run': true, out: path.join(dir, 'dry') },
     { exec: () => { throw Error('dry-run executed a command'); }, print: command => commands.push(command) });
   await dry.run('run');
   assert.equal(fs.existsSync(dry.root), false);
-  for (const keyword of ['worktree', "'am'", "'push'", "'mr' 'create'", "'comment' 'create'", "'fetch'", 'tiktok-package-verify.py', "'install'", "'alert'", "'terminate'", "'screenshot'", "'hand-back'"])
+  for (const keyword of ['worktree', "'am'", "'push'", "'mr' 'create'", "'fetch'", 'tiktok-package-verify.py', "'install'", "'alert'", "'terminate'", "'screenshot'", "'hand-back'"])
     assert.ok(commands.some(command => command.includes(keyword)), `missing dry step ${keyword}`);
   assert.ok(!commands.some(command => /custom-fields|messages-send|uninstall|clear-data/.test(command)));
-  const dryTrigger = commands.find(command => command.includes("'comment' 'create'"));
-  assert.ok(dryTrigger.includes("'-R' 'ies/tiktok_vesdk'"));
-  assert.ok(dryTrigger.includes("'ttbuild ios pack -t m -tb unattended/fixture-prepare'"));
-  assert.ok(commands.some(command => command.includes("'from-mr' '--mr-id' '<VESDK_BITS_MR>'")));
+  const dryTrigger = commands.find(command => command.includes("'build-package'"));
+  const expectedTrigger = ['bytedcli', '--no-auto-upgrade', '--json', ...buildPackageArgs('<HOST_BITS_MR>', config)].map(value => `'${value}'`).join(' ');
+  assert.equal(dryTrigger, expectedTrigger, 'dry-run prints the exact installed Build Package invocation');
+  assert.ok(!commands.some(command => command.includes("'comment'")));
+  assert.ok(commands.some(command => command.includes("'--expected-bundle' 'com.zhiliaoapp.musically.ep'")));
+  const releaseCommands = [];
+  const releaseDry = new TikTokPipeline({ ...config, bundle: undefined, 'build-configuration': 'Release', out: path.join(dir, 'release-dry'), 'dry-run': true }, { print: c => releaseCommands.push(c) });
+  await releaseDry.run('run');
+  assert.ok(releaseCommands.some(c => c.includes('"TTX_BUILD_CONFIGURATION":"Release"')));
+  assert.equal(releaseDry.c.bundle, 'com.zhiliaoapp.musically');
   const autoCommands = [];
   await new TikTokPipeline({ ...config, out: path.join(dir, 'auto-dry'), 'host-build': 'auto-ci', 'dry-run': true }, { print: c => autoCommands.push(c) }).run('run');
   assert.ok(!autoCommands.some(c => c.includes("'comment'")));
@@ -80,9 +105,9 @@ try {
   await new TikTokPipeline({ ...sdkConfig, out: path.join(dir, 'sdk-dry'), 'dry-run': true }, { print: c => sdkCommands.push(c) }).run('run');
   assert.ok(sdkCommands.some(c => c.includes("'comment' 'create'")));
   const packageCommands = [];
-  await new TikTokPipeline({ ...config, out: path.join(dir, 'package-dry'), 'dry-run': true, 'host-build': 'package', 'template-id': '555', 'project-url': 'git@code.byted.org:ugc/TikTok.git' },
+  await new TikTokPipeline({ ...config, out: path.join(dir, 'package-dry'), 'dry-run': true, 'host-build': 'package' },
     { print: c => packageCommands.push(c) }).run('run');
-  assert.ok(packageCommands.some(c => c.includes('trigger-template') && c.includes('CI_CODE_COVERAGE') && c.includes('"0"')));
+  assert.ok(packageCommands.some(c => c.includes('build-package') && c.includes('CI_CODE_COVERAGE') && c.includes('"0"')));
   assert.ok(!packageCommands.some(c => c.includes("'comment' 'create'")));
 
   const calls = [], fakeCLI = async (exe, args, opts) => {
@@ -91,6 +116,8 @@ try {
     const shape = args.slice(2, 6).join(' ');
     if (shape.startsWith('bits mr search')) return JSON.stringify({ data: { total: 0, showing: 0, items: [] } });
     if (shape.startsWith('bits mr create')) return JSON.stringify({ data: { mr_id: 300 } });
+    if (shape.startsWith('bits mr packages')) return JSON.stringify({ data: [{ packages: [{ job_url: 'https://bits.example/job?jobId=699' }] }] });
+    if (shape.startsWith('bits mr build-package')) return JSON.stringify({ data: { dry_run: false, mr_id: 300, project_id: '123', mr_iid: 42, response: { code: 0 } } });
     if (shape.startsWith('bits client workflow pipeline')) return JSON.stringify({ data: args.at(-1) === '400'
       ? { iid: 42, source_branch: 'test/carrier' }
       : { iid: 42, from_branch: run.state.steps.prepare.branch, last_commit_id: run.state.steps.prepare.sha } });
@@ -116,36 +143,42 @@ try {
   assert.throws(() => new TikTokPipeline({ ...config, task: 'main/escape' }), /bound/);
 
   const p = run.state.steps.prepare, hostBuild = run.state.steps.build;
-  const host = new TikTokPipeline({ ...config, 'carrier-mr': '400', out: path.join(dir, 'host-carrier') }, { exec: fakeCLI, print: () => {} });
+  const host = new TikTokPipeline({ ...config, out: path.join(dir, 'host-package') }, { exec: fakeCLI, print: () => {} });
   host.state.steps = { prepare: p, mr: run.state.steps.mr };
   await host.run('build');
-  assert.equal(host.state.steps.build.route, 'host-ttbuild');
-  assert.equal(host.state.steps.build.repo, 'ies/tiktok_vesdk');
-  assert.equal(host.state.steps.build.bitsMr, '400');
-  assert.equal(host.state.steps.build.command, ttbuildCommand(config));
-  const hostTrigger = calls.find(c => c.exe === 'bytedcli' && c.args.slice(2, 6).join(' ') === 'codebase mr comment create');
-  assert.deepEqual(hostTrigger.args.slice(-2), ['--body', ttbuildCommand(config)]);
-  assert.equal(hostTrigger.args[hostTrigger.args.indexOf('-R') + 1], 'ies/tiktok_vesdk');
-  const hostCompletion = { create_time: host.state.steps.build.notBefore + 1000,
-    text: `Task Completion Notification\n${host.state.steps.build.command}\nBinding MR:400\n${p.sha}\nJob ID:700\nTikTok_iOS version:48.1.0\nhttps://voffline.example.bytedance.net/TikTok.ipa` };
-  const hostWait = new TikTokPipeline({ state: host.file }, { print: () => {}, exec: async (exe, args) => {
-    assert.equal(exe, 'bytedcli');
-    assert.equal(args.slice(2, 6).join(' '), 'codebase mr comment list');
-    assert.equal(args[args.indexOf('-R') + 1], 'ies/tiktok_vesdk');
-    return JSON.stringify({ data: { items: [hostCompletion] } });
+  assert.equal(host.state.steps.build.route, 'host-package');
+  assert.equal(host.state.steps.build.bitsMr, '300');
+  assert.equal(host.state.steps.build.pipelineId, undefined, 'installed CLI need not return a pipeline ID');
+  assert.deepEqual(host.state.steps.build.baselineJobIds, ['699']);
+  assert.equal(host.state.steps.build.coverageRequested, '0');
+  const hostTrigger = calls.find(c => c.exe === 'bytedcli' && c.args[4] === 'build-package');
+  assert.deepEqual(hostTrigger.args, ['--no-auto-upgrade', '--json', ...buildPackageArgs('300', config)]);
+  const beforeResume = calls.length;
+  await new TikTokPipeline({ state: host.file }, { exec: fakeCLI, print: () => {} }).run('build');
+  assert.equal(calls.length, beforeResume, 'completed package trigger is not resent');
+  assert.throws(() => new TikTokPipeline({ state: host.file, 'build-configuration': 'Release' }), /bound/);
+  const uncertain = new TikTokPipeline({ ...config, out: path.join(dir, 'uncertain-package') }, { exec: fakeCLI, print: () => {} });
+  uncertain.state.steps = { prepare: p, mr: run.state.steps.mr };
+  uncertain.state.hostTriggerPending = true;
+  const beforeUncertain = calls.length;
+  await assert.rejects(uncertain.run('build'), /previous host trigger uncertain/);
+  assert.ok(!calls.slice(beforeUncertain).some(c => c.args.includes('build-package')));
+  const unconfirmed = new TikTokPipeline({ ...config, out: path.join(dir, 'unconfirmed-package') }, { print: () => {}, exec: async (exe, args, opts) => {
+    if (exe === 'bytedcli' && args.includes('build-package')) return JSON.stringify({ data: { dry_run: false, mr_id: 301, project_id: '123', mr_iid: 42 } });
+    return fakeCLI(exe, args, opts);
   } });
-  await hostWait.run('wait');
-  assert.equal(hostWait.state.steps.wait.branch, p.branch);
-  assert.equal(hostWait.state.steps.wait.hostSha, p.sha);
+  unconfirmed.state.steps = { prepare: p, mr: run.state.steps.mr };
+  await assert.rejects(unconfirmed.run('build'), /identity\/outcome unconfirmed/);
+  assert.equal(unconfirmed.state.hostTriggerPending, true);
   const pinned = new TikTokPipeline({ ...pinnedConfig, out: path.join(dir, 'pinned-carrier') }, { exec: fakeCLI, print: () => {} });
   pinned.state.steps = { prepare: p, mr: run.state.steps.mr };
   await pinned.run('build');
   assert.equal(pinned.state.steps.build.command, ttbuildCommand(pinnedConfig));
-  for (const [label, changes, view] of [['missing', {}, {}], ['host-mr', { 'carrier-mr': '300' }, {}],
+  for (const [label, changes, view] of [['missing', { 'carrier-mr': undefined }, {}],
     ['not-wip', { 'carrier-mr': '400' }, { wip: false, source_branch: 'test/carrier' }],
     ['mismatch', { 'carrier-mr': '400' }, { wip: true, source_branch: 'wrong' }]]) {
     const refusedCalls = [];
-    const refused = new TikTokPipeline({ ...config, ...changes, out: path.join(dir, `refused-${label}`) }, { print: () => {}, exec: async (exe, args, opts) => {
+    const refused = new TikTokPipeline({ ...sdkConfig, ...changes, out: path.join(dir, `refused-${label}`) }, { print: () => {}, exec: async (exe, args, opts) => {
       refusedCalls.push(args);
       if (exe === 'bytedcli' && args.slice(2, 5).join(' ') === 'codebase mr get') return JSON.stringify({ data: view });
       return fakeCLI(exe, args, opts);
@@ -180,6 +213,19 @@ try {
     job_url: 'https://bits.bytedance.net/job?jobId=700', package_url: url, package_name: 'MusicallyInhouseRelease' }] }];
   const hostExpected = { ...hostBuild, projectId: '123', platform: 'ios' };
   assert.equal(hostReceipt(job, packages, hostExpected).jobId, '700');
+  assert.equal(hostReceipt(job, packages, { ...hostExpected, baselineJobIds: ['700'] }), null, 'pre-trigger jobs cannot satisfy a new Build Package');
+  const hostWait = new TikTokPipeline({ state: host.file }, { print: () => {}, exec: async (exe, args) => {
+    assert.equal(exe, 'bytedcli');
+    const shape = args.slice(2, 6).join(' ');
+    if (shape.startsWith('bits client workflow pipeline')) return JSON.stringify({ data: { jobs: [job] } });
+    if (shape.startsWith('bits mr packages')) return JSON.stringify({ data: [{ packages: [{ ...packages[0].packages[0], create_time: (host.state.steps.build.notBefore + 1000) / 1000 }] }] });
+    if (shape.startsWith('bits client workflow job')) return JSON.stringify({ data: job });
+    throw Error('unexpected package wait command');
+  } });
+  await hostWait.run('wait');
+  assert.equal(hostWait.state.steps.wait.jobId, '700');
+  assert.equal(hostWait.state.steps.wait.pipelineId, '900');
+  assert.equal(hostWait.state.steps.wait.hostSha, p.sha);
   for (const change of [{ projectCommit: 'a'.repeat(40) }, { status: 'failed' }, { jobId: 701 }]) assert.equal(hostReceipt({ ...job, ...change }, packages, hostExpected), null);
   assert.equal(hostReceipt(job, packages, { ...hostExpected, iid: '43' }), null);
   assert.equal(hostReceipt(job, packages, { ...hostExpected, notBefore: hostBuild.notBefore + 2000 }), null);

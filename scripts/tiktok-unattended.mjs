@@ -19,9 +19,9 @@ export const stages = ['prepare', 'mr', 'build', 'wait', 'fetch', 'verify', 'ins
 const bools = new Set(['dry-run', 'help']);
 const flags = new Set(['platform', 'repo', 'base', 'patches', 'task', 'state', 'out', 'group', 'project-id',
   'codebase-repo', 'target', 'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'timeout', 'poll-seconds',
-  'device', 'bundle', 'name', 'project', 'by', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config']);
+  'device', 'bundle', 'name', 'project', 'by', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'build-configuration', 'job-name', 'marker', 'android-build-config']);
 const immutable = ['platform', 'repo', 'base', 'patches', 'task', 'group', 'project-id', 'codebase-repo', 'target',
-  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'template-id', 'project-url', 'job-name', 'marker', 'android-build-config'];
+  'dependency', 'carrier-mr', 'carrier-repo', 'chat-id', 'device', 'bundle', 'name', 'project', 'patch-repo', 'host-branch', 'host-build', 'sdk-version', 'build-configuration', 'job-name', 'marker', 'android-build-config'];
 const simple = (value, label) => {
   if (typeof value !== 'string' || !value || /[\s\x00-\x1f]/.test(value) || value.startsWith('-')) throw Error(`invalid ${label}`);
   return value;
@@ -77,9 +77,30 @@ export function parseArgs(argv) {
   return { command, options };
 }
 
+export function iosMBuildSelectors(c) {
+  const configuration = c['build-configuration'] ?? 'InhouseRelease';
+  const bundles = { InhouseRelease: 'com.zhiliaoapp.musically.ep', Release: 'com.zhiliaoapp.musically' };
+  if (!Object.hasOwn(bundles, configuration)) throw Error('--build-configuration must be InhouseRelease or Release for iOS M');
+  if (c.bundle === bundles.InhouseRelease && configuration === 'Release')
+    throw Error('an .ep package requires InhouseRelease; Release with channel Inhouse produces com.zhiliaoapp.musically');
+  if (c.bundle && c.bundle !== bundles[configuration]) throw Error(`--bundle must be ${bundles[configuration]} for ${configuration}`);
+  return { bundle: bundles[configuration], configuration, env: {
+    CUSTOM_CD_APP_NAME: 'Musically', CD_CHANNEL_NAME: 'Inhouse',
+    TTX_BUILD_CONFIGURATION: configuration, CI_CODE_COVERAGE: '0',
+  } };
+}
+
+export const ttbuildForcesCoverage = c => c.platform === 'ios' && (c.target ?? 'm') === 'm';
+
+export function buildPackageArgs(bitsMr, c) {
+  const env = c.platform === 'ios' && (c.target ?? 'm') === 'm' ? iosMBuildSelectors(c).env : { CI_CODE_COVERAGE: '0' };
+  return ['bits', 'mr', 'build-package', '--mr-id', String(bitsMr), '--custom-env', JSON.stringify(env), '--yes'];
+}
+
 export function ttbuildCommand(c) {
   const patchRepo = c['patch-repo'] ?? 'host';
   if (!['host', 'vesdk', 'effectsdk'].includes(patchRepo)) throw Error('invalid patch-repo');
+  if (patchRepo === 'host') throw Error('ttbuild is for SDK-repo changes only; use host Build Package or auto-ci');
   carrierRepository(c['carrier-repo']);
   const branch = unattendedBranch(c.task);
   if (c['host-branch'] && ref(c['host-branch']) !== branch) throw Error('--host-branch must be the host unattended/<task lowercased> branch');
@@ -150,7 +171,8 @@ export function parseReceipt(payload, expected) {
 
 export function hostReceipt(job, payload, expected) {
   if (job.status !== 'success' || job.name !== expected.jobName || job.projectBranch !== expected.branch || job.projectCommit !== expected.hostSha
-    || expected.pipelineId && String(job.pipelineId) !== String(expected.pipelineId)) return null;
+    || expected.pipelineId && String(job.pipelineId) !== String(expected.pipelineId)
+    || expected.baselineJobIds?.includes(String(job.jobId))) return null;
   const matches = [];
   for (const group of Array.isArray(data(payload)) ? data(payload) : []) {
     for (const pkg of group.packages ?? []) {
@@ -235,10 +257,17 @@ export class TikTokPipeline {
     }
     this.c.by = options.by ?? `unattended-${this.c.task}-${process.pid}`;
     this.c.target ??= this.c.platform === 'ios' ? 'm' : 'tiktok';
-    this.c['patch-repo'] ??= 'host'; this.c['host-build'] ??= 'ttbuild';
+    this.c['patch-repo'] ??= 'host';
+    this.c['host-build'] ??= this.c['patch-repo'] !== 'host' ? 'ttbuild'
+      : this.c.platform === 'ios' && this.c.target === 'm' ? 'package' : 'auto-ci';
     if (!['host', 'vesdk', 'effectsdk'].includes(this.c['patch-repo']) || !['ttbuild', 'auto-ci', 'package'].includes(this.c['host-build'])) throw Error('invalid patch-repo/host-build');
     unattendedBranch(this.c.task);
     if (!['ios', 'android'].includes(this.c.platform)) throw Error('platform must be ios or android');
+    if (this.c.platform === 'ios' && this.c.target === 'm') {
+      const selectors = iosMBuildSelectors(this.c);
+      this.c['build-configuration'] = selectors.configuration;
+      this.c.bundle = selectors.bundle;
+    } else if (this.c['build-configuration'] !== undefined) throw Error('--build-configuration is supported only for iOS M');
     if (this.c['carrier-repo'] !== undefined) carrierRepository(this.c['carrier-repo']);
     if (this.c['host-build'] === 'ttbuild') {
       this.c['carrier-repo'] ??= 'tiktok_vesdk';
@@ -373,6 +402,7 @@ export class TikTokPipeline {
   async build() {
     if (this.c['host-build'] !== 'ttbuild') return this.hostBuild();
     const p = this.need('prepare'), carrier = await this.carrier(), command = ttbuildCommand(this.c);
+    if (ttbuildForcesCoverage(this.c)) this.print('ttbuild ios pack -t m forces CI_CODE_COVERAGE=1; it cannot produce a coverage-free M package; verify will reject instrumentation before install.');
     const remote = await this.git(['ls-remote', '--heads', 'origin', `refs/heads/${p.branch}`], p.worktree);
     if (!this.dry && remote.split(/\s/)[0] !== p.sha) throw Error('host branch changed after prepare; refusing build');
     const existing = await this.cli(['codebase', 'mr', 'comment', 'list', '-R', carrier.repo, '--mr-id', carrier.iid]);
@@ -390,7 +420,7 @@ export class TikTokPipeline {
       commentId = result.id ?? result.comment_id ?? result.comment?.id;
     }
     if (this.dry) commentId = '<COMMENT_ID>'; else id(commentId, 'trigger comment id');
-    return { ...carrier, route: this.c['patch-repo'] === 'host' ? 'host-ttbuild' : 'sdk-ttbuild', command,
+    return { ...carrier, route: 'sdk-ttbuild', command, coverageForced: ttbuildForcesCoverage(this.c) ? '1' : null,
       branch: unattendedBranch(this.c.task), commentId: String(commentId), notBefore, hostSha: p.sha };
   }
   async hostBuild() {
@@ -406,14 +436,21 @@ export class TikTokPipeline {
       notBefore: this.state.preparing.started ?? mr.notBefore, command: `host-ci ${p.branch} ${p.sha}`,
       jobName: c['job-name'] ?? (['m', 'MT', 'musically'].includes(c.target) ? 'build_m' : 'build_t') };
     if (c['host-build'] === 'package') {
-      id(c['template-id'], 'checked Build Package template id');
-      if (!c['project-url']) throw Error('package trigger needs checked --project-url');
-      await this.cli(['bits', 'client', 'workflow', 'pipeline', 'get-template-params', '--template-id', c['template-id']]);
       if (!this.dry && this.state.hostTriggerPending) throw Error('previous host trigger uncertain; reconcile its pipeline before retrying');
+      const groups = await this.cli(['bits', 'mr', 'packages', '--project-id', c['project-id'], '--mr-iid', record.iid]);
+      record.baselineJobIds = [...new Set(objects(data(groups)).flatMap(pkg => {
+        try { return new URL(pkg.job_url).searchParams.getAll('jobId'); } catch { return []; }
+      }))];
+      record.notBefore = Math.floor(this.now() / 1000) * 1000;
+      const args = buildPackageArgs(mr.bitsMr, c);
+      record.command = ['bytedcli', '--no-auto-upgrade', '--json', ...args].map(quote).join(' ');
       this.state.hostTriggerPending = true; this.save();
-      const result = data(await this.cli(['bits', 'client', 'workflow', 'pipeline', 'trigger-template', '--template-id', c['template-id'],
-        '--project-id', c['project-id'], '--project-branch', p.branch, '--project-url', c['project-url'], '--env', '{"CI_CODE_COVERAGE":"0"}']));
-      record.pipelineId = this.dry ? '<PIPELINE_ID>' : id(result.pipelineId ?? result.pipeline_id, 'triggered host pipeline id');
+      const result = data(await this.cli(args));
+      if (!this.dry && (result.dry_run !== false || String(result.mr_id) !== String(mr.bitsMr)
+        || String(result.project_id) !== String(c['project-id']) || String(result.mr_iid) !== record.iid))
+        throw Error('Build Package trigger identity/outcome unconfirmed; reconcile MR packages before retrying');
+      // The installed CLI returns MR identity and a response, not a guaranteed pipeline ID.
+      // waitHost binds a new exact-commit producer/package, excluding pre-trigger jobs.
       record.coverageRequested = '0'; delete this.state.hostTriggerPending;
     }
     return record;
@@ -648,26 +685,32 @@ Required for prepare/run: --platform ios|android --base BRANCH --patches DIR --t
   --state /task/unattended-state.json or --out /task (outside all worktrees)
 MR: --group BITS_SPACE --project-id GITLAB_ID --codebase-repo GROUP/REPO
 Build: --patch-repo host|vesdk|effectsdk (default host), --target t|m (iOS, default m)
-  --host-build ttbuild|auto-ci|package (default ttbuild, including host-only patches).
-  ttbuild always uses a Bits-linked tiktok_vesdk WIP --carrier-mr BITS_ID;
+  --host-build package|auto-ci|ttbuild. iOS host M defaults to package; other hosts to auto-ci.
+  SDK-repo changes default to ttbuild; host-only ttbuild is refused.
+  iOS M --build-configuration InhouseRelease|Release (default InhouseRelease):
+    InhouseRelease selects com.zhiliaoapp.musically.ep (MusicallyInhouseRelease).
+    Release selects com.zhiliaoapp.musically. Asking for .ep with Release is refused.
+    Both use CUSTOM_CD_APP_NAME=Musically, CD_CHANNEL_NAME=Inhouse, CI_CODE_COVERAGE=0.
+  Host Build Package invokes the installed CLI:
+    bytedcli --no-auto-upgrade --json bits mr build-package --mr-id HOST_BITS_ID
+    --custom-env '{"CUSTOM_CD_APP_NAME":"Musically","CD_CHANNEL_NAME":"Inhouse","TTX_BUILD_CONFIGURATION":"InhouseRelease","CI_CODE_COVERAGE":"0"}' --yes
+  ttbuild uses a Bits-linked tiktok_vesdk WIP --carrier-mr BITS_ID;
   --carrier-repo tiktok_vesdk (default; ies/tiktok_vesdk is the full CLI name).
   Every other carrier repo is refused. Never use a host MR as the carrier.
   ttbuild <platform> pack -t TARGET -tb unattended/<task lowercased>
   --host-branch, if supplied, must equal that host branch.
   SDK patches require an actual SDK --repo and add -db <vesdk|effectsdk>=unattended/<task>.
   --dependency name=BRANCH (repeatable) adds another SDK branch dependency.
-  Android --sdk-version name=VERSION (repeatable or comma-separated) pins prebuilt SDKs:
-  ttbuild android pack -t MT -tb unattended/<task> -dv vesdk=VERSION,effect=VERSION
+  Android --sdk-version name=VERSION (repeatable or comma-separated) pins prebuilt SDKs.
   Branch dependencies and version pins must name different SDKs. -dv is Android-only.
-  Host-only fallback: --host-build auto-ci observes the host WIP MR producer, or
-  --host-build package --template-id CHECKED_BUILD_PACKAGE_ID --project-url REPO_URL
-  invokes bytedcli bits client workflow pipeline trigger-template --template-id ID
-  --project-id ID --project-branch unattended/<lowercase task> --project-url URL
-  --env '{"CI_CODE_COVERAGE":"0"}'. Verify the Build Package template ID through normal CLI first.
+  ttbuild ios pack -t m forces CI_CODE_COVERAGE=1: build_m ignores CUSTOM_CI_CODE_COVERAGE=False;
+  -cg cc only enables coverage; -tp is Effect-only. It cannot produce a coverage-free M package;
+  verify will reject instrumentation before install. No supported coverage-disable ttbuild flag.
+  --host-build auto-ci observes the host WIP MR producer without a build trigger.
   --job-name NAME pins the producer (default build_m/build_t according to target).
 Wait: --timeout MIN (default 90) --poll-seconds N (default 30) [--chat-id ID (read-only)]
   Host CI matches MR, commit, producer job and package URL; version comes from the artifact.
-  ttbuild matches the carrier's bot receipt for both host-only and SDK patches. No blind build/comment retries.
+  ttbuild matches the carrier's bot receipt for SDK patches. No blind build/comment retries.
 Verify: mandatory before any install, checks compiled code and known LLVM/gcov/JaCoCo coverage signatures.
   iOS --marker TEXT (repeatable, each named verbatim in patches/README.md; default TTK_UNATTENDED_TEST).
   Android checks a retained static final boolean BuildConfig.TTK_UNATTENDED_TEST=true in DEX,
