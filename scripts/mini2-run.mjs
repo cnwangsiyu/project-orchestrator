@@ -551,7 +551,7 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
   if (fs.lstatSync(waiverFile,{throwIfNoEntry:false})) {
     throw recoveryError('owner-waiver-pending','artifact waiver must be completed by the rules owner');
   }
-  if (candidate) return recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,runRemote,runControl});
+  if (candidate) return recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,stopOwned,runRemote,runControl});
   let collected;
   try { collected=JSON.parse(await runRemote('collect',{runId:intent.runId,artifacts:[]})); }
   catch (error) {
@@ -562,7 +562,7 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
       if (state?.state !== 'launched') throw error;
       const exact=await readPendingCandidate(slot);
       if (exact.runId!==intent.runId || exact.generation!==intent.lease.generation || exact.by!==by) throw Error('aborted lease identity mismatch');
-      return recoverPendingRun({out,scope,slot,by,intent,summary,manual:true,noArtifacts:false,runRemote,runControl});
+      return recoverPendingRun({out,scope,slot,by,intent,summary,manual:true,noArtifacts:false,stopOwned,runRemote,runControl});
     }
     if (receipt.runId!==intent.runId || receipt.clean!==true || receipt.neverLaunched!==true) throw error;
     return returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,{neverLaunched:true});
@@ -627,7 +627,7 @@ async function recoverWaivedRun({out,scope,slot,by,intent,summary,waiverFile,app
   return returnReconciled(out,scope,slot,by,intent,summary,cleaned,runControl,evidence,'return-pending');
 }
 
-async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,runRemote,runControl}) {
+async function recoverPendingRun({out,scope,slot,by,intent,summary,manual,noArtifacts,stopOwned=false,runRemote,runControl}) {
   const {runId}=intent;
   const request=async (operation,data) => JSON.parse(await runRemote(operation,data,
     manual?{maskScope:scope,errorFile:path.join(out,'recovery-error.log')}:undefined));

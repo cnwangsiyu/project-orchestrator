@@ -617,6 +617,31 @@ try {
   assert.equal(summary.autoReconciled,true);
   assert.equal(await reconcileRun(out,by,{runRemote,runControl}),0);
   assert.deepEqual(calls,['inspect','inspect','inspect','clean']);
+
+  // Dead-owner recovery must cancel this exact launched run before returning
+  // its pending generation; ordinary reconciliation above never cancels it.
+  fs.mkdirSync(hold,{recursive:true});
+  write(path.join(hold,'lease.json'),lease);
+  write(path.join(pending,'pending.json'),{lease});
+  const stopped=[];
+  const stopRemote=async (op,data)=>{
+    stopped.push(op);
+    if (op==='inspect') {
+      assert.deepEqual(data,{runs:[{runId,slot}],probe:false});
+      return JSON.stringify([{runId,state:stopped.length===1?'launched':'clean',
+        scratch:[],receipt:{runId,clean:true}}]);
+    }
+    if (op==='request_cancel') {
+      assert.deepEqual(data,{runId,slot});
+      return JSON.stringify({runId,requested:true});
+    }
+    assert.equal(op,'collect');
+    assert.deepEqual(data,{runId,artifacts:[]});
+    return JSON.stringify({receipt:{runId,exit:143}});
+  };
+  assert.equal(await reconcileRun(out,by,{candidate,stopOwned:true,runRemote:stopRemote,runControl}),0);
+  assert.deepEqual(stopped,['inspect','request_cancel','collect','inspect']);
+  assert.equal(fs.existsSync(pending),false,'return only the cancelled run\'s pending generation');
 } finally { fs.rmSync(recovery,{recursive:true,force:true}); }
 
 // A lost execute reply does not replay the build or conceal the transport error without a receipt.
