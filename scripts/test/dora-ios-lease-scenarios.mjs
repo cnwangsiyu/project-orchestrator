@@ -133,8 +133,24 @@ try {
     assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
     staysForeground = false;
     checks = [];
-    await assert.rejects(f.actions['open-url']({ bundle, url }), /after URL dispatch/);
+    const fallback = 'fixturescheme://openShoot';
+    await assert.rejects(f.actions['open-url']({ bundle, url, 'fallback-url': fallback }), /after URL dispatch/);
     assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
+    checks = [];
+    isForeground = true;
+    f.bdc.openUrl = async (id, target) => {
+      assert.equal(id, bundle);
+      checks.push(target);
+      if (target === url) throw new Error('BDC command did not confirm success');
+      assert.equal(target, fallback);
+    };
+    const retried = await f.actions['open-url']({ bundle, url, 'fallback-url': fallback });
+    assert.equal(retried.fallbackUsed, true);
+    assert.deepEqual(checks, ['foreground', url, 'foreground', fallback, 'foreground']);
+    checks = [];
+    f.bdc.openUrl = async () => { checks.push('open-url'); throw new Error('private BDC: timed out'); };
+    await assert.rejects(f.actions['open-url']({ bundle, url, 'fallback-url': fallback }), /timed out/);
+    assert.deepEqual(checks, ['foreground', 'open-url']);
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
   }
@@ -159,6 +175,8 @@ try {
     assert.equal(evidence.text, observation.text);
     assert.deepEqual(evidence.buttons, observation.buttons);
     assert(fs.readFileSync(launch.prompt.screenshot.path).equals(png));
+    const observed = await f.actions.alert({ bundle, 'observe-only': 'true', 'alert-proof': path.join(dir, 'observed-proof.json') });
+    assert(!tapped && fs.existsSync(observed.prompt.screenshot.path));
     await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
     assert(tapped);
     assert.deepEqual(f.receipt.permissionGrants, [{ bundle, at: new Date(1_800_000_000_000).toISOString(),

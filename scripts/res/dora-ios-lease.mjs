@@ -20,7 +20,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   launch | terminate | get-current-app --bundle BUNDLE
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
-  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL
+  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--fallback-url SAME_ROUTE_WITHOUT_QUERY]
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -57,7 +57,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof'] : verb === 'launch' ? ['alert-proof'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -277,8 +277,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       return { bundle, outcome: 'ACKNOWLEDGED', alerts };
     },
-    async 'open-url'({ bundle, url }) {
-      timeFor(120_000);
+    async 'open-url'({ bundle, url, 'fallback-url': fallback }) {
+      timeFor(fallback ? 210_000 : 120_000);
       const app = await own(bundle);
       let parsed;
       if (typeof url === 'string' && /^[a-z][a-z0-9+.-]{0,63}:\/\/[^\s\\]+$/i.test(url)) {
@@ -288,16 +288,26 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       need(parsed && parsed.hostname && !parsed.username && !parsed.password && !parsed.port && !url.includes('#')
         && !['http', 'https', 'file', 'data', 'javascript', 'tel', 'sms', 'mailto', 'facetime', 'itms', 'itms-apps', 'app-settings'].includes(scheme)
         && app.urlSchemes?.includes(scheme), 'Dora open-url requires a custom URL scheme declared by the verified IPA');
-      await observe(async timeout => {
+      if (fallback) need(parsed.search && fallback === url.split('?')[0],
+        'Dora fallback must be the same custom URL route without its query');
+      const dispatch = target => observe(async timeout => {
         need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
         await gate();
         await guardApp(app);
         await gate();
-        await bdc.openUrl(bundle, url, budget(35_000));
+        await bdc.openUrl(bundle, target, budget(35_000));
       });
+      let fallbackUsed = false;
+      try { await dispatch(url); } catch (error) {
+        if (!fallback || error.message !== 'BDC command did not confirm success') throw error;
+        const before = await observe(timeout => bdc.alert(bundle, timeout));
+        need(!before.text && !before.probe, 'Dora fallback refused because the alert state is not clear');
+        fallbackUsed = true;
+        await dispatch(fallback);
+      }
       let evidence;
       need(await foreground(bundle, value => { evidence = value; }), 'the owned app was not verified in the foreground after URL dispatch');
-      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence };
+      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence, ...(fallback && { fallbackUsed }) };
     },
     async terminate({ bundle }) {
       timeFor(100_000);
@@ -336,10 +346,16 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       writeNew(out, text);
       return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds: Number(seconds) };
     },
-    async alert({ bundle, button, 'alert-proof': proof }) {
+    async alert({ bundle, button, 'alert-proof': proof, 'observe-only': observeOnly }) {
       const app = await own(bundle);
       timeFor(120_000);
       if (proof) alertPaths(proof);
+      if (observeOnly !== undefined) {
+        need(observeOnly === 'true' && proof && !button, 'observe-only alert requires an evidence path and no named button');
+        const before = await observe(timeout => bdc.alert(bundle, timeout));
+        need(!before.probe, 'Dora iOS could not verify the alert state');
+        return { bundle, ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0) }) };
+      }
       return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button,
         proof ? (before, _choice, index) => captureAlert(bundle, proof, before, index) : undefined,
         proof ? grant => (receipt.permissionGrants ??= []).push({ bundle, at: new Date(now()).toISOString(), ...grant })
