@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { land, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
+import { land, preflight, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 import { landingChainFile, followLandingChain } from '../lib/landing-chain.mjs';
 import { processIdentityActive } from '../lib/process-identity.mjs';
-import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch } from '../lib/landing-batch.mjs';
+import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch, landingTurn, markLandingPublication } from '../lib/landing-batch.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'landing-concurrency-')));
@@ -33,6 +33,8 @@ function fixture(name) {
   write(live, 'scripts/lib/kit-releases.mjs', '// fixture\n');
   write(live, 'scripts/res/test/.keep', '');
   write(live, 'scripts/test/pipeline-invariants.mjs', '// invariant fixture\n');
+  write(live, 'scripts/test/mini2-scenarios.mjs', "// references/devices.md is read by the simulated native suite\nconst guide = 'references/devices.md';\n");
+  write(live, 'references/devices.md', Array.from({length: 20}, (_, i) => `line ${i}\n`).join(''));
   for (const name of ['alpha', 'beta']) {
     write(live, `scripts/${name}.mjs`, `export const value = '${name}';\n`);
     write(live, `scripts/test/${name}-scenarios.mjs`, `import '../${name}.mjs';\n`);
@@ -42,13 +44,13 @@ function fixture(name) {
 import {setTimeout as sleep} from 'node:timers/promises';
 const args=process.argv.slice(2), names=args[args.indexOf('--files')+1].split(',');
 const marker=${JSON.stringify(path.join(dir, 'gates'))};
-fs.appendFileSync(marker,JSON.stringify({names,started:Date.now(),pid:process.pid})+'\\n');
+fs.appendFileSync(marker,JSON.stringify({names,priority:args.includes('--priority'),started:Date.now(),pid:process.pid})+'\\n');
 const delayFile=${JSON.stringify(path.join(dir, 'delay'))};
 if(fs.existsSync(delayFile)) await sleep(Number(fs.readFileSync(delayFile,'utf8')));
 const holdFile=${JSON.stringify(path.join(dir, 'gate-hold'))};
 while(fs.existsSync(holdFile)) await sleep(25);
 fs.appendFileSync(${JSON.stringify(path.join(dir, 'gate-finishes'))},JSON.stringify({names,finished:Date.now()})+'\\n');
-const results=names.map(file=>({file,place:'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
+const results=names.map(file=>({file,place:file==='mini2-scenarios.mjs'?'mini2':'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
 for(const row of results) if(!row.pass) row.exit=1;
 fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify({results}));
 if(results.some(row=>!row.pass))process.exitCode=1;
@@ -140,6 +142,49 @@ try {
   const siblingCache = path.join(inputs.dir, 'sibling-receipts');
   saveSuiteReceipts(siblingCache, dependency, initial, [{ file: specs[0].name, place: 'devbox', pass: true, exit: 0, error: null, durationSec: 1 }]);
   assert.equal(findSuiteReceipts(siblingCache, tree, sibling, initial).size, 0, 'a sibling commit is not reusable');
+
+  const priorityState = path.join(root, 'priority-state');
+  const normal = registerLanding(priorityState, { taskId: 'normal' }, warningOptions);
+  const urgent = registerLanding(priorityState, { taskId: 'urgent' }, { ...warningOptions, opts: { ...warningOptions.opts, priority: true } });
+  assert.equal(landingTurn(priorityState, normal), false);
+  claimLandingBatch(priorityState, normal); markLandingPublication(normal, true);
+  claimLandingBatch(priorityState, urgent); markLandingPublication(urgent, true);
+  assert.equal(landingTurn(priorityState, normal, true), false);
+  assert.equal(landingTurn(priorityState, urgent, true), true);
+
+  // Worker preflight receipts cross private merge identities but not changes
+  // to the suite inputs. A docs-only upstream edit is a different tree.
+  const checked = fixture('preflight');
+  const work = checked.task('worker', 'scripts/alpha.mjs', 'export const value = 42;');
+  const changedMain = checked.task('upstream', 'references/devices.md', 'new unrelated documentation');
+  const preflightReceipt = await preflight({ task: work.tree }, { shared: checked.shared });
+  assert.equal(git(checked.remote, 'rev-parse', 'main'), checked.previous, 'preflight never publishes');
+  const proof = JSON.parse(fs.readFileSync(preflightReceipt));
+  assert.deepEqual(Object.keys(proof.fingerprints), ['alpha-scenarios.mjs']);
+  assert.equal(proof.commit, work.sha);
+  git(changedMain.tree, 'push', 'origin', 'HEAD:main');
+  const board = spawnSync(process.execPath, [new URL('../board.mjs', import.meta.url).pathname, 'set', 'worker', '--project', 'orchestrator', '--landing-priority'],
+    { env: { ...process.env, RULES_SHARED: checked.shared }, encoding: 'utf8' });
+  assert.equal(board.status, 0, board.stderr);
+  const published = await checked.invoke(work);
+  assert.notEqual(published, proof.tip);
+  assert.equal(checked.gates().length, 1, 'publication reuses worker suite receipts despite a different merge tree');
+
+  // While a gate is running, an upstream edit to a different hunk of the same
+  // reference document must not repeat either Linux or native checks.
+  const docs = fixture('docs-recheck');
+  const guide = fs.readFileSync(path.join(docs.live, 'references/devices.md'), 'utf8');
+  const docsWork = docs.task('docs-worker', 'references/devices.md', guide.replace('line 0', 'task 0'), 'alpha-scenarios.mjs,mini2-scenarios.mjs');
+  const docsUpstream = docs.task('docs-upstream', 'references/devices.md', guide.replace('line 19', 'upstream 19'));
+  write(docs.dir, 'gate-hold', 'held');
+  const pendingDocs = docs.invoke(docsWork);
+  await wait(() => docs.gates().length === 1);
+  git(docsUpstream.tree, 'push', 'origin', 'HEAD:main');
+  const recheckStart = performance.now();
+  fs.unlinkSync(path.join(docs.dir, 'gate-hold'));
+  await pendingDocs;
+  assert.equal(docs.gates().length, 1);
+  console.log(`MEASURE doc-overlap gate completed to publication: ${((performance.now() - recheckStart) / 1000).toFixed(3)}s; additional suite dispatches: 0`);
 
   const batch = fixture('batch');
   const a = batch.task('a', 'a.md', 'a', 'alpha-scenarios.mjs'), b = batch.task('b', 'b.md', 'b', 'beta-scenarios.mjs');
@@ -268,5 +313,22 @@ await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)}
     assert.equal(await followLandingChain(racedFile, request, new URL('../land.mjs', import.meta.url).pathname), terminal.revision);
     assert.ok(publishedBetweenReadAndProbe, 'the terminal receipt was published after the stale running read');
   } finally { fs.openSync = openFile; fs.readFileSync = readFile; }
+  const orphan = fixture('orphan'); write(orphan.dir, 'delay', '2000');
+  const orphanTask = orphan.task('orphan-task', 'orphan.md', 'orphan', 'alpha-scenarios.mjs');
+  const orphanRequest = { tree: orphanTask.tree, live: orphan.live, shared: orphan.shared, opts: orphanTask.opts };
+  const orphanState = landingChainFile(orphan.shared, orphanRequest);
+  const orphanProgram = `import {followLandingChain} from ${JSON.stringify(new URL('../lib/landing-chain.mjs', import.meta.url).href)};
+    await followLandingChain(${JSON.stringify(orphanState)}, ${JSON.stringify(orphanRequest)},
+      ${JSON.stringify(new URL('../land.mjs', import.meta.url).pathname)}, { notices: [{ taskId: 'orphan-task', project: 'orchestrator' }] });`;
+  const orphanCaller = spawn(process.execPath, ['--input-type=module', '-e', orphanProgram], { stdio: 'ignore' });
+  await wait(() => orphan.gates().length === 1);
+  const owner = JSON.parse(fs.readFileSync(orphanState)).owner;
+  assert.ok(processIdentityActive(owner));
+  orphanCaller.kill('SIGKILL'); process.kill(owner.pid, 'SIGKILL');
+  await wait(() => JSON.parse(fs.readFileSync(orphanState)).status === 'orphaned');
+  const orphanBoard = JSON.parse(fs.readFileSync(path.join(orphan.shared, 'projects/orchestrator/board.json')));
+  assert.ok(orphanBoard.tasks.some(row => row.id === 'orphan-task-landing-failed' && row.state === 'blocked'));
+  assert.equal(git(orphan.remote, 'rev-parse', 'main'), orphan.previous);
+
   console.log('PASS landing concurrency: input receipts, union gates, overlap, bisection and detached reattachment');
 } finally { fs.rmSync(root, {recursive:true,force:true}); }

@@ -532,6 +532,24 @@ class DynamicMini2Tests(unittest.TestCase):
         m.atomic(self.root/"mini2-metrics.json",self.sample)
         with self.assertRaisesRegex(ValueError,"fifo"): self.take()
 
+    def test_priority_passes_normal_waiter_but_not_an_older_priority(self):
+        queue=self.root/"mini2-waiters"; queue.mkdir()
+        head=queue/"0000-head.json"
+        waiter=dict(pid=os.getpid(),controller=os.getpid(),host=os.uname().nodename,
+                    at=self.now,cost=[4,8,16],need="cmake-native",bypasses=0)
+        m.atomic(head,waiter)
+        with self.assertRaisesRegex(ValueError,"fifo"): self.take()
+        claimed=self.take(priority=True); self.release(claimed)
+        m.atomic(head,{**waiter,"priority":True})
+        with self.assertRaisesRegex(ValueError,"fifo"): self.take(priority=True)
+        self.assertEqual(list(queue.glob("*.json")), [head])
+
+    def test_cancelled_claim_removes_its_ticket_without_creating_a_lease(self):
+        stop=self.root/"stop-claim"; stop.touch()
+        with self.assertRaisesRegex(ValueError,"admission cancelled"): self.take(cancel_file=str(stop))
+        self.assertEqual(list((self.root/"mini2-waiters").glob("*.json")), [])
+        self.assertEqual(list(m.lease_holds(self.root)), [])
+
     def test_legacy_holder_and_named_id_remain_compatible(self):
         first=self.take(resource=m.SLOT)
         with self.assertRaisesRegex(ValueError,"held"): self.take(resource=m.SLOT)

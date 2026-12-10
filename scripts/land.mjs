@@ -20,10 +20,11 @@ import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.m
 import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, passingRemoteRow } from './lib/suite-receipts.mjs';
 import { processIdentityActive } from './lib/process-identity.mjs';
-import { landingChainFile, followLandingChain, ownLandingChain } from './lib/landing-chain.mjs';
+import { landingChainFile, followLandingChain, ownLandingChain, watchLandingChain } from './lib/landing-chain.mjs';
 import { registerLanding, claimLandingBatch, finishLandingBatch, isolateLandingBatch,
-  landingBatchWarnings, markLandingBatchGating } from './lib/landing-batch.mjs';
+  landingBatchWarnings, markLandingBatchGating, landingTurn, markLandingPublication } from './lib/landing-batch.mjs';
 
+import { landingPriority, landingFailure, landingFlake } from './lib/landing-notices.mjs';
 import { readBriefContract } from './lib/launch-contract.mjs';
 import { readRecords } from './lib/global-rules.mjs';
 import { reviewField } from './lib/review-contract.mjs';
@@ -33,11 +34,12 @@ import { checkReviewGrowth } from './lib/review-growth.mjs';
 const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --changed | --all]
        land.mjs --ready [--tasks A,B,C] [--commit TASK=SHA ...]
        land.mjs --tasks A,B,C [--commit TASK=SHA ...]
+       land.mjs --preflight [--task DIR] [--commit SHA] [--priority]
        [--message TEXT] [--project SLUG] [--review-scope FEATURE] [--rules-push] [--no-switch] [--reload-hubs] [--dry-run]
        [--explain-failures | --no-explain-failures]
-       [--keep-going] [--accept-not-run NAME,...] [--retry]
+       [--keep-going] [--accept-not-run NAME,...] [--retry] [--priority]
 Runs the kit landing flow against origin/main; the default gate is --changed.
-Failed suites are compared with the clean merge base by default.
+Failed suites are compared in isolation on clean main by default.
 Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
 const mainRef = 'refs/remotes/origin/main';
 const fetchMain = ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/main:${mainRef}`];
@@ -127,6 +129,8 @@ function cloneForLanding(source, target, useHooks) {
   git(path.dirname(target), 'clone', '--quiet', '--shared', '--no-checkout', '--no-tags', source, target);
   git(target, 'remote', 'set-url', 'origin', url(origin));
   git(target, 'remote', 'set-url', '--push', 'origin', url(push));
+  // The clone initially points origin/main at the local source, not the real origin.
+  git(target, 'update-ref', '-d', mainRef);
   git(target, 'config', '--local', 'core.hooksPath', useHooks);
   // Worktree-local identities in the source repo are not picked up by clone.
   for (const setting of ['user.name', 'user.email']) {
@@ -211,56 +215,68 @@ const retryableGate = message => Object.assign(Error(`${message}; retry with --r
 const infraDetail = rows => [...new Set(rows.filter(row => row.status === 'INFRA RETRYABLE' || row.error === 'REMOTE_UNAVAILABLE')
   .map(row => `${suiteTarget(row.file)}: ${typeof row.reason === 'string' && /^[a-z0-9-]+$/.test(row.reason) ? row.reason : 'transport unavailable'}`))].join(', ');
 
-async function explainGateFailures({ root, live, run, base, tip, rows, env, round, signal }) {
+async function explainGateFailures({ root, run, base, tip, rows, env, round, signal, opts, shared }) {
   const failed = [...new Set(rows.filter(ranAndFailed).map(row => row.file))];
   if (!failed.length) return;
-  const mergeBase = git(root, 'merge-base', base, tip);
   const clean = path.join(run, `baseline-${round}`);
-  const report = path.join(run, `baseline-suites-${round}.json`);
-  try {
-    git(root, 'worktree', 'add', '--quiet', '--detach', clean, mergeBase);
-    const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry',
-      '--files', failed.join(','), ...gatePlanArgs(live, failed), '--report', report];
-    result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
-    const checked = await executeGate(clean, argv.slice(1), env, signal);
+  const registry = gateRegistry(root);
+  const snapshots = suiteInputSnapshots(root, base, registry.filter(suite => failed.includes(suite.name)));
+  const flakeDir = path.join(path.dirname(run), 'flakes');
+  fs.mkdirSync(flakeDir, { recursive: true, mode: 0o700 });
+  const isolatedArgs = (file, report) => ['--on', 'devbox', '--no-local-retry', '--files', file,
+    '--shards', '1', '--parallel', '1', ...(opts.priority ? ['--priority'] : []), '--report', report];
+  const checkedRow = async (tree, revision, file, report) => {
+    const checked = await executeGate(tree, isolatedArgs(file, report), env, signal);
     signal.throwIfAborted();
-    const baseline = readGateRows(report) ?? [];
-    if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
-      throw Error(`baseline suite changed its checkout; retained: ${clean}`);
-    }
-    for (const file of failed) {
-      const matches = baseline.filter(row => row.file === file);
-      const row = matches.length === 1 ? matches[0] : null;
-      const transportConfirmed = !checked.error && !checked.signal && checked.status !== null
-        && (checked.status === 0 || checked.status === 1 && baseline.some(ranAndFailed));
-      const candidate = rows.find(row => row.file === file);
-      const confirmed = transportConfirmed && row && row.place === suiteTarget(file)
-        && (passingRemoteRow(row) || ranAndFailed(row));
-      let classification = confirmed ? row.pass ? 'UNCONFIRMED' : 'pre-existing' : 'UNCONFIRMED';
-      if (confirmed && passingRemoteRow(row) && row.place === suiteTarget(file)) {
-        const isolationReport = path.join(run, `isolation-${round}-${failed.indexOf(file)}.json`);
-        const isolatedArgs = ['--on', 'devbox', '--no-local-retry', '--files', file,
-          '--shards', '1', '--parallel', '1', '--report', isolationReport];
-        result('ISOLATION', 'RUN', `${file} on ${tip}; receipt: ${isolationReport}`);
-        const isolated = await executeGate(root, isolatedArgs, env, signal);
-        signal.throwIfAborted();
-        const isolatedRows = readGateRows(isolationReport);
-        const isolatedRow = isolatedRows?.length === 1 && isolatedRows[0].file === file ? isolatedRows[0] : null;
-        const cleanCandidate = head(root) === tip && !git(root, 'status', '--porcelain');
-        const transport = !isolated.error && !isolated.signal && cleanCandidate && ranAndFailed(candidate)
-          && isolatedRow?.place === candidate.place;
-        if (transport && isolated.status === 0 && passingRemoteRow(isolatedRow)) {
-          const original = { ...candidate };
-          Object.assign(candidate, isolatedRow, { status: 'FLAKE', isolationReceipt: isolationReport, originalFailure: original });
-          classification = 'FLAKE (passed in isolation)';
-        } else if (transport && isolated.status === 1 && ranAndFailed(isolatedRow)) classification = 'caused by this change';
+    const receipts = readGateRows(report);
+    const row = receipts?.length === 1 && receipts[0].file === file && receipts[0].place === suiteTarget(file) ? receipts[0] : null;
+    if (checked.error || checked.signal || head(tree) !== revision || git(tree, 'status', '--porcelain')) return null;
+    return checked.status === 0 && passingRemoteRow(row) || checked.status === 1 && ranAndFailed(row) ? row : null;
+  };
+  let baselineAdded = false;
+  try {
+    for (const [index, file] of failed.entries()) {
+      let classification = 'UNCONFIRMED';
+      let baselineReport = path.join(run, `baseline-suites-${round}-${index}.json`);
+      const record = path.join(flakeDir, `${snapshots.get(file).fingerprint}.json`);
+      try {
+        const known = JSON.parse(fs.readFileSync(record, 'utf8'));
+        if (known.file === file && known.baselineReport) baselineReport = path.resolve(known.baselineReport);
+      } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
+      let baseline;
+      if (baselineReport.startsWith(path.dirname(run) + path.sep) && !baselineReport.startsWith(run + path.sep)) {
+        const proof = readGateRows(baselineReport);
+        if (proof?.length === 1 && proof[0].file === file && proof[0].place === suiteTarget(file) && passingRemoteRow(proof[0])) baseline = proof[0];
       }
-      result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
+      if (baseline) result('BASELINE', 'REUSED', `${file}; receipt: ${baselineReport}`);
+      else {
+        baselineReport = path.join(run, `baseline-suites-${round}-${index}.json`);
+        if (!baselineAdded) { git(root, 'worktree', 'add', '--quiet', '--detach', clean, base); baselineAdded = true; }
+        else if (git(clean, 'status', '--porcelain')) throw Error(`baseline suite changed its checkout; retained: ${clean}`);
+        result('BASELINE', 'RUN', `${base}; ${file}; receipt: ${baselineReport}`);
+        baseline = await checkedRow(clean, base, file, baselineReport);
+      }
+      if (ranAndFailed(baseline)) classification = 'pre-existing';
+      if (passingRemoteRow(baseline)) {
+        const isolationReport = path.join(run, `isolation-${round}-${index}.json`);
+        result('ISOLATION', 'RUN', `${file} on ${tip}; receipt: ${isolationReport}`);
+        const isolated = await checkedRow(root, tip, file, isolationReport);
+        if (passingRemoteRow(isolated)) {
+          const candidate = rows.find(row => row.file === file);
+          const original = { ...candidate };
+          Object.assign(candidate, isolated, { status: 'FLAKE', baselineReceipt: baselineReport, isolationReceipt: isolationReport, originalFailure: original });
+          replaceRegularFile(record, JSON.stringify({ file, base, baselineReport, isolationReport }) + '\n');
+          landingFlake(shared, { file, base, baselineReport, isolationReport });
+          classification = 'FLAKE (passed in isolation)';
+        } else if (ranAndFailed(isolated)) classification = 'caused by this change';
+      }
+      result('BASELINE', 'INFO', `${file}: ${classification}; base ${base}; receipt: ${baselineReport}`);
     }
-    if (checked.error || checked.signal) result('BASELINE', 'INFO', 'comparison did not finish normally');
-    git(root, 'worktree', 'remove', clean);
   } catch (error) {
+    signal.throwIfAborted();
     for (const file of failed) result('BASELINE', 'INFO', `${file}: UNCONFIRMED; ${error.message}; inspect ${clean}`);
+  } finally {
+    if (baselineAdded && !git(clean, 'status', '--porcelain')) git(root, 'worktree', 'remove', clean);
   }
 }
 
@@ -290,22 +306,39 @@ function checkLandingRules(root, changedFiles, shared, mode) {
   }
 }
 
-async function runGate(root, live, run, base, tip, opts, round, signal) {
-  const registry = suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
+function gateRegistry(root) {
+  return suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
     .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
-  const defaults = registry.filter(s => !s.targeted).map(s => s.name);
-  const explicit = opts.suites ? [...new Set(opts.suites.split(','))] : null;
-  const list = explicit ?? (opts.all ? null : landingSuites(registry, delta(root, base, tip)));
-  const expected = list ?? defaults;
-  for (const name of expected) if (!registry.some(s => s.name === name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
-  const report = path.join(run, `suites-${round}.json`);
+}
+
+function planGate(root, run, base, tip, opts, evidence) {
+  const registry = gateRegistry(root);
+  const list = opts.expected ?? (opts.suites ? [...new Set(opts.suites.split(','))] :
+    opts.all ? null : landingSuites(registry, delta(root, base, tip), root));
+  const expected = list ?? registry.filter(s => !s.targeted).map(s => s.name);
   const receipts = path.join(path.dirname(run), 'receipts');
   const snapshots = suiteInputSnapshots(root, tip, registry.filter(suite => expected.includes(suite.name)));
-  const reused = opts['fresh-gate'] ? new Map() : findSuiteReceipts(receipts, root, tip, snapshots);
+  for (const name of expected) if (!snapshots.has(name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
+  const reused = new Map();
+  for (const [name, snapshot] of snapshots) {
+    const proof = evidence.get(name);
+    if (proof?.fingerprint === snapshot.fingerprint) reused.set(name, { ...proof.row,
+      status: proof.row.status === 'FLAKE' ? 'FLAKE' : 'REUSED', reusedFrom: proof.report, durationSec: 0 });
+  }
+  if (!opts['fresh-gate'] && expected.some(name => !reused.has(name))) {
+    const missing = new Map([...snapshots].filter(([name]) => !reused.has(name)));
+    for (const [name, row] of findSuiteReceipts(receipts, root, tip, missing, opts.subjects)) reused.set(name, row);
+  }
+  return { expected, receipts, snapshots, reused, pending: expected.filter(name => !reused.has(name)) };
+}
+
+async function runGate(root, live, run, base, tip, opts, round, signal, plan, evidence) {
+  const { expected, receipts, snapshots, reused, pending } = plan;
+  const report = path.join(run, `suites-${round}.json`);
   for (const row of reused.values()) result('SUITES', 'REUSED', `${row.file}; receipt: ${row.reusedFrom}`);
-  const pending = expected.filter(name => !reused.has(name));
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
     ...gatePlanArgs(live, pending)];
+  if (opts.priority) argv.push('--priority');
   if (!opts['keep-going']) argv.push('--stop-on-failure');
   argv.push('--files', pending.join(','));
   if (pending.length) result('SUITES', 'RUN', `node ${argv.join(' ')}`);
@@ -317,14 +350,15 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   signal.throwIfAborted();
   if (r.error?.code === 'ETIMEDOUT') throw retryableGate(`run-all timed out; receipt: ${report}`);
   const executed = pending.length ? readGateRows(report) : [];
-  if (!executed) throw retryableGate(`run-all returned a missing or invalid suite receipt (expected a results array; exit ${r.status ?? r.signal ?? 'unknown'}): ${report}`);
+  const expectedExecution = new Set(pending);
+  if (!executed || !executed.every(row => expectedExecution.delete(row.file)) || expectedExecution.size) throw retryableGate(`run-all returned a missing or invalid suite receipt (expected a results array; exit ${r.status ?? r.signal ?? 'unknown'}): ${report}`);
   const rows = [...reused.values(), ...executed];
   fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
   if (!r.error && !r.signal && (r.status === 0 || r.status === 1 && rows.some(ranAndFailed)) && head(root) === tip && !git(root, 'status', '--porcelain'))
-    saveSuiteReceipts(receipts, tip, snapshots, rows);
+    saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
   const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
   const compare = async (failures, gateRound) => {
-    await explainGateFailures({ root, live, run, base, tip, rows: failures, env, round: gateRound, signal });
+    await explainGateFailures({ root, run, base, tip, rows: failures, env, round: gateRound, signal, opts, shared: opts.shared });
     signal.throwIfAborted();
   };
   let gateStatus = r.status;
@@ -384,9 +418,11 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   }
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
-  saveSuiteReceipts(receipts, tip, snapshots, rows);
+  const saved = saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+  for (const row of rows) if (row.pass) evidence.set(row.file, { fingerprint: snapshots.get(row.file).fingerprint, row, report });
   result('SUITES', 'OK', `${rows.length - notRun.length} passing remote receipts${notRun.length ? `; ${notRun.length} accepted NOT RUN` : ''}`);
   result('GATE', notRun.length ? 'PASS with NOT RUN:' : 'OK', notRun.length ? `${notRun.join(', ')}; ${tip}` : tip);
+  return { report, saved, rows, fingerprints: Object.fromEntries([...snapshots].map(([name, snapshot]) => [name, snapshot.fingerprint])) };
 }
 
 function requireClean(live, expected) {
@@ -420,8 +456,13 @@ function command(live, file, argv, { shell = false, liveState = false, timeout =
   return spawnSync(exe, args, { cwd: live, env, timeout, encoding: 'utf8', maxBuffer: 2 * 2 ** 20, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function smoke(tree, files, run, stage) {
-  const probes = smokeEntries(tree, files);
+function smoke(tree, files, run, stage, base) {
+  let previous;
+  if (base && files.includes('scripts/landing-cli.json')) {
+    const old = gitRun(tree, ['show', `${base}:scripts/landing-cli.json`]);
+    if (old.status === 0) previous = JSON.parse(old.stdout);
+  }
+  const probes = smokeEntries(tree, files, previous);
   if (stage === 'SMOKE') probes.push(...resReadbacks.map(argv => ({ file: 'scripts/res/res', argv, liveState: true })));
   if (!probes.length) return result(stage, 'SKIP', 'no changed entries');
   const home = fs.mkdtempSync(path.join(run, 'smoke-'));
@@ -477,10 +518,14 @@ function refreshDutyBoard() {
 }
 
 export async function land(opts, { signal = new AbortController().signal, live, shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'), refresh = refreshDutyBoard } = {}) {
+  const started = performance.now();
   live = fs.realpathSync(live ?? path.join(os.homedir(), '.agents/skills/project-orchestrator'));
   const resolved = resolveLandingTasks(opts, { shared, live });
   if (!resolved.length) { result('READY', 'EMPTY', 'no unlanded DONE kit tasks'); return; }
   const { taskId, message } = resolved[0];
+  if (!opts.priority && resolved.some(item => landingPriority(shared, item))) opts = { ...opts, priority: true };
+  if (opts.priority && (opts.suites || opts.all || opts['accept-not-run'])) throw Error('--priority requires the changed-suite gate without NOT RUN waivers');
+  if (opts.priority) result('PRIORITY', 'OK', 'changed gate, priority suite admission and publication');
   const mode = opts.suites ? `--files ${opts.suites}` : opts.all ? '(full gate)' : '(suites selected from the merged diff)';
   const rulesMode = landingRulesMode(shared);
   for (const { sha, tree } of resolved) result('RESOLVE', 'OK', `${sha} ${tree}`);
@@ -527,7 +572,10 @@ export async function land(opts, { signal = new AbortController().signal, live, 
         return null;
       }
       const unlock = acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true });
-      return unlock ? { unlock } : null;
+      if (!unlock) return null;
+      if (landingTurn(state, submission)) return { unlock };
+      unlock();
+      return null;
     }, { signal, pause: 100, timeout: 4 * 60 * 60 * 1000 });
     if (disposition.own) return disposition.own;
     release = disposition.unlock;
@@ -541,7 +589,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
   } catch (error) {
     const ready = submissions.filter(item => item.read().status === 'ready');
     finishLandingBatch(ready.map(item => ({ ...item.read(), file: item.file })), null, new Map(), error.message);
-    throw error;
+    throw Object.assign(error, { noticed: landingFailure(shared, resolved, { step: 'LOCK', receipt: submission.file }) });
   }
   if (completed) {
     const failures = submissions.map(item => item.read()).filter(item => item.status === 'failed');
@@ -550,13 +598,19 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     return completed.revision;
   }
   const unlockGate = () => { release?.(); release = null; };
-  const relock = async () => {
-    release = await waitFor('LOCK', () => acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true }),
-      { signal, pause: 100, timeout: 4 * 60 * 60 * 1000 });
+  const relock = async (publishing = false) => {
+    if (publishing) markLandingPublication(submission, true);
+    release = await waitFor(publishing ? 'PUBLICATION' : 'LOCK', () => {
+      // Batch split work has already been claimed; publication always gets
+      // first refusal of the short lock.
+      const unlock = acquireLock(path.join(state, 'queue'), { timeoutMs: 0, ownerPid: true });
+      if (unlock && publishing && !landingTurn(state, submission, true)) { unlock(); return null; }
+      return unlock;
+    }, { signal, pause: 100, timeout: 4 * 60 * 60 * 1000 });
   };
   const updateLocks = [];
   const unlockUpdates = async () => { for (const unlock of updateLocks.splice(0).reverse()) await unlock(); };
-  let step = 'LOCK', pushed = null, batchFinished = false;
+  let step = 'LOCK', pushed = null, batchFinished = false, run;
   try {
     items = claimLandingBatch(state, submission);
     if (!submissions.every(own => items.some(item => item.file === own.file))) throw Error('landing submissions were not all claimed');
@@ -564,13 +618,14 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     result('BATCH', 'OK', items.map(item => item.taskId).join(', '));
     result(step, 'OK');
     step = 'INTEGRATE';
-    const run = fs.mkdtempSync(path.join(state, `${taskId}-`));
+    run = fs.mkdtempSync(path.join(state, `${taskId}-`));
     const integration = path.join(run, 'integration');
     const hooks = path.join(run, 'hooks');
     installPushHint(hooks);
     let base = cloneForLanding(git(live, 'rev-parse', '--show-toplevel'), integration, hooks);
     for (const item of items) git(integration, 'fetch', '--quiet', '--no-tags', '--', item.tree, item.sha);
-    let previous = head(live), tip, gateRound = 0;
+    let previous = head(live), tip, gateRound = 0, qualifiedExpected;
+    const evidence = new Map();
     const mergeItems = group => {
       // A previous failing merge belongs only to this private checkout.
       if (gitRun(integration, ['rev-parse', '--verify', 'MERGE_HEAD']).status === 0) git(integration, 'merge', '--abort');
@@ -579,40 +634,55 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       for (const item of group) current = integrate(integration, current, item.sha);
       return current;
     };
-    const gateOptions = group => {
-      const all = group.some(item => item.opts.all);
-      const registry = suiteRegistry(integration, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
-        .filter(([file]) => fs.existsSync(path.join(integration, 'scripts/res/test', file)))));
-      const selected = group.flatMap(item => item.opts.suites ? item.opts.suites.split(',') : landingSuites(registry, delta(integration, base, item.sha)) ?? []);
-      const full = all || group.some(item => !item.opts.suites && landingSuites(registry, delta(integration, base, item.sha)) === null);
-      return { ...opts, all: full, suites: full ? undefined : [...new Set(selected)].join(',') };
+    const gateOptions = (group, comparisonBase, recheck) => {
+      const subjects = group.map(item => item.sha);
+      const explicit = group.flatMap(item => item.opts.suites?.split(',') ?? []);
+      const automatic = group.filter(item => !item.opts.suites && !item.opts.all);
+      const automaticFiles = automatic.length === group.length ? delta(integration, comparisonBase, tip) :
+        automatic.flatMap(item => delta(integration, git(integration, 'merge-base', comparisonBase, item.sha), item.sha));
+      const selected = recheck ? qualifiedExpected : automatic.length ? landingSuites(gateRegistry(integration), automaticFiles, integration) : [];
+      const all = !recheck && (selected === null || group.some(item => item.opts.all));
+      const defaults = all ? gateRegistry(integration).filter(s => !s.targeted).map(s => s.name) : selected;
+      return { ...opts, shared, subjects, expected: [...new Set([...explicit, ...defaults])], all };
     };
-    const evaluate = async (group, qualifiedTip) => {
+    const evaluate = async (group, { recheck = false, docsOnly = false } = {}) => {
       if (!release) await relock();
       step = 'INTEGRATE';
-      tip = qualifiedTip ? integrate(integration, base, qualifiedTip) : mergeItems(group);
+      tip = mergeItems(group);
       const comparisonBase = base === tip && previous !== tip && ancestor(integration, previous, tip) ? previous : base;
       result(step, 'OK', `${tip} on ${base}; ${integration}`);
       step = 'SMOKE_PRECHECK';
       const changed = delta(integration, comparisonBase, tip);
       // Probe what the release smoke will probe: everything since the live
       // release, which may lag main when an earlier switch rolled back.
-      smoke(integration, previous !== tip && ancestor(integration, previous, tip) ? delta(integration, previous, tip) : changed, run, step);
+      const smokeBase = previous !== tip && ancestor(integration, previous, tip) ? previous : comparisonBase;
+      if (!docsOnly) smoke(integration, smokeBase === comparisonBase ? changed : delta(integration, smokeBase, tip), run, step, smokeBase);
       step = 'ASSERTIONS'; auditAssertions(integration, comparisonBase, tip);
       step = 'RULES_LINT'; checkLandingRules(integration, changed, shared, rulesMode);
-      unlockGate();
       step = 'GATE';
-      warnBatch(group);
-      markLandingBatchGating(group, true);
-      try { await runGate(integration, live, run, comparisonBase, tip, gateOptions(group), ++gateRound, signal); }
-      finally { markLandingBatchGating(group, false); }
+      const gateOpts = gateOptions(group, comparisonBase, recheck);
+      const plan = planGate(integration, run, comparisonBase, tip, gateOpts, evidence);
+      if (plan.pending.length) {
+        // Drop the publication ticket only when another remote gate is needed.
+        if (recheck) markLandingPublication(submission, false);
+        unlockGate();
+        warnBatch(group);
+        markLandingBatchGating(group, true);
+      }
+      try {
+        await runGate(integration, live, run, comparisonBase, tip, gateOpts, ++gateRound, signal, plan, evidence);
+        qualifiedExpected = plan.expected;
+      } finally { if (plan.pending.length) markLandingBatchGating(group, false); }
     };
     ({ accepted, rejected } = await isolateLandingBatch(items, evaluate));
-    for (const item of items.filter(item => rejected.has(item.file))) result('BATCH', 'REJECTED', `${item.taskId}: ${rejected.get(item.file)}`);
+    const rejectedItems = items.filter(item => rejected.has(item.file));
+    for (const item of rejectedItems) result('BATCH', 'REJECTED', `${item.taskId}: ${rejected.get(item.file)}`);
+    const rejectedNoticed = landingFailure(shared, rejectedItems, { step, receipt: run });
     if (!accepted.length) throw Error(rejected.get(submission.file) ?? 'no passing landings remain after batch split');
     // The private candidate is now the passing union. Gates of other callers
     // may have advanced main; acquire the publication lock and check again.
-    await relock();
+    if (release) unlockGate();
+    await relock(true);
     const install = opts['no-switch'] ? null : installation(live);
     const parent = install?.parent;
     const hold = landingHoldFile(fs.realpathSync(shared), live);
@@ -624,13 +694,15 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       if (current !== base) {
         if (!ancestor(integration, base, current)) throw Error('origin/main was rewritten; refusing to land');
         const touched = new Set(delta(integration, base, tip));
-        const overlap = delta(integration, base, current).filter(file => touched.has(file));
+        const advanced = delta(integration, base, current);
+        const overlap = advanced.filter(file => touched.has(file));
         result(step, 'OK', `re-merged on ${current}; ${overlap.length ? 'overlap: ' + overlap.join(', ') : 'no overlap'}; checking suite receipts`);
         base = current;
         previous = head(live);
-        await evaluate(accepted, tip);
-        await relock();
-        continue;
+        const started = performance.now();
+        await evaluate(accepted, { recheck: true, docsOnly: advanced.every(file => /\.md$/i.test(file)) });
+        result('RECHECK', release ? 'REUSED' : 'REGATED', `${((performance.now() - started) / 1000).toFixed(2)}s`);
+        if (!release) { await relock(true); continue; }
       } else {
         result(step, 'OK', base);
       }
@@ -671,7 +743,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       if (!ancestor(live, pushed, head(live, mainRef)) || !ancestor(live, previous, pushed)) throw Error('refusing a live rewind or unpinned switch');
       const candidate = prepareRelease(install, integration, pushed);
       step = 'SMOKE';
-      try { smoke(candidate, delta(integration, previous, pushed), run, step); }
+      try { smoke(candidate, delta(integration, previous, pushed), run, step, previous); }
       catch (error) {
         result('ROLLBACK', 'OK', `live unchanged at ${previous}; candidate never exposed; origin/main was not reverted; updater hold: ${hold}`);
         throw error;
@@ -685,6 +757,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       step = 'DUTY_BOARD'; refresh();
     }
     await unlockUpdates();
+    markLandingPublication(submission, false);
     unlockGate();
     const runWorker = (name, argv) => {
       const r = command(live, 'scripts/codex-worker.mjs', argv, { liveState: true, timeout: 120_000 });
@@ -723,18 +796,50 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     }
     finishLandingBatch(items, pushed, rejected);
     batchFinished = true;
-    if (submissions.some(item => rejected.has(item.file))) throw Error(`requested landings were rejected; passing peers landed ${pushed}`);
+    if (submissions.some(item => rejected.has(item.file))) throw Object.assign(Error(`requested landings were rejected; passing peers landed ${pushed}`), { noticed: rejectedNoticed });
+    result('LANDING', 'OK', `${((performance.now() - started) / 1000).toFixed(2)}s; ${pushed}`);
     return pushed;
   } catch (error) {
     result(step, error.code === 'GATE_UNAVAILABLE' ? 'RETRY' : 'FAIL', error.message);
     if (pushed) result('ORIGIN_MAIN', 'PUBLISHED', pushed);
     if (!batchFinished) finishLandingBatch(items.length ? items : submissions.map(item => ({ ...item.read(), file: item.file })), pushed, rejected, error.message);
-    if (error.code === 'GATE_UNAVAILABLE') throw Object.assign(error, { published: pushed });
-    throw Object.assign(Error(`landing stopped at ${step}`), { published: pushed });
+    const noticed = error.noticed || landingFailure(shared, items.length ? items : resolved,
+      { step, receipt: run ?? submission.file, published: pushed });
+    if (error.code === 'GATE_UNAVAILABLE') throw Object.assign(error, { published: pushed, noticed });
+    throw Object.assign(Error(`landing stopped at ${step}`), { published: pushed, noticed });
   } finally {
     await unlockUpdates();
     unlockGate();
   }
+}
+
+export async function preflight(opts, { signal = new AbortController().signal,
+  shared = process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared') } = {}) {
+  const { tree, task } = resolveTask(opts.task ?? process.cwd());
+  const sha = head(tree, opts.commit ?? 'HEAD');
+  if (!ancestor(tree, sha, head(tree))) throw Error('--commit is not in the task worktree HEAD history');
+  if (!opts.commit && git(tree, 'status', '--porcelain')) throw Error('commit the task changes before --preflight');
+  const state = path.join(shared, 'kit-landings');
+  fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+  const run = fs.mkdtempSync(path.join(state, `preflight-${publicId(task, 'task')}-`));
+  const integration = path.join(run, 'integration');
+  const hooks = path.join(run, 'hooks');
+  installPushHint(hooks);
+  const base = cloneForLanding(tree, integration, hooks);
+  const tip = integrate(integration, base, sha);
+  const changed = delta(integration, base, tip);
+  result('INTEGRATE', 'OK', `${tip} on ${base}; ${integration}`);
+  smoke(integration, changed, run, 'SMOKE_PRECHECK', base);
+  checkLandingRules(integration, changed, shared, landingRulesMode(shared));
+  const gateOpts = { ...opts, shared, subjects: [sha] };
+  const evidence = new Map(), plan = planGate(integration, run, base, tip, gateOpts, evidence);
+  const checked = await runGate(integration, integration, run, base, tip, gateOpts, 1, signal, plan, evidence);
+  const receipt = path.join(run, 'preflight.json');
+  replaceRegularFile(receipt, JSON.stringify({ version: 1, task, commit: sha, base, tip, smoke: 'pass',
+    suiteReport: checked.report, fingerprints: checked.fingerprints,
+    receipts: [...checked.saved, ...checked.rows.map(row => row.reusedFrom).filter(Boolean)] }, null, 2) + '\n', { exclusive: true });
+  result('PREFLIGHT', 'OK', receipt);
+  return receipt;
 }
 
 export function parseLandingOptions(argv) {
@@ -748,19 +853,22 @@ export function parseLandingOptions(argv) {
   }
   if (commits.length) normalized[normalized.indexOf('--commit') + 1] = commits.join(',');
   const { opts, pos } = parseOptions(normalized, { values: ['task', 'tasks', 'commit', 'suites', 'message', 'project', 'accept-not-run', 'review-scope'],
-    booleans: ['ready', 'retry', 'changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going', 'cancel'] });
-  if (pos.length || (!opts.task && !opts.ready && !opts.tasks) || (opts.task && (opts.ready || opts.tasks)) ||
+    booleans: ['ready', 'retry', 'changed', 'all', 'rules-push', 'no-switch', 'reload-hubs', 'dry-run', 'explain-failures', 'no-explain-failures', 'keep-going', 'cancel', 'priority', 'preflight'] });
+  if (pos.length || (!opts.task && !opts.ready && !opts.tasks && !opts.preflight) || (opts.task && (opts.ready || opts.tasks)) ||
       (opts.tasks && opts.tasks.split(',').some(task => !task || task.startsWith('-'))) ||
       [opts.suites, opts.changed, opts.all].filter(Boolean).length > 1 ||
-      (opts.commit && !(opts.task ? /^[a-f\d]{4,64}$/i : /^[^=,]+=[a-f\d]{4,64}(?:,[^=,]+=[a-f\d]{4,64})*$/i).test(opts.commit)) ||
+      (opts.commit && !(opts.task || opts.preflight ? /^[a-f\d]{4,64}$/i : /^[^=,]+=[a-f\d]{4,64}(?:,[^=,]+=[a-f\d]{4,64})*$/i).test(opts.commit)) ||
       (opts.suites !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts.suites)) ||
       (opts['accept-not-run'] !== undefined && !/^[\w.\/:-]+(?:,[\w.\/:-]+)*$/.test(opts['accept-not-run'])) ||
+      ((opts.priority || opts.preflight) && (opts.suites || opts.all || opts['accept-not-run'])) ||
+      (opts.preflight && ['ready', 'tasks', 'dry-run', 'cancel', 'retry', 'no-switch', 'rules-push', 'reload-hubs'].some(flag => opts[flag])) ||
       (opts['no-switch'] && (opts['rules-push'] || opts['reload-hubs'])) ||
       (opts['explain-failures'] && opts['no-explain-failures']) || (opts.retry && opts.cancel)) throw Error(usage);
   return opts;
 }
 
 async function main(argv) {
+  if (argv.length === 3 && argv[0] === '--chain-watch') { await watchLandingChain(argv[1], argv[2]); return; }
   if (argv.length === 2 && argv[0] === '--chain-owner') {
     await ownLandingChain(argv[1], (request, signal, attempt) => land({ ...request.opts,
       'fresh-gate': attempt.retry }, { live: request.live, shared: request.shared, signal }));
@@ -770,6 +878,7 @@ async function main(argv) {
   const opts = parseLandingOptions(argv);
   const { signal, dispose } = suiteCancellation({ independent: true });
   try {
+    if (opts.preflight) { await preflight(opts, { signal }); return; }
     if (opts['dry-run']) { await land(opts, { signal }); return; }
     const shared = path.resolve(process.env.RULES_SHARED ?? path.join(os.homedir(), '.claude/orchestrator/_shared'));
     fs.mkdirSync(shared, { recursive: true });
@@ -783,7 +892,8 @@ async function main(argv) {
     delete pinned.cancel;
     delete pinned.retry;
     const request = { tree, live, shared: fs.realpathSync(shared), opts: pinned };
-    await followLandingChain(landingChainFile(request.shared, request), request, fileURLToPath(import.meta.url), { cancel: opts.cancel, retry: opts.retry, signal });
+    await followLandingChain(landingChainFile(request.shared, request), request, fileURLToPath(import.meta.url), { cancel: opts.cancel, retry: opts.retry, signal,
+      notices: entries.map(({ taskId, project }) => ({ taskId, project })) });
   }
   catch (error) { throw signal.aborted ? signal.reason : error; }
   finally { dispose(); }
