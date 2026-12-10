@@ -161,5 +161,44 @@ withDeviceFixture(({
   assert.equal(ownership().replacement, undefined);
   assert.equal(mutations(), beforeSwap + 2);
 
+  // A prepared loan pins the IPA bytes while the card pins the extracted app.
+  const makeIPA = (name, metadata) => {
+    const file = path.join(dir, name + '.ipa');
+    const zipped = spawnSync('python3', ['-c', `import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    z.writestr('Payload/Test.app/Info.plist', sys.stdin.buffer.read())`, file], { input: metadata });
+    assert.equal(zipped.status, 0, zipped.stderr?.toString());
+    return { file, pin: sha256(fs.readFileSync(file)) };
+  };
+  const ipa = makeIPA('candidate', accountPlist);
+  const originalIPA = makeIPA('original', originalPlist);
+  const claimIPA = claim('--name', accountName, '--version', '2.0/2', '--transfer-approved-by', 'video-agent',
+    '--reason', 'fixture IPA loan', '--prepare-replacement', ipa.pin, '--artifact', ipa.file);
+  assert.equal(claimIPA.status, 0, claimIPA.stderr);
+  const incoming = [...iosInstallApproved, '--artifact', ipa.file, '--replace-approved-by', 'video-agent'];
+  const beforeIPA = mutations();
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone11', ...incoming, '--sha256', originalIPA.pin);
+  addCard('C-fixture-wrong-app', { ...iosScope, testArtifactSha256: '0'.repeat(64) });
+  appendCards({ event: 'artifact-pin-supplement', card: 'C-fixture-wrong-app',
+    ipaSha256: ipa.pin, appSha256: '0'.repeat(64), evidence: 'deliberately incorrect fixture' });
+  blocked('PROTECTED_APP', 'install', 'iphone11', ...account, ...approval('C-fixture-wrong-app'),
+    '--artifact', ipa.file, '--sha256', ipa.pin, '--replace-approved-by', 'video-agent');
+  assert.equal(mutations(), beforeIPA);
+  const mapping = [{ field: 'testSha256', ipaSha256: ipa.pin, appSha256: iosPin, source: 'verified-ipa' }];
+  const stopped = pass('terminate', 'iphone11', '--bundle', accountBundle, '--name', 'VideoAgent',
+    '--replace-approved-by', 'video-agent', ...approval(iosInstallCard));
+  assert.deepEqual(stopped.artifactEquivalence, mapping);
+  const ipaReceipt = path.join(dir, 'ipa-install.json');
+  const installed = pass('install', 'iphone11', ...incoming, '--sha256', ipa.pin, '--receipt', ipaReceipt);
+  assert.deepEqual(installed.artifactEquivalence, mapping);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ipaReceipt)), installed);
+  assert.equal(installed.installProof.sha256, ipa.pin);
+  assert.equal(installed.installProof.appSha256, iosPin);
+  pass('terminate', 'iphone11', ...iosInstallApproved);
+  const restoredIPA = pass('install', 'iphone11', '--bundle', accountBundle, '--name', 'VideoAgent',
+    '--artifact', originalIPA.file, '--sha256', originalIPA.pin, '--restore-for', 'video-agent', ...approval(iosInstallCard));
+  assert.deepEqual(restoredIPA.artifactEquivalence, [{ field: 'restoreSha256', ipaSha256: originalIPA.pin,
+    appSha256: plistPin(originalPlist), source: 'verified-ipa' }]);
+
   console.log('device-kit ios-account scenarios passed');
 });

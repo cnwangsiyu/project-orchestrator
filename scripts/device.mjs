@@ -52,7 +52,7 @@ const options = {
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'screen-state': ['out'],
   'ensure-unlocked': ['bundle', 'name', 'out', 'offline-ok'],
-  'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card'],
+  'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'artifact'],
   'prepare-reclaim': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'owner-attests-release', 'loan-window-ended-at', 'reason'],
   'cancel-reclaim': ['bundle'],
   'cancel-replacement': ['bundle', 'approved-card'],
@@ -567,6 +567,7 @@ function audioEvidence(output, bundle, pids) {
 
 function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = []) {
   let executedAt, firstDispatch;
+  const ipaAppDigests = new WeakMap();
   const invoke = async (exe, args, config) => {
     const result = await native(exe, args, config);
     firstDispatch ??= result.executedAt;
@@ -653,7 +654,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('PROTECTED_APP', 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card');
     }
     const approval = await readCardApproval(path.join(root, 'board'), {
-      cardId, project: context.project, device: id, bundle: opts.bundle,
+      cardId, project: context.project, device: id, bundle: opts.bundle, ios: device.ios,
     });
     if (approval.error) fail('PROTECTED_APP', approval.error);
     const scope = {
@@ -667,12 +668,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ? { testSha256: opts.sha256 } : {}),
       ...(action === 'install' && replacement?.restoreFor && { restoreSha256: opts.sha256 }),
     };
-    const check = extra => {
-      const decision = approval.evaluate({ ...scope, ...extra });
+    const check = async extra => {
+      const request = { ...scope, ...extra };
+      const field = replacement?.restoreFor ? 'restoreSha256' : 'testSha256';
+      const decision = device.ios && packageOperation && path.extname(opts.artifact ?? '') === '.ipa'
+        ? await approval.evaluateIPA(request, field, () => ipaAppDigest(opts, request[field]))
+        : approval.evaluate(request);
       if (decision.error) fail('PROTECTED_APP', decision.error);
       return decision;
     };
-    const decision = check();
+    const decision = await check();
     return { cardId, check, decision, requiresInstalledSha: approval.requiresInstalledSha };
   }
 
@@ -1035,17 +1040,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!app && (action !== 'install' || protectedApp && !cardId && !unattended || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
     if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
-    if (action === 'prepare-replacement' && app.sha256 && !app.split) approval.check({ restoreSha256: app.sha256 });
+    if (action === 'prepare-replacement' && app.sha256 && !app.split) await approval.check({ restoreSha256: app.sha256 });
     if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
-      const installedSha256 = device.ios ? identity && (cache.get(bundle, identity)?.sha256
-        ?? (['terminate', 'screenshot'].includes(action) ? (await persistedIOSProof(opts, app, row))?.sha256 : undefined))
-        : !app.split && app.sha256;
+      const installed = identity && (cache.get(bundle, identity)
+        ?? (['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined));
+      const installedSha256 = device.ios ? installed?.sha256 : !app.split && app.sha256;
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
-      approval.decision = approval.check({ installedSha256, allowInstalledRestore });
+      approval.decision = await approval.check({ installedSha256, allowInstalledRestore, installedAppSha256: installed?.appSha256 });
     }
     if (unattended) logAccountAction(action, bundle, undefined, ` unattended-branch=${unattended.branch} job=${unattended.jobId}`);
     if (cardId && (approvedUiActions.has(action) || ['alert', 'screenrecord'].includes(action))) onApproval?.(approval.decision);
+    else if (action === 'install' && approval?.decision) onApproval?.(approval.decision);
     else if (cardId && !packageOperation || leaseUi && ['wake', 'launch', 'open-url', 'screenshot'].includes(action)) {
       logAccountAction(action, bundle, cardId);
     }
@@ -1355,8 +1361,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('TRANSFER_REQUIRED', 'loan stop requires the prepared transfer or owner reclaim under its project/task lease');
     }
     if (name !== row.name) fail('ARTIFACT_MISMATCH', 'loan stop must name the currently registered app');
+    let artifactEquivalence;
     if (prepared || protectedIdentity(bundle, row.name, row.project) || protectedIdentity(bundle, reclaim.name)) {
-      await accountApproval({ ...opts, sha256: prepared ? loan.sha256 : reclaim.sha256 }, 'install', true);
+      const artifact = prepared && loan.artifact && fs.existsSync(loan.artifact) ? loan.artifact : undefined;
+      const { decision } = await accountApproval({ ...opts, artifact, sha256: prepared ? loan.sha256 : reclaim.sha256 }, 'install', true);
+      ({ artifactEquivalence } = decision);
     }
     const app = await device.installed(bundle, { fresh: true });
     if (!app) fail('APP_MISSING', 'loan stop requires the recorded app to be installed');
@@ -1385,7 +1394,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       + (prepared ? ` approver=${loan.approvedBy}` : reclaimEvidence(reclaim, loan))
       + ` reason=${masked(prepared ? loan.reason : reclaim.reason)}`);
     return { ...await stop(opts, app, !device.ios), owner: prepared ? row.project : loan.owner,
-      borrower: prepared ? context.project : row.project, mode: prepared ? 'prepared-transfer' : 'owner-reclaim' };
+      borrower: prepared ? context.project : row.project, mode: prepared ? 'prepared-transfer' : 'owner-reclaim',
+      ...(artifactEquivalence && { artifactEquivalence }) };
   }
 
   function reclaimEvidence(reclaim, loan) {
@@ -2045,22 +2055,37 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       previous: { project: row.project, name: app.name, version: app.version } };
   }
 
-  async function withCoreIPA(opts, install) {
-    if (!device.ios || device.legacy || path.extname(opts.artifact ?? '') !== '.ipa') return install(opts);
-    if (!path.isAbsolute(opts.artifact) || /[\r\n\0]/.test(opts.artifact) || !provenancePattern.test(opts.sha256 ?? '')) {
-      fail('USAGE', 'CoreDevice IPA install requires an absolute --artifact and explicit --sha256');
+  async function withStagedIPA(artifact, sha256, run) {
+    if (!path.isAbsolute(artifact) || /[\r\n\0]/.test(artifact) || !provenancePattern.test(sha256 ?? '')) {
+      fail('USAGE', 'IPA staging requires an absolute --artifact and explicit --sha256');
     }
     if (profile.host === 'mini2') fail('DEVICE_UNSUPPORTED', 'CoreDevice IPA staging requires the local device host');
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'res-device-ipa-')));
     try {
-      const stage = await invoke('python3', ['-B', path.join(here, 'res/device-core-ipa.py'), opts.artifact, scratch, opts.sha256],
+      const stage = await invoke('python3', ['-B', path.join(here, 'res/device-core-ipa.py'), artifact, scratch, sha256],
         { timeout: 120_000 });
       if (stage.code === 2 && !stage.timedOut) fail('ARTIFACT_MISMATCH', 'IPA does not match its pin or is not a usable single-app archive');
       const app = JSON.parse(requireResult(stage, 'IPA staging'));
-      return await install(opts, app);
+      return await run(app);
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }
+  }
+
+  function withCoreIPA(opts, install) {
+    if (!device.ios || device.legacy || path.extname(opts.artifact ?? '') !== '.ipa') return install(opts);
+    return withStagedIPA(opts.artifact, opts.sha256, app => {
+      const digest = () => device.hash(app);
+      ipaAppDigests.set(opts, digest);
+      return install(opts, app);
+    });
+  }
+
+  function ipaAppDigest(opts, sha256) {
+    const digest = ipaAppDigests.get(opts);
+    const result = digest ? digest() : withStagedIPA(opts.artifact, sha256, device.hash);
+    ipaAppDigests.set(opts, () => result);
+    return result;
   }
 
   async function storageView() {
@@ -2720,6 +2745,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || !provenancePattern.test(sha256 ?? '')) {
         fail('USAGE', 'preparation requires exact bundle, name, version/build and SHA-256');
       }
+      if (opts.artifact !== undefined && (!device.ios || !path.isAbsolute(opts.artifact) || path.extname(opts.artifact) !== '.ipa')) {
+        fail('USAGE', 'replacement preparation --artifact needs an absolute iOS IPA path');
+      }
       if (!profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
         fail('PROTECTED_APP', 'same-project preparation requires an in-place account app');
       }
@@ -2732,19 +2760,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (row.reclaim || row.replacement && !borrowed) fail('TRANSFER_REQUIRED', 'a replacement or reclaim is already recorded for this app');
       const app = await owned({ ...opts, name: row.name }, 'prepare-replacement', borrowed ? { row, loan: row.replacement } : undefined);
-      let original;
+      let original, artifactEquivalence;
       if (device.ios) {
         const signing = await device.signingIdentity(app);
         const identity = installedProofIdentity(app, signing);
         const proof = row.installProof;
-        const pinned = proof?.project === row.project && proof.task === row.task && matchesInstallProof(proof, identity) ? proof.sha256
-          : borrowed && row.replacement.sha256;
-        const originalSha = pinned || cache.get(bundle, iosInstallIdentity(app))?.sha256;
+        const verified = proof?.project === row.project && proof.task === row.task && matchesInstallProof(proof, identity)
+          ? proof : undefined;
+        const cached = cache.get(bundle, iosInstallIdentity(app));
+        const originalSha = verified?.sha256 || borrowed && row.replacement.sha256 || cached?.sha256;
         if (!validIOSIdentity(signing, bundle) || !provenancePattern.test(originalSha ?? '')) {
           fail('ORIGINAL_UNVERIFIED', 'iOS preparation requires the signed installed identity and its recorded artifact SHA-256');
         }
         const approval = await accountApproval(opts, 'prepare-replacement', true);
-        approval.check({ restoreSha256: originalSha });
+        const originalAppSha = [verified, cached].find(item => item?.sha256 === originalSha)?.appSha256;
+        ({ artifactEquivalence } = await approval.check({ restoreSha256: originalSha, restoreInstalledAppSha256: originalAppSha }));
         original = { name: app.name, version: app.version, sha256: originalSha, identity };
       } else {
         if (!app.sha256 || !app.signers.length || app.split) {
@@ -2765,7 +2795,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         id, bundle, JSON.stringify(row), JSON.stringify(loan)]);
       if (device.ios) logAccountAction('prepare-replacement', bundle, opts['approved-card'],
         ` original-sha256=${original.sha256} test-sha256=${sha256}${borrowed ? ' original-owner=' + row.replacement.owner : ''}`);
-      return { device: id, bundle, replacement: loan };
+      return { device: id, bundle, replacement: loan, ...(artifactEquivalence && { artifactEquivalence }) };
     },
     'prepare-reclaim': async opts => {
       const { bundle, name, version, sha256, reason } = opts;
@@ -2882,7 +2912,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const active = loan.phase === 'active';
       const sha256 = isTest ? loan.sha256 : loan.original.sha256;
       const { name, version } = isTest ? (active ? row : loan) : loan.original;
-      approval.check(isTest ? { testSha256: sha256 } : { restoreSha256: sha256 });
+      await approval.check(isTest ? { testSha256: sha256 } : { restoreSha256: sha256 });
       if (!isTest && loan.phase === 'pending') {
         await finishReplacement(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'cancel-self', root,
           id, bundle, JSON.stringify(row)], observed);
@@ -2938,7 +2968,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('FRESH_CONTAINER_FORBIDDEN', 'borrower replacement requires an in-place install; no fresh-container');
       }
       // The fresh-container exception always pins the incoming build, including owner reclaims.
-      if (freshCard) await accountApproval(opts, 'install', true);
+      let artifactEquivalence;
+      const recordApproval = decision => { artifactEquivalence = decision.artifactEquivalence; };
+      if (freshCard) recordApproval((await accountApproval(opts, 'install', true)).decision);
       const withInspectionReceipt = async (phase, inspect) => {
         try { return await inspect(); }
         catch (error) {
@@ -2960,7 +2992,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Only fresh inventory proving absence permits replacing its name/build.
       const stale = !replacement && registration?.project === context.project && !registration.replacement && !registration.reclaim
         && !(await withInspectionReceipt('before-install', () => device.installed(opts.bundle, { fresh: true }))) ? registration : null;
-      const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, undefined, stale));
+      const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, recordApproval, stale));
       const previous = opts['fresh-container'] && app && registration;
       if (opts['fresh-container'] && !stale && !(replacement?.reclaim?.removedBorrower && !app) && (!app || !previous
         || (replacement ? !freshCard && (!replacement.reclaimFor || replacement.reclaimFor !== context.project) : previous.project !== context.project)
@@ -3042,8 +3074,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       await trustPreflight(candidate, 'install');
-      if (replacement?.swap && !stagedApp && await device.hash(installPath) !== sha256) {
-        fail('ARTIFACT_MISMATCH', 'swap artifact changed before install');
+      if (!stagedApp && (replacement?.swap || artifactEquivalence) && await device.hash(installPath) !== sha256) {
+        fail('ARTIFACT_MISMATCH', 'artifact changed before install');
       }
       const dvt = device.ios && device.legacy;
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
@@ -3062,7 +3094,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('APP_GUARD_REFUSED', 'installed identity or registry changed before fresh-container');
         }
         if (freshCard) {
-          await accountApproval(opts, 'install', true);
+          recordApproval((await accountApproval(opts, 'install', true)).decision);
           logAccountAction('fresh-container', opts.bundle, freshCard,
             ` previous-name=${app.name} previous-version=${app.version} previous-sha256=${wipedIdentity.sha256} digest-source=${wipedIdentity.digestSource}`
             + (restoreWaiver ? ` waiver-owner=${restoreWaiver.owner} owner-waived-restore=true waiver-reason=${restoreWaiver.waiverReason}` : ''));
@@ -3113,6 +3145,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const ipaArtifact = device.ios && path.extname(opts.artifact) === '.ipa' ? opts.artifact : undefined;
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
         ...(ipaArtifact && { artifact: ipaArtifact }),
+        ...(artifactEquivalence && { artifactEquivalence }),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
         ...(wipedIdentity && { wipedIdentity }),
         ...(restoreWaiver && { restoreWaiver }),
@@ -3168,8 +3201,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       const identity = device.ios && iosInstallIdentity(actual);
+      const appSha256 = artifactEquivalence?.find(match => match.source === 'verified-ipa' && match.ipaSha256 === sha256)?.appSha256;
       if (device.ios && (opts['approved-card'] || opts['unattended-proof'])) {
         const proof = { schema: 1, sha256, cardId: opts['approved-card'] ?? 'unattended-branch', project: recipient, task: recipientTask,
+          ...(appSha256 && { appSha256 }),
           identity: installedProofIdentity(actual, await device.signingIdentity(actual)), observedAt: receipt.observedAt };
         if (!matchesInstallProof(proof, proof.identity)) fail('INSTALL_UNVERIFIED', 'installed signing/container identity could not be bound', receipt);
         const { bundle, ...expected } = registryRow(actual.bundle) ?? {};
@@ -3182,7 +3217,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (JSON.stringify(registryRow(actual.bundle)?.[proofField]) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'install proof registry readback failed', receipt);
         receipt.installProof = proof;
       }
-      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, developerSigned: candidate.developerSigned });
+      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, ...(appSha256 && { appSha256 }), developerSigned: candidate.developerSigned });
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     }),

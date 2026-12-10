@@ -53,6 +53,61 @@ try {
   assert.match(card.refusal({ installedSha256: beta, allowInstalledRestore: true }), /SHA-256 is not approved/);
   assert.match((await read({ project: 'other' })).error, /lease project/);
 
+  const ipa = 'c'.repeat(64);
+  const supplement = { event: 'artifact-pin-supplement', card: cardId, ipaSha256: ipa,
+    appSha256: alpha, evidence: 'fixture equivalence record' };
+  const readIOS = overrides => read({ ios: true, ...overrides });
+  const testIPA = { testSha256: ipa };
+  const restoreIPA = { restoreSha256: ipa };
+  await save(asked, answered, supplement);
+  card = await readIOS();
+  assert.deepEqual(card.evaluate(testIPA).artifactEquivalence, [{
+    field: 'testSha256', ipaSha256: ipa, appSha256: alpha, source: 'card-log', evidence: supplement.evidence,
+  }]);
+  assert.deepEqual(card.evaluate(testIPA).scope.testShas, [alpha]);
+  assert.match(card.refusal(restoreIPA), /SHA-256 is not approved/);
+  assert.match(card.refusal({ ...testIPA, uninstall: true }), /deviceUninstall:true/);
+  assert.match(card.refusal({ ...testIPA, url: secondUrl }), /URL must match/);
+  assert.match(card.refusal({ ...testIPA, transport: 'dora-resign' }), /exact device test transport/);
+  assert.match((await read()).refusal(testIPA), /SHA-256 is not approved/);
+  assert.match((await readIOS({ device: 'iphone11' })).refusal(testIPA), /exact device and package/);
+  assert.match((await readIOS({ bundle: 'com.example.other' })).refusal(testIPA), /exact device and package/);
+  assert.match((await card.evaluateIPA(testIPA, 'testSha256', () => beta)).error, /SHA-256 is not approved/);
+  assert.equal((await card.evaluateIPA(testIPA, 'testSha256', () => alpha)).artifactEquivalence[0].source, 'verified-ipa');
+  assert.equal(card.evaluate({ installedSha256: ipa, installedAppSha256: alpha }).artifactEquivalence[0].source, 'verified-install');
+  assert.match(card.refusal({ installedSha256: ipa, installedAppSha256: beta }), /SHA-256 is not approved/);
+  await save(asked, answered, { ...supplement, appSha256: original });
+  card = await readIOS();
+  assert.match(card.refusal(testIPA), /SHA-256 is not approved/);
+  assert.equal(card.refusal(restoreIPA), null);
+  assert.equal((await card.evaluateIPA(restoreIPA, 'restoreSha256', () => original)).artifactEquivalence[0].field, 'restoreSha256');
+  assert.match(card.refusal({ installedSha256: ipa }), /SHA-256 is not approved/);
+  assert.equal(card.refusal({ installedSha256: ipa, allowInstalledRestore: true }), null);
+  const legacy = { id: cardId, event: supplement.event, project, ipaSha256: ipa, appDigest: alpha, evidence: supplement.evidence };
+  await save(asked, answered, legacy);
+  assert.equal((await readIOS()).refusal(testIPA), null);
+  for (const invalid of [{ ...supplement, project: 'other' }, { ...supplement, evidence: '' },
+    { ...supplement, card: 'C-other' }, { ...supplement, appSha256: beta },
+    { ...supplement, appDigest: beta }, { ...supplement, at: '2099-01-01T00:00:00Z' }]) {
+    await save(asked, answered, invalid);
+    assert.match((await readIOS()).refusal(testIPA), /SHA-256 is not approved/);
+  }
+  await save(asked, answered, supplement, { ...answered, at: '2025-01-01T10:03:00Z' });
+  assert.match((await readIOS()).refusal(testIPA), /SHA-256 is not approved/);
+  await save(asked, answered, supplement, { ...answered, event: 'withdrawn', at: '2025-01-01T10:03:00Z' });
+  assert.match((await readIOS()).error, /must be answered/);
+  await save(asked, supplement, answered);
+  assert.match((await readIOS()).refusal(testIPA), /SHA-256 is not approved/);
+  await save(asked, answered, supplement, { ...supplement, appSha256: original });
+  assert.match((await readIOS()).refusal(testIPA), /SHA-256 is not approved/);
+  await save(asked, answered, { ...scope, by: rulesOwner, deviceTestReadOnlyUrl: secondUrl },
+    { ...supplement, appSha256: beta });
+  card = await readIOS();
+  assert.match(card.refusal({ ...testIPA, url: firstUrl }), /SHA-256 is not approved/);
+  assert.equal(card.refusal({ ...testIPA, url: secondUrl }), null);
+  await save(asked, answered, { ...scope, by: 'peer' }, { ...supplement, appSha256: beta });
+  assert.match((await readIOS()).refusal(testIPA), /SHA-256 is not approved/);
+
   const back = { deviceTestKeys: ['BACK'] };
   assert.match(card.refusal({ key: 'BACK' }), /explicitly listed/);
   await save({ ...asked, ...back }, answered);
