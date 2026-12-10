@@ -307,7 +307,9 @@ export function privateBdc(profile) {
       } finally { debug?.close(); }
     },
     async processExists(bundle, timeout) {
-      const observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      let observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      if (observed && typeof observed === 'object' && Object.keys(observed).length === 1 && Object.hasOwn(observed, 'result'))
+        observed = observed.result;
       const exists = observed === 'true' ? true : observed === 'false' ? false : observed;
       need(typeof exists === 'boolean', 'BDC process state is unverified');
       return exists;

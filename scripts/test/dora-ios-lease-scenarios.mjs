@@ -102,6 +102,38 @@ try {
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
   {
     const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    let running = true, opens = 0, checks = [];
+    f.bdc.terminate = async () => { running = false; };
+    f.bdc.processExists = async () => { checks.push('process'); return running; };
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      checks.push('foreground');
+      evidence?.({ bundleMatches: Number(running) });
+      return running;
+    };
+    f.bdc.openUrl = async () => { assert(!running); opens++; running = true; checks.push('open'); };
+    const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'true',
+      'alert-proof': path.join(dir, 'cold-prompt.json') };
+    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    await f.actions.terminate({ bundle });
+    running = true;
+    await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
+    assert.equal(opens, 0);
+    await f.actions.terminate({ bundle });
+    checks = [];
+    const result = await f.actions['open-url'](opts);
+    assert.deepEqual(checks, ['process', 'open', 'foreground']);
+    assert.deepEqual(result.coldStart, { bundle, terminatedAt: new Date(1_800_000_000_000).toISOString(),
+      processAbsent: true, dispatchAcknowledged: true, finalForeground: true });
+    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    assert.equal(opens, 1);
+    await f.clean();
+  }
+  {
+    const f = fixture();
     await f.actions.install(appOpts);
     const proof = path.join(dir, 'apple-verification.json');
     let before = { text: 'Apple账户验证\nfixture account body', buttons: ['设置', '以后'] };
