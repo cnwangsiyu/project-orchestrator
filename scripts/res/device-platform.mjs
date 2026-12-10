@@ -1322,9 +1322,13 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
         || String(row.CFBundleVersion) !== app.version.split('/').at(-1)) {
         throw Error('installed signing identity does not match the observed app');
       }
+      const applicationId = row.Entitlements?.['application-identifier'] ?? row.ApplicationIdentifier;
       return {
-        team: row.Entitlements?.['com.apple.developer.team-identifier'] ?? row.TeamIdentifier,
-        applicationId: row.Entitlements?.['application-identifier'] ?? row.ApplicationIdentifier,
+        // Enterprise (In-House) apps may omit the team entitlement; the
+        // application-identifier prefix names the same team.
+        team: row.Entitlements?.['com.apple.developer.team-identifier'] ?? row.TeamIdentifier
+          ?? (typeof applicationId === 'string' && applicationId.includes('.') ? applicationId.split('.')[0] : undefined),
+        applicationId,
         ...(typeof row.Container === 'string' && row.Container.startsWith('/') && { container: row.Container }),
         developerSigned: row.Entitlements?.['get-task-allow'] === true
           || /^(?:Apple Development|iPhone Developer)(?::|$)/.test(row.SignerIdentity ?? '') ? true
