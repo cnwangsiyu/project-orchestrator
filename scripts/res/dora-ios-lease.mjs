@@ -442,13 +442,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     },
     async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
-      const timing = { stagesMs: {} };
-      (receipt.tapEvidence ??= []).push(timing);
-      const step = async (name, action) => {
-        const started = performance.now();
-        try { return await action(); } finally { timing.stagesMs[name] = Math.round(performance.now() - started); }
-      };
-      const app = await step('ownedApp', () => own(bundle));
+      const app = await own(bundle);
       need(diagnostic === undefined || diagnostic === 'true', 'invalid terminate diagnostic option');
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
@@ -539,7 +533,13 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     },
     async tap(opts) {
       const { bundle, 'alert-proof': proof, diagnostic } = opts;
-      const app = await own(bundle);
+      const timing = { stagesMs: {} };
+      (receipt.tapEvidence ??= []).push(timing);
+      const step = async (name, action) => {
+        const started = performance.now();
+        try { return await action(); } finally { timing.stagesMs[name] = Math.round(performance.now() - started); }
+      };
+      const app = await step('ownedApp', () => own(bundle));
       need(diagnostic === undefined || diagnostic === 'true' && proof, 'tap diagnostics require alert proof');
       timeFor(150_000);
       if (proof) {
