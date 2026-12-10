@@ -380,7 +380,10 @@ else if (tool === 'xcrun') {
       next();
     }
   } else if (args[2] === 'launch') {
-    s.legacyPID = 120; save(); console.error('legacy stderr receipt');
+    if (s.legacyLaunchError) error(s.legacyLaunchError);
+    s.legacyPID = s.legacyLaunchReadback ?? 120; save();
+    out(s.legacyLaunchOutput ?? 'Process launched with pid 120');
+    console.error('legacy stderr receipt');
   } else if (args[2] === 'process-id-for-bundle-id') out(s.wdaLegacy && args[3] === s.wdaBundle ? (s.wdaRunnerPid ?? 0) : s.legacyPID);
   else if (args[2] === 'kill') { if (args[3] === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0; else s.legacyPID = 0; save(); }
   else if (args[2] === 'screenshot') {

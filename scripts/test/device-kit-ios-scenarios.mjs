@@ -38,6 +38,38 @@ withDeviceFixture(({
   const stderr = path.join(dir, 'legacy-stderr.log');
   assert.equal(pass('launch', 'iphone8', ...app, '--env', 'PCM_MODE=zero', '--arg', 'two words', '--out', stderr).pids[0], 120);
   assert.match(fs.readFileSync(stderr, 'utf8'), /legacy stderr receipt/);
+  const beforeLegacyUrl = calls().length;
+  const transportLaunches = () => calls().slice(beforeLegacyUrl).filter(row =>
+    row.tool === 'pymobiledevice3' && row.args[2] === 'launch' || row.tool === 'xcrun' && row.args[3] === 'launch');
+  const legacyUrl = "fixture://control/props?label=developer's%20demo&count=3";
+  const legacyUrlArgs = [...app, '--url', legacyUrl, '--dvt-url-argument'];
+  blocked('URL_SCHEME_UNVERIFIED', 'open-url', 'iphone8', ...legacyUrlArgs);
+  register('iphone8', project, '1.0/1', task, { urlSchemes: ['fixture'] });
+  blocked('DVT_URL_UNSUPPORTED', 'open-url', 'iphone8', ...app, '--url', legacyUrl);
+  blocked('APP_ALREADY_RUNNING', 'open-url', 'iphone8', ...legacyUrlArgs);
+  assert.deepEqual(transportLaunches(), []);
+  register('iphone8', 'another-project', '1.0/1', task, { urlSchemes: ['fixture'] });
+  blocked('WRONG_OWNER', 'open-url', 'iphone8', ...legacyUrlArgs);
+  assert.deepEqual(transportLaunches(), []);
+  register('iphone8', project, '1.0/1', task, { urlSchemes: ['fixture'] });
+  update({ legacyPID: 0 });
+  const legacyRoute = pass('open-url', 'iphone8', ...legacyUrlArgs);
+  assert.equal(legacyRoute.dispatch, 'dvt-launch-argument');
+  assert.equal(legacyRoute.foreground, 'UNVERIFIED');
+  assert.deepEqual(legacyRoute.pids, [120]);
+  assert.deepEqual(transportLaunches().map(({ tool, args }) => [tool, args]), [['pymobiledevice3', [
+    'developer', 'dvt', 'launch', '--no-kill-existing',
+    `'${bundle}' '--res-open-url' 'fixture://control/props?label=developer'\\''s%20demo&count=3'`, '--udid', 'FAKEIOS8',
+  ]]]);
+  update({ legacyPID: 0, legacyLaunchReadback: 121 });
+  blocked('LAUNCH_UNVERIFIED', 'open-url', 'iphone8', ...legacyUrlArgs);
+  update({ legacyPID: 0, legacyLaunchReadback: 0 });
+  blocked('LAUNCH_UNVERIFIED', 'open-url', 'iphone8', ...legacyUrlArgs);
+  update({ legacyPID: 0, legacyLaunchReadback: undefined, legacyLaunchError: 'failed: ' + legacyUrl });
+  const failedLegacyUrl = blocked('COMMAND_FAILED', 'open-url', 'iphone8', ...legacyUrlArgs);
+  assert.ok(!failedLegacyUrl.stdout.includes(legacyUrl) && !failedLegacyUrl.stderr.includes(legacyUrl));
+  update({ legacyPID: 120, legacyLaunchError: undefined });
+  register('iphone8');
   fs.appendFileSync(stderr, '\noutputVolume=0.25\n');
   assert.equal(pass('volume', 'iphone8', '--app-receipt', stderr).value, 0.25);
   pass('logs', 'iphone8', ...app, '--out', path.join(dir, 'legacy-syslog.log'));
@@ -217,6 +249,7 @@ withDeviceFixture(({
 
   const beforeOwnedIos = calls().length;
   const isCoreLaunch = row => row.tool === 'xcrun' && row.args[3] === 'launch';
+  blocked('USAGE', 'open-url', 'iphone11', ...ownedUrlArgs, '--dvt-url-argument');
   blocked('OWNER_UNVERIFIED', 'open-url', 'iphone11', ...ownedUrlArgs);
   register('iphone11');
   blocked('URL_SCHEME_UNVERIFIED', 'open-url', 'iphone11', ...ownedUrlArgs);
