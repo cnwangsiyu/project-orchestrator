@@ -2,7 +2,12 @@ import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
+
+const budgets = spawnSync('python3', ['-B', fileURLToPath(new URL('./fixtures/device-wda-budget.py', import.meta.url))],
+  { encoding: 'utf8', timeout: 10_000 });
+assert.equal(budgets.status, 0, budgets.stderr || budgets.error?.message);
 
 function withWdaFixture(run) {
   withDeviceFixture(fixture => {
@@ -37,6 +42,16 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.equal(read().wdaRunnerPid, 0, 'cold runner is stopped and read back');
   assert.ok(!calls().some(({ tool, args }) => tool === 'xcrun' && args.includes('launch')));
   assert.ok(!calls().some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  const warmStart = calls().length;
+  update({ wdaRunnerPid: 201 });
+  assert.equal(pass('wda-status', id).sessionBound, true);
+  assert.ok(calls().slice(warmStart).some(({ tool, args }) => tool === 'wda' && args[1] === '/window/size'),
+    'warm status calibrates the same display as guarded taps');
+  update({ wdaRunnerPid: 201, wdaWidth: 320 });
+  const uncalibrated = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id).stdout);
+  assert.equal(uncalibrated.details.stage, 'bound-readback');
+  assert.match(uncalibrated.details.reason, /display differs/);
+  update({ wdaWidth: undefined, wdaRunnerPid: 0 });
   assert.equal(pass('tap', id, '--bundle', bundle, '--x', '20', '--y', '40', '--no-auto-alerts').tapped, true);
 
   update({ wdaStartDiagnostic: 'Unable to connect to tunneld' });
