@@ -117,7 +117,7 @@ try {
     f.bdc.openUrl = async () => { assert(!running); opens++; running = true; checks.push('open'); };
     const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'true',
       'alert-proof': path.join(dir, 'cold-prompt.json') };
-    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
     await f.actions.terminate({ bundle });
     running = true;
     await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
@@ -339,6 +339,8 @@ try {
   }
   {
     const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
     await f.actions.install(appOpts);
     let calls = 0;
     f.bdc.processExists = async () => false;
