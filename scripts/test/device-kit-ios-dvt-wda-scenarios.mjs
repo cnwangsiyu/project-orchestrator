@@ -52,6 +52,7 @@ withDeviceFixture(({ env, dir, bundle, label, project, task, app, lease, update,
   refusal('PROTECTED_APP', ...app, ...runnerArgs, ...selector);
   refusal('PROTECTED_APP', ...tap);
   pass('install', id, ...app, '--artifact', packageDir, '--sha256', appPin);
+  update({ legacyPID: 120 }); // The current kit stops the old app before an in-place install.
   setProfile({ ...profile, viewport: [414, 896] });
   refusal('IOS_WDA_RUNNER_UNCONFIGURED');
   setProfile(profile);
