@@ -282,7 +282,10 @@ else if (tool === 'xcrun') {
           executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
       ] } });
     } else if (args[3] === 'terminate') {
-      if (after('--pid') === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0;
+      if (after('--pid') === String(s.wdaRunnerPid)) {
+        if (s.wdaCleanupKillRefused) error('fixture runner stop refused');
+        s.wdaRunnerPid = 0;
+      }
       else s.iosPID = 0;
       save();
     } else if (args[2] === 'uninstall') {
@@ -311,6 +314,7 @@ else if (tool === 'xcrun') {
       if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
       else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : 200;
+      if (s.wdaResetAfterLaunch) s.wdaResetStatus = true;
       save();
       if (args.includes('--console')) console.error('fixture stderr receipt');
     } else error('unexpected xcrun call');
@@ -324,9 +328,10 @@ else if (tool === 'xcrun') {
     if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
     if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
     if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
-    s.wdaRunnerPid = 201; s.wdaUnhealthy = s.wdaRecoveryFails ?? false; s.wdaStaleSession = false; s.wdaCreated = false; save();
+    s.wdaRunnerPid = 201; s.wdaUnhealthy = s.wdaRecoveryFails ?? false; s.wdaStaleSession = false; s.wdaCreated = false;
+    s.wdaResetStatus = false; save();
     const stop = () => {
-      if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: 0 }));
+      if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: s.wdaReplacementPid ?? 0 }));
       process.exit(0);
     };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);

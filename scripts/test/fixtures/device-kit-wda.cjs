@@ -33,6 +33,7 @@ module.exports = ({ port, bundle, s }) => {
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
+      if (state.wdaResetStatus) return response.destroy();
       if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));

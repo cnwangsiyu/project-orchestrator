@@ -520,6 +520,8 @@ class SystemAlert(TestTap):
             if req.get('verifyForeground'):
                 self.guard(req['bundle'], req['pid'], req['name'])
             return None
+        if req.get('checkOnly'):
+            raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
         lines = alert.splitlines() if isinstance(alert, str) else []
         try:
             return self.verified_alert(req, lines)

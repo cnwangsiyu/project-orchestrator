@@ -59,7 +59,7 @@ const options = {
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', ...alertOptions],
   'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok', 'dvt-url-argument'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
@@ -110,7 +110,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -132,7 +132,7 @@ function parse(verb, args, global = false, warn = console.error) {
       if (alias) warn('res: --release-approved-by is deprecated; use --owner-attests-release');
     }
   }
-  if (parsed['auto-alerts'] && parsed['no-auto-alerts']) fail('USAGE', 'conflicting alert flags');
+  if (['auto-alerts', 'no-auto-alerts', 'check-alerts-only'].filter(flag => parsed[flag]).length > 1) fail('USAGE', 'conflicting alert flags');
   return parsed;
 }
 
@@ -1067,6 +1067,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   let closeRunner, runnerBackend, reusableSession;
+  async function releaseIosWda() {
+    const close = closeRunner;
+    closeRunner = runnerBackend = reusableSession = undefined;
+    await close?.();
+  }
+
   const registeredRunners = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
@@ -1119,6 +1125,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (runnerBackend) return runnerBackend;
     const selected = await selectIosRunner(opts, targetBundle, registered);
     const { wda, source, runner, toolLookup } = selected;
+    const verifyRegistration = async () => {
+      checkLease();
+      const current = registeredRunners().find(row => row.bundle === runner.bundle);
+      const installed = await device.installed(runner.bundle, { fresh: true });
+      if (!current || JSON.stringify(current) !== JSON.stringify(runner) || !installed
+        || installed.name !== runner.name || installed.version !== runner.version || installed.url !== wda.url) {
+        fail('OWNER_UNVERIFIED', 'runner registration or installation changed');
+      }
+      return installed;
+    };
     let cold = !(await device.pids(wda.bundle, wda)).length;
     let session = opts['wda-session'];
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
@@ -1132,6 +1148,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       let failure;
       if (!session || cold) {
         const ready = Promise.withResolvers();
+        const managed = cold;
+        let managedPid;
         let pipe, buffer = '';
         const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, toolLookup }), ...profile.wda.viewport.map(String), 'session'];
         const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
@@ -1144,9 +1162,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         closeRunner = async () => {
           pipe?.end();
           await job;
-          if (cold && (await device.pids(wda.bundle, wda)).length) {
-            fail('WDA_UNAVAILABLE', 'managed runner cleanup could not be verified', { reasonCode: 'RUNNER_CLEANUP_UNVERIFIED', nextCommand });
+          if (!managed) return;
+          const remaining = await device.pids(wda.bundle, wda);
+          if (!remaining.length) return;
+          // Closing the host XCTest helper can leave its on-device process behind.
+          // Reap only the PID observed after this invocation's successful cold bind.
+          if (remaining.length === 1 && remaining[0] === managedPid) {
+            const installed = await verifyRegistration();
+            const current = await device.pids(wda.bundle, installed);
+            if (!current.length) return;
+            if (current.length === 1 && current[0] === managedPid) {
+              const result = device.legacy
+                ? await device.dvt(['kill', String(managedPid)], { operation: true })
+                : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(managedPid), '--kill'], { operation: true });
+              if (result.code === 0 && !result.timedOut && !(await device.pids(wda.bundle, installed)).length) return;
+            }
           }
+          fail('WDA_UNAVAILABLE', 'managed runner cleanup could not be verified', { reasonCode: 'RUNNER_CLEANUP_UNVERIFIED', nextCommand });
         };
         const response = await ready.promise;
         if (!namePattern.test(response)) {
@@ -1155,7 +1187,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           const result = await job;
           failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: result.timedOut ? 'BIND_TIMEOUT' : 'INVALID_BIND_RESPONSE',
             stage: 'runner-bind', reason: 'registered XCTest runner did not bind a session' };
-        } else session = response;
+        } else {
+          session = response;
+          if (managed) {
+            const pids = await device.pids(wda.bundle, wda);
+            if (pids.length === 1) [managedPid] = pids;
+          }
+        }
       }
       if (!failure) {
         const check = await invokeWda('tap', { checkBinding: true, bundle: targetBundle ?? 'auto' });
@@ -1175,21 +1213,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       recovery = { restarted: true, attempts: 1,
         cause: (failure.stage === 'runner-status' ? failure.lastReadback?.reasonCode : undefined) ?? failure.reasonCode ?? failure.status,
         stage: failure.stage, ...(failure.lastReadback && { lastReadback: failure.lastReadback }) };
-      if (closeRunner) { await closeRunner(); closeRunner = undefined; }
-      checkLease();
-      const current = registeredRunners().find(row => row.bundle === runner.bundle);
-      const installed = await device.installed(runner.bundle, { fresh: true });
-      if (!current || JSON.stringify(current) !== JSON.stringify(runner) || !installed
-        || installed.name !== runner.name || installed.version !== runner.version) {
-        fail('OWNER_UNVERIFIED', 'runner registration or installation changed before recovery');
-      }
-      await stop({ bundle: wda.bundle }, wda);
+      await releaseIosWda();
+      await stop({ bundle: wda.bundle }, await verifyRegistration());
       cold = true;
       session = undefined;
     }
     if (!cold) reusableSession = { session, bundle: wda.bundle };
     runnerBackend = wdaHelper(selected, session, { recovery, nextCommand });
     runnerBackend.recovery = recovery;
+    runnerBackend.rebind = async (options, bundle) => {
+      await verifyRegistration();
+      await releaseIosWda();
+      return iosWda({ ...options, 'wda-bundle': wda.bundle, 'wda-session': undefined }, bundle);
+    };
     return runnerBackend;
   }
 
@@ -1218,7 +1254,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const out = opts.out && path.resolve(opts.out);
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
-    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground };
+    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground,
+      ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyOpenIn = async () => {
       try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
       catch (error) {
@@ -1244,6 +1281,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
           if (probe.status === 'CLEAR') return;
           if (probe.status === 'FOREGROUND_MISMATCH') fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', { handled });
+          if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
             && (handled.length >= alertLimit || handledProofs.has(probe.proof))) refuse(probe);
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
@@ -1762,6 +1800,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
+    const readOnly = opts['check-alerts-only'];
+    if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const app = await owned(opts, action);
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
@@ -1777,17 +1817,36 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         wda = backend;
       }
     } catch (error) {
-      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      if (readOnly || /^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
       alertsUnavailable = error.kind ?? UNKNOWN;
       runnerBackend = undefined;
     }
+    if (readOnly && !wda) fail('WDA_UNAVAILABLE', alertsUnavailable);
     checkLease();
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
     if (launched.pids.length !== 1) fail('FOREGROUND_MISMATCH', 'expected one owned app PID');
-    const alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
-    await alerts.drain();
-    return { ...launched, foreground: true, alerts: alerts.handled };
+    let alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
+    let alertRecovery;
+    try {
+      await alerts.drain();
+    } catch (error) {
+      const readback = error.details?.lastReadback;
+      if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
+        || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
+      // Rebind only the readback; the guarded app launch has already happened.
+      alertRecovery = { lastReadback: readback };
+      try {
+        wda = await wda.rebind(opts, app.bundle);
+        alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
+        await alerts.drain();
+      } catch (retryError) {
+        retryError.details = { ...retryError.details, alertRecovery };
+        throw retryError;
+      }
+    }
+    return { ...launched, foreground: true, alerts: alerts.handled, ...(readOnly && { alertReadback: 'CLEAR' }),
+      ...(alertRecovery && { alertRecovery }) };
   }
 
   async function wake(opts, unlock, guardedApp) {
