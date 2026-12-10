@@ -96,6 +96,7 @@ export async function doraRunTest(id, args, deps) {
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
     if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
+    if (platform === 'android') await run('terminate', { bundle: metadata.bundle });
     step = 'cleanup';
   };
   const leaseCli = deps.leaseCli ?? (platform === 'android' ? doraProjectCli : doraLeaseCli);
