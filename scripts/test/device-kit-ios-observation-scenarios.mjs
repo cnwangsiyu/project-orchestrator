@@ -63,6 +63,22 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       const cold = timed(() => pass('screenshot', id, '--out', path.join(dir, id + '-dvt.png')));
       assert.equal(cold.source, 'dvt');
       assert.equal(calls().slice(coldStart).filter(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot')).length, 1);
+      if (id === 'iphone11') {
+        const nearBlack = path.join(dir, 'home-indicator-only.png');
+        // T505: 828×1792, 2,948 lit pixels in a 296×10 box at (266,1766).
+        update({ dvtScreenshotDelayMs: 0, dvtPixels: { width: 828, height: 1792, lit: 2948, bright: 255, x: 266, y: 1766, span: 296 } });
+        const rejected = JSON.parse(blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack).stdout);
+        assert.equal(rejected.details.source, 'dvt');
+        assert.equal(rejected.details.darkPixelsPercent.toFixed(5), '99.80132');
+        assert.ok(!fs.existsSync(nearBlack));
+        for (const [lit, bright] of [[100, 8], [1, 9]]) {
+          update({ dvtPixels: { width: 10, height: 10, dark: 8, lit, bright } });
+          blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack);
+        }
+        update({ dvtPixels: { width: 10, height: 10, dark: 8, lit: 2, bright: 9 } });
+        assert.equal(pass('screenshot', id, '--out', path.join(dir, 'dark-but-visible.png')).image, 'visible');
+        update({ dvtPixels: undefined });
+      }
       const registry = JSON.parse(fs.readFileSync(registryPath));
       registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
       fs.writeFileSync(registryPath, JSON.stringify(registry));

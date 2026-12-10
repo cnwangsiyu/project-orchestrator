@@ -206,10 +206,18 @@ else if (tool === 'iproxy') {
     response.end(JSON.stringify({ value, sessionId: 'FWDA' }));
   }).listen(port, '127.0.0.1');
 } else if (tool === 'sips') {
-  const b = Buffer.alloc(58);
-  b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
   const wdaPixel = fs.readFileSync(args[3])[33];
-  b[54] = (wdaPixel === undefined ? s.captureBlack : wdaPixel === 0) ? 0 : 255;
+  const pixels = wdaPixel === undefined ? s.dvtPixels : undefined;
+  const { width = 1, height = 1, dark, lit, bright, x = 0, y = 0, span = width } = pixels ?? {};
+  const stride = Math.ceil(width * 3 / 4) * 4;
+  const b = Buffer.alloc(54 + stride * height, dark ?? 0);
+  b.fill(0, 0, 54);
+  b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
+  if (lit === undefined) b[54] = (wdaPixel === undefined ? s.captureBlack : wdaPixel === 0) ? 0 : 255;
+  else for (let p = 0; p < lit; p++) {
+    const at = 54 + (y + Math.floor(p / span)) * stride + (x + p % span) * 3;
+    b.fill(bright, at, at + 3);
+  }
   fs.writeFileSync(after('--out'), b);
 } else if (tool === 'codesign') {
   // Real codesign takes the prefix only as --extract-certificates=<prefix>; a separate
@@ -396,7 +404,14 @@ else if (tool === 'xcrun') {
   else if (args[2] === 'screenshot') {
     s.captureBlack = s.dvtBlack || after('--udid') === 'FAKEIOS8' && s.legacyBlack;
     save();
-    const shot = () => fs.writeFileSync(args.at(-1), png);
+    const shot = () => {
+      const frame = Buffer.from(png);
+      if (s.dvtPixels) {
+        frame.writeUInt32BE(s.dvtPixels.width, 16);
+        frame.writeUInt32BE(s.dvtPixels.height, 20);
+      }
+      fs.writeFileSync(args.at(-1), frame);
+    };
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
     else shot();
   } else if (args[1] === 'live') logOutput('fixture app syslog');

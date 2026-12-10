@@ -532,12 +532,13 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function screenCapture(buffer) {
+function screenCapture(buffer, rejectNearBlack = false) {
   if (buffer.length < 33 || buffer.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a'
     || buffer.subarray(12, 16).toString() !== 'IHDR') fail('UNVERIFIED_CAPTURE', 'screenshot is not PNG');
   const image = { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), image: UNKNOWN };
+  if (!image.width || !image.height) return image;
   // sips is available on macOS. Keep the exact captured PNG and use a
-  // private BMP conversion solely to distinguish all-black from visible.
+  // private BMP conversion solely to distinguish unusable black frames from visible ones.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'device-screen-'));
   try {
     const png = path.join(tmp, 'screen.png'), bmp = path.join(tmp, 'screen.bmp');
@@ -549,14 +550,20 @@ function screenCapture(buffer) {
     const offset = bytes.readUInt32LE(10), depth = bytes.readUInt16LE(28) / 8;
     const stride = Math.ceil(image.width * depth / 4) * 4;
     if (![3, 4].includes(depth) || offset + stride * image.height > bytes.length) return image;
-    image.image = 'black';
+    const pixels = image.width * image.height;
+    // A Home indicator alone is not evidence of an otherwise usable screen.
+    const minLitPixels = rejectNearBlack ? Math.ceil(pixels / 50) : 1;
+    let lit = 0;
     for (let row = 0; row < image.height; row++) {
       for (let col = 0; col < image.width; col++) {
         const at = offset + row * stride + col * depth;
-        if (bytes[at] || bytes[at + 1] || bytes[at + 2]) return { ...image, image: 'visible' };
+        const b = bytes[at], g = bytes[at + 1], r = bytes[at + 2];
+        // Approximate Rec. 709 luma on the 8-bit BMP channels.
+        const bright = rejectNearBlack ? 54 * r + 183 * g + 19 * b > 8 * 256 : b || g || r;
+        if (bright && ++lit >= minLitPixels) return { ...image, image: 'visible' };
       }
     }
-    return image;
+    return { ...image, image: 'black', ...(rejectNearBlack && { darkPixelsPercent: 100 * (pixels - lit) / pixels }) };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
@@ -1593,7 +1600,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   function requireVisibleIOSCapture(evidence, source) {
-    if (evidence.image === 'black') fail('CAPTURE_BLACK', 'iOS capture was all black; verify the display is awake and unlocked before retrying',
+    if (evidence.image === 'black') fail('CAPTURE_BLACK', 'iOS capture was black or nearly black; verify the display is awake and unlocked before retrying',
       { ...evidence, source });
     if (evidence.image !== 'visible') fail('UNVERIFIED_CAPTURE', 'could not verify iOS capture pixels', { ...evidence, source });
   }
@@ -1602,7 +1609,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (out) outputAvailable(out);
     const result = await device.screenshot(operation, captureOptions);
     requireResult(result, 'screenshot');
-    const evidence = screenCapture(result.stdout);
+    const evidence = screenCapture(result.stdout, ios);
     if (visibleSource) requireVisibleIOSCapture(evidence, visibleSource);
     if (out) writeNew(out, result.stdout);
     return { ...evidence, ...(out && { out: path.resolve(out) }) };
@@ -1620,7 +1627,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const backend = explicit ? await boundWda(opts, app?.bundle) : await iosWda(opts, app?.bundle, runners);
         if (app) checkLaunchOnlyClaim(app);
         png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard', pid);
-        evidence = screenCapture(png);
+        evidence = screenCapture(png, ios);
         requireVisibleIOSCapture(evidence, source);
       } catch (error) {
         // DVT is not foreground-bound. Do not use it to bypass a negative
