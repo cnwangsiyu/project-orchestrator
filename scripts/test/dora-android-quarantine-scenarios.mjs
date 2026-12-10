@@ -17,7 +17,8 @@ const dir = path.join(orch, context.project, 'tasks', context.task);
 const prior = path.join(dir, `dora-${context.generation}-receipt.json`), marker = androidQuarantine(root);
 const bundle = 'org.example.project', sha256 = 'a'.repeat(64), card = 'C-project';
 const target = { serial: 'DORA-123', model: 'Pixel 9', sdk: 34 };
-const second = 'org.example.second', originalHome = process.env.HOME, originalTaskDir = process.env.CODEX_WORKER_TASK_DIR;
+// Recovery uses the journaled SHA, not a new marker proof from an APK on the host.
+const second = 'com.zhiliaoapp.musically.ep', originalHome = process.env.HOME, originalTaskDir = process.env.CODEX_WORKER_TASK_DIR;
 const cleanup = { release: 'generation absent', adb: 'stopped', registration: 'deregistered', disconnect: 'disconnected', packages: 'all absent' };
 try {
   for (const folder of [dir, path.join(root, 'board'), path.join(root, 'locks')]) fs.mkdirSync(folder, { recursive: true });

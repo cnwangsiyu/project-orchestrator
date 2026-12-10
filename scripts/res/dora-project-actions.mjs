@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector } from '../board/card-approval.mjs';
 import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 
@@ -18,6 +18,7 @@ export const bundlePattern = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+
 export const actionOptions = {
   install: ['bundle', 'name', 'approved-card', 'artifact', 'sha256', 'receipt'],
   launch: ['bundle', 'name', 'approved-card'],
+  terminate: ['bundle', 'name', 'approved-card'],
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
   keyevent: ['bundle', 'name', 'approved-card', 'key'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
@@ -90,7 +91,7 @@ async function probe(stage, run) {
 const windowTransportMs = 10_000;
 const splitWindowsTransportMs = 25_000;
 
-export function projectActions({ profile, context, board, dir, stage, ops, readApproval, ui: injectedUi }) {
+export function projectActions({ profile, context, board, dir, stage, approveInstall, ops, readApproval, ui: injectedUi }) {
   const raw = async (args, timeout, operation = false, beforeDispatch) => {
     const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch });
     return { code, stdout: output, stderr };
@@ -199,6 +200,7 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
         name ??= candidate.name;
         need(candidate.bundle === bundle && candidate.name === name && (!opts.sha256 || candidate.sha256 === opts.sha256),
           'Dora signed APK metadata differs from the requested package, name or SHA-256');
+        await approveInstall(candidate);
         await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
         const result = await ops.install({ ...candidate, cardId });
         await ops.checkpoint();
@@ -266,6 +268,13 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
       result = { foreground: true, window, pids: [process], since, alerts };
+    } else if (action === 'terminate') {
+      const stopped = await shell(['am', 'force-stop', '--user', '0', bundle], 8000, true);
+      need(!androidCommandRejected(stopped), 'Dora app termination was rejected');
+      const processes = await ops.shell('ps', '-A', '-o', 'PID,NAME');
+      need(!androidProcessIds(processes, bundle).length, 'Dora app process still present after termination');
+      runs.delete(bundle);
+      result = { stopped: true, pids: [] };
     } else if (action === 'alert') {
       result = { alerts: await androidAlerts(ops, bundle, name, retry) };
     } else if (action === 'ui-dump') {
