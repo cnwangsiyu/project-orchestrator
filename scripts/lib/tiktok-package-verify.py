@@ -11,6 +11,7 @@ from pathlib import Path
 
 MACH = {bytes.fromhex(x) for x in ['feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca']}
 COVERAGE = [b'__llvm_prf', b'__llvm_cov', b'__llvm_profile', b'__gcov_', b'__gcov0', b'.llvm_prf', b'.llvm_cov', b'$jacoco', b'Lorg/jacoco/']
+ELF_COVERAGE_SYMBOL = re.compile(rb'__gcov_|__llvm_profile')
 DEFAULT_CONFIG = 'Lcom/ss/android/ugc/aweme/offline/feedbacker/BuildConfig;'
 
 
@@ -153,10 +154,89 @@ def dex_flags(buf, requested):
     return found
 
 
+def elf_coverage(buf):
+    """Exempt only coverage names backed by weak undefined ELF symbols."""
+    layout = buf[4:6]
+    if len(buf) < 52 or buf[:4] != b'\x7fELF' or layout not in (b'\x01\x01', b'\x01\x02', b'\x02\x01', b'\x02\x02'):
+        raise ValueError('malformed native APK library')
+    endian = '<' if layout[1] == 1 else '>'
+    elf64 = layout[0] == 2
+    header = struct.Struct(endian + ('40xQ10xHHH' if elf64 else '32xI10xHHH'))
+    section = struct.Struct(endian + ('II16xQQI12xQ' if elf64 else 'II8xIII8xI'))
+    symbol = struct.Struct(endian + ('IBxH16x' if elf64 else 'I8xBxH'))
+    shoff, shwidth, shcount, shnames = header.unpack_from(buf)
+    sections = []
+    if shoff or shcount or shnames:
+        if shoff < header.size or shwidth != section.size or shoff + shwidth > len(buf):
+            raise ValueError('invalid ELF section table')
+        first = section.unpack_from(buf, shoff)
+        shcount = shcount or first[3]  # Extended section count in section zero.
+        if not shcount or shoff + shwidth * shcount > len(buf):
+            raise ValueError('ELF section table out of range')
+        sections = [section.unpack_from(buf, shoff + i * shwidth) for i in range(shcount)]
+        if shnames == 0xffff:  # SHN_XINDEX
+            shnames = first[4]
+
+    def string_table(index):
+        if not 0 < index < len(sections) or sections[index][1] != 3:  # SHT_STRTAB
+            raise ValueError('invalid ELF string table index')
+        _, _, start, size, _, _ = sections[index]
+        if not size or start + size > len(buf):
+            raise ValueError('ELF string table out of range')
+        return start, start + size
+
+    def string_at(start, end):
+        stop = buf.find(b'\0', start, end)
+        if stop < 0:
+            raise ValueError('unterminated ELF string')
+        return buf[start:stop]
+
+    signatures = {p for p in COVERAGE if not ELF_COVERAGE_SYMBOL.fullmatch(p) and p in buf}
+    signatures.update(p for p in (b'.gcda', b'.profraw') if p in buf)
+    if shnames:
+        start, end = string_table(shnames)
+        for name_offset, *_ in sections:
+            name = string_at(start + name_offset, end)
+            if name.startswith(b'.gcov') or b'__gcov' in name:
+                signatures.add(name)
+
+    if not ELF_COVERAGE_SYMBOL.search(buf):
+        return sorted(s.decode(errors='replace') for s in signatures), []
+
+    weak, nonweak = {}, set()
+    for _, kind, start, size, link, width in sections:
+        if kind not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        if width != symbol.size or size % width or start + size > len(buf):
+            raise ValueError('invalid ELF symbol table')
+        strings, end = string_table(link)
+        for name_offset, info, index in symbol.iter_unpack(memoryview(buf)[start:start + size]):
+            name_start = strings + name_offset
+            if name_start >= end:
+                raise ValueError('ELF symbol name out of range')
+            if not ELF_COVERAGE_SYMBOL.match(buf, name_start, end):
+                continue
+            if info >> 4 == 2 and index == 0:  # STB_WEAK and SHN_UNDEF
+                weak[name_start] = string_at(name_start, end)
+            else:
+                nonweak.add(name_start)
+
+    # Match offsets, not spellings: another occurrence of the same name is not exempt.
+    hooks = set()
+    for match in ELF_COVERAGE_SYMBOL.finditer(buf):
+        offset = match.start()
+        if offset in weak and offset not in nonweak:
+            hooks.add(weak[offset])
+        else:
+            signatures.add(match.group())
+    return (sorted(s.decode(errors='replace') for s in signatures),
+            sorted(h.decode(errors='replace') for h in hooks))
+
+
 def inspect(artifact, platform, markers, configs, expected_bundle=None):
     report = {'schema': 1, 'platform': platform, 'artifact': str(artifact), 'passed': False,
               'marker': {'checked': False, 'passed': False, 'required': markers, 'found': {m: [] for m in markers}},
-              'coverage': {'checked': False, 'passed': False, 'instrumented': []},
+              'coverage': {'checked': False, 'passed': False, 'instrumented': [], 'weakUndefinedHooks': []},
               'androidBuildConfig': {'checked': False, 'passed': False, 'required': configs, 'fields': []}, 'codeFiles': []}
     digest = hashlib.sha256()
     with artifact.open('rb') as stream:
@@ -201,15 +281,18 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None):
                     if info.file_size > 1 << 30:
                         raise ValueError('APK code exceeds inspection size limit')
                     buf = archive.read(info)
-                    if name.endswith('.so') and (len(buf) < 52 or buf[:4] != b'\x7fELF'):
-                        raise ValueError('malformed native APK library')
                     if name.endswith('.dex'):
                         report['androidBuildConfig']['fields'] += [{**row, 'dex': name} for row in dex_flags(buf, configs)]
                 report['codeFiles'].append(name)
                 for marker in markers:
                     if marker.encode() in buf:
                         report['marker']['found'][marker].append(name)
-                signatures = [p.decode() for p in COVERAGE if p in buf]
+                if platform == 'android' and name.endswith('.so'):
+                    signatures, hooks = elf_coverage(buf)
+                    if hooks and not signatures:
+                        report['coverage']['weakUndefinedHooks'].append({'file': name, 'symbols': hooks})
+                else:
+                    signatures = [p.decode() for p in COVERAGE if p in buf]
                 if signatures:
                     report['coverage']['instrumented'].append({'file': name, 'signatures': signatures})
             if not report['codeFiles']:

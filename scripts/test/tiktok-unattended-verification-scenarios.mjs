@@ -40,10 +40,53 @@ function dex({ enabled = true, field = true, coverage = false, type = 'Z' } = {}
   let a = 1, b = 0; for (const byte of result.subarray(12)) { a = (a + byte) % 65521; b = (b + a) % 65521; }
   result.writeUInt32LE(((b << 16) | a) >>> 0, 8); return result;
 }
-function artifact(name, platform, code, { frameworkCoverage = false, resourceMarker = false, bundle = 'org.example.fixture' } = {}) {
+function artifact(name, platform, code, { frameworkCoverage = false, resourceMarker = false, bundle = 'org.example.fixture', native = {} } = {}) {
   const file = path.join(root, name + (platform === 'ios' ? '.ipa' : '.apk'));
-  const input = JSON.stringify({ code: code.toString('base64'), frameworkCoverage, resourceMarker, bundle });
-  python(['-c', `import sys,json,zipfile,base64,plistlib
+  const input = JSON.stringify({ code: code.toString('base64'), frameworkCoverage, resourceMarker, bundle, native });
+  python(['-c', `import sys,json,zipfile,base64,plistlib,struct
+
+def elf(symbols=(), local_symbols=(), counters=(), data='', bits=64, endian='<'):
+ pack = lambda fmt, *values: struct.pack(endian + fmt, *values)
+ wide = bits == 64
+ header = '16sHHIQQQIHHHHHH' if wide else '16sHHIIIIIHHHHHH'
+ shdr = 'IIQQQQIIQQ' if wide else 'IIIIIIIIII'
+ sym = 'IBBHQQ' if wide else 'IIIBBH'
+ sym_width = struct.calcsize(sym)
+ section_width = struct.calcsize(shdr)
+ header_width = struct.calcsize(header)
+ body = bytearray(header_width)
+ names = bytearray(b'\\0')
+ rows = [bytes(section_width)]
+ def append(payload):
+  body.extend(bytes(-len(body) % (8 if wide else 4)))
+  offset = len(body)
+  body.extend(payload)
+  return offset
+ def section(name, kind, payload, link=0, width=0):
+  name_at = len(names)
+  names.extend(name.encode() + b'\\0')
+  rows.append(pack(shdr, name_at, kind, 0, 0, append(payload), len(payload), link, 0, 1, width))
+  return len(rows) - 1
+ def table(entries, sym_name, str_name, kind):
+  if not entries: return
+  strings, symbols = bytearray(b'\\0'), bytearray(sym_width)
+  for name, binding, index in entries:
+   offset = len(strings)
+   strings.extend(name.encode() + b'\\0')
+   symbols.extend(pack(sym, offset, binding << 4, 0, index, 0, 0) if wide
+    else pack(sym, offset, 0, 0, binding << 4, 0, index))
+  section(sym_name, kind, symbols, section(str_name, 3, strings), sym_width)
+ section('.data', 1, data.encode() + b'\\0')
+ for name in counters: section(name, 1, bytes(8))
+ table(symbols, '.dynsym', '.dynstr', 11)
+ table(local_symbols, '.symtab', '.strtab', 2)
+ section('.shstrtab', 3, names + b'.shstrtab\\0')
+ offset = append(b''.join(rows))
+ ident = b'\\x7fELF' + bytes([2 if wide else 1, 1 if endian == '<' else 2, 1])
+ body[:header_width] = pack(header, ident, 3, 183 if wide else 40, 1, 0, 0, offset, 0,
+  header_width, 0, 0, section_width, len(rows), len(rows) - 1)
+ return body
+
 d=json.load(sys.stdin)
 with zipfile.ZipFile(sys.argv[1],'w') as z:
  if sys.argv[2]=='ios':
@@ -54,7 +97,8 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   if d['resourceMarker']: z.writestr('Payload/Test.app/marker.txt',b'TTK_UNATTENDED_TEST')
  else:
   z.writestr('AndroidManifest.xml','<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.fixture" android:versionName="1.2.3"/>')
-  z.writestr('classes.dex',base64.b64decode(d['code']))`, file, platform], input);
+  z.writestr('classes.dex',base64.b64decode(d['code']))
+  for name, options in d['native'].items(): z.writestr('lib/' + name, elf(**options))`, file, platform], input);
   return file;
 }
 function verify(file, platform) {
@@ -82,6 +126,47 @@ try {
   }
   const androidCoverage = verify(artifact('android-coverage', 'android', dex({ coverage: true })), 'android');
   assert.equal(androidCoverage.androidBuildConfig.passed, true); assert.equal(androidCoverage.coverage.passed, false);
+
+  const weakHooks = [ ['__gcov_dump', 2, 0], ['__gcov_flush', 2, 0] ];
+  const weak = artifact('android-weak-undefined', 'android', dex(), { native: {
+    'arm64-v8a/libWeak.so': { symbols: weakHooks },
+    'armeabi-v7a/libWeak.so': { bits: 32, endian: '>', symbols: [['__llvm_profile_dump', 2, 0]] },
+  } });
+  const weakReport = verify(weak, 'android');
+  assert.equal(weakReport.passed, true);
+  assert.deepEqual(weakReport.coverage.instrumented, []);
+  assert.deepEqual(weakReport.coverage.weakUndefinedHooks, [
+    { file: 'lib/arm64-v8a/libWeak.so', symbols: ['__gcov_dump', '__gcov_flush'] },
+    { file: 'lib/armeabi-v7a/libWeak.so', symbols: ['__llvm_profile_dump'] },
+  ]);
+  for (const [name, options, signature] of [
+    ['defined-gcov', { symbols: [['__gcov_dump', 2, 1]] }, '__gcov_'],
+    ['defined-llvm-profile', { symbols: [['__llvm_profile_write_file', 1, 1]] }, '__llvm_profile'],
+    ['defined-in-symtab', { symbols: weakHooks, local_symbols: [['__gcov_dump', 0, 1]] }, '__gcov_'],
+    ['strong-undefined', { symbols: [['__gcov_dump', 1, 0]] }, '__gcov_'],
+    ['unexplained-duplicate', { symbols: weakHooks, data: '__gcov_dump' }, '__gcov_'],
+    ['gcov-counter', { symbols: weakHooks, counters: ['.gcov_info'] }, '.gcov_info'],
+    ['llvm-counter', { counters: ['__llvm_prf_cnts'] }, '__llvm_prf'],
+    ['gcda-writer', { data: 'source.gcda' }, '.gcda'],
+    ['profraw-writer', { data: 'default_%m.profraw' }, '.profraw'],
+  ]) {
+    const report = verify(artifact('android-' + name, 'android', dex(), { native: { 'arm64-v8a/libCoverage.so': options } }), 'android');
+    assert.equal(report.coverage.checked, true, name);
+    assert.equal(report.coverage.passed, false, name);
+    assert.equal(report.passed, false, name);
+    assert.deepEqual(report.coverage.weakUndefinedHooks, [], name);
+    assert.deepEqual(report.coverage.instrumented, [{ file: 'lib/arm64-v8a/libCoverage.so', signatures: [signature] }], name);
+  }
+
+  const patches = path.join(root, 'android-patches'); fs.mkdirSync(patches);
+  fs.writeFileSync(path.join(patches, 'README.md'), 'BuildConfig.TTK_UNATTENDED_TEST\n');
+  const state = path.join(root, 'android-state.json');
+  fs.writeFileSync(state, JSON.stringify({ schema: 2, config: { platform: 'android', task: 'Weak-Fixture', patches, bundle: 'org.example.fixture' },
+    steps: { fetch: { artifact: weak, sha256: fileDigest(weak) }, wait: {} } }));
+  const messages = [], pipeline = new TikTokPipeline({ state }, { print: message => messages.push(message) });
+  await pipeline.run('verify');
+  assert.equal(pipeline.state.steps.verify.passed, true);
+  assert.ok(messages.some(message => message.includes('ignored weak undefined coverage hooks') && message.includes('lib/arm64-v8a/libWeak.so')));
 
   // Both producers reach the same verification gate; a carrier M package with
   // a real compiled marker still fails coverage before taking a device lease.

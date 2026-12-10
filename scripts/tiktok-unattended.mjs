@@ -553,6 +553,9 @@ export class TikTokPipeline {
       marker: { checked: true, passed: true }, coverage: { checked: true, passed: true }, androidBuildConfig: { checked: true, passed: true }, reportFile };
     const result = JSON.parse(output);
     this.print(`verify: marker=${result.marker?.passed ? 'PASS' : 'FAIL'} BuildConfig=${c.platform === 'android' ? result.androidBuildConfig?.passed ? 'PASS' : 'FAIL' : 'N/A'} coverage=${result.coverage?.passed ? 'PASS' : 'FAIL'}`);
+    if (result.coverage?.weakUndefinedHooks?.length) {
+      this.print(`verify: ignored weak undefined coverage hooks in ${JSON.stringify(result.coverage.weakUndefinedHooks.map(row => row.file))}`);
+    }
     if (!result.passed || result.sha256 !== fetched.sha256) {
       this.state.verificationFailure = { ...result, reportFile }; this.save();
       throw Error(`package verification failed; marker/BuildConfig or coverage check failed; report ${reportFile}; install cancelled`);
