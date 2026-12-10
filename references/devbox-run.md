@@ -508,7 +508,9 @@ namespaces. The runner prefers the non-setuid
 root, with a PATH lookup as a fallback. When the systemd user manager delegates
 cgroup v2 controllers, every child scope sets `CPUWeight` to 100 times its
 reserved cores, rounded down and bounded to 1–10000. It verifies the effective
-CPU weight, memory ceiling and disabled swap before executing. CPU weight
+CPU weight, memory ceiling and disabled swap before executing. The unit timing
+receipt includes the cgroup readback (`runtimeResources`): weight, `cpu.max`,
+any quota in ancestor cgroups, and memory and swap ceilings. CPU weight
 controls proportional sharing under contention. `MemoryMax` and
 `MemorySwapMax=0` enforce the memory budget. Receipts record `limits: cgroup`.
 
@@ -524,14 +526,21 @@ include sampled process-tree CPU time.
 The outer lease also uses the generous memory ceiling, with a verified systemd
 scope when available and process-tree RSS sampling as a fallback. A sustained
 two-second overage ends the lease. Swap remains disabled in systemd scopes.
+The shard attempt receipt records the admission sample and reservation
+(`resourceReservation`) and the outer `runtimeResources` readback (or `rss-fallback`
+when systemd could not enforce the ceiling). The outer scope's weight uses the
+full reservation, including fractional cores; job-count hints stay integral.
 
 Node, Gradle, Make and CMake receive job-count hints in both modes.
-`run-all.mjs` records suite peak RSS in result receipts and its `suite-memory`
-cache. Placement requests twice the sum of the highest measured suite peaks for
-the planned concurrency, independently of core counts. Unknown usage carries a
-minimal one-byte request; host admission still checks available memory,
-reservations and pressure. Devbox, Mini2 and local suite observations are kept
-separately.
+`run-all.mjs` records each suite's peak RSS and average CPU cores (user + system
+CPU time divided by suite wall time) in its result receipts and `suite-memory`
+history. Devbox and landing plans sum the largest per-suite CPU reservations that
+can overlap, rounding each successful historical peak up to a quarter core and
+using one core for a suite without CPU history. The worker count is independent
+of that CPU reservation. Memory requests remain twice the sum of the highest
+measured RSS peaks for the planned concurrency. Unknown memory carries a minimal
+one-byte request on devbox; host admission still checks headroom, reservations and
+pressure. Devbox, Mini2 and local suite observations are kept separately.
 The sealed source view contains checked-out tracked files and symlinks,
 including initialized submodule contents, plus validated overlays. Missing
 paths and empty gitlink directories are omitted. Verified inputs are mounted
