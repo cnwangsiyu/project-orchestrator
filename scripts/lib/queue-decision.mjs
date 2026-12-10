@@ -153,8 +153,9 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   // An option preview must not invent an escalation to make a rejected tuple eligible.
   if (context.task.tier==='normal' && isAstra(c.modelId)) requireFloor=true;
   const account = candidateParts(snapshot,c).account, attemptId=`queue-choice:${decisionId}`;
-  const ref = `queue:${decisionId}`, sourceSelector = `exclude-lane:${row.account}:${row.model}`;
-  const flags={...context.task.flags,'exclude-reason':exclusionRefs([context.task.flags['exclude-reason'],ref].filter(Boolean).join(',')).join(','),
+  const ref = `queue:${decisionId}`, lane = `${row.account}:${row.model.toLowerCase()}`, sourceSelector = `exclude-lane:${lane}`;
+  const excludedLanes = new Set([...(context.task.flags['exclude-lane'] ?? '').split(',').map(v=>v.trim()).filter(Boolean),lane]);
+  const flags={...context.task.flags,'exclude-lane':[...excludedLanes].join(','),'exclude-reason':exclusionRefs([context.task.flags['exclude-reason'],ref].filter(Boolean).join(',')).join(','),
     ...(userOK?{'user-ok':userOK}:{})};
   const effort = row.effort ?? context.effort;
   const prior = context.task.previousAttempts.filter(a => !(a.thread === row.thread && a.turn === row.turn
