@@ -27,7 +27,7 @@ import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { observabilityActions, observabilityOptions } from './lib/device-observe.mjs';
 import { installedProofIdentity, matchesInstallProof, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion, logDeviceAppVersion } from './res/device-app-history.mjs';
-import { appProjectView, deviceAppState, loanWindowInstant } from './res/device-app-state.mjs';
+import { appProjectView, deviceAppState, loanWindowInstant, outstandingLoanMessage } from './res/device-app-state.mjs';
 import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
 import { readUnattendedProof } from './lib/tiktok-unattended-proof.mjs';
 
@@ -783,6 +783,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const { bundle, ...row } = registryRow(opts.bundle) ?? {};
     const loan = row.replacement;
     if (!owner && !loan) return null;
+    if (loan?.phase === 'active' && loan.owner !== row.project && !restoreFor && !explicit) {
+      fail('TRANSFER_REQUIRED', outstandingLoanMessage(id, opts.bundle, row, { ...opts, by: context.by, task: context.task }));
+    }
     if (explicit && loan?.phase === 'active') {
       if (row.project !== context.project || row.task !== context.task || explicit !== loan.approvedBy) {
         fail('WRONG_OWNER', 'swap requires the active borrower project/task and the recorded approver');
@@ -2713,29 +2716,51 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || !provenancePattern.test(sha256 ?? '')) {
         fail('USAGE', 'preparation requires exact bundle, name, version/build and SHA-256');
       }
-      if (device.ios || !profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
-        fail('PROTECTED_APP', 'same-project preparation requires an Android in-place account app');
+      if (!profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
+        fail('PROTECTED_APP', 'same-project preparation requires an in-place account app');
       }
       const { bundle: _, ...row } = registryRow(bundle) ?? {};
-      if (row.project !== context.project || row.task !== context.task) {
+      const borrowed = device.ios && row.replacement?.phase === 'active' && row.replacement.owner !== row.project;
+      if (row.project !== context.project || !borrowed && row.task !== context.task) {
+        const outstanding = outstandingLoanMessage(id, bundle, row, { by: context.by, task: context.task, name, version, sha256 });
+        if (outstanding) fail('WRONG_OWNER', outstanding);
         fail('WRONG_OWNER', 'same-project replacement requires the registered project and task to hold the lease');
       }
-      if (row.replacement) fail('TRANSFER_REQUIRED', 'a replacement is already recorded for this app');
-      const app = await owned({ ...opts, name: row.name }, 'prepare-replacement');
-      if (!app.sha256 || !app.signers.length || app.split) {
-        fail('ORIGINAL_UNVERIFIED', 'original must be a verifiable signed single APK');
+      if (row.reclaim || row.replacement && !borrowed) fail('TRANSFER_REQUIRED', 'a replacement or reclaim is already recorded for this app');
+      const app = await owned({ ...opts, name: row.name }, 'prepare-replacement', borrowed ? { row, loan: row.replacement } : undefined);
+      let original;
+      if (device.ios) {
+        const signing = await device.signingIdentity(app);
+        const identity = installedProofIdentity(app, signing);
+        const proof = row.installProof;
+        const pinned = proof?.project === row.project && proof.task === row.task && matchesInstallProof(proof, identity) ? proof.sha256
+          : borrowed && row.replacement.sha256;
+        const originalSha = pinned || cache.get(bundle, iosInstallIdentity(app))?.sha256;
+        if (!validIOSIdentity(signing, bundle) || !provenancePattern.test(originalSha ?? '')) {
+          fail('ORIGINAL_UNVERIFIED', 'iOS preparation requires the signed installed identity and its recorded artifact SHA-256');
+        }
+        const approval = await accountApproval(opts, 'prepare-replacement', true);
+        approval.check({ restoreSha256: originalSha });
+        original = { name: app.name, version: app.version, sha256: originalSha, identity };
+      } else {
+        if (!app.sha256 || !app.signers.length || app.split) {
+          fail('ORIGINAL_UNVERIFIED', 'original must be a verifiable signed single APK');
+        }
+        // Both directions must work with install -r; a versionCode increase cannot be undone that way.
+        if (BigInt(app.code) !== BigInt(version.split('/').at(-1))) {
+          fail('SIGNATURE_OR_VERSION', 'replacement must preserve versionCode so the original can be restored with install -r');
+        }
+        original = { name: app.name, version: app.version, sha256: app.sha256, signers: app.signers };
       }
-      // Both directions must work with install -r; a versionCode increase cannot be undone that way.
-      if (BigInt(app.code) !== BigInt(version.split('/').at(-1))) {
-        fail('SIGNATURE_OR_VERSION', 'replacement must preserve versionCode so the original can be restored with install -r');
-      }
-      if (app.sha256 === sha256) fail('ARTIFACT_MISMATCH', 'test APK must differ from the recorded original');
-      const original = { name: app.name, version: app.version, sha256: app.sha256, signers: app.signers };
+      if (original.sha256 === sha256) fail('ARTIFACT_MISMATCH', 'test artifact must differ from the recorded original');
       const loan = { phase: 'pending', owner: context.project, project: context.project, task: context.task,
-        name, version, sha256, approvedBy: context.project, approvedCard: opts['approved-card'], original };
+        name, version, sha256, approvedBy: context.project, approvedCard: opts['approved-card'], original,
+        ...(borrowed && { borrowedLoan: row.replacement }) };
       checkLease();
       runLocal(process.execPath, [path.join(here, 'res/device-apps.mjs'), 'prepare-self', root,
         id, bundle, JSON.stringify(row), JSON.stringify(loan)]);
+      if (device.ios) logAccountAction('prepare-replacement', bundle, opts['approved-card'],
+        ` original-sha256=${original.sha256} test-sha256=${sha256}${borrowed ? ' original-owner=' + row.replacement.owner : ''}`);
       return { device: id, bundle, replacement: loan };
     },
     'prepare-reclaim': async opts => {
@@ -2905,6 +2930,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const explicitPin = opts.sha256;
       if (!opts.sha256 && !opts['approved-card'] && !protectedIdentity(opts.bundle, opts.name)) opts.sha256 = sha256;
       const replacement = replacementFor(opts, explicitPin);
+      if (device.ios && replacement?.loan.borrowedLoan && opts['fresh-container']) {
+        fail('FRESH_CONTAINER_FORBIDDEN', 'borrower replacement requires an in-place install; no fresh-container');
+      }
       // The fresh-container exception always pins the incoming build, including owner reclaims.
       if (freshCard) await accountApproval(opts, 'install', true);
       const withInspectionReceipt = async (phase, inspect) => {
@@ -2989,6 +3017,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           : { sha256: await verifyWipeBackup(opts, app, true), digestSource: 'verified-backup-artifact' }) } : undefined;
       if (replacement && !previous && app && device.ios) {
         const installed = await device.signingIdentity(app);
+        if (replacement.loan.phase === 'pending' && replacement.loan.original?.identity
+          && JSON.stringify(installedProofIdentity(app, installed)) !== JSON.stringify(replacement.loan.original.identity)) {
+          fail('ARTIFACT_MISMATCH', 'installed iOS identity changed after replacement preparation');
+        }
         if (!validIOSIdentity(installed, opts.bundle) || installed.team !== candidate.team
           || installed.applicationId !== candidate.applicationId) {
           fail('SIGNATURE_OR_VERSION', 'installed and candidate iOS team or application-identifier prefix differ');

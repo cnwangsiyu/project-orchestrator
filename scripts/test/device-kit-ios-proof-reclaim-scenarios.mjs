@@ -36,9 +36,10 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   };
   blocked('TRANSFER_REQUIRED', 'terminate', id, ...named('VideoAgent'), '--replace-approved-by', owner);
   blocked('WRONG_OWNER', 'terminate', id, ...named('VideoAgent'), ...approval(borrowerCard));
+  const windowEnd = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const prepared = claim('--name', 'TikTok', '--version', '0.1.0/323', '--transfer-approved-by', owner,
     '--reason', 'Fixture owner approved test replacement', '--prepare-replacement', testPin,
-    '--loan-window-ends-at', '2020-01-02T00:00:00Z');
+    '--loan-window-ends-at', windowEnd);
   assert.equal(prepared.status, 0, prepared.stderr);
   blocked('TRANSFER_REQUIRED', 'terminate', id, ...named('VideoAgent'), '--replace-approved-by', 'wrong-owner');
   const stoppedOriginal = pass('terminate', id, ...named('VideoAgent'), '--replace-approved-by', owner, ...approval(borrowerCard));
@@ -50,7 +51,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
     '--sha256', testPin, '--replace-approved-by', owner);
   assert.equal(installed.installProof.identity.version, '0.1.0/323');
   assert.equal(row().replacement.original.version, '0.1.0/322');
-  assert.equal(row().replacement.loanWindowEndsAt, '2020-01-02T00:00:00.000Z');
+  assert.equal(row().replacement.loanWindowEndsAt, windowEnd);
   const proof = row().installProof;
   const newLease = () => lease(id, { start: Math.floor(Date.now() / 1000) - 100 });
   newLease();
@@ -147,8 +148,10 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   assert.equal(pass('cancel-reclaim', id, '--bundle', accountBundle).cancelled, true);
   blocked('TRANSFER_REQUIRED', 'terminate', id, ...named('TikTok'), ...approval(ownerCard), '--reclaim-for', owner);
   const windowReclaim = claim(...reclaimArgs, '--loan-window-ended-at', '2020-01-01T19:00:00-05:00');
-  assert.equal(windowReclaim.status, 0, windowReclaim.stderr);
-  assert.equal(row().reclaim.loanWindowEndedAt, row().replacement.loanWindowEndsAt);
+  assert.notEqual(windowReclaim.status, 0, 'an unrelated past time cannot end the future recorded loan');
+  const releasedReclaim = claim(...reclaimArgs, '--owner-attests-release', project);
+  assert.equal(releasedReclaim.status, 0, releasedReclaim.stderr);
+  assert.equal(row().reclaim.ownerAttestsRelease, project);
   assert.equal(row().project, project);
   blocked('WRONG_OWNER', 'terminate', id, ...named('TikTok'), ...approval(ownerCard));
   update({ coreAppURL: 'file:///different/Fixture.app/' });
@@ -191,7 +194,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, bundle, label, lease
   assert.match(journal, /mode=prepared-transfer owner=video-agent borrower=fixture approver=video-agent/);
   assert.match(journal, /release=owner-attestation attested-borrower=fixture/);
   assert.match(journal, /action=cancel-reclaim .*owner=video-agent borrower=fixture/);
-  assert.match(journal, /mode=owner-reclaim owner=video-agent borrower=fixture release=recorded-window-ended/);
+  assert.match(journal, /mode=owner-reclaim owner=video-agent borrower=fixture release=owner-attestation/);
   assert.equal(calls().filter(call => call.tool === 'xcrun' && call.args[2] === 'install' && call.args.at(-1) === ownerArtifact).length, 2);
   assert.ok(!calls().some(call => call.args.includes('uninstall')));
   console.log('device-kit ios-proof-reclaim scenarios passed');
