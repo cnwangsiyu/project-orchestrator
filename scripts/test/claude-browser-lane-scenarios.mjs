@@ -9,6 +9,8 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { routeFixture } from './helpers/route-fixture.mjs';
 import { parseTaskSpec, deriveReview } from '../lib/pipeline/index.mjs';
+import { recordBrowserBlock } from '../lib/route-exclusions.mjs';
+import { isBrowserHostMachine } from '../lib/browser-host.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-browser-lane-'));
 // Test both sides of 23:00 in Los Angeles without aging the browser probes.
@@ -94,6 +96,78 @@ try {
   miniCache.codexAccounts.find(a => a.name === 'main').windows[0].used = 10;
   miniCache.codexAccounts.find(a => a.name === 'main').allowed = true;
   assert.equal(miniRoute(false).pick.account, 'main');
+  // Runtime readiness is independent of host proof: every Codex/Playwright
+  // lane below looks ready, including the ordinarily preferred company lanes.
+  miniCache.codexAccounts[0].browserRuntime = structuredClone(base.codexAccounts[0].browserRuntime);
+  miniCache.codexAccounts.find(a => a.name === 'trae').traeBrowser = true;
+  miniCache.codexAccounts.find(a => a.name === 'b').browserRuntime.ready = true;
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const w1490 = ['browser', '--project', 'vak', '--name', 'W1490', '--owner', owner,
+    '--browser-origins', 'https://cloud.bytedance.net,https://sso.bytedance.com', '--writes'];
+  fs.writeFileSync(quota, JSON.stringify(miniCache));
+  const host = ['--browser-host', 'mini'];
+  const run = (extra = [], { approve = false, args = w1490, at = now } = {}) => JSON.parse(routeFixture(script,
+    [...args, ...extra, '--dry', '--json'], { env: { ...env, ROUTE_NOW: String(at) }, dir: tmp, approve, seedExclusions: false, timeout: 10000 }));
+  assert.notEqual(run().pick.vendor, 'claude', 'unbound browser order is unchanged');
+  const bound = run(host);
+  assert.deepEqual(bound.plan.gates.map(g => g.kind), ['personal-quota']);
+  assert.equal(bound.pick.vendor, 'claude');
+  assert.equal(bound.pick.command, null);
+  assert.ok(bound.plan.rejected.some(p => p.reason?.code === 'BROWSER_HOST_PROOF_REQUIRED'));
+  assert.deepEqual(bound.plan.task.allowedOrigins, ['https://cloud.bytedance.net', 'https://sso.bytedance.com']);
+  assert.match(bound.needsUserOK.join(' '), /vak task orchestrator.*scoped personal-Claude-quota approval card: W1490, claude sonnet medium.*No reset/);
+  assert.match(run(host, { at: night }).needsUserOK.join(' '), /Night mode: do not send before/);
+  assert.doesNotMatch(bound.needsUserOK.join(' '), /wait until company lane progress/);
+  const approved = run(host, { approve: true });
+  check(approved, 'sonnet', 'medium');
+  assert.equal(value(approved.pick.routeArgs, '--browser-host'), 'mini');
+  assert.match(approved.pick.command, /"browserHost":"mini"/);
+  assert.match(approved.notes.join(' '), /no new quota or reset\/redemption card/);
+  const ui = run(host, { approve: true, args: ['ui-browser', ...w1490.slice(1)] });
+  check(ui, 'sonnet', 'high');
+  const hostExclusion = run([...host, '--exclude-account', 'ttadk,claude', '--exclude-reason', 'capability:browser-host-proof']);
+  assert.equal(hostExclusion.exclusions.find(e => e.selector === 'exclude-account:ttadk').status, 'verified');
+  assert.equal(hostExclusion.exclusions.find(e => e.selector === 'exclude-account:claude').status, 'warned');
+
+  const lane = 'ttadk:gpt-6.1-sol';
+  const ref = (() => {
+    const prior = process.env.RULES_SHARED;
+    process.env.RULES_SHARED = tmp;
+    try {
+      return recordBrowserBlock({ project: 'vak', name: 'W1490', owner, category: 'browser', thread: 'fixture-thread',
+        turn: 'fixture-turn', account: 'ttadk', model: 'gpt-6.1-sol', reason: 'blocked-environment' });
+    } finally { if (prior === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = prior; }
+  })();
+  assert.match(ref, /^capability:/);
+  const receiptFile = path.join(tmp, 'route-exclusion-evidence', `${ref}.json`);
+  const row = { ...JSON.parse(fs.readFileSync(receiptFile, 'utf8')), t: now - 1 };
+  fs.writeFileSync(receiptFile, JSON.stringify(row));
+  const useReceipt = ['--exclude-lane', lane, '--exclude-reason', ref];
+  assert.equal(run(useReceipt).exclusions[0].status, 'verified');
+  const unverified = (extra, args = w1490) => {
+    const result = spawnSync(process.execPath, [script, ...args, ...extra, '--dry', '--json'], { env, encoding: 'utf8', timeout: 10000 });
+    if (result.status === 2) assert.match(result.stderr, /EXCLUSION_UNJUSTIFIED/);
+    else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).exclusions[0].status, 'warned');
+    }
+  };
+  unverified(['--exclude-account', 'ttadk', '--exclude-reason', ref]);
+  unverified(['--exclude-lane', 'trae:gpt-6.1-sol', '--exclude-reason', ref]);
+  unverified(useReceipt, w1490.map(arg => arg === 'W1490' ? 'W1491' : arg));
+  unverified(useReceipt, w1490.map(arg => arg === owner ? 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' : arg));
+  unverified(useReceipt, w1490.map(arg => arg === 'vak' ? 'other-project' : arg));
+  fs.writeFileSync(receiptFile, JSON.stringify({ ...row, t: now - 3600001 }));
+  unverified(useReceipt);
+  unverified(['--exclude-account', 'ttadk', '--exclude-reason', 'capability:browser-host-proof']);
+  unverified(['--exclude-account', 'ttadk', '--exclude-reason', 'capability:browser-runtime']);
+  miniCache.codexAccounts[0].browserRuntime.ready = false;
+  fs.writeFileSync(quota, JSON.stringify(miniCache));
+  assert.equal(run(['--exclude-account', 'ttadk', '--exclude-reason', 'capability:browser-runtime']).exclusions[0].status, 'verified');
+  miniCache.codexAccounts[0].browserRuntime.checkedAt -= 31000;
+  fs.writeFileSync(quota, JSON.stringify(miniCache));
+  unverified(['--exclude-account', 'ttadk', '--exclude-reason', 'capability:browser-runtime']);
+  console.log('PASS W1490 host selection and quota handoff; capability flags and task-scoped blocked receipts fail closed');
   fs.writeFileSync(accounts, JSON.stringify({ ttadk: { kind: 'ttadk', home: tmp, browser: true, models: ['gpt-6.1-sol'] } }));
   console.log('PASS mini browser fallback: missing TRAE pairing, unprovable TTADK, main reset and b runtime failure offer Claude; scoped approval launches it');
   for (const flags of [['--browser-kind', 'poll'], ['--browser-kind', 'poll', '--stakes', 'high'], ['--browser-kind', 'poll', '--background']]) {
@@ -111,14 +185,21 @@ try {
     const result = spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 2); assert.match(result.stderr, /browser-kind/);
   }
-  const task = parseTaskSpec(['browser', '--browser-origins', 'example.test', '--browser-kind', 'page', '--review-class', 'A',
+  const task = parseTaskSpec(['browser', '--browser-origins', 'example.test', '--browser-kind', 'page', '--browser-host', 'mini', '--review-class', 'A',
     '--review-reason', 'external version review'], { taskId: 'browser-review-fixture', requestId: 'browser-review-fixture', sandboxCeiling: 'danger-full-access' });
   const reviewer = deriveReview(task);
   assert.equal(reviewer.category, 'review-high'); assert.equal(reviewer.flags['browser-kind'], undefined);
   assert.equal(reviewer.flags['browser-origins'], undefined, 'separate review category drops browser-only CLI flags');
   assert.equal(reviewer.browserKind, undefined);
+  assert.equal(reviewer.browserHost, undefined);
+  assert.equal(reviewer.flags['browser-host'], undefined);
   assert.equal(reviewer.sandbox, 'read-only');
-  console.log('PASS browser kind validation and separate review category scope');
+  for (const args of [['browser', '--browser-origins', 'example.test', '--browser-host', 'mini2'],
+    ['analysis', '--browser-host', 'mini'], ['ui-browser', '--browser-origins', '*.example.test', '--browser-host', 'mini']]) {
+    const result = spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 2); assert.match(result.stderr, /--browser-host/);
+  }
+  console.log('PASS browser kind/host validation and separate review category scope');
 
   const launcher = new URL('../launch-claude-worker.mjs', import.meta.url).pathname;
   const fixture = path.join(tmp, 'proof-client.mjs');
@@ -166,5 +247,12 @@ else { process.stdin.once('end', read); process.stdin.resume(); }
   const failedLaunch = launch(['--fail-fixture']); assert.equal(failedLaunch.status, 1);
   await refusesConnection(JSON.parse(failedLaunch.stdout).url);
   assert.equal(launch([], { browserOrigins: [] }).status, 2);
+  assert.equal(launch([], { browserHost: 'mini2' }).status, 2);
+  assert.equal(isBrowserHostMachine('mini', 'Bytedances-Mac-mini-main.local'), true);
+  if (!isBrowserHostMachine('mini', os.hostname())) {
+    const wrongHost = launch([], { browserHost: 'mini' });
+    assert.equal(wrongHost.status, 2);
+    assert.match(wrongHost.stderr, /host-bound Claude browser launch must run on the main mini/);
+  }
   console.log('PASS Claude launcher proof: target loopback marker served during and after startup, task origins and verification instructions, first-hit and failed-launch cleanup');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
