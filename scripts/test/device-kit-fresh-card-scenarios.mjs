@@ -238,7 +238,7 @@ with open(sys.argv[1], 'r+') as lock:
   assert.equal(active.replacement.loanWindowEndsAt, windowEnd);
   assert.deepEqual(calls().find(({ args }) => args.includes('install')).args, ['apps', 'install', '--udid', 'FAKEIOS8', ipa]);
   lease(id, { project: 'another-project' });
-  refused(/cannot supersede an active loan/, ipaPin, { artifact: ipa, caller: 'another-project', approver: project });
+  refused(/outstanding loan blocks this claim\/replacement: slot=.*current borrower=.*original owner=/, ipaPin, { artifact: ipa, caller: 'another-project', approver: project });
   assert.deepEqual(row(), active);
 
   // The already-prepared .app path also works if the card pins that directory digest.
