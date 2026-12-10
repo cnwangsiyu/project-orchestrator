@@ -135,6 +135,14 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   assert.deepEqual(row().returnedLoan.installProof, installed.installProof);
   assert.equal(row().project, owner);
   assert.equal(writes().length - beforeWrites.length, 2, 'no loan-only or capture command touched the package');
+
+  register(device, project, '2.0/2', task, {
+    replacement: { ...parent, sha256: pin },
+    reclaim: { project: owner, task: 'owner-reclaim' },
+    installProof: installed.installProof,
+  });
+  assert.equal(settle().status, 0);
+  assert.equal(row().returnedLoan.installProof, undefined, 'a prepared reclaim may have replaced the borrower build');
   assert.ok(!calls().some(call => call.args.includes('uninstall') || call.args.some(arg => /\b(?:pm clear|apps pull)\b/.test(arg))));
   console.log('PASS iOS borrower replacement evidence, preserved owner/expiry and in-place install');
 });

@@ -39,7 +39,8 @@ export function appProjectView(row, resolve) {
 // Keep provenance on return without giving the owner the borrower's approval.
 export function returnedInstallProof(row, loan) {
   const proof = loan.launchOnly ? loan.installedProof : row.installProof;
-  if (!row.iosInstallPending && proof?.schema === 1 && proof.project === row.project && (loan.launchOnly || proof.task === row.task)
+  if (!row.reclaim && !row.iosInstallPending && proof?.schema === 1 && proof.project === row.project
+    && (loan.launchOnly || proof.task === row.task)
     && proof.identity?.name === row.name && proof.identity.version === row.version) return { installProof: proof };
   return {};
 }

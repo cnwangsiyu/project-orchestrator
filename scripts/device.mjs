@@ -3428,9 +3428,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         const dvtBudget = dvt && Math.min(dvtInstallTotalMs, checkLease().deadline - Date.now() - cleanupMs);
         if (dvt && dvtBudget < 240_000) fail('LEASE_TOO_SHORT', 'remaining lease no longer covers DVT install and reconciliation');
-        if (device.ios && profile.inPlaceOnlyApps?.includes(opts.bundle) && registration && (!previous || replacement)) {
+        if (device.ios && profile.inPlaceOnlyApps?.includes(opts.bundle) && !replacement?.reclaimFor
+          && (replacement?.loan.phase === 'pending' || replacement?.restoreFor || registration?.returnedLoan && !previous)) {
           // A timeout can leave the same name/version and container visible.
-          // Fail closed on old provenance until the native install is reconciled.
+          // These slots can feed cancel-replacement or borrow-installed.
+          // Owner reclaim keeps its prepared row intact until readback commits.
           const tracked = replacement?.row ?? registration;
           const { bundle: _bundle, ...expected } = tracked;
           const iosInstallPending = new Date().toISOString();
