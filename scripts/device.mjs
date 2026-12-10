@@ -671,9 +671,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const check = async extra => {
       const request = { ...scope, ...extra };
       const field = replacement?.restoreFor ? 'restoreSha256' : 'testSha256';
-      const decision = device.ios && packageOperation && path.extname(opts.artifact ?? '') === '.ipa'
+      const artifact = device.ios && packageOperation && opts.artifact;
+      const decision = artifact && path.extname(artifact) === '.ipa'
         ? await approval.evaluateIPA(request, field, () => ipaAppDigest(opts, request[field]))
-        : approval.evaluate(request);
+        : approval.evaluate(request, artifact ? { nonIpaField: field } : undefined);
       if (decision.error) fail('PROTECTED_APP', decision.error);
       return decision;
     };

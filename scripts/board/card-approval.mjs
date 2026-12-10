@@ -165,7 +165,7 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
 
   return {
     requiresInstalledSha,
-    evaluate(request) { return evaluate(request); },
+    evaluate(request, { nonIpaField } = {}) { return evaluate(request, { field: nonIpaField }); },
     async evaluateIPA(request, field, verify) {
       // When a file is available, an unverified log row cannot override its measured digest.
       const decision = evaluate(request, { field });

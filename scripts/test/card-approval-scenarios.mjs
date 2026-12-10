@@ -65,6 +65,7 @@ try {
     field: 'testSha256', ipaSha256: ipa, appSha256: alpha, source: 'card-log', evidence: supplement.evidence,
   }]);
   assert.deepEqual(card.evaluate(testIPA).scope.testShas, [alpha]);
+  assert.match(card.evaluate(testIPA, { nonIpaField: 'testSha256' }).error, /SHA-256 is not approved/);
   assert.match(card.refusal(restoreIPA), /SHA-256 is not approved/);
   assert.match(card.refusal({ ...testIPA, uninstall: true }), /deviceUninstall:true/);
   assert.match(card.refusal({ ...testIPA, url: secondUrl }), /URL must match/);
