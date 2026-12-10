@@ -6,7 +6,6 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { profiles } from './device-host.mjs';
 import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
@@ -83,10 +82,10 @@ function taskOutput(root, context, file, extension, supplied) {
 }
 
 export async function approveInstall(root, project, { bundle, sha256, 'approved-card': cardId }) {
-  const localProfiles = Object.values(profiles).filter(profile => profile.platform === 'ios');
-  need(!/^com\.apple(?:\.|$)/i.test(bundle) && !localProfiles.some(profile =>
-    [...profile.accountBundleNames ?? [], ...profile.inPlaceOnlyApps ?? [], ...profile.protectedApps ?? []]
-      .some(id => id.toLowerCase() === bundle.toLowerCase())), 'protected iOS bundles are not eligible for transient installs');
+  // Local-phone protected bundle IDs are allowed on public Dora phones as
+  // unattended/no-login test builds (rules 2026-12-10.1); absence before
+  // install and journaled removal still apply. Apple bundles stay refused.
+  need(!/^com\.apple(?:\.|$)/i.test(bundle), 'Apple iOS bundles are not eligible for transient installs');
   // Dora supplies server-side re-signing; legacy card arguments have no effect.
 }
 
