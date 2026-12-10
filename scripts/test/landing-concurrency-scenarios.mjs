@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { land, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
+import { land, preflight, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
+import { recordLandingPublication } from '../lib/landing-equivalence.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 import { landingChainFile, followLandingChain } from '../lib/landing-chain.mjs';
 import { processIdentityActive } from '../lib/process-identity.mjs';
-import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch } from '../lib/landing-batch.mjs';
+import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch, landingTurn, markLandingPublication } from '../lib/landing-batch.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'landing-concurrency-')));
@@ -33,22 +34,25 @@ function fixture(name) {
   write(live, 'scripts/lib/kit-releases.mjs', '// fixture\n');
   write(live, 'scripts/res/test/.keep', '');
   write(live, 'scripts/test/pipeline-invariants.mjs', '// invariant fixture\n');
+  write(live, 'scripts/test/mini2-scenarios.mjs', "// references/devices.md is read by the simulated native suite\nconst guide = 'references/devices.md';\n");
+  write(live, 'references/devices.md', Array.from({length: 20}, (_, i) => `line ${i}\n`).join(''));
   for (const name of ['alpha', 'beta']) {
-    write(live, `scripts/${name}.mjs`, `export const value = '${name}';\n`);
+    write(live, `scripts/${name}.mjs`, `${name === 'alpha' ? "import './alpha-dep.mjs';\n" : ''}export const value = '${name}';\n`);
     write(live, `scripts/test/${name}-scenarios.mjs`, `import '../${name}.mjs';\n`);
   }
+  write(live, 'scripts/alpha-dep.mjs', 'export const dep = 1;\n');
   write(live, 'scripts/board.mjs', `import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(path.join(dir, 'board'))},JSON.stringify(process.argv.slice(2))+'\\n');`);
   write(live, 'scripts/test/run-all.mjs', `import fs from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
 const args=process.argv.slice(2), names=args[args.indexOf('--files')+1].split(',');
 const marker=${JSON.stringify(path.join(dir, 'gates'))};
-fs.appendFileSync(marker,JSON.stringify({names,started:Date.now(),pid:process.pid})+'\\n');
+fs.appendFileSync(marker,JSON.stringify({names,priority:args.includes('--priority'),started:Date.now(),pid:process.pid})+'\\n');
 const delayFile=${JSON.stringify(path.join(dir, 'delay'))};
 if(fs.existsSync(delayFile)) await sleep(Number(fs.readFileSync(delayFile,'utf8')));
 const holdFile=${JSON.stringify(path.join(dir, 'gate-hold'))};
 while(fs.existsSync(holdFile)) await sleep(25);
 fs.appendFileSync(${JSON.stringify(path.join(dir, 'gate-finishes'))},JSON.stringify({names,finished:Date.now()})+'\\n');
-const results=names.map(file=>({file,place:'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
+const results=names.map(file=>({file,place:file==='mini2-scenarios.mjs'?'mini2':'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
 for(const row of results) if(!row.pass) row.exit=1;
 fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify({results}));
 if(results.some(row=>!row.pass))process.exitCode=1;
@@ -98,6 +102,71 @@ try {
   for (const item of readyTasks) assert.equal(git(ready.remote, 'merge-base', '--is-ancestor', item.sha, readyRevision), '');
   assert.equal(resolveLandingTasks(readyOpts, ready).length, 0, 'published tasks are excluded using fresh origin/main');
 
+  const batchLedger = fs.readFileSync(path.join(ready.shared, 'rules-owner-ledger.md'), 'utf8');
+  for (const item of readyTasks) assert.ok(batchLedger.includes(
+    `published ${readyRevision} (orchestrator/${path.basename(path.dirname(item.tree))}) from ${item.sha}.`));
+
+  const equivalents = fixture('equivalence');
+  const done = (id, file = `${id}.md`, value = id) => {
+    const item = equivalents.task(id, file, value, 'alpha-scenarios.mjs');
+    const taskDir = path.join(equivalents.shared, 'tasks', id);
+    write(taskDir, 'report.md', 'DONE\n');
+    const tree = path.join(taskDir, 'worktree'); fs.renameSync(item.tree, tree);
+    return { tree, sha: item.sha, project: 'orchestrator', taskId: id };
+  };
+  const ancestry = done('ancestry');
+  const cherry = done('cherry'); write(cherry.tree, 'cherry2.md', 'cherry2'); commit(cherry.tree, 'second change');
+  const squash = done('squash'); write(squash.tree, 'squash2.md', 'squash2'); commit(squash.tree, 'second change');
+  const partial = done('partial'); write(partial.tree, 'partial2.md', 'not on main'); commit(partial.tree, 'second change');
+  const missing = done('missing');
+  const ledgerOnly = done('ledger-only'); const stale = done('stale-ledger');
+  const otherProject = done('other-project');
+  const revised = done('revised'); write(revised.tree, 'followup.md', 'new work'); commit(revised.tree, 'followup');
+  done('conflict', 'conflict.md', 'task side');
+  const merge = done('merge', 'merge-left.md', 'left');
+  git(merge.tree, 'checkout', '--detach', equivalents.previous);
+  write(merge.tree, 'merge-right.md', 'right'); const side = commit(merge.tree, 'right side');
+  git(merge.tree, 'checkout', '--detach', merge.sha);
+  git(merge.tree, 'merge', '--no-ff', '--no-commit', side);
+  write(merge.tree, 'merge-only.md', 'new merge content'); commit(merge.tree, 'merge with new content');
+
+  git(equivalents.live, 'fetch', ancestry.tree, ancestry.sha);
+  git(equivalents.live, 'merge', '--ff-only', ancestry.sha);
+  const treeEqual = done('tree-equal'); write(treeEqual.tree, 'ancestry.md', 'ancestry'); commit(treeEqual.tree, 'combine the same tree differently');
+  write(equivalents.live, 'tree-equal.md', 'tree-equal'); commit(equivalents.live, 'matching historical tree');
+  for (const name of ['cherry', 'cherry2', 'partial']) {
+    write(equivalents.live, `${name}.md`, name); commit(equivalents.live, `different subject for ${name}`);
+  }
+  for (const [name, value] of [['merge-left', 'left'], ['merge-right', 'right']]) {
+    write(equivalents.live, `${name}.md`, value); commit(equivalents.live, name);
+  }
+  for (const name of ['squash', 'squash2', 'main-only']) write(equivalents.live, `${name}.md`, name);
+  write(equivalents.live, 'conflict.md', 'main side');
+  const equivalentMain = commit(equivalents.live, 'aggregate publication');
+  git(equivalents.live, 'push', 'origin', 'HEAD:main');
+  git(equivalents.live, 'fetch', missing.tree, missing.sha);
+  recordLandingPublication(equivalents.shared, [stale], missing.sha);
+  recordLandingPublication(equivalents.shared, [ledgerOnly, revised, { ...otherProject, project: 'unrelated' }], equivalentMain);
+
+  const dryOpts = { ...readyOpts, 'dry-run': true, commit: `cherry=${git(cherry.tree, 'rev-parse', 'HEAD')}` };
+  const dryLines = [], dryLog = console.log;
+  const dirtyPath = path.join(squash.tree, 'untracked'); fs.writeFileSync(dirtyPath, 'preserve me');
+  const squashStatus = git(squash.tree, 'status', '--porcelain');
+  console.log = line => dryLines.push(line);
+  try { await land(dryOpts, equivalents); } finally { console.log = dryLog; }
+  assert.deepEqual(dryLines.filter(line => line.startsWith('SKIP ')), [
+    'SKIP ancestry: ancestry',
+    'SKIP cherry: patch-equivalent',
+    `SKIP ledger-only: ledger ${equivalentMain}`,
+    'SKIP squash: no-op merge',
+    'SKIP tree-equal: tree-equal',
+  ]);
+  assert.ok(dryLines.includes('BATCH MEMBERS conflict, merge, missing, other-project, partial, revised, stale-ledger'));
+  assert.equal(git(squash.tree, 'status', '--porcelain'), squashStatus);
+  assert.equal(fs.readFileSync(dirtyPath, 'utf8'), 'preserve me');
+  assert.throws(() => git(squash.tree, 'cat-file', '-e', equivalentMain), 'dry-run does not fetch into a task clone');
+  assert.equal(equivalents.gates().length, 0);
+
   const warningState = path.join(root, 'warning-state');
   const warningOptions = { live: ready.live, rulesMode: 'advisory', opts: { 'no-switch': true } };
   const warningA = registerLanding(warningState, { taskId: 'warning-a' }, warningOptions);
@@ -140,6 +209,62 @@ try {
   const siblingCache = path.join(inputs.dir, 'sibling-receipts');
   saveSuiteReceipts(siblingCache, dependency, initial, [{ file: specs[0].name, place: 'devbox', pass: true, exit: 0, error: null, durationSec: 1 }]);
   assert.equal(findSuiteReceipts(siblingCache, tree, sibling, initial).size, 0, 'a sibling commit is not reusable');
+
+  const priorityState = path.join(root, 'priority-state');
+  const normal = registerLanding(priorityState, { taskId: 'normal' }, warningOptions);
+  const urgent = registerLanding(priorityState, { taskId: 'urgent' }, { ...warningOptions, opts: { ...warningOptions.opts, priority: true } });
+  assert.equal(landingTurn(priorityState, normal), false);
+  claimLandingBatch(priorityState, normal); markLandingPublication(normal, true);
+  claimLandingBatch(priorityState, urgent); markLandingPublication(urgent, true);
+  assert.equal(landingTurn(priorityState, normal, true), false);
+  assert.equal(landingTurn(priorityState, urgent, true), true);
+
+  // Worker preflight receipts cross private merge identities but not changes
+  // to the suite inputs. A docs-only upstream edit is a different tree.
+  const checked = fixture('preflight');
+  const work = checked.task('worker', 'scripts/alpha.mjs', 'export const value = 42;');
+  const changedMain = checked.task('upstream', 'references/devices.md', 'new unrelated documentation');
+  const preflightReceipt = await preflight({ task: work.tree }, { shared: checked.shared });
+  assert.equal(git(checked.remote, 'rev-parse', 'main'), checked.previous, 'preflight never publishes');
+  const proof = JSON.parse(fs.readFileSync(preflightReceipt));
+  assert.deepEqual(Object.keys(proof.fingerprints), ['alpha-scenarios.mjs']);
+  assert.equal(proof.commit, work.sha);
+  git(changedMain.tree, 'push', 'origin', 'HEAD:main');
+  const board = spawnSync(process.execPath, [new URL('../board.mjs', import.meta.url).pathname, 'set', 'worker', '--project', 'orchestrator', '--landing-priority'],
+    { env: { ...process.env, RULES_SHARED: checked.shared }, encoding: 'utf8' });
+  assert.equal(board.status, 0, board.stderr);
+  const published = await checked.invoke(work);
+  assert.notEqual(published, proof.tip);
+  assert.equal(checked.gates().length, 1, 'publication reuses worker suite receipts despite a different merge tree');
+
+  // While a gate is running, an upstream edit to a different hunk of the same
+  // reference document must not repeat either Linux or native checks.
+  const docs = fixture('docs-recheck');
+  const guide = fs.readFileSync(path.join(docs.live, 'references/devices.md'), 'utf8');
+  const docsWork = docs.task('docs-worker', 'references/devices.md', guide.replace('line 0', 'task 0'), 'alpha-scenarios.mjs,mini2-scenarios.mjs');
+  const docsUpstream = docs.task('docs-upstream', 'references/devices.md', guide.replace('line 19', 'upstream 19'));
+  write(docs.dir, 'gate-hold', 'held');
+  const pendingDocs = docs.invoke(docsWork);
+  await wait(() => docs.gates().length === 1);
+  git(docsUpstream.tree, 'push', 'origin', 'HEAD:main');
+  const recheckStart = performance.now();
+  fs.unlinkSync(path.join(docs.dir, 'gate-hold'));
+  await pendingDocs;
+  assert.equal(docs.gates().length, 1);
+  console.log(`MEASURE doc-overlap gate completed to publication: ${((performance.now() - recheckStart) / 1000).toFixed(3)}s; additional suite dispatches: 0`);
+
+  const dependencyMove = fixture('upstream-dependency');
+  const depWork = dependencyMove.task('dep-worker', 'task.md', 'tracked edit', 'alpha-scenarios.mjs,mini2-scenarios.mjs');
+  const depUpstream = dependencyMove.task('dep-upstream', 'scripts/alpha-dep.mjs', 'export const dep = 2;');
+  write(dependencyMove.dir, 'gate-hold', 'held');
+  const pendingDep = dependencyMove.invoke(depWork);
+  await wait(() => dependencyMove.gates().length === 1);
+  git(depUpstream.tree, 'push', 'origin', 'HEAD:main');
+  fs.unlinkSync(path.join(dependencyMove.dir, 'gate-hold'));
+  await pendingDep;
+  assert.deepEqual(dependencyMove.gates().map(row => row.names), [
+    ['alpha-scenarios.mjs', 'mini2-scenarios.mjs'], ['alpha-scenarios.mjs'],
+  ], 'only the changed Linux suite input invalidates its receipt on moving main');
 
   const batch = fixture('batch');
   const a = batch.task('a', 'a.md', 'a', 'alpha-scenarios.mjs'), b = batch.task('b', 'b.md', 'b', 'beta-scenarios.mjs');
@@ -198,6 +323,9 @@ try {
   assert.equal(git(failed.remote, 'ls-tree', '--name-only', 'main', 'bad-present.json'), '');
   assert.equal(git(failed.remote, 'show', 'main:good.md'), 'good');
   assert.equal(rows(path.join(failed.dir, 'board')).length, 1);
+  const splitLedger = fs.readFileSync(path.join(failed.shared, 'rules-owner-ledger.md'), 'utf8');
+  assert.ok(splitLedger.includes(`published ${dispositions[1].value} (orchestrator/good) from ${good.sha}.`));
+  assert.doesNotMatch(splitLedger, /orchestrator\/bad/);
   const splitItems = await readWorkerItems({ shared: failed.shared, includeDisposed: true });
   assert.equal(splitItems.find(row => row.id === badItem).disposition, undefined, 'rejected task stays pending');
   assert.equal(splitItems.find(row => row.id === goodItem).disposition.sha, dispositions[1].value);
@@ -268,5 +396,22 @@ await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)}
     assert.equal(await followLandingChain(racedFile, request, new URL('../land.mjs', import.meta.url).pathname), terminal.revision);
     assert.ok(publishedBetweenReadAndProbe, 'the terminal receipt was published after the stale running read');
   } finally { fs.openSync = openFile; fs.readFileSync = readFile; }
+  const orphan = fixture('orphan'); write(orphan.dir, 'delay', '2000');
+  const orphanTask = orphan.task('orphan-task', 'orphan.md', 'orphan', 'alpha-scenarios.mjs');
+  const orphanRequest = { tree: orphanTask.tree, live: orphan.live, shared: orphan.shared, opts: orphanTask.opts };
+  const orphanState = landingChainFile(orphan.shared, orphanRequest);
+  const orphanProgram = `import {followLandingChain} from ${JSON.stringify(new URL('../lib/landing-chain.mjs', import.meta.url).href)};
+    await followLandingChain(${JSON.stringify(orphanState)}, ${JSON.stringify(orphanRequest)},
+      ${JSON.stringify(new URL('../land.mjs', import.meta.url).pathname)}, { notices: [{ taskId: 'orphan-task', project: 'orchestrator' }] });`;
+  const orphanCaller = spawn(process.execPath, ['--input-type=module', '-e', orphanProgram], { stdio: 'ignore' });
+  await wait(() => orphan.gates().length === 1);
+  const owner = JSON.parse(fs.readFileSync(orphanState)).owner;
+  assert.ok(processIdentityActive(owner));
+  orphanCaller.kill('SIGKILL'); process.kill(owner.pid, 'SIGKILL');
+  await wait(() => JSON.parse(fs.readFileSync(orphanState)).status === 'orphaned');
+  const orphanBoard = JSON.parse(fs.readFileSync(path.join(orphan.shared, 'projects/orchestrator/board.json')));
+  assert.ok(orphanBoard.tasks.some(row => row.id === 'orphan-task-landing-failed' && row.state === 'blocked'));
+  assert.equal(git(orphan.remote, 'rev-parse', 'main'), orphan.previous);
+
   console.log('PASS landing concurrency: input receipts, union gates, overlap, bisection and detached reattachment');
 } finally { fs.rmSync(root, {recursive:true,force:true}); }

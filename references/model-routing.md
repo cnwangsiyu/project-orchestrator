@@ -330,6 +330,19 @@ availability grants no approval. A tool failure should be recorded or excluded
 with `--exclude-account <failed> --exclude-reason REF` when replanning. See
 [Routing exclusions](worker-operations.md#routing-exclusions).
 
+For work that must prove the signed-in browser is on the main mini (for example
+W1490 on the Bits ENV console), route `browser` or `ui-browser` with
+`--browser-host mini` and the exact `--browser-origins` for that task. This
+intentionally does not infer machine identity from an origin, add wildcard
+defaults, or consider mere Codex Chrome / TRAE Playwright readiness sufficient.
+Claude-in-Chrome is the only supported proof harness. Run the routed launch on
+the main mini; the launcher refuses another host and supplies its loopback proof.
+The project orchestrator sends the scoped personal Claude quota card if needed
+(no reset/redemption card; defer sending during night mode). Use the approved
+card reference and expiry with `approval.mjs add --account claude`, then re-route
+with its approval ID and launch the returned command. If already approved, no
+new quota card is needed. Quota permission does not authorize console changes.
+
 Main's browser bridge configures Playwright per thread for TRAE start and turn,
 through scripts/playwright-extension-mcp.mjs. Only the launcher reads the pairing
 file. There is no --allowed-origins flag: allowed sites and read/write scope are

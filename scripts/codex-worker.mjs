@@ -69,7 +69,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from './lib/pipeline/presentation.mjs';
 import { queueExclusionRefPlaceholder } from './lib/route-args.mjs';
-import { recordExclusionEvidence } from './lib/route-exclusions.mjs';
+import { recordBrowserBlock, recordExclusionEvidence } from './lib/route-exclusions.mjs';
 import { probeBrowserRuntime, chromeExtensionHostConnected, bundledCodexCliPath } from './lib/browser-runtime.mjs';
 import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mjs';
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
@@ -365,12 +365,18 @@ const recordOutcome = exit => {
     const options = { ...saved, ...earlyOpts };
     const args = parseRouteArgs(options['route-args']);
     const seat = options['routed-seat'] ? JSON.parse(options['routed-seat']) : {};
-    recordWorkerOutcome({ project: options.project ?? routeFlag(args ?? [], 'project') ?? seat.project,
+    const outcome = recordWorkerOutcome({ project: options.project ?? routeFlag(args ?? [], 'project') ?? seat.project,
       name: options.name ?? seat.name, category: args?.[0] ?? seat.category, role: options.role ?? seat.role,
       account: account ?? 'main', model: state.model, effort: state.effort, actualModel: state.actualModel,
       startedAt: followerStartedAt, command: argv[0], thread: state.thread, turn: outcomeTurn?.id ?? state.turn,
       exit, final: outcomeFinal, terminal: !!outcomeTurn, status: outcomeTurn?.status, error: outcomeTurn?.error,
       cumulativeInput: outcomeInput, reportStatus: tracker.terminal()?.reportStatus, reportReview: tracker.terminal()?.reportReview, skip: outcomeSkip || state.signal });
+    if (outcome?.result === 'blocked-environment') {
+      const receiptScope = { project: outcome.project, name: outcome.name, category: outcome.category, owner: tracker.owner,
+        account: account ?? 'main', model: state.actualModel ?? state.model, thread: outcome.thread, turn: outcome.turn, reason: outcome.result };
+      const ref = recordBrowserBlock(receiptScope);
+      if (ref) process.stderr.write(`Browser capability exclusion: --exclude-lane ${receiptScope.account}:${modelId(receiptScope.model)} --exclude-reason ${ref}\n`);
+    }
   } catch (e) { process.stderr.write(`auto-outcome: NOT RECORDED: ${e.message}\n`); }
 };
 if (tracker) process.on('exit', recordOutcome);

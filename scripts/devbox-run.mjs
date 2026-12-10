@@ -69,6 +69,7 @@ export function parseArgs(args) {
     const arg = args[i] === '--memory' ? '--mem-gib' : args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
     if (arg === '--help' || arg === '-h') return { help: true };
+    if (arg === '--priority') { opts.priority = true; continue; }
     if (arg === '--worker-trees') { opts.workerTrees = true; continue; }
     if (arg === '--serial') { opts.serial = true; continue; }
     if (arg === '--submodules') { opts.submodules = true; continue; }
@@ -3287,7 +3288,7 @@ async function shard(opts) {
           const unknownOnly = () => uploadBudgetRefusals.size > 0 && !Object.values(attempt.inputPlan?.slots || {})
             .some(score => score.eligible && !score.unmeasuredUpload);
           const immediateOnly = unknownOnly();
-          const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', immediateOnly ? '0' : String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : [])];
+          const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', immediateOnly ? '0' : String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : []), ...(opts.priority ? ['--priority'] : [])];
           if (opts.leaseEstimateSupported) {
             const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
             const measured = median(timing?.leaseDurations || []);
@@ -4276,7 +4277,7 @@ async function acquireWorkerBatch(opts, state, by) {
   const args = ['wait-pool', opts.pool, '--batch-file', file,
     '--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.task, '--pid', String(process.pid),
     '--cores', opts.cores, '--mem-gib', opts.memGib, '--disk-gib', opts.diskGib,
-    '--timeout', (Math.max(1, remaining-1000)/60000).toFixed(6), '--warm-family', opts.refFamily];
+    '--timeout', (Math.max(1, remaining-1000)/60000).toFixed(6), '--warm-family', opts.refFamily, ...(opts.priority ? ['--priority'] : [])];
   if (opts.leaseEstimateSupported) args.push('--expected-seconds', String(Math.min(86400,
     Math.ceil(request.critical.at(-1) + request.overhead))));
   for (const [flag, value] of [
@@ -4430,7 +4431,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--priority] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -4531,6 +4532,7 @@ async function main(args) {
       console.error('devbox-run: could not read res flags (`res help` and `res wait-pool --help` both failed); refusing to place shards without --need/--exclude-* constraints');
       return 2;
     }
+    if (opts.priority && !helpText.includes('--priority')) throw Error('--priority requires matching res pool admission');
     opts.placementSupported=helpText.includes('--placement-file');
     opts.leaseEstimateSupported=helpText.includes('--expected-seconds');
     opts.warmFamilySupported=helpText.includes('--warm-family');

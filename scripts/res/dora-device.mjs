@@ -4,7 +4,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { androidStageAbsent, removeAndroidStage, stagedPackageTimeout, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
@@ -13,6 +14,12 @@ import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { nativeAndroidInput, nativeAndroidScreen } from './dora-official.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
+
+// ADB push plus package install over the private Dora transport scales with the APK:
+// 60 s base plus 1 s per MiB (a 300 MB TikTok APK gets ~6 min), capped at 20 minutes.
+export const androidInstallTimeoutFor = bytes => Math.min(20 * 60_000,
+  60_000 + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 1_000);
+const artifactBytes = file => { try { return fs.statSync(file).size; } catch { return 0; } };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const doraModelPattern = /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/;
@@ -204,7 +211,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   let deadline, suspectConfirmation = false, removeAttempted = false, cleaningUp = false;
   let screenBeforeWake, screenChanged = false;
   const { bundle, activity, sha256 } = fixture ?? {};
-  const ownedInstalls = new Map();
+  const ownedInstalls = new Map(), ownedStages = new Set();
+  let uncertainStagedInstall = false;
   let hardDeadline, providerDeadline;
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const owned = async (device) => {
@@ -497,7 +505,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       delete receipt.outcomes;
       const remaining = () => deadline - now();
       // Keep a conservative, incremental reserve for cleanup of every dispatched install.
-      const reserve = () => 35_000 + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000;
+      const reserve = () => 35_000 + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
       const assertBudget = (extra = 0) => need(remaining() > reserve() + extra,
         'Dora lease has insufficient time for the action and verified cleanup');
       const verify = async bundle => {
@@ -510,24 +518,60 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         return app;
       };
       const install = async ({ bundle, sha256, artifact, ...metadata }) => {
-        assertBudget(105_000);
+        const bytes = artifactBytes(artifact), transferTimeout = androidInstallTimeoutFor(bytes);
+        const parallel = usesParallelTransfer(bytes);
+        const required = 70_000 + transferTimeout + (parallel ? stagedPackageTimeout + 75_000 : 0);
+        assertBudget(required);
         need(!ownedInstalls.has(bundle), 'Dora never replaces an installed package');
         await checkpoint();
         await session.guard(bundle);
         need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
         await checkpoint();
-        assertBudget(105_000);
+        assertBudget(required);
+        let staged, transfer, measure = (_phase, fn) => fn();
+        if (parallel) {
+          staged = `/data/local/tmp/res-dora-apk-${randomUUID().replaceAll('-', '')}`;
+          need(await androidStageAbsent(device, staged), 'Dora staging path was already present');
+          need(session.recordStage, 'Dora staged install requires a durable staging journal');
+          session.recordStage(staged);
+          ownedStages.add(staged);
+          transfer = { bundle, bytes, transport: 'parallel-adb-push', timingsMs: {} };
+          (receipt.transfers ??= []).push(transfer);
+          measure = async (phase, fn) => {
+            const start = performance.now();
+            try { return await fn(); } finally { transfer.timingsMs[phase] = Math.round(performance.now() - start); }
+          };
+          await transferAndroidApk({ artifact, bytes, sha256, dir: staged, timeout: transferTimeout, device, checkpoint, timed: measure });
+          await checkpoint();
+          await session.guard(bundle);
+          need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
+          await checkpoint();
+          assertBudget(70_000 + stagedPackageTimeout);
+        }
         session.recordInstall?.({ bundle, sha256 });
         const app = { sha256, ...metadata, verified: false };
-        const outcome = await packageCommand(['install', '-g', '--user', '0', artifact], 35_000,
-          () => { ownedInstalls.set(bundle, app); }, true);
+        // Package Manager reads the assembled file on the phone; ADB only sends
+        // the command and receives the result, as with adb install --no-streaming.
+        const args = staged ? ['shell', ['pm', 'install', '-g', '--user', '0', `${staged}/app.apk`].map(shellQuote).join(' ')]
+          : ['install', '-g', '--user', '0', artifact];
+        const outcome = await measure('packageInstall', () => packageCommand(args, staged ? stagedPackageTimeout : transferTimeout,
+          () => { ownedInstalls.set(bundle, app); }, true));
         app.installOutcome = outcome;
+        // A lost shell reply does not prove the provider-side PM command exited.
+        uncertainStagedInstall ||= !!staged && ['TIMEOUT', 'CONFIRM_PENDING_SUSPECTED', 'COMMAND_UNVERIFIED',
+          'COMMAND_FAILED', 'UNRECOGNIZED_REPLY'].includes(outcome);
         need(outcome === 'SUCCESS_LINE', `Dora install: ${outcome}`);
-        await checkpoint();
-        await installedOnlyForUser0(bundle);
-        await verifyApk(bundle, sha256);
+        await measure('installedHash', async () => {
+          await checkpoint();
+          await installedOnlyForUser0(bundle);
+          await verifyApk(bundle, sha256);
+        });
+        if (staged) {
+          await measure('stagingCleanup', () => removeAndroidStage(device, staged));
+          ownedStages.delete(staged);
+        }
         app.verified = true;
-        return { bundle, sha256, installOutcome: outcome };
+        return { bundle, sha256, installOutcome: outcome, ...(transfer && { transfer }) };
       };
       const renew = async seconds => {
         await checkpoint();
@@ -546,7 +590,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         session?.recordLease?.({ providerGeneration: sessionId, expiresAt });
         (receipt.renewals ??= []).push({ expiresAt });
       };
-      const recover = async packages => {
+      const recover = async (packages, stages = []) => {
+        for (const dir of stages) ownedStages.add(dir);
         for (const { bundle, sha256 } of packages) {
           assertBudget(55_000);
           await checkpoint();
@@ -593,7 +638,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await authorize();
         await gate();
         await verifyTransport();
-        const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; }, true);
+        const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], androidInstallTimeoutFor(artifactBytes(fixture.artifact)), () => { installIssued = true; }, true);
         if (installIssued) outcomes.install = outcome;
         need(outcome === 'SUCCESS_LINE', 'ADB install did not return Success');
         await installedOnlyForUser0(bundle);
@@ -686,6 +731,16 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         } catch { /* Never retry or remove bytes not proven to be owned by this lease. */ }
       }
       cleanup.packages = receipt.packages.some(row => row.cleanup === UNKNOWN) ? UNKNOWN : 'all absent';
+      if (uncertainStagedInstall) cleanup.packageInstall = UNKNOWN;
+      if (ownedStages.size || receipt.transfers?.length) {
+        cleanup.staging = 'all absent';
+        for (const dir of ownedStages) {
+          try {
+            await checkpoint(true);
+            await removeAndroidStage(device, dir);
+          } catch { cleanup.staging = UNKNOWN; }
+        }
+      }
     }
     if (screenChanged) {
       cleanup.screen = UNKNOWN;

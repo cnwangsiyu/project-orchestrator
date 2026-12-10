@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector } from '../board/card-approval.mjs';
 import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 
@@ -123,7 +123,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
     const data = await readHierarchy(() => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000)), retry);
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
-      { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+      { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
     if (parsed.status !== 0) {
       const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
       failProbe('Dora UIAutomator hierarchy could not be verified', {
@@ -240,7 +240,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     // evidence write also has a fresh provider-generation check.
     const retry = { available: true }; // At most one extra hierarchy read per action.
     ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
-      : action === 'ui-dump' ? 90_000 : 65_000);
+      : action === 'ui-dump' ? 90_000 : action === 'logs' ? 170_000 : 65_000);
     const app = await ops.verify(bundle);
     name ??= app.name;
     need(app.name === name, 'Dora app name differs from the install claim');
@@ -255,15 +255,26 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
       const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
       const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
-      const component = fixture ? `${bundle}/${profile.fixture.activity}`
+      let component = fixture ? `${bundle}/${profile.fixture.activity}`
         : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+      if (!component && !fixture && action === 'launch') {
+        const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
+        component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
+      }
       need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
       await ops.prepareScreen();
       const since = await ops.shell('date', '+%s.%N');
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
-      const alerts = await androidAlerts(ops, bundle, name, retry);
+      // The post-launch prompt sweep is best-effort: an unparseable hierarchy must not
+      // hide the launch result. Foreground and PID readbacks below still prove the app.
+      let alerts;
+      try { alerts = await androidAlerts(ops, bundle, name, retry); }
+      catch (error) {
+        if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
+        alerts = 'UNVERIFIED';
+      }
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
@@ -355,7 +366,8 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       const run = runs.get(bundle), process = await pid(bundle);
       need(run?.pid === process, 'Dora logs require a launch in this lease and an unchanged app PID');
       const output = await ops.device(['logcat', '-d', `--pid=${process}`, '-T', run.since, '-v', 'threadtime',
-        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 15_000, { operation: true });
+        // Busy apps (TikTok) log MBs per minute and the private ADB stream is ~0.2 MiB/s.
+        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 120_000, { operation: true });
       need(await pid(bundle) === process, 'Dora app PID changed during log capture');
       const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process);
       await ops.checkpoint();
