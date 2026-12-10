@@ -331,7 +331,13 @@ function planGate(root, run, base, tip, opts, evidence) {
   }
   if (!opts['fresh-gate'] && expected.some(name => !reused.has(name))) {
     const missing = new Map([...snapshots].filter(([name]) => !reused.has(name)));
-    for (const [name, row] of findSuiteReceipts(receipts, root, tip, missing, opts.subjects)) reused.set(name, row);
+    // Accept a preflight for an ancestor of the current task commit too. The
+    // candidate still has to contain that revision and match each input set.
+    const subjects = [...new Set((opts.subjects ?? []).flatMap(sha => {
+      const fork = git(root, 'merge-base', base, sha);
+      return [sha, ...git(root, 'rev-list', `${fork}..${sha}`).split('\n').filter(Boolean)];
+    }))];
+    for (const [name, row] of findSuiteReceipts(receipts, root, tip, missing, subjects)) reused.set(name, row);
   }
   return { expected, receipts, snapshots, reused, pending: expected.filter(name => !reused.has(name)) };
 }
