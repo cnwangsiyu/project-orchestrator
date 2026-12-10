@@ -378,15 +378,15 @@ export function privateBdc(profile) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
     },
     viewport,
-    async point(bundle, opts, timeout, verifiedScreenshot, evidence = () => {}) {
+    async point(bundle, opts, timeout, verifiedScreenshot, evidence = () => {}, preferCached = false) {
       if (opts['x-fraction'] !== undefined || opts['y-fraction'] !== undefined) {
         const fractions = [opts['x-fraction'], opts['y-fraction']];
         need(fractions.every(value => /^0\.\d{1,6}$/.test(value ?? '') && Number(value) > 0)
           && !['x', 'y', 'element-id', 'element-text', 'element-desc'].some(field => opts[field] !== undefined),
         'fractional tap needs only x/y fractions strictly inside the app viewport');
         const started = performance.now();
-        let size, source = 'live-viewport';
-        try { size = await viewport(bundle, Math.min(timeout, viewportTimeout)); }
+        let size = preferCached && verifiedScreenshot, source = size ? 'verified-screenshot' : 'live-viewport';
+        try { size ||= await viewport(bundle, Math.min(timeout, viewportTimeout)); }
         catch (error) {
           evidence({ viewportMs: Math.round(performance.now() - started), viewportResult: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'FAILED' });
           if (error.code !== 'TIMEOUT' || !verifiedScreenshot) throw error;
@@ -510,6 +510,19 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     if (!cleaningUp) assertRunning();
     return observed.online;
   };
+  // Hardware and the companion inventory were verified when this private
+  // connection was established. Fence against external release/takeover
+  // without re-listing the account's occupations or BDC inventory per tap.
+  const tapLease = async () => {
+    assertRunning();
+    withinLease();
+    const observed = await get();
+    need(observed.session.session_id === sessionId && observed.session.usage === 2
+      && observed.session.occupier === leaseOwner && matching(observed)
+      && epoch(observed.session.to_release_at) >= deadline, 'Dora iOS lease identity, occupancy or device changed');
+    withinLease();
+    assertRunning();
+  };
   const budget = (cap = 8000) => { withinLease(); return Math.min(cap, deadline - now() - 5000); };
   const phone = async (action, cleaningUp = false, cap = 8000) => {
     await gate(cleaningUp);
@@ -611,7 +624,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       if (recovery || operate) need(versionVerified, 'BDC did not verify the leased iOS version');
     });
     if (operate) {
-      completed = await operate({ bdc, phone, gate, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, deadline: () => deadline,
+      completed = await operate({ bdc, phone, gate, tapLease, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, deadline: () => deadline,
         setCleanup: callback => { operationCleanup = callback; } });
       return receipt;
     }
