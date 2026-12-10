@@ -1,5 +1,6 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,7 +28,7 @@ const profile = a => ({ home: a.home, hub: 'ws://127.0.0.1:1', plan: 'team' });
 const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_APPROVAL_FILE: approvals,
   ROUTE_LOG_FILE: path.join(tmp, 'route.log'), ROUTE_NOW: String(now), ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0',
   ORCHESTRATOR_OWNER: '', NODE_OPTIONS: '', CLAUDE_JOB_DIR: '', MAIN_DENIAL_FIXTURE: JSON.stringify({ rpc }) };
-const status = (args, bootstrap = []) => spawnSync(process.execPath, [...clock, ...bootstrap, ...args], { cwd: tmp, encoding: 'utf8', env, timeout: 10000 });
+const status = (args, bootstrap = []) => spawnSync(process.execPath, [...clock, ...bootstrap, ...fixtureExclusions(args,tmp,Number(env.ROUTE_NOW))], { cwd: tmp, encoding: 'utf8', env, timeout: 10000 });
 const call = args => {
   const r = status(args);
   assert.equal(r.status, 0, r.stderr + r.stdout);

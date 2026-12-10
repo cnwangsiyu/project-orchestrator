@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Missing Astra load: fixture-only adapter, public queue/health metadata, no hubs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -37,7 +38,7 @@ let checks = 0;
 const check = (label, setup, expected = ASTRA, account = 'trae', args = []) => {
   clear(); const raw = fixture(); setup?.(raw.codexAccounts[0], raw);
   fs.writeFileSync(env.QUOTA_CACHE, JSON.stringify(raw));
-  const o = JSON.parse(execFileSync(process.execPath, [route, 'implement-hard', '--impact', 'service', '--writes', ...args, '--dry', '--json'],
+  const o = JSON.parse(execFileSync(process.execPath, [route, 'implement-hard', '--impact', 'service', '--writes', ...fixtureExclusions(args,tmp,now), '--dry', '--json'],
     { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
   assert.equal(o.kind, 'launch', label); assert.equal(o.pick.model, expected, label); assert.equal(o.pick.account, account, label);
   assert.ok(o.pick.command); assert.equal(o.needsUserOK.length, 0, label);

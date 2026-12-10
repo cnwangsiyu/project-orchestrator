@@ -25,7 +25,8 @@ import { companyDowngrade, normalTierOverflow, traeStrongDecision, strongQueueSo
 import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates, lowPriorityLane, measuredLowStart } from './pipeline/company-service.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
-import { flagArgs } from './route-args.mjs';
+import { exclusionRefs, flagArgs } from './route-args.mjs';
+import { checkExclusionEvidence, exclusionCounterfactuals, assertExclusionsJustified } from './route-exclusions.mjs';
 import { nextRouteArgs, routeFlag, setRouteFlag, turnHasWork, turnHasRunningTools } from './worker-reroute.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { readQueue, queueHome, queueDecisionKey as key, queueDecisionFile, readQueueDecision,
@@ -100,6 +101,8 @@ export function queueSourceArgs(row, launch) {
     'needs-git-write': seat?.needsGitWrite === true,
     'exclude-account': decision?.excluded?.join(',') || undefined,
     'exclude-lane': decision?.excludedLanes?.join(',') || undefined,
+    'exclude-model': (decision?.exclusions ?? []).filter(e => e.selector.startsWith('exclude-model:')).map(e => e.selector.slice('exclude-model:'.length)).join(',') || undefined,
+    'exclude-reason': [...new Set((decision?.exclusions ?? []).flatMap(e => e.ref ? [e.ref] : e.suppliedRefs ?? []))].join(',') || undefined,
     'auto-check': decision?.autoCheck, 'runs-tests': decision?.runsTests, 'no-local-build': decision?.noLocalBuild,
     'no-redeem': decision?.noRedeem, 'browser-origins': defaults['browser-origins'], apps: defaults['computer-use-apps'],
     sandbox: defaults.sandbox === 'danger-full-access' ? undefined : defaults.sandbox,
@@ -150,7 +153,9 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   // An option preview must not invent an escalation to make a rejected tuple eligible.
   if (context.task.tier==='normal' && isAstra(c.modelId)) requireFloor=true;
   const account = candidateParts(snapshot,c).account, attemptId=`queue-choice:${decisionId}`;
-  const flags={...context.task.flags,'exclude-lane':[context.task.flags['exclude-lane'],`${row.account}:${row.model}`].filter(Boolean).join(','),
+  const ref = `queue:${decisionId}`, lane = `${row.account}:${row.model.toLowerCase()}`, sourceSelector = `exclude-lane:${lane}`;
+  const excludedLanes = new Set([...(context.task.flags['exclude-lane'] ?? '').split(',').map(v=>v.trim()).filter(Boolean),lane]);
+  const flags={...context.task.flags,'exclude-lane':[...excludedLanes].join(','),'exclude-reason':exclusionRefs([context.task.flags['exclude-reason'],ref].filter(Boolean).join(',')).join(','),
     ...(userOK?{'user-ok':userOK}:{})};
   const effort = row.effort ?? context.effort;
   const prior = context.task.previousAttempts.filter(a => !(a.thread === row.thread && a.turn === row.turn
@@ -185,16 +190,30 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   const plan=makePlan(blocked?'blocked':'launch',task,snapshot,{trace:base.trace,rejected:base.rejected,
     ...(blocked?{primaryProposal:seat,reasons:failed.map(p=>p.reason)}:{primary:seat}),
     reviewers:base.reviewers,gates:[...gates,...reviewGates]});
-  const view=renderPlan(plan,{...context,snapshot,owner:row.owner,digest:loadDigest()});
+  const evidence = checkExclusionEvidence(task,{now:context.now});
+  // The controller already checked this queue; the notice may not have been
+  // persisted yet when rendering the options for that very notice.
+  const sourceExclusion = evidence.find(e => e.selector === sourceSelector);
+  if (sourceExclusion) sourceExclusion.ref = ref;
+  const exclusions = evidence.map(({selector,ref,suppliedRefs}) => ({selector,ref,suppliedRefs,status:ref?'verified':'warned'}));
+  const view=renderPlan(plan,{...context,snapshot,exclusions,owner:row.owner,digest:loadDigest()});
   const resumedReview = REVIEW_CATEGORIES.includes(task.category) ? reviewRetrySource(task, snapshot.reviewHistory) : null;
   if (resumedReview) view.reviewResumeOf = resumedReview.auditId;
+  for (const alternate of exclusionCounterfactuals(task,evidence)) {
+    try { assertExclusionsJustified(routePure(alternate,snapshot),snapshot,evidence,
+      argv => command([process.execPath,`${root}/scripts/route.mjs`,...argv])); }
+    catch (error) {
+      if (error.code !== 'EXCLUSION_UNJUSTIFIED') throw error;
+      return {...view,blocked:true,executable:false,exclusionError:error.message,pick:{...view.pick,command:null}};
+    }
+  }
   const validation=validatePlan(plan,snapshot);
   if (plan.kind==='launch'&&!validation.ok) return {...view,blocked:true,needsUserOK:['Selected option fails current scope/review checks.'],validation};
   return {...view, belowTier, candidateAudit:candidateAudit(plan,snapshot)};
 }
 
 export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => !!route
-  && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
+  && !route.exclusionError && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
   && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {

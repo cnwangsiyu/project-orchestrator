@@ -305,7 +305,11 @@ try {
     const f = fixture(scenario), result = f.execute(); assert.equal(result.status, 0, scenario + result.stdout + result.stderr);
     assert.ok(f.count('start-count') >= 1);
     if (scenario === 'stall' || scenario === 'completed-follower') assert.equal(f.count('start-count'), 1, 'reattach accepted worker');
-    if (scenario === 'fail-once') assert.ok(f.calls().some(a => a.includes('--exclude-model')));
+    if (scenario === 'fail-once') {
+      const retry = f.calls().find(a => a.includes('--exclude-model'));
+      assert.ok(retry);
+      assert.match(retry[retry.indexOf('--exclude-reason')+1], /^turn:/);
+    }
   }
   console.log('PASS follower reattachment, completed-result recovery and bounded infrastructure retries');
 

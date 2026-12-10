@@ -14,6 +14,8 @@ import { OWNER_MESSAGE_BOUNDARY, successorPreamble } from '../lib/worker-handoff
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-reroute-')));
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
+
 const SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6-astra', now = Date.now(), min = 60000;
 const transport = path.join(scripts, 'test/fixtures/reroute-transport.mjs');
 const OWNER = 'c2987dae-1fac-5a84-a312-a29117f1b8c7';
@@ -130,7 +132,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   // company Astra; ordinary analysis cannot silently fall to 5.6-Sol or Flash.
   let routeArgs = [options.category ?? (options.strong && !hardStrong ? 'implement' : 'implement-hard'), '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
     '--failures', '0', ...(!options.strong ? ['--exclude-account', 'main,b'] : []), ...flags];
-  routeArgs = reviewArgs(routeArgs);
+  routeArgs = fixtureExclusions(reviewArgs(routeArgs),env.RULES_SHARED,now);
   if (options.template) for (const key of ['cwd', 'task-dir']) routeArgs = setRouteFlag(routeArgs, key, null);
   if (options.plainTurn) routeArgs = setRouteFlag(routeArgs, 'task-dir', null);
   const priorFinal = options.turn && path.join(task, 'final.md');
@@ -356,6 +358,8 @@ try {
   const strongRecovery = JSON.parse(fs.readFileSync(path.join(strong.task, 'reroute.json'), 'utf8'));
   assert.equal(routeFlag(strongRecovery.routeArgs, 'failures'), '0');
   assert.equal(routeFlag(strongRecovery.routeArgs, 'exclude-lane'), `trae:${strongOptions.source}`);
+  assert.match(routeFlag(strongRecovery.routeArgs, 'exclude-reason'), /^(?:queue|stall):/);
+  assert.ok(strongRecovery.route.exclusions.some(e=>e.selector===`exclude-lane:trae:${strongOptions.source}` && e.status==='verified'));
   verifyStrongRetry(strongOptions);
   const personalExplicit = run('strong-personal-explicit-only',
     { queueAgeMin:20, samples:[[0,100],[20*min,100]], complete:true }, [], strongOptions);

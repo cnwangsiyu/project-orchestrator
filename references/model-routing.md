@@ -327,7 +327,8 @@ This lets Claude in Chrome be offered when TRAE pairing is absent, TTADK has fai
 its browser tool check, main needs a reset card, and other personal runtimes are
 unconfigured. Claude still requires scoped personal-quota approval; runtime
 availability grants no approval. A tool failure should be recorded or excluded
-with `--exclude-account <failed>` when replanning.
+with `--exclude-account <failed> --exclude-reason REF` when replanning. See
+[Routing exclusions](worker-operations.md#routing-exclusions).
 
 Main's browser bridge configures Playwright per thread for TRAE start and turn,
 through scripts/playwright-extension-mcp.mjs. Only the launcher reads the pairing

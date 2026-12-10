@@ -12,7 +12,7 @@ const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'r
   'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
   'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
-  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'user-requested-review', 'needs-cli', 'context']);
+  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'exclude-reason', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'user-requested-review', 'needs-cli', 'context']);
 const CODE = new Set(['implement', 'implement-hard', 'debug', 'science']);
 export class TaskInputError extends Error {
   constructor(code, message) { super(message); this.name = 'TaskInputError'; this.code = code; this.exitCode = 2; }
@@ -187,13 +187,13 @@ export function createTaskSpec(input) {
   const caps = new Set(array(input.capabilitiesNeeded));
   for (const c of ({ research: ['search'], browser: ['browser', 'signed-in-browser', 'vision'], 'ui-browser': ['browser', 'vision'],
     'computer-use': ['desktop-tool', 'vision'], 'image-read': ['vision'], 'image-gen': ['image-generation'], 'claude-tools': ['claude-tools'] })[cat] ?? []) caps.add(c);
-  const exclusions = [...clone(array(input.exclusions)), ...list(f['exclude-account']).map((value) => ({ scope: 'account', accountId: null, value, cause: 'explicit' })),
+  const exclusions = [...clone(array(input.exclusions)), ...list(f['exclude-account']).map((value) => ({ scope: 'account', accountId: null, value, cause: 'explicit', selector: `exclude-account:${value}` })),
     ...list(f['exclude-model']).map((value) => ({ scope: ['gpt', 'deepseek', 'kimi', 'claude', 'seed', 'gemini'].includes(value.toLowerCase()) ? 'family' : 'model',
-      accountId: null, value: modelSelector(value), companyOnly: true, cause: 'legacy-exclude-model' }))];
+      accountId: null, value: modelSelector(value), companyOnly: true, cause: 'legacy-exclude-model', selector: `exclude-model:${value}` }))];
   for (const value of list(f['exclude-lane'])) {
     const [accountId, model, ...rest] = value.split(':');
     if (!idOK(accountId) || !idOK(model) || rest.length) fail('INVALID_EXCLUSION', '--exclude-lane takes account:model pairs.');
-    exclusions.push({ scope: ['gpt', 'deepseek', 'kimi', 'claude', 'seed', 'gemini'].includes(model) ? 'family' : 'account-model', accountId, value: modelSelector(model), cause: 'infrastructure' });
+    exclusions.push({ scope: ['gpt', 'deepseek', 'kimi', 'claude', 'seed', 'gemini'].includes(model) ? 'family' : 'account-model', accountId, value: modelSelector(model), cause: 'infrastructure', selector: `exclude-lane:${value}` });
   }
   for (const e of exclusions) if (!object(e) || !['account', 'account-model', 'model', 'family'].includes(e.scope) || !idOK(e.value)) fail('INVALID_EXCLUSION', 'Invalid exclusion scope.');
   const taskId = input.taskId ?? f.name, requestId = input.requestId;
@@ -222,7 +222,9 @@ export function createTaskSpec(input) {
   return freeze(task);
 }
 export function taskConstraintHash({ requestId, previousAttempts, approvalRefs, warnings, constraintHash, ...constraints }) {
-  return fingerprint({ ...constraints, flags: scopedFlags(constraints.flags) });
+  const flags = scopedFlags(constraints.flags);
+  delete flags['exclude-reason']; // Evidence can be renewed without changing the approved exclusions.
+  return fingerprint({ ...constraints, flags, exclusions: constraints.exclusions.map(({ selector, ...e }) => e) });
 }
 
 export function deriveReview(task, { role = 'second', authorAttemptId = null, artifactRevision = task.artifactRevision } = {}) {

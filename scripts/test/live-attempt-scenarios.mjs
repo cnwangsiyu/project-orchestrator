@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -83,9 +84,9 @@ try {
   fs.unlinkSync(path.join(tmp,'attempts.json'));
   const runW = (input,at) => {
     fs.writeFileSync(env.ROUTE_SNAPSHOT_FILE,JSON.stringify({...replay,decisionAt:at,collectedFrom:at,collectedThrough:at}));
-    return JSON.parse(execFileSync(process.execPath,[args[0],category,'--impact','service','--project',project,
+    return JSON.parse(execFileSync(process.execPath,[args[0],...fixtureExclusions([category,'--impact','service','--project',project,
       '--name',name,'--exclude-account',excludeAccount,'--failures',String(input.failures),
-      ...(input.failureKind?['--failure-kind',input.failureKind]:[]),'--dry','--json'],{env:{...env,ROUTE_NOW:String(at)},encoding:'utf8'}));
+      ...(input.failureKind?['--failure-kind',input.failureKind]:[]),'--dry','--json'],tmp,at)],{env:{...env,ROUTE_NOW:String(at)},encoding:'utf8'}));
   };
   const row = {...attempt, kind:'launch-model',taskId:name,name,project,accepted:true,actual:null,actualStatus:'UNKNOWN',t:record.submittedAt};
   fs.writeFileSync(env.ROUTE_LOG_FILE, JSON.stringify(row)+'\n');

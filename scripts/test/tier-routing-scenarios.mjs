@@ -2,6 +2,7 @@
 import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Difficulty policy against synthetic catalogs, quota and pauses only; never contact a provider.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -64,7 +65,7 @@ const run = (args, { models = ids, daily = depleted, company = false, companySpe
   const cache = path.join(tmp, 'quota.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: [{ ...window, used: claudeUsed, label: 'week (all models)' }],
     codexAccounts: [personal, ...(company ? [ttadk] : []), trae], errors: {}, history: {} }));
-  return parseRouteJSON(execFileSync(process.execPath, [path.join(root, 'route.mjs'), ...reviewArgs(a), '--mode', 'default', '--json'], {
+  return parseRouteJSON(execFileSync(process.execPath, [path.join(root, 'route.mjs'), ...fixtureExclusions(reviewArgs(a),shared,now), '--mode', 'default', '--json'], {
     encoding: 'utf8', timeout: 10000, env: { ...fixtureEnv, QUOTA_CACHE: cache, ROUTE_NOW: String(now),
       ROUTE_LOG_FILE: path.join(tmp, 'empty-route-history.jsonl'), QUOTA_LOG_FILE: history },
   }));

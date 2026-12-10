@@ -65,7 +65,7 @@ before task actions, trying current connected ids; no exact token match is BLOCK
 `isLocal`, remembered ids alone and a sole listed browser are insufficient. Stay on the browser
 after proof. See [browser evidence](model-evidence.md) for the complete verification procedure.
 If a browser worker has no browser tool, re-run `route.mjs browser --browser-origins <sites>
---exclude-account <failed>` with the saved task facts and optional `--browser-kind poll`.
+--exclude-account <failed> --exclude-reason REF` with the saved task facts and optional `--browser-kind poll`.
 Use the full printed Claude command, including `--chrome`, model, effort and Bypass mode;
 never select a Claude browser model by hand. The [browser row](model-evidence.md) defines the lane policy.
 
@@ -96,6 +96,26 @@ A report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines); `
 full transcripts, multi-file evidence and long reports to a worker. The nightly `orch-usage.mjs`
 measures own output, edits, tests/builds, browser/screenshots, polling and compactions. No foreground
 sleep loops. A tracked exit watcher is notification, not an excuse to poll from the main session.
+
+## Routing exclusions
+
+Use `--exclude-account`, `--exclude-model`, or `--exclude-lane` only with
+`--exclude-reason REF`. One comma-separated list of refs can support several
+selectors; a ref covers only the selectors in its evidence. Use the queue/stall
+notice ID for its exact lane, a worker failure receipt from the controller, or a
+scoped repair code from a launch error. An approved board card may explicitly
+list selectors (for example `routeExclusions: ["exclude-lane:trae:gpt-6.2-sol"]`
+on the card), or the recorded approved choice can name the flags and values.
+None of these refs replace any personal-quota or launch approval.
+
+Missing, unrecognized or older-than-60-minute refs trigger a fresh provider and
+queue check. If a restored lane would actually be selected and has a confirmed
+start within 20 minutes (inclusive), `EXCLUSION_UNJUSTIFIED` reports its queue ETA
+and a command with the unjustified exclusions removed. Otherwise routing keeps
+the exclusions and warns, including when the ETA could not be confirmed. Check
+`why:` or the routed-seat `exclusions` array and route log for what was honoured
+and why. Queue commands printed before a stall have a placeholder; take the
+concrete command from the queue/stall notice rather than inventing a ref.
 
 ## Workspaces
 

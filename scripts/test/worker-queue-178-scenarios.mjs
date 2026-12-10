@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -134,8 +135,8 @@ try {
     [account.id, { kind: account.kind, home: path.join(tmp, account.id), hub: 'ws://127.0.0.1:1' }]));
   fs.writeFileSync(profiles, JSON.stringify(accountMap));
   const snapshotFile = path.join(tmp, 'snapshot.json'); fs.writeFileSync(snapshotFile, JSON.stringify(fixture()));
-  const route = spawnSync(process.execPath, [path.join(scripts, 'route.mjs'), 'implement-hard', '--impact', 'service', '--failures', '1',
-    '--actual', `codex:${ASTRA}:xhigh@trae`, '--exclude-account', 'trae,ttadk', '--dry', '--json'], {
+  const route = spawnSync(process.execPath, [path.join(scripts, 'route.mjs'), ...fixtureExclusions(['implement-hard', '--impact', 'service', '--failures', '1',
+    '--actual', `codex:${ASTRA}:xhigh@trae`, '--exclude-account', 'trae,ttadk', '--dry', '--json'],tmp,source.decisionAt)], {
     env: { ...process.env, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: profiles, ROUTE_SNAPSHOT_FILE: snapshotFile,
       ROUTE_NOW: String(source.decisionAt), ROUTE_LOG_FILE: path.join(tmp, 'route.log'), ROUTE_LOG: '0',
       QUOTA_CACHE: path.join(tmp, 'cache.json'), TRAE_PROBE: '0', NODE_OPTIONS: '' }, encoding: 'utf8', timeout: 30000, maxBuffer: 16 << 20 });
