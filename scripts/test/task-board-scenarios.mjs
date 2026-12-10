@@ -152,6 +152,7 @@ try {
   await refreshBoard('beta', { facts: facts([l1], [e1, stalled]), now: now + 61 });
   assert.match(taskOf('beta', 'T-build').blocker, /^external:worker stalled: quiet password=\[MASKED\]/);
   fs.writeFileSync(out, '# Result\n\n## Summary\nImplemented the board safely.\n\n## Tests\n8 passed, 0 failed\nCommit: abc1234def567890\n');
+  fs.utimesSync(out, (now + 69) / 1000, (now + 69) / 1000);
   const finished = event('beta', 'exact-worker-name', 'th1', 'finished', now + 70);
   await refreshBoard('beta', { facts: facts([l1], [e1, finished]), now: now + 71 });
   worker = taskOf('beta', 'T-build').auto.workers[0];
@@ -266,9 +267,12 @@ try {
   assert.equal(taskOf('queue-project', 'Q1').state, 'waiting-user', 'other open question still waits');
   await deliverAnswers({ owner, print: () => { prints++; } }); assert.equal(prints, 1);
   updateQuestion(q2, 'answer', { choice: 'B' });
-  fs.mkdirSync(`${queueFile()}.lock`);
+  const queueLock = `${queueFile()}.lock`;
+  fs.mkdirSync(queueLock);
+  const lockTime = Date.now() / 1000;
+  fs.utimesSync(queueLock, lockTime, lockTime);
   assert.deepEqual(await deliverAnswers({ owner, print: () => assert.fail('locked queue cannot deliver') }), []);
-  fs.rmdirSync(`${queueFile()}.lock`);
+  fs.rmdirSync(queueLock);
   await deliverAnswers({ owner, print: () => { prints++; } }); assert.equal(taskOf('queue-project', 'Q1').state, 'queued');
   const projectQuestion = addQuestion({ ...questionArgs, raisedBy: undefined }); updateQuestion(projectQuestion, 'answer', { choice: 'A' });
   assert.deepEqual(await deliverAnswers({ owner, project: 'wrong', print: () => assert.fail('wrong project') }), []);
