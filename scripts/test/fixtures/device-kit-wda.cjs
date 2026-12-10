@@ -36,6 +36,7 @@ module.exports = ({ port, bundle, s }) => {
     if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();
+      if (s.wdaDvt && !state.wdaBootMarker && !state.wdaRunnerPid) return response.destroy();
       if (s.wdaDvt && state.wdaBootMarker) {
         value = { ready: true, build: { productBundleIdentifier: s.wdaForeignEndpoint ? 'org.example.foreign' : state.wdaBootMarker },
           os: { version: s.wdaOs ?? '16.7.10' } };
