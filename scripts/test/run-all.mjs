@@ -266,7 +266,8 @@ async function runMini2(names, out, command) {
     // Status is advisory: only the runner's atomic idle-only claim can admit work.
     try {
       const state = JSON.parse(probe.stdout);
-      return mini2Contention.has(state?.reason) || ['held', 'pending', 'queued'].some(field => state?.[field] > 0);
+      // Concurrent suite runs are admitted by Mini2 capacity; only a closed gate means busy.
+      return mini2Contention.has(state?.reason);
     } catch { return false; }
   };
   const unavailable = (reason, run = {}) => ({ ...run, infrastructure: reason });
@@ -284,7 +285,7 @@ async function runMini2(names, out, command) {
       const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
         '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
         '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', '2',
-        '--timeout', '120', '--claim-timeout', '0', '--idle-only', '--watch-pid', String(process.pid), '--', command],
+        '--timeout', '120', '--claim-timeout', '0', '--watch-pid', String(process.pid), '--', command],
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place: 'mini2', out: attemptOut, by });
       signal.throwIfAborted();
       const refusal = run.stderr?.match(/mini2 admission closed: ([a-z0-9-]+)/)?.[1];
