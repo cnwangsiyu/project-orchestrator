@@ -112,7 +112,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2), flag = name => args[args.indexOf(name) + 1];
-if (args[0] === 'reconcile') process.exit(0);
+if (args[0] === 'reconcile') process.exit(process.env.FAKE_MINI2_DOWN || process.env.FAKE_MINI2_LINK_ONCE ? 0 : 1);
 const repo = flag('--repo'), ref = flag('--ref'), out = flag('--out');
 const allowed = JSON.parse(fs.readFileSync(flag('--allowlist'), 'utf8'));
 assert.ok(!allowed.includes('scripts/test/devbox-run-scenarios.mjs'));
