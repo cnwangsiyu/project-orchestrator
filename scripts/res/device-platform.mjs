@@ -607,8 +607,17 @@ with tempfile.TemporaryDirectory() as scratch:
         rb'^Authority=(?:Apple Development|iPhone Developer)(?::|$)', signer_details, re.M))
     extra = dict(developerSigned=developer)
     if identity:
-        extra.update(team=entitlements['com.apple.developer.team-identifier'],
-                     applicationId=entitlements['application-identifier'])
+        # Enterprise (In-House) signatures often omit the team-identifier
+        # entitlement; the signature's TeamIdentifier and the
+        # application-identifier prefix carry the same team.
+        application = entitlements.get('application-identifier')
+        signed_team = re.search(rb'^TeamIdentifier=([A-Z0-9]{10})$', signer_details, re.M)
+        team = (entitlements.get('com.apple.developer.team-identifier')
+                or (signed_team.group(1).decode() if signed_team else None)
+                or (application.split('.', 1)[0] if application and '.' in application else None))
+        if not team or not application:
+            raise SystemExit('iOS package signature has no team or application identifier')
+        extra.update(team=team, applicationId=application)
     print(json.dumps(dict(bundle=data['CFBundleIdentifier'], name=data.get('CFBundleDisplayName') or data['CFBundleName'],
                          version=str(data['CFBundleShortVersionString']) + '/' + str(data['CFBundleVersion']),
                          signers=[signer], **extra)))
