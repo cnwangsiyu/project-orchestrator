@@ -15,9 +15,12 @@ Except for `--preflight` and `--dry-run`, `land` is the rules owner's publishing
 
 Prefer `--ready` when multiple kit fixes are ready. It scans `$RULES_SHARED/tasks` for
 task directories whose `report.md` starts with exactly `DONE`, resolves their kit worktrees
-with the same origin as the live kit, and selects HEAD commits absent from freshly fetched
-`origin/main`. Other repositories, unfinished tasks, already-published commits and ambiguous
-worktree directories are excluded. `--dry-run` uses the existing origin/main ref. `--tasks`
+with the same origin as the live kit, and selects HEAD commits not yet landed on freshly fetched
+`origin/main`. A task is already landed if its commit is an ancestor, every task-only commit has a patch
+equivalent, its tree matches a commit reachable from main, merging it would leave main's tree
+unchanged, or its exact task SHA has a publication mapping to a commit reachable from main.
+`--dry-run` uses the existing origin/main ref and prints a `SKIP` reason for each already-landed task.
+Other repositories, unfinished tasks and ambiguous worktree directories are excluded. `--tasks`
 selects explicit task names under that directory or absolute task/worktree paths, without
 requiring DONE reports. Repeated `--commit TASK=SHA` pins individual members; omitted members
 default to HEAD. Unknown task mappings and duplicate tasks are refused. Every member is pinned
@@ -30,8 +33,8 @@ and the other landing options apply to all selected tasks.
 - Both modes use the same placement planner. By default, a failure stops new suites from being scheduled and lets in-flight suites finish. A single devbox fills its worker queue directly; multiple devboxes dispatch bounded waves and check receipts before starting the next wave. `--keep-going` runs all selected suites. By default, every observed failure (not skipped suites) is compared in isolation on the clean base; use `--no-explain-failures` to skip that comparison.
 - A moving `main` is re-merged under the publication lock. Every selected suite is checked against its recorded input fingerprint after re-merge, including dependencies changed by an upstream commit. Only missing or changed inputs run again. A Git non-fast-forward rejection is still a guard after recheck. No source from the task's dirty working directory is merged.
 - `--no-switch` publishes kit main only; it neither installs a release nor publishes the parent pin. A normal landing requires the versioned installation below. It never waits for project runners or checks out files in place.
-- The exact pushed commit gets a detached, read-only worktree. Help probes and the two `res` readbacks run **there, before it is visible**. Failed smoke leaves the old release serving, no ledger success or parent pin, and an updater hold. Successful smoke exchanges the public directory with a prepared directory in one filesystem operation, verifies the new HEAD, then publishes the skills gitlink. An exchange readback failure exchanges back; a later parent-publish failure leaves the hold for inspection (the remote pin might already have advanced). Remote main is never rewound.
-- `--rules-push` sends the verified live rules digest. Hubs are left alone unless `--reload-hubs` is explicitly given; tell VAK first. Successful completion writes the ledger and marks the task done with the full SHA. Once a push succeeds a later failure names the published revision even if local smoke, pin, or bookkeeping failed.
+- The exact pushed commit gets a detached, read-only worktree. Help probes and the two `res` readbacks run **there, before it is visible**. Failed smoke leaves the old release serving, no live-smoke success entry or parent pin, and an updater hold. Successful smoke exchanges the public directory with a prepared directory in one filesystem operation, verifies the new HEAD, then publishes the skills gitlink. An exchange readback failure exchanges back; a later parent-publish failure leaves the hold for inspection (the remote pin might already have advanced). Remote main is never rewound.
+- `--rules-push` sends the verified live rules digest. Hubs are left alone unless `--reload-hubs` is explicitly given; tell VAK first. A successful main push records each accepted task SHA and the published batch SHA in the ledger before the live switch. Successful completion writes the landing outcome and marks the task done with the full SHA. Once a push succeeds a later failure names the published revision even if local smoke, pin, or bookkeeping failed.
 
 On the main mini, direct Node suite entries warn when at least two peers are running. The warning does not take a resource, change admission, or stop a suite. The runner preloads the hint for every registered Node suite; existing source-level imports also cover bare `node` invocations outside the runner. Manual origin/main pushes from a retained integration checkout also warn; only land’s own push child gets `KIT_LAND=1`.
 

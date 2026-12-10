@@ -3,6 +3,8 @@ import { sharedCliEnv } from './lib/worker-launch.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
+import { isBrowserHostMachine, mainMiniHostname } from './lib/browser-host.mjs';
 import { serveIdentity } from './browser-identity.mjs';
 import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
@@ -37,10 +39,14 @@ if (metadata === '--stop') {
     throw Error('Claude stop was not confirmed by agent readback');
   } catch (error) { console.error(`launch-claude-worker: ${error.message}`); process.exit(1); }
 }
-const { name, model, effort, project, task, reportFile, browserOrigins, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
+const { name, model, effort, project, task, reportFile, browserOrigins, browserHost, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
 if (browserOrigins !== undefined && (!Array.isArray(browserOrigins) || !browserOrigins.length
   || browserOrigins.some(origin => typeof origin !== 'string' || !origin.trim()) || !args.includes('--chrome'))) {
   console.error('BLOCKED: Claude browser launch requires explicit origins and --chrome.');
+  process.exit(2);
+}
+if (browserHost !== undefined && (!browserOrigins || !isBrowserHostMachine(browserHost, os.hostname()))) {
+  console.error(`BLOCKED: host-bound Claude browser launch must run on the main mini (${mainMiniHostname}) with explicit browser origins.\nWORKER-RESULT: blocked-environment`);
   process.exit(2);
 }
 const owner = resolveOwner(explicitOwner);

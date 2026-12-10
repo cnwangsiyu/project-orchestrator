@@ -46,7 +46,7 @@ export function personalPriorityGuard(snapshot) {
 }
 
 export const exclusiveCodexTask = (task, snapshot) => snapshot.personalPriority?.mode === 'exclusive'
-  && task.category !== 'claude-tools' && modelPreference(task, { kind: 'chatgpt' }, snapshot).some(id => ['sol', 'astra'].includes(id) || id.startsWith('gpt-'));
+  && !task.browserHost && task.category !== 'claude-tools' && modelPreference(task, { kind: 'chatgpt' }, snapshot).some(id => ['sol', 'astra'].includes(id) || id.startsWith('gpt-'));
 
 export function standingPersonalPriority(task, snapshot, candidate, account) {
   const window = snapshot.personalPriority;

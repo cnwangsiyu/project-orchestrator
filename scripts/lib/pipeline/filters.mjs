@@ -1,3 +1,4 @@
+import { supportsBrowserHostProof } from '../browser-host.mjs';
 import { isNightMode } from '../night-mode.mjs';
 import { readProjectAliases } from '../project-aliases.mjs';
 import { taskConstraintHash } from './taskspec.mjs';
@@ -147,6 +148,8 @@ export function pCapabilities(t, s, c) {
     return deny('pCapabilities', 'CURSOR_ONE_SHOT_SCOPE', 'Cursor is for scoped one-shot tasks with workspace or read-only access.', c);
   if (t.needsRes && a?.kind === 'claude')
     return deny('pCapabilities', 'CAPABILITY_RES_SANDBOX', 'This launcher has no sandbox with a scoped res state directory.', c);
+  if (t.browserHost && !supportsBrowserHostProof(t.browserHost, a, c))
+    return deny('pCapabilities', 'BROWSER_HOST_PROOF_REQUIRED', `Browser host ${t.browserHost} requires target-machine proof; this harness cannot provide it.`, c);
   if (['browser', 'ui-browser', 'computer-use'].includes(t.category) && a?.browserRuntime !== undefined) {
     const runtime = known(a.browserRuntime);
     if (runtime?.ready !== true) return deny('pCapabilities', 'BROWSER_RUNTIME_UNAVAILABLE',
