@@ -48,6 +48,39 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.equal(read().wdaRunnerPid, 0, 'cold runner is stopped and read back');
   assert.ok(!calls().some(({ tool, args }) => tool === 'xcrun' && args.includes('launch')));
   assert.ok(!calls().some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  const reapStart = calls().length;
+  update({ wdaCleanupUnverified: true });
+  assert.equal(pass('wda-status', id).sessionBound, true);
+  assert.equal(read().wdaRunnerPid, 0, 'the verified orphan is reaped');
+  const reaped = calls().slice(reapStart).filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate');
+  assert.equal(reaped.length, 1);
+  assert.equal(reaped[0].args[reaped[0].args.indexOf('--pid') + 1], '201');
+
+  update({ wdaCleanupUnverified: false, wdaReplacementPid: 202 });
+  const changedPidStart = calls().length;
+  const changedPid = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id).stdout);
+  assert.equal(changedPid.details.reasonCode, 'RUNNER_CLEANUP_UNVERIFIED');
+  assert.equal(read().wdaRunnerPid, 202, 'cleanup does not stop a replacement PID');
+  assert.ok(!calls().slice(changedPidStart).some(({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate'));
+
+  update({ wdaReplacementPid: undefined, wdaRunnerPid: 0, wdaResetAfterLaunch: true });
+  const launchStart = calls().length;
+  const launched = pass('launch', id, '--bundle', bundle, '--check-alerts-only');
+  assert.equal(launched.alertReadback, 'CLEAR');
+  assert.equal(launched.foreground, true);
+  assert.equal(launched.alertRecovery.lastReadback.reasonCode, 'WDA_RUNNER_STATUS_TIMEOUT');
+  assert.equal(launched.alertRecovery.lastReadback.lastReadback.reasonCode, 'ENDPOINT_UNREACHABLE');
+  const launchTrace = calls().slice(launchStart);
+  assert.equal(launchTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+  assert.equal(launchTrace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 2);
+  assert.ok(!launchTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  assert.equal(read().wdaRunnerPid, 0);
+
+  update({ wdaResetAfterLaunch: false, wdaAlert: 'Unrecognized alert' });
+  const blockedStart = calls().length;
+  blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
+  assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
+  update({ wdaAlert: undefined });
   const warmStart = calls().length;
   update({ wdaRunnerPid: 201 });
   assert.equal(pass('wda-status', id).sessionBound, true);
