@@ -8,6 +8,8 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
+  'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
+    reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
   ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
     'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
     'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs'].map(name => [name,

@@ -424,6 +424,42 @@ class DynamicMini2Tests(unittest.TestCase):
             self.release(value)
         self.assertEqual(m.reserved(self.root),(0,0,0))
 
+    def test_isolated_simulator_leases_use_headroom_and_hold_full_weight(self):
+        self.cfg.update(load5Limit="derived", minAvailableGiB="derived")
+        m.atomic(self.root/"mini2-config.json", self.cfg)
+        registry = self.root/"resources.tsv"
+        registry.write_text(registry.read_text().replace("caps=cmake-native", "caps=cmake-native,"+m.SIM_CAP))
+        m.atomic(self.root/"mini2-facts.json", dict(at=self.now, host=m.HOST, caps=["cmake-native", m.SIM_CAP]))
+        sim = dict(need=m.SIM_CAP, sim_boot="cold", isolated_simulators=True, cores=1, mem_gib=1, disk_gib=2)
+        ordinary = self.take(cores=1, mem_gib=1, disk_gib=2)
+        first = self.take(**sim)
+        second = self.take(cores=1, mem_gib=1, disk_gib=2)
+        self.assertTrue(first["lease"]["isolatedSimulators"])
+        self.assertEqual(first["lease"]["maxBootedSimulators"], 1)
+        self.assertEqual(m.reserved(self.root), (10, 10, 20))
+        with self.assertRaisesRegex(ValueError, "admission closed: load$"):
+            self.take(**sim)
+        with self.assertRaisesRegex(ValueError, "admission closed: mini2-not-idle$"):
+            self.take(need=m.SIM_CAP, sim_boot="warm")
+        self.release(ordinary)
+        self.release(second)
+
+        # Two isolated devices are not categorically excluded when a host has
+        # sufficient room; memory and disk still close admission independently.
+        m.atomic(self.root/"mini2-metrics.json", {**self.sample, "cores": 16, "availableGiB": 19})
+        with self.assertRaisesRegex(ValueError, "admission closed: memory$"):
+            self.take(**sim)
+        m.atomic(self.root/"mini2-metrics.json", {**self.sample, "cores": 16, "freeGiB": 51})
+        with self.assertRaisesRegex(ValueError, "admission closed: disk$"):
+            self.take(**sim)
+        m.atomic(self.root/"mini2-metrics.json", {**self.sample, "cores": 16})
+        other = self.take(**sim)
+        self.assertNotEqual(first["slot"], other["slot"])
+        self.assertEqual(m.reserved(self.root), (16, 16, 32))
+        self.release(first)
+        self.release(other)
+        self.assertEqual(m.reserved(self.root), (0, 0, 0))
+
     def test_owner_derived_defaults_and_full_lifetime_reservations(self):
         m.atomic(self.root/"mini2-config.json",{**self.cfg,"load5Limit":"derived","minAvailableGiB":"derived"})
         values=[self.take() for _ in range(10)]

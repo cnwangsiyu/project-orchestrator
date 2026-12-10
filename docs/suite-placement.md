@@ -1,7 +1,7 @@
 # Full fixture placement
 
 `node scripts/test/run-all.mjs` runs Linux-compatible suites in `devbox-cn`
-through `devbox-run.mjs`, then the Darwin-only suite through `mini2-run.mjs`.
+through `devbox-run.mjs` and Darwin-only suites through `mini2-run.mjs`.
 The existing `--on devbox` option explicitly requests this remote placement;
 `--on local` remains an operator override. Small selections still default to
 local execution. Remote children cannot dispatch another remote batch.
@@ -18,8 +18,19 @@ test-specific shims still take precedence; the caller environment is unchanged.
 | `mini2-scenarios.mjs` | mini2 | Includes actual Darwin sandbox, TCP/DNS isolation and nested-sandbox checks. |
 
 Both transports own their remote admission and cleanup. Neither takes a main
-mini lane. The mini2 check requests a light profile, one core, 2 GiB memory and
-2 GiB disk, with a watched parent and a bounded admission wait.
+mini lane. The ordinary Mini2 batch reserves one core, memory estimated from
+suite RSS, and 2 GiB disk. Concurrent landings use measured admission and
+FIFO; a merely held slot is not a reason to skip an atomic claim.
+
+The Darwin device-kit suites use fixture phone identifiers and tool shims;
+`mini2-scenarios.mjs` uses real Darwin sandbox/process tools, not simulators.
+Neither uses a fixed host listener, WDA, shared DerivedData or host defaults.
+No current landing suite needs idle-only. A machine-wide performance suite
+can explicitly declare `mini2Mode: 'idle'` in the registry and gets its own
+idle-only lease, separate from ordinary suites. The targeted
+`mini2-isolated-sim-scenarios.mjs` declares `mini2Mode: 'simulator'` and boots
+one blank device in a separate, capacity-admitted private simulator lease;
+it is not part of the routine landing gate.
 
 Mini2 receives an immutable tracked-source projection at the same pinned HEAD
 as the Linux batch. It excludes only the unrelated `devbox-run-scenarios.mjs`

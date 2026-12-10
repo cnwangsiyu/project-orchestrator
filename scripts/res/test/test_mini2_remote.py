@@ -209,20 +209,48 @@ class RemoteTests(unittest.TestCase):
     def test_every_mutable_compiler_path_is_distinct(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             environments=[]
-            for cores in (1,4,2):
+            for _ in range(3):
                 run=m.location(str(uuid.uuid4())); run.mkdir()
-                env=m.isolation(run,cores); environments.append(env)
-                self.assertEqual(env["MAKEFLAGS"],"-j"+str(cores))
+                env=m.isolation(run); environments.append(env)
+                self.assertNotIn("MAKEFLAGS",env)
                 wrapper=(run/"bin"/"xcodebuild").read_text()
                 self.assertIn('-derivedDataPath "$MINI2_DERIVED_DATA"',wrapper)
                 self.assertIn('CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"',wrapper)
             for name in ("MINI2_TASK_HOME","TMPDIR","CCACHE_DIR","MINI2_DERIVED_DATA","MINI2_MODULE_CACHE","XDG_CACHE_HOME","MINI2_TASK_BIN"):
                 self.assertEqual(len({env[name] for env in environments}),3,name)
 
+    def test_simulator_modes_select_the_right_remote_host_lock(self):
+        for fields, shared in (({}, True), ({"idleOnly": True}, False),
+                               ({"maxBootedSimulators": 1}, False),
+                               ({"maxBootedSimulators": 1, "isolatedSimulators": True}, True)):
+            with self.subTest(fields=fields):
+                self.assertEqual(m.shared_execution({"dynamic": True, **fields}), shared)
+        self.assertFalse(m.shared_execution({"dynamic": False}))
+
+    def test_xcrun_wrapper_injects_only_the_owned_set(self):
+        with tempfile.TemporaryDirectory(prefix="mini2 simulator ") as temp:
+            run = Path(temp)
+            env = {**os.environ, **m.isolation(run, isolated_simulators=True),
+                   "MINI2_SIM_DEVICE_SET": str(run / m.SIMULATOR_SET)}
+            tool = run / "bin" / "xcrun"
+            fake = run / "fake-xcrun"
+            fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
+            fake.chmod(0o700)
+            tool.write_text(tool.read_text().replace("/usr/bin/xcrun", shlex.quote(str(fake))))
+            def invoke(*args):
+                return subprocess.check_output([tool, *args], env=env).decode().split("\0")[:-1]
+            self.assertEqual(invoke("simctl", "list", "devices"),
+                             ["simctl", "--set", env["MINI2_SIM_DEVICE_SET"], "list", "devices"])
+            self.assertEqual(invoke("--find", "clang"), ["--find", "clang"])
+            for override in (("--set", "/other"), ("--set=/other",)):
+                result = subprocess.run([tool, "simctl", *override, "list"], env=env, capture_output=True)
+                self.assertEqual(result.returncode, 64)
+                self.assertEqual(result.stdout, b"")
+
     def test_xcodebuild_only_adds_isolation_flags_to_build_actions(self):
         with tempfile.TemporaryDirectory(prefix="mini2 wrapper ") as temp:
             run = Path(temp)
-            env = m.isolation(run, 4)
+            env = m.isolation(run)
             wrapper = run / "bin" / "xcodebuild"
             fake = run / "fake-xcodebuild"
             fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
@@ -246,8 +274,8 @@ class RemoteTests(unittest.TestCase):
                     self.assertEqual(invoke(args), args)
             explicit=["-scheme","Fixture App","build","OTHER_SWIFT_FLAGS=-DFIXTURE -j64"]
             received=invoke(explicit)
-            self.assertIn("OTHER_SWIFT_FLAGS=-DFIXTURE -j64 -j1 -num-threads 1",received)
-            self.assertEqual(received[-1],"OTHER_SWIFT_FLAGS=-DFIXTURE -j64 -j1 -num-threads 1")
+            self.assertEqual(received[:len(explicit)], explicit)
+            self.assertEqual(sum(arg.startswith("OTHER_SWIFT_FLAGS=") for arg in received), 1)
             # Build-settings queries keep the isolation flags so reported paths match the real build.
             for build in (["-scheme", "Fixture App", "build"],
                           ["-workspace", "Fixture App.xcworkspace", "-scheme", "Fixture App", "-showBuildSettings"],
@@ -257,21 +285,23 @@ class RemoteTests(unittest.TestCase):
                           ["-scheme", "Fixture App", "-list"]):
                 with self.subTest(args=build):
                     self.assertEqual(invoke(build), [
-                        *build, "-derivedDataPath", env["MINI2_DERIVED_DATA"], "-jobs", "4",
+                        *build, "-derivedDataPath", env["MINI2_DERIVED_DATA"],
                         "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
-                        "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                     ])
 
-            values=invoke(["-scheme", "Fixture", "build", "-parallelizeTargets", "-jobs", "18", "-jobs=2"])
-            self.assertNotIn("-parallelizeTargets", values)
-            self.assertEqual(values.count("-jobs"), 1)
-            self.assertEqual(values[values.index("-jobs") + 1], "2")
+            jobs=["-scheme", "Fixture", "build", "-parallelizeTargets", "-jobs", "18", "-jobs=24"]
+            self.assertEqual(invoke(jobs)[:len(jobs)], jobs)
             env["MINI2_MAX_BOOTED_SIMULATORS"] = "1"
             values=invoke(["-scheme", "Fixture", "test", "-parallel-testing-enabled", "YES",
                            "-parallel-testing-worker-count", "12"])
             self.assertEqual(values[values.index("-parallel-testing-enabled") + 1], "NO")
             self.assertNotIn("-parallel-testing-worker-count", values)
             self.assertEqual(values[values.index("-maximum-concurrent-test-simulator-destinations") + 1], "1")
+
+            env["MINI2_SIM_DEVICE_SET"] = str(run / m.SIMULATOR_SET)
+            denied = subprocess.run([wrapper, "test"], env={**os.environ, **env}, capture_output=True)
+            self.assertEqual(denied.returncode, 64)
+            self.assertIn(b"must use simctl", denied.stderr)
 
             for action in ("-runFirstLaunch", "-license"):
                 with self.subTest(action=action):
@@ -288,7 +318,7 @@ class RemoteTests(unittest.TestCase):
             run = Path(temp)
             flags = "-DNAME=a=b -I/path with spaces 'quoted' $(printf fixture)"
             settings = {"GCC_TREAT_WARNINGS_AS_ERRORS": "NO", "OTHER_CFLAGS": flags, "WARNING_CFLAGS": ""}
-            env = m.isolation(run, 4, offline=True, build_settings=settings)
+            env = m.isolation(run, offline=True, build_settings=settings)
             wrapper = run / "bin" / "xcodebuild"
             fake = run / "fake-xcodebuild"
             fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
@@ -303,9 +333,8 @@ class RemoteTests(unittest.TestCase):
             build = ["-scheme", "Fixture App", "build"]
             self.assertEqual(invoke(build), [
                 *build, "GCC_TREAT_WARNINGS_AS_ERRORS=NO", f"OTHER_CFLAGS={flags}", "WARNING_CFLAGS=",
-                "-derivedDataPath", env["MINI2_DERIVED_DATA"], "-jobs", "4",
+                "-derivedDataPath", env["MINI2_DERIVED_DATA"],
                 "CLANG_MODULE_CACHE_PATH=" + env["MINI2_MODULE_CACHE"],
-                        "OTHER_SWIFT_FLAGS=$(inherited) -j1 -num-threads 1",
                 "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=",
                 "PROVISIONING_PROFILE=", "PROVISIONING_PROFILE_SPECIFIER=",
             ])
