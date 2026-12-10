@@ -12,6 +12,7 @@ import { iosQuarantines } from '../res/dora-ios-quarantine.mjs';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
+import { urlFetchMs } from '../res/dora-ios-url.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
 const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
@@ -31,7 +32,8 @@ const writeCards = (...events) => fs.writeFileSync(cardLog, events.map((row, ind
 const installReply = (text, code = 0) => classifyInstallReply({ code, output: Buffer.from(text), stderr: Buffer.alloc(0) });
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
-  denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false } = {}) {
+  denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
+  leaseMs = 1_800_000 } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -40,7 +42,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     staged.push(ipa);
     return { ...identity, bundle: id, ipa };
   };
-  let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
+  let clean, foreground = false, live = true, deadlineAt = 1_800_000_000_000 + leaseMs, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
     async devices() { await gate(); },
@@ -98,6 +100,298 @@ try {
   fs.mkdirSync(path.dirname(cardLog));
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    let running = true, opens = 0, checks = [];
+    f.bdc.terminate = async () => { running = false; };
+    f.bdc.processExists = async () => { checks.push('process'); return running; };
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      checks.push('foreground');
+      evidence?.({ bundleMatches: Number(running) });
+      return running;
+    };
+    f.bdc.openUrl = async () => { assert(!running); opens++; running = true; checks.push('open'); };
+    const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'true',
+      'alert-proof': path.join(dir, 'cold-prompt.json') };
+    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    await f.actions.terminate({ bundle });
+    running = true;
+    await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
+    assert.equal(opens, 0);
+    await f.actions.terminate({ bundle });
+    checks = [];
+    const result = await f.actions['open-url'](opts);
+    assert.deepEqual(checks, ['process', 'open', 'foreground']);
+    assert.deepEqual(result.coldStart, { bundle, terminatedAt: new Date(1_800_000_000_000).toISOString(),
+      processAbsent: true, dispatchAcknowledged: true, finalForeground: true });
+    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    assert.equal(opens, 1);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    let dispatches = 0, inForeground = false;
+    f.bdc.processExists = async () => { throw new Error('unverified'); };
+    f.bdc.openUrl = async () => { dispatches++; inForeground = true; };
+    f.bdc.foreground = async () => inForeground;
+    const outcome = await f.actions.terminate({ bundle, diagnostic: 'true' });
+    assert.equal(outcome.running, 'UNVERIFIED');
+    const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'diagnostic',
+      'alert-proof': path.join(dir, 'diagnostic-cold-prompt.json') };
+    const result = await f.actions['open-url'](opts);
+    assert(result.foreground);
+    assert.equal(result.coldStart.processAbsent, 'UNVERIFIED');
+    assert.equal(result.coldStart.terminationReadback, 'UNVERIFIED');
+    assert.equal(dispatches, 1);
+    await assert.rejects(f.actions['open-url'](opts), /recent owned termination/);
+    f.bdc.point = async () => { throw Object.assign(new Error('fixture deadline'), { code: 'TIMEOUT' }); };
+    f.bdc.tap = async () => assert.fail('unsafe coordinate must not be tapped');
+    const tap = await f.actions.tap({ bundle, diagnostic: 'true', 'alert-proof': path.join(dir, 'diagnostic-tap.json') });
+    assert.equal(tap.tapped, false);
+    assert.match(tap.diagnostic, /no tap sent/);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    const proof = path.join(dir, 'apple-verification.json');
+    let before = { text: 'Apple账户验证\nfixture account body', buttons: ['设置', '以后'] };
+    f.bdc.alert = async () => before;
+    f.bdc.acceptAlert = async (_id, button) => {
+      assert.equal(button, '以后');
+      assert(fs.existsSync(proof.replace(/\.json$/, '.png')));
+      const captured = JSON.parse(fs.readFileSync(proof));
+      assert.equal(captured.text, 'Apple账户验证\n[account verification body withheld]');
+      before = { text: '', buttons: [] };
+    };
+    const result = await f.actions.alert({ bundle, 'alert-proof': proof, 'dismiss-apple-verification': 'true' });
+    assert.deepEqual(result.alerts, [{ button: '以后', dismissal: 'apple-account-verification' }]);
+    assert.equal(f.receipt.alertDismissals[0].button, '以后');
+    assert.equal(f.receipt.permissionGrants, undefined);
+    await f.clean();
+  }
+  for (const scenario of ['camera', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    const noAlert = { text: '', buttons: [] };
+    let before = noAlert, inForeground = true, dispatches = 0, grants = 0;
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      evidence?.({ bundleMatches: Number(inForeground) });
+      return inForeground;
+    };
+    f.bdc.openUrl = async () => {
+      dispatches++;
+      inForeground = false;
+      if (scenario === 'unknown') before = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
+      else if (scenario !== 'no-prompt') before = { text: '"Fixture" Would Like to Access the Camera', buttons: ["Don't Allow", 'Allow'] };
+    };
+    const proof = path.join(dir, scenario + '-url-prompt.json');
+    f.bdc.alert = async () => before;
+    f.bdc.acceptAlert = async (id, button) => {
+      assert.deepEqual([id, button], [bundle, 'Allow']);
+      assert(fs.existsSync(proof) && fs.existsSync(proof.replace(/\.json$/, '.png')));
+      grants++;
+      before = noAlert;
+      inForeground = scenario === 'camera';
+    };
+    const action = () => f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot', 'alert-proof': proof });
+    if (scenario === 'camera') {
+      const result = await action();
+      assert(result.foreground && result.evidence.bundleMatches === 1);
+      assert.deepEqual(result.alerts, [{ button: 'Allow' }]);
+      assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
+    } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|not verified in the foreground/);
+    assert.equal(dispatches, 1);
+    assert.equal(grants, Number(['camera', 'still-out-of-foreground'].includes(scenario)));
+    assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');
+    if (grants) assert.equal(f.receipt.permissionGrants[0].button, 'Allow');
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+  }
+  {
+    const url = 'fixturescheme://openShoot?sticker_id=123';
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    let checks = [], staysForeground = true, isForeground = true;
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      checks.push('foreground');
+      evidence?.({ bundleMatches: Number(isForeground) });
+      return isForeground;
+    };
+    f.bdc.openUrl = async (id, target) => {
+      assert.deepEqual([id, target], [bundle, url]);
+      checks.push('open-url');
+      isForeground = staysForeground;
+    };
+    await assert.rejects(f.actions['open-url']({ bundle, url }), /no verified install/);
+    await f.actions.install(appOpts);
+    for (const wrong of ['https://example.test', 'other://openShoot', 'fixturescheme://user@openShoot', url + '#fragment']) {
+      await assert.rejects(f.actions['open-url']({ bundle, url: wrong }), /declared by the verified IPA/);
+    }
+    assert.deepEqual(checks, []);
+    isForeground = false;
+    await assert.rejects(f.actions['open-url']({ bundle, url }), /before URL dispatch/);
+    assert.deepEqual(checks, ['foreground']);
+    checks = [];
+    isForeground = true;
+    assert.deepEqual(await f.actions['open-url']({ bundle, url }), { bundle, scheme: 'fixturescheme',
+      outcome: 'ACKNOWLEDGED', foreground: true, evidence: { bundleMatches: 1 } });
+    assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
+    staysForeground = false;
+    checks = [];
+    const fallback = 'fixturescheme://openShoot';
+    await assert.rejects(f.actions['open-url']({ bundle, url, 'fallback-url': fallback }), /after URL dispatch/);
+    assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
+    checks = [];
+    isForeground = true;
+    f.bdc.openUrl = async (id, target) => {
+      assert.equal(id, bundle);
+      checks.push(target);
+      if (target === url) throw new Error('BDC command did not confirm success');
+      assert.equal(target, fallback);
+    };
+    const retried = await f.actions['open-url']({ bundle, url, 'fallback-url': fallback });
+    assert.equal(retried.fallbackUsed, true);
+    assert.deepEqual(checks, ['foreground', url, 'foreground', fallback, 'foreground']);
+    checks = [];
+    f.bdc.openUrl = async () => { checks.push('open-url'); throw new Error('private BDC: timed out'); };
+    await assert.rejects(f.actions['open-url']({ bundle, url, 'fallback-url': fallback }), /timed out/);
+    assert.deepEqual(checks, ['foreground', 'open-url']);
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    const observation = { text: 'Fixture would like your location\nThe test uses this permission.',
+      buttons: ['Allow Once', 'Allow While Using App', "Don't Allow"] };
+    let active = true, tapped = false;
+    f.bdc.alert = async () => active ? observation : { text: '', buttons: [] };
+    f.bdc.acceptAlert = async (_bundle, button) => {
+      assert(fs.existsSync(path.join(dir, 'grant-proof.png')));
+      assert.equal(button, 'Allow While Using App');
+      tapped = true;
+      active = false;
+    };
+    const launch = await f.actions.launch({ bundle, 'alert-proof': path.join(dir, 'launch-proof.json') });
+    assert.equal(launch.outcome, 'PROMPT_OBSERVED');
+    assert(!tapped);
+    const evidence = JSON.parse(fs.readFileSync(launch.prompt.proof));
+    assert.equal(evidence.title, 'Fixture would like your location');
+    assert.equal(evidence.text, observation.text);
+    assert.deepEqual(evidence.buttons, observation.buttons);
+    assert(fs.readFileSync(launch.prompt.screenshot.path).equals(png));
+    const observed = await f.actions.alert({ bundle, 'observe-only': 'true', 'alert-proof': path.join(dir, 'observed-proof.json') });
+    assert(!tapped && fs.existsSync(observed.prompt.screenshot.path));
+    await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
+    assert(tapped);
+    assert.deepEqual(f.receipt.permissionGrants, [{ bundle, at: new Date(1_800_000_000_000).toISOString(),
+      button: 'Allow While Using App' }]);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    await f.actions.launch({ bundle });
+    const modal = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
+    let afterTap = false;
+    f.bdc.alert = async () => afterTap ? modal : { text: '', buttons: [] };
+    f.bdc.tap = async () => { afterTap = true; };
+    f.bdc.acceptAlert = async () => assert.fail('capture-only tap must not accept alerts');
+    const step = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'tap-proof.json') });
+    assert(step.tapped && afterTap);
+    assert.equal(JSON.parse(fs.readFileSync(step.prompt.proof)).title, modal.text);
+    const pre = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'pre-tap-proof.json') });
+    assert.equal(pre.tapped, false);
+    assert(fs.existsSync(pre.prompt.screenshot.path));
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    await f.actions.launch({ bundle });
+    f.bdc.viewport = async () => ({ width: 1, height: 1 });
+    const shot = await f.actions.screenshot({ bundle, out: path.join(dir, 'geometry.png'), 'verify-viewport': 'true' });
+    assert.equal(shot.viewport.scale, 1);
+    const cached = [];
+    f.bdc.point = async (_bundle, _opts, _timeout, prior, timing) => {
+      cached.push(prior);
+      if (prior) timing({ viewportSource: 'verified-screenshot', viewportMs: 500 });
+      return ['12', '34'];
+    };
+    await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
+    await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
+    assert.equal(cached[0].sha256, shot.screenshot.sha256);
+    assert.equal(cached[1], undefined);
+    assert.equal(f.receipt.tapEvidence[0].screenshotSha256, shot.screenshot.sha256);
+    assert(Number.isFinite(f.receipt.tapEvidence[0].bdcTapMs));
+    await f.clean();
+  }
+  {
+    const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
+    const artifact = path.join(dir, 'remote.ipa');
+    const debugLog = path.join(dir, 'remote.log');
+    const urlReceipt = path.join(dir, 'remote.json');
+    const verification = { bytes: 1024, sha256, urlSha256: createHash('sha256').update(url).digest('hex'),
+      elapsedMs: 1000, startedAt: new Date(1_799_999_998_000).toISOString(), finishedAt: new Date(1_799_999_999_000).toISOString() };
+    const record = { version: 1, artifact, ...verification };
+    fs.writeFileSync(urlReceipt, JSON.stringify(record), { mode: 0o600 });
+    const f = fixture();
+    const installStaged = f.bdc.installStaged;
+    f.bdc.installStaged = (ipa, timeout, debug, remote) => {
+      assert.deepEqual([timeout, debug, remote], [1_200_000, debugLog, url]);
+      f.trace.push('remote-install-args');
+      return installStaged(ipa);
+    };
+    const opts = { ...appOpts, url, artifact, 'diagnostic-log': debugLog, 'url-receipt': urlReceipt };
+    const result = await f.actions.install(opts);
+    assert.equal(result.install.transport, 'dora-url-resign');
+    assert.deepEqual(f.receipt.urlVerification, verification);
+    assert(f.trace.indexOf('inventory') < f.trace.indexOf('quarantine'));
+    assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+    assert(f.trace.includes('uninstall'));
+    for (const override of [{ sha256: 'b'.repeat(64) }, { urlSha256: 'b'.repeat(64) },
+      { artifact: '/wrong.ipa' }, { startedAt: new Date(1_799_996_399_000).toISOString(), finishedAt: new Date(1_799_996_399_999).toISOString() },
+      { finishedAt: new Date(1_800_000_000_001).toISOString() }]) {
+      fs.writeFileSync(urlReceipt, JSON.stringify({ ...record, ...override }));
+      const wrong = fixture();
+      await assert.rejects(wrong.actions.install(opts), /stale or does not match/);
+      assert(!wrong.trace.includes('stage') && !wrong.trace.includes('quarantine') && !wrong.trace.includes('install'));
+    }
+    fs.writeFileSync(urlReceipt, JSON.stringify(record));
+    const noReceipt = fixture();
+    await assert.rejects(noReceipt.actions.install({ ...opts, 'url-receipt': undefined }), /pre-verified URL receipt/);
+    fs.chmodSync(urlReceipt, 0o644);
+    await assert.rejects(noReceipt.actions.install(opts), /private and bounded/);
+    fs.chmodSync(urlReceipt, 0o600);
+    const changed = fixture();
+    const stage = changed.bdc.stage;
+    changed.bdc.stage = async (...args) => {
+      fs.writeFileSync(urlReceipt, JSON.stringify({ ...record, bytes: 1234 }));
+      return stage(...args);
+    };
+    await assert.rejects(changed.actions.install(opts), /receipt changed/);
+    assert(!changed.trace.includes('quarantine') && !changed.trace.includes('install'));
+    fs.writeFileSync(urlReceipt, JSON.stringify(record));
+    const shortLease = fixture({ leaseMs: 1_400_000 });
+    await assert.rejects(shortLease.actions.install(opts), /not enough verified lease time/);
+    assert(!shortLease.trace.includes('stage') && !shortLease.trace.includes('install'));
+    assert.equal(urlFetchMs, 1_800_000);
+  }
   const approve = (opts = appOpts, leaseProject = project) => approveInstall(root, leaseProject, opts);
   for (const rows of [[asked], [asked, { ...answered, approved: false }],
     [{ ...asked, devices: ['iphone11'] }, answered], [{ ...asked, deviceTestTransport: undefined }, answered],
@@ -146,6 +440,17 @@ try {
     assert.equal(f.receipt.cleanup.apps, cleanup);
     assert(!f.trace.includes('uninstall'));
     assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
+  }
+  {
+    const f = fixture();
+    const evidence = { categories: ['artifact', 'timeout'], deadlineSource: 'local-watchdog',
+      commandElapsedMs: 122600, watchdogMs: 122600, bdcTimeoutSeconds: 120 };
+    f.bdc.installStaged = async () => { throw Object.assign(new Error('install timed out'), { code: 'TIMEOUT', evidence }); };
+    await assert.rejects(f.actions.install(appOpts), /timed out/);
+    await f.clean();
+    assert.deepEqual(f.receipt.installs[0].evidence, evidence);
+    assert.equal(f.receipt.cleanup.apps, 'UNVERIFIED');
+    assert(!f.trace.includes('uninstall'));
   }
   for (const options of [{ invalidApp: true }, { lostAfterInstall: true }]) {
     const f = fixture(options);
@@ -210,7 +515,7 @@ try {
 bundle, filename, variant = sys.argv[1:]
 app = 'Payload/Fixture.app/'
 with zipfile.ZipFile(filename, 'w') as z:
- z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture'), fmt=plistlib.FMT_BINARY))
+ z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture', CFBundleURLTypes=[dict(CFBundleURLSchemes=['FixtureScheme', 'invalid scheme'])]), fmt=plistlib.FMT_BINARY))
  z.writestr(app + 'Fixture', b'fixture executable')
  if variant: z.writestr(variant, b'other')`;
   // The provider client is unused while staging. Use the same private ZIP reader as production.
@@ -222,7 +527,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       if (variant) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
       else {
         const { ipa: staged, ...metadata } = await client.stage(ipa, pin);
-        assert.deepEqual(metadata, { ...identity, executable: 'Fixture' });
+        assert.deepEqual(metadata, { ...identity, executable: 'Fixture', urlSchemes: ['fixturescheme'] });
         assert(fs.readFileSync(staged).equals(fs.readFileSync(ipa)));
         await assert.rejects(client.stage(ipa, sha256), /card pin/);
       }
@@ -263,11 +568,11 @@ with zipfile.ZipFile(filename, 'w') as z:
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
   }) }) };
-  for (const verb of ['install', 'launch', 'terminate', 'get-current-app', 'screenshot', 'renew', 'release', 'dora-lease']) {
+  for (const verb of ['install', 'launch', 'open-url', 'terminate', 'get-current-app', 'screenshot', 'renew', 'release', 'dora-lease']) {
     assert(routesDoraIos(verb, 'dora-ios')); assert(!routesDoraIos(verb, 'iphone11'));
   }
   assert(!routesDoraIos('dora-run', 'dora-ios'));
-  for (const verb of ['open-url', 'record', 'screenrecord', 'ui-dump']) {
+  for (const verb of ['record', 'screenrecord', 'ui-dump']) {
     assert.equal((await doraLeaseCli(verb, [], config)).status, 'UNSUPPORTED');
   }
   assert.deepEqual(hits, []);
