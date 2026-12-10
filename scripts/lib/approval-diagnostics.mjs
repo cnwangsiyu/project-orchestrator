@@ -42,7 +42,7 @@ export function approvalMismatchHints(plan, snapshot, root, inheritedOwner) {
           : scope.roles[0] === task.role ? legacyFlags(task, prior.constraintHash, inheritedOwner) : null;
         if (!flags) continue;
         const differences = [...new Set([...Object.keys(current), ...Object.keys(flags)])].sort()
-          .filter(k => current[k] !== flags[k])
+          .filter(k => k !== 'exclude-reason' && current[k] !== flags[k])
           .map(k => ({ arg: `--${k}`, approved: flags[k] ?? null, requested: current[k] ?? null }));
         if (approval.category && approval.category !== task.category)
           differences.unshift({ arg: 'category', approved: approval.category, requested: task.category });

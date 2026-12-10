@@ -68,6 +68,8 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from './lib/pipeline/presentation.mjs';
+import { queueExclusionRefPlaceholder } from './lib/route-args.mjs';
+import { recordExclusionEvidence } from './lib/route-exclusions.mjs';
 import { probeBrowserRuntime, chromeExtensionHostConnected, bundledCodexCliPath } from './lib/browser-runtime.mjs';
 import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mjs';
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
@@ -85,7 +87,7 @@ import { runHubReload } from './lib/hub-reload.mjs';
 import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
-import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
+import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, exclusionEvidence, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
@@ -1533,8 +1535,16 @@ if (cmd === 'proxy' || cmd === 'search-proxy') {
 }
 // Every model call of this account goes through the proxy: bring it up before work starts; exit 6 when that fails, so
 // the orchestrator re-routes without TTADK.
+const failureExclusion = (flag, value, reason, thread, turn) => {
+  if (!account || !value) return `--${flag} <failed> --exclude-reason <failure-receipt-id>`;
+  let ref;
+  try { ref = recordExclusionEvidence('turn',{selectors:[`${flag}:${value}`],account,model:opts.model,
+    project:opts.project,owner:opts.owner,name:opts.name,thread,turn,reason}); }
+  catch { /* Keep the original failure visible even if its receipt cannot be saved. */ }
+  return `--${flag} ${value} --exclude-reason ${ref ?? '<failure-receipt-id>'}`;
+};
 if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !draining() && !(await ensureSearchProxy(PROF))) {
-  console.log(`proxy-unavailable: TTADK's local proxy is not running (codex-worker --account ${account} proxy; log ${PROF.home}/search-proxy.log); re-route with route.mjs ... --exclude-account ${account}`);
+  console.log(`proxy-unavailable: TTADK's local proxy is not running (codex-worker --account ${account} proxy; log ${PROF.home}/search-proxy.log); re-route with route.mjs ... ${failureExclusion('exclude-account',account,'proxy-unavailable')}`);
   process.exit(6);
 }
 const searchNote = async () => (proxied ? `; proxy up at ${searchUrl(PROF)} (web search)` : '');
@@ -2207,14 +2217,14 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   // re-route without it (user, 2026-11-07).
   // The TTADK token quota (daily / hourly, shared by all models) is used up: retrying or switching models can't help.
   if (quota) {
-    console.log(`quota-exhausted: ${account ?? 'this account'}'s ${quota[1].toLowerCase()} token quota is used up until ${quota[2]} (all models). Don't retry: re-route with route.mjs ... --exclude-account ${account ?? '<account>'} (TRAE takes it next; if it needs personal quota, route.mjs asks the user first)`);
+    console.log(`quota-exhausted: ${account ?? 'this account'}'s ${quota[1].toLowerCase()} token quota is used up until ${quota[2]} (all models). Don't retry: re-route with route.mjs ... ${failureExclusion('exclude-account',account,'quota-exhausted',threadId,turn.id)} (TRAE takes it next; if it needs personal quota, route.mjs asks the user first)`);
   } else if (turn.status === 'failed' && /rate.?limit|qpm|too many requests|429|concurren/i.test(JSON.stringify(turn.error ?? ''))) {
-    console.log(`rate-limited: retry this task once on ${account ?? 'this account'} (codex-worker turn); if it fails again, re-route with route.mjs ... --exclude-account ${account ?? '<account>'}`);
+    console.log(`rate-limited: retry this task once on ${account ?? 'this account'} (codex-worker turn); if it fails again, re-route with route.mjs ... ${failureExclusion('exclude-account',account,'rate-limited',threadId,turn.id)}`);
   }
   // The Chrome extension's native host ("ChatGPT for Chrome") comes and goes; while it is down the browser runtime
   // says "Browser is not available: chrome" (seen 2026-11-07; back within a minute on its own).
   if (/Browser is not available: chrome/.test(JSON.stringify(turn.error ?? '') + (final ?? lastMessage(turn.items) ?? ''))) {
-    console.log(`browser-unavailable: the Chrome extension host is not connected (ps -axo comm= | grep -E '^/.*/extension-host/macos/[^/]+/ChatGPT for Chrome$'). Make sure Chrome is running, wait a minute and retry once; if it fails again, re-route after excluding this failed account/lane (route.mjs browser --exclude-account ${account ?? '<account>'})`);
+    console.log(`browser-unavailable: the Chrome extension host is not connected (ps -axo comm= | grep -E '^/.*/extension-host/macos/[^/]+/ChatGPT for Chrome$'). Make sure Chrome is running, wait a minute and retry once; if it fails again, re-route after excluding this failed account/lane (route.mjs browser ${failureExclusion('exclude-account',account,'browser-unavailable',threadId,turn.id)})`);
   }
   // TRAE: every failed turn is recorded and every completed one clears the record; repeated or hard failures pause it.
   // A cyberPolicy block is content policy, not an infrastructure failure. The kind:'policy-block' row above is logged
@@ -2232,8 +2242,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     else if (familyRestricted || (turn.status === 'failed' && completion?.status !== 'transport-failed')) {
       const p = noteFailure(PROF.home, providerError, Date.now(), model ?? traeFailureModel);
       if (p?.modelPause) console.log(unavailableHint(p));
-      else if (p) console.log(`trae-paused: ${pausedWhat(p)} until ${new Date(p.pausedUntil).toLocaleTimeString()} (${p.reason}); re-route this task with route.mjs ... ${p.pool ? `(it moves to the next model family; --exclude-model ${p.pool} for this task)` : `--exclude-account ${account}`}`);
-      else if (model) console.log(`trae-failed: a ${model} turn failed on TRAE (not paused yet); for an infrastructure error re-route this task with route.mjs ... --exclude-model ${model.toLowerCase()} (not a --failures step)`);
+      else if (p) console.log(`trae-paused: ${pausedWhat(p)} until ${new Date(p.pausedUntil).toLocaleTimeString()} (${p.reason}); re-route this task with route.mjs ... ${p.pool ? `(it moves to the next model family; ${failureExclusion('exclude-lane',`${account}:${p.pool}`,'trae-family-paused',threadId,turn.id)} for this task)` : failureExclusion('exclude-account',account,'trae-paused',threadId,turn.id)}`);
+      else if (model) console.log(`trae-failed: a ${model} turn failed on TRAE (not paused yet); for an infrastructure error re-route this task with route.mjs ... ${failureExclusion('exclude-lane',`${account}:${model.toLowerCase()}`,'trae-failed',threadId,turn.id)} (not a --failures step)`);
     }
   }
   if (PROF?.kind === 'ttadk' && turn.status === 'failed' && !policyBlock && !ttadkDenial && failureKind(errorText) === 'unavailable') {
@@ -2757,7 +2767,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       || heldTaskResources(ROUTE_ARGS, opts.name))) return false;
     // Latch before printing or sending the RPC: further queue/completion notifications must not race this handoff.
     handingOff = true; exitCode = 7;
-    const alt = QUEUE_ALT ?? `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} and the same --failures`;
+    let queueExclusionRef;
+    try {
+      queueExclusionRef = exclusionEvidence(ROUTE_ARGS,opts,{account:account??'main',model:opts.model,threadId,turnId},'queue-too-slow');
+    } catch { /* Live revalidation can still route without a renderable manual command. */ }
+    const alt = QUEUE_ALT && queueExclusionRef ? QUEUE_ALT.replaceAll(queueExclusionRefPlaceholder,queueExclusionRef)
+      : `route.mjs with --exclude-lane ${account ?? 'main'}:${opts.model ?? 'this model'} --exclude-reason ${queueExclusionRef ?? '<stall-or-queue-notice-id>'} and the same --failures`;
     const limit = deadlineMin < patienceMin ? `alternative start ${deadlineMin} (patience ${patienceMin})` : `patience ${patienceMin}`;
     const trigger=elapsed?`elapsed wait ${waitedMin.toFixed(1)} min >= ${limit}`
       :predicted!=null?`predicted start in ${Math.round(predicted)} min > ${limit}`
@@ -2812,7 +2827,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const code=await rerouteWorker({args:ROUTE_ARGS,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
           from:{vendor:'codex',account:account??'main',model:opts.model,effort:opts.effort,threadId,turnId,position:pos,
             waitedMin,predictedStartMin:predicted,workStarted:false,firstWorkAt:firstWorkObservedAt,cancellationResult:null},
-          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueCommitSource:interrupt,
+          prompt:text || (opts.brief ? 'Read '+opts.brief+' and follow it.' : ''),opts:{...opts,...overlapOptions,queueExclusionRef,queueCommitSource:interrupt,
             onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;},
             onQueueCompletedSuccessor:()=>{cutoverResult='completed-successor-retained';cancellationConfirmed=true;},
             onQueueReplacementStarting:()=>{replacementStarting=true;},onQueueReplacementFailed:verified=>{replacementRollbackVerified=verified;}},

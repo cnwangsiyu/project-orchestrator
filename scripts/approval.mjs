@@ -75,7 +75,7 @@ const kinds = reset ? ['reset-redemption'] : ['personal-quota',...(own.includes(
 const gates = (plan?.gates ?? []).filter((g) => kinds.includes(g.kind) && g.scope?.accounts?.includes(account) && (!reset || g.scope.cardId));
 if (!gates.length) {
   const asked = (plan?.gates ?? []).map((g) => g.scope?.accounts?.join(',')).filter(Boolean);
-  die(asked.length ? `the route asks for ${asked.join(' / ')}, not ${account}; add --exclude-account for the others to the route args`
+  die(asked.length ? `the route asks for ${asked.join(' / ')}, not ${account}; supply --exclude-account and scoped --exclude-reason evidence for the others in the route args if applicable`
     : `the route needs no ${reset ? 'reset-redemption' : 'personal-quota'} approval for ${account}`, 1);
 }
 // allowPersonalWithCompany: the user chose this personal account explicitly; without it the gate

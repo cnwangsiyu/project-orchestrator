@@ -149,6 +149,10 @@ try {
   const approvalArgs = addCommand.slice(addCommand.indexOf('--') + 1);
   assert.equal(parse(approvalArgs).flags['exclude-account'], 'other,ttadk');
   assert.equal(parse(approvalArgs).flags['exclude-lane'], `trae:${row.model}`);
+  const ref = parse(approvalArgs).flags['exclude-reason'];
+  assert.match(ref,/^stall:/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(process.env.RULES_SHARED,'route-exclusion-evidence',`${ref}.json`)));
+  assert.deepEqual(receipt.selectors,[`exclude-lane:trae:${row.model}`,'exclude-account:ttadk']);
   const priorLane = {...launch,defaults:{...defaults,'route-args':JSON.stringify([...argv,'--exclude-lane','trae:gpt-6.2-astra'])}};
   assert.equal(parse(queueStallText(row,wait(now-min),{now,quota,launch:priorLane,policy,holds:false}).routeArgs)
     .flags['exclude-lane'], `trae:gpt-6.2-astra,trae:${row.model}`);

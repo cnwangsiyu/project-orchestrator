@@ -2,6 +2,7 @@
 import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Astra-first trial: public fixture snapshots only, with no hub or shared-state access.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -32,7 +33,7 @@ const measured = raw => {
 };
 const cli = (args, s = base) => {
   fs.writeFileSync(env.ROUTE_SNAPSHOT_FILE, JSON.stringify(measured(s)));
-  return JSON.parse(execFileSync(process.execPath, [route, ...reviewArgs(args), '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
+  return JSON.parse(execFileSync(process.execPath, [route, ...fixtureExclusions(reviewArgs(args),tmp,now), '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
 };
 const hard = ['implement-hard', '--impact', 'service'];
 let checks = 0;
