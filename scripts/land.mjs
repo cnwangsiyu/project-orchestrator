@@ -576,7 +576,9 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       result(step, 'OK', `${tip} on ${base}; ${integration}`);
       step = 'SMOKE_PRECHECK';
       const changed = delta(integration, comparisonBase, tip);
-      smoke(integration, changed, run, step);
+      // Probe what the release smoke will probe: everything since the live
+      // release, which may lag main when an earlier switch rolled back.
+      smoke(integration, previous !== tip && ancestor(integration, previous, tip) ? delta(integration, previous, tip) : changed, run, step);
       step = 'ASSERTIONS'; auditAssertions(integration, comparisonBase, tip);
       step = 'RULES_LINT'; checkLandingRules(integration, changed, shared, rulesMode);
       unlockGate();
