@@ -63,12 +63,21 @@ assert.equal(checked.status, 0, checked.stderr || checked.error?.message);
 
 withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, registryPath, calls, dir }) => {
   const id = 'iphone11', runner = 'org.example.fixture.wda';
+  lease('iphone8'); register('iphone8');
+  const noChannel = blocked('ALERT_CHANNEL_UNAVAILABLE', 'alert', 'iphone8', ...app, '--button', 'Allow');
+  assert.equal(JSON.parse(noChannel.stdout).details.reasonCode, 'NO_REGISTERED_WDA_RUNNER');
+  assert.equal(JSON.parse(noChannel.stdout).details.nextCommand, 'res device-app list --device iphone8');
+  assert.match(JSON.parse(noChannel.stdout).details.remedy, /Do not retry/);
+  assert.ok(calls().every(row => row.tool !== 'wda' && row.args[2] !== 'xcuitest'));
+  register('iphone8', 'another-project');
+  blocked('WRONG_OWNER', 'alert', 'iphone8', ...app, '--button', 'Allow');
   lease(id); register(id);
   const registry = JSON.parse(fs.readFileSync(registryPath));
   registry.devices[id][runner] = { project: 'shared', task: 'other-task', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
   const base = ['--bundle', bundle, '--wda-session', 'FWDA'];
   update({ wdaTap: true, iosPID: 200, wdaBundle: runner, wdaRunnerPid: 201 });
+  blocked('OWNER_UNVERIFIED', 'alert', id, ...app, '--button', 'Allow', '--wda-bundle', 'org.example.unregistered');
   const evidence = (kind, ...args) => JSON.parse(blocked(kind, ...args).stdout).details;
   const clicks = () => calls().filter(row => row.tool === 'wda' && row.args[1].endsWith('/click'));
   blocked('USAGE', 'alert', id, ...base);

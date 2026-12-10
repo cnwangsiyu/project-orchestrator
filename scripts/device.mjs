@@ -60,7 +60,7 @@ const options = {
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', ...alertOptions],
-  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok'],
+  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok', 'dvt-url-argument'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
@@ -110,7 +110,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -1725,6 +1725,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const args = opts.arg ?? [];
     if (!device.ios) return launchAndroid(opts, app, env, args);
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
+    const dvtUrl = opts['dvt-url-argument'];
     let result;
     if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
@@ -1737,7 +1738,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } else {
       result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
         ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
-        [opts.bundle, ...args].map(shellQuote).join(' ')],
+        [opts.bundle, ...(dvtUrl ? ['--res-open-url', opts.url] : args)].map(shellQuote).join(' ')],
        { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, operation: true, privateValues });
     }
     if (opts.out && !wake) writeNew(opts.out, consoleEvidence(result));
@@ -1750,6 +1751,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
     const pids = await device.pids(opts.bundle, app);
     if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch');
+    if (dvtUrl) {
+      const reported = result.stdout.toString().trim().match(/^Process launched with pid ([1-9]\d*)$/);
+      if (!reported || pids.length !== 1 || pids[0] !== Number(reported[1])) {
+        fail('LAUNCH_UNVERIFIED', 'DVT launch PID did not match the live PID for the owned bundle');
+      }
+      return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, dispatch: 'dvt-launch-argument' };
+    }
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
   }
 
@@ -2367,6 +2375,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     'open-url': async opts => {
       if (id === 'ipad-air') fail('DEVICE_FORBIDDEN', `${id} is forbidden for open-url`);
       if (device.ios && opts.receipt) fail('USAGE', '--receipt is supported for Android open-url');
+      if (opts['dvt-url-argument'] && !device.legacy) fail('USAGE', '--dvt-url-argument requires legacy iOS DVT');
       if (opts.receipt) taskOutputAvailable(opts.receipt);
       const app = await owned(opts, 'open-url');
       if (app.urlClaim) {
@@ -2376,12 +2385,24 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (!app.urlClaim.urlSchemes?.includes(scheme) && !(await device.iosUrlSchemes(opts.bundle)).includes(scheme)) {
             fail('URL_SCHEME_UNVERIFIED', 'URL scheme is not declared or registered for this iOS bundle');
           }
-          checkUrlClaim(app);
         }
       }
       if (device.ios) {
+        if (device.legacy) {
+          // DVT can pass argv, but cannot deliver an iOS URL-open event.
+          if (!opts['dvt-url-argument']) fail('DVT_URL_UNSUPPORTED', 'legacy iOS DVT cannot deliver a system URL; do not retry this command', {
+            remedy: 'Use an owned non-account test app that handles --res-open-url and opt in with --dvt-url-argument, or use a supported CoreDevice target.',
+          });
+          if (!app.urlClaim || app.urlClaim.replacement || opts['approved-card'] || protectedIdentity(app.bundle, app.name)) {
+            fail('PROTECTED_APP', 'DVT URL launch arguments require an owned non-account test app');
+          }
+        }
         await trustPreflight(app, 'open-url', opts);
-        return launch(opts, app, true);
+        if (device.legacy && (await device.pids(app.bundle, app)).length) {
+          fail('APP_ALREADY_RUNNING', 'DVT URL arguments require a cold app process; stop the exact owned app before retrying');
+        }
+        if (app.urlClaim) checkUrlClaim(app);
+        return launch(opts, app);
       }
       const intent = ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', opts.bundle];
       let component;
@@ -2665,7 +2686,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!alerts.length && seen.foreground !== true) fail('FOREGROUND_MISMATCH', 'expected owned app or its permission prompt');
         return { bundle: app.bundle, alerts };
       }
-      const wda = await iosWda(opts, app.bundle);
+      const runners = profile.wda ? registeredRunners() : [];
+      if (!runners.some(row => row.bundle !== app.bundle)) {
+        fail('ALERT_CHANNEL_UNAVAILABLE', 'no registered WDA runner distinct from the target; no alert was read or tapped', {
+          reasonCode: 'NO_REGISTERED_WDA_RUNNER',
+          remedy: 'Do not retry alert until the rules owner confirms a compatible runner is installed and registered for this device.',
+          nextCommand: `res device-app list --device ${id}`,
+        });
+      }
+      const wda = await iosWda(opts, app.bundle, runners);
       const pids = await device.pids(app.bundle, app);
       if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
       const alerts = iosAlerts(opts, app, pids[0], wda);
