@@ -1074,7 +1074,7 @@ res note <id> --by <session> --note "<pitfall and workaround>"
 res device <verb> <id> [options]     lease-scoped mobile device toolkit (res device --help)
 res device artifact-digest <path>    print the local artifact SHA-256; no lease required
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
-res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--artifact <absolute.ipa>] [--loan-swap-sha256 <sha256> (repeatable)] [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
+res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--artifact <absolute.ipa>] [--loan-swap-sha256 <sha256> (repeatable)] [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card> [--artifact <absolute.ipa>]]
 res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> [--approved-card <account-card>] --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
 res device-app loan-settle --device <id> --bundle <bundle-id> --project <owner-or-borrower> --reason <text>  # registry only; no lease or app actions
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
@@ -5233,9 +5233,13 @@ cmd_device_app() {
     [ "$action" = claim ] && [ -n "$reclaim" ] && [ -n "$reason" ] && [ -z "$transfer$prepare$finish$window_end" ] && [ ${#schemes[@]} -eq 0 ] ||
       die 'owner reclaim needs claim, --prepare-reclaim, --reason and release/window evidence'
   fi
-  if [ -n "$window_end$loan_artifact$swap_pins" ]; then
+  if [ -n "$window_end$swap_pins" ] || { [ -n "$loan_artifact" ] && [ -z "$card" ]; }; then
     [ "$action" = claim ] && [ -n "$transfer" ] && [ -n "$prepare" ] && [ -z "$finish$card" ] && [ ${#schemes[@]} -eq 0 ] ||
       die 'loan path, swap pins and window end require cross-project replacement preparation'
+  fi
+  if [ -n "$loan_artifact" ] && [ -n "$card" ]; then
+    [ "$action" = claim ] && [ -n "$prepare" ] && [ -z "$reclaim$transfer$finish" ] ||
+      die 'carded --artifact requires same-project replacement preparation'
   fi
   registry_record "$device_id" || die "unknown resource '$device_id'"
   [ "$REG_KIND" = device ] || die "'$device_id' is not a shared device"
@@ -5281,9 +5285,11 @@ cmd_device_app() {
       fi
       if [ -n "$card" ]; then
         [ -n "$prepare" ] && [ -z "$transfer$reason$finish" ] || die '--approved-card requires same-project replacement preparation'
+        local -a artifact_args=()
+        [ -z "$loan_artifact" ] || artifact_args+=(--artifact "$loan_artifact")
         exec node "$(dirname "$helper")/../device.mjs" prepare-replacement "$device_id" \
           --by "$holder" --project "$app_project" --task "$app_task" --bundle "$bundle_id" \
-          --name "$app_name" --version "$app_version" --sha256 "$prepare" --approved-card "$card"
+          --name "$app_name" --version "$app_version" --sha256 "$prepare" --approved-card "$card" ${artifact_args[@]+"${artifact_args[@]}"}
       fi
       if [ -n "$prepare$finish" ]; then
         [ -z "$prepare" ] || [ -z "$finish" ] || die 'replacement preparation and completion are distinct'

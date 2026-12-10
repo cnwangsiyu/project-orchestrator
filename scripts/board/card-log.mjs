@@ -20,7 +20,14 @@ function later(event, prior) {
 export function foldCardLog(events, now) {
   const cards = new Map();
   const scopes = [];
+  const supplements = [];
   for (const [index, row] of events.entries()) {
+    if (row?.event === 'artifact-pin-supplement') {
+      const id = row.card ?? row.id, at = iso(row.at);
+      if (typeof id === 'string' && id && (row.card === undefined || row.card === id) && (row.id === undefined || row.id === id)
+        && (row.at == null || at) && !(at && Date.parse(at) > now)) supplements.push({ id, row, at, index });
+      continue;
+    }
     if (row?.id && row.event === 'scope') {
       const at = iso(row.at);
       if (!(row.at != null && !at) && !(at && Date.parse(at) > now)) scopes.push({ row, at, index });
@@ -48,6 +55,12 @@ export function foldCardLog(events, now) {
     if (answer?.row.event !== 'answered' || scope.index <= answer.index
       || (scope.at && answer.at && scope.at < answer.at)) continue;
     (state.scopes ??= []).push(scope.row);
+  }
+  for (const { id, row, at, index } of supplements) {
+    const state = cards.get(id), answer = state?.latest;
+    if (answer?.row.event !== 'answered' || answer.row.approved !== true || index <= answer.index
+      || (at && answer.at && at < answer.at)) continue;
+    (state.artifactPinSupplements ??= []).push(row);
   }
   return cards;
 }
