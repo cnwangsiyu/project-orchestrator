@@ -246,26 +246,33 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         client = client_type(proxy, port, session, width, height)
-        bound = False
         for _ in range(12):
             if proxy.poll() is not None:
                 raise ReadbackError('owned USB WDA forward failed')
-            if not bound:
-                bound = owns_listener(proxy, port)
-                if not bound:
-                    time.sleep(0.2)
-                    continue
-            if bootstrap:
+            if owns_listener(proxy, port):
                 break
-            try:
-                if runner is not None:
-                    client.verify_runner(runner)
-                match = client.call('/window/size' if calibrate else '/appium/settings')
-                break
-            except (OSError, http.client.HTTPException):
-                time.sleep(0.2)
+            time.sleep(0.2)
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
+        if not bootstrap:
+            # Listener startup must not consume the readback budget. Each HTTP
+            # request has a four-second timeout; allow slow calibration retries.
+            deadline = time.monotonic() + (12 if calibrate else 2.4)
+            while True:
+                if proxy.poll() is not None:
+                    raise ReadbackError('owned USB WDA forward failed')
+                try:
+                    if runner is not None:
+                        client.verify_runner(runner)
+                    match = client.call('/window/size' if calibrate else '/appium/settings')
+                    break
+                except (OSError, http.client.HTTPException):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if calibrate:
+                            raise ReadbackError('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT') from None
+                        raise ReadbackError('WDA USB endpoint unavailable') from None
+                    time.sleep(min(0.2, remaining))
         if (calibrate and not bootstrap and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
             raise ReadbackError('WDA display differs from calibrated profile')
         yield client
@@ -417,7 +424,7 @@ wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, Key
 def run_tap(target, session, request, width, height):
     if request.get('checkBinding') is True:
         try:
-            with usb_wda(TestTap, target, session, width, height, calibrate=False, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+            with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
                 client.binding(request['bundle'])
                 return dict(status='PASS')
         except TapRefused as exc:
