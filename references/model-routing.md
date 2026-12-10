@@ -315,6 +315,14 @@ reset. Before ETA ordering, browser and ui-browser prefer admitted TRAE Playwrig
 usable TTADK → browser-ready personal ChatGPT → Claude in Chrome. Personal ChatGPT asks on company devices; ordinary Claude asks on every device. Desktop: TTADK → browser-ready personal ChatGPT (ask), never TRAE/Claude. --signing uses ordinary full-access Codex-family workers subject to quota gates for registered
 own-test packages and allowlisted identities; the resident Claude signer is retired.
 
+When no browser channel can launch, offer an available channel awaiting scoped launch
+approval before a channel that needs reset redemption and a fresh capacity check.
+This lets Claude in Chrome be offered when TRAE pairing is absent, TTADK has failed
+its browser tool check, main needs a reset card, and other personal runtimes are
+unconfigured. Claude still requires scoped personal-quota approval; runtime
+availability grants no approval. A tool failure should be recorded or excluded
+with `--exclude-account <failed>` when replanning.
+
 Main's browser bridge configures Playwright per thread for TRAE start and turn,
 through scripts/playwright-extension-mcp.mjs. Only the launcher reads the pairing
 file. There is no --allowed-origins flag: allowed sites and read/write scope are
@@ -342,7 +350,10 @@ filesystem permissions, including read-only workers. Device/account notes follow
 the resources registered here. Browser workers use the tools their own harness
 lists; Claude-in-Chrome device IDs belong only in Claude briefs and are candidates until the
 target-machine loopback URL/expected token proof succeeds. Start `browser-identity.mjs serve --once`
-on the target, try connected ids in new verification tabs, and block if no page matches. Names,
+on the target for manual launches; the printed Claude browser launcher starts it
+automatically and supplies the exact URL and marker in the worker prompt. It keeps
+the listener until the first valid hit, ten-minute expiry or failed launch. Try
+connected ids in new verification tabs, and block if no page matches. Names,
 `isLocal`, remembered ids alone and a sole browser do not prove identity. After proof stay on that browser.
 A thread whose
 saved permission denies the target site needs a new thread with

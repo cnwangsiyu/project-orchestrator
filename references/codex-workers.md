@@ -516,7 +516,12 @@ two personal steps need the user's OK; re-run route.mjs after an account failure
 
 ### Running a browser worker
 
-- **Claude-in-Chrome machine proof.** On the target machine, run `node scripts/browser-identity.mjs serve --once`
+- **Claude-in-Chrome machine proof.** Run the router's complete printed Claude browser launch
+  on the target machine. `launch-claude-worker.mjs` starts a loopback-only, one-use identity
+  listener and includes its exact URL and expected marker in the worker prompt, allowing
+  that URL only for verification. The listener stays available after `claude --bg` returns,
+  until its first valid hit or ten-minute expiry; a failed launch closes it immediately.
+  For a manual launch, run `node scripts/browser-identity.mjs serve --once` on the target
   and include its loopback URL and expected token in the brief's allowed verification scope. Before task actions,
   list connected browsers and select each candidate by current id, opening that URL in a new tab. Continue only
   on the browser whose page shows the exact token; otherwise BLOCKED. Names, `isLocal`, a remembered id alone,

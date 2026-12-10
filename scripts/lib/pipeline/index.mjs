@@ -93,9 +93,16 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     const personalRows=assessment.rows.filter(r=>!company(candidateParts(snapshot,r.candidate).account)&&!r.estimate.stalled
       && r.estimate.startDelayMin === 0 && r.predicates.filter(p => !p.ok).every(p => p.gate)
       && snapshot.personalAccounts.includes(r.candidate.accountId));
-    const personal=orderCandidates(task,snapshot,personalRows).winner;
+    // An available browser channel awaiting scoped launch approval can serve
+    // before a different channel needs a reset redemption and another probe.
+    // Include Claude here; the personal-account registry lists only Codex homes.
+    const browserLaunchRows = task.category === 'browser' ? assessment.rows.filter(r =>
+      !company(candidateParts(snapshot, r.candidate).account) && !r.estimate.stalled && r.estimate.startDelayMin === 0
+      && r.predicates.filter(p => !p.ok).every(p => p.ruleId === 'pScopedApproval' && p.gate)) : [];
+    const proposals = browserLaunchRows.length ? browserLaunchRows : personalRows;
+    const personal=orderCandidates(task,snapshot,proposals).winner;
     if(personal)return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,personal),gates:gatesOf([personal]),
-      suggestions:personalRows.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});
+      suggestions:proposals.map(r=>r.candidate),reasons:personal.predicates.filter(p=>!p.ok).map(p=>p.reason)});
   }
   const capacityRepresentatives = new Map();
   for (const row of assessment.rows.toSorted((a, b) => EFFORTS.indexOf(a.candidate.effort) - EFFORTS.indexOf(b.candidate.effort))) {
