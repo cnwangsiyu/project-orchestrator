@@ -13,6 +13,12 @@ import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 
+// ADB push plus package install over the private Dora transport scales with the APK:
+// 60 s base plus 1 s per MiB (a 300 MB TikTok APK gets ~6 min), capped at 20 minutes.
+export const androidInstallTimeoutFor = bytes => Math.min(20 * 60_000,
+  60_000 + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 1_000);
+const artifactBytes = file => { try { return fs.statSync(file).size; } catch { return 0; } };
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const doraModelPattern = /^[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*$/;
 const shaPattern = /^[a-f0-9]{64}$/;
@@ -509,16 +515,17 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         return app;
       };
       const install = async ({ bundle, sha256, artifact, ...metadata }) => {
-        assertBudget(105_000);
+        const installTimeout = androidInstallTimeoutFor(artifactBytes(artifact));
+        assertBudget(70_000 + installTimeout);
         need(!ownedInstalls.has(bundle), 'Dora never replaces an installed package');
         await checkpoint();
         await session.guard(bundle);
         need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
         await checkpoint();
-        assertBudget(105_000);
+        assertBudget(70_000 + installTimeout);
         session.recordInstall?.({ bundle, sha256 });
         const app = { sha256, ...metadata, verified: false };
-        const outcome = await packageCommand(['install', '-g', '--user', '0', artifact], 35_000,
+        const outcome = await packageCommand(['install', '-g', '--user', '0', artifact], installTimeout,
           () => { ownedInstalls.set(bundle, app); }, true);
         app.installOutcome = outcome;
         need(outcome === 'SUCCESS_LINE', `Dora install: ${outcome}`);
@@ -574,7 +581,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await authorize();
         await gate();
         await verifyTransport();
-        const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], 35_000, () => { installIssued = true; }, true);
+        const outcome = await packageCommand(['install', '--user', '0', fixture.artifact], androidInstallTimeoutFor(artifactBytes(fixture.artifact)), () => { installIssued = true; }, true);
         if (installIssued) outcomes.install = outcome;
         need(outcome === 'SUCCESS_LINE', 'ADB install did not return Success');
         await installedOnlyForUser0(bundle);

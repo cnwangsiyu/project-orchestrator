@@ -49,13 +49,14 @@ try {
   const success = await simulate([...base, '--approved-card', 'obsolete-card', '--tap', '5,6',
     '--screenshot', path.join(dir, 's.png'), '--record', '5']);
   assert.equal(success.result.status, 'PASS');
-  assert.deepEqual(success.trace, ['occupy', 'install', 'launch', 'tap', 'screenshot', 'record', 'uninstall', 'release', 'readback']);
-  for (const action of ['install', 'launch', 'tap', 'screenshot', 'record']) {
+  const androidActions = ['install', 'launch', 'tap', 'screenshot', 'record', 'terminate'];
+  assert.deepEqual(success.trace, ['occupy', ...androidActions, 'uninstall', 'release', 'readback']);
+  for (const action of androidActions) {
     const failed = await simulate([...base, '--tap', 'id:start', '--screenshot', path.join(dir, 's.png'), '--record', '5'], action);
     assert.equal(failed.result.failedStep, action);
     assert.equal(failed.result.status, 'FAILED');
     assert.deepEqual(failed.trace.slice(-3), ['uninstall', 'release', 'readback']);
-    assert.equal(failed.result.actions.length, ['install', 'launch', 'tap', 'screenshot', 'record'].indexOf(action));
+    assert.equal(failed.result.actions.length, androidActions.indexOf(action));
   }
   const ios = await simulate([...base.slice(0, -1), '/fixture.ipa'], undefined, 'dora-ios');
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
