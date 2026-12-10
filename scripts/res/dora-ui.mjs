@@ -60,20 +60,21 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
   need(false, 'Dora automatic alert limit reached');
 }
 
-export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant) {
+export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false) {
   const handled = [];
   for (let count = 0; count < 10; count++) {
     const before = await observe(timeout => bdc.alert(bundle, timeout));
     const choice = parseDoraUi('ios-alert', bundle, name, JSON.stringify({ ...before, button }));
     if (choice.none) return handled;
     if (capture) await capture(before, choice, count);
+    need(!choice.dismissOnly || allowDismiss && capture, 'Dora iOS dismiss-only prompt is not enabled for this action');
     need(!choice.blocked && choice.button, 'Dora iOS prompt needs explicit handling: ' + (choice.blocked ?? 'unverified'));
     const again = await observe(timeout => bdc.alert(bundle, timeout));
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
     await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
     const after = await observe(timeout => bdc.alert(bundle, timeout));
     need(JSON.stringify(before) !== JSON.stringify(after), 'Dora iOS alert did not change; no repeated tap');
-    const grant = { button: choice.button };
+    const grant = { button: choice.button, ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
     handled.push(grant);
     if (onGrant) onGrant(grant);
     button = undefined;

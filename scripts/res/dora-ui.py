@@ -32,10 +32,19 @@ def main():
         text, buttons = observation['text'], observation['buttons']
         if not text:
             return {'none': True}
+        title, *body = text.splitlines()
+        verification = {
+            'Apple账户验证': ('以后', '设置'),
+            'Apple Account Verification': ('Later', 'Settings'),
+        }.get(title)
+        if verification:
+            dismiss, settings = verification
+            if sorted(buttons) != sorted([dismiss, settings]) or observation.get('button') not in (None, dismiss):
+                return {'blocked': 'apple-verification-unverified'}
+            return {'button': dismiss, 'dismissOnly': 'apple-account-verification'}
         kind = blocked(text)
         if kind:
             return {'blocked': kind}
-        title, *body = text.splitlines()
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'blocked': 'unverified-app-prompt'}
         normalized_title = title.replace('“', '"').replace('”', '"')

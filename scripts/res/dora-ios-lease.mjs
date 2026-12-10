@@ -19,6 +19,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
+  alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
   open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json]
   screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
@@ -57,7 +58,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -150,17 +151,21 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     const again = await observe(timeout => bdc.alert(bundle, timeout));
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed during capture');
     const mask = value => maskLogText(value).text;
-    const text = mask(before.text);
-    const title = text.split(/\r?\n/, 1)[0];
+    const title = mask(before.text.split(/\r?\n/, 1)[0]);
+    const accountAlert = ['Apple账户验证', 'Apple Account Verification'].includes(title);
+    const text = accountAlert ? title + '\n[account verification body withheld]' : mask(before.text);
     const screenshot = saveScreenshot(picture, png);
     writeNew(proof, json({ bundle, at: new Date(now()).toISOString(), title, text,
       buttons: before.buttons.map(mask), screenshot }));
     return { proof, screenshot };
   }
-  const capturePermissions = (app, proof, button) =>
+  const capturePermissions = (app, proof, button, allowDismiss) =>
     iosAlerts(bdc, app.bundle, app.name, observe, button,
       (before, _choice, index) => captureAlert(app.bundle, proof, before, index),
-      grant => (receipt.permissionGrants ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant }));
+      grant => {
+        const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
+        (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
+      }, allowDismiss);
   receipt.installs = [];
   setCleanup(async () => {
     for (const app of Array.from(installed.values()).reverse()) {
@@ -389,17 +394,19 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       writeNew(out, text);
       return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds: Number(seconds) };
     },
-    async alert({ bundle, button, 'alert-proof': proof, 'observe-only': observeOnly }) {
+    async alert({ bundle, button, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple }) {
       const app = await own(bundle);
       timeFor(120_000);
       if (proof) alertPaths(proof);
+      need(dismissApple === undefined || dismissApple === 'true' && proof && !button && observeOnly === undefined,
+        'Apple verification dismissal requires an evidence path and no explicit button');
       if (observeOnly !== undefined) {
         need(observeOnly === 'true' && proof && !button, 'observe-only alert requires an evidence path and no named button');
         const before = await observe(timeout => bdc.alert(bundle, timeout));
         need(!before.probe, 'Dora iOS could not verify the alert state');
         return { bundle, ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0) }) };
       }
-      return { bundle, alerts: proof ? await capturePermissions(app, proof, button)
+      return { bundle, alerts: proof ? await capturePermissions(app, proof, button, dismissApple === 'true')
         : await iosAlerts(bdc, bundle, app.name, observe, button) };
     },
     async tap(opts) {

@@ -9,6 +9,16 @@ assert.equal(ios('Fixture would like your location', ['Allow Once', 'Allow While
 assert.equal(ios('Fixture would like photos', ['Select Photos', 'Allow Full Access']).button, 'Allow Full Access');
 assert.equal(ios('Allow Fixture to track?', ['Ask App Not to Track', 'Allow']).button, 'Allow');
 assert(ios('Fixture Apple ID sign in', ['OK']).blocked);
+assert.deepEqual(ios('Apple账户验证\nFixture account body', ['设置', '以后']),
+  { button: '以后', dismissOnly: 'apple-account-verification' });
+assert.deepEqual(ios('Apple Account Verification', ['Later', 'Settings']),
+  { button: 'Later', dismissOnly: 'apple-account-verification' });
+assert(ios('Apple Account Verification', ['Later', 'Settings', 'OK']).blocked);
+assert(ios('Apple账户验证', ['以后', '以后']).blocked);
+assert(ios('Apple账户验证', ['Later', 'Settings']).blocked);
+assert(parseDoraUi('ios-alert', bundle, name, JSON.stringify({
+  text: 'Apple Account Verification', buttons: ['Later', 'Settings'], button: 'Settings',
+})).blocked);
 assert(ios('Fixture payment', ['OK']).blocked);
 assert(ios('Different app needs permission', ['Allow']).blocked);
 assert(ios('Fixture would like a tip', ['OK']).blocked);
@@ -66,6 +76,13 @@ assert.deepEqual(events, ['capture', 'tap']);
 state = { text: 'Fixture setup', buttons: ['OK'] };
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-unknown')), /unrecognized-prompt/);
 assert.deepEqual(events, ['capture', 'tap', 'capture-unknown']);
+state = { text: 'Apple Account Verification', buttons: ['Later', 'Settings'] };
+await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-apple')), /dismiss-only/);
+assert.equal(events.at(-1), 'capture-apple');
+await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, undefined, undefined, true), /dismiss-only/);
+assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-later'),
+  undefined, true), [{ button: 'Later', dismissal: 'apple-account-verification' }]);
+assert.deepEqual(events.slice(-2), ['capture-later', 'tap']);
 console.log('Dora shared prompt policy, strongest grants and alert readback scenarios passed');
 
 for (const transient of ['', 'ERROR: could not get idle state.', 'ERROR: null root node returned by UiTestAutomationBridge.']) {

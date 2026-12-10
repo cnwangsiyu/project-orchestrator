@@ -100,6 +100,25 @@ try {
   fs.mkdirSync(path.dirname(cardLog));
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    const proof = path.join(dir, 'apple-verification.json');
+    let before = { text: 'Apple账户验证\nfixture account body', buttons: ['设置', '以后'] };
+    f.bdc.alert = async () => before;
+    f.bdc.acceptAlert = async (_id, button) => {
+      assert.equal(button, '以后');
+      assert(fs.existsSync(proof.replace(/\.json$/, '.png')));
+      const captured = JSON.parse(fs.readFileSync(proof));
+      assert.equal(captured.text, 'Apple账户验证\n[account verification body withheld]');
+      before = { text: '', buttons: [] };
+    };
+    const result = await f.actions.alert({ bundle, 'alert-proof': proof, 'dismiss-apple-verification': 'true' });
+    assert.deepEqual(result.alerts, [{ button: '以后', dismissal: 'apple-account-verification' }]);
+    assert.equal(f.receipt.alertDismissals[0].button, '以后');
+    assert.equal(f.receipt.permissionGrants, undefined);
+    await f.clean();
+  }
   for (const scenario of ['camera', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
     const f = fixture();
     const stage = f.bdc.stage;
