@@ -14,7 +14,7 @@ import { disposeWorkerTask } from './lib/worker-disposition.mjs';
 import { parseOptions, publicId } from './lib/task-storage.mjs';
 import { devboxSuitePlan, openSuiteHosts, suiteTarget } from './lib/suite-placement.mjs';
 import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
-import { suiteMemoryGiB } from './lib/suite-memory.mjs';
+import { suiteCpuProfile, suiteMemoryGiB } from './lib/suite-memory.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
 import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
@@ -187,7 +187,8 @@ function gatePlanArgs(live, names) {
   const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
   const linux = names.filter(name => suiteTarget(name) === 'devbox');
   const plan = devboxSuitePlan(linux.length,
-    cores => openSuiteHosts(path.join(live, 'scripts/res/res'), cores, suiteMemoryGiB(memoryHistory, 'devbox', linux, cores)));
+    (cores, parallel) => openSuiteHosts(path.join(live, 'scripts/res/res'), cores, suiteMemoryGiB(memoryHistory, 'devbox', linux, parallel)),
+    suiteCpuProfile(memoryHistory, 'devbox', linux));
   if (linux.length) result('SUITES', 'PLAN', `width=${plan.shards * plan.parallel}; ${plan.shards} slot(s), ${plan.parallel} worker(s) per slot; ${plan.reason}`);
   return ['--shards', String(plan.shards), '--parallel', String(plan.parallel)];
 }

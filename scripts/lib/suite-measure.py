@@ -1,10 +1,12 @@
-"""Measure a suite's child-process peak RSS without changing its exit status."""
+"""Measure a suite's child CPU and peak RSS without changing its exit status."""
 import json
 import os
 import signal
 import subprocess
 import sys
+import time
 
+started = time.monotonic()
 with subprocess.Popen(sys.argv[1:]) as child:
     def forward(signum, _frame):
         if child.returncode is None:
@@ -32,5 +34,8 @@ with subprocess.Popen(sys.argv[1:]) as child:
         if child.returncode is None:
             raise
 if usage is not None:
-    print('SUITE_USAGE_JSON=' + json.dumps({'peakRssBytes': int(usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024))}), flush=True)
+    print('\nSUITE_USAGE_JSON=' + json.dumps({
+        'peakRssBytes': int(usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)),
+        'cpuCores': (usage.ru_utime + usage.ru_stime) / (time.monotonic() - started),
+    }), flush=True)
 sys.exit(child.returncode if child.returncode >= 0 else 128-child.returncode)
