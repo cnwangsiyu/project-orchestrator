@@ -235,7 +235,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     // evidence write also has a fresh provider-generation check.
     const retry = { available: true }; // At most one extra hierarchy read per action.
     ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
-      : action === 'ui-dump' ? 90_000 : 65_000);
+      : action === 'ui-dump' ? 90_000 : action === 'logs' ? 170_000 : 65_000);
     const app = await ops.verify(bundle);
     name ??= app.name;
     need(app.name === name, 'Dora app name differs from the install claim');
@@ -360,7 +360,8 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       const run = runs.get(bundle), process = await pid(bundle);
       need(run?.pid === process, 'Dora logs require a launch in this lease and an unchanged app PID');
       const output = await ops.device(['logcat', '-d', `--pid=${process}`, '-T', run.since, '-v', 'threadtime',
-        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 15_000, { operation: true });
+        // Busy apps (TikTok) log MBs per minute and the private ADB stream is ~0.2 MiB/s.
+        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 120_000, { operation: true });
       need(await pid(bundle) === process, 'Dora app PID changed during log capture');
       const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process);
       await ops.checkpoint();
