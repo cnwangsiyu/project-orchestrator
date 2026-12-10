@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { sharedCliEnv } from './lib/worker-launch.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { serveIdentity } from './browser-identity.mjs';
 import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 
@@ -36,7 +37,12 @@ if (metadata === '--stop') {
     throw Error('Claude stop was not confirmed by agent readback');
   } catch (error) { console.error(`launch-claude-worker: ${error.message}`); process.exit(1); }
 }
-const { name, model, effort, project, task, reportFile, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
+const { name, model, effort, project, task, reportFile, browserOrigins, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
+if (browserOrigins !== undefined && (!Array.isArray(browserOrigins) || !browserOrigins.length
+  || browserOrigins.some(origin => typeof origin !== 'string' || !origin.trim()) || !args.includes('--chrome'))) {
+  console.error('BLOCKED: Claude browser launch requires explicit origins and --chrome.');
+  process.exit(2);
+}
 const owner = resolveOwner(explicitOwner);
 const digest = loadDigest();
 const rulesVersion = digest.version;
@@ -47,10 +53,40 @@ if (owner) {
   saveWorkerContext(row);
   appendEvent({ ...row, event: 'running', mayRun: true });
 }
-const prompt = args.pop();
-const child = spawnSync(nodeCliCommand(command), [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt],
-  { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
-    env: nodeCliEnv({ ...process.env, ...sharedCliEnv }) });
+let prompt = args.pop(), identity;
+if (browserOrigins !== undefined) {
+  identity = await serveIdentity({ once: true });
+  prompt += `\n\nBrowser machine proof: ${identity.url}\nExpected marker: ${identity.token}\n`
+    + 'This launcher created the verification page on the target machine. Its exact loopback URL is allowed only for verification. '
+    + 'Before any task action, list connected browsers, select each candidate by its current id and open this URL in a new verification tab. '
+    + 'Continue only on the browser whose page shows the exact expected marker; otherwise report BLOCKED. '
+    + 'Names, isLocal, remembered ids and a sole listed browser do not prove identity. After proof, stay on that browser and use task-created tabs only.';
+}
+const options = { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
+  env: nodeCliEnv({ ...process.env, ...sharedCliEnv }) };
+const childArgs = [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt];
+let child;
+try {
+  // Browser startup must leave the event loop free to serve the proof page,
+  // including when the background worker verifies it during CLI startup.
+  child = identity ? await new Promise(resolve => {
+    let interrupted;
+    const launched = execFile(nodeCliCommand(command), childArgs, options, (error, stdout, stderr) => {
+      process.removeListener('SIGINT', stopInt); process.removeListener('SIGTERM', stopTerm);
+      resolve({ stdout, stderr, status: interrupted ?? (error ? (Number.isInteger(error.code) ? error.code : null) : 0),
+        error: interrupted ? null : error?.killed ? Object.assign(error, { code: 'ETIMEDOUT' }) : error });
+    });
+    const stop = signal => { interrupted = signal === 'SIGINT' ? 130 : 143; identity.close(); launched.kill(signal); };
+    const stopInt = () => stop('SIGINT'), stopTerm = () => stop('SIGTERM');
+    process.once('SIGINT', stopInt); process.once('SIGTERM', stopTerm);
+    // Match the noninteractive launch's ignored stdin while keeping HTTP live.
+    launched.stdin?.end();
+  })
+    : spawnSync(nodeCliCommand(command), childArgs, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+} catch (error) {
+  identity?.close();
+  throw error;
+}
 if (child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout ?? ''}\n${child.stderr ?? ''}`)) {
   appendEvent({ ...row, event: 'failed', reason: 'workspace not trusted', settled: true, mayRun: false });
   console.error(`BLOCKED: Claude task directory is not trusted: ${JSON.stringify(row.cwd)}. The user must approve workspace trust.`);
@@ -67,4 +103,13 @@ if (child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout 
   } else appendEvent({ ...row, event: 'failed', exit: child.status, reason: 'Claude launch failed', mayRun: true });
   if (child.error) console.error(`launch-claude-worker: ${child.error.message}`);
   process.exitCode = child.status ?? 1;
+}
+if (identity) {
+  if (process.exitCode) identity.close();
+  const close = () => identity.close();
+  process.once('SIGINT', close); process.once('SIGTERM', close);
+  // Claude --bg returns before the browser worker necessarily starts. Keep
+  // the listener until its first valid hit or its bounded ten-minute expiry.
+  await identity.closed;
+  process.removeListener('SIGINT', close); process.removeListener('SIGTERM', close);
 }
