@@ -40,8 +40,9 @@ withDeviceFixture(({ env, dir, bundle, label, project, task, app, lease, update,
   lease(id, leaseArgs);
   refusal('LEASE_REQUIRED');
   lease(id);
+  env.NODE_OPTIONS = [env.NODE_OPTIONS, '--require ' + JSON.stringify(fileURLToPath(new URL('./fixtures/device-kit-wda-dvt-profile.cjs', import.meta.url)))].filter(Boolean).join(' ');
+  setProfile(null);
   refusal('IOS_WDA_RUNNER_UNCONFIGURED');
-  env.NODE_OPTIONS = '--require ' + JSON.stringify(fileURLToPath(new URL('./fixtures/device-kit-wda-dvt-profile.cjs', import.meta.url)));
   setProfile(profile);
   register(id);
   update({ wdaTap: true, wdaDvt: true, wdaBundle: runner, legacyPID: 120 });

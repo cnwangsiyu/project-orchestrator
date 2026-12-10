@@ -269,7 +269,7 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                 try:
                     phase = 'runner-status'
                     if runner is not None:
-                        client.verify_runner(runner, runner_marker)
+                        client.verify_runner(runner, runner_marker) if runner_marker else client.verify_runner(runner)
                     phase = 'display-calibration' if calibrate else 'session-settings'
                     match = client.call('/window/size' if calibrate else '/appium/settings')
                     break
@@ -589,7 +589,7 @@ class SystemAlert(TestTap):
             quoted = r'["“「]([^"”」]+)["”」]'
             if (kind not in granted or any(quoted_app != name for line in body for quoted_app in re.findall(quoted, line))
                     or (kind in ('open-in', 'paste') and any(line.strip() for line in body))
-                    or (kind == 'photos' and button in ('Allow Full Access', '允许完全访问') and 'photos-full-access' not in granted)):
+                    or (kind == 'photos' and button in ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片') and 'photos-full-access' not in granted)):
                 refuse(kind, reason='outside the pinned iOS 16 alert scope')
         control = 'XCUIElementTypeButton'
         if kind == 'location' and precise and not req.get('button') and not req['dismiss']:
