@@ -46,6 +46,19 @@ try {
     '--out',out,'--log',log,'Return the readiness report in your final message.'],{env:{...env,EXTENSION_MODE:'healthy'},encoding:'utf8',timeout:6000});
   assert.equal(report.status,0,report.stderr);assert.match(fs.readFileSync(out,'utf8'),/DONE fixture completed/);
   assert.ok(fs.statSync(log).size>0);assert.match(fs.readFileSync(capture,'utf8'),/"sandbox":"read-only"/);
+  fs.writeFileSync(capture,'');
+  const proof=spawnSync(process.execPath,['--import',preload,path.join(scripts,'codex-worker.mjs'),'--account','ttadk','start',
+    '--cwd',tmp,'--name','W1461','--effort','medium','--model','gpt-6.2-sol','--sandbox','danger-full-access',
+    '--browser-origins','https://cloud.tiktok-row.net,http://127.0.0.1','reply DONE'],{env:{...env,EXTENSION_MODE:'healthy',
+      WORKER_EVENTS_FIXTURE:JSON.stringify({rpc:capture,browserProof:true})},encoding:'utf8',timeout:6000});
+  assert.equal(proof.status,0,proof.stderr);
+  const calls=fs.readFileSync(capture,'utf8').trim().split('\n').map(JSON.parse);
+  const reply=id=>calls.find(m=>m.id===id)?.result;
+  assert.equal(calls.find(m=>m.method==='thread/start').params.sandbox,'danger-full-access');
+  assert.deepEqual(reply('proof'),{action:'accept',content:{}});
+  for(const id of ['other-loopback','other-site','closed-proof']) assert.deepEqual(reply(id),{action:'decline'});
+  assert.equal(reply('task-site').action,'accept');
+  console.log('PASS W1461: full-access hub launch, one-shot identity page, unrelated port/origin declines');
   const status=spawnSync(process.execPath,['--import',preload,path.join(scripts,'codex-worker.mjs'),'--account','ttadk','status',
     '--thread','thread-fixture'],{env:{...env,EXTENSION_MODE:'healthy'},encoding:'utf8',timeout:6000});
   assert.equal(status.status,0,status.stderr);assert.equal(JSON.parse(status.stdout).browserRuntime.ready,true);

@@ -26,7 +26,7 @@ import { freshTraeQueueTime, traeQueueValue, TRAE_QUEUE_FRESH_MS } from './trae-
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readPriorityQuotaData } from './priority-quota-data.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
-import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude, traeBrowserReady } from './state.mjs';
+import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude } from './state.mjs';
 import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
@@ -149,9 +149,6 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     a.healthy=false; a.quotaOut={kind:'daily',resetsAt:u.resetsAt,source:'dashboard'};
     a.reason=`its daily token quota is used up (dashboard ${Math.round(u.utilization ?? 100)}%); resets ${new Date(u.resetsAt).toISOString()}`;
   }
-  // A live MCP startup failure must survive the presence-only pairing check.
-  // Offline fixtures never probe the host or read pairing material.
-  for(const a of accounts) if(a.kind==='trae') a.traeBrowser=traeBrowserReady() && a.traeBrowser !== false;
   // Runtime removal and host disconnects must be visible even inside the quota
   // cache TTL. Offline replay uses its supplied facts and never probes this host.
   if (live && !prior && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
@@ -159,6 +156,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     if (['ttadk', 'chatgpt'].includes(a.kind ?? profile?.kind ?? 'chatgpt')) {
       try { a.browserRuntime = readBrowserRuntime(a.name, profile, { desktop: parsed.category === 'computer-use' }); }
       catch { a.browserRuntime = { ready: false, why: `${a.name} browser runtime probe failed`, checkedAt: Date.now() }; }
+    } else if (a.kind === 'trae' && parsed.category === 'browser') {
+      const ready = a.traeBrowser === true && !a.observationStale;
+      const detail = ready ? 'Playwright Extension MCP is ready' : a.observationStale ? 'Playwright Extension MCP readiness could not be refreshed'
+        : a.browserError ?? 'Playwright Extension MCP readiness is not established';
+      a.browserRuntime = { ready, why: `${a.name}: ${detail}`, checkedAt: Date.now() };
     }
   }
   if (live && !prior && (parsed.flags.fresh || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
@@ -526,7 +528,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const windows = array(isClaude ? data.claude : a.windows), badWindows = (isClaude ? data.claude : a.windows) !== undefined
       && (!Array.isArray(isClaude ? data.claude : a.windows) || windows.some((w)=>!object(w)));
     const spent = windows.some((w) => object(w)&&!w.scoped && (w.used >= 99 || (w.windowMins < 1440 && w.used >= 95)) && (!w.resetsAt || w.resetsAt > now));
-    const browser = isClaude || a.browser === true || profile.browser === true || a.browserRuntime?.ready === true || (kind==='trae' && a.traeBrowser === true);
+    const browser = kind === 'trae' && task.category === 'browser'
+      ? (a.browserRuntime?.ready ?? a.traeBrowser) === true
+      : isClaude || a.browser === true || profile.browser === true || a.browserRuntime?.ready === true || (kind === 'trae' && a.traeBrowser === true);
     const desktop = !isClaude && kind!=='trae' && (a.desktop ?? profile.desktop ?? browser) === true;
     const caps = { search: isClaude || kind === 'chatgpt' || kind === 'trae' || (a.search === true && a.searchLive !== false),
       browser: browser || a.publicBrowser === true, 'signed-in-browser': browser, 'desktop-tool': desktop, vision: true,

@@ -438,7 +438,16 @@ file exists and the qualifying model passes priority-aware admission (known high
 the user's OK). `computer-use` never uses TRAE: it keeps TTADK → personal ChatGPT (needs OK). On a
 new machine, set up the matching bridge for each account as described here.
 
+For non-TRAE hub browser routes, the launcher owns a one-shot identity listener
+and supplies its URL and expected marker. Only its exact live loopback origin
+is pre-approved, without saving that approval; other origins still use the routed
+allowlist. The unattended launcher, not a human, answers these origin requests.
+
 ### Playwright Extension browser threads on TRAE
+
+Routing requires a positive Playwright Extension MCP readiness check through the
+TRAE hub. A configured account or a pairing file alone is not readiness. If the
+bridge is unavailable, the route gives the reason and tries the next eligible lane.
 
 For a TRAE `browser` route or a launch with `--browser-origins` outside `ui-browser`, codex-worker injects a per-thread `mcp_servers.playwright` override:
 our launcher running `npx -y @playwright/mcp@latest --extension --profile-dir-name 'Profile 1'`. No `--allowed-origins` is passed: Playwright's list takes only full origins or wildcard ports (no host globs such as `*.larkoffice.com`) and filters every request a page makes, so signed-in pages fail with `net::ERR_BLOCKED_BY_CLIENT` (live test 2026-11-14).

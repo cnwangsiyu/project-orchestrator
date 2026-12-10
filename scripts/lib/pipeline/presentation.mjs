@@ -7,7 +7,7 @@ import { policyModel, isAstra, company, companyDevice, known, adversarial, isRev
 import { dayExhaustion, unavailableDayQuota, previousReleaseFallback } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 import {mandatoryReview,projectReviewPolicy} from '../review-policy-data.mjs';
-import { deriveReview } from './taskspec.mjs';
+import { deriveReview, isBrowserLane } from './taskspec.mjs';
 import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate, laneTransportDemoted } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
@@ -25,6 +25,7 @@ import { loginIssue, loginIssueText, loginToolProblemText } from '../company-log
 import { NODE_CLI_BIN_DIR, SYSTEM_CLI_PATH } from '../node-cli-env.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
+const browserReadOnly = 'Read-only by instruction: do not change the sites, apps, or source workspace. Create only task-owned verification state and requested reports or evidence.';
 const providerPath = `PATH=${shellQuote(NODE_CLI_BIN_DIR)}:"\${PATH:-${SYSTEM_CLI_PATH}}"`;
 const traeWaitReason = ({ balance: b, capacityReset }) => b && !b.freeNow && !capacityReset
   ? [b.queued && 'queue observed', b.reasons.find(r => /^(start cannot be confirmed|recent Astra queue|daily bucket depleted)/.test(r)),
@@ -139,7 +140,12 @@ export function presentRoute(plan, view, context) {
   }
   const priorityGuard = personalPriorityGuard(snapshot);
   if (priorityGuard) why.push(`personal ${snapshot.personalPriority.account}-first window paused: ${priorityGuard}`);
+  if (t.category === 'browser') for (const account of snapshot.accounts.filter(a => a.kind === 'trae')) {
+    const runtime = known(account.browserRuntime);
+    if (runtime?.ready === false) why.push(`TRAE signed-in browser unavailable: ${runtime.why}. TRAE uses Playwright Extension, not the ChatGPT browser runtime.`);
+  }
   if (t.needsCli.length) notes.push('signed-in CLIs need the full-access sandbox (keychain); stay read-only by instruction: queries only, no writes');
+  if (isBrowserLane(t.category)) notes.push(`Browser/desktop workers use danger-full-access for the loopback identity check and direct res access.${t.readOnlyByInstruction ? ` ${browserReadOnly}` : ''}`);
   if (t.needsRes) notes.push('The hub worker sandbox adds a per-task res scratch directory as a writable root.');
   else if (t.flags['needs-device']) notes.push('The full-access worker uses res directly for device transports.');
   else if (t.flags['needs-res']) notes.push('The full-access worker uses res directly.');
@@ -278,14 +284,14 @@ export function presentRoute(plan, view, context) {
     const paths=context.launchPaths?.[s.role]??{brief:`${taskDir}/brief.md`,out:`${outputBase}-last.md`,log:`${outputBase}.jsonl`};
     const seatLow=company(a)&&s.estimate.patienceMin!==null;
     const seatPatience=primary && strongDeadline ? patience : seatLow ? s.estimate.patienceMin??30 : null;
-    const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'?null:launchSandbox,
+    const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'&&!isBrowserLane(task.category)?null:launchSandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
       astraApprovalRef: executable ? s.personalFallback?.astraApprovalRef ?? null : null,
       ...(window !== undefined ? { contextWindow: window, autoCompactTokenLimit: contextPolicy.model_auto_compact_token_limit } : {})};
     if (executable && s.personalFallback) out.personalFallback = s.personalFallback;
     if(!executable) return out;
-    const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
+    const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${isBrowserLane(task.category) && task.readOnlyByInstruction ? ` ${browserReadOnly}` : ''}${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
     const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
       company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,
       ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
@@ -433,8 +439,6 @@ export function presentRoute(plan, view, context) {
     if(t.category==='build-run') { fixedNotes.push(t.env==='test'&&t.stakes!=='high'?WORKER_NOTES.testBuild:WORKER_NOTES.deployBuild); notes.push(`build-run environment: ${t.env}, stakes: ${t.stakes}; pin the task's health and restore checklist.`); }
     if(phones.length&&(['build-run','ui-browser','computer-use'].includes(t.category)||f['device-lease'])) fixedNotes.push(`registered shared test phones ${phones.join(', ')} are pre-authorized for OUR OWN apps: tap ordinary Allow/Authorize/Trust/OK dialogs without a new per-prompt card. Never operate personal iPhone 15 Pro Max or unregistered devices. Device lease: at most 2 h; back up app data before a destructive reinstall/wipe/erase; take the lease/lock only after the first model response.`);
     if(['browser','ui-browser'].includes(t.category)) fixedNotes.push(WORKER_NOTES.browser);
-    if(['browser','ui-browser','computer-use'].includes(t.category) && t.sandbox==='read-only')
-      notes.push('Read-only reports go in the final message; the launcher writes --out and status/log files. Worker-created evidence files require --sandbox workspace-write and a destination separate from --out.');
     if(t.category==='computer-use') fixedNotes.push(WORKER_NOTES.desktop);
     if(['browser','ui-browser','computer-use'].includes(t.category)) {
       fixedNotes.push(WORKER_NOTES.browserIdentity);

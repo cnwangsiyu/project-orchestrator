@@ -393,6 +393,10 @@ commits and worktree creation) are refused because the harness protects Git
 metadata; the error prints a route command without explicit sandbox narrowing.
 `--needs-git-write` selects full access for commits and worktree creation while
 retaining the parent's sandbox ceiling, including reviewer routes.
+`browser`, `ui-browser`, and `computer-use` select `danger-full-access` for
+loopback identity and `res`, even with a narrower `--sandbox`. Read-only tasks
+stay read-only by instruction and parent ceilings still apply. Browser and
+desktop eligibility is unchanged by the sandbox (Cursor remains scoped one-shot).
 `--needs-cli` still selects full access for the named CLIs; `--impact` does not
 derive writable roots. Cursor cannot grant an outside task directory, so its
 error prints a route excluding that lane. No global sandbox settings change.

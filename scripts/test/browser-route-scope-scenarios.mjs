@@ -23,7 +23,7 @@ const route = args => {
   assert.equal(view.pick.account, 'ttadk'); return view;
 };
 const value = (args, flag) => args[args.indexOf(flag) + 1];
-const parse = args => parseTaskSpec(args, { taskId: 'scope-fixture', requestId: 'scope-fixture' });
+const parse = args => parseTaskSpec(args, { taskId: 'scope-fixture', requestId: 'scope-fixture', sandboxCeiling: 'danger-full-access' });
 try {
   for (const category of ['browser', 'ui-browser']) {
     const result = run([category, '--json']);
@@ -44,6 +44,7 @@ try {
   for (const category of ['browser', 'ui-browser']) {
     const view = route([category, '--browser-origins', sites]);
     assert.match(view.pick.command, /--browser-origins/);
+    assert.equal(value(view.pick.workerArgs, '--sandbox'), 'danger-full-access');
     assert.ok(value(view.pick.workerArgs, '--browser-origins').includes('https://example.com'));
     assert.ok(value(view.pick.workerArgs, '--browser-origins').includes('https://example.test:8443'));
     const saved = JSON.parse(value(view.pick.workerArgs, '--route-args'));
@@ -51,7 +52,18 @@ try {
     const text = run([category, '--browser-origins', sites]);
     assert.equal(text.status, 0, text.stderr); assert.match(text.stdout, /launch: .*--browser-origins.*https:\/\/example\.com/);
   }
+  const w1461 = ['browser', '--browser-origins', 'https://cloud.tiktok-row.net,http://127.0.0.1'];
+  const bounded = route([...w1461, '--sandbox', 'read-only', '--needs-res']);
+  assert.equal(bounded.pick.sandbox, 'danger-full-access');
+  assert.equal(bounded.plan.task.readOnlyByInstruction, true);
+  assert.ok(!bounded.pick.workerArgs.includes('--needs-res'));
+  assert.match(bounded.pick.command, /Read-only by instruction/);
+  assert.match(run(w1461).stdout, /danger-full-access for the loopback identity check and direct res access/);
+  assert.throws(() => parseTaskSpec(w1461, { taskId: 'nested', requestId: 'nested', sandboxCeiling: 'read-only' }), { code: 'SANDBOX_CEILING' });
+  assert.equal(route(['ui-browser', '--browser-origins', sites, '--read-only']).plan.task.readOnlyByInstruction, true);
   const desktop = route(['computer-use', '--computer-use-apps', 'com.apple.Notes,com.apple.calculator']);
+  assert.equal(desktop.pick.sandbox, 'danger-full-access');
+  assert.equal(desktop.plan.task.readOnlyByInstruction, false);
   assert.equal(value(desktop.pick.workerArgs, '--computer-use-apps'), 'com.apple.Notes,com.apple.calculator');
   assert.equal(value(JSON.parse(value(desktop.pick.workerArgs, '--route-args')), '--computer-use-apps'), 'com.apple.Notes,com.apple.calculator');
   assert.match(route(['browser', '--origins', 'example.com']).pick.command, /--browser-origins.*example\.com/);
@@ -63,6 +75,8 @@ try {
   const claude = JSON.parse(routeFixture(script, ['browser', '--browser-origins', sites, '--exclude-account', 'ttadk', '--json'],
     { env, dir: tmp, approve: true, timeout: 10000 }));
   assert.equal(claude.pick.vendor, 'claude'); assert.equal(claude.blocked, false);
+  assert.equal(claude.pick.sandbox, 'danger-full-access');
+  assert.match(claude.pick.command, /Read-only by instruction/);
   assert.match(claude.pick.command, /Allowed browser origins \(--browser-origins\)/);
   assert.ok(claude.pick.command.includes('https://example.com')); assert.ok(claude.pick.command.includes('https://example.test:8443'));
   assert.equal(value(claude.pick.routeArgs, '--browser-origins'), sites);

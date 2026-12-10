@@ -338,7 +338,7 @@ export const traeQuota = (payload, sampledAt = Date.now()) => {
 // A TRAE CLI account (codex-worker trae-setup): the company's agent CLI with its own model pool, used after TTADK and
 // before personal quota (user, 2026-11-08). Healthy = the CLI present, logged in, a nonempty catalog, the hub sound.
 const readTrae = (name, prof, { routing = false } = {}) => {
-  const browserHealth = account => ({ ...account, ...(account.live ? readTraeBrowserHealth(name, prof) : { traeBrowser: false }) });
+  const browserHealth = account => ({ ...account, ...(account.live ? readTraeBrowserHealth(name, prof) : { traeBrowser: false, browserError: 'TRAE hub is not reachable' }) });
   const out = { name, kind: 'trae', home: prof.home, hub: prof.hub, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, models: prof.models ?? Object.keys(prof.modelIds ?? {}), modelIds: prof.modelIds ?? {},
     windows: [], resets: null, healthy: false, reason: null, live: false, active: 0, email: null, search: true, searchLive: true,
     // Per-model daily buckets guide route.mjs model choice; they never pause the account or cap concurrency.

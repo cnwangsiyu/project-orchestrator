@@ -99,11 +99,12 @@ try {
     assert.equal(result.status, 2); assert.match(result.stderr, /browser-kind/);
   }
   const task = parseTaskSpec(['browser', '--browser-origins', 'example.test', '--browser-kind', 'page', '--review-class', 'A',
-    '--review-reason', 'external version review'], { taskId: 'browser-review-fixture', requestId: 'browser-review-fixture' });
+    '--review-reason', 'external version review'], { taskId: 'browser-review-fixture', requestId: 'browser-review-fixture', sandboxCeiling: 'danger-full-access' });
   const reviewer = deriveReview(task);
   assert.equal(reviewer.category, 'review-high'); assert.equal(reviewer.flags['browser-kind'], undefined);
   assert.equal(reviewer.flags['browser-origins'], undefined, 'separate review category drops browser-only CLI flags');
   assert.equal(reviewer.browserKind, undefined);
+  assert.equal(reviewer.sandbox, 'read-only');
   console.log('PASS browser kind validation and separate review category scope');
 
   const launcher = new URL('../launch-claude-worker.mjs', import.meta.url).pathname;

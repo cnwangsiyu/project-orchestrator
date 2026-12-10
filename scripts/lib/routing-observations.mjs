@@ -10,7 +10,7 @@ const good=a=>object(a)&&typeof a.name==='string'&&Array.isArray(a.models)&&a.mo
   &&!a.stateUnknown&&!a.statusReadFailed&&typeof a.live==='boolean'&&(typeof a.healthy==='boolean'||a.kind==='chatgpt'&&windows(a.windows))
   &&nonnegative(a.seenAt)&&(a.models.length>0||a.healthy===false);
 const keys=['name','kind','models','modelIds','healthy','live','auth','transport','seenAt','windows','allowed','resets','usage','usageSeenAt','quota','quotaOut',
-  'quotaKeys','load','browser','desktop','publicBrowser','search','searchLive','traeBrowser','active'];
+  'quotaKeys','load','browser','desktop','publicBrowser','search','searchLive','traeBrowser','browserError','active'];
 export function mergeRoutingObservations(current, previous, now) {
   const data=object(current)?{...current}:{};
   const prior=object(previous)?previous:{};
