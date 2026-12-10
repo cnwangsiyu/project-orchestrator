@@ -2,6 +2,7 @@
 set -eu
 umask 077
 prefix=$(CDPATH= cd -- "$(/usr/bin/dirname -- "$0")/.." && pwd -P)
+case "${1:-}" in --help|-h) test -r "$prefix/state-path" || { echo 'Usage: run-cursor-worker.sh [cursor-agent arguments] (installed wrapper; needs state-path next to it)'; exit 0; } ;; esac
 IFS= read -r cursor_state < "$prefix/state-path"
 test -d "$cursor_state" || { echo 'Cursor state directory is unavailable' >&2; exit 1; }
 exec /usr/bin/env -i PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin" TERM="${TERM:-xterm-256color}" \

@@ -46,7 +46,8 @@ const cases = [
   ['res/device-host.mjs', 0, /usage: device-host\.mjs/],
   ['lib/masking-scope.mjs', 2, /usage: masking-scope\.mjs/],
   ['lib/run-with-masked-log.mjs', 2, /usage: run-with-masked-log\.mjs/],
-  ['lib/devbox-transfer-check.mjs', 1, /SCAN_UNAVAILABLE/],
+  ['lib/devbox-transfer-check.mjs', 0, /Usage: node scripts\/lib\/devbox-transfer-check\.mjs/],
+  ['lib/devbox-transfer-check.mjs', 1, /SCAN_UNAVAILABLE/, []],
 ];
 
 function assertIdleImport(file, args = [], label = file) {

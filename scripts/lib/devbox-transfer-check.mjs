@@ -520,6 +520,11 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   return findings;
 }
 
+if (isMain(import.meta.url) && (process.argv.includes('--help') || process.argv.includes('-h'))) {
+  console.log('Usage: node scripts/lib/devbox-transfer-check.mjs --repo DIR --commit SHA --mode MODE --repo-id ID --scope SCOPE --cache-dir DIR [--base SHA]... [--mini2-source] [--seed-sha256 HEX [--seed-name NAME]]');
+  process.exit(0);
+}
+
 if (isMain(import.meta.url)) {
   let lastProgress = { phase: 'startup', blobsDiscovered: 0, blobsProcessed: 0, cacheHits: 0 };
   const printProgress = () => process.stderr.write(`scanProgress phase=${lastProgress.phase} blobsDiscovered=${lastProgress.blobsDiscovered} blobsProcessed=${lastProgress.blobsProcessed} cacheHits=${lastProgress.cacheHits}\n`);
