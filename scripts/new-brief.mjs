@@ -24,7 +24,7 @@ export function renderBrief(kind, task, text = fs.readFileSync(source, 'utf8')) 
     : isDevice ? '- [Exact registered device, approved app, path, lease owner and baseline.]\n- [Preconditions, expected readbacks and precise cleanup.]'
     : isReview ? '- Review the pinned artifact read-only; workspace-write is only for test-generated files if permitted.\n- Review scope: [stable feature key]\n- Accepted artifact: [same value as --artifact-ref]\n- Acceptance: [PASS only after verification on the real target]\n- Acceptance target: [device, PPE or test runner]\n- Acceptance steps: [exact business steps and expected readback]\n- Acceptance evidence: [receipt or named output]\n- Shipped path: [real production path]\n- Load path: [how the host loads it]\n- [For code, add Feature base and First accepted source as full Git commits; for a re-check, add Blocking findings to re-check.]'
     : '- Read-only.\n- [Questions, permitted sources, and evidence to collect.]';
-  const verification = isKit ? `- ${get('kit-suite')}\n- [List suite registry names or describe the changed-file gate.]`
+  const verification = isKit ? `- ${get('kit-suite')}\n- [List focused iteration suites.]\n- After committing the final patch, run \`node scripts/land.mjs --preflight --task "$PWD"\` from the kit worktree. DONE requires PREFLIGHT OK; include the commit and preflight.json path in the report.`
     : isReview ? `- If this review permits kit fixtures: ${get('kit-suite')}\n- [List allowed checks, or state no test execution.]`
     : isDevice ? '- [Sequence of checks and stop conditions; list any allowed fixtures.]'
     : '- [How to distinguish verified from unverified claims. No test execution unless explicitly scoped here.]';

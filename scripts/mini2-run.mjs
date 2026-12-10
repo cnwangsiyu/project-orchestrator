@@ -170,6 +170,7 @@ export function args(argv) {
     const arg = argv[i];
     if (arg === '--') { opts.command = argv.slice(i+1).join(' '); break; }
     if (arg === '--help') return { help: true };
+    if (arg === '--priority') { opts.priority = true; continue; }
     if (arg === '--idle-only') { opts.idleOnly = true; continue; }
     if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib', '--sim-boot', '--sim-project', '--sim-managed-project'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
@@ -201,6 +202,7 @@ export function args(argv) {
   }
   opts.diskGiB ??= opts.profile==='heavy' || opts.need.split(',').some(cap=>cap!=='cmake-native') ? 16 : 8;
   for (const field of ['timeout', 'diskGiB', ...['cores','memGib'].filter(name=>opts[name]!==undefined)]) if (!Number.isFinite(+opts[field]) || +opts[field] <= 0) throw Error('invalid ' + field);
+  if (opts.priority && (opts.idleOnly || opts.parentLease)) throw Error('--priority requires a queued claim (no parent lease or idle-only)');
   if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
   if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
@@ -238,15 +240,18 @@ export async function main(argv) {
     return reconcileRun(candidate.out,by,{candidate,manual:true,noArtifacts:flags.length===1});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only | --priority] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
+  const claimCancel = path.join(temp, 'claim-cancelled');
   const state = { cancel: 0, children: new Set(), values: [] }, runId = maskScope.runId;
   let lease, clean = false, prepared = false, watch, executing = false, executionStarted = false, cancelRequest, yieldWatch, yieldRequest, resourceYield = false;
   const requestCancel = () => cancelRequest ??= remote('request_cancel', { runId, slot: lease.slot }).catch(error => ({ error: error.message }));
   const stop = () => {
+    if (state.cancel) return;
     state.cancel = 143;
+    if (fs.existsSync(temp)) fs.closeSync(fs.openSync(claimCancel, 'a', 0o600));
     if (executing && lease) void requestCancel();
     else for (const child of state.children) child('SIGTERM');
   };
@@ -318,10 +323,13 @@ export async function main(argv) {
           held.task !== opts.task || held.dispatch !== 'unbound' || held.slot !== opts.parentLease ||
           held.weights[2] !== +opts.diskGiB) throw Error('placed lease ownership or cost mismatch');
       lease = held;
-    } else lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
-      '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
-      '--timeout',String(opts.claimTimeout), ...(opts.idleOnly ? ['--idle-only'] : []),
-      '--need', opts.need, ...(opts.simBoot!==undefined?['--sim-boot',opts.simBoot]:[]), ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
+    } else {
+      if (state.cancel) throw Error('cancelled before admission');
+      lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
+        '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
+        '--timeout',String(opts.claimTimeout), '--cancel-file', claimCancel, ...(opts.idleOnly ? ['--idle-only'] : []), ...(opts.priority ? ['--priority'] : []),
+        '--need', opts.need, ...(opts.simBoot!==undefined?['--sim-boot',opts.simBoot]:[]), ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
+    }
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
     if (state.cancel) throw Error('cancelled before preparation');
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
@@ -406,7 +414,7 @@ export async function main(argv) {
     evidence.error = error.message;
     evidence.recoveryReason = error.recoveryReason;
     console.error('mini2-run: ' + error.message);
-    if (!lease && opts.idleOnly && /mini2 admission closed:/.test(error.message)) {
+    if (!lease && !state.cancel && /mini2 admission closed:/.test(error.message)) {
       console.error('mini2-run: NOT RUN reason=resource-busy');
       return 75;
     }

@@ -81,8 +81,9 @@ const ensureTask = (board, id, title, now) => {
 };
 export const setTask = (project, id, fields, now = Date.now()) => {
   publicId(id, 'task');
-  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool'];
+  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool', 'landingPriority'];
   for (const key of Object.keys(fields)) if (!allowed.includes(key)) throw Error(`not an orchestrator field: ${key}`);
+  if (fields.landingPriority !== undefined && typeof fields.landingPriority !== 'boolean') throw Error('invalid landing priority');
   if (fields.readyPool !== undefined && fields.readyPool !== '' && !READY_POOLS.includes(fields.readyPool)) throw Error('invalid ready pool');
   if (fields.reaskHours !== undefined && (!Number.isFinite(fields.reaskHours) || fields.reaskHours <= 0)) throw Error('re-ask interval needs positive hours');
   if (fields.state !== undefined && !TASK_STATES.includes(fields.state)) throw Error('invalid task state');
@@ -96,6 +97,7 @@ export const setTask = (project, id, fields, now = Date.now()) => {
     const wasWaiting = task.state === 'waiting-user' || isUser(task);
     const priorWait = task.userWaitSince ?? task.stateUpdatedAt ?? task.orchestratorUpdatedAt ?? task.updatedAt;
     for (const [key, value] of Object.entries(fields)) task[key] = typeof value === 'string' ? maskSecrets(value) : value;
+    if (fields.landingPriority !== undefined) task.landingPriority = fields.landingPriority;
     if (fields.state !== undefined || fields.blocker !== undefined) validateBoardBlocker(project, task);
     if (task.state === 'waiting-user' || isUser(task))
       task.userWaitSince = wasWaiting ? priorWait : iso(now);
