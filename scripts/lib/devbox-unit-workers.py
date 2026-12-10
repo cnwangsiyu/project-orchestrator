@@ -30,7 +30,7 @@ mount = pathlib.Path('/sys/fs/cgroup')
 path = mount / group.lstrip('/')
 try:
     if not group or path.name != name:
-        raise ValueError('process is not in the requested scope')
+        raise ValueError(f'expected scope {name}, process cgroup {group or "unavailable"}')
     cpu_weight = int((path/'cpu.weight').read_text())
     memory_max = int((path/'memory.max').read_text())
     swap_max = int((path/'memory.swap.max').read_text())
