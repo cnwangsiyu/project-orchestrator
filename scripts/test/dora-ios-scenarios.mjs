@@ -471,7 +471,8 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   fs.writeFileSync(timeoutInstall, 'fixture');
   const timed = privateBdc(pinned);
   await timed.connect('fixture.example.test:9999', serial, 4000);
-  await assert.rejects(timed.installStaged(staged(), 1500), error => {
+  const debugLog = path.join(tmp, 'diagnostic.log');
+  await assert.rejects(timed.installStaged(staged(), 1500, debugLog), error => {
     assert.equal(error.code, 'TIMEOUT');
     assert.equal(error.message, 'BDC app install: timed out');
     const evidence = error.evidence;
@@ -487,11 +488,19 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
     assert(!JSON.stringify(error).includes('opaque fixture detail'));
     return true;
   });
+  assert.equal(fs.statSync(debugLog).mode & 0o777, 0o600);
+  const debugLines = fs.readFileSync(debugLog, 'utf8').trimEnd().split('\n');
+  assert.match(debugLines[0], /^\d{4}-\d\d-\d\dT\S+ controller BDC install dispatch$/);
+  assert(debugLines.some(line => line.includes('stdout {"code":0,"message":"uploading package:')));
+  assert(debugLines.some(line => line.includes('stderr provisioning profile:')));
+  assert.match(debugLines.at(-1), /controller BDC install watchdog expired$/);
   assert(await timed.disconnect()); assert(await timed.close());
 
   const calls = JSON.parse(fs.readFileSync(trace));
   const installCalls = calls.filter(row => row.verb === 'install');
   assert.deepEqual(installCalls.map(row => row.args[row.args.indexOf('--timeout') + 1]), ['2', '2', '1']);
+  assert(installCalls.slice(0, 2).every(row => !row.args.includes('--log')));
+  assert.deepEqual(installCalls.at(-1).args.slice(-2), ['--log', 'DEBUG']);
   assert(calls.every(row => !row.overrides.length && row.home !== os.homedir() && !fs.existsSync(row.home)));
   assert(calls.filter(row => !['connect', 'disconnect'].includes(row.verb))
     .every(row => row.args[row.args.indexOf('--udid') + 1] === serial

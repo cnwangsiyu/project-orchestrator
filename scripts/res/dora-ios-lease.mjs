@@ -10,11 +10,11 @@ import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from '
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
-import { checkBdc, idPattern, installTimeoutFor, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
+import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
-  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY]
+  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log]
   launch | terminate | get-current-app --bundle BUNDLE
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
@@ -52,7 +52,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -171,9 +171,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       return { ...result, ready: true };
     },
     async install(opts) {
-      const { bundle, artifact, sha256, 'approved-card': card } = opts;
+      const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
-      const installTimeout = installTimeoutFor(fs.statSync(artifact, { throwIfNoEntry: false })?.size);
+      if (debugLog) taskOutput(root, context, debugLog, '.log');
+      const installTimeout = debugLog ? maxInstallTimeout : installTimeoutFor(fs.statSync(artifact, { throwIfNoEntry: false })?.size);
       timeFor(installTimeout + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
@@ -191,7 +192,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
           stop.mark();
           installed.set(bundle, record); receipt.installs.push(record);
           try {
-            const result = await bdc.installStaged(ipa, installTimeout);
+            const result = await bdc.installStaged(ipa, installTimeout, debugLog);
             record.outcome = result.outcome; record.evidence = result.evidence;
           } catch (error) {
             record.evidence = error.code === 'TIMEOUT' && error.evidence
@@ -412,7 +413,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       const socket = net.createConnection(endpoint);
       let output = '';
       socket.setEncoding('utf8');
-      socket.setTimeout(16 * 60_000, () => socket.destroy());
+      socket.setTimeout(opts['diagnostic-log'] ? maxInstallTimeout + 180_000 : 16 * 60_000, () => socket.destroy());
       socket.on('connect', () => socket.write(JSON.stringify({ action: verb, args: send }) + '\n'));
       socket.on('data', chunk => { output += chunk; if (output.length > 128_000) socket.destroy(); });
       socket.on('error', () => {});

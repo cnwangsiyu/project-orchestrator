@@ -6,7 +6,7 @@ export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, timeoutEvidence } = {}) {
+export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, timeoutEvidence, onOutput } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout = [], stderr = [];
@@ -18,13 +18,18 @@ export function command(exe, args, label, { env, timeout = 15_000, captureStderr
       }
     };
     const timer = setTimeout(() => stop(`${label}: timed out`, 'TIMEOUT'), timeout);
-    const collect = chunks => chunk => {
+    const collect = (stream, chunks) => chunk => {
       size += chunk.length;
       if (size > 24 * 1024 * 1024) stop(`${label}: output limit`);
-      else chunks.push(chunk);
+      else {
+        chunks.push(chunk);
+        if (onOutput && !failure) {
+          try { onOutput(stream, chunk); } catch { stop(`${label}: diagnostic write failed`); }
+        }
+      }
     };
-    child.stdout.on('data', collect(stdout));
-    if (captureStderr) child.stderr.on('data', collect(stderr));
+    child.stdout.on('data', collect('stdout', stdout));
+    if (captureStderr) child.stderr.on('data', collect('stderr', stderr));
     else child.stderr.resume();
     child.on('error', error => stop(`${label}: ${error.code === 'ENOENT' ? 'tool missing' : 'failed to start'}`));
     child.on('close', code => {

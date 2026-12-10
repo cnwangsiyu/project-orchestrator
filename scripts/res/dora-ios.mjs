@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -21,9 +22,10 @@ export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const unknown = 'UNVERIFIED';
 export const installTimeout = 122_000;
+export const maxInstallTimeout = 20 * 60_000;
 // Upload plus server-side re-sign scales with the IPA: 122 s base plus 0.6 s
 // per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
-export const installTimeoutFor = bytes => Math.min(20 * 60_000,
+export const installTimeoutFor = bytes => Math.min(maxInstallTimeout,
   installTimeout + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 600);
 
 function address(data) {
@@ -145,6 +147,30 @@ export function classifyInstallReply({ code, output, stderr }) {
       : code !== 0 ? 'COMMAND_FAILED' : success ? 'ACKNOWLEDGED' : 'NOT_CONFIRMED', evidence };
 }
 
+function diagnosticSink(file) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  const streams = Object.fromEntries(['stdout', 'stderr'].map(stream =>
+    [stream, { decoder: new StringDecoder('utf8'), pending: '' }]));
+  const event = (source, text) => fs.writeSync(fd, `${new Date().toISOString()} ${source} ${text}\n`);
+  return {
+    event: text => event('controller', text),
+    append(stream, chunk) {
+      const state = streams[stream];
+      const lines = (state.pending + state.decoder.write(chunk)).split(/[\r\n]+/);
+      state.pending = lines.pop();
+      for (const line of lines) if (line) event(stream, line);
+    },
+    close() {
+      try {
+        for (const [stream, state] of Object.entries(streams)) {
+          const line = state.pending + state.decoder.end();
+          if (line) event(stream, line);
+        }
+      } finally { fs.closeSync(fd); }
+    },
+  };
+}
+
 export function privateBdc(profile) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
@@ -226,19 +252,29 @@ export function privateBdc(profile) {
         throw error;
       }
     },
-    async installStaged(ipa, timeout) {
+    async installStaged(ipa, timeout, debugLog) {
       const installFlags = flags(timeout - 2000);
+      const debug = debugLog && diagnosticSink(debugLog);
       const started = performance.now();
       const timing = () => ({ commandElapsedMs: Math.round(performance.now() - started),
         watchdogMs: timeout, bdcTimeoutSeconds: Number(installFlags.at(-1)) });
-      const reply = await command(profile.bdc.path, ['install', ipa, '--resign', ...installFlags],
-        'BDC app install', { env, timeout, captureStderr: true, timeoutEvidence: output => {
-          const { evidence } = classifyInstallReply(output);
-          return { ...evidence, categories: [...new Set([...evidence.categories, 'timeout'])],
-            deadlineSource: 'local-watchdog', ...timing() };
-        } });
-      const result = classifyInstallReply(reply);
-      return { ...result, evidence: { ...result.evidence, ...timing() } };
+      try {
+        debug?.event('BDC install dispatch');
+        const reply = await command(profile.bdc.path,
+          ['install', ipa, '--resign', ...installFlags, ...(debug ? ['--log', 'DEBUG'] : [])],
+          'BDC app install', { env, timeout, captureStderr: true, onOutput: debug?.append,
+            timeoutEvidence: output => {
+              const { evidence } = classifyInstallReply(output);
+              return { ...evidence, categories: [...new Set([...evidence.categories, 'timeout'])],
+                deadlineSource: 'local-watchdog', ...timing() };
+            } });
+        const result = classifyInstallReply(reply);
+        debug?.event('BDC install reply');
+        return { ...result, evidence: { ...result.evidence, ...timing() } };
+      } catch (error) {
+        try { debug?.event(error.code === 'TIMEOUT' ? 'BDC install watchdog expired' : 'BDC install failed'); } catch { /* Keep the original error. */ }
+        throw error;
+      } finally { debug?.close(); }
     },
     async processExists(bundle, timeout) {
       const observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
