@@ -190,7 +190,7 @@ else if (tool === 'iproxy') {
     else if (route === '/wda/apps/launch') page = 'root';
     else if (route === '/wda/dragfromtoforduration') page = 'volume';
     else if (route === '/wda/pressButton') page = 'root';
-    else if (route === '/wda/tap/0') {
+    else if (route === '/wda/tap') {
       if (page === 'wifi' || page === 'bluetooth') s[page] = !s[page];
       else if (body.y < 150) s.airplane = !s.airplane;
       else page = body.y < 220 ? 'wifi' : 'bluetooth';
