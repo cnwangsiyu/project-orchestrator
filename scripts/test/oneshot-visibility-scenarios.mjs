@@ -22,8 +22,9 @@ Object.assign(process.env, { HOME: tmp, ORCH_ROOT: root, RULES_SHARED: shared, C
   CLAUDE_SESSION_ID: '', CLAUDE_JOB_DIR: '', CLAUDE_CODE_TASK_ID: '', CLAUDECODE: '', ROUTE_LOG: '0',
   RULES_DIGEST: path.join(scripts, '../references/global-rules.md') });
 const children = new Set(), childPids = new Set();
-const cli = (script, args, input) => {
-  const result = spawnSync(process.execPath, [path.join(scripts, script), ...args], {
+const functionalClock = path.join(scripts, 'test/fixtures/worker-inbox-functional-clock.mjs');
+const cli = (script, args, input, nodeArgs = []) => {
+  const result = spawnSync(process.execPath, [...nodeArgs, path.join(scripts, script), ...args], {
     env: process.env, input, encoding: 'utf8', timeout: 15000 });
   assert.equal(result.error, undefined, result.error?.message);
   assert.equal(result.status, 0, result.stderr);
@@ -60,7 +61,7 @@ const start = async (account, project, name, task = name) => {
 };
 try {
   const { runningWorkers } = await import('../lib/running-workers.mjs');
-  const { readEvents, inbox } = await import('../lib/worker-events.mjs');
+  const { ackFile, readEvents, inbox } = await import('../lib/worker-events.mjs');
   const { readBoard, boardFile } = await import('../lib/task-board.mjs');
   const { matchingBackgroundTask } = await import('../lib/worker-background.mjs');
   const { loadDigest } = await import('../lib/global-rules.mjs');
@@ -128,9 +129,17 @@ try {
     assert.equal(await matchingBackgroundTask(row, [{ ...worker.registration, command: worker.registration.command + ' &' }], owner), null);
   }
   const stop = tasks => cli('worker-inbox-hook.mjs', [], JSON.stringify({ session_id: owner, hook_event_name: 'Stop',
-    cwd: tmp, stop_hook_active: false, background_tasks: tasks }));
+    cwd: tmp, stop_hook_active: false, background_tasks: tasks }), ['--import', functionalClock]);
   assert.equal(stop(workers.map(worker => worker.registration)), '', 'all attached exec tasks cover their own completion wakes');
-  const uncovered = JSON.parse(stop([b.registration, c.registration]));
+  // A fail-open hook can also return empty output. Require evidence that it matched all registrations.
+  const stopState = path.join(shared, 'worker-stop-state', path.basename(ackFile(owner)));
+  assert.ok(fs.existsSync(stopState), 'covered Stop must finish background-task matching');
+  const { registrations } = JSON.parse(fs.readFileSync(stopState, 'utf8'));
+  assert.deepEqual(Object.values(registrations).map(task => task.id).sort(), workers.map(worker => worker.name).sort());
+  const output = stop([b.registration, c.registration]);
+  assert.ok(output, 'Stop with a missing registration must emit a block');
+  const uncovered = JSON.parse(output);
+  assert.equal(uncovered.decision, 'block');
   assert.match(uncovered.reason, /T104-synthetic.*no matching tracked/);
   console.log('PASS Stop recognises registered exec wrappers but still requires coverage for missing or detached launches');
 

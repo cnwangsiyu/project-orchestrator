@@ -6,29 +6,25 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-const bundle = 'com.zhiliaoapp.musically.ep', label = 'TikTok M-Staff';
-const removals = [];
-withDeviceFixture(({ app, dir, env, project, task, res, context, packageDir, plist, appPin, sha256,
-  lease, register, update, calls, pass, blocked, command, addCard, approval, registryPath }) => {
-  const id = 'iphone8', card = 'C-fresh-account';
-  // The checked-in iOS profile treats M-Staff as a non-account Lynx fixture.
-  // Model the brief's account-class registration without editing any live profile.
-  const accountProfile = path.join(dir, 'account-profile.mjs');
-  fs.writeFileSync(accountProfile, `import { profiles } from ${JSON.stringify(new URL('../res/device-host.mjs', import.meta.url).href)};
-for (const id of ['iphone8', 'iphone11']) {
-  profiles[id].accountBundleNames.push(${JSON.stringify(bundle)});
-  profiles[id].inPlaceOnlyApps.push(${JSON.stringify(bundle)});
-}`);
-  env.NODE_OPTIONS = '--import ' + JSON.stringify(accountProfile);
-  const originalPlist = plist.replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
-  const backup = path.join(dir, 'original.ipa');
+function fixtureIPA(dir, name, plist) {
+  const file = path.join(dir, name + '.ipa');
   const zip = spawnSync('python3', ['-c', `import sys, zipfile, plistlib
 metadata = plistlib.loads(sys.stdin.buffer.read())
 metadata['CFBundleExecutable'] = 'Test'
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
     z.writestr('Payload/Test.app/Info.plist', plistlib.dumps(metadata))
-    z.writestr('Payload/Test.app/Test', b'fixture')`, backup], { input: originalPlist });
+    z.writestr('Payload/Test.app/Test', b'fixture')`, file], { input: plist });
   assert.equal(zip.status, 0, zip.stderr?.toString());
+  return file;
+}
+
+const bundle = 'com.zhiliaoapp.musically', label = 'TikTok';
+const removals = [];
+withDeviceFixture(({ app, dir, env, project, task, res, context, packageDir, plist, appPin, sha256,
+  lease, register, update, calls, pass, blocked, command, addCard, approval, registryPath }) => {
+  const id = 'iphone8', card = 'C-fresh-account';
+  const originalPlist = plist.replace('2.0', '1.0').replace('<string>2</string>', '<string>1</string>');
+  const backup = fixtureIPA(dir, 'original', originalPlist);
   const originalPin = sha256(fs.readFileSync(backup));
   const scope = { devices: [id], deviceTestPackage: bundle, testArtifactSha256: appPin };
   addCard(card, scope);
@@ -156,6 +152,105 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   assert.equal(waiverActive.replacement.phase, 'active');
   assert.equal(waiverActive.replacement.owner, owner);
 }, { bundle, label, removals });
+
+// T502: the stock iPhone 8 profile, a Lynx-owned M-Staff slot, and a legacy .app pin.
+const staff = 'com.zhiliaoapp.musically.ep', staffName = 'TikTok M-Staff';
+withDeviceFixture(({ app, dir, env, res, by, project, task, packageDir, plist, appPin, sha256,
+  lease, register, update, calls, pass, blocked, addCard, approval, registryPath }) => {
+  const id = 'iphone8', owner = 'lynx-view', ownerTask = 'lynx-test', reason = 'Fixture owner agreement';
+  const ipa = fixtureIPA(dir, 'incoming', plist);
+  const ipaPin = sha256(fs.readFileSync(ipa));
+  const windowEnd = new Date(Date.now() + 3_600_000).toISOString();
+  const claim = (pin, { artifact, caller = project, callerTask = task, approver = owner, window } = {}) => [
+    'device-app', 'claim', '--device', id, ...app, '--by', by, '--project', caller, '--task', callerTask,
+    '--version', '2.0/2', '--transfer-approved-by', approver, '--reason', reason, '--prepare-replacement', pin,
+    ...(artifact ? ['--artifact', artifact] : []), ...(window ? ['--loan-window-ends-at', window] : []),
+  ];
+  const prepare = (...args) => spawnSync(res, claim(...args), { cwd: dir, env, encoding: 'utf8' });
+  const prepared = (...args) => {
+    const result = prepare(...args);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const refused = (message, ...args) => {
+    const result = prepare(...args);
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr, message);
+  };
+  const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][staff];
+  const reset = () => {
+    register(id, owner, '1.0/1', ownerTask);
+    update({ legacyMissing: false, legacyVersion: '1.0/1', legacyPID: 0, awake: true, locked: false });
+  };
+  lease(id);
+  reset();
+  prepared(appPin, { window: windowEnd });
+  const pending = row();
+  assert.equal(pending.replacement.artifact, undefined);
+  lease(id, { project: 'another-project' });
+  refused(/recorded recipient project\/task/, ipaPin, { artifact: ipa, caller: 'another-project' });
+  lease(id, { task: 'another-task' });
+  refused(/recorded recipient project\/task/, ipaPin, { artifact: ipa, callerTask: 'another-task' });
+  lease(id);
+  refused(/approver does not match the registered owner/, ipaPin, { artifact: ipa, approver: 'wrong-owner' });
+  const held = spawnSync('python3', ['-c', `import fcntl, subprocess, sys
+with open(sys.argv[1], 'r+') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    sys.exit(subprocess.call(sys.argv[2:]))`, path.join(dir, 'locks', '.device-kit-endpoint-iphone8.lock'),
+  res, ...claim(ipaPin, { artifact: ipa })], { cwd: dir, env, encoding: 'utf8' });
+  assert.equal(held.status, 2, held.stderr);
+  assert.match(held.stderr, /device transport busy.*retry replacement preparation/);
+  assert.deepEqual(row(), pending);
+  assert.equal(calls().length, 0, 'preparation does not use the device');
+
+  prepared(ipaPin, { artifact: ipa });
+  assert.deepEqual(row(), { ...pending, replacement: { ...pending.replacement, sha256: ipaPin, artifact: ipa } });
+  const refresh = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').split('\n')
+    .map(line => line.split('\t')).find(([, event]) => event === 'device-app-loan-refresh');
+  assert.deepEqual(refresh.slice(2, 4), [id, project]);
+  assert.deepEqual(JSON.parse(refresh[4]), { bundle: staff, task, approvedBy: owner,
+    previous: { sha256: appPin, artifact: null }, replacement: { sha256: ipaPin, artifact: ipa } });
+
+  const card = 'C-staff-ipa', legacyCard = 'C-staff-app';
+  const cardScope = { devices: [id], deviceTestPackage: staff };
+  addCard(card, { ...cardScope, testArtifactSha256: ipaPin });
+  addCard(legacyCard, { ...cardScope, testArtifactSha256: appPin });
+  const waiverReason = 'Installed test build never logged in; owner waived restore';
+  const install = (artifact, sha, cardId) => [...app, '--artifact', artifact, '--sha256', sha,
+    '--replace-approved-by', owner, '--fresh-container', '--owner-waived-restore', '--waiver-reason', waiverReason,
+    ...(cardId ? approval(cardId) : [])];
+  blocked('TRANSFER_REQUIRED', 'install', id, ...install(packageDir, appPin, legacyCard));
+  blocked('PROTECTED_APP', 'install', id, ...install(ipa, ipaPin, legacyCard));
+  blocked('FRESH_CONTAINER_FORBIDDEN', 'install', id, ...install(ipa, ipaPin));
+  assert.ok(!calls().some(({ args }) => args.includes('uninstall') || args.includes('install')));
+
+  const result = pass('install', id, ...install(ipa, ipaPin, card));
+  assert.equal(result.freshContainer, true);
+  assert.equal(result.approvedCard, card);
+  assert.equal(result.artifact, ipa);
+  assert.equal(result.sha256, ipaPin);
+  assert.deepEqual(result.restoreWaiver, { owner, ownerWaivedRestore: true, waiverReason });
+  const active = row();
+  assert.equal(active.project, project);
+  assert.equal(active.replacement.phase, 'active');
+  assert.equal(active.replacement.owner, owner);
+  assert.equal(active.replacement.artifact, ipa);
+  assert.equal(active.replacement.sha256, ipaPin);
+  assert.equal(active.replacement.loanWindowEndsAt, windowEnd);
+  assert.deepEqual(calls().find(({ args }) => args.includes('install')).args, ['apps', 'install', '--udid', 'FAKEIOS8', ipa]);
+  lease(id, { project: 'another-project' });
+  refused(/cannot supersede an active loan/, ipaPin, { artifact: ipa, caller: 'another-project', approver: project });
+  assert.deepEqual(row(), active);
+
+  // The already-prepared .app path also works if the card pins that directory digest.
+  lease(id);
+  reset();
+  prepared(appPin);
+  const legacy = pass('install', id, ...install(packageDir, appPin, legacyCard));
+  assert.equal(legacy.approvedCard, legacyCard);
+  assert.equal(legacy.wipedIdentity.digestSource, 'owner-waived-restore');
+  assert.equal(row().replacement.sha256, appPin);
+}, { project: 'webview-followup', bundle: staff, label: staffName,
+  removals: Array.from({ length: 2 }, () => ['pymobiledevice3', 'FAKEIOS8', staff]) });
 
 // Non-account installs still use the existing card-free fresh-container path.
 withDeviceFixture(({ app, appPin, packageDir, lease, register, update, pass }) => {

@@ -5083,11 +5083,15 @@ cmd_return() {
   finish_return
 }
 
-checked_device_return() {
-  if ! python3 -B -c 'import fcntl,os,stat,sys
+lock_device_endpoint() {
+  python3 -B -c 'import fcntl,os,stat,sys
 info=os.fstat(3)
 if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, os.lstat(sys.argv[1])): sys.exit(1)
-fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$endpoint" 2>/dev/null; then
+fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)' "$1" 2>/dev/null
+}
+
+checked_device_return() {
+  if ! lock_device_endpoint "$endpoint"; then
     printf 'res: %s: device transport busy or lock unverified; retry return\n' "$id" >&2
     return 2
   fi
@@ -5145,6 +5149,19 @@ cmd_note() {
   printf -- '- %s (%s): %s\n' "$(date '+%Y-%m-%d')" "$BY" "$NOTE" >>"$NOTES/$id.md"
   log note "$id" "$BY" "$NOTE"
   echo "noted on $id"
+}
+
+prepare_device_app_loan() {
+  # Do not supersede a pending pin while a guarded install is using it.
+  if ! lock_device_endpoint "$endpoint"; then
+    printf 'res: %s: device transport busy or lock unverified; retry replacement preparation\n' "$device_id" >&2
+    return 2
+  fi
+  observe_resource device-lease "$device_id" "$holder" >/dev/null || die 'replacement preparation requires an active local device lease'
+  [ "$app_project" = "$(field "$device_id" project)" ] && [ "$app_task" = "$(field "$device_id" task)" ] ||
+    die 'replacement recipient must hold the project/task lease'
+  node "$helper" claim "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$app_name" "$app_version" "$app_task" \
+    "$transfer" "$reason" "$prepare" '' "$window_end" "$loan_artifact" "$swap_pins"
 }
 
 cmd_device_app() {
@@ -5251,8 +5268,11 @@ cmd_device_app() {
         lease_task="$(field "$device_id" task)"
         if [ -n "$prepare" ]; then
           [ -n "$transfer" ] || die 'replacement preparation needs --approved-card or --transfer-approved-by'
-          [ "$app_project" = "$lease_project" ] && [ "$app_task" = "$lease_task" ] ||
-            die 'replacement recipient must hold the project/task lease'
+          [ ${#schemes[@]} -eq 0 ] || die 'URL schemes must be registered on an ordinary claim'
+          local endpoint="$LOCKS/.device-kit-endpoint-$device_id.lock"
+          [ ! -L "$endpoint" ] || die 'device endpoint lock is not a regular file'
+          ( umask 077; prepare_device_app_loan 3<>"$endpoint" )
+          return $?
         else
           node "$helper" check-finish "$RES_DIR" "$device_id" "$bundle_id" "$lease_project" "$lease_task" ||
             die 'replacement completion does not match the project/task lease'

@@ -157,10 +157,11 @@ if (action === 'loan-settle') {
       if (!old) fail('replacement preparation requires a registered installed owner');
       if (old.project !== transfer) fail('replacement preparation approver does not match the registered owner');
       if (old.project === caller) fail('cross-project replacement preparation requires a different recipient project');
-      if (!digest(prepareHash) || !reason) fail('replacement preparation needs a reason and SHA-256 digest');
+      if (!digest(prepareHash)) fail('replacement preparation needs a SHA-256 digest');
       if (old.reclaim) fail('replacement preparation cannot supersede a prepared reclaim');
       const pending = old.replacement;
-      if (pending && (pending.phase !== 'pending' || pending.project !== caller || pending.task !== task || pending.approvedBy !== transfer)) {
+      if (pending && pending.phase !== 'pending') fail('replacement preparation cannot supersede an active loan');
+      if (pending && (pending.project !== caller || pending.task !== task || pending.approvedBy !== transfer)) {
         fail('pending replacement refresh requires the recorded recipient project/task and owner approver');
       }
       const loanWindowEndsAt = windowEnd ? new Date(windowEnd).toISOString() : pending?.loanWindowEndsAt;

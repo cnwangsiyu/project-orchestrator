@@ -929,6 +929,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       approval = await accountApproval(opts, action, false);
     } else if (!ownUi && !device.ios && (androidScopedActions.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
+    } else if (action === 'install' && device.ios && opts['fresh-container'] && opts['approved-card']
+      && profile.freshContainerCardApps?.includes(bundle)) {
+      // This slot supports card-backed fresh installs without changing its ordinary Lynx test-build policy.
+      approval = await accountApproval(opts, action, true, replacement);
     } else if (packageOperation && (protectedApp || replacement?.reclaimFor && protectedIdentity(bundle, replacement.row.name, replacement.row.project))) {
       if (!inPlace) fail('PROTECTED_APP', `${id} profile forbids ${action} for ${bundle}`);
       approval = await accountApproval(opts, action, true, replacement);

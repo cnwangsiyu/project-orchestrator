@@ -24,8 +24,12 @@ const digest = (version, extra = '') => `# Global Rules\nversion: ${version}\n\n
 const event = (id, extra = {}) => ({ session_id: id, hook_event_name: 'Stop', stop_hook_active: false,
   session_title: `${id} 主对话`, project: 'fixture', cwd: tmp, ...extra });
 const start = (id, extra = {}) => event(id, { hook_event_name: 'SessionStart', source: 'startup', ...extra });
+// Keep functional inbox assertions independent of the fail-open time budgets.
+// Fault injections below still invoke the hook directly with production timing.
+const functionalClock = path.join(scripts, 'test/fixtures/worker-inbox-functional-clock.mjs');
+const hookArgs = script => [...(script === 'worker-inbox-hook.mjs' ? ['--import', functionalClock] : []), path.join(scripts, script)];
 const run = (script, input, extra = {}) => {
-  const r = spawnSync(process.execPath, [path.join(scripts, script)], { env: { ...env, ...extra }, input: JSON.stringify(input),
+  const r = spawnSync(process.execPath, hookArgs(script), { env: { ...env, ...extra }, input: JSON.stringify(input),
     encoding: 'utf8', timeout: 5000 });
   assert.equal(r.status, 0, r.stderr + String(r.error ?? '')); assert.equal(r.stderr, '');
   return r.stdout.trim() ? JSON.parse(r.stdout) : null;
@@ -33,7 +37,7 @@ const run = (script, input, extra = {}) => {
 const stop = (id, extra = {}) => run('worker-inbox-hook.mjs', event(id, extra));
 const seen = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 const invokeAsync = (input) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, [path.join(scripts, 'worker-inbox-hook.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, hookArgs('worker-inbox-hook.mjs'), { env, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '', err = '';
   child.stdout.on('data', (b) => { out += b; }); child.stderr.on('data', (b) => { err += b; });
   child.on('error', reject);
