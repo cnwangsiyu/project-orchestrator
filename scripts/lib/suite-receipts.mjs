@@ -7,12 +7,22 @@ import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const receiptName = /^[a-f0-9]{64}\.json$/;
-const code = /\.(?:[cm]?js|py|sh|json)$/;
+const js = /\.[cm]?js$/;
+const scriptText = /\.(?:[cm]?js|py|sh)$/;
+const quoted = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|(['"`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g;
 const documentation = /\.md$/i;
+const modulePath = /(?:\bfrom\s+|\bimport(?:\s*\(\s*|\s+)|\brequire\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
+const driver = 'scripts/test/run-all.mjs';
+const placementInputs = {
+  devbox: ['scripts/res/res', 'scripts/res/dynamic_capacity.py', 'scripts/res/host_records.py', 'scripts/res/host_samples.py'],
+  mini2: ['scripts/mini2-run.mjs', 'scripts/res/mini2_control.py', 'scripts/res/mini2_link.py',
+    'scripts/res/dynamic_capacity.py', 'scripts/res/host_records.py', 'scripts/res/host_samples.py',
+    'scripts/res/simulator-costs.json', 'scripts/res/sim_devices.py', 'scripts/res/sim_boot_cost.py'],
+};
 
 // Use Git objects, never mtimes or the candidate's mutable working directory.
 // Literal imports, URLs, subprocess paths and fixture files join the closure.
-// Opaque module expressions conservatively include production script inputs.
+// Opaque JS imports conservatively include production JS inputs.
 export function suiteInputSnapshots(root, revision, suites) {
   if (!suites.length) return new Map();
   const entries = new Map(git(root, 'ls-tree', '-rz', '--full-tree', revision).split('\0').filter(Boolean).map(row => {
@@ -20,7 +30,7 @@ export function suiteInputSnapshots(root, revision, suites) {
     return [row.slice(tab + 1), row.slice(0, tab)];
   }));
   const text = new Map(), closures = new Map();
-  const scripts = [...entries].filter(([name, metadata]) => /(?:\.(?:[cm]?js|py|sh)|scripts\/res\/res)$/.test(name) && metadata.startsWith('100'));
+  const scripts = [...entries].filter(([name, metadata]) => scriptText.test(name) && metadata.startsWith('100'));
   const oids = [...new Set(scripts.map(([, metadata]) => metadata.split(' ')[2]))];
   if (oids.length) {
     const blobs = spawnSync('git', ['cat-file', '--batch'], { cwd: root, input: oids.join('\n') + '\n',
@@ -39,9 +49,10 @@ export function suiteInputSnapshots(root, revision, suites) {
     }
     for (const [name, metadata] of scripts) text.set(name, byOid.get(metadata.split(' ')[2]));
   }
-  function closure(start) {
-    if (closures.has(start)) return closures.get(start);
-    const seen = new Set(), queue = [start];
+  function closure(start, harness = false) {
+    const id = JSON.stringify([start, harness]);
+    if (closures.has(id)) return closures.get(id);
+    const seen = new Set(), literals = new Set(), queue = [start];
     while (queue.length) {
       const name = queue.pop();
       if (seen.has(name) || documentation.test(name)) continue;
@@ -51,19 +62,26 @@ export function suiteInputSnapshots(root, revision, suites) {
         continue;
       }
       const source = text.get(name) ?? '';
+      if (harness) {
+        // The coordinator executes the selected suite, not every fixture it
+        // names in registry/splitting tables. Follow its code imports rather
+        // than treating those tables or the transport's CLI examples as tests.
+        for (const [, value] of source.matchAll(modulePath))
+          queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(name), value)));
+        if (name !== start) continue;
+        for (const [, value] of source.matchAll(/['"]([\w./-]+)['"]/g)) {
+          for (const file of [value, path.posix.normalize(path.posix.join(path.posix.dirname(name), value))]) {
+            if (start === driver && Object.values(placementInputs).some(files => files.includes(file))) continue;
+            if (entries.has(file) && !file.endsWith('-scenarios.mjs') && file !== 'scripts/test/pipeline-invariants.mjs') literals.add(file);
+          }
+        }
+        continue;
+      }
+      if (name === driver && name !== start) continue;
       for (const match of source.matchAll(/['"`]([^'"`\n]+)['"`]/g)) {
         const value = match[1];
         if (value.startsWith('node:')) continue;
-        if (value.includes('${')) {
-          // Only path templates with a fixed directory can name inputs.
-          const prefix = value.slice(0, value.indexOf('${'));
-          if (/^(?:\.{1,2}\/|scripts\/|templates\/)[\w./-]+\/$/.test(prefix)) {
-            for (const dir of [prefix, path.posix.join(path.posix.dirname(name), prefix)].map(v => path.posix.normalize(v)))
-              if (!['./', 'scripts/', 'scripts/lib/'].includes(dir))
-                for (const entry of entries.keys()) if (entry.startsWith(dir) && code.test(entry)) queue.push(entry);
-          }
-          continue;
-        }
+        if (value.includes('${')) continue;
         if (/\.(?:[cm]?js|py|sh|json)$/.test(value) && !value.includes('/'))
           for (const entry of entries.keys()) if (path.posix.basename(entry) === value) queue.push(entry);
         for (const candidate of [value, path.posix.join(path.posix.dirname(name), value), path.posix.join('scripts', value)].map(v => path.posix.normalize(v))) {
@@ -76,24 +94,33 @@ export function suiteInputSnapshots(root, revision, suites) {
           }
         }
       }
-      if (/\b(?:import|require)\s*\(\s*[a-zA-Z_(]/.test(source)) {
-        for (const entry of entries.keys()) if (entry.startsWith('scripts/') && !entry.startsWith('scripts/test/') && code.test(entry)) queue.push(entry);
+      if (js.test(name) && /\b(?:import|require)\s*\(\s*[a-zA-Z_(]/.test(source.replace(quoted, ' '))) {
+        // A truly computed JS import can target production modules that no
+        // literal names. Do not interpret strings of generated code or Python
+        // imports as opaque JavaScript imports.
+        for (const entry of entries.keys()) if (entry.startsWith('scripts/') && !entry.startsWith('scripts/test/') && js.test(entry)) queue.push(entry);
       }
       if (name.endsWith('.py')) {
-        // Python discovery/imports can resolve siblings without relative paths.
-        for (const entry of entries.keys()) if (entry.startsWith(path.posix.dirname(name) + '/') && entry.endsWith('.py')) queue.push(entry);
-        if (name.startsWith('scripts/res/')) for (const entry of entries.keys()) if (/^scripts\/res\/[^/]+\.py$/.test(entry)) queue.push(entry);
+        // Discover local Python modules (including res imports via sys.path).
+        for (const [, module] of source.matchAll(/(?:^|[;\n])\s*(?:from|import)\s+([\w.]+)/g)) {
+          const suffix = module.replace(/^\.+/, '').replaceAll('.', '/') + '.py';
+          for (const candidate of [path.posix.join(path.posix.dirname(name), suffix), `scripts/res/${suffix}`])
+            if (entries.has(candidate)) queue.push(candidate);
+        }
       }
     }
-    const rows = [...seen].sort().map(name => [name, entries.get(name) ?? 'missing']);
-    closures.set(start, rows);
+    const rows = [...new Set([...seen, ...literals])].sort().map(name => [name, entries.get(name) ?? 'missing']);
+    closures.set(id, rows);
     return rows;
   }
-  const runner = closure('scripts/test/run-all.mjs');
+  const runner = closure(driver, true);
   return new Map(suites.map(suite => {
-    const inputs = [...new Map([...runner, ...closure(suite.source)].map(row => [row[0], row])).values()].sort((a, b) => a[0].localeCompare(b[0]));
-    const contract = { version: 2, suite: suite.name, source: suite.source, args: suite.args,
-      overrides: suite.overrides ?? {}, timeout: suite.timeout ?? null, platform: suite.place ?? 'devbox',
+    const place = suite.place ?? 'devbox';
+    const placement = (placementInputs[place] ?? []).flatMap(file => closure(file, true));
+    const inputs = [...new Map([...runner, ...placement, ...closure(suite.source)].map(row => [row[0], row])).values()]
+      .filter(([file]) => !documentation.test(file)).sort((a, b) => a[0].localeCompare(b[0]));
+    const contract = { version: 3, suite: suite.name, source: suite.source, args: suite.args,
+      overrides: suite.overrides ?? {}, timeout: suite.timeout ?? null, platform: place,
       node: process.version, inputs };
     return [suite.name, { fingerprint: hash(JSON.stringify(contract)), place: contract.platform, inputs }];
   }));

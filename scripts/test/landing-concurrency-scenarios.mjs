@@ -36,9 +36,10 @@ function fixture(name) {
   write(live, 'scripts/test/mini2-scenarios.mjs', "// references/devices.md is read by the simulated native suite\nconst guide = 'references/devices.md';\n");
   write(live, 'references/devices.md', Array.from({length: 20}, (_, i) => `line ${i}\n`).join(''));
   for (const name of ['alpha', 'beta']) {
-    write(live, `scripts/${name}.mjs`, `export const value = '${name}';\n`);
+    write(live, `scripts/${name}.mjs`, `${name === 'alpha' ? "import './alpha-dep.mjs';\n" : ''}export const value = '${name}';\n`);
     write(live, `scripts/test/${name}-scenarios.mjs`, `import '../${name}.mjs';\n`);
   }
+  write(live, 'scripts/alpha-dep.mjs', 'export const dep = 1;\n');
   write(live, 'scripts/board.mjs', `import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(path.join(dir, 'board'))},JSON.stringify(process.argv.slice(2))+'\\n');`);
   write(live, 'scripts/test/run-all.mjs', `import fs from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -185,6 +186,19 @@ try {
   await pendingDocs;
   assert.equal(docs.gates().length, 1);
   console.log(`MEASURE doc-overlap gate completed to publication: ${((performance.now() - recheckStart) / 1000).toFixed(3)}s; additional suite dispatches: 0`);
+
+  const dependencyMove = fixture('upstream-dependency');
+  const depWork = dependencyMove.task('dep-worker', 'task.md', 'tracked edit', 'alpha-scenarios.mjs,mini2-scenarios.mjs');
+  const depUpstream = dependencyMove.task('dep-upstream', 'scripts/alpha-dep.mjs', 'export const dep = 2;');
+  write(dependencyMove.dir, 'gate-hold', 'held');
+  const pendingDep = dependencyMove.invoke(depWork);
+  await wait(() => dependencyMove.gates().length === 1);
+  git(depUpstream.tree, 'push', 'origin', 'HEAD:main');
+  fs.unlinkSync(path.join(dependencyMove.dir, 'gate-hold'));
+  await pendingDep;
+  assert.deepEqual(dependencyMove.gates().map(row => row.names), [
+    ['alpha-scenarios.mjs', 'mini2-scenarios.mjs'], ['alpha-scenarios.mjs'],
+  ], 'only the changed Linux suite input invalidates its receipt on moving main');
 
   const batch = fixture('batch');
   const a = batch.task('a', 'a.md', 'a', 'alpha-scenarios.mjs'), b = batch.task('b', 'b.md', 'b', 'beta-scenarios.mjs');
