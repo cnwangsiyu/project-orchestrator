@@ -47,7 +47,11 @@ def dvt_wda_session(client, tool, target, runner):
             response = client.request('/session', {'capabilities': {'alwaysMatch': {
                 'shouldTerminateApp': False, 'forceAppLaunch': False,
             }}}, envelope=True)
-            session = response.get('sessionId') or response['value'].get('sessionId')
+            outer = response.get('sessionId')
+            inner = response['value'].get('sessionId')
+            if outer is not None and inner is not None and outer != inner:
+                raise ReadbackError('WDA session identifiers disagree')
+            session = outer if outer is not None else inner
             if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}', session):
                 raise ReadbackError('WDA did not return a usable session')
             bound = BoundWda(client.proxy, client.port, session, client.width, client.height)
