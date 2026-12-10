@@ -102,7 +102,9 @@ try {
     if (why) assert.match(result.why.find(line => line.includes('2026-12-07')) ?? '', why);
     if (name === '20-minute queue') {
       assert.equal(result.queuePatienceMin, 20);
-      assert.equal(result.queueAlternative.routeArgs.at(-1), `trae:${sol}`);
+      const argv = result.queueAlternative.routeArgs;
+      assert.equal(argv[argv.indexOf('--exclude-lane')+1], `trae:${sol}`);
+      assert.ok(argv[argv.indexOf('--exclude-reason')+1]);
       const reroute = spec({ flags: { 'exclude-lane': `trae:${sol}` }, autoRerouteDepth: 1, previousAttempts: [{
         id: 'queued-sol', taskId: 'routing-fixes', role: 'primary', actualStatus: 'KNOWN',
         actual: { accountId: 'trae', modelId: sol, effort: 'high' }, state: 'cancelled-no-work', usefulWork: false,
