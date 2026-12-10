@@ -625,7 +625,9 @@ function logCommand() {
   return redactLogFile(file, { force: args.includes('--force') });
 }
 
-if (cmd === 'scan-log' || cmd === 'redact-log') {
+if (cmd === '--help' || cmd === '-h') {
+  console.log('Usage: node scripts/nightly-review.mjs [--deadline-check] | scan-log|redact-log --file FILE [--force] | ack --file FILE | progress --attempt-dir DIR --stage review|report --note TEXT');
+} else if (cmd === 'scan-log' || cmd === 'redact-log') {
   try { console.log(JSON.stringify(logCommand())); }
   catch (e) { console.error(e.code ? 'worker log I/O failed' : e.message); process.exitCode = 1; }
 } else if (cmd === 'ack') {
