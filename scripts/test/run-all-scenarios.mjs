@@ -215,6 +215,7 @@ if (args[0] !== 'place') {
   const r = spawnSync(${JSON.stringify(fake)}, args, { stdio: 'inherit' });
   process.exit(r.status);
 }
+if (flag('--mem-gib') < 0.25) process.exit(2); // res place's cross-pool minimum
 const open = flag('--cores') <= Number(process.env.FAKE_SUITE_CORES || 36) && flag('--mem-gib') <= Number(process.env.FAKE_SUITE_MEMORY);
 console.log(JSON.stringify({ candidates: [{ machine: 'devbox:fixture', eligible: open,
   reason: open ? 'open' : 'memory', spareCores: process.env.FAKE_SUITE_STALE ? null : 36 - flag('--cores') }] }));
@@ -228,12 +229,19 @@ for (const [memory, width, stale] of [[72, 2, ''], [0.5, 1, ''], [72, 1, '1']]) 
     FAKE_SUITE_STALE: stale, FAKE_SHARD_PASSES: parallelFiles,
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, new RegExp('width=' + width + '; ' +
+  assert.match(result.stdout, new RegExp('width=' + width + '; reserve=[0-9.]+ core\\(s\\) per slot; ' +
     (stale ? 'no live admitted width' : 'live res CPU/memory/disk admission')));
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(width));
   assert.equal(Number(launch[launch.indexOf('--mem-gib') + 1]), 0.5 * width);
 }
+result = run(['--on', 'devbox', '--files', parallelFiles], {
+  SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles,
+});
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /width=2;.*live res CPU\/memory\/disk admission/);
+const coldLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+assert.equal(coldLaunch[coldLaunch.indexOf('--mem-gib') + 1], '0.000000001');
 const measuredPlannerEnv = { RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes,
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_CORES: '1.5', FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles };
 result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],

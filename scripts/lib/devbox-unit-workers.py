@@ -30,14 +30,15 @@ mount = pathlib.Path('/sys/fs/cgroup')
 path = mount / group.lstrip('/')
 try:
     if not group or path.name != name:
-        raise ValueError('scope mismatch')
+        raise ValueError('process is not in the requested scope')
     cpu_weight = int((path/'cpu.weight').read_text())
     memory_max = int((path/'memory.max').read_text())
     swap_max = int((path/'memory.swap.max').read_text())
     if cpu_weight != int(weight) or memory_max > int(memory) or swap_max != 0:
-        raise ValueError('scope limit mismatch')
-except (OSError, ValueError):
-    sys.exit('devbox workers: scope CPU weight/memory ceilings could not be verified')
+        raise ValueError(f'expected weight={weight}, memory<={memory}, swap=0; '
+                         f'read weight={cpu_weight}, memory={memory_max}, swap={swap_max}')
+except (OSError, ValueError) as error:
+    sys.exit('devbox workers: scope CPU weight/memory ceilings could not be verified: '+str(error))
 if receipt:
     def cpu_max(group_path):
         try:
