@@ -112,11 +112,11 @@ withDeviceFixture(({ bundle, dir, update, calls, lease, pass, read, register, re
   assert.equal(read().wdaRunnerPid, 0);
 
   lease(id);
-  update({ wdaRunnerPid: 0, wdaCreated: false, wdaCleanupUnverified: true });
+  update({ wdaRunnerPid: 0, wdaCreated: false, wdaCleanupUnverified: true, wdaCleanupKillRefused: true });
   const tapped = pass('tap', id, '--bundle', bundle, '--element-id', 'fixture.record');
   assert.equal(tapped.tapped, true);
   assert.equal(tapped.runnerCleanupWarning, 'WDA_UNAVAILABLE');
-  update({ wdaCleanupUnverified: false });
+  update({ wdaCleanupUnverified: false, wdaCleanupKillRefused: false });
 
   // Put the non-answering registration first; only the matching live identity is eligible.
   const current = JSON.parse(fs.readFileSync(registryPath));
