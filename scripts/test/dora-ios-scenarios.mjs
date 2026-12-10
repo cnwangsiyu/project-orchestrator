@@ -355,6 +355,7 @@ try {
   const alertReply = path.join(tmp, 'alert-reply'), alertExit = path.join(tmp, 'alert-exit');
   const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
   const signalInstall = path.join(tmp, 'signal-install');
+  const timeoutInstall = path.join(tmp, 'timeout-install');
   const script = `#!${process.execPath}
 import fs from 'node:fs'; import path from 'node:path';
 const args=process.argv.slice(2), verb=args[0], home=process.env.HOME;
@@ -374,9 +375,14 @@ const trialApp=${JSON.stringify(app)};
 if(verb==='install'){
   if(!args.includes('--resign')||path.dirname(args[1])!==home||fs.readFileSync(args[1],'utf8')!=='fixture test bytes')process.exit(3);
   if(fs.existsSync(${JSON.stringify(signalInstall)})){fs.writeSync(2,'install failed\\n');process.kill(process.pid,'SIGKILL');}
+   if(fs.existsSync(${JSON.stringify(timeoutInstall)})){
+     fs.writeSync(1,'{"code":0,"message":"uploading package: opaque fixture detail"}\\n');
+     fs.writeSync(2,'provisioning profile: opaque fixture detail\\n');
+     setInterval(()=>{}, 1000);
+   }
 }
 const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='check-lock-status'?true:verb==='check-process'?false:verb==='list-apps'?[trialApp]:verb==='get-appinfo'?trialApp:verb==='get-current-app'?trialApp.CFBundleIdentifier:value;
-process.stdout.write(JSON.stringify({code:0,data}));
+ if(!fs.existsSync(${JSON.stringify(timeoutInstall)})||verb!=='install')process.stdout.write(JSON.stringify({code:0,data}));
 `;
   fs.writeFileSync(executable, script, { mode: 0o700 });
   const fixtureSha = createHash('sha256').update(trial.bytes).digest('hex');
@@ -461,8 +467,31 @@ process.stdout.write(JSON.stringify({code:0,data}));
   assert.equal(killedReply.evidence.exitCode, null);
   assert(await killed.disconnect()); assert(await killed.close());
 
+  fs.unlinkSync(signalInstall);
+  fs.writeFileSync(timeoutInstall, 'fixture');
+  const timed = privateBdc(pinned);
+  await timed.connect('fixture.example.test:9999', serial, 4000);
+  await assert.rejects(timed.installStaged(staged(), 1500), error => {
+    assert.equal(error.code, 'TIMEOUT');
+    assert.equal(error.message, 'BDC app install: timed out');
+    const evidence = error.evidence;
+    assert.equal(evidence.deadlineSource, 'local-watchdog');
+    assert.equal(evidence.watchdogMs, 1500);
+    assert.equal(evidence.bdcTimeoutSeconds, 1);
+    assert.equal(evidence.exitCode, null);
+    assert.equal(evidence.bdcCode, 0);
+    assert.equal(evidence.stdoutLines, 1);
+    assert.equal(evidence.stderrLines, 1);
+    assert(evidence.commandElapsedMs > 0);
+    assert.deepEqual(evidence.categories, ['artifact', 'signing-material', 'timeout']);
+    assert(!JSON.stringify(error).includes('opaque fixture detail'));
+    return true;
+  });
+  assert(await timed.disconnect()); assert(await timed.close());
+
   const calls = JSON.parse(fs.readFileSync(trace));
-  assert.equal(calls.filter(row => row.verb === 'install').length, 2);
+  const installCalls = calls.filter(row => row.verb === 'install');
+  assert.deepEqual(installCalls.map(row => row.args[row.args.indexOf('--timeout') + 1]), ['2', '2', '1']);
   assert(calls.every(row => !row.overrides.length && row.home !== os.homedir() && !fs.existsSync(row.home)));
   assert(calls.filter(row => !['connect', 'disconnect'].includes(row.verb))
     .every(row => row.args[row.args.indexOf('--udid') + 1] === serial

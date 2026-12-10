@@ -227,8 +227,18 @@ export function privateBdc(profile) {
       }
     },
     async installStaged(ipa, timeout) {
-      return classifyInstallReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
-        'BDC app install', { env, timeout, captureStderr: true }));
+      const installFlags = flags(timeout - 2000);
+      const started = performance.now();
+      const timing = () => ({ commandElapsedMs: Math.round(performance.now() - started),
+        watchdogMs: timeout, bdcTimeoutSeconds: Number(installFlags.at(-1)) });
+      const reply = await command(profile.bdc.path, ['install', ipa, '--resign', ...installFlags],
+        'BDC app install', { env, timeout, captureStderr: true, timeoutEvidence: output => {
+          const { evidence } = classifyInstallReply(output);
+          return { ...evidence, categories: [...new Set([...evidence.categories, 'timeout'])],
+            deadlineSource: 'local-watchdog', ...timing() };
+        } });
+      const result = classifyInstallReply(reply);
+      return { ...result, evidence: { ...result.evidence, ...timing() } };
     },
     async processExists(bundle, timeout) {
       const observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));

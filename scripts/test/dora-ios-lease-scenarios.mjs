@@ -147,6 +147,17 @@ try {
     assert(!f.trace.includes('uninstall'));
     assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
   }
+  {
+    const f = fixture();
+    const evidence = { categories: ['artifact', 'timeout'], deadlineSource: 'local-watchdog',
+      commandElapsedMs: 122600, watchdogMs: 122600, bdcTimeoutSeconds: 120 };
+    f.bdc.installStaged = async () => { throw Object.assign(new Error('install timed out'), { code: 'TIMEOUT', evidence }); };
+    await assert.rejects(f.actions.install(appOpts), /timed out/);
+    await f.clean();
+    assert.deepEqual(f.receipt.installs[0].evidence, evidence);
+    assert.equal(f.receipt.cleanup.apps, 'UNVERIFIED');
+    assert(!f.trace.includes('uninstall'));
+  }
   for (const options of [{ invalidApp: true }, { lostAfterInstall: true }]) {
     const f = fixture(options);
     await assert.rejects(f.actions.install(appOpts));

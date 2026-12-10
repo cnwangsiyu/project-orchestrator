@@ -194,7 +194,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
             const result = await bdc.installStaged(ipa, installTimeout);
             record.outcome = result.outcome; record.evidence = result.evidence;
           } catch (error) {
-            record.evidence = { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
+            record.evidence = error.code === 'TIMEOUT' && error.evidence
+              ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
             throw error;
           }
         });
