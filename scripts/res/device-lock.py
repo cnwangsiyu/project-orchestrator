@@ -6,6 +6,9 @@ import json
 import os
 import sys
 
+if sys.argv[1:2] in (['--help'], ['-h']):
+    print('Usage: device-lock.py OPERATION GENERATION IDENTITY PID LABEL MODE GUARD_PATH  (internal helper for res device locks)')
+    sys.exit(0)
 operation, generation, identity, pid, label, mode, guard_path = sys.argv[1:]
 pid = int(pid)
 guard = os.open(guard_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
