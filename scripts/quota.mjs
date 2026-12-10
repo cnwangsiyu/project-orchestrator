@@ -115,7 +115,7 @@ const cw = weekly(data.claude);
 for (const w of data.claude ?? []) row('claude', '', w, w === cw ? st.claude.week : winState(w, null));
 if (!data.claude) console.log(`  claude unavailable: ${data.errors.claude ?? 'unknown error'}`);
 for (const hub of hubs) {
-  console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running; loaded=${hub.code.loadedRevision ?? 'UNKNOWN'} live=${hub.code.liveRevision ?? 'UNKNOWN'}`);
+  console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running; loaded=${hub.code.loadedRevision ?? 'UNKNOWN'} dispatch=${hub.code.dispatchRevision ?? 'UNKNOWN'} live=${hub.code.liveRevision ?? 'UNKNOWN'}`);
   const warning = hubCodeWarning(hub.account, hub.code);
   if (warning) console.log(`    WARNING: ${warning}`);
 }

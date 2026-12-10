@@ -153,36 +153,38 @@ labels before bootstrap; don't overwrite an existing agent without review. To re
 `launchctl bootout gui/$(id -u)/dev.project-orchestrator.hub.<account>`; it stops only owned children, not a reachable
 unmanaged hub retained in standby. No install/bootstrap/bootout command was run by this task.
 
-### Reload hubs after a live switch
+<a id="reload-hubs-after-a-live-switch"></a>
+### Hub dispatch after a live switch
 
-Updating a checkout does not reload a running Node supervisor. In the rules owner's live-switch script, **after**
-the installed checkout is switched and its new HEAD verified, schedule the reload through the same installed entry
-used by the LaunchAgents (not through the candidate worktree):
+`land.mjs` automatically publishes the verified live revision after SWITCH.
+It preserves the provider app-server PID and running turns. Every new `start`
+or `turn` selects the current immutable worker entry before admission; running
+followers continue with the modules they loaded. Admission pins each release
+until that exact turn is confirmed terminal. Lost acknowledgements and detached
+followers keep their pins; a dead follower PID alone never permits collection.
+The existing offline GC age, boot and process checks still apply after draining.
 
-```bash
-"$node" "$skill/scripts/codex-worker.mjs" hub-reload --all --max-wait 4h --background
-```
+`codex-worker.mjs hub-reconcile --all` repeats the dispatch readback without
+signals, an admission fence, or launchd operations. `land --reload-hubs` is a
+compatibility alias for the automatic dispatch reconciliation.
 
-`$node` is the absolute Node binary and `$skill` is the stable installed skill path used to render the agents.
-The command prints a scheduling receipt and returns without waiting for turns. Read `hub-launchd/<account>.reload.log`
-for each terminal result. `hub-reload --account <name> [--max-wait 4h]` runs in the foreground; `--all` checks
-registered accounts and skips unloaded labels. A matching revision is a no-op. For a stale owned hub, the command
-waits up to the drain deadline, then fences kit turn admission, rechecks loaded threads and submitted starts, and
-runs one `launchctl kickstart -k`. It keeps the fence through `list --limit 1` and new PID/revision verification
-(up to 45 seconds after kickstart), then logs both generations. Unknown activity or a lost start acknowledgement
-never counts as idle. Do not use independent/raw app-server clients on these managed ports: their RPCs do not
-honor the kit's admission fence.
+Stopping a follower with SIGTERM, SIGINT or SIGHUP detaches observation and
+leaves its provider turn running. Use `codex-worker.mjs interrupt --thread ID
+--turn ID` to stop a turn explicitly; use `wait` to reattach observation.
+Confirmed interrupted/failed turns return their exact dead device and devbox
+holders through res. Active tools, foreign holders, changed lease instances,
+unknown remote cleanup, and failed return readbacks retain their resources.
+Device return reports baseline evidence as UNVERIFIED when unavailable.
 
-One-time adoption: a pre-reload supervisor reports loaded code `UNKNOWN`, and its in-process probes don't honor
-this fence. The owner must schedule an idle maintenance window, pause all admission (including legacy launchers
-and probes), positively verify no running or starting turns, and perform the initial reload before using automation.
-No automatic bootstrap or unmanaged-hub restart is attempted. If an in-flight submission is unconfirmed, reconcile
-it with the hub or handle it in owner maintenance; do not delete receipts to force a restart. After a reload process
-crash, an abandoned `admission-<port>/drain.json` can be removed by the owner only after checking that the owner
-PID is gone, its expiry has passed, and launchd and the hub are settled.
+`hub-reload` remains an explicit supervisor maintenance command. It waits for
+confirmed idle activity, fences admission, and performs one owned launchd
+restart with health readback. It is unnecessary for normal landings. Unknown
+activity never counts as idle, and no unmanaged hub is restarted automatically.
+After a reload process crash, an abandoned drain flag requires owner verification
+of the dead PID, expired budget, and settled launchd/hub state before removal.
 
-`quota.mjs`, worker `status`, and nightly resource health show the loaded and/or live revisions. Health warns after
-one hour of known revision mismatch. For TRAE scheduler changes also verify the scheduler-enabled line in
+`quota.mjs`, worker `status`, and nightly resource health show the loaded supervisor, dispatch and live revisions. Health warns after
+one hour of known dispatch mismatch; an older supervisor retained for active turns is visible separately. For TRAE scheduler changes also verify the scheduler-enabled line in
 `hub-launchd/trae.log`. A new attempt in `<TRAE home>/low-priority-probes/<model>.json` is expected only for eligible
 depleted models with a future reset and with neither `TRAE_PROBE` nor `TRAE_LOW_PRIORITY_PROBE` disabled.
 

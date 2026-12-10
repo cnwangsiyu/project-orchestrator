@@ -1775,9 +1775,9 @@ function heavyStaleEnabled() {
     } finally { fs.closeSync(fd); }
   } catch { return false; }
 }
-export async function confirmDeadSlot(row, state, unretainedHold) {
+export async function confirmDeadSlot(row, state, unretainedHold, { minAge = 900 } = {}) {
   const hold = readHold(row);
-  if (!oldDeadHold(hold)) return null;
+  if (!oldDeadHold(hold, Date.now(), minAge)) return null;
   if (unretainedHold && (hold.text !== unretainedHold.text || hold.fields.remote_cleanup_required
       || fs.existsSync(path.join(sharedDir(), 'devbox-cleanup-pending', row.slot + '.json')))) return null;
   const killGrace = unretainedHold ? 1000 : undefined;
@@ -1800,7 +1800,7 @@ export async function confirmDeadSlot(row, state, unretainedHold) {
   const verified = JSON.parse(evidence.stdout);
   if (verified.clean !== true || verified.count !== 0) return null;
   const current = readHold(row);
-  if (!oldDeadHold(current) || current.text !== hold.text) return null;
+  if (!oldDeadHold(current, Date.now(), minAge) || current.text !== hold.text) return null;
   const dir = path.join(sharedDir(), 'devbox-stale-confirmations'); fs.mkdirSync(dir, { recursive: true });
   writeJSON(path.join(dir, row.slot + '.json'), { slot: row.slot, digest: createHash('sha256').update(hold.text).digest('hex'),
     at: Date.now() / 1000, clean: true, target: row.target });

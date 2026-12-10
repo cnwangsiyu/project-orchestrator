@@ -84,6 +84,9 @@ import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
 import { runHubReload } from './lib/hub-reload.mjs';
 import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
 import { hubCodeStatus } from './lib/hub-revision.mjs';
+import { enterCurrentWorker, reconcileHubDispatch } from './lib/hub-dispatch.mjs';
+import { settleKitTurn } from './lib/kit-turn-pins.mjs';
+import { cleanupTerminalLeases } from './lib/worker-terminal-cleanup.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
@@ -146,7 +149,7 @@ const writeAccounts = (reg) => {
   const t = `${ACCOUNTS}.${process.pid}`; fs.writeFileSync(t, JSON.stringify(reg, null, 1)); fs.renameSync(t, ACCOUNTS);
 };
 const argv = process.argv.slice(2);
-const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
+const commands = new Set(['hub', 'hub-reload', 'hub-reconcile', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
   'mine', 'watch', 'ack', 'dispose', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
@@ -155,6 +158,22 @@ const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
   process.exit(0);
+}
+const dispatchArgs = [...argv];
+const dispatchAccount = dispatchArgs.indexOf('--account');
+if (dispatchAccount >= 0) dispatchArgs.splice(dispatchAccount, 2);
+if (['start', 'turn'].includes(dispatchArgs[0])) {
+  // Re-enter before tracking, connecting, or admitting a provider turn.
+  // execve preserves the PID and the launcher's process ownership.
+  await enterCurrentWorker(workerScript, argv);
+}
+if (dispatchArgs[0] === 'hub-reconcile') {
+  try {
+    if (dispatchArgs.length !== 2 || dispatchArgs[1] !== '--all') throw Error('hub-reconcile needs --all');
+    const receipt = reconcileHubDispatch(os.homedir(), path.dirname(path.dirname(publicKitPath(workerScript))));
+    console.log(`hub dispatch reconciled: revision=${receipt.revision}; running turns retained`);
+    process.exit(0);
+  } catch (error) { console.error(`codex-worker: ${error.message}`); process.exit(2); }
 }
 if (argv[0] === 'hub-reload' || argv[0] === '--account' && argv[2] === 'hub-reload') {
   try { process.exit(await runHubReload(argv.filter((_, i) => i !== (argv[0] === 'hub-reload' ? 0 : 2)),
@@ -1689,7 +1708,7 @@ const admittedTurns = new Map();
 const turnReceiptId = (threadId, turnId) => JSON.stringify([threadId, turnId]);
 const call = (method, params, options) => method === 'turn/start'
   ? admitHubTurn(os.homedir(), hub, params.threadId, () => sendRPC(method, params, options),
-    (turnId, clear) => admittedTurns.set(turnReceiptId(params.threadId, turnId), clear))
+    (turnId, clear) => admittedTurns.set(turnReceiptId(params.threadId, turnId), clear), workerScript)
   : sendRPC(method, params, options);
 const sendRPC = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
   const id = ++nextId; setupPhase = method;
@@ -1870,9 +1889,11 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
     if (!done || process.listenerCount(signal) === 1) finish(signalExit(signal));
     return;
   }
-  const timer = setTimeout(() => finish(signalExit(signal)), 3000);
-  recordTurnInterruptRequest(account??'main',activeTurn.threadId,activeTurn.turnId,{kind:'follower-stop',at:Date.now(),signal});
-  call('turn/interrupt', activeTurn).catch(() => {}).finally(() => { clearTimeout(timer); finish(signalExit(signal)); });
+  // Stopping an observer (including its launcher or a release handoff) does not
+  // authorize cancelling provider work. Owners stop turns with `interrupt`.
+  tracker?.set({ mayRun: true, detachedSignal: signal });
+  console.error(`follower detached on ${signal}; turn ${activeTurn.turnId} remains on the hub; reattach with wait`);
+  finish(signalExit(signal));
 });
 // Nobody is at the hub to answer a worker, so every server→client request gets a valid refusal. Approvals don't
 // arrive under approvalPolicy never; a question tells the worker to report it instead of waiting.
@@ -2050,6 +2071,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     const receipt = turnReceiptId(threadId, turn.id);
     try { admittedTurns.get(receipt)?.(); } catch { /* The reload census can reconcile it. */ }
     admittedTurns.delete(receipt);
+    settleKitTurn(workerScript, threadId, turn.id);
   }
   // Historical wait followers may never set activeTurn. Retire the notice from
   // confirmed turn evidence, before asynchronous readback/reporting can yield.
@@ -2078,8 +2100,16 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     catch { console.error('retirement hint: launch metadata unavailable'); }
     if (ageHint) console.log(ageHint);
   }
-  const resourceState = completionLeases({ ...tracker?.metadata(), by: opts.by, account: account ?? 'main', thread: threadId,
-    project: opts.project ?? tracker?.metadata().project, task: opts.task ?? tracker?.metadata().task, name: opts.name });
+  const resourceMetadata = { ...tracker?.metadata(), by: opts.by, account: account ?? 'main', thread: threadId,
+    project: opts.project ?? tracker?.metadata().project, task: opts.task ?? tracker?.metadata().task, name: opts.name };
+  if (!observation.unconfirmed && ['interrupted', 'cancelled', 'failed'].includes(turn.status)) {
+    const cleanup = await cleanupTerminalLeases(resourceMetadata, { confirmed: true, toolsRunning: turnHasRunningTools(turn) });
+    tracker?.set({ terminalLeaseCleanup: cleanup });
+    if (cleanup.returned.length || cleanup.retained.length) console.log(`terminal leases: returned=${cleanup.returned.map(row => row.id).join(',') || 'none'} retained=${cleanup.retained.map(row => row.id).join(',') || 'none'}`);
+    if (cleanup.retained.length) appendWorkerAlert({ ...tracker?.metadata(), event: 'message', kind: 'terminal-lease-cleanup', severity: 'risk', wake: true,
+      text: `Terminal turn ${turn.id} retained leases: ${cleanup.retained.map(row => `${row.id}: ${row.reason}`).join('; ')}. Verify holder/tool cleanup before returning them.` }, `terminal-leases:${threadId}:${turn.id}`);
+  }
+  const resourceState = completionLeases(resourceMetadata);
   const rawPolicyBlock = isPolicyBlock(turn);
   const missingModel = opts.model ?? actualModel;
   if (missingModel && ['start', 'turn'].includes(cmd) && !rawPolicyBlock && !observation.unconfirmed
@@ -3170,12 +3200,22 @@ try {
       // tracker/hub reconciliation as status, steer and currentTurn.
       const observed=await turnState(opts.thread);
       stopped=observed.turn?.id===turnId ? observed.turn : observed.turns.find(t=>t.id===turnId);
-      if(['interrupted','cancelled','failed','completed'].includes(stopped?.status))break;
+      if(terminalHubTurn(stopped?.status))break;
       if(performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,200));
     }while(performance.now()<deadline);
-    if(!['interrupted','cancelled','failed','completed'].includes(stopped?.status))
+    if(!terminalHubTurn(stopped?.status))
       die(`interrupt sent for turn ${turnId}; terminal readback unconfirmed; attempt remains live`,3);
     recordTerminalAttempt({account:account??'main',thread:opts.thread,turn:turnId},stopped.status);
+
+    settleKitTurn(workerScript, opts.thread, turnId);
+    const context = workerContext(account ?? 'main', opts.thread, true);
+    // A newer turn may already own this task's leases. Never clean it up
+    // while observing an explicitly targeted historical interruption.
+    if (Array.isArray(stopped.items) && (!context?.turn || context.turn === turnId)) {
+      const cleanup = await cleanupTerminalLeases({ ...context, thread: opts.thread, account: account ?? 'main' },
+        { confirmed: true, toolsRunning: turnHasRunningTools(stopped) });
+      if (cleanup.retained.length) console.error(`terminal leases retained: ${cleanup.retained.map(row => row.id).join(',')}; holder or cleanup unverified`);
+    }
     console.log(`interrupted turn ${turnId}`); finish(0);
   } else if (cmd === 'status') {
     if (!opts.thread) die('status needs --thread');

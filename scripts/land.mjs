@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { git, gitRun } from './lib/landing-git.mjs';
 import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
+import { reconcileHubDispatch } from './lib/hub-dispatch.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isMain } from './lib/is-main.mjs';
 import { acquireLock, replaceRegularFile, withLock } from './lib/shared-file.mjs';
@@ -38,7 +39,7 @@ const usage = `Usage: land.mjs --task DIR [--commit SHA] [--suites NAME,... | --
        [--keep-going] [--accept-not-run NAME,...] [--retry]
 Runs the kit landing flow against origin/main; the default gate is --changed.
 Failed suites are compared with the clean merge base by default.
-Use run-all.mjs --list-suites to list names. --reload-hubs: tell VAK first.`;
+Use run-all.mjs --list-suites to list names. SWITCH automatically reconciles hub dispatch without restarting running turns. --reload-hubs is a compatibility alias.`;
 const mainRef = 'refs/remotes/origin/main';
 const fetchMain = ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/main:${mainRef}`];
 const result = (step, state, detail = '') => console.log(`${step} ${state}${detail ? ` ${detail}` : ''}`);
@@ -502,7 +503,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     }
   }
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', SMOKE_PRECHECK: 'probe changed entries in the integrated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', SMOKE_PRECHECK: 'probe changed entries in the integrated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['no-switch'] ? 'skip' : 'reconcile dispatch automatically; retain running turns', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -679,6 +680,8 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       step = 'SWITCH';
       activateRelease(install, previous, pushed);
       result(step, 'OK', `${previous} -> ${pushed}; atomic release view`);
+      const dispatch = reconcileHubDispatch(os.homedir(), live);
+      result('HUBS', 'OK', `dispatch=${dispatch.revision}; running turns retained`);
       if (parent) { step = 'SKILLS_PIN'; publishSkillsPin(parent, live, pushed, integration, run, hooks, message); }
       else result('SKILLS_PIN', 'SKIP', 'standalone kit checkout');
       fs.unlinkSync(hold);
@@ -695,16 +698,13 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     if (opts['rules-push']) runWorker(step, ['rules-push', '--owner', '9850afbb-edd7-492b-b885-913ccbf40020']);
     else result(step, 'SKIP');
     step = 'HUBS';
-    if (opts['reload-hubs']) {
-      result(step, 'NOTICE', 'tell VAK first');
-      runWorker(step, ['hub-reload', '--all', '--max-wait', '4h', '--background']);
-    } else result(step, 'SKIP', 'not reloaded');
+    result(step, opts['no-switch'] ? 'SKIP' : 'OK', opts['no-switch'] ? 'live switch skipped' : 'dispatch reconciled; app-servers retained');
     step = 'LEDGER';
     const ledger = path.join(fs.realpathSync(shared), 'rules-owner-ledger.md');
     withLock(ledger, () => {
       const old = fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8') : '';
       for (const item of accepted) if (!old.split('\n').some(line => line.includes(` landed ${pushed} (${item.taskId}) `))) {
-        const line = `- ${new Date().toISOString()} landed ${pushed} (${item.taskId}) — ${item.message.replace(/\s+/g, ' ').trim()}; ${opts['no-switch'] ? 'live switch skipped' : 'live smoke passed'}; hubs ${opts['reload-hubs'] ? 'reload requested' : 'not reloaded'}.\n`;
+        const line = `- ${new Date().toISOString()} landed ${pushed} (${item.taskId}) — ${item.message.replace(/\s+/g, ' ').trim()}; ${opts['no-switch'] ? 'live switch skipped' : 'live smoke passed'}; hubs ${opts['no-switch'] ? 'dispatch unchanged' : 'dispatch reconciled; app-servers retained'}.\n`;
         replaceRegularFile(ledger, (old && !old.endsWith('\n') ? '\n' : '') + line, { append: true });
       }
     }, { ownerPid: true });
