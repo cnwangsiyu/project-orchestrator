@@ -7,6 +7,11 @@ import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 withDeviceFixture(({ env, dir, bundle, label, project, task, app, lease, update, calls, read, register,
   registryPath, packageDir, plist, sha256, appPin, addCard, pass, blocked }) => {
+  if (process.platform === 'linux') {
+    // Reuse the fixture's real /proc listener check for the Darwin lsof probe.
+    env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
+    env.PYTHONDONTWRITEBYTECODE = '1';
+  }
   const id = 'iphone8', runner = 'org.example.fixture.wda.xctrunner', runnerName = 'Fixture WDA';
   const card = 'C-fixture-dvt-wda', selector = ['--element-id', 'fixture.record'];
   const runnerArgs = ['--wda-bundle', runner, '--wda-name', runnerName];
