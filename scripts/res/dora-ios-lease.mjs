@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { iosAlerts } from './dora-ui.mjs';
+import { maskLogText } from '../lib/nightly-audit.mjs';
 import { taskDirectory } from './dora-lease-common.mjs';
 import os from 'node:os';
 import net from 'node:net';
@@ -17,6 +18,7 @@ export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by 
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
+  launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -53,7 +55,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof'] : verb === 'launch' ? ['alert-proof'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -121,6 +123,35 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     return app;
   };
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
+  function saveScreenshot(out, png) {
+    need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+      && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
+    assertRunning();
+    writeNew(out, png);
+    return { path: out, sha256: createHash('sha256').update(png).digest('hex'), bytes: png.length };
+  }
+  function alertPaths(proof, index = 0) {
+    const base = proof.endsWith('.json') ? proof.slice(0, -5) : proof;
+    const paths = index ? { proof: `${base}-${index + 1}.json`, picture: `${base}-${index + 1}.png` }
+      : { proof, picture: base + '.png' };
+    taskOutput(root, context, paths.proof, '.json', taskDir);
+    taskOutput(root, context, paths.picture, '.png', taskDir);
+    return paths;
+  }
+  async function captureAlert(bundle, file, before, index) {
+    timeFor(60_000);
+    const { proof, picture } = alertPaths(file, index);
+    const png = await observe(timeout => bdc.screenshot(timeout));
+    const again = await observe(timeout => bdc.alert(bundle, timeout));
+    need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed during capture');
+    const mask = value => maskLogText(value).text;
+    const text = mask(before.text);
+    const title = text.split(/\r?\n/, 1)[0];
+    const screenshot = saveScreenshot(picture, png);
+    writeNew(proof, json({ bundle, at: new Date(now()).toISOString(), title, text,
+      buttons: before.buttons.map(mask), screenshot }));
+    return { proof, screenshot };
+  }
   receipt.installs = [];
   setCleanup(async () => {
     for (const app of Array.from(installed.values()).reverse()) {
@@ -229,10 +260,16 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       record.verified = true;
       return { install: record };
     },
-    async launch({ bundle }) {
+    async launch({ bundle, 'alert-proof': proof }) {
       timeFor(100_000);
       const app = await own(bundle);
+      if (proof) alertPaths(proof);
       await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
+      if (proof) {
+        const before = await observe(timeout => bdc.alert(bundle, timeout));
+        if (before.text) return { bundle, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
+        return { bundle, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
+      }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       return { bundle, outcome: 'ACKNOWLEDGED', alerts };
     },
@@ -260,10 +297,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         return bdc.screenshot(budget(20_000));
       });
       need(await foreground(bundle), 'the approved app left the foreground during capture');
-      need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
-        && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
-      assertRunning(); writeNew(out, png);
-      return { bundle, screenshot: { path: out, sha256: createHash('sha256').update(png).digest('hex'), bytes: png.length } };
+      return { bundle, screenshot: saveScreenshot(out, png) };
     },
     async logs({ bundle, out, seconds = '10' }) {
       taskOutput(root, context, out, '.log', taskDir);
@@ -276,10 +310,12 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       writeNew(out, text);
       return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds: Number(seconds) };
     },
-    async alert({ bundle, button }) {
+    async alert({ bundle, button, 'alert-proof': proof }) {
       const app = await own(bundle);
       timeFor(120_000);
-      return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button) };
+      if (proof) alertPaths(proof);
+      return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button,
+        proof ? (before, _choice, index) => captureAlert(bundle, proof, before, index) : undefined) };
     },
     async tap(opts) {
       const { bundle } = opts;

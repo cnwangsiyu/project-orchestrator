@@ -35,12 +35,27 @@ def main():
         kind = blocked(text)
         if kind:
             return {'blocked': kind}
-        if name not in text and not (len(buttons) == 1 and buttons[0] in ('OK', '好', '确定')):
+        title, *body = text.splitlines()
+        if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'blocked': 'unverified-app-prompt'}
+        kind, _ = policy['classify_alert'](title, buttons, name, body=body)
+        permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
+        normalized_title = title.replace('“', '"').replace('”', '"')
+        name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'
+        action = r'(?:would like|wants? to|is requesting)'
+        normal_prompt = re.match(r'^"?' + name_pattern + r'"?\s+' + action + r'\b', normalized_title, re.I)
+        ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
+        exact_title = any(normalized_title == template.format(app=name).replace('“', '"').replace('”', '"')
+                          for _, template in policy['titles'].get(kind, ()))
+        if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
+            return {'blocked': 'unrecognized-prompt'}
+        grant_choices = tuple(choice for choice in choices if choice not in
+                              ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
+                               'Allow Access to All Contacts', 'Allow Full Calendar Access', 'Allow Add Events Only'))
         selected = observation.get('button')
-        if selected and (selected not in buttons or blocked(selected)):
+        if selected and (buttons.count(selected) != 1 or selected not in grant_choices):
             return {'blocked': 'unverified-button'}
-        selected = selected or next((choice for choice in choices if buttons.count(choice) == 1), None)
+        selected = selected or next((choice for choice in grant_choices if buttons.count(choice) == 1), None)
         return {'button': selected} if selected else {'blocked': 'unrecognized-prompt'}
     parser = runpy.run_path(str(here / 'device-debug-dialog.py'))
     root = parser['read_dump']()

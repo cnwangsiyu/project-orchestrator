@@ -11,6 +11,16 @@ assert.equal(ios('Allow Fixture to track?', ['Ask App Not to Track', 'Allow']).b
 assert(ios('Fixture Apple ID sign in', ['OK']).blocked);
 assert(ios('Fixture payment', ['OK']).blocked);
 assert(ios('Different app needs permission', ['Allow']).blocked);
+assert(ios('Fixture would like a tip', ['OK']).blocked);
+assert(ios('Fixture', ['OK']).blocked);
+assert(ios('Fixture would like to install a configuration profile for local network', ['Allow']).blocked);
+assert(ios('Fixture would like contacts', ['Allow']).blocked);
+assert.equal(ios('"Fixture" Would Like to Send You Notifications', ["Don’t Allow", 'Allow']).button, 'Allow');
+assert.equal(ios('Allow "Fixture" to use your location?', ['Allow Once', 'Allow While Using App', "Don't Allow"]).button,
+  'Allow While Using App');
+assert.equal(ios('"Fixture" Would Like to Find and Connect to Devices on Your Local Network', ['OK']).button, 'OK');
+assert.equal(ios('"Fixture" Would Like to Access the Camera', ['OK']).button, 'OK');
+assert.equal(ios('"Fixture" Would Like to Access the Microphone', ['OK']).button, 'OK');
 assert.equal(ios('', []).none, true);
 
 const controller = 'com.android.permissioncontroller';
@@ -31,6 +41,17 @@ state = { text: 'Fixture would like photos', buttons: ['Allow Full Access'] };
 bdc.acceptAlert = async (_, button) => taps.push(button);
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000)), /did not change/);
 assert.equal(taps.length, 2, 'an unchanged alert must not be tapped again');
+const events = [];
+state = { text: 'Fixture would like photos', buttons: ['Allow Full Access'] };
+bdc.acceptAlert = async () => { events.push('tap'); state = { text: '', buttons: [] }; };
+await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async before => {
+  assert.equal(before.text, 'Fixture would like photos');
+  events.push('capture');
+});
+assert.deepEqual(events, ['capture', 'tap']);
+state = { text: 'Fixture setup', buttons: ['OK'] };
+await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-unknown')), /unrecognized-prompt/);
+assert.deepEqual(events, ['capture', 'tap', 'capture-unknown']);
 console.log('Dora shared prompt policy, strongest grants and alert readback scenarios passed');
 
 for (const transient of ['', 'ERROR: could not get idle state.', 'ERROR: null root node returned by UiTestAutomationBridge.']) {

@@ -101,6 +101,31 @@ try {
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
   {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    const observation = { text: 'Fixture would like your location\nThe test uses this permission.',
+      buttons: ['Allow Once', 'Allow While Using App', "Don't Allow"] };
+    let active = true, tapped = false;
+    f.bdc.alert = async () => active ? observation : { text: '', buttons: [] };
+    f.bdc.acceptAlert = async (_bundle, button) => {
+      assert(fs.existsSync(path.join(dir, 'grant-proof.png')));
+      assert.equal(button, 'Allow While Using App');
+      tapped = true;
+      active = false;
+    };
+    const launch = await f.actions.launch({ bundle, 'alert-proof': path.join(dir, 'launch-proof.json') });
+    assert.equal(launch.outcome, 'PROMPT_OBSERVED');
+    assert(!tapped);
+    const evidence = JSON.parse(fs.readFileSync(launch.prompt.proof));
+    assert.equal(evidence.title, 'Fixture would like your location');
+    assert.equal(evidence.text, observation.text);
+    assert.deepEqual(evidence.buttons, observation.buttons);
+    assert(fs.readFileSync(launch.prompt.screenshot.path).equals(png));
+    await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
+    assert(tapped);
+    await f.clean();
+  }
+  {
     const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
     const artifact = path.join(dir, 'remote.ipa');
     const debugLog = path.join(dir, 'remote.log');
