@@ -1893,6 +1893,20 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
     await finish(code);
   } catch (e) { selection?.onFailure?.(7); console.error(`reroute-failed: ${e.message}`); await finish(7); }
 };
+if (stagedQueueSuccessor) {
+  let rollbackRequested = false;
+  process.on('message', async message => {
+    if (message?.kind !== 'queue-successor-rollback' || !awaitingQueueCutover || rollbackRequested || done
+      || activeTurn?.threadId !== message.thread || activeTurn?.turnId !== message.turn || !activeTurn) return;
+    rollbackRequested = true;
+    const { threadId, turnId } = activeTurn;
+    try {
+      recordTurnInterruptRequest(account ?? 'main', threadId, turnId, { kind: 'cutover-rollback', at: Date.now() });
+      await call('turn/interrupt', { threadId, turnId }, { timeoutMs: 2500 });
+    } catch { /* The controller still verifies the turn and can use the exact-turn fallback. */ }
+    if (process.connected) process.send({ kind: 'queue-successor-rollback-attempted', thread: threadId, turn: turnId }, () => {});
+  });
+}
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
   if (awaitingQueueCutover) { queueCutoverAborted=true;releaseQueueCutover?.(); }
   if (!activeTurn || done) {
