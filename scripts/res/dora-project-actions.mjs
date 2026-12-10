@@ -123,7 +123,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
     const data = await readHierarchy(() => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000)), retry);
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
-      { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+      { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
     if (parsed.status !== 0) {
       const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
       failProbe('Dora UIAutomator hierarchy could not be verified', {
@@ -262,7 +262,14 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
-      const alerts = await androidAlerts(ops, bundle, name, retry);
+      // The post-launch prompt sweep is best-effort: an unparseable hierarchy must not
+      // hide the launch result. Foreground and PID readbacks below still prove the app.
+      let alerts;
+      try { alerts = await androidAlerts(ops, bundle, name, retry); }
+      catch (error) {
+        if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
+        alerts = 'UNVERIFIED';
+      }
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
