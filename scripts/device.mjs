@@ -1239,6 +1239,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     };
   }
 
+  async function wdaPids(app) {
+    try { return await device.pids(app.bundle, app); }
+    catch (error) {
+      if (!pinnedDvt || error.kind !== 'COMMAND_FAILED') throw error;
+      fail('IOS_WDA_DVT_PREREQUISITE', 'DVT PID readback failed; check USB trust, Developer Mode and the pinned classic DDI');
+    }
+  }
+
   async function iosWda(opts, targetBundle, registered) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
@@ -1254,12 +1262,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       return installed;
     };
-    let pids;
-    try { pids = await device.pids(wda.bundle, wda); }
-    catch (error) {
-      if (!pinnedDvt || error.kind !== 'COMMAND_FAILED') throw error;
-      fail('IOS_WDA_DVT_PREREQUISITE', 'DVT PID readback failed; check USB trust, Developer Mode and the pinned classic DDI');
-    }
+    const pids = await wdaPids(wda);
     let cold = !pids.length;
     let session = opts['wda-session'], runnerMarker;
     if (session && !namePattern.test(session)) fail(pinnedDvt ? 'IOS_TAP_UNAVAILABLE' : 'USAGE', 'invalid WDA session id');
@@ -1289,10 +1292,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         job.then(() => ready.resolve(''), ready.reject);
         closeRunner = async () => {
           pipe?.end();
-          await job;
+          const completion = await job;
           if (!managed) return;
-          const remaining = await device.pids(wda.bundle, wda);
-          if (!remaining.length) return;
+          const remaining = await wdaPids(wda);
+          if (!remaining.length && (!pinnedDvt || !runnerMarker || completion.code === 0 && !completion.timedOut)) return;
           if (pinnedDvt) fail('IOS_WDA_CLEANUP_UNVERIFIED', 'the pinned runner did not stop; do not repeat the action blindly');
           // Closing the host XCTest helper can leave its on-device process behind.
           // Reap only the PID observed after this invocation's successful cold bind.
@@ -1484,7 +1487,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = await owned(pinnedDvt ? { ...opts, uiSelector } : opts, kind === 'type' ? 'text' : 'tap', undefined,
       decision => { grant = decision?.scope.alerts; });
     if (pinnedDvt) app.dvtAlertGrant = grant;
-    const pids = await device.pids(app.bundle, app);
+    const pids = await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
     const wda = await iosWda(opts, app.bundle);
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
@@ -2938,7 +2941,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         });
       }
       const wda = await iosWda(opts, app.bundle, runners);
-      const pids = await device.pids(app.bundle, app);
+      const pids = await wdaPids(app);
       if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
       const alerts = iosAlerts(opts, app, pids[0], wda);
       await alerts.drain(true);
