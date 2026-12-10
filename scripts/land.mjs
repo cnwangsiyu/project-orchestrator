@@ -192,8 +192,27 @@ function gatePlanArgs(live, names) {
   return ['--shards', String(plan.shards), '--parallel', String(plan.parallel)];
 }
 
-async function explainGateFailures(root, live, run, base, tip, rows, env, round, signal) {
-  const failed = [...new Set(rows.filter(row => row.pass === false && row.status !== 'NOT RUN').map(row => row.file))];
+function readGateRows(file) {
+  try {
+    const rows = JSON.parse(fs.readFileSync(file, 'utf8'))?.results;
+    if (Array.isArray(rows) && rows.every(row => typeof row?.pass === 'boolean' &&
+        typeof row.file === 'string' && /^[\w./:-]+$/.test(row.file))) return rows;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+  }
+  return null;
+}
+
+const ranAndFailed = row => row?.pass === false && row.status !== 'NOT RUN' && row.status !== 'INFRA RETRYABLE'
+  && ['devbox', 'mini2'].includes(row.place) && suiteTarget(row.file) === row.place && !row.signal
+  && (row.exit === null && row.error === 'ETIMEDOUT' || Number.isInteger(row.exit) && row.exit !== 0 && !row.error);
+const retryableGate = message => Object.assign(Error(`${message}; retry with --retry after checking gate infrastructure`),
+  { code: 'GATE_UNAVAILABLE', exitCode: 75 });
+const infraDetail = rows => [...new Set(rows.filter(row => row.status === 'INFRA RETRYABLE' || row.error === 'REMOTE_UNAVAILABLE')
+  .map(row => `${suiteTarget(row.file)}: ${typeof row.reason === 'string' && /^[a-z0-9-]+$/.test(row.reason) ? row.reason : 'transport unavailable'}`))].join(', ');
+
+async function explainGateFailures({ root, live, run, base, tip, rows, env, round, signal }) {
+  const failed = [...new Set(rows.filter(ranAndFailed).map(row => row.file))];
   if (!failed.length) return;
   const mergeBase = git(root, 'merge-base', base, tip);
   const clean = path.join(run, `baseline-${round}`);
@@ -205,20 +224,18 @@ async function explainGateFailures(root, live, run, base, tip, rows, env, round,
     result('BASELINE', 'RUN', `${mergeBase} node ${argv.join(' ')}`);
     const checked = await executeGate(clean, argv.slice(1), env, signal);
     signal.throwIfAborted();
-    const baseline = fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : [];
+    const baseline = readGateRows(report) ?? [];
     if (head(clean) !== mergeBase || git(clean, 'status', '--porcelain')) {
       throw Error(`baseline suite changed its checkout; retained: ${clean}`);
     }
     for (const file of failed) {
-      const matches = Array.isArray(baseline) ? baseline.filter(row => row.file === file) : [];
+      const matches = baseline.filter(row => row.file === file);
       const row = matches.length === 1 ? matches[0] : null;
       const transportConfirmed = !checked.error && !checked.signal && checked.status !== null
-        && (checked.status === 0 || Array.isArray(baseline) && baseline.some(row => row.pass === false));
+        && (checked.status === 0 || checked.status === 1 && baseline.some(ranAndFailed));
       const candidate = rows.find(row => row.file === file);
-      const timeout = row?.pass === false && row.exit === null && row.error === 'ETIMEDOUT';
-      const confirmed = transportConfirmed && candidate?.error !== 'REMOTE_UNAVAILABLE'
-        && row && ['devbox', 'mini2'].includes(row.place) && (timeout || Number.isInteger(row.exit)
-        && !row.error && typeof row.pass === 'boolean' && (row.pass === (row.exit === 0)));
+      const confirmed = transportConfirmed && row && row.place === suiteTarget(file)
+        && (passingRemoteRow(row) || ranAndFailed(row));
       let classification = confirmed ? row.pass ? 'UNCONFIRMED' : 'pre-existing' : 'UNCONFIRMED';
       if (confirmed && passingRemoteRow(row) && row.place === suiteTarget(file)) {
         const isolationReport = path.join(run, `isolation-${round}-${failed.indexOf(file)}.json`);
@@ -227,22 +244,16 @@ async function explainGateFailures(root, live, run, base, tip, rows, env, round,
         result('ISOLATION', 'RUN', `${file} on ${tip}; receipt: ${isolationReport}`);
         const isolated = await executeGate(root, isolatedArgs, env, signal);
         signal.throwIfAborted();
-        const isolatedRows = fs.existsSync(isolationReport) ? JSON.parse(fs.readFileSync(isolationReport, 'utf8')).results : [];
-        const isolatedRow = Array.isArray(isolatedRows) && isolatedRows.length === 1 && isolatedRows[0].file === file ? isolatedRows[0] : null;
+        const isolatedRows = readGateRows(isolationReport);
+        const isolatedRow = isolatedRows?.length === 1 && isolatedRows[0].file === file ? isolatedRows[0] : null;
         const cleanCandidate = head(root) === tip && !git(root, 'status', '--porcelain');
-        const originalConfirmed = candidate && ['devbox', 'mini2'].includes(candidate.place)
-          && !candidate.signal && suiteTarget(file) === candidate.place && (candidate.error === 'ETIMEDOUT' && candidate.exit === null
-            || candidate.exit !== 0 && Number.isInteger(candidate.exit) && !candidate.error && !candidate.signal);
-        const transport = !isolated.error && !isolated.signal && cleanCandidate && originalConfirmed
+        const transport = !isolated.error && !isolated.signal && cleanCandidate && ranAndFailed(candidate)
           && isolatedRow?.place === candidate.place;
         if (transport && isolated.status === 0 && passingRemoteRow(isolatedRow)) {
           const original = { ...candidate };
           Object.assign(candidate, isolatedRow, { status: 'FLAKE', isolationReceipt: isolationReport, originalFailure: original });
           classification = 'FLAKE (passed in isolation)';
-        } else if (transport && isolatedRow?.pass === false && isolatedRow.status !== 'NOT RUN'
-            && (isolatedRow.error === 'ETIMEDOUT' && isolatedRow.exit === null
-              || !isolatedRow.error && !isolatedRow.signal && Number.isInteger(isolatedRow.exit) && isolatedRow.exit !== 0)
-            && isolated.status !== null && isolated.status !== 0) classification = 'caused by this change';
+        } else if (transport && isolated.status === 1 && ranAndFailed(isolatedRow)) classification = 'caused by this change';
       }
       result('BASELINE', 'INFO', `${file}: ${classification}; merge base ${mergeBase}; receipt: ${report}`);
     }
@@ -304,21 +315,23 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
   const r = pending.length ? await executeGate(root, argv.slice(1), env, signal) : { status: 0 };
   signal.throwIfAborted();
-  if (r.error?.code === 'ETIMEDOUT') throw Error(`run-all timed out; receipt: ${report}`);
-  const executed = pending.length && fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : pending.length ? null : [];
-  const rows = Array.isArray(executed) ? [...reused.values(), ...executed] : null;
-  if (rows) fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
-  if (Array.isArray(rows) && !r.error && !r.signal && (r.status === 0 || rows.some(row => row.pass === false && row.status !== 'NOT RUN' && !row.error)) && head(root) === tip && !git(root, 'status', '--porcelain'))
+  if (r.error?.code === 'ETIMEDOUT') throw retryableGate(`run-all timed out; receipt: ${report}`);
+  const executed = pending.length ? readGateRows(report) : [];
+  if (!executed) throw retryableGate(`run-all returned a missing or invalid suite receipt (expected a results array; exit ${r.status ?? r.signal ?? 'unknown'}): ${report}`);
+  const rows = [...reused.values(), ...executed];
+  fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
+  if (!r.error && !r.signal && (r.status === 0 || r.status === 1 && rows.some(ranAndFailed)) && head(root) === tip && !git(root, 'status', '--porcelain'))
     saveSuiteReceipts(receipts, tip, snapshots, rows);
+  const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
+  const compare = async (failures, gateRound) => {
+    await explainGateFailures({ root, live, run, base, tip, rows: failures, env, round: gateRound, signal });
+    signal.throwIfAborted();
+  };
+  let gateStatus = r.status;
   if (r.status !== 0) {
-    if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false && Array.isArray(rows)) {
-      await explainGateFailures(root, live, run, base, tip, rows, env, round, signal);
-      signal.throwIfAborted();
-    } else if (opts['no-explain-failures'] !== true && opts['explain-failures'] !== false) {
-      result('BASELINE', 'INFO', 'UNCONFIRMED: gate returned no suite receipt');
-    }
-    if (Array.isArray(rows)) fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
-    let flakesOnly = !r.error && !r.signal && Array.isArray(rows) && rows.some(row => row.status === 'FLAKE')
+    if (explain && r.status === 1 && !r.signal && !r.error) await compare(rows, round);
+    fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
+    let flakesOnly = r.status === 1 && !r.error && !r.signal && rows.some(row => row.status === 'FLAKE')
       && rows.every(row => row.pass === true || row.status === 'NOT RUN');
     const skipped = flakesOnly ? rows.filter(row => row.status === 'NOT RUN' && row.reason === 'prior-failure').map(row => row.file) : [];
     if (skipped.length) {
@@ -330,26 +343,32 @@ async function runGate(root, live, run, base, tip, opts, round, signal) {
       result('SUITES', 'CONTINUE', `${skipped.join(', ')}; receipt: ${continuationReport}`);
       const continued = await executeGate(root, continuationArgs, env, signal);
       signal.throwIfAborted();
-      const remaining = fs.existsSync(continuationReport) ? JSON.parse(fs.readFileSync(continuationReport, 'utf8')).results : null;
+      const remaining = readGateRows(continuationReport);
       const missing = new Set(skipped);
-      const complete = Array.isArray(remaining) && remaining.every(row => missing.delete(row.file)) && !missing.size;
+      const complete = remaining && remaining.every(row => missing.delete(row.file)) && !missing.size;
       if (!complete || continued.error || continued.signal || continued.status === null)
-        throw Error(`incomplete continuation after isolated flakes; receipt: ${continuationReport}`);
-      const hadFailures = remaining.some(row => row.pass === false && row.status !== 'NOT RUN');
+        throw retryableGate(`incomplete or invalid continuation receipt after isolated flakes: ${continuationReport}`);
+      const hadFailures = remaining.some(ranAndFailed);
       for (const row of remaining) rows[rows.findIndex(previous => previous.file === row.file)] = row;
-      if (continued.status !== 0) {
-        await explainGateFailures(root, run, base, tip, rows, env, `${round}-continuation`, signal);
-        signal.throwIfAborted();
+      gateStatus = continued.status;
+      if (explain && continued.status === 1 && hadFailures) {
+        await compare(remaining, `${round}-continuation`);
       }
       fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows, continuationReceipt: continuationReport }, null, 2) + '\n', { mode: 0o600 });
-      flakesOnly = (continued.status === 0 || hadFailures)
+      flakesOnly = (continued.status === 0 || continued.status === 1 && hadFailures)
         && rows.every(row => row.pass === true || row.status === 'NOT RUN');
     }
-    if (!flakesOnly) throw Object.assign(Error(`run-all failed (${r.error?.code || r.status || r.signal}); receipt: ${report}`),
-      { code: Array.isArray(rows) && rows.some(row => row.pass === false && row.status !== 'NOT RUN' && ['devbox','mini2'].includes(row.place) && (!row.error || row.error === 'ETIMEDOUT')) ? 'GATE_FAILED' : 'GATE_UNAVAILABLE' });
+    if (!flakesOnly) {
+      const outcome = r.error?.code || gateStatus || r.signal || 'unknown';
+      if (gateStatus === 1 && !r.error && !r.signal && rows.some(ranAndFailed))
+        throw Object.assign(Error(`run-all failed (${outcome}); receipt: ${report}`), { code: 'GATE_FAILED' });
+      throw retryableGate(`run-all infrastructure incomplete (${infraDetail(rows) || outcome}); receipt: ${report}`);
+    }
   }
+  const infrastructure = infraDetail(rows);
+  if (infrastructure) throw retryableGate(`run-all infrastructure incomplete (${infrastructure}); receipt: ${report}`);
   const outstanding = new Set(expected);
-  if (!Array.isArray(rows) || rows.some(row => !(passingRemoteRow(row)
+  if (rows.some(row => !(passingRemoteRow(row)
       || row.status === 'FLAKE' && row.isolationReceipt && passingRemoteRow({ ...row, status: undefined })
       || row.status === 'NOT RUN' && row.reason === 'resource-busy' && row.place === 'mini2')
       || !['devbox', 'mini2'].includes(row.place) || suiteTarget(row.file) !== row.place || !outstanding.delete(row.file)) || outstanding.size) {
@@ -707,9 +726,10 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     if (submissions.some(item => rejected.has(item.file))) throw Error(`requested landings were rejected; passing peers landed ${pushed}`);
     return pushed;
   } catch (error) {
-    result(step, 'FAIL', error.message);
+    result(step, error.code === 'GATE_UNAVAILABLE' ? 'RETRY' : 'FAIL', error.message);
     if (pushed) result('ORIGIN_MAIN', 'PUBLISHED', pushed);
     if (!batchFinished) finishLandingBatch(items.length ? items : submissions.map(item => ({ ...item.read(), file: item.file })), pushed, rejected, error.message);
+    if (error.code === 'GATE_UNAVAILABLE') throw Object.assign(error, { published: pushed });
     throw Object.assign(Error(`landing stopped at ${step}`), { published: pushed });
   } finally {
     await unlockUpdates();

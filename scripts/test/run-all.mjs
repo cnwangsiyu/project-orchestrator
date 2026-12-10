@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
@@ -130,7 +131,8 @@ const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
 const notRunResult = (file, place, reason = 'prior-failure') => ({ file, place,
   pass: false, status: 'NOT RUN', reason, exit: null, error: null, durationSec: 0, log: null });
-const isFailure = result => !result.pass && result.status !== 'NOT RUN';
+const infraStatus = 'INFRA RETRYABLE';
+const isFailure = result => !result.pass && !['NOT RUN', infraStatus].includes(result.status);
 const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL', localLog = true) => {
   if (result.status === 'REUSED') {
     console.log(`REUSED [${place}] ${result.file}: receipt=${result.reusedFrom} revision=${result.reusedRevision}`);
@@ -138,6 +140,10 @@ const printResult = (result, place, status = result.pass ? 'PASS' : 'FAIL', loca
   }
   if (result.status === 'NOT RUN') {
     console.log(`NOT RUN [${place}] ${result.file}: reason=${result.reason}`);
+    return;
+  }
+  if (result.status === infraStatus) {
+    console.log(`${infraStatus} [${place}] ${result.file}: reason=${result.reason}; no verified suite result`);
     return;
   }
   console.log(`${status} [${place}] ${result.file}: duration=${result.durationSec.toFixed(3)}s exit=${result.exit ?? 'unknown'}${result.error ? ' ' + result.error : ''}`);
@@ -201,29 +207,6 @@ function readRemoteBatch(place, names, output, status) {
 
 async function runRemote(place, remoteSuites) {
   const names = remoteSuites.map(suite => suite.name);
-  if (place === 'mini2') {
-    const admissionTimeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 5000);
-    if (!Number.isFinite(admissionTimeout) || admissionTimeout < 0 || admissionTimeout > 15000) throw Error('invalid Mini2 admission timeout');
-    const until = Date.now() + admissionTimeout;
-    let admissible = false;
-    do {
-      signal.throwIfAborted();
-      const probe = await execute(res, ['status', 'mini2'], { cwd: root, timeout: 1000, maxBuffer: 1024 * 1024 });
-      let state;
-      try { state = JSON.parse(probe.stdout); } catch {
-        state = Object.fromEntries(['held', 'pending', 'queued', 'reason'].map(name => [name,
-          probe.stdout?.match(new RegExp(`(?:^|\\s)${name}=([^\\s]+)`))?.[1]]));
-      }
-      admissible = probe.status === 0 && ['held', 'pending', 'queued'].every(name => String(state?.[name]) === '0') && state.reason === 'open';
-      if (admissible || Date.now() >= until) break;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } while (true);
-    if (!admissible) {
-      const finished = names.map(file => notRunResult(file, place, 'resource-busy'));
-      for (const row of finished) printResult(row, place);
-      return { finished, fallback: [] };
-    }
-  }
   let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names.length, names) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
@@ -270,11 +253,66 @@ async function runRemote(place, remoteSuites) {
   return { finished, fallback };
 }
 
+const mini2Contention = new Set(['held', 'held-or-pending', 'fifo', 'mini2-not-idle', 'exclusive-mini2-run',
+  'simulator-boot-exclusive', 'cleanup-pending', 'dynamic-leases-draining', 'load', 'load5', 'memory', 'disk', 'pressure']);
+
+async function runMini2(names, out, command) {
+  const timeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 30 * 60_000);
+  if (!Number.isFinite(timeout) || timeout < 0 || timeout > 60 * 60_000) throw Error('invalid Mini2 admission timeout');
+  const deadline = performance.now() + timeout;
+  const busy = async () => {
+    const probe = await execute(res, ['status', 'mini2', '--json'], { cwd: root, signal, timeout: 2000, maxBuffer: 1024 * 1024 });
+    if (probe.status !== 0) return false;
+    // Status is advisory: only the runner's atomic idle-only claim can admit work.
+    try {
+      const state = JSON.parse(probe.stdout);
+      return mini2Contention.has(state?.reason) || ['held', 'pending', 'queued'].some(field => state?.[field] > 0);
+    } catch { return false; }
+  };
+  const unavailable = (reason, run = {}) => ({ ...run, infrastructure: reason });
+  const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(coordinator, 'scripts/mini2-run.mjs');
+  let source, attempts = 0, linkFailures = 0, waiting = false, reason, attemptOut = out;
+  for (;;) {
+    signal.throwIfAborted();
+    if (await busy()) reason = 'resource-busy';
+    else {
+      signal.throwIfAborted();
+      source ??= await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
+      attemptOut = ++attempts === 1 ? out : `${out}-attempt-${attempts}`;
+      const by = `suite-mini2-${process.pid}-${Date.now()}-${attempts}`;
+      console.log(`mini2 fixture evidence: ${attemptOut}`);
+      const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
+        '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
+        '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', '2',
+        '--timeout', '120', '--claim-timeout', '0', '--idle-only', '--watch-pid', String(process.pid), '--', command],
+        { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place: 'mini2', out: attemptOut, by });
+      signal.throwIfAborted();
+      const refusal = run.stderr?.match(/mini2 admission closed: ([a-z0-9-]+)/)?.[1];
+      if (run.status === 75 && (!refusal || mini2Contention.has(refusal))) reason = 'resource-busy';
+      else {
+        const summaryFile = path.join(attemptOut, 'summary.json');
+        const summary = fs.existsSync(summaryFile) ? JSON.parse(fs.readFileSync(summaryFile, 'utf8')) : null;
+        if (run.status !== 0 && summary?.recoveryReason === 'host-unreachable') {
+          reason = 'host-unreachable';
+          // A failed preflight did not touch the remote tree. Do not rerun an
+          // already dispatched command or hide an unconfirmed cleanup.
+          if (fs.existsSync(path.join(attemptOut, 'intent.json')) || ++linkFailures >= 3 || performance.now() >= deadline)
+            return { out: attemptOut, run: unavailable(reason, run) };
+        } else return { out: attemptOut, run: run.status === 75 ? unavailable(refusal ?? 'admission-refused', run) : run };
+      }
+    }
+    if (performance.now() >= deadline) return { out: attemptOut, run: unavailable(reason) };
+    if (!waiting || reason === 'host-unreachable') console.log(`mini2 fixture wait: ${reason}; retrying admission`);
+    waiting = true;
+    await sleep(Math.min(2_000, Math.max(0, deadline - performance.now())), undefined, { signal });
+  }
+}
+
 async function runRemoteGroups(place, groups, parallel, out, reason) {
   const shards = groups.length, names = groups.flat();
   const commands = groups.map(group => remoteCommand(place, group, Math.min(parallel, group.length)));
   const command = shards === 1 ? commands[0] : `case '{shard}' in ${commands.map((entry, index) => `${index + 1}) ${entry} ;;`).join(' ')} *) exit 2 ;; esac`;
-  let run, by;
+  let run;
   try {
     let transportArgs;
     if (place === 'devbox') {
@@ -285,18 +323,10 @@ async function runRemoteGroups(place, groups, parallel, out, reason) {
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
         '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, cores), '--disk-gib', '2', '--out', out,
         '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', '--watch-pid', String(process.pid), '--', command];
-    } else {
-      const source = await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
-      const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(coordinator, 'scripts/mini2-run.mjs');
-      by = `suite-mini2-${process.pid}-${Date.now()}`;
-      transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
-        '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', out,
-        '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, place, names), '--disk-gib', '2',
-        '--timeout', '120', '--claim-timeout', '0', '--idle-only', '--watch-pid', String(process.pid), '--', command];
-    }
-    console.log(`${place} fixture evidence: ${out}`);
-    run = await broker.run(process.execPath, transportArgs,
-      { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out, by });
+      console.log(`${place} fixture evidence: ${out}`);
+      run = await broker.run(process.execPath, transportArgs,
+        { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out });
+    } else ({ out, run } = await runMini2(names, out, command));
   } catch (error) {
     run = { error, status: null };
   }
@@ -318,11 +348,12 @@ async function runRemoteGroups(place, groups, parallel, out, reason) {
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
     const rows = readRemoteBatch(place, group, output, status);
     if (!rows) {
-      if (place === 'mini2' && (run.status === 75 || /NOT RUN reason=resource-busy/.test(run.stderr ?? ''))) {
-        for (const file of group) results.set(file, notRunResult(file, place, 'resource-busy'));
-        continue;
-      }
-      if (strictRemote) {
+      if (place === 'mini2' && (run.infrastructure === 'resource-busy' || strictRemote || explicitOn === 'devbox')) {
+        const reason = run.infrastructure ?? 'transport-no-receipt';
+        for (const file of group) results.set(file, { file, place, pass: false, status: infraStatus, reason,
+          exit: null, error: reason === 'host-unreachable' ? 'REMOTE_UNAVAILABLE' : null, durationSec: 0, log: null });
+        console.warn(`mini2 suite run returned no receipt (${reason}; ${run.error?.message || `exit ${status ?? 'not started'}`}); evidence: ${out}`);
+      } else if (strictRemote) {
         console.warn(`${place} suite run returned no receipt (${run.error?.message || `exit ${status}`}); no main-mini retry`);
         for (const file of group) results.set(file, { file, place, pass: false, exit: null, error: 'REMOTE_UNAVAILABLE', durationSec: 0, log: null });
       } else {
@@ -386,7 +417,7 @@ async function runAll() {
     try { return { result, row: Object.values(JSON.parse(result.stdout))[0] ?? null }; }
     catch { return { result, row: null }; }
   };
-  const shardFailures = strictRemote ? [] : remoteResults.filter(result => !result.pass && result.reason !== 'prior-failure');
+  const shardFailures = strictRemote ? [] : remoteResults.filter(isFailure);
   // A Darwin-only remainder is a small check, not a full Linux fixture batch.
   // Keep measured memory admission on main fallback.
   const claimProfile = chosenOn === 'devbox' && [...suites, ...shardFailures].every(suite => suiteTarget(suite.name ?? suite.file) === 'mini2') ? 'light' : 'medium';
@@ -470,7 +501,7 @@ async function runAll() {
     fs.writeFileSync(path.join(tmp, 'results.json'), JSON.stringify(results, null, 2) + '\n');
     if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision, results }, null, 2) + '\n', { mode: 0o600 });
   };
-  let failed = results.filter(result => !result.pass && result.status !== 'NOT RUN').length;
+  let failed = results.filter(isFailure).length;
   saveSuiteMemory(memoryHistory, location, results.filter(row => row.place === location));
   writeResults();
   const record = result => {
@@ -501,13 +532,14 @@ async function runAll() {
   if (process.env.SUITE_RESULT_STDOUT) console.log(`SUITE_RESULT_JSON=0x${Buffer.from(JSON.stringify(results)).toString('hex')}`);
   const flaky = results.filter(result => result.status === 'FLAKY-SHARD').length;
   const notRun = results.filter(row => row.status === 'NOT RUN');
+  const unavailable = results.filter(row => row.status === infraStatus).length;
   const reusedCount = results.filter(row => row.status === 'REUSED').length;
   if (!process.env.SUITE_REMOTE_CHILD) {
-    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - reusedCount}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
+    console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - unavailable - reusedCount}${unavailable ? `; infra-retryable=${unavailable}` : ''}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
     if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
   }
   if (snapshots) receiptRows = results;
-  return failed ? 1 : 0;
+  return failed ? 1 : unavailable ? 75 : 0;
 }
 
 try {
@@ -524,7 +556,7 @@ try {
   }
   catch (error) {
     console.error(error.message);
-    if (!process.exitCode) process.exitCode = 70;
+    process.exitCode = 70;
   } finally {
     if (signal.aborted) process.exitCode = signal.reason.exitCode;
     dispose();

@@ -114,7 +114,19 @@ if (behavior==='gate-stall') {
 if (behavior==='fail') process.exit(2);
 if (behavior==='move' && first) execFileSync('git',['-C',base+'/advance','push','origin','HEAD:refs/heads/main']);
 const names=args[args.indexOf('--files')+1].split(',');
+const report=args[args.indexOf('--report')+1];
 const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
+const resume=report.includes('/continuation-');
+const stoppedFlake=behavior.startsWith('flake-stop');
+if (behavior==='invalid-receipt' || (behavior==='flake-stop-invalid' && resume)) {
+ fs.writeFileSync(report, JSON.stringify({results:{file:names[0],pass:false}}));
+ process.exit(1);
+}
+if (behavior==='mini2-unavailable' || (behavior==='flake-stop-unavailable' && resume)) {
+ fs.writeFileSync(report, JSON.stringify({results:names.map(file=>({file,pass:false,status:'INFRA RETRYABLE',
+   reason:'host-unreachable',exit:null,error:'REMOTE_UNAVAILABLE',durationSec:0,place:'mini2'}))}));
+ process.exit(75);
+}
 if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
 if (behavior==='baseline-dirty' && !candidate) fs.appendFileSync('task.txt','fixture dirty baseline\\n');
 if (behavior==='isolation-unavailable' && candidate && !first) process.exit(3);
@@ -125,11 +137,12 @@ if (behavior==='not-run') {
  process.exit(0);
 }
 const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate)
- || (['flake','flake-stop','mixed-flake','isolation-unavailable','isolation-dirty'].includes(behavior) && candidate && first);
+ || ((stoppedFlake || ['flake','mixed-flake','isolation-unavailable','isolation-dirty'].includes(behavior)) && candidate && first);
 const results=names.map(file=>{
- if (behavior==='flake-stop' && first && file==='other-scenarios.mjs')
-  return {file,pass:false,status:'NOT RUN',reason:'prior-failure',exit:null,error:null,place:'devbox'};
- const bad=failed || behavior==='mixed-flake' && candidate && file==='other-scenarios.mjs';
+ if (stoppedFlake && first && file!=='pipeline-invariants.mjs')
+  return {file,pass:false,status:'NOT RUN',reason:'prior-failure',exit:null,error:null,place:file==='mini2-scenarios.mjs'?'mini2':'devbox'};
+ const bad=failed || behavior==='mixed-flake' && candidate && file==='other-scenarios.mjs'
+  || behavior==='flake-stop-fail' && file==='other-scenarios.mjs';
  return {file,pass:!bad,exit:timedOut?null:bad?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}; });
 fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results}));
 if (results.some(row=>!row.pass)) process.exit(1);
@@ -281,7 +294,7 @@ console.log('usage: good');
   for (const behavior of ['fail', 'local']) {
     const failing = fixture(`R-${behavior}`, behavior);
     const bad = await failing.invoke();
-    assert.match(bad.lines, /GATE FAIL/);
+    assert.match(bad.lines, behavior === 'fail' ? /GATE RETRY.*missing or invalid suite receipt/ : /GATE FAIL/);
     assert.equal(failing.remoteHead(), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
   }
@@ -313,6 +326,28 @@ console.log('usage: good');
   assert.equal(continuedArgs.length, 4);
   assert.equal(continuedArgs.at(-1)[continuedArgs.at(-1).indexOf('--files') + 1], 'other-scenarios.mjs');
   assert.ok(!continuedArgs.at(-1).includes('--stop-on-failure'));
+  for (const [behavior, expected, count] of [
+    ['invalid-receipt', /GATE RETRY.*expected a results array/, 1],
+    ['mini2-unavailable', /GATE RETRY.*mini2: host-unreachable/, 1],
+    ['flake-stop-invalid', /GATE RETRY.*invalid continuation receipt/, 4],
+    ['flake-stop-unavailable', /GATE RETRY.*mini2: host-unreachable/, 4],
+    ['flake-stop-fail', /GATE FAIL.*run-all failed/, 5],
+  ]) {
+    const task = fixture(`R-${behavior}`, behavior, 'task.txt', undefined, { 'scripts/test/mini2-scenarios.mjs': '' });
+    const native = behavior.endsWith('unavailable');
+    const continuation = behavior.startsWith('flake-stop');
+    const suites = [(!native || continuation) && 'pipeline-invariants.mjs',
+      native ? 'mini2-scenarios.mjs' : continuation && 'other-scenarios.mjs'].filter(Boolean).join(',');
+    const verdict = await task.invoke({ suites, 'no-switch': true });
+    assert.match(verdict.lines, expected);
+    assert.doesNotMatch(verdict.lines, /rows\.filter/);
+    if (behavior !== 'flake-stop-fail') {
+      assert.equal(verdict.error?.exitCode, 75);
+      assert.doesNotMatch(verdict.lines, /BATCH REJECTED/);
+    } else assert.match(verdict.lines, /other-scenarios.mjs: pre-existing/);
+    assert.equal(log(task.dir, 'gate-log').match(/gate/g).length, count, 'only observed suite failures get a baseline');
+    assert.equal(task.remoteHead(), task.previous, 'incomplete or failing gate never pushes');
+  }
   for (const behavior of ['isolation-unavailable', 'isolation-dirty']) {
     const uncertain = fixture(`R-${behavior}`, behavior);
     const verdict = await uncertain.invoke();
