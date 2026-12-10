@@ -950,8 +950,14 @@ export function platform(profile, target, invoke, cache) {
     const { runningProcesses } = await coreInfo('processes');
     if (!Array.isArray(runningProcesses)) throw Error('unknown CoreDevice process inventory shape');
     const normalize = value => decodeURI(value.replace(/^file:\/\//, '').replace(/^\/private\/var\//, '/var/')).replace(/\/$/, '');
-    const prefix = normalize(app.url) + '/';
-    return runningProcesses.filter(row => typeof row.executable === 'string' && normalize(row.executable).startsWith(prefix))
+    const directory = normalize(app.url);
+    const prefix = directory + '/';
+    return runningProcesses.filter(row => {
+      if (typeof row.executable !== 'string') return false;
+      const executable = normalize(row.executable);
+      // Foreground checks need the main app; cleanup also needs nested services.
+      return includeServices ? executable.startsWith(prefix) : path.posix.dirname(executable) === directory;
+    })
       .map(row => {
         if (!Number.isInteger(row.processIdentifier) || row.processIdentifier < 1) throw Error('unverified CoreDevice PID');
         return row.processIdentifier;
