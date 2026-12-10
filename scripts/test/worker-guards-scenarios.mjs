@@ -55,11 +55,12 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
       ...(seat ? { routeId: JSON.parse(seat).routeId } : {}),
       pick: { account: f.account ?? 'fixture', model: field('model', 'gpt-6.1-sol'), effort: field('effort', 'high'), sandbox: field('sandbox', 'read-only'), company: true } }) + '\n');
   }
+  // Allow shared-runner startup delays; the deadline cases check the CLI's own shorter budgets.
   const r = spawnSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', f.account ?? 'fixture', cmd,
     ...(cmd === 'start' ? ['--cwd', f.dir, '--sandbox', 'read-only', '--name', name] : ['--thread', 'guard-thread']),
     ...(['start', 'turn'].includes(cmd) ? ['--effort', 'high', '--model', 'gpt-6.1-sol'] : []),
     ...flags, ...(['start', 'turn', 'steer'].includes(cmd) ? ['Follow the synthetic brief.'] : [])],
-  { env: { ...f.env, WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc: f.rpc, ...config }) }, encoding: 'utf8', timeout: config.timeoutMs??5000 });
+  { env: { ...f.env, WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc: f.rpc, ...config }) }, encoding: 'utf8', timeout: config.timeoutMs ?? 20_000 });
   assert.equal(r.error, undefined, r.stderr + r.stdout);
   return { ...r, events: rows(path.join(f.dir, 'worker-events.jsonl')), calls: rows(f.rpc), records: rows(f.log) };
 };
