@@ -78,6 +78,9 @@ def stage(source, destination, pin):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] in (['--help'], ['-h']):
+        print('Usage: dora-ios-ipa.py SOURCE DESTINATION PIN  (internal helper for res device dora-ios)')
+        sys.exit(0)
     os.umask(0o077)
     try:
         print(json.dumps(stage(*sys.argv[1:])))

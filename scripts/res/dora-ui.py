@@ -125,6 +125,9 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] in (['--help'], ['-h']):
+        print('Usage: dora-ui.py MODE BUNDLE NAME ...  (internal helper for res device dora-ios)')
+        sys.exit(0)
     try:
         print(json.dumps(main()))
     except Exception:
