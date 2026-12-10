@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
+import { recordLandingPublication } from '../lib/landing-equivalence.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 import { landingChainFile, followLandingChain } from '../lib/landing-chain.mjs';
 import { processIdentityActive } from '../lib/process-identity.mjs';
@@ -97,6 +98,71 @@ try {
   assert.equal(rows(path.join(ready.dir, 'board')).length, 3);
   for (const item of readyTasks) assert.equal(git(ready.remote, 'merge-base', '--is-ancestor', item.sha, readyRevision), '');
   assert.equal(resolveLandingTasks(readyOpts, ready).length, 0, 'published tasks are excluded using fresh origin/main');
+
+  const batchLedger = fs.readFileSync(path.join(ready.shared, 'rules-owner-ledger.md'), 'utf8');
+  for (const item of readyTasks) assert.ok(batchLedger.includes(
+    `published ${readyRevision} (orchestrator/${path.basename(path.dirname(item.tree))}) from ${item.sha}.`));
+
+  const equivalents = fixture('equivalence');
+  const done = (id, file = `${id}.md`, value = id) => {
+    const item = equivalents.task(id, file, value, 'alpha-scenarios.mjs');
+    const taskDir = path.join(equivalents.shared, 'tasks', id);
+    write(taskDir, 'report.md', 'DONE\n');
+    const tree = path.join(taskDir, 'worktree'); fs.renameSync(item.tree, tree);
+    return { tree, sha: item.sha, project: 'orchestrator', taskId: id };
+  };
+  const ancestry = done('ancestry');
+  const cherry = done('cherry'); write(cherry.tree, 'cherry2.md', 'cherry2'); commit(cherry.tree, 'second change');
+  const squash = done('squash'); write(squash.tree, 'squash2.md', 'squash2'); commit(squash.tree, 'second change');
+  const partial = done('partial'); write(partial.tree, 'partial2.md', 'not on main'); commit(partial.tree, 'second change');
+  const missing = done('missing');
+  const ledgerOnly = done('ledger-only'); const stale = done('stale-ledger');
+  const otherProject = done('other-project');
+  const revised = done('revised'); write(revised.tree, 'followup.md', 'new work'); commit(revised.tree, 'followup');
+  done('conflict', 'conflict.md', 'task side');
+  const merge = done('merge', 'merge-left.md', 'left');
+  git(merge.tree, 'checkout', '--detach', equivalents.previous);
+  write(merge.tree, 'merge-right.md', 'right'); const side = commit(merge.tree, 'right side');
+  git(merge.tree, 'checkout', '--detach', merge.sha);
+  git(merge.tree, 'merge', '--no-ff', '--no-commit', side);
+  write(merge.tree, 'merge-only.md', 'new merge content'); commit(merge.tree, 'merge with new content');
+
+  git(equivalents.live, 'fetch', ancestry.tree, ancestry.sha);
+  git(equivalents.live, 'merge', '--ff-only', ancestry.sha);
+  const treeEqual = done('tree-equal'); write(treeEqual.tree, 'ancestry.md', 'ancestry'); commit(treeEqual.tree, 'combine the same tree differently');
+  write(equivalents.live, 'tree-equal.md', 'tree-equal'); commit(equivalents.live, 'matching historical tree');
+  for (const name of ['cherry', 'cherry2', 'partial']) {
+    write(equivalents.live, `${name}.md`, name); commit(equivalents.live, `different subject for ${name}`);
+  }
+  for (const [name, value] of [['merge-left', 'left'], ['merge-right', 'right']]) {
+    write(equivalents.live, `${name}.md`, value); commit(equivalents.live, name);
+  }
+  for (const name of ['squash', 'squash2', 'main-only']) write(equivalents.live, `${name}.md`, name);
+  write(equivalents.live, 'conflict.md', 'main side');
+  const equivalentMain = commit(equivalents.live, 'aggregate publication');
+  git(equivalents.live, 'push', 'origin', 'HEAD:main');
+  git(equivalents.live, 'fetch', missing.tree, missing.sha);
+  recordLandingPublication(equivalents.shared, [stale], missing.sha);
+  recordLandingPublication(equivalents.shared, [ledgerOnly, revised, { ...otherProject, project: 'unrelated' }], equivalentMain);
+
+  const dryOpts = { ...readyOpts, 'dry-run': true, commit: `cherry=${git(cherry.tree, 'rev-parse', 'HEAD')}` };
+  const dryLines = [], dryLog = console.log;
+  const dirtyPath = path.join(squash.tree, 'untracked'); fs.writeFileSync(dirtyPath, 'preserve me');
+  const squashStatus = git(squash.tree, 'status', '--porcelain');
+  console.log = line => dryLines.push(line);
+  try { await land(dryOpts, equivalents); } finally { console.log = dryLog; }
+  assert.deepEqual(dryLines.filter(line => line.startsWith('SKIP ')), [
+    'SKIP ancestry: ancestry',
+    'SKIP cherry: patch-equivalent',
+    `SKIP ledger-only: ledger ${equivalentMain}`,
+    'SKIP squash: no-op merge',
+    'SKIP tree-equal: tree-equal',
+  ]);
+  assert.ok(dryLines.includes('BATCH MEMBERS conflict, merge, missing, other-project, partial, revised, stale-ledger'));
+  assert.equal(git(squash.tree, 'status', '--porcelain'), squashStatus);
+  assert.equal(fs.readFileSync(dirtyPath, 'utf8'), 'preserve me');
+  assert.throws(() => git(squash.tree, 'cat-file', '-e', equivalentMain), 'dry-run does not fetch into a task clone');
+  assert.equal(equivalents.gates().length, 0);
 
   const warningState = path.join(root, 'warning-state');
   const warningOptions = { live: ready.live, rulesMode: 'advisory', opts: { 'no-switch': true } };
@@ -198,6 +264,9 @@ try {
   assert.equal(git(failed.remote, 'ls-tree', '--name-only', 'main', 'bad-present.json'), '');
   assert.equal(git(failed.remote, 'show', 'main:good.md'), 'good');
   assert.equal(rows(path.join(failed.dir, 'board')).length, 1);
+  const splitLedger = fs.readFileSync(path.join(failed.shared, 'rules-owner-ledger.md'), 'utf8');
+  assert.ok(splitLedger.includes(`published ${dispositions[1].value} (orchestrator/good) from ${good.sha}.`));
+  assert.doesNotMatch(splitLedger, /orchestrator\/bad/);
   const splitItems = await readWorkerItems({ shared: failed.shared, includeDisposed: true });
   assert.equal(splitItems.find(row => row.id === badItem).disposition, undefined, 'rejected task stays pending');
   assert.equal(splitItems.find(row => row.id === goodItem).disposition.sha, dispositions[1].value);

@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { git, gitRun } from './lib/landing-git.mjs';
+import { git, gitRun, ancestor } from './lib/landing-git.mjs';
+import { landedTaskCheck, recordLandingPublication } from './lib/landing-equivalence.mjs';
 import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isMain } from './lib/is-main.mjs';
@@ -48,11 +49,6 @@ const masked = line => { const match = line.match(credentialLine); return match 
 const paths = output => output.split('\0').filter(Boolean);
 const head = (cwd, rev = 'HEAD') => git(cwd, 'rev-parse', '--verify', '--end-of-options', `${rev}^{commit}`);
 const delta = (cwd, before, after) => paths(git(cwd, 'diff', '--name-only', '-z', '--no-renames', before, after, '--'));
-const ancestor = (cwd, before, after) => {
-  const r = gitRun(cwd, ['merge-base', '--is-ancestor', before, after]);
-  if (r.status === 0 || r.status === 1) return r.status === 0;
-  throw Error('could not check revision ancestry');
-};
 function resolveTask(task) {
   const dir = fs.realpathSync(task);
   const repo = candidate => {
@@ -88,6 +84,8 @@ export function resolveLandingTasks(opts, { shared, live }) {
   }
   const main = automatic ? head(live, mainRef) : null;
   const origin = automatic ? git(live, 'remote', 'get-url', 'origin') : null;
+  const alreadyLanded = automatic ? landedTaskCheck({ live, main, shared }) : null;
+  const liveRoot = git(live, 'rev-parse', '--show-toplevel');
   const entries = [], used = new Set();
   for (const request of requested) {
     if (automatic) {
@@ -98,20 +96,23 @@ export function resolveLandingTasks(opts, { shared, live }) {
     try { resolved = resolveTask(request.task); }
     catch (error) { if (automatic) continue; throw error; }
     const { tree, task } = resolved;
-    if (tree === live || tree === git(live, 'rev-parse', '--show-toplevel')) throw Error('task cannot be the live kit checkout');
+    if (tree === live || tree === liveRoot) throw Error('task cannot be the live kit checkout');
     if (automatic && gitRun(tree, ['remote', 'get-url', 'origin']).stdout.trim() !== origin) continue;
     const commit = request.commit ?? commits.get(task) ?? commits.get(request.task) ?? 'HEAD';
     const sha = head(tree, commit);
     if (!ancestor(tree, sha, head(tree))) throw Error('--commit is not in the task worktree HEAD history');
-    if (automatic) {
-      if (gitRun(tree, ['cat-file', '-e', `${main}^{commit}`]).status !== 0)
-        git(tree, 'fetch', '--quiet', '--no-tags', '--', live, main);
-      if (ancestor(tree, sha, main)) continue;
+    const project = publicId(opts.project ?? 'orchestrator', 'project');
+    const taskId = publicId(task, 'task');
+    if (alreadyLanded) {
+      const reason = alreadyLanded({ tree, sha, project, taskId });
+      if (reason) {
+        if (opts['dry-run']) console.log(`SKIP ${taskId}: ${reason}`);
+        commits.delete(task); commits.delete(request.task);
+        continue;
+      }
     }
     if (used.has(task)) throw Error(`duplicate task ${task}`);
     used.add(task);
-    const project = publicId(opts.project ?? 'orchestrator', 'project');
-    const taskId = publicId(task, 'task');
     const message = opts.message ?? git(tree, 'show', '-s', '--format=%s', sha);
     entries.push({ tree, sha, taskId, project, message, taskDir: fs.realpathSync(request.task) });
     commits.delete(task); commits.delete(request.task);
@@ -502,7 +503,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     }
   }
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', SMOKE_PRECHECK: 'probe changed entries in the integrated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', SMOKE_PRECHECK: 'probe changed entries in the integrated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', PUBLICATION_LEDGER: 'record every published task SHA and batch SHA', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -662,6 +663,9 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       result(step, 'RETRY', 'origin/main advanced before push');
     }
     if (!pushed) throw Error(`origin/main kept moving; stopping without a successful push${pushAttempted && !opts['no-switch'] ? `; check pending hold ${hold}` : ''}`);
+
+    step = 'PUBLICATION_LEDGER';
+    result(step, 'OK', recordLandingPublication(fs.realpathSync(shared), accepted, pushed));
 
     if (opts['no-switch']) result('SWITCH', 'SKIP', '--no-switch');
     else {
