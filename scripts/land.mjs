@@ -223,10 +223,14 @@ async function explainGateFailures({ root, run, base, tip, rows, env, round, sig
   const snapshots = suiteInputSnapshots(root, base, registry.filter(suite => failed.includes(suite.name)));
   const flakeDir = path.join(path.dirname(run), 'flakes');
   fs.mkdirSync(flakeDir, { recursive: true, mode: 0o700 });
-  const isolatedArgs = (file, report) => ['--on', 'devbox', '--no-local-retry', '--files', file,
-    '--shards', '1', '--parallel', '1', ...(opts.priority ? ['--priority'] : []), '--report', report];
   const checkedRow = async (tree, revision, file, report) => {
-    const checked = await executeGate(tree, isolatedArgs(file, report), env, signal);
+    // During rollout, clean origin/main may not yet understand the new flag.
+    // It still runs its exact suite in isolation rather than failing to parse.
+    const priority = opts.priority && (tree === root || /(['"])--priority\1/.test(
+      fs.readFileSync(path.join(tree, 'scripts/test/run-all.mjs'), 'utf8')));
+    const args = ['--on', 'devbox', '--no-local-retry', '--files', file,
+      '--shards', '1', '--parallel', '1', ...(priority ? ['--priority'] : []), '--report', report];
+    const checked = await executeGate(tree, args, env, signal);
     signal.throwIfAborted();
     const receipts = readGateRows(report);
     const row = receipts?.length === 1 && receipts[0].file === file && receipts[0].place === suiteTarget(file) ? receipts[0] : null;
@@ -323,7 +327,7 @@ function planGate(root, run, base, tip, opts, evidence) {
   for (const [name, snapshot] of snapshots) {
     const proof = evidence.get(name);
     if (proof?.fingerprint === snapshot.fingerprint) reused.set(name, { ...proof.row,
-      status: proof.row.status === 'FLAKE' ? 'FLAKE' : 'REUSED', reusedFrom: proof.report, durationSec: 0 });
+      status: ['FLAKE', 'NOT RUN'].includes(proof.row.status) ? proof.row.status : 'REUSED', reusedFrom: proof.report, durationSec: 0 });
   }
   if (!opts['fresh-gate'] && expected.some(name => !reused.has(name))) {
     const missing = new Map([...snapshots].filter(([name]) => !reused.has(name)));
@@ -419,7 +423,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   if (head(root) !== tip || git(root, 'status', '--porcelain')) throw Error('test run changed the integration checkout');
   git(root, 'diff', '--check', base, tip, '--');
   const saved = saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
-  for (const row of rows) if (row.pass) evidence.set(row.file, { fingerprint: snapshots.get(row.file).fingerprint, row, report });
+  for (const row of rows) if (row.pass || notRun.includes(row.file)) evidence.set(row.file, { fingerprint: snapshots.get(row.file).fingerprint, row, report });
   result('SUITES', 'OK', `${rows.length - notRun.length} passing remote receipts${notRun.length ? `; ${notRun.length} accepted NOT RUN` : ''}`);
   result('GATE', notRun.length ? 'PASS with NOT RUN:' : 'OK', notRun.length ? `${notRun.join(', ')}; ${tip}` : tip);
   return { report, saved, rows, fingerprints: Object.fromEntries([...snapshots].map(([name, snapshot]) => [name, snapshot.fingerprint])) };

@@ -137,6 +137,12 @@ export function findSuiteReceipts(directory, root, revision, snapshots, subjects
     if (!ancestry.has(sha)) ancestry.set(sha, gitRun(root, ['merge-base', '--is-ancestor', sha, revision]).status === 0);
     return ancestry.get(sha);
   };
+  const subjectAncestry = new Map();
+  const covered = sha => {
+    if (!subjectAncestry.has(sha)) subjectAncestry.set(sha, subjects.some(pin => pin === sha ||
+      gitRun(root, ['merge-base', '--is-ancestor', sha, pin]).status === 0));
+    return subjectAncestry.get(sha);
+  };
   let tree;
   if (!fs.existsSync(directory)) return reused;
   for (const name of fs.readdirSync(directory).sort()) {
@@ -156,7 +162,7 @@ export function findSuiteReceipts(directory, root, revision, snapshots, subjects
     // task commit(s) must be part of this candidate, and the exact input
     // fingerprint must still match. Never accept arbitrary sibling runs.
     const subjectMatch = subjects.length && Array.isArray(receipt.subjects) && receipt.subjects.length &&
-      receipt.subjects.every(sha => /^[a-f0-9]{40,64}$/.test(sha) && subjects.includes(sha) && ancestor(sha));
+      receipt.subjects.every(sha => /^[a-f0-9]{40,64}$/.test(sha) && covered(sha) && ancestor(sha));
     if (!subjectMatch && !ancestor(receipt.revision) &&
         gitRun(root, ['rev-parse', `${receipt.revision}^{tree}`]).stdout.trim() !== (tree ??= git(root, 'rev-parse', `${revision}^{tree}`))) continue;
     reused.set(receipt.suite, { ...receipt.result, status: 'REUSED', durationSec: 0, log: null,

@@ -123,7 +123,7 @@ Passing remote suite receipts are content-addressed, read-only JSON files under
 `kit-landings/receipts`. A suite can print `SUITES REUSED` only when its suite source,
 transitive literal imports, subprocess/fixture paths, runner closure, invocation
 and Node version match a receipt from an ancestor commit, an identical tree, or a
-preflight for an exact task commit included in the candidate. Opaque
+preflight for a pinned task commit included in the candidate’s task history. Opaque
 module expressions and Python sibling imports use conservative wider closures.
 Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
 failed, local, flaky and NOT RUN receipts cannot supply a passing result. A partial
