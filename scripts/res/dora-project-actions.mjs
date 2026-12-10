@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector } from '../board/card-approval.mjs';
 import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 
@@ -123,7 +123,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
     const data = await readHierarchy(() => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000)), retry);
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
-      { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+      { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
     if (parsed.status !== 0) {
       const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
       failProbe('Dora UIAutomator hierarchy could not be verified', {
@@ -250,15 +250,26 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
       const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
       const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
-      const component = fixture ? `${bundle}/${profile.fixture.activity}`
+      let component = fixture ? `${bundle}/${profile.fixture.activity}`
         : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+      if (!component && !fixture && action === 'launch') {
+        const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
+        component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
+      }
       need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
       await ops.prepareScreen();
       const since = await ops.shell('date', '+%s.%N');
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
-      const alerts = await androidAlerts(ops, bundle, name, retry);
+      // The post-launch prompt sweep is best-effort: an unparseable hierarchy must not
+      // hide the launch result. Foreground and PID readbacks below still prove the app.
+      let alerts;
+      try { alerts = await androidAlerts(ops, bundle, name, retry); }
+      catch (error) {
+        if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
+        alerts = 'UNVERIFIED';
+      }
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });

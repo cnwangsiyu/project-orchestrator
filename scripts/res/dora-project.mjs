@@ -296,7 +296,7 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   const pending = openAndroidQuarantine(root, dir, context, prior);
   const receiptPath = evidencePath(dir, receipt);
   need(receiptPath.endsWith('.json') && receiptPath !== prior, 'use a new JSON reconciliation receipt');
-  const { serial, model, sdk, packages } = pending.record;
+  const { serial, model, sdk, packages, stages = [] } = pending.record;
   const checkCandidate = row => {
     need(row.serial === serial && row.model === model && (row.sdk === undefined || row.sdk === sdk),
       'Dora reconciliation will only inspect the quarantined phone');
@@ -317,13 +317,14 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   const session = { checkCandidate, guard, resume, serve: async ops => {
     await ops.checkpoint();
     await ops.checkedUsers();
-    await ops.recover(packages);
+    await ops.recover(packages, stages);
     recovered = true;
     await ops.checkpoint();
   } };
   check();
   const result = await runLease({ profile, serial, model, sdk, seconds: Math.min(900, profile.maxLeaseSec), session }, { assertRunning: check, call });
   const verified = result.status === 'PASS' && result.leaseVerified === true && recovered && result.cleanup.packages === 'all absent'
+    && (!stages.length || result.cleanup.staging === 'all absent')
     && result.cleanup.release === 'generation absent' && result.cleanup.disconnect === 'disconnected'
     && result.cleanup.adb === 'stopped' && result.cleanup.registration === 'deregistered';
   const saved = { ...result, ...context, status: verified ? 'PASS' : 'UNVERIFIED', receipt: receiptPath,
@@ -380,7 +381,8 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
-      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordLease: pending.recordLease, serve: async ops => {
+      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
+        recordLease: pending.recordLease, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
         const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, approveInstall, ops });
