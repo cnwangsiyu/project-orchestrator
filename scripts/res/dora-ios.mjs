@@ -24,6 +24,7 @@ const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode
 const unknown = 'UNVERIFIED';
 export const installTimeout = 122_000;
 export const maxInstallTimeout = 20 * 60_000;
+export const viewportTimeout = 5_000;
 // Upload plus server-side re-sign scales with the IPA: 122 s base plus 0.6 s
 // per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
 export const installTimeoutFor = bytes => Math.min(maxInstallTimeout,
@@ -207,6 +208,23 @@ export function privateBdc(profile) {
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
+  async function viewport(bundle, timeout) {
+    const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
+    const frames = new Map();
+    const findApp = node => {
+      if (!node || typeof node !== 'object') return;
+      if (/Application$/.test(node.type ?? node.elementType ?? '')) {
+        const rect = elementRect(node);
+        if (rect) frames.set(JSON.stringify([rect.x, rect.y, rect.width, rect.height]), rect);
+      }
+      for (const child of Object.values(node)) if (child && typeof child === 'object') findApp(child);
+    };
+    findApp(tree);
+    const rect = frames.values().next().value;
+    need(frames.size === 1 && rect.x === 0 && rect.y === 0 && rect.height > rect.width,
+      'BDC did not verify one full-screen portrait application viewport');
+    return { width: rect.width, height: rect.height };
+  }
   return {
     alertEvidence,
     async connect(target, serial, timeout) {
@@ -357,27 +375,24 @@ export function privateBdc(profile) {
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
     },
-    async point(bundle, opts, timeout) {
+    viewport,
+    async point(bundle, opts, timeout, verifiedScreenshot, evidence = () => {}) {
       if (opts['x-fraction'] !== undefined || opts['y-fraction'] !== undefined) {
         const fractions = [opts['x-fraction'], opts['y-fraction']];
         need(fractions.every(value => /^0\.\d{1,6}$/.test(value ?? '') && Number(value) > 0)
           && !['x', 'y', 'element-id', 'element-text', 'element-desc'].some(field => opts[field] !== undefined),
         'fractional tap needs only x/y fractions strictly inside the app viewport');
-        const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
-        const frames = new Map();
-        const findApp = node => {
-          if (!node || typeof node !== 'object') return;
-          if (/Application$/.test(node.type ?? node.elementType ?? '')) {
-            const rect = elementRect(node);
-            if (rect) frames.set(JSON.stringify([rect.x, rect.y, rect.width, rect.height]), rect);
-          }
-          for (const child of Object.values(node)) if (child && typeof child === 'object') findApp(child);
-        };
-        findApp(tree);
-        const rect = frames.values().next().value;
-        need(frames.size === 1 && rect.x === 0 && rect.y === 0 && rect.height > rect.width,
-          'BDC did not verify one full-screen portrait application viewport');
-        return fractions.map((value, index) => String(Math.round(Number(value) * (index ? rect.height : rect.width))));
+        const started = performance.now();
+        let size, source = 'live-viewport';
+        try { size = await viewport(bundle, Math.min(timeout, viewportTimeout)); }
+        catch (error) {
+          evidence({ viewportMs: Math.round(performance.now() - started), viewportResult: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'FAILED' });
+          if (error.code !== 'TIMEOUT' || !verifiedScreenshot) throw error;
+          size = verifiedScreenshot;
+          source = 'verified-screenshot';
+        }
+        evidence({ viewportMs: Math.round(performance.now() - started), viewportSource: source });
+        return fractions.map((value, index) => String(Math.floor(Number(value) * (index ? size.height : size.width))));
       }
       if (opts.x !== undefined || opts.y !== undefined) {
         need([opts.x, opts.y].every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid tap coordinates');

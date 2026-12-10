@@ -356,6 +356,7 @@ try {
   const metadataReply = path.join(tmp, 'metadata-reply'), metadataExit = path.join(tmp, 'metadata-exit');
   const alertReply = path.join(tmp, 'alert-reply'), alertExit = path.join(tmp, 'alert-exit');
   const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
+  const slowViewport = path.join(tmp, 'slow-viewport');
   const signalInstall = path.join(tmp, 'signal-install');
   const timeoutInstall = path.join(tmp, 'timeout-install');
   const download = path.join(tmp, 'download.ipa');
@@ -388,7 +389,7 @@ t.push({verb,args,home,overrides:Object.keys(process.env).filter(k=>k.startsWith
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataExit)}))process.exit(2);
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataReply)})){process.stdout.write(fs.readFileSync(${JSON.stringify(metadataReply)}));process.exit(0);}
 if(verb==='get-sysalert-text'){process.stdout.write(fs.readFileSync(${JSON.stringify(alertReply)}));process.exit(fs.existsSync(${JSON.stringify(alertExit)})?1:0);}
-if(verb==='get-element-tree'){process.stdout.write(fs.readFileSync(${JSON.stringify(treeReply)}));process.exit(fs.existsSync(${JSON.stringify(treeExit)})?1:0);}
+if(verb==='get-element-tree'){if(fs.existsSync(${JSON.stringify(slowViewport)}))await new Promise(resolve=>setTimeout(resolve,2000));process.stdout.write(fs.readFileSync(${JSON.stringify(treeReply)}));process.exit(fs.existsSync(${JSON.stringify(treeExit)})?1:0);}
 const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remote')});
 if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.writeFileSync(route,'fixture route');}
 if(verb==='disconnect')fs.rmSync(route,{force:true});
@@ -427,6 +428,18 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert.deepEqual(await client.point(trial.bundle, { 'element-text': 'Allow' }, 4000), ['25', '40']);
   fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeApplication', frame: '{{0, 0}, {402, 874}}' } }));
   assert.deepEqual(await client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '0.933' }, 4000), ['201', '815']);
+  const tapStarted = performance.now();
+  await client.tap(trial.bundle, ['201', '815'], 4000);
+  const bareTapMs = Math.round(performance.now() - tapStarted);
+  fs.writeFileSync(slowViewport, 'fixture');
+  let fallbackEvidence;
+  const coordinates = { 'x-fraction': '0.5', 'y-fraction': '0.933' };
+  assert.deepEqual(await client.point(trial.bundle, coordinates, 500, { width: 402, height: 874 },
+    value => { fallbackEvidence = value; }), ['201', '815']);
+  assert.equal(fallbackEvidence.viewportSource, 'verified-screenshot');
+  await assert.rejects(client.point(trial.bundle, coordinates, 500), /timed out/);
+  fs.unlinkSync(slowViewport);
+  console.log(`Synthetic BDC timing (not a device): bare tap ${bareTapMs} ms; slow viewport ${fallbackEvidence.viewportMs} ms before cached fallback`);
   await assert.rejects(client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '1.0' }, 4000), /strictly inside/);
   fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeWindow', frame: '{{0, 0}, {402, 874}}' } }));
   await assert.rejects(client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '0.933' }, 4000), /application viewport/);

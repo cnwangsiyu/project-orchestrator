@@ -11,7 +11,7 @@ import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from '
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
-import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
+import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
 import { pinnedIpaUrl, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
@@ -21,7 +21,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
   open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--fallback-url SAME_ROUTE_WITHOUT_QUERY]
-  screenshot --bundle BUNDLE --out /task/screen.png
+  screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
 const modelPattern = /^iPhone (?:[1-9]\d?)(?: (?:Plus|Pro|Pro Max|mini|Air|e))?$/;
@@ -57,7 +57,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -127,6 +127,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     return app;
   };
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
+  const verifiedScreens = new Map();
   function saveScreenshot(out, png) {
     need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
       && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
@@ -267,6 +268,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     async launch({ bundle, 'alert-proof': proof }) {
       timeFor(100_000);
       const app = await own(bundle);
+      verifiedScreens.delete(bundle);
       if (proof) alertPaths(proof);
       await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
       if (proof) {
@@ -280,6 +282,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     async 'open-url'({ bundle, url, 'fallback-url': fallback }) {
       timeFor(fallback ? 210_000 : 120_000);
       const app = await own(bundle);
+      verifiedScreens.delete(bundle);
       let parsed;
       if (typeof url === 'string' && /^[a-z][a-z0-9+.-]{0,63}:\/\/[^\s\\]+$/i.test(url)) {
         try { parsed = new URL(url); } catch { /* Do not echo an invalid URL. */ }
@@ -323,17 +326,32 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       need(await foreground(bundle, value => { evidence = value; }), 'the approved app is not in the foreground');
       return { bundle, foreground: true, evidence };
     },
-    async screenshot({ bundle, out }) {
+    async screenshot({ bundle, out, 'verify-viewport': verifyViewport }) {
       taskOutput(root, context, out, '.png', taskDir);
+      need(verifyViewport === undefined || verifyViewport === 'true', 'invalid screenshot viewport option');
       timeFor(120_000);
       await own(bundle);
+      let viewport;
+      if (verifyViewport) await observe(async timeout => {
+        try { viewport = await bdc.viewport(bundle, Math.min(timeout, viewportTimeout)); }
+        catch { /* Leave fallback unavailable when viewport could not be verified. */ }
+      });
       const png = await observe(async timeout => {
         need(await bdc.foreground(bundle, timeout), 'the approved app is not in the foreground');
         await gate();
         return bdc.screenshot(budget(20_000));
       });
       need(await foreground(bundle), 'the approved app left the foreground during capture');
-      return { bundle, screenshot: saveScreenshot(out, png) };
+      const screenshot = saveScreenshot(out, png);
+      verifiedScreens.delete(bundle);
+      if (viewport) {
+        const scale = png.readUInt32BE(16) / viewport.width;
+        if ([1, 2, 3].includes(scale) && png.readUInt32BE(20) === viewport.height * scale) {
+          verifiedScreens.set(bundle, { ...viewport, at: now(), sha256: screenshot.sha256 });
+          return { bundle, screenshot, viewport: { ...viewport, scale } };
+        }
+      }
+      return { bundle, screenshot };
     },
     async logs({ bundle, out, seconds = '10' }) {
       taskOutput(root, context, out, '.log', taskDir);
@@ -372,9 +390,19 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         need(!before.probe, 'Dora iOS could not verify the pre-tap alert state');
       } else await iosAlerts(bdc, bundle, app.name, observe);
       need(await foreground(bundle), 'test app is not in the foreground');
-      const point = await observe(timeout => bdc.point(bundle, opts, timeout));
+      const prior = verifiedScreens.get(bundle);
+      verifiedScreens.delete(bundle);
+      const cached = prior && now() - prior.at >= 0 && now() - prior.at <= 120_000 ? prior : undefined;
+      const timing = {};
+      (receipt.tapEvidence ??= []).push(timing);
+      const point = await observe(timeout => bdc.point(bundle, opts, timeout, cached, e => Object.assign(timing, e)));
+      if (timing.viewportSource === 'verified-screenshot') timing.screenshotSha256 = cached.sha256;
       need(await foreground(bundle), 'test app left the foreground before tap');
-      await observe(timeout => bdc.tap(bundle, point, timeout));
+      await observe(async timeout => {
+        const started = performance.now();
+        try { await bdc.tap(bundle, point, timeout); }
+        finally { timing.bdcTapMs = Math.round(performance.now() - started); }
+      });
       if (proof) {
         const after = await observe(timeout => bdc.alert(bundle, timeout));
         if (after.text) return { bundle, tapped: true, point, prompt: await captureAlert(bundle, proof, after, 0) };

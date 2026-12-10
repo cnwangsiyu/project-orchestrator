@@ -201,6 +201,27 @@ try {
     await f.clean();
   }
   {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    await f.actions.launch({ bundle });
+    f.bdc.viewport = async () => ({ width: 1, height: 1 });
+    const shot = await f.actions.screenshot({ bundle, out: path.join(dir, 'geometry.png'), 'verify-viewport': 'true' });
+    assert.equal(shot.viewport.scale, 1);
+    const cached = [];
+    f.bdc.point = async (_bundle, _opts, _timeout, prior, timing) => {
+      cached.push(prior);
+      if (prior) timing({ viewportSource: 'verified-screenshot', viewportMs: 500 });
+      return ['1', '1'];
+    };
+    await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
+    await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
+    assert.equal(cached[0].sha256, shot.screenshot.sha256);
+    assert.equal(cached[1], undefined);
+    assert.equal(f.receipt.tapEvidence[0].screenshotSha256, shot.screenshot.sha256);
+    assert(Number.isFinite(f.receipt.tapEvidence[0].bdcTapMs));
+    await f.clean();
+  }
+  {
     const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
     const artifact = path.join(dir, 'remote.ipa');
     const debugLog = path.join(dir, 'remote.log');
