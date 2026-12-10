@@ -524,8 +524,9 @@ and summed RSS counts shared pages once per process. CPU usage receipts
 include sampled process-tree CPU time.
 
 The outer lease also uses the generous memory ceiling, with a verified systemd
-scope when available and process-tree RSS sampling as a fallback. A sustained
-two-second overage ends the lease. Swap remains disabled in systemd scopes.
+scope when available. The supervisor always samples summed process-tree RSS; a
+sustained two-second overage ends the lease even when it has a systemd scope.
+Swap remains disabled in systemd scopes.
 The shard attempt receipt records the admission sample and reservation
 (`resourceReservation`) and the outer `runtimeResources` readback (or `rss-fallback`
 when systemd could not enforce the ceiling). The outer scope's weight uses the
