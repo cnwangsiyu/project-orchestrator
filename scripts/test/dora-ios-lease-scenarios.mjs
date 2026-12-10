@@ -111,7 +111,8 @@ try {
   await approve();
   await approve(appOpts, 'other-project');
   await approve({ ...appOpts, bundle: 'org.example.other' });
-  await assert.rejects(approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }), /protected/);
+  await approve({ ...appOpts, bundle: 'com.ss.iphone.ugc.TrillInhouse1' }); // local-protected IDs allowed on Dora (rules 2026-12-10.1)
+  await assert.rejects(approve({ ...appOpts, bundle: 'com.apple.Preferences' }), /Apple iOS bundles/);
   await approve({ ...appOpts, sha256: 'f'.repeat(64) }); // staging still checks the artifact digest
 
   for (const locked of [false, true]) {
