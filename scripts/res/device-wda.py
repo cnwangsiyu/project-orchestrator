@@ -362,18 +362,40 @@ class TestTap(BoundWda):
         except ReadbackError:
             return []  # Older WDA: use verified SpringBoard source for the actual decision.
 
-    def guard(self, bundle, pid, name):
+    def foreground_evidence(self, bundle, on_screen, locked, alert, launched_at_ms):
+        readback = dict(activeApps=[], frontmost=None, locked=locked if type(locked) is bool else 'UNVERIFIED',
+                        alert=alert)
+        if isinstance(on_screen, list):
+            for item in on_screen[:8]:
+                observed = item.get('bundleId') if isinstance(item, dict) else None
+                observed_pid = item.get('pid') if isinstance(item, dict) else None
+                if isinstance(observed, str) and re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+', observed) and len(observed) <= 254:
+                    kind = 'springboard' if observed == 'com.apple.springboard' else 'target' if observed == bundle else 'other-app'
+                    readback['activeApps'].append(dict(bundle=observed, pid=observed_pid if type(observed_pid) is int and observed_pid > 0 else None,
+                                                       kind=kind))
+            if len(on_screen) == len(readback['activeApps']) == 1:
+                readback['frontmost'] = readback['activeApps'][0]
+        elapsed = max(0, time.time_ns() // 1_000_000 - launched_at_ms) if type(launched_at_ms) is int else 'UNVERIFIED'
+        return dict(foregroundReadback=readback, elapsedSinceLaunchMs=elapsed)
+
+    def guard(self, bundle, pid, name, *, launched_at_ms=None, check_only=False):
         self.binding(bundle)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
+        front = on_screen[0] if isinstance(on_screen, list) and len(on_screen) == 1 else None
         if alert is not no_alert:
+            if check_only:
+                raise TapRefused('ALERT_PRESENT', alertKind='not-inspected', **self.foreground_evidence(
+                    bundle, on_screen, locked, dict(present=True, kind='not-inspected'), launched_at_ms))
             summary = alert_summary(alert.splitlines() if isinstance(alert, str) else [], name)
-            raise TapRefused('ALERT_PRESENT', buttons=self.buttons(), **summary)
-        if (not isinstance(on_screen, list) or len(on_screen) != 1
-                or on_screen[0].get('bundleId') != bundle or on_screen[0].get('pid') != pid
-                or locked is not False):
-            raise TapRefused('FOREGROUND_MISMATCH')
+            labels = self.buttons()
+            raise TapRefused('ALERT_PRESENT', buttons=labels, **summary, **self.foreground_evidence(
+                bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), launched_at_ms))
+        if (not isinstance(front, dict) or front.get('bundleId') != bundle
+                or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
+            raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(
+                bundle, on_screen, locked, dict(present=False), launched_at_ms))
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -518,7 +540,8 @@ class SystemAlert(TestTap):
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
             if req.get('verifyForeground'):
-                self.guard(req['bundle'], req['pid'], req['name'])
+                self.guard(req['bundle'], req['pid'], req['name'], launched_at_ms=req.get('launchedAtMs'),
+                           check_only=req.get('checkOnly') is True)
             return None
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
@@ -542,7 +565,8 @@ class SystemAlert(TestTap):
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
             refuse()
         if not any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps):
-            refuse(summary['alertKind'], reason='approved app not frontmost')
+            refuse(summary['alertKind'], reason='approved app not frontmost', **self.foreground_evidence(
+                bundle, apps, None, dict(present=True, kind=summary['alertKind'], buttons=labels), req.get('launchedAtMs')))
         if (len(apps) != 2
                 or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
                 or self.call('/wda/locked') is not False):

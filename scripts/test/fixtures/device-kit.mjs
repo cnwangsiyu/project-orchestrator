@@ -208,7 +208,8 @@ else if (tool === 'iproxy') {
 } else if (tool === 'sips') {
   const b = Buffer.alloc(58);
   b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
-  b[54] = s.captureBlack ? 0 : 255;
+  const wdaPixel = fs.readFileSync(args[3])[33];
+  b[54] = (wdaPixel === undefined ? s.captureBlack : wdaPixel === 0) ? 0 : 255;
   fs.writeFileSync(after('--out'), b);
 } else if (tool === 'codesign') {
   // Real codesign takes the prefix only as --extract-certificates=<prefix>; a separate

@@ -27,7 +27,7 @@ function transportArgs(calls) {
   return start.args.slice(3, start.args.indexOf('--env'));
 }
 
-withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle }) => {
+withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForegroundWait, calls, read, registryPath, bundle }) => {
   const id = 'iphone11', runner = 'org.example.shared.wda';
   blocked('LEASE_REQUIRED', 'wda-status', id);
   lease(id);
@@ -80,7 +80,36 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const blockedStart = calls().length;
   blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
-  update({ wdaAlert: undefined });
+  for (const flags of [[], ['--check-alerts-only']]) {
+    update({ wdaAlert: undefined, wdaSpringboardSamples: 1 });
+    const settleStart = calls().length;
+    const settled = pass('launch', id, '--bundle', bundle, ...flags);
+    assert.equal(settled.foreground, true);
+    const settleTrace = calls().slice(settleStart);
+    assert.equal(settleTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+    assert.equal(settleTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/apps/list').length, 2);
+    assert.ok(!settleTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  }
+  update({ wdaForeground: 'com.example.other', wdaForegroundPid: 444 });
+  const expiryStart = calls().length;
+  const expired = JSON.parse(blockedAfterForegroundWait('FOREGROUND_MISMATCH', 'launch', id, '--bundle', bundle).stdout);
+  assert.deepEqual(expired.details.foregroundReadback.frontmost, { bundle: 'com.example.other', pid: 444, kind: 'other-app' });
+  assert.deepEqual(expired.details.foregroundReadback.alert, { present: false });
+  assert.ok(Number.isFinite(expired.details.elapsedSinceLaunchMs));
+  const expiryTrace = calls().slice(expiryStart);
+  const checks = expiryTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/apps/list').length;
+  assert.ok(checks >= 2 && checks <= 8, `bounded foreground rechecks: ${checks}`);
+  assert.equal(expiryTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+  update({ wdaForeground: undefined, wdaForegroundPid: undefined, wdaSystemAlerts: [{
+    title: 'Fixture alert', buttons: ['OK'], activeApps: [{ bundleId: 'com.apple.springboard', pid: 150 }],
+  }] });
+  const foreignAlertStart = calls().length;
+  const foreignAlert = JSON.parse(blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle).stdout);
+  assert.deepEqual(foreignAlert.details.foregroundReadback.frontmost, { bundle: 'com.apple.springboard', pid: 150, kind: 'springboard' });
+  assert.deepEqual(foreignAlert.details.foregroundReadback.alert, { present: true, kind: foreignAlert.details.alertKind, buttons: ['OK'] });
+  assert.ok(Number.isFinite(foreignAlert.details.elapsedSinceLaunchMs));
+  assert.ok(!calls().slice(foreignAlertStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
+  update({ wdaSystemAlerts: undefined });
   const warmStart = calls().length;
   update({ wdaRunnerPid: 201 });
   assert.equal(pass('wda-status', id).sessionBound, true);
@@ -203,7 +232,10 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.deepEqual(coordinates.point, { x: 20, y: 40 });
   blocked('UI_TARGET_UNRESOLVED', ...tapArgs, '--target', 'point:414,40');
   update({ wdaLocked: true, ocrReads: 0 });
-  blocked('FOREGROUND_MISMATCH', ...tapArgs, '--target', 'text:60s');
+  const locked = JSON.parse(blocked('FOREGROUND_MISMATCH', ...tapArgs, '--target', 'text:60s').stdout);
+  assert.equal(locked.details.foregroundReadback.locked, true);
+  assert.equal(locked.details.foregroundReadback.frontmost.kind, 'target');
+  assert.equal(locked.details.elapsedSinceLaunchMs, 'UNVERIFIED', 'a standalone tap has no launch timestamp');
   assert.equal(read().ocrReads, 0, 'locked screen prevents OCR and input');
   update({ wdaLocked: false, wdaMatches: 1, wdaLabel: '60s' });
   assert.equal(pass(...tapArgs, '--target', 'text:60s').resolution, 'accessibility');
