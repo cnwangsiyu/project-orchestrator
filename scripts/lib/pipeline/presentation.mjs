@@ -24,6 +24,8 @@ import { supportsLegacyLargeContext } from '../trae-context.mjs';
 import { workerContextPolicy } from '../worker-context-policy.mjs';
 import { loginIssue, loginIssueText, loginToolProblemText } from '../company-login.mjs';
 import { NODE_CLI_BIN_DIR, SYSTEM_CLI_PATH } from '../node-cli-env.mjs';
+import { mainMiniHostname } from '../browser-host.mjs';
+import { nightEndsAt } from '../night-mode.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const browserReadOnly = 'Read-only by instruction: do not change the sites, apps, or source workspace. Create only task-owned verification state and requested reports or evidence.';
@@ -87,6 +89,11 @@ export function presentRoute(plan, view, context) {
     else if (ref) why.push(`Honoured exclusion ${selector}; REF ${ref}.`);
   }
   if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
+  if (t.browserHost) {
+    why.push(`Browser host ${t.browserHost}: only Claude-in-Chrome can prove the main mini; ordinary browser runtime readiness is not machine proof.`);
+    notes.push(`Run the printed launch on the main mini (${mainMiniHostname}); its loopback proof must match before any browser task action.`);
+    if (plan.kind === 'launch') notes.push('Scoped personal Claude quota is approved for this route; no new quota or reset/redemption card is needed.');
+  }
   if (plan.kind==='launch' && t.tier==='normal' && t.category!=='image-read' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
     why.push(seat.estimate.balance?.admission?.highPriority
       ? 'NORMAL company order 2026-12-07: modern Sol, TTADK, scoped Cursor and priority 5.6-Sol cannot serve; priority TRAE Astra is the next company rung.'
@@ -267,7 +274,13 @@ export function presentRoute(plan, view, context) {
     why.push(warning.text);tellUser.push(warning.text);
   }
   for(const gate of plan.gates.filter((g)=>g.state==='needsOK')) {
-    if(gate.kind==='personal-quota') needsUserOK.push(`personal quota: ${gate.scope?.accounts.join(',')??'reviewer'} needs the user's scoped OK${unknownCompany.length?`; company account state unknown or unavailable (${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')})`:''}`);
+    if (gate.kind === 'personal-quota' && t.browserHost && c?.accountId === 'claude' && gate.scope.accounts.includes('claude')) {
+      const nightEnds = nightEndsAt(snapshot.decisionAt);
+      const taskName = f.name ?? t.taskId;
+      needsUserOK.push(`${t.project} task orchestrator (owner) must send the user a scoped personal-Claude-quota approval card: ${taskName}, claude ${c.modelId} ${c.effort}, browser host ${t.browserHost}. No reset/redemption card.`
+        + (nightEnds ? ` Night mode: do not send before ${new Date(nightEnds).toISOString()}.` : '')
+        + ' If approved, record the actual card ID and expiry with approval.mjs add --account claude --ref <card-id> --until <expiry-ISO> -- <same route args>; rerun without --dry and with --user-ok <approval-id>.');
+    } else if(gate.kind==='personal-quota') needsUserOK.push(`personal quota: ${gate.scope?.accounts.join(',')??'reviewer'} needs the user's scoped OK${unknownCompany.length?`; company account state unknown or unavailable (${unknownCompany.map(a=>`${a.id}/${a.kind}`).join(', ')})`:''}`);
     if(gate.kind==='max-effort') needsUserOK.push('max effort');
     if(gate.kind==='capacity-decision') needsUserOK.push(gate.reason.text);
   }
@@ -323,6 +336,7 @@ export function presentRoute(plan, view, context) {
     const seatPatience=primary && strongDeadline ? patience : seatLow ? s.estimate.patienceMin??30 : null;
     const out={vendor,model:c.modelId,effort:c.effort,account:vendor==='claude'?undefined:an,company:company(a),sandbox:vendor==='claude'&&!isBrowserLane(task.category)?null:launchSandbox,
       launcher:vendor==='claude'?'claude-bg':'codex-worker',command:null,
+      ...(task.browserHost ? { browserHost: task.browserHost } : {}),
       approvalRef:executable ? (s.personalFallback?.quotaApproved ? s.personalFallback.approvalRef : f['user-ok'] ?? null) : null,
       astraApprovalRef: executable ? s.personalFallback?.astraApprovalRef ?? null : null,
       ...(window !== undefined ? { contextWindow: window, autoCompactTokenLimit: contextPolicy.model_auto_compact_token_limit } : {})};
@@ -341,7 +355,7 @@ export function presentRoute(plan, view, context) {
       const reportFile = `${taskDir}/report${suffix}.md`;
       const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
       const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile,
-        ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, routeArgs } : {}) });
+        ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, browserHost: task.browserHost, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
       out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
         'claude','--bg','--remote-control',...(browserScope ? ['--chrome'] : []),'--permission-mode','bypassPermissions','-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
@@ -533,7 +547,7 @@ export function presentRoute(plan, view, context) {
       if (issue) why.push(loginIssueText(issue, true));
     }
   }
-  if(companyDevice(snapshot)&&plan.reason?.code !== 'DAY_QUOTA_EXHAUSTED'&&!['personal-main-capacity','attempt-reconciliation','hub-draining'].includes(plan.trigger)&&(plan.kind==='defer' || (plan.kind==='blocked' && plan.gates.some(g=>g.kind==='personal-quota')))) {
+  if(!t.browserHost&&companyDevice(snapshot)&&plan.reason?.code !== 'DAY_QUOTA_EXHAUSTED'&&!['personal-main-capacity','attempt-reconciliation','hub-draining'].includes(plan.trigger)&&(plan.kind==='defer' || (plan.kind==='blocked' && plan.gates.some(g=>g.kind==='personal-quota')))) {
     const reset=plan.deferUntil??Math.min(...snapshot.accounts.filter(company).map(a=>known(a.denialResetAt)).filter(at=>at>snapshot.decisionAt));
     const question=`No company lane can start now. Use personal quota now, or wait until ${Number.isFinite(reset)?new Date(reset).toISOString():'company lane progress'}?`;
     needsUserOK.push(question);tellUser.push(question);

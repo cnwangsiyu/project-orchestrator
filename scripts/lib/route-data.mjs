@@ -153,7 +153,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   }
   // Runtime removal and host disconnects must be visible even inside the quota
   // cache TTL. Offline replay uses its supplied facts and never probes this host.
-  if (live && !prior && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
+  if (live && !prior && !parsed.browserHost && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
     const profile = profiles[a.name];
     if (['ttadk', 'chatgpt'].includes(a.kind ?? profile?.kind ?? 'chatgpt')) {
       try { a.browserRuntime = readBrowserRuntime(a.name, profile, { desktop: parsed.category === 'computer-use' }); }
@@ -469,7 +469,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     ...(savedQueueChoice?{queueOwnerChoice:savedQueueChoice}:{}),
     flags:canonicalPathOptions({...flags}, parsed.needsRes === true),
     projectProfiles,
-    allowedOrigins: ['browser', 'ui-browser'].includes(parsed.category) ? [...BROWSER_ORIGINS, ...array(projectConfig.browserOrigins), ...(parsed.category === 'ui-browser' ? ['localhost', '127.0.0.1'] : []), ...parsed.allowedOrigins] : parsed.allowedOrigins,
+    allowedOrigins: !parsed.browserHost && ['browser', 'ui-browser'].includes(parsed.category) ? [...BROWSER_ORIGINS, ...array(projectConfig.browserOrigins), ...(parsed.category === 'ui-browser' ? ['localhost', '127.0.0.1'] : []), ...parsed.allowedOrigins] : parsed.allowedOrigins,
     floor: { profileIds: [], previousAttemptIds: [], relationVersion: VERSION, historyStatus: attempts.length || !parsed.failures ? 'KNOWN' : 'UNKNOWN' } });
   const finish = snapshot => {
     const unknownToolChannels = attempts.filter(a=>a.failureKind==='tool' && !snapshot.accounts.some(p=>p.id===a.actual?.accountId));

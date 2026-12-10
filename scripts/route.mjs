@@ -24,8 +24,8 @@ import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactC
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv[2] === 'help') {
-  console.log('usage: route.mjs <category> [options]\n--needs-steering: use a steerable worker for tasks that need mid-turn input.\n--allow-low-priority-queue: allow an exhausted provider queue when no qualified alternative can start.\nbrowser | ui-browser: --browser-origins <comma list of hosts or HTTP(S) origins> (required; --origins is an alias)\nbrowser: --browser-kind page|poll (default page; poll only reads status on a timer). Re-run after a tool failure with --exclude-account; use the full printed Claude launch, never pick its model by hand. See the browser row in references/model-evidence.md.\ncomputer-use: --computer-use-apps <comma list of bundle IDs> (--apps is an alias)\nBrowser origins and desktop apps are carried into the worker launch and --route-args. Never infer sites from a brief.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine and give the URL/expected token in the brief; prove the machine in a new tab before task actions.\nUse --table for categories and references/worker-operations.md for task flags.');
-  console.log('Exclusions: --exclude-account/model/lane SELECTORS --exclude-reason REF[,REF]. Unverified selectors are checked against fresh routing evidence.');
+  console.log('usage: route.mjs <category> [options]\n--needs-steering: use a steerable worker for tasks that need mid-turn input.\n--allow-low-priority-queue: allow an exhausted provider queue when no qualified alternative can start.\nbrowser | ui-browser: --browser-origins <comma list of hosts or HTTP(S) origins> (required; --origins is an alias)\nbrowser | ui-browser: --browser-host mini (require main-mini proof via Claude-in-Chrome)\nbrowser: --browser-kind page|poll (default page; poll only reads status on a timer). Re-run after a tool failure with --exclude-account; use the full printed Claude launch, never pick its model by hand. See the browser row in references/model-evidence.md.\ncomputer-use: --computer-use-apps <comma list of bundle IDs> (--apps is an alias)\nBrowser origins and desktop apps are carried into the worker launch and --route-args. Never infer sites from a brief.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine and give the URL/expected token in the brief; prove the machine in a new tab before task actions.\nUse --table for categories and references/worker-operations.md for task flags.');
+  console.log('Exclusions: --exclude-account/model/lane SELECTORS --exclude-reason REF[,REF]. Browser evidence: capability:browser-host-proof, capability:browser-runtime, or a scoped worker receipt. Unverified selectors are rechecked.');
   console.log('Independent review: --review-class A|B|C|D --review-reason REASON (or --user-requested-review REF), --review-scope FEATURE and --artifact-ref ACCEPTED_BUILD. See references/review-rubric.md for the brief fields.');
   process.exit(0);
 }
@@ -68,7 +68,7 @@ try {
     }
     const owner = launcherIdentity(task.flags.owner).sessionId;
     const input = {...task,owner:owner??'UNKNOWN'};
-    const checked = (task, now) => checkExclusionEvidence(task,{now});
+    const checked = (task, now, snapshot) => checkExclusionEvidence(task,{now,snapshot});
     const acquire = evidence => {
       const unverified = evidence.some(e => !e.ref);
       return acquireDispatchRoute(input, {root, refreshExclusions:unverified,
@@ -76,11 +76,11 @@ try {
     };
     const initialEvidence = checked(input,Number(process.env.ROUTE_NOW ?? Date.now()));
     let context = await acquire(initialEvidence);
-    let evidence = checked(context.task,context.now);
+    let evidence = checked(context.task,context.now,context.snapshot);
     // Evidence can expire while the providers are being sampled.
     if (evidence.some((e,i) => !e.ref && initialEvidence[i]?.ref)) {
       context = await acquire(evidence);
-      evidence = checked(context.task,context.now);
+      evidence = checked(context.task,context.now,context.snapshot);
     }
     context.exclusions = evidence.map(({ selector, ref, suppliedRefs }) => ({ selector, ref, suppliedRefs,
       status:ref ? 'verified' : 'warned' }));
