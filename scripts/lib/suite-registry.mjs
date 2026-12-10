@@ -85,10 +85,14 @@ export function landingSuites(registry, files, root) {
     }
     if (file.startsWith('scripts/')) {
       const stem = path.basename(file).replace(/\.[^.]+$/, '').replace(/-hook$/, '');
-      const matches = registry.filter(s => s.name.startsWith(`${stem}-`));
+      const family = file === 'scripts/mini2-run.mjs' ? 'mini2' : stem;
+      const matches = registry.filter(s => !s.targeted && s.name.startsWith(`${family}-`));
+      if (matches.length) { for (const s of matches) named.add(s.name); continue; }
+      // For an internal helper with no family suite, use its actual callers
+      // before escalating to a whole sweep. Do not pull every consumer of a
+      // shared runner into a gate when its own family exercises that runner.
       const related = root ? selectChangedSuites(root, registry.filter(s => !s.targeted).map(s => s.name), [file]) : [];
-      if (!matches.length && !related.length) return null;
-      for (const s of matches) named.add(s.name);
+      if (!related.length) return null;
       for (const name of related) named.add(name);
     } else if (!/\.md$/.test(file)) return null;
   }
