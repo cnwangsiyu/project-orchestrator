@@ -192,6 +192,16 @@ try {
   await save({ ...asked, deviceTestAlerts: ['legacy annotation'] }, answered);
   assert.equal((await read()).refusal({ testSha256: alpha }), null);
   assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
+  assert.equal((await read()).evaluate({ testSha256: alpha }).scope.alerts, false);
+  const alertGrant = ['camera', 'photos', 'photos-full-access'];
+  await save({ ...asked, deviceTestAlerts: alertGrant, deviceUninstall: true }, answered);
+  assert.deepEqual((await read()).evaluate({ testSha256: alpha, uninstall: true }).scope.alerts, alertGrant);
+  for (const invalid of [['camera', 'legacy annotation'], ['photos-full-access'], 'true', false]) {
+    await save({ ...asked, deviceTestAlerts: alertGrant, deviceUninstall: true }, { ...answered, deviceTestAlerts: invalid });
+    card = await read();
+    assert.equal(card.refusal({ testSha256: alpha, uninstall: true }), null);
+    assert.equal(card.evaluate({ testSha256: alpha, uninstall: true }).scope.alerts, false);
+  }
   await save({ ...asked, deviceUninstall: true }, { ...answered, deviceUninstall: false });
   assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
   await save(asked, { ...answered, deviceUninstall: true });

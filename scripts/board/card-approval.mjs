@@ -31,9 +31,6 @@ function scopeFields(row) {
     ['uiTargets', ['deviceTestUiTargets'], value => Array.isArray(value) && value.every(parseUiSelector)],
     ['textValues', ['deviceTestText'], value => Array.isArray(value) && value.every(item => textLine(item) && [...item].length <= 64)],
     ['textField', ['deviceTestTextField'], value => parseUiSelector(value)?.[0] === 'id'],
-    ['alerts', ['deviceTestAlerts'], value => typeof value === 'boolean' || Array.isArray(value)
-      && value.length && value.every(kind => alertKinds.has(kind))
-      && (!value.includes('photos-full-access') || value.includes('photos'))],
     ['uninstall', ['deviceUninstall'], value => typeof value === 'boolean'],
     ['submit', ['deviceTestSubmit'], value => typeof value === 'boolean'],
     ['doraRenew', ['deviceTestDoraRenew'], value => typeof value === 'boolean'],
@@ -47,7 +44,17 @@ function scopeFields(row) {
     if (!present.length) continue;
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
-    scope[field] = ['bundle', 'transport', 'textField', 'alerts', 'uninstall', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
+    scope[field] = ['bundle', 'transport', 'textField', 'uninstall', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
+  }
+  // Older cards used this field as an annotation. An unrecognized value
+  // must not grant alerts (or inherit a grant), but must not invalidate pins
+  // or other independently checked permissions on the same card.
+  if (Object.hasOwn(row, 'deviceTestAlerts')) {
+    const value = row.deviceTestAlerts;
+    const valid = typeof value === 'boolean' || Array.isArray(value) && value.length > 0
+      && value.every(kind => alertKinds.has(kind))
+      && (!value.includes('photos-full-access') || value.includes('photos'));
+    scope.alerts = valid ? value : false;
   }
   return scope;
 }
