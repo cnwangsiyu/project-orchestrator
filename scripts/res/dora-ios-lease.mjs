@@ -19,6 +19,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
+  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -29,12 +30,12 @@ const json = data => JSON.stringify(data, null, 2) + '\n';
 const unsupported = {
   record: 'Dora iOS recording is unsupported',
   screenrecord: 'Dora iOS recording is unsupported',
-  'open-url': 'BDC open-scheme cannot guarantee dispatch to the approved bundle',
   'ui-dump': 'BDC has no verified bundle-bound iOS element tree',
 };
 const actionOptions = {
   install: ['bundle', 'artifact', 'sha256'],
   launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'],
+  'open-url': ['bundle', 'url'],
   logs: ['bundle', 'out'],
   tap: ['bundle'], text: ['bundle', 'value'], swipe: ['bundle', 'from-x', 'from-y', 'to-x', 'to-y'], alert: ['bundle'],
   screenshot: ['bundle', 'out'], reboot: [], renew: ['minutes'], release: [],
@@ -69,8 +70,10 @@ function parse(verb, args, client = true) {
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
-  need(Boolean(opts.url) === Boolean(opts['url-receipt']), 'Dora URL install requires a pre-verified URL receipt');
-  if (opts.url) pinnedIpaUrl(opts.url);
+  if (verb === 'install') {
+    need(Boolean(opts.url) === Boolean(opts['url-receipt']), 'Dora URL install requires a pre-verified URL receipt');
+    if (opts.url) pinnedIpaUrl(opts.url);
+  }
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
   if (opts.model) need(validModel(opts.model), 'Dora iOS requires a supported iPhone other than iPhone 15 Pro Max');
   if (opts.os) need(versionPattern.test(opts.os), 'Dora iOS requires a supported iOS version');
@@ -272,6 +275,28 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       return { bundle, outcome: 'ACKNOWLEDGED', alerts };
+    },
+    async 'open-url'({ bundle, url }) {
+      timeFor(120_000);
+      const app = await own(bundle);
+      let parsed;
+      if (typeof url === 'string' && /^[a-z][a-z0-9+.-]{0,63}:\/\/[^\s\\]+$/i.test(url)) {
+        try { parsed = new URL(url); } catch { /* Do not echo an invalid URL. */ }
+      }
+      const scheme = parsed?.protocol.slice(0, -1);
+      need(parsed && parsed.hostname && !parsed.username && !parsed.password && !parsed.port && !url.includes('#')
+        && !['http', 'https', 'file', 'data', 'javascript', 'tel', 'sms', 'mailto', 'facetime', 'itms', 'itms-apps', 'app-settings'].includes(scheme)
+        && app.urlSchemes?.includes(scheme), 'Dora open-url requires a custom URL scheme declared by the verified IPA');
+      await observe(async timeout => {
+        need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
+        await gate();
+        await guardApp(app);
+        await gate();
+        await bdc.openUrl(bundle, url, budget(35_000));
+      });
+      let evidence;
+      need(await foreground(bundle, value => { evidence = value; }), 'the owned app was not verified in the foreground after URL dispatch');
+      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence };
     },
     async terminate({ bundle }) {
       timeFor(100_000);

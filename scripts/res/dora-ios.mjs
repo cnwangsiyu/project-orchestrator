@@ -290,6 +290,9 @@ export function privateBdc(profile) {
     async launch(bundle, timeout) {
       await run(['launch', '--bundleId', bundle, ...flags(timeout)], timeout);
     },
+    async openUrl(bundle, url, timeout) {
+      await run(['open-scheme', '--bundleId', bundle, '--url', url, '--option', 'json', ...flags(timeout)], timeout);
+    },
     async foreground(bundle, timeout, record) {
       const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
       return foregroundIs(output.toString().trim(), bundle, record);

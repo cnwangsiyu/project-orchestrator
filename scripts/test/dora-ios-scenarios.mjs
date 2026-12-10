@@ -478,6 +478,8 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   const urlReply = await client.installStaged('/never-send-local-path.ipa', 4000, undefined, ipaUrl);
   assert.equal(urlReply.outcome, 'ACKNOWLEDGED');
   await client.launch(trial.bundle, 4000);
+  const fixtureUrl = 'fixture://openShoot?sticker_id=123';
+  await client.openUrl(trial.bundle, fixtureUrl, 4000);
   assert(await client.foreground(trial.bundle, 4000));
   await client.terminate(trial.bundle, 4000);
   assert.equal(await client.processExists(trial.bundle, 4000), false);
@@ -524,6 +526,8 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert(await timed.disconnect()); assert(await timed.close());
 
   const calls = JSON.parse(fs.readFileSync(trace));
+  assert.deepEqual(calls.find(row => row.verb === 'open-scheme').args.slice(0, 7),
+    ['open-scheme', '--bundleId', trial.bundle, '--url', fixtureUrl, '--option', 'json']);
   const installCalls = calls.filter(row => row.verb === 'install');
   assert.deepEqual(installCalls.map(row => row.args[row.args.indexOf('--timeout') + 1]), ['2', '2', '2', '1']);
   assert(installCalls.slice(0, 3).every(row => !row.args.includes('--log')));

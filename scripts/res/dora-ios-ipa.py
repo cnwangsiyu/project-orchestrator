@@ -64,6 +64,16 @@ def stage(source, destination, pin):
                       version=plist['CFBundleShortVersionString'], build=plist['CFBundleVersion'], executable=executable)
         if any(not isinstance(value, str) or not 0 < len(value) <= 255 or not value.isprintable() for value in result.values()):
             raise ValueError('invalid app metadata')
+        url_types = plist.get('CFBundleURLTypes')
+        if isinstance(url_types, list):
+            schemes = {
+                scheme.lower()
+                for kind in url_types if isinstance(kind, dict) and isinstance(kind.get('CFBundleURLSchemes'), list)
+                for scheme in kind['CFBundleURLSchemes']
+                if isinstance(scheme, str) and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9+.-]{0,63}', scheme)
+            }
+            if 0 < len(schemes) <= 128:
+                result['urlSchemes'] = sorted(schemes)
         return result
 
 

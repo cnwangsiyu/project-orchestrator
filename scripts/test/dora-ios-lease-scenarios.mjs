@@ -101,6 +101,44 @@ try {
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
   {
+    const url = 'fixturescheme://openShoot?sticker_id=123';
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    let checks = [], staysForeground = true, isForeground = true;
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      checks.push('foreground');
+      evidence?.({ bundleMatches: Number(isForeground) });
+      return isForeground;
+    };
+    f.bdc.openUrl = async (id, target) => {
+      assert.deepEqual([id, target], [bundle, url]);
+      checks.push('open-url');
+      isForeground = staysForeground;
+    };
+    await assert.rejects(f.actions['open-url']({ bundle, url }), /no verified install/);
+    await f.actions.install(appOpts);
+    for (const wrong of ['https://example.test', 'other://openShoot', 'fixturescheme://user@openShoot', url + '#fragment']) {
+      await assert.rejects(f.actions['open-url']({ bundle, url: wrong }), /declared by the verified IPA/);
+    }
+    assert.deepEqual(checks, []);
+    isForeground = false;
+    await assert.rejects(f.actions['open-url']({ bundle, url }), /before URL dispatch/);
+    assert.deepEqual(checks, ['foreground']);
+    checks = [];
+    isForeground = true;
+    assert.deepEqual(await f.actions['open-url']({ bundle, url }), { bundle, scheme: 'fixturescheme',
+      outcome: 'ACKNOWLEDGED', foreground: true, evidence: { bundleMatches: 1 } });
+    assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
+    staysForeground = false;
+    checks = [];
+    await assert.rejects(f.actions['open-url']({ bundle, url }), /after URL dispatch/);
+    assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+  }
+  {
     const f = fixture();
     await f.actions.install(appOpts);
     const observation = { text: 'Fixture would like your location\nThe test uses this permission.',
@@ -303,7 +341,7 @@ try {
 bundle, filename, variant = sys.argv[1:]
 app = 'Payload/Fixture.app/'
 with zipfile.ZipFile(filename, 'w') as z:
- z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture'), fmt=plistlib.FMT_BINARY))
+ z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture', CFBundleURLTypes=[dict(CFBundleURLSchemes=['FixtureScheme', 'invalid scheme'])]), fmt=plistlib.FMT_BINARY))
  z.writestr(app + 'Fixture', b'fixture executable')
  if variant: z.writestr(variant, b'other')`;
   // The provider client is unused while staging. Use the same private ZIP reader as production.
@@ -315,7 +353,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       if (variant) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
       else {
         const { ipa: staged, ...metadata } = await client.stage(ipa, pin);
-        assert.deepEqual(metadata, { ...identity, executable: 'Fixture' });
+        assert.deepEqual(metadata, { ...identity, executable: 'Fixture', urlSchemes: ['fixturescheme'] });
         assert(fs.readFileSync(staged).equals(fs.readFileSync(ipa)));
         await assert.rejects(client.stage(ipa, sha256), /card pin/);
       }
@@ -356,11 +394,11 @@ with zipfile.ZipFile(filename, 'w') as z:
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
   }) }) };
-  for (const verb of ['install', 'launch', 'terminate', 'get-current-app', 'screenshot', 'renew', 'release', 'dora-lease']) {
+  for (const verb of ['install', 'launch', 'open-url', 'terminate', 'get-current-app', 'screenshot', 'renew', 'release', 'dora-lease']) {
     assert(routesDoraIos(verb, 'dora-ios')); assert(!routesDoraIos(verb, 'iphone11'));
   }
   assert(!routesDoraIos('dora-run', 'dora-ios'));
-  for (const verb of ['open-url', 'record', 'screenrecord', 'ui-dump']) {
+  for (const verb of ['record', 'screenrecord', 'ui-dump']) {
     assert.equal((await doraLeaseCli(verb, [], config)).status, 'UNSUPPORTED');
   }
   assert.deepEqual(hits, []);
