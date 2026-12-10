@@ -11,6 +11,7 @@ import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNO
 import { doraDeviceLock, readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
+import { nativeAndroidInput, nativeAndroidScreen } from './dora-official.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -541,6 +542,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         providerDeadline = renewed;
         deadline = renewed;
         await checkpoint();
+        const expiresAt = new Date(renewed).toISOString();
+        session?.recordLease?.({ providerGeneration: sessionId, expiresAt });
+        (receipt.renewals ??= []).push({ expiresAt });
       };
       const recover = async packages => {
         for (const { bundle, sha256 } of packages) {
@@ -561,8 +565,23 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         need(await absentForAll(bundle), 'quarantined package still present; no removal on a different lease');
         await checkpoint();
       };
+      const nativeInput = async (args, beforeDispatch) => {
+        assertBudget(45_000);
+        await beforeDispatch?.();
+        await checkpoint();
+        await nativeAndroidInput(serial, args);
+        await checkpoint();
+      };
+      const nativeScreen = async () => {
+        assertBudget(55_000);
+        await checkpoint();
+        const data = await nativeAndroidScreen(serial);
+        await checkpoint();
+        return data;
+      };
       await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
+        nativeInput, nativeScreen,
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {

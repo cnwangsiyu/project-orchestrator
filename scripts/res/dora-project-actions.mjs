@@ -21,11 +21,11 @@ export const actionOptions = {
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
   keyevent: ['bundle', 'name', 'approved-card', 'key'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'x', 'y'],
-  text: ['bundle', 'name', 'approved-card', 'value', 'element-id', 'task-dir'],
-  swipe: ['bundle', 'name', 'approved-card', 'from-x', 'from-y', 'to-x', 'to-y', 'duration-ms'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'x', 'y', 'transport'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'element-id', 'task-dir', 'transport'],
+  swipe: ['bundle', 'name', 'approved-card', 'from-x', 'from-y', 'to-x', 'to-y', 'duration-ms', 'transport'],
   alert: ['bundle', 'name', 'approved-card', 'button'],
-  screenshot: ['bundle', 'name', 'approved-card', 'out'],
+  screenshot: ['bundle', 'name', 'approved-card', 'out', 'transport'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
   dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
 };
@@ -157,9 +157,10 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     need(/^[1-9]\d*$/.test(p), 'Dora app PID is unverified');
     return p;
   };
-  const shot = async (bundle, out, window) => {
+  const shot = async (bundle, out, window, native = false) => {
     window = await ops.foreground(bundle, true, window);
-    const png = await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
+    const png = native ? await probe('dora-native-screen', () => ops.nativeScreen())
+      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
     await ops.foreground(bundle, true, window);
     const capture = capturePng(png);
     await ops.checkpoint();
@@ -175,6 +176,10 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
     let name = opts.name;
     need(Object.hasOwn(actionOptions, action) && Object.entries(opts).every(([k, value]) => actionOptions[action].includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    need(opts.transport === undefined || opts.transport === 'native', 'unsupported Dora Android transport');
+    const native = opts.transport === 'native';
+    const dispatch = native ? (args, before) => probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, before)) : input;
+    const delivery = native ? { transport: 'native', deliveryStatus: 'sent', inputAcknowledged: false } : {};
     need(bundlePattern.test(bundle ?? '') && (!name || name.length <= 240), 'Dora requires a valid app package');
     if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
     const out = opts.out ? evidencePath(dir, opts.out) : undefined;
@@ -277,9 +282,9 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
       }
       const duration = opts['duration-ms'] ?? '300';
       need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
-      await input([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
+      await dispatch([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
       await ops.foreground(bundle, true);
-      result = { [action === 'tap' ? 'tapped' : 'swiped']: true, foreground: true };
+      result = { ...(!native && { [action === 'tap' ? 'tapped' : 'swiped']: true }), ...delivery, foreground: true };
     } else if (action === 'tap' || action === 'text') {
       const fixtureProbe = action === 'tap' && isFixture(profile, bundle, app.sha256, cardId) && selector === 'text:Dora Trial Fixture';
       const mode = action === 'text' ? 'ui-field' : fixtureProbe ? 'ui-fixture-tap' : 'ui-tap';
@@ -300,24 +305,25 @@ export function projectActions({ profile, context, board, dir, stage, ops, readA
         if (field && current.scope.textField) need(current.scope.textField === field, 'Dora text field changed before input');
       };
       if (action === 'tap') {
-        await input(['tap', ...point], beforeDispatch);
+        await dispatch(['tap', ...point], beforeDispatch);
         try {
-          const capture = await probe('post-tap-screenshot', () => shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`))));
-          result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
+          const capture = await probe('post-tap-screenshot', () => shot(bundle,
+            evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)), first.window, native));
+          result = { ...(!native && { tapped: true }), ...delivery, foreground: true, bounds: first.target.bounds, capture };
         } catch (error) {
-          if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, tapDispatch: 'INPUT_CONFIRMED' };
+          if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, tapDispatch: native ? 'SENT' : 'INPUT_CONFIRMED' };
           throw error;
         }
       } else {
-        await input(['text', opts.value.replaceAll(' ', '%s')], beforeDispatch);
+        await dispatch(['text', native ? opts.value : opts.value.replaceAll(' ', '%s')], beforeDispatch);
         const after = await readView(bundle, mode, selection, first.window, retry);
         const [l, t, r, b] = first.target.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
         need(after.target && equal(after.target.node, first.target.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
           'Dora editable field could not be reverified after input');
-        result = { textSent: true, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
+        result = { textSent: true, ...delivery, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
       }
     } else if (action === 'screenshot') {
-      result = { ...await shot(bundle, out), foreground: true };
+      result = { ...await shot(bundle, out, undefined, native), ...(native && { transport: 'native' }), foreground: true };
     } else if (action === 'keyevent') {
       const before = await ops.foreground(bundle, true);
       if (opts.key === 'POWER') ops.markPower(await ops.screenState());
