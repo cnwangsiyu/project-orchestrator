@@ -30,9 +30,10 @@ try {
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-10.1');
+  assert.equal(digest.version, '2026-12-10.2');
   assert.match(digest.worker, /Bundle IDs protected on local phones .* only as unattended\/no-login test builds .*; com\.apple\.\* stays refused\./);
-  assert.match(digest.worker, /Never overwrite or uninstall foreign\/protected\/account apps\./);
+  assert.match(digest.worker, /For locally protected Android packages, verify the compiled unattended BuildConfig marker on the exact staged APK SHA-256 before install; Android platform and vendor system packages stay refused\./);
+  assert.match(digest.worker, /Never overwrite an existing app or uninstall anything other than this lease's own journaled test install\./);
   assert.match(digest.text, /C-20261204-hard-company-sol.*TRAE Astra.*TRAE Sol.*TTADK Sol.*Cursor Astra\/Sol.*personal Astra\/Sol/);
   // User 2026-12-07: “5.6-Sol 排到有优先额度的 Astra 之前吧”.
   assert.match(digest.text, /serving TRAE Sol .*TTADK Sol.*scoped Cursor Sol.*priority TRAE 5\.6-Sol.*priority TRAE Astra/);

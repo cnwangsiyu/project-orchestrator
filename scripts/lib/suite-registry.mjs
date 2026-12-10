@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { selectChangedSuites } from './suite-selection.mjs';
 import { suiteNodeArgs } from './suite-direct-hint.mjs';
 
 const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
@@ -59,10 +60,15 @@ export function suiteRegistry(root, resTimeouts = {}) {
 // in that tool's family, falling back to the whole gate for cross-cutting code
 // or when there is no useful name match. This is deliberately not a proof of
 // test coverage; use --all for changes that need the whole fleet.
-export function landingSuites(registry, files) {
+export function landingSuites(registry, files, root) {
   const named = new Set();
   const add = predicate => registry.filter(predicate).forEach(s => named.add(s.name));
   for (const file of files) {
+    if (/\.md$/i.test(file)) continue;
+    if (file === 'scripts/test/run-all.mjs' || file === 'scripts/landing-cli.json' || /^scripts\/lib\/suite-/.test(file)) {
+      add(s => s.name === 'run-all-scenarios.mjs' || s.name === 'landing-concurrency-scenarios.mjs' || s.name === 'land-scenarios.mjs');
+      continue;
+    }
     const exact = registry.find(s => s.source === file);
     if (exact) { named.add(exact.name); continue; }
     if (file.startsWith('scripts/res/test/')) {
@@ -74,15 +80,21 @@ export function landingSuites(registry, files) {
     if (file.startsWith('scripts/res/')) {
       add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_') || s.name === 'res:output-shapes.mjs');
       const stem = path.basename(file).replace(/\.[^.]+$/, '');
-      add(s => s.name.startsWith(`${stem}-`));
+      add(s => s.name.startsWith(`${stem}-`) || (/^scripts\/res\/(?:res|mini2_control\.py|dynamic_capacity\.py)$/.test(file) && s.name === 'mini2-scenarios.mjs'));
       continue;
     }
     if (file.startsWith('scripts/')) {
       const stem = path.basename(file).replace(/\.[^.]+$/, '').replace(/-hook$/, '');
-      const matches = registry.filter(s => s.name.startsWith(`${stem}-`));
-      if (!matches.length) return null;
-      for (const s of matches) named.add(s.name);
+      const family = file === 'scripts/mini2-run.mjs' ? 'mini2' : stem;
+      const matches = registry.filter(s => !s.targeted && s.name.startsWith(`${family}-`));
+      if (matches.length) { for (const s of matches) named.add(s.name); continue; }
+      // For an internal helper with no family suite, use its actual callers
+      // before escalating to a whole sweep. Do not pull every consumer of a
+      // shared runner into a gate when its own family exercises that runner.
+      const related = root ? selectChangedSuites(root, registry.filter(s => !s.targeted).map(s => s.name), [file]) : [];
+      if (!related.length) return null;
+      for (const name of related) named.add(name);
     } else if (!/\.md$/.test(file)) return null;
   }
-  return named.size ? [...named].sort() : ['pipeline-invariants.mjs'];
+  return named.size ? [...named].sort() : registry.filter(s => s.name === 'pipeline-invariants.mjs').map(s => s.name);
 }

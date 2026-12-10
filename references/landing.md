@@ -3,6 +3,7 @@
 Run from the kit checkout (or use its absolute script path):
 
 ```sh
+node scripts/land.mjs --preflight --task "$PWD"  # worker, after committing
 node scripts/land.mjs --ready --dry-run
 node scripts/test/run-all.mjs --list-suites
 node scripts/land.mjs --ready
@@ -10,7 +11,7 @@ node scripts/land.mjs --tasks A,B,C --commit A=SHA --commit B=SHA --commit C=SHA
 node scripts/land.mjs --task /absolute/path/to/task-or-worktree --commit SHA --suites land-scenarios.mjs,res:test_bytecode.py
 ```
 
-`land` is the rules owner's publishing command, not a worker test command. It uses normal Git access, pushes to kit `origin/main` without force, and, for the installed submodule, updates the parent skills gitlink only after live smoke passes. Give it a task directory with a `worktree` child or one unambiguous Git checkout. Pass the intended worktree explicitly if there are multiple candidates. The commit defaults to its HEAD; an abbreviation resolves to a full commit once, before integration. The board defaults to `orchestrator`; use `--project` for a different board. `--message` records the landing summary and parent pin commit message; it does not rewrite the task commit.
+Except for `--preflight` and `--dry-run`, `land` is the rules owner's publishing command. It uses normal Git access, pushes to kit `origin/main` without force, and, for the installed submodule, updates the parent skills gitlink only after live smoke passes. Give it a task directory with a `worktree` child or one unambiguous Git checkout. Pass the intended worktree explicitly if there are multiple candidates. The commit defaults to its HEAD; an abbreviation resolves to a full commit once, before integration. The board defaults to `orchestrator`; use `--project` for a different board. `--message` records the landing summary and parent pin commit message; it does not rewrite the task commit.
 
 Prefer `--ready` when multiple kit fixes are ready. It scans `$RULES_SHARED/tasks` for
 task directories whose `report.md` starts with exactly `DONE`, resolves their kit worktrees
@@ -29,7 +30,7 @@ and the other landing options apply to all selected tasks.
 
 - The ready queue, detached chain state and isolated integration checkouts are under `$RULES_SHARED/kit-landings` (default shared dir: `~/.claude/orchestrator/_shared`). Checkouts and named suite receipts remain there for diagnostics. The checkout paths in a conflict message contain the conflicted index; do not resolve it in the live kit.
 - The default `--changed` gate selects related tests and falls back to the full gate for unclassified code changes. `--all` requests the full registry; `--suites` selects exact names from `run-all.mjs --list-suites`. For example, `res:build.mjs` uses the res harness, while `res:test_placement.py` uses isolated unittest discovery. All landing suites go through run-all with remote placement, explicit placement-sized shards and workers, and no local retries. One devbox is preferred; split only when two eligible smaller claims increase concurrency. Removed or changed assertion lines are advisory; review them before accepting the change.
-- Both modes use the same placement planner. By default, a failure stops new suites from being scheduled and lets in-flight suites finish. A single devbox fills its worker queue directly; multiple devboxes dispatch bounded waves and check receipts before starting the next wave. `--keep-going` runs all selected suites. By default, every failed suite (not skipped suites) is rerun on the clean merge base using a freshly sized plan and without fail-fast; use `--no-explain-failures` to skip that comparison.
+- Both modes use the same placement planner. By default, a failure stops new suites from being scheduled and lets in-flight suites finish. A single devbox fills its worker queue directly; multiple devboxes dispatch bounded waves and check receipts before starting the next wave. `--keep-going` runs all selected suites. By default, every observed failure (not skipped suites) is compared in isolation on the clean base; use `--no-explain-failures` to skip that comparison.
 - A moving `main` is re-merged under the publication lock. Every selected suite is checked against its recorded input fingerprint after re-merge, including dependencies changed by an upstream commit. Only missing or changed inputs run again. A Git non-fast-forward rejection is still a guard after recheck. No source from the task's dirty working directory is merged.
 - `--no-switch` publishes kit main only; it neither installs a release nor publishes the parent pin. A normal landing requires the versioned installation below. It never waits for project runners or checks out files in place.
 - The exact pushed commit gets a detached, read-only worktree. Help probes and the two `res` readbacks run **there, before it is visible**. Failed smoke leaves the old release serving, no live-smoke success entry or parent pin, and an updater hold. Successful smoke exchanges the public directory with a prepared directory in one filesystem operation, verifies the new HEAD, then publishes the skills gitlink. An exchange readback failure exchanges back; a later parent-publish failure leaves the hold for inspection (the remote pin might already have advanced). Remote main is never rewound.
@@ -37,6 +38,30 @@ and the other landing options apply to all selected tasks.
 
 On the main mini, direct Node suite entries warn when at least two peers are running. The warning does not take a resource, change admission, or stop a suite. The runner preloads the hint for every registered Node suite; existing source-level imports also cover bare `node` invocations outside the runner. Manual origin/main pushes from a retained integration checkout also warn; only land’s own push child gets `KIT_LAND=1`.
 
+
+## Worker preflight and priority requests
+
+Before writing `DONE`, a kit-change worker commits the final patch and runs
+`node scripts/land.mjs --preflight --task "$PWD"` from the worktree. It fetches
+current `origin/main` into a private integration checkout, merges the pinned
+commit, runs declared CLI smoke and the same selection as `run-all.mjs --changed`,
+and prints `PREFLIGHT OK <preflight.json>`. Include that path and commit in the
+report. Focused iteration checks do not replace it. Preflight never pushes, installs,
+updates hubs, or marks a task done. If the commit changes, repeat preflight.
+
+For a peer waiting on a change, the owner can use `land.mjs --task DIR --priority`
+or set the peer request flag with `board.mjs set TASK --project PROJECT --landing-priority`
+(`--normal-landing` clears it). The publisher reads that flag at submission; peers
+may tell the worker to use `--preflight --priority` too. Priority uses the changed
+suite gate plus smoke, goes first among waiters in devbox/Mini2 admission and among
+publishable candidates, and never preempts work or bypasses capacity, cleanup or
+suite requirements. An explicitly requested batch with a priority member uses the
+priority policy for the whole batch. Do not combine it with suite overrides or waivers.
+
+Only commands declared in `scripts/landing-cli.json` get landing help probes. Declare
+new user-facing commands there (normally `--help`); internal positional helpers
+stay off the manifest and are exercised through their callers' suites. The final
+release smoke still includes both `res` live readbacks.
 
 ## Concurrent landing gates and receipts
 
@@ -52,9 +77,11 @@ Closing or killing the caller
 leaves that owner and its gate running. `--cancel` on the same command signals only
 the verified owner, waits for the gate's existing cleanup path and records failure.
 A terminal chain is retried only with `--retry`; it cannot be combined with `--cancel`.
-A missing owner without a
-terminal receipt requires inspection of the named state and transport receipts;
-a fresh command must not duplicate potentially unfinished work.
+An independent chain watcher survives the caller. An owner lost without a terminal
+receipt is marked `orphaned`, not retryable: inspect the named receipt, main and
+any retained leases before recovery. Failure or owner loss opens
+`TASK-landing-failed` on the task's owning project board, even if other batch
+members publish.
 
 The complete `--ready` or `--tasks` set is registered before any lock wait. Other
 compatible ready requests registered while the landing lock is occupied are
@@ -72,7 +99,7 @@ with other ready submissions. It prints each differing flag and value (including
 `--accept-not-run` lists) so owners can align the next batch. Warnings are advisory;
 running gates and other owners' policies remain under their existing owners.
 
-Failed suites are checked at the clean merge base by default. A suite that passes
+Failed suites are checked alone on clean main by default. A suite that passes
 there runs once alone on the integration tree, with one shard and one worker, before
 attribution. A confirmed isolated pass prints `FLAKE (passed in isolation)` and lets
 that gate proceed if every other requirement passes. The gate receipt retains its
@@ -80,12 +107,16 @@ original failure and the isolated receipt path. Suites skipped because of a reco
 are dispatched to complete the same gate, retaining a continuation receipt. An isolated failure is
 reported as `caused by this change`; a failing baseline is `pre-existing`. Missing,
 dirty or incomplete isolated evidence is `UNCONFIRMED` and still blocks the gate.
-Flakes cannot populate the reusable passing-receipt cache. `--no-explain-failures`
+A known flake with the same base-input fingerprint reuses its isolated baseline
+receipt and still requires one isolated candidate pass. A confirmed landing flake
+creates a `landing-flake-*` board item. Flakes cannot populate the reusable
+passing-receipt cache. `--no-explain-failures`
 disables both baseline comparison and isolation; the original failure still blocks.
 
 The landing lock protects integration and final recheck, push and atomic switch.
-It is released for every suite gate, including split and moving-main gates, so
-other ready candidates can test concurrently. Checkout update locks are acquired
+Candidates that need remote work release the lock, including during recheck.
+A passing candidate with matching fingerprints retains its publication turn
+through a merge-only recheck. Markdown-only upstream changes never rerun suites. Checkout update locks are acquired
 only after the gate and final main check. A main advance triggers another short
 integration/recheck and input validation; the non-force push remains the last race
 guard. Rules publication, hub reload and task bookkeeping run after those locks
@@ -94,7 +125,8 @@ are returned.
 Passing remote suite receipts are content-addressed, read-only JSON files under
 `kit-landings/receipts`. A suite can print `SUITES REUSED` only when its suite source,
 transitive literal imports, subprocess/fixture paths, runner closure, invocation
-and Node version match a receipt from an ancestor commit or identical tree. Opaque
+and Node version match a receipt from an ancestor commit, an identical tree, or a
+preflight for a pinned task commit included in the candidate’s task history. Opaque
 module expressions and Python sibling imports use conservative wider closures.
 Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
 failed, local, flaky and NOT RUN receipts cannot supply a passing result. A partial
