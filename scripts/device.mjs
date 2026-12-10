@@ -2087,6 +2087,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function safe(opts, useWda = true) {
+    if (pinnedDvt && wdaOptions.some(name => opts[name] !== undefined)) {
+      fail('WDA_UNAVAILABLE', 'pinned iOS 16 WDA is not calibrated for Settings; use manual or independently qualified readback');
+    }
     for (const file of [opts.snapshot, opts.receipt].filter(Boolean)) outputAvailable(file);
     if (opts.snapshot && (opts.restore || opts.preset)) fail('USAGE', '--snapshot is exclusive with --restore or --preset');
     if (opts.restore && opts.preset) fail('USAGE', 'select either --restore or --preset');
