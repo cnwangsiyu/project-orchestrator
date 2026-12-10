@@ -9,6 +9,12 @@ export function gitRun(cwd, args, env = {}) {
     env: { ...gitEnv, ...env }, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 2 ** 20,
   });
 }
+export function ancestor(cwd, before, after, env) {
+  const r = gitRun(cwd, ['merge-base', '--is-ancestor', before, after], env);
+  if (r.status === 0 || r.status === 1) return r.status === 0;
+  throw Error('could not check revision ancestry');
+}
+
 export function git(cwd, ...args) {
   const r = gitRun(cwd, args);
   if (r.status !== 0 || r.error) throw Error(`git ${args[0]} failed (${r.error?.code || r.status || r.signal}); check Git access and state in ${cwd}`);

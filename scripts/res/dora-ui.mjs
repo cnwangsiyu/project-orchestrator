@@ -7,7 +7,8 @@ import { androidCommandRejected, shellQuote } from './device-platform.mjs';
 const parser = fileURLToPath(new URL('./dora-ui.py', import.meta.url));
 export function parseDoraUi(mode, bundle, name, input) {
   const result = spawnSync('python3', ['-I', '-B', parser, mode, bundle, name],
-    { input, timeout: 4000, maxBuffer: 1024 * 1024 });
+    // Large apps (TikTok) produce multi-MB hierarchies; size the parser for them.
+    { input, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
   need(result.status === 0, 'Dora UI observation could not be parsed');
   return JSON.parse(result.stdout);
 }

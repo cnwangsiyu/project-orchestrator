@@ -482,6 +482,9 @@ exit 1
   assert.match(rollback.lines, /ROLLBACK OK live unchanged.*candidate never exposed/);
   assert.match(rollback.lines, /ORIGIN_MAIN PUBLISHED/);
   assert.equal(brokenReadbacks.remoteHead(), brokenReadbacks.sha);
+  const rollbackLedger = log(brokenReadbacks.shared, 'rules-owner-ledger.md');
+  assert.ok(rollbackLedger.includes(`published ${brokenReadbacks.sha} (orchestrator/R-smoke-readbacks) from ${brokenReadbacks.sha}.`));
+  assert.doesNotMatch(rollbackLedger, /live smoke passed/);
   assert.equal(g(brokenReadbacks.live, 'rev-parse', 'HEAD'), brokenReadbacks.previous);
   assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(brokenReadbacks.shared, brokenReadbacks.live))).revision, brokenReadbacks.sha);
   assert.equal(log(brokenReadbacks.dir, 'board-log'), '');
