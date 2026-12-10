@@ -1236,15 +1236,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return {
       handled,
       async drain(once = false) {
-        for (;;) {
+        for (let unreadable = 0; ;) {
           const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < alertLimit,
             openInTargetVerified: false });
+          // A transient WDA read error (busy app UI, slow accessibility tree)
+          // gets one fresh probe before the launch is refused.
+          if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
           if (probe.status === 'CLEAR') return;
           if (probe.status === 'FOREGROUND_MISMATCH') fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', { handled });
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
             && (handled.length >= alertLimit || handledProofs.has(probe.proof))) refuse(probe);
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
-            fail('IOS_TAP_UNAVAILABLE', 'could not verify the bound SpringBoard alert readback');
+            fail('IOS_TAP_UNAVAILABLE', 'could not verify the bound SpringBoard alert readback',
+              { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
           }
           if (probe.kind === 'open-in' && !await verifyOpenIn()) refuse({ ...probe, reason: 'open-in destination not verified by installed-app inventory' });
           const screenshot = paths?.[handled.length];

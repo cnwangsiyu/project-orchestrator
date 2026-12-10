@@ -613,8 +613,8 @@ def run_alert(target, session, request, width, height):
         return exc.result
     except WdaUnavailable as exc:
         return dict(status='WDA_UNAVAILABLE', reason=str(exc))
-    except wda_errors + (ET.ParseError,):
-        return dict(status=status)
+    except wda_errors + (ET.ParseError,) as exc:
+        return dict(status=status, lastReadback=readback_failure(exc, 'alert-readback'))
 
 
 def observe_bound(target, session, request, width, height):
