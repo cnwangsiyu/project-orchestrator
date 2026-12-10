@@ -425,6 +425,11 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   fs.writeFileSync(alertReply, JSON.stringify({ result: JSON.stringify(['Fixture would like to send notifications']) }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: 'Fixture would like to send notifications', buttons: ['Allow'] });
   assert.deepEqual(await client.point(trial.bundle, { 'element-text': 'Allow' }, 4000), ['25', '40']);
+  fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeApplication', frame: '{{0, 0}, {402, 874}}' } }));
+  assert.deepEqual(await client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '0.933' }, 4000), ['201', '815']);
+  await assert.rejects(client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '1.0' }, 4000), /strictly inside/);
+  fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeWindow', frame: '{{0, 0}, {402, 874}}' } }));
+  await assert.rejects(client.point(trial.bundle, { 'x-fraction': '0.5', 'y-fraction': '0.933' }, 4000), /application viewport/);
   fs.writeFileSync(alertReply, JSON.stringify({ result: JSON.stringify([nativeAlert]) }));
   fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify(nativeAlert) }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), nativeReply);

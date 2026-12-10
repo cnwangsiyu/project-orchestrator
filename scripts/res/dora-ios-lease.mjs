@@ -19,6 +19,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
+  tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
   open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
@@ -56,7 +57,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof'] : verb === 'launch' ? ['alert-proof'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof'] : verb === 'launch' ? ['alert-proof'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -345,14 +346,26 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
           : undefined) };
     },
     async tap(opts) {
-      const { bundle } = opts;
+      const { bundle, 'alert-proof': proof } = opts;
       const app = await own(bundle);
       timeFor(150_000);
-      await iosAlerts(bdc, bundle, app.name, observe);
+      if (proof) {
+        alertPaths(proof);
+        const before = await observe(timeout => bdc.alert(bundle, timeout));
+        if (before.text) return { bundle, tapped: false, prompt: await captureAlert(bundle, proof, before, 0) };
+        need(!before.probe, 'Dora iOS could not verify the pre-tap alert state');
+      } else await iosAlerts(bdc, bundle, app.name, observe);
       need(await foreground(bundle), 'test app is not in the foreground');
       const point = await observe(timeout => bdc.point(bundle, opts, timeout));
       need(await foreground(bundle), 'test app left the foreground before tap');
       await observe(timeout => bdc.tap(bundle, point, timeout));
+      if (proof) {
+        const after = await observe(timeout => bdc.alert(bundle, timeout));
+        if (after.text) return { bundle, tapped: true, point, prompt: await captureAlert(bundle, proof, after, 0) };
+        need(!after.probe, 'Dora iOS could not verify the post-tap alert state');
+        need(await foreground(bundle), 'test app left the foreground after tap');
+        return { bundle, tapped: true, point };
+      }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       need(await foreground(bundle), 'test app left the foreground after tap');
       return { bundle, tapped: true, alerts };

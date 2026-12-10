@@ -96,6 +96,16 @@ export function iosElementTree(value) {
   return value;
 }
 
+function elementRect(node) {
+  let rect = node.rect ?? node.frame;
+  if (typeof rect === 'string') {
+    const frame = /^\{\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\},\s*\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\}\}$/.exec(rect);
+    if (frame) rect = Object.fromEntries(['x', 'y', 'width', 'height'].map((field, index) => [field, Number(frame[index + 1])]));
+  }
+  return rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0
+    ? rect : undefined;
+}
+
 function alertShape(value, depth = 0) {
   const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
   if (type === 'string') {
@@ -348,6 +358,27 @@ export function privateBdc(profile) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
     },
     async point(bundle, opts, timeout) {
+      if (opts['x-fraction'] !== undefined || opts['y-fraction'] !== undefined) {
+        const fractions = [opts['x-fraction'], opts['y-fraction']];
+        need(fractions.every(value => /^0\.\d{1,6}$/.test(value ?? '') && Number(value) > 0)
+          && !['x', 'y', 'element-id', 'element-text', 'element-desc'].some(field => opts[field] !== undefined),
+        'fractional tap needs only x/y fractions strictly inside the app viewport');
+        const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
+        const frames = new Map();
+        const findApp = node => {
+          if (!node || typeof node !== 'object') return;
+          if (/Application$/.test(node.type ?? node.elementType ?? '')) {
+            const rect = elementRect(node);
+            if (rect) frames.set(JSON.stringify([rect.x, rect.y, rect.width, rect.height]), rect);
+          }
+          for (const child of Object.values(node)) if (child && typeof child === 'object') findApp(child);
+        };
+        findApp(tree);
+        const rect = frames.values().next().value;
+        need(frames.size === 1 && rect.x === 0 && rect.y === 0 && rect.height > rect.width,
+          'BDC did not verify one full-screen portrait application viewport');
+        return fractions.map((value, index) => String(Math.round(Number(value) * (index ? rect.height : rect.width))));
+      }
       if (opts.x !== undefined || opts.y !== undefined) {
         need([opts.x, opts.y].every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid tap coordinates');
         return [opts.x, opts.y];
@@ -361,12 +392,8 @@ export function privateBdc(profile) {
         if (Array.isArray(node)) { node.forEach(visit); return; }
         const label = kind === 'id' ? node.identifier : kind === 'desc' ? node.label : node.text ?? node.label ?? node.name;
         if (label === value && node.enabled !== false) {
-          let rect = node.rect ?? node.frame;
-          if (typeof rect === 'string') {
-            const frame = /^\{\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\},\s*\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\}\}$/.exec(rect);
-            if (frame) rect = Object.fromEntries(['x', 'y', 'width', 'height'].map((field, index) => [field, Number(frame[index + 1])]));
-          }
-          if (rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0)
+          const rect = elementRect(node);
+          if (rect)
             found.push([String(Math.round(rect.x + rect.width / 2)), String(Math.round(rect.y + rect.height / 2))]);
         }
         for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child);

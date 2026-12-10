@@ -166,6 +166,23 @@ try {
     await f.clean();
   }
   {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    await f.actions.launch({ bundle });
+    const modal = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
+    let afterTap = false;
+    f.bdc.alert = async () => afterTap ? modal : { text: '', buttons: [] };
+    f.bdc.tap = async () => { afterTap = true; };
+    f.bdc.acceptAlert = async () => assert.fail('capture-only tap must not accept alerts');
+    const step = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'tap-proof.json') });
+    assert(step.tapped && afterTap);
+    assert.equal(JSON.parse(fs.readFileSync(step.prompt.proof)).title, modal.text);
+    const pre = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'pre-tap-proof.json') });
+    assert.equal(pre.tapped, false);
+    assert(fs.existsSync(pre.prompt.screenshot.path));
+    await f.clean();
+  }
+  {
     const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
     const artifact = path.join(dir, 'remote.ipa');
     const debugLog = path.join(dir, 'remote.log');
