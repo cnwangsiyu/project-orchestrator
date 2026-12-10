@@ -1494,8 +1494,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const [left, top, right, bottom] = second.target.bounds;
     const point = [Math.floor((left + right) / 2), Math.floor((top + bottom) / 2)];
-    const issue = await device.uiPoint(bundle, second.window, point);
-    if (issue) {
+    const issue = await device.uiPoint(bundle, second.window, point, mode === 'ui-tap' ? second.target.bounds : undefined);
+    if (issue?.code) {
       const details = { bounds: second.target.bounds };
       if (issue.evidence && dir) {
         details.reason = issue.reason;
@@ -1504,7 +1504,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       fail(issue.code, 'the Android target or its unobscured window could not be verified', details);
     }
-    return point;
+    return issue ?? { point };
   }
 
   async function postUiTarget(bundle, mode, selection, window) {
@@ -2596,22 +2596,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (uiDump) writeNew(uiDump, first.dump + '\n');
         fail('UI_TARGET_UNRESOLVED', 'no unique tappable node matched the approved selector', { uiDump, matches: first.matches, reason: first.reason });
       }
-      const point = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dir, dump => {
+      const tapTarget = await stableUiTarget(opts.bundle, 'ui-tap', selection, first, dir, dump => {
         if (uiDump) writeNew(uiDump, dump + '\n');
         return { uiDump };
       });
       logAccountAction('tap', opts.bundle, opts['approved-card']);
-      await approvedUiInput(['tap', ...point], 'tap');
+      await approvedUiInput(['tap', ...tapTarget.point], 'tap');
       const window = await postInput();
       const after = await postUiTarget(opts.bundle, 'ui-tap', selection, window);
-      if (!screenshot) return { bundle: opts.bundle, tapped: true, foreground: true, window, ...boundsReceipt(first.target, after), alerts };
+      if (!screenshot) return { bundle: opts.bundle, tapped: true, foreground: true, window, ...tapTarget, ...boundsReceipt(first.target, after), alerts };
       const capture = await device.screenshot(false, { retry: false });
       requireResult(capture, 'post-tap screenshot');
       await approvedUiFocus(opts.bundle, window);
       const image = screenCapture(capture.stdout);
       writeNew(screenshot, capture.stdout);
       return { bundle: opts.bundle, tapped: true, foreground: true, window, screenshot, capture: image, alerts,
-        ...boundsReceipt(first.target, after) };
+        ...tapTarget, ...boundsReceipt(first.target, after) };
     },
     alert: async opts => {
       if ([opts.accept, opts.dismiss, opts.button].filter(Boolean).length !== 1) fail('USAGE', 'choose --accept, --dismiss or --button LABEL');
