@@ -21,6 +21,18 @@ assert.equal(ios('Allow "Fixture" to use your location?', ['Allow Once', 'Allow 
 assert.equal(ios('"Fixture" Would Like to Find and Connect to Devices on Your Local Network', ['OK']).button, 'OK');
 assert.equal(ios('允许“Fixture”查找本地网络中的设备？\n应用将能发现并连接设备。', ['不允许', '允许']).button, '允许');
 assert(ios('允许“Other”查找本地网络中的设备？\nFixture', ['不允许', '允许']).blocked);
+const wirelessZh = ['无线局域网与蜂窝网络', '仅限无线局域网', '不允许'];
+const wirelessEn = ['WLAN Only', "Don't Allow", 'WLAN & Cellular'];
+assert.equal(ios('允许“Fixture”使用无线数据？\n关闭无线数据时，部分功能可能无法使用。', wirelessZh).button, wirelessZh[0]);
+assert.equal(ios('Allow “Fixture” to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
+assert.equal(ios('Allow Fixture to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
+assert(ios('Allow Other Fixture to Use Wireless Data?', wirelessEn).blocked);
+assert(ios('Allow Fixture to Use Wireless Data?\nConfirm purchase', wirelessEn).blocked);
+assert(ios('Allow Fixture to Use Wireless Data?', [...wirelessEn, 'WLAN & Cellular']).blocked);
+assert(ios('Allow Fixture to Use Wireless Data?', ['WLAN Only', "Don't Allow"]).blocked);
+assert(parseDoraUi('ios-alert', bundle, name, JSON.stringify({
+  text: 'Allow Fixture to Use Wireless Data?', buttons: wirelessEn, button: 'WLAN Only',
+})).blocked);
 assert.equal(ios('"Fixture" Would Like to Access the Camera', ['OK']).button, 'OK');
 assert.equal(ios('"Fixture" Would Like to Access the Microphone', ['OK']).button, 'OK');
 assert.equal(ios('', []).none, true);

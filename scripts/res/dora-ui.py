@@ -38,9 +38,19 @@ def main():
         title, *body = text.splitlines()
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'blocked': 'unverified-app-prompt'}
+        normalized_title = title.replace('“', '"').replace('”', '"')
+        wireless_choice = {
+            f'允许"{name}"使用无线数据？': '无线局域网与蜂窝网络',
+            f'Allow "{name}" to Use Wireless Data?': 'WLAN & Cellular',
+            f'Allow {name} to Use Wireless Data?': 'WLAN & Cellular',
+        }.get(normalized_title)
+        if wireless_choice:
+            if blocked('\n'.join(buttons)) or buttons.count(wireless_choice) != 1 \
+                    or observation.get('button') not in (None, wireless_choice):
+                return {'blocked': 'unverified-button'}
+            return {'button': wireless_choice}
         kind, _ = policy['classify_alert'](title, buttons, name, body=body)
         permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
-        normalized_title = title.replace('“', '"').replace('”', '"')
         local_network_zh = normalized_title == f'允许"{name}"查找本地网络中的设备？'
         if kind == 'unrecognized' and local_network_zh:
             kind = 'local-network'

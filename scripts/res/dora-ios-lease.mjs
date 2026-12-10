@@ -315,7 +315,9 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       timeFor(120_000);
       if (proof) alertPaths(proof);
       return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button,
-        proof ? (before, _choice, index) => captureAlert(bundle, proof, before, index) : undefined) };
+        proof ? (before, _choice, index) => captureAlert(bundle, proof, before, index) : undefined,
+        proof ? grant => (receipt.permissionGrants ??= []).push({ bundle, at: new Date(now()).toISOString(), ...grant })
+          : undefined) };
     },
     async tap(opts) {
       const { bundle } = opts;

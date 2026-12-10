@@ -60,7 +60,7 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
   need(false, 'Dora automatic alert limit reached');
 }
 
-export async function iosAlerts(bdc, bundle, name, observe, button, capture) {
+export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant) {
   const handled = [];
   for (let count = 0; count < 10; count++) {
     const before = await observe(timeout => bdc.alert(bundle, timeout));
@@ -71,9 +71,11 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture) {
     const again = await observe(timeout => bdc.alert(bundle, timeout));
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
     await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
-    handled.push({ button: choice.button });
     const after = await observe(timeout => bdc.alert(bundle, timeout));
     need(JSON.stringify(before) !== JSON.stringify(after), 'Dora iOS alert did not change; no repeated tap');
+    const grant = { button: choice.button };
+    handled.push(grant);
+    if (onGrant) onGrant(grant);
     button = undefined;
   }
   need(false, 'Dora iOS automatic alert limit reached');

@@ -123,6 +123,8 @@ try {
     assert(fs.readFileSync(launch.prompt.screenshot.path).equals(png));
     await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
     assert(tapped);
+    assert.deepEqual(f.receipt.permissionGrants, [{ bundle, at: new Date(1_800_000_000_000).toISOString(),
+      button: 'Allow While Using App' }]);
     await f.clean();
   }
   {
