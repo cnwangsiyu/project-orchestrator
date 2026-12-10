@@ -211,7 +211,7 @@ try {
     f.bdc.point = async (_bundle, _opts, _timeout, prior, timing) => {
       cached.push(prior);
       if (prior) timing({ viewportSource: 'verified-screenshot', viewportMs: 500 });
-      return ['1', '1'];
+      return ['12', '34'];
     };
     await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
     await f.actions.tap({ bundle, 'x-fraction': '0.5', 'y-fraction': '0.9' });
