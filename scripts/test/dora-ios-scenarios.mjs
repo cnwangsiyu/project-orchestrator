@@ -11,11 +11,13 @@ import { runDoraIosLease, doraIosCli, privateBdc, checkBdc, classifyInstallReply
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { isAppleProductType, parseBdcMetadata } from '../res/bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from '../res/dora-ios-app.mjs';
+import { downloadPinnedIpa, pinnedIpaUrl } from '../res/dora-ios-url.mjs';
 
 const profile = leaseProfiles['dora-ios'];
 const serial = 'FAKE-IPHONE-0001', model = 'iPhone 17', osVersion = '26.6.1';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1cAAAAASUVORK5CYII=', 'base64');
 const trial = { ...profile.historicalReconciliation, bytes: Buffer.from('fixture test bytes') };
+const ipaUrl = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
 const app = { CFBundleIdentifier: trial.bundle, CFBundleDisplayName: trial.name,
   CFBundleShortVersionString: trial.version, CFBundleVersion: trial.build };
 const installResult = (output, stderr = '', code = 0) => classifyInstallReply({ code, output: Buffer.from(output), stderr: Buffer.from(stderr) });
@@ -356,6 +358,27 @@ try {
   const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
   const signalInstall = path.join(tmp, 'signal-install');
   const timeoutInstall = path.join(tmp, 'timeout-install');
+  const download = path.join(tmp, 'download.ipa');
+  const pin = createHash('sha256').update(trial.bytes).digest('hex');
+  let fetchCount = 0;
+  const fetchFixture = async (url, options) => {
+    fetchCount++;
+    assert.equal(url, ipaUrl);
+    assert.equal(options.redirect, 'error');
+    return new Response(trial.bytes, { headers: { 'content-length': String(trial.bytes.length) } });
+  };
+  assert.equal(pinnedIpaUrl(ipaUrl), ipaUrl);
+  for (const bad of [ipaUrl + '?x=y', ipaUrl + '#fragment', ipaUrl.replace('https:', 'http:'),
+    ipaUrl.replace('.org/', '.org.example/'), ipaUrl.replace('https://', 'https://fixture@')])
+    assert.throws(() => pinnedIpaUrl(bad), /credential-free HTTPS/);
+  await assert.rejects(downloadPinnedIpa(ipaUrl, download, 'b'.repeat(64), fetchFixture), /SHA-256 pin/);
+  assert(!fs.existsSync(download));
+  const verification = await downloadPinnedIpa(ipaUrl, download, pin, fetchFixture);
+  assert.equal(verification.sha256, pin);
+  assert.equal(verification.bytes, trial.bytes.length);
+  assert.equal(fs.statSync(download).mode & 0o777, 0o600);
+  assert(fs.readFileSync(download).equals(trial.bytes));
+  assert.equal(fetchCount, 2);
   const script = `#!${process.execPath}
 import fs from 'node:fs'; import path from 'node:path';
 const args=process.argv.slice(2), verb=args[0], home=process.env.HOME;
@@ -373,7 +396,9 @@ if(verb==='screenshot')fs.writeFileSync(args[1],Buffer.from(${JSON.stringify(png
 const value=verb==='list-devices'?${JSON.stringify(serial)}:verb==='get-deviceinfo'?{[args[args.indexOf('--argument')+1]]:'iPhone18,3'}:null;
 const trialApp=${JSON.stringify(app)};
 if(verb==='install'){
-  if(!args.includes('--resign')||path.dirname(args[1])!==home||fs.readFileSync(args[1],'utf8')!=='fixture test bytes')process.exit(3);
+   if(!args.includes('--resign'))process.exit(3);
+   if(args.includes('--url') ? args[1]!==${JSON.stringify(ipaUrl)}
+      : path.dirname(args[1])!==home||fs.readFileSync(args[1],'utf8')!=='fixture test bytes')process.exit(3);
   if(fs.existsSync(${JSON.stringify(signalInstall)})){fs.writeSync(2,'install failed\\n');process.kill(process.pid,'SIGKILL');}
    if(fs.existsSync(${JSON.stringify(timeoutInstall)})){
      fs.writeSync(1,'{"code":0,"message":"uploading package: opaque fixture detail"}\\n');
@@ -450,6 +475,8 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
     return file;
   };
   assert.equal((await client.installStaged(staged(), 4000)).outcome, 'ACKNOWLEDGED');
+  const urlReply = await client.installStaged('/never-send-local-path.ipa', 4000, undefined, ipaUrl);
+  assert.equal(urlReply.outcome, 'ACKNOWLEDGED');
   await client.launch(trial.bundle, 4000);
   assert(await client.foreground(trial.bundle, 4000));
   await client.terminate(trial.bundle, 4000);
@@ -498,8 +525,9 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
 
   const calls = JSON.parse(fs.readFileSync(trace));
   const installCalls = calls.filter(row => row.verb === 'install');
-  assert.deepEqual(installCalls.map(row => row.args[row.args.indexOf('--timeout') + 1]), ['2', '2', '1']);
-  assert(installCalls.slice(0, 2).every(row => !row.args.includes('--log')));
+  assert.deepEqual(installCalls.map(row => row.args[row.args.indexOf('--timeout') + 1]), ['2', '2', '2', '1']);
+  assert(installCalls.slice(0, 3).every(row => !row.args.includes('--log')));
+  assert.deepEqual(installCalls[1].args.slice(0, 4), ['install', ipaUrl, '--url', '--resign']);
   assert.deepEqual(installCalls.at(-1).args.slice(-2), ['--log', 'DEBUG']);
   assert(calls.every(row => !row.overrides.length && row.home !== os.homedir() && !fs.existsSync(row.home)));
   assert(calls.filter(row => !['connect', 'disconnect'].includes(row.verb))

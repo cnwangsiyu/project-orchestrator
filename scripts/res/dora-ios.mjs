@@ -14,6 +14,7 @@ import { doraDeviceLock, readDoraGrant } from './dora-lease-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
+import { pinnedIpaUrl } from './dora-ios-url.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -252,8 +253,9 @@ export function privateBdc(profile) {
         throw error;
       }
     },
-    async installStaged(ipa, timeout, debugLog) {
+    async installStaged(ipa, timeout, debugLog, url) {
       const installFlags = flags(timeout - 2000);
+      const source = url ? [pinnedIpaUrl(url), '--url'] : [ipa];
       const debug = debugLog && diagnosticSink(debugLog);
       const started = performance.now();
       const timing = () => ({ commandElapsedMs: Math.round(performance.now() - started),
@@ -261,7 +263,7 @@ export function privateBdc(profile) {
       try {
         debug?.event('BDC install dispatch');
         const reply = await command(profile.bdc.path,
-          ['install', ipa, '--resign', ...installFlags, ...(debug ? ['--log', 'DEBUG'] : [])],
+          ['install', ...source, '--resign', ...installFlags, ...(debug ? ['--log', 'DEBUG'] : [])],
           'BDC app install', { env, timeout, captureStderr: true, onOutput: debug?.append,
             timeoutEvidence: output => {
               const { evidence } = classifyInstallReply(output);

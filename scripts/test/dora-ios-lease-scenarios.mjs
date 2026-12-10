@@ -31,7 +31,8 @@ const writeCards = (...events) => fs.writeFileSync(cardLog, events.map((row, ind
 const installReply = (text, code = 0) => classifyInstallReply({ code, output: Buffer.from(text), stderr: Buffer.alloc(0) });
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
-  denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false } = {}) {
+  denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
+  downloadIpa } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -83,7 +84,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
     setCleanup: fn => { clean = fn; },
   };
-  const { actions } = leaseActions(io, { root, serial, context, now: () => 1_800_000_000_000,
+  const { actions } = leaseActions(io, { root, serial, context, downloadIpa, now: () => 1_800_000_000_000,
     assertRunning: () => {}, authorize: async () => {
       trace.push('card');
       if (denied || revokedAfterStage && staged.length) throw Error('scope refused');
@@ -98,6 +99,36 @@ try {
   fs.mkdirSync(path.dirname(cardLog));
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  {
+    const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
+    const artifact = path.join(dir, 'remote.ipa');
+    const debugLog = path.join(dir, 'remote.log');
+    const verification = { bytes: 1024, sha256 };
+    const f = fixture({ downloadIpa: async (...args) => {
+      assert.deepEqual(args, [url, artifact, sha256]);
+      f.trace.push('download-pin');
+      return verification;
+    } });
+    const installStaged = f.bdc.installStaged;
+    f.bdc.installStaged = (ipa, timeout, debug, remote) => {
+      assert.deepEqual([timeout, debug, remote], [1_200_000, debugLog, url]);
+      f.trace.push('remote-install-args');
+      return installStaged(ipa);
+    };
+    const opts = { ...appOpts, url, artifact, 'diagnostic-log': debugLog };
+    const result = await f.actions.install(opts);
+    assert.equal(result.install.transport, 'dora-url-resign');
+    assert.deepEqual(f.receipt.urlVerification, verification);
+    assert(f.trace.indexOf('download-pin') < f.trace.indexOf('stage'));
+    assert(f.trace.indexOf('inventory') < f.trace.indexOf('quarantine'));
+    assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+    assert(f.trace.includes('uninstall'));
+    const wrong = fixture({ downloadIpa: async () => { throw new Error('pin mismatch'); } });
+    await assert.rejects(wrong.actions.install(opts), /pin mismatch/);
+    assert(!wrong.trace.includes('stage') && !wrong.trace.includes('quarantine') && !wrong.trace.includes('install'));
+  }
   const approve = (opts = appOpts, leaseProject = project) => approveInstall(root, leaseProject, opts);
   for (const rows of [[asked], [asked, { ...answered, approved: false }],
     [{ ...asked, devices: ['iphone11'] }, answered], [{ ...asked, deviceTestTransport: undefined }, answered],
