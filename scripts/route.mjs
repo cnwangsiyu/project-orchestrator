@@ -83,7 +83,7 @@ try {
     let recorded = false;
     if (!task.flags.dry && process.env.ROUTE_LOG !== '0') {
       const tuple = p => p ? {vendor:p.vendor,model:p.model,effort:p.effort,account:p.account,sandbox:p.sandbox,company:p.company,
-        ...(p.command && p.contextWindow !== undefined ? {contextWindow:p.contextWindow} : {})} : null;
+        ...(p.command && p.contextWindow !== undefined ? {contextWindow:p.contextWindow,autoCompactTokenLimit:p.autoCompactTokenLimit} : {})} : null;
       const rec = {t:context.now,kind:'route',project:plan.task.project,name:plan.task.flags.name??plan.task.taskId,requestId:plan.task.requestId,
         routeId:plan.routeId,planHash:plan.planHash,routeArgs:process.argv.slice(2),launchContract:out.launchContract,category:out.category,stakes:out.stakes,failures:out.failures,failureKind:out.failureKind,impact:plan.task.impact,
         review:plan.followups[0]?.category??null,security:out.security,adversarial:out.adversarial,defensive:out.defensive,signing:out.signing,

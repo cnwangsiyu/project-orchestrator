@@ -14,6 +14,7 @@ function providerFailure(diagnostic) {
   if (POLICY_BLOCK_RE.test(diagnostic)) return 'policy';
   if (/\b(?:401|unauthenticated|not (?:authenticated|logged in|signed in)|login required|log in to continue)\b/i.test(diagnostic)) return 'login';
   if (isModelNotFound(diagnostic)) return MODEL_NOT_FOUND;
+  if (/\b(?:context_length_exceeded|maximum context length|context window exceeded|exceeded request buffer limit)\b/i.test(diagnostic)) return 'thread-too-large';
   if (/\b(?:429|rate.?limit(?:ed| exceeded)?|(?:quota|usage|spend(?:ing)?|request|plan)[ _-]?(?:limit|exceeded|exhausted)(?:[_-]exceeded)?|insufficient[_ ]quota|out of (?:credits|quota))\b/i.test(diagnostic)) return 'quota';
   if (/\b(?:50[234]|unavailable|ECONNRESET|ETIMEDOUT|cannot use this model|connection (?:reset|refused))\b/i.test(diagnostic)) return 'infra';
   return 'failed';
@@ -118,6 +119,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
   let final = success ? result.result : 'Cursor did not return a successful terminal result.';
   if (failure === 'login') final = 'BLOCKED: Cursor CLI requires the company team sign-in.\n\nWORKER-RESULT: blocked-environment';
   if (failure === 'quota') final = 'Cursor provider usage limit reached. The lane is cooling down.';
+  if (failure === 'thread-too-large') final = 'Cursor rejected the context size; in-place compaction is unavailable in the non-interactive CLI. Continue with a fresh thread and handoff.';
   if (signal) final = 'Cursor turn cancelled.';
   if (timedOut) final = 'Cursor turn stopped after the inactivity deadline.';
   if (!cleanupConfirmed) final += '\nCursor process group cleanup is unverified.';

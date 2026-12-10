@@ -231,6 +231,13 @@ Install from the existing pilot with `sh scripts/install-cursor-worker.sh /absol
 
 Use `codex-worker --account cursor interrupt --owner <session-id> --thread <chat-id>` to cancel a live turn. Use `codex-worker --account cursor turn --owner <session-id> --thread <chat-id> '<follow-up>'` for a new one-shot turn with the original routed workspace, model, effort and sandbox. The task board and `codex-worker mine` report the chat ID.
 
-### Per-task TRAE context
+### Worker context and compaction
 
-Use `route.mjs <category> --context large ...` when a long-running task needs to keep more conversation history before auto-compaction. The primary company TRAE GPT-6.2-Sol launch gets a 600,000-token raw client budget. Both the route audit and task board show the decision; an unsupported fallback uses its own default and is labeled accordingly. Omit the flag or use `--context default` for the existing behavior. The choice is inherited on continuation; to change it, start a new thread. This does not select a backend variant, guarantee server capacity, prefer an account, or change queue/quota approval. Continuation size guards and separate reviewer seats keep their defaults.
+Codex hub workers and one-shot exec use the same client policy in `scripts/lib/worker-context-policy.mjs`: set `model_context_window` to the catalog ceiling and `model_auto_compact_token_limit` to 90% of that raw window, rounded down. The limits below describe catalog/configuration support, not a guarantee that a backend will accept an input at that size. New or unlisted models keep provider defaults. `--context large` is retained for existing routes, but known model policies apply without it and do not change routing, quota, or approval.
+
+| Lane | Raw context windows in the policy | In-place compaction |
+| --- | --- | --- |
+| TRAE | 1,000,000: GPT-6.2-Sol/Astra, DeepSeek-V4.1-Flash/V4-Pro, GLM-5.4, Seed-Code-UltraFast, Seed-Evolving; 800,000: GPT-6.1-Sol, GPT-6-Astra, GPT-5.6-Sol/Terra/Luna; 200,000: Seed-2.1-Pro-0915/Turbo, Seed-Dogfooding-2.0; 116,000: Seed-Code. | TRAE app-server `thread/compact/start`; catalog ceiling comes from `model/list`. |
+| TTADK | 1,048,576: Gemini-4-Neon/Hydrogen; 1,000,000: GPT-6.2-Sol, GPT-6.1-Sol, GPT-5.6-Terra, DeepSeek-V4.1-Flash/V4-Pro-0813/V4-Flash-0731, GLM-5.3/Flash, Kimi-K3; 872,000: other listed GPT-6.x/GPT-5.6 models; 272,000: GPT-5.4/5.5; 262,144: Kimi-K2.5. | Codex app-server `thread/compact/start`; ceiling comes from TTADK's Codex catalog. |
+| Personal (`main`, `b`, `c`) | 872,000 for listed GPT models (account `c` catalog lists GPT-6-Luna and GPT-5.6-Luna only). | Codex app-server `thread/compact/start`; ceiling comes from the personal Codex catalogs. |
+| Cursor | Provider-managed. The registered CLI lists exact model variants (including marked 1M variants); it does not expose a verified per-model auto-compaction threshold. | No supported explicit compaction operation found in the registered non-interactive CLI. Do not send `/compact` as a plain user prompt. |

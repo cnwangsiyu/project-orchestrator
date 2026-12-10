@@ -2,9 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 
-export const sizeLimits = (opts = {}, env = process.env) => {
-  const bytes = Number(opts['max-rollout-mb'] ?? env.CODEX_WORKER_MAX_ROLLOUT_MB ?? 5) * 1024 * 1024;
-  const tokens = Number(opts['max-input-tokens'] ?? env.CODEX_WORKER_MAX_INPUT_TOKENS ?? 20000000);
+export const sizeLimits = (opts = {}, env = process.env, reportedWindow, policy = {}) => {
+  const bytes = Number(opts['max-rollout-mb'] ?? env.CODEX_WORKER_MAX_ROLLOUT_MB ?? 256) * 1024 * 1024;
+  // Never exceed the selected auto-compact limit or a narrower reported window.
+  const effectiveLimit = reportedWindow === undefined ? Infinity : Math.floor(reportedWindow * 0.95);
+  const defaultLimit = Math.min(effectiveLimit, policy.model_auto_compact_token_limit ?? Infinity);
+  const tokens = Number(opts['max-input-tokens'] ?? env.CODEX_WORKER_MAX_INPUT_TOKENS
+    ?? (Number.isFinite(defaultLimit) ? defaultLimit : 245480));
   if (![bytes, tokens].every(n => Number.isFinite(n) && n > 0)) throw Error('thread size limits must be positive finite numbers');
   return { bytes, tokens };
 };
@@ -28,28 +32,38 @@ export async function threadRollouts(home, thread) {
 }
 
 export async function threadSize(home, thread) {
-  let bytes = 0, inputTokens = 0;
+  let bytes = 0, latest;
   for (const file of await threadRollouts(home, thread)) {
     let fd;
     try {
       const readFile = rolloutReadPath(file);
       fd = await fs.open(readFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       const stat = await fd.stat(); if (!stat.isFile()) continue;
-      bytes = Math.max(bytes, readFile === file ? stat.size : (await fs.lstat(file)).size);
-      // Only the bounded tail is needed for already-recorded cumulative usage.
+      const source = readFile === file ? stat : await fs.lstat(file);
+      bytes = Math.max(bytes, source.size);
+      // Read no more than the bounded tail. Compaction can make the latest sample smaller.
       const n = Math.min(stat.size, 65536), buffer = Buffer.alloc(n);
       const read = await fd.read(buffer, 0, n, stat.size - n);
-      for (const line of buffer.subarray(0, read.bytesRead).toString().split('\n')) {
+      for (const line of buffer.subarray(0, read.bytesRead).toString().split('\n').reverse()) {
         try {
           const row = JSON.parse(line), p = row.payload ?? row.params ?? row;
-          const value = p.info?.total_token_usage?.input_tokens ?? p.tokenUsage?.total?.inputTokens
-            ?? p.total_token_usage?.input_tokens;
-          if (Number.isFinite(value) && value >= 0) inputTokens = Math.max(inputTokens, value);
+          const compacted = row.type === 'compacted' || (row.type === 'event_msg' && p.type === 'context_compacted');
+          const inputTokens = p.info?.last_token_usage?.input_tokens ?? p.tokenUsage?.last?.inputTokens
+            ?? p.last_token_usage?.input_tokens;
+          if (!compacted && !(Number.isFinite(inputTokens) && inputTokens >= 0)) continue;
+          const window = p.info?.model_context_window ?? p.tokenUsage?.modelContextWindow ?? p.model_context_window;
+          const timestamp = Date.parse(row.timestamp);
+          const time = Number.isFinite(timestamp) ? timestamp : source.mtimeMs;
+          if (!latest || time > latest.time || (time === latest.time && source.mtimeMs > latest.mtime)) {
+            latest = { time, mtime: source.mtimeMs, inputTokens: compacted ? 0 : inputTokens,
+              contextWindow: Number.isFinite(window) && window >= 2 ? window : undefined };
+          }
+          break;
         } catch {}
       }
     } catch {} finally { await fd?.close().catch(() => {}); }
   }
-  return { bytes, inputTokens };
+  return { bytes, inputTokens: latest?.inputTokens ?? 0, contextWindow: latest?.contextWindow };
 }
 export const infraRouteArgs = args => {
   const clean = [...(args ?? [])];

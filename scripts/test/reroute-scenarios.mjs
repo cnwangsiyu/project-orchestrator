@@ -160,7 +160,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
       const rolloutDir = path.join(traeHome, 'sessions', '2026', '11', '29');
       fs.mkdirSync(rolloutDir, { recursive: true });
       const rollout = path.join(rolloutDir, 'rollout-large-fixture.jsonl');
-      fs.writeFileSync(rollout, ''); fs.truncateSync(rollout, 6 * 1024 * 1024);
+      fs.writeFileSync(rollout, ''); fs.truncateSync(rollout, 256 * 1024 * 1024 + 1);
     }
   }
   const entry = ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', sourceAccount,
