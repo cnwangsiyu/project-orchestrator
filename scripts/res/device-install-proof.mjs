@@ -7,14 +7,17 @@ export function installedProofIdentity(app, signing) {
   };
 }
 
+export function verifiableInstallIdentity(identity) {
+  return typeof identity.url === 'string' && /^(?:file:\/\/)?\/[^\s]/.test(identity.url)
+    && /^[A-Z0-9]{10}$/.test(identity.team ?? '')
+    && /^[A-Z0-9]{10}\./.test(identity.applicationId ?? '')
+    && identity.applicationId.endsWith('.' + identity.bundle);
+}
+
 export function matchesInstallProof(proof, identity) {
   return proof?.schema === 1 && /^[a-f0-9]{64}$/.test(proof.sha256 ?? '')
     && typeof proof.cardId === 'string' && typeof proof.project === 'string' && typeof proof.task === 'string'
-    && typeof identity.url === 'string' && /^(?:file:\/\/)?\/[^\s]/.test(identity.url)
-    && /^[A-Z0-9]{10}$/.test(identity.team ?? '')
-    && /^[A-Z0-9]{10}\./.test(identity.applicationId ?? '')
-    && identity.applicationId.endsWith('.' + identity.bundle)
-    && JSON.stringify(proof.identity) === JSON.stringify(identity);
+    && verifiableInstallIdentity(identity) && JSON.stringify(proof.identity) === JSON.stringify(identity);
 }
 
 export function versionAtLeast(candidate, original) {

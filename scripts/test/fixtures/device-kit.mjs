@@ -278,6 +278,10 @@ else if (tool === 'xcrun') {
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: [
         ...(s.iosPID ? [{ processIdentifier: s.iosPID, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
+        ...(s.iosExtensionPid ? [{ processIdentifier: s.iosExtensionPid,
+          executable: (s.coreAppURL ?? appURL) + 'PlugIns/Fixture.appex/Fixture' }] : []),
+        ...(s.iosSiblingPid ? [{ processIdentifier: s.iosSiblingPid,
+          executable: (s.coreAppURL ?? appURL).replace(/\/$/, '-other/') + 'PlugIns/Fixture.appex/Fixture' }] : []),
         ...(s.wdaBundle && s.wdaRunnerPid ? [{ processIdentifier: s.wdaRunnerPid,
           executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
       ] } });
@@ -286,6 +290,8 @@ else if (tool === 'xcrun') {
         if (s.wdaCleanupKillRefused) error('fixture runner stop refused');
         s.wdaRunnerPid = 0;
       }
+      else if (after('--pid') === String(s.iosExtensionPid)) s.iosExtensionPid = 0;
+      else if (after('--pid') === String(s.iosSiblingPid)) s.iosSiblingPid = 0;
       else s.iosPID = 0;
       save();
     } else if (args[2] === 'uninstall') {
@@ -387,7 +393,7 @@ else if (tool === 'xcrun') {
   } else if (args[2] === 'process-id-for-bundle-id') out(s.wdaLegacy && args[3] === s.wdaBundle ? (s.wdaRunnerPid ?? 0) : s.legacyPID);
   else if (args[2] === 'kill') { if (args[3] === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0; else s.legacyPID = 0; save(); }
   else if (args[2] === 'screenshot') {
-    s.captureBlack = after('--udid') === 'FAKEIOS8' && s.legacyBlack;
+    s.captureBlack = s.dvtBlack || after('--udid') === 'FAKEIOS8' && s.legacyBlack;
     save();
     const shot = () => fs.writeFileSync(args.at(-1), png);
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);

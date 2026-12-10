@@ -187,13 +187,41 @@ For non-account test loans only, add `--loan-swap-sha256 SHA256` to the preparat
 | `install`, `--replace-approved-by`, `--restore-for`, `--reclaim-for` | Signed `.ipa` (file SHA-256) or `.app` (directory digest); in place | Signed `.app` (directory digest) or pinned `.ipa` (file SHA-256, staged as `.app`); in place | Signed `.apk` (file SHA-256); `install -r` only |
 | `uninstall`, `install --fresh-container` | Eligible builds only; account wipes need a matching card and IPA-only backup (fresh installs may use the recorded cross-project owner restore waiver) | Same as iPhone 8 | Forbidden |
 | `device-app claim --prepare-replacement` | Cross-project loan, or same-project account preparation with an answered card | Same as iPhone 8 | Cross-project loan, or same-project account preparation with an answered card |
-| `replacement-status`, `cancel-replacement` | Not supported (APK readback only) | Not supported (APK readback only) | Supported; settlement requires the same-project loan and recorded card |
+| `replacement-status` | Not supported (APK readback only) | Not supported (APK readback only) | Installed APK identity and replacement state |
+| `cancel-replacement` | Pending iOS in-place account preparation only | Same as iPhone 8 | Reconciles the same-project loan under its recorded card |
+| `borrow-installed` | Previously installed iOS in-place account build, readback and card required | Same as iPhone 8 | Not supported |
 
 This table covers the registered shared phones, not personal devices, iPad Air or Dora leases.
 
 For an iOS account slot currently on loan, the borrower project can prepare another build under its current task lease with `res device-app claim --device ID --bundle B --by HOLDER --project BORROWER --task TASK --name NAME --version VERSION/BUILD --prepare-replacement SHA256 --approved-card CARD`. The answered card must cover this device/package and pin the incoming artifact and current borrower artifact for restore. The registry and signed installed identity must match. Then use `res device install ID --by HOLDER --project BORROWER --task TASK --bundle B --name NAME --artifact /absolute/build.ipa --sha256 SHA256 --approved-card CARD` while the identified app is stopped. The normal approved signer/team checks and install readback apply. This performs an in-place install; `--fresh-container` is refused. The active loan keeps its original owner, original restore target and expiry. No signing material is read or changed by preparation.
 
-To close a loan without touching the currently installed build, either party may instead run `res device-app loan-settle --device ID --bundle B --project OWNER_OR_BORROWER --reason "Borrowing task ended; metadata return only"`. This needs no device lease. It logs and returns registry ownership, retaining the installed name/version and removing the closed loan's approval proofs. New cross-project loans expire after 24 hours by default, or at their explicit loan window end; the next registry read returns expired ownership without device actions.
+To close an **active** loan without touching the currently installed build, either party may run `res device-app loan-settle --device ID --bundle B --project OWNER_OR_BORROWER --reason "Borrowing task ended; metadata return only"`. This needs no device lease. It returns registry ownership and retains the installed name/version. Any retained iOS proof under `returnedLoan` is provenance, not an approval for the owner. Ordinary cross-project loans expire after 24 hours by default or at their explicit window end; launch-only loans expire with their admission lease. The next registry read returns expired ownership without device actions.
+
+### Pending iOS cancellation and launch-only borrow
+
+To clear a pending preparation without stopping or reinstalling, use the borrower project/task lease and its answered card. The registered owner can use its own lease for a cross-project preparation and omit the borrower card. Cancellation requires the original's recorded signed installed identity and refuses a dispatched or unreconciled install. It restores a parent loan when cancelling a borrower's pending same-project replacement. For a legacy return that discarded proof, add `--install-receipt /absolute/install-receipt.json`; the kit must corroborate the receipt with its private earlier install cache, the previous borrower/task, and the live signed app location.
+
+```sh
+res device cancel-replacement "$id" --by "$holder" --project "$project" --task "$task" \
+  --bundle "$bundle" --approved-card "$card"
+```
+
+If the previous borrower project's build is still installed after settlement, do not prepare a replacement or reinstall. With the registered owner's consent to launch only, use the same borrower project/task lease for these steps. The answered card must pin the verified installed IPA or app digest as a test artifact. Substitute a fresh output path. Stop the diagnostic on any unexpected refusal. If launch succeeded, terminate as cleanup; settle the metadata and return the lease even if capture fails.
+
+```sh
+res holder "$id"  # Require free and no waiters; take a short lease.
+res take "$id" --by "$holder" --project "$project" --task "$task" --for 'Observe installed iOS build' --until +10m
+res device borrow-installed "$id" --by "$holder" --project "$project" --task "$task" \
+  --bundle "$bundle" --approved-card "$card" --transfer-approved-by "$owner" --reason 'Owner consents to launch and observe the installed build only'
+res device launch "$id" --by "$holder" --project "$project" --task "$task" --bundle "$bundle" --approved-card "$card" --no-auto-alerts
+res device screenshot "$id" --by "$holder" --project "$project" --task "$task" --bundle "$bundle" --approved-card "$card" --out "$task_dir/installed-build.png"
+res device terminate "$id" --by "$holder" --project "$project" --task "$task" --bundle "$bundle" --approved-card "$card"
+res device-app loan-settle --device "$id" --bundle "$bundle" --project "$project" --reason 'Launch-only observation ended; metadata return only'
+res return "$id" --by "$holder" --note 'Launch-only loan settled; installed build kept'
+res holder "$id"
+```
+
+`borrow-installed` does not launch, stop or install anything. If the original return discarded its proof, the same legacy `--install-receipt` rule applies. Launch, scoped logging/screenshots, card-listed read-only URL navigation, and stop recheck the installed proof and card; UI input, automatic alert handling, installs and reclaims are not part of this loan.
 
 ### Persisted proof and guarded loan stops
 
@@ -207,7 +235,7 @@ Once a cross-project transfer is prepared, its borrower may stop the exact regis
 res device terminate ID --by BORROWER_HOLDER --project BORROWER --task BORROWER_TASK --bundle BUNDLE --name ORIGINAL_NAME --replace-approved-by OWNER --approved-card BORROWER_CARD
 ```
 
-The kit checks the prepared transfer, recorded approver, installed name/version and unchanged registry before dispatch. It logs owner, borrower and approver, reads back that the app stopped, and retains original ownership. This grants no other operation on the owner's app.
+The kit checks the prepared transfer, recorded approver, installed name/version and unchanged registry before dispatch. It logs owner, borrower and approver, reads back that the app stopped, and retains original ownership. On CoreDevice, terminate and install use the same process scope: exact PIDs inside the installed app path, including nested extensions. Foreground checks still use the main app only. This grants no other operation on the owner's app.
 
 ### Original owner reclaim with a newer build
 
@@ -238,6 +266,7 @@ res device ui-dump "$device" --bundle "$bundle" --wda-session "$session" --wda-b
 
 - For iOS Home Screen evidence, leave the phone on Home before invoking `screenshot` without `--bundle`; the WDA path requires an unlocked SpringBoard foreground. With `--bundle`, the existing app guard applies and WDA verifies the exact foreground bundle and stable PID before and after capture. Neither path wakes or navigates. A WDA `ui-dump` requires an owned non-account app and writes the normalized, field-scrubbed JSON hierarchy, not raw WDA XML. `snapshot --wda-session …` reuses the same bound session for its tree and PNG.
 - Standalone `screenshot` without WDA flags uses the original DVT path (`source: dvt`), and `ui-dump` without a session may bind/start the registered WDA runner and clean up a runner it starts. These cold paths and `run` plans do not overlap iOS logs. An explicit warm request never silently falls back: `RUNNER_MISSING`, `RUNNER_IDENTITY_MISMATCH`, `WDA_SESSION_UNAVAILABLE`, `WDA_UNAVAILABLE`, `FOREGROUND_MISMATCH`, `UNVERIFIED_CAPTURE`, or `UI_DUMP_UNAVAILABLE` are actionable failures, not permission to capture another screen.
+- On iOS an all-black screenshot returns `CAPTURE_BLACK` and does not create `--out`. `screen-state` can report `locked: false` while display power is still `UNVERIFIED`; an app PID or a bundle-free `ensure-unlocked` is not proof the display is on or Home is foreground. For Home Screen proof, wake/unlock the phone and leave it at Home, then retry. If a registered WDA session is already active, discover it with `res device wda-status ID --reuse-only` and use the explicit bound screenshot command above.
 - `logs` defaults to 8 seconds. Request `1..7200` seconds, bounded by the registered lease (at most two hours), and allow time for startup and hand-back. The timeout starts with native capture dispatch. The 24 MiB retained native-output limit still applies; use repeated `--grep` to keep noisy captures bounded. Ctrl-C cancels, closes the native stream and releases its transport locks; a cancelled capture does not publish `--out`. `launch --out` still has its independent 60-second console-attach limit. The iOS log relay does not require a developer DVT connection while streaming. A second iOS relay capture is serialized, not multiplexed with the first.
 
 Times below are end-to-end devbox **fixture** samples, not phone benchmarks. Both fake DVT shots include 1.2 s of injected native delay. Bound iPhone 11 capture has not been timed on a real phone; the reported 27–35 s was for the original DVT path.

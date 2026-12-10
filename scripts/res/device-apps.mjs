@@ -5,7 +5,7 @@ import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
 import { logDeviceAppVersion, logDeviceAppLoanSettlement, logDeviceAppLoanRefresh } from './device-app-history.mjs';
-import { appProjectView, deviceAppState, loanWindowInstant, defaultLoanDurationMs, outstandingLoanMessage } from './device-app-state.mjs';
+import { appProjectView, deviceAppState, loanWindowInstant, defaultLoanDurationMs, outstandingLoanMessage, returnedInstallProof } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
@@ -61,7 +61,7 @@ if (action === 'loan-settle') {
     state.devices[device][id] = { ...installed, project: loan.owner, task: loan.task,
       at: Math.floor(Date.now() / 1000), returnedLoan: { owner: loan.owner, borrower: old.project,
         borrowerTask: old.task, task: loan.task, settledBy: caller, reason, returnedAt: new Date().toISOString(),
-        ...(loan.original && { original: loan.original }) } };
+        ...(loan.original && { original: loan.original }), ...returnedInstallProof(old, loan) } };
     writeState(state);
     try { logDeviceAppLoanSettlement(root, device, id, caller, { ...old, replacement: loan }, reason); }
     catch { console.error('res: loan settled, but loan history could not be recorded'); }
@@ -164,16 +164,21 @@ if (action === 'loan-settle') {
       if (pending && (pending.project !== caller || pending.task !== task || pending.approvedBy !== transfer)) {
         fail('pending replacement refresh requires the recorded recipient project/task and owner approver');
       }
+      const proof = old.installProof ?? old.returnedLoan?.installProof;
+      const original = pending?.original ?? (proof?.schema === 1 && digest(proof.sha256)
+        && proof.identity?.bundle === id && proof.identity.name === old.name && proof.identity.version === old.version
+        ? { name: old.name, version: old.version, sha256: proof.sha256, identity: proof.identity } : undefined);
       const loanWindowEndsAt = windowEnd ? new Date(windowEnd).toISOString() : pending?.loanWindowEndsAt;
       const loanExpiresAt = loanWindowEndsAt ?? pending?.loanExpiresAt ?? new Date(Date.now() + defaultLoanDurationMs).toISOString();
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason, ...(loanArtifact && { artifact: loanArtifact }),
+        ...(original && { original }),
         ...(swaps.length && { swapShas: [...new Set([prepareHash, ...swaps])] }),
         loanStartedAt: pending?.loanStartedAt ?? new Date().toISOString(), loanExpiresAt,
         ...(loanWindowEndsAt && { loanWindowEndsAt }) };
     } else if (finishValue) {
       const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners, artifact, swapping } = JSON.parse(finishValue);
-      if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
+      if (!old?.replacement || old.replacement.launchOnly || JSON.stringify(old) !== JSON.stringify(view(expected))) {
         fail('replacement registry changed before readback could be committed');
       }
       const loan = old.replacement;

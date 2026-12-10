@@ -32,8 +32,16 @@ export function appProjectView(row, resolve) {
   if (!row || typeof row !== 'object') return row;
   const view = { ...row };
   for (const field of appProjectFields) if (typeof view[field] === 'string') view[field] = resolve(view[field]);
-  for (const field of ['replacement', 'reclaim', 'installProof', 'borrowedLoan', 'returnedLoan']) if (view[field]) view[field] = appProjectView(view[field], resolve);
+  for (const field of ['replacement', 'reclaim', 'installProof', 'installedProof', 'borrowedLoan', 'returnedLoan']) if (view[field]) view[field] = appProjectView(view[field], resolve);
   return view;
+}
+
+// Keep provenance on return without giving the owner the borrower's approval.
+export function returnedInstallProof(row, loan) {
+  const proof = loan.launchOnly ? loan.installedProof : row.installProof;
+  if (!row.iosInstallPending && proof?.schema === 1 && proof.project === row.project && (loan.launchOnly || proof.task === row.task)
+    && proof.identity?.name === row.name && proof.identity.version === row.version) return { installProof: proof };
+  return {};
 }
 
 export function deviceAppState(root, fail) {
@@ -84,7 +92,7 @@ export function deviceAppState(root, fail) {
       state.devices[device][bundle] = { ...installed, project: loan.owner, task: loan.task ?? 'loan-return',
         at: Math.floor(Date.now() / 1000), returnedLoan: { owner: loan.owner, borrower: loan.borrower ?? row.project,
           borrowerTask: loan.borrowerTask ?? row.task, task: loan.task ?? 'loan-return', expiresAt, returnedAt: new Date().toISOString(),
-          ...(loan.original && { original: loan.original }) } };
+          ...(loan.original && { original: loan.original }), ...(!loan.borrower && returnedInstallProof(row, loan)) } };
     }
     // Persist first; repeated reads must not return or log the same loan twice.
     writeState(state);
