@@ -251,16 +251,36 @@ export async function requireProjectRenewal() {
   // Normal project leases are bounded by the provider duration, not a card.
 }
 
-function protectedPackageGuard(profiles) {
-  const protectedProfiles = Object.values(profiles).filter(row => row.platform === 'android');
-  return target => need(protectedProfiles.every(row => !row.protectedApps?.includes(target)
-    && !row.accountBundleNames?.includes(target) && !row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(target))),
-  'Dora refuses protected or account app packages');
+// Reserved platform/OEM namespaces are never eligible for the exception.
+// The all-user absence check also refuses preloaded packages under other names.
+const androidSystemPackage = /^(?:android$|com\.(?:android|google\.android|samsung\.android|sec\.android|miui|xiaomi|huawei|hihonor|oplus|oppo|coloros|oneplus|heytap|vivo|iqoo|motorola|lenovo|sonymobile|sonyericsson|qualcomm|qti|mediatek)(?:\.|$))/i;
+
+function guardSystemPackage(bundle) {
+  need(!androidSystemPackage.test(bundle), 'Dora refuses Android system packages');
 }
 
-function appGuard(root, serial, project, guardPackage) {
+export function androidInstallGuard(profiles) {
+  const protectedProfiles = Object.values(profiles).filter(row => row.platform === 'android');
+  const verifier = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url));
+  return async ({ bundle, artifact, sha256 }) => {
+    guardSystemPackage(bundle);
+    if (!protectedProfiles.some(row => row.protectedApps?.includes(bundle) || row.accountBundleNames?.includes(bundle)
+      || row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle)))) return;
+    const { code, output } = await command('python3', ['-I', verifier, '--platform', 'android', '--expected-bundle', bundle,
+      '--artifact', artifact, '--report', path.join(path.dirname(artifact), 'unattended.json')], 'Dora unattended APK verification', { timeout: 300_000 });
+    let proof;
+    if (code === 0) {
+      try { proof = JSON.parse(output); } catch { /* Refuse unverifiable output below. */ }
+    }
+    need(proof && proof.sha256 === sha256 && proof.bundle === bundle && proof.marker?.checked === true && proof.marker.passed === true
+      && proof.androidBuildConfig?.checked === true && proof.androidBuildConfig.passed === true,
+    'Dora refuses protected or account app packages without a verified unattended BuildConfig marker for this APK SHA-256');
+  };
+}
+
+function appGuard(root, serial, project) {
   return async target => {
-    guardPackage(target);
+    guardSystemPackage(target);
     const registry = path.join(root, 'device-apps.json');
     const claims = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')).devices : {};
     need(claims && typeof claims === 'object' && !Array.isArray(claims), 'Dora app-ownership registry is unverified');
@@ -272,11 +292,11 @@ function appGuard(root, serial, project, guardPackage) {
   };
 }
 
-export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, profiles, assertRunning, runLease = runDoraLease, call = dora }) {
+export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, assertRunning, runLease = runDoraLease, call = dora }) {
   const pending = openAndroidQuarantine(root, dir, context, prior);
   const receiptPath = evidencePath(dir, receipt);
   need(receiptPath.endsWith('.json') && receiptPath !== prior, 'use a new JSON reconciliation receipt');
-  const { serial, model, sdk, packages } = pending.record;
+  const { serial, model, sdk, packages, stages = [] } = pending.record;
   const checkCandidate = row => {
     need(row.serial === serial && row.model === model && (row.sdk === undefined || row.sdk === sdk),
       'Dora reconciliation will only inspect the quarantined phone');
@@ -285,7 +305,7 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   checkCandidate({ serial, model });
   need(Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99, 'quarantined Android SDK is unverified');
   const check = () => { assertRunning(); pending.check(); };
-  const guard = appGuard(root, serial, context.project, protectedPackageGuard(profiles));
+  const guard = appGuard(root, serial, context.project);
   for (const { bundle } of packages) await guard(bundle);
   let recovered = false, resume;
   if (pending.record.providerGeneration) {
@@ -297,13 +317,14 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   const session = { checkCandidate, guard, resume, serve: async ops => {
     await ops.checkpoint();
     await ops.checkedUsers();
-    await ops.recover(packages);
+    await ops.recover(packages, stages);
     recovered = true;
     await ops.checkpoint();
   } };
   check();
   const result = await runLease({ profile, serial, model, sdk, seconds: Math.min(900, profile.maxLeaseSec), session }, { assertRunning: check, call });
   const verified = result.status === 'PASS' && result.leaseVerified === true && recovered && result.cleanup.packages === 'all absent'
+    && (!stages.length || result.cleanup.staging === 'all absent')
     && result.cleanup.release === 'generation absent' && result.cleanup.disconnect === 'disconnected'
     && result.cleanup.adb === 'stopped' && result.cleanup.registration === 'deregistered';
   const saved = { ...result, ...context, status: verified ? 'PASS' : 'UNVERIFIED', receipt: receiptPath,
@@ -326,7 +347,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     opts.receipt ??= path.join(dir, 'dora-cleanup-' + randomUUID() + '.json');
     return withLeaseOwner('Dora reconciliation owner stopped or exited', assertRunning =>
       lock(doraDeviceLock('android', openAndroidQuarantine(root, dir, context, opts.prior).record.serial), assertRunning, () => reconcileAndroid({ root, dir, context, prior: opts.prior,
-        receipt: opts.receipt, profile, profiles, assertRunning }), { label: verb }));
+        receipt: opts.receipt, profile, assertRunning }), { label: verb }));
   }
   if (verb !== 'dora-lease') {
     const generation = verb === 'record' && lease === undefined ? doraObserveGeneration(root, context) : lease;
@@ -336,6 +357,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const bundle = opts.bundle, sha256 = opts.sha256, cardId = opts['approved-card'];
   need(!bundle || bundlePattern.test(bundle), 'invalid Dora package');
   need(!sha256 || shaPattern.test(sha256), 'invalid Dora artifact SHA-256');
+  if (bundle) guardSystemPackage(bundle);
   if (bundle === profile.fixture.bundle && sha256) need(isFixture(profile, bundle, sha256), 'Dora fixture identity mismatch');
   const fixture = isFixture(profile, bundle, sha256, cardId);
   const dir = taskDirectory(root, context, { shared: fixture && context.project === 'dora-android', supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
@@ -346,8 +368,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const owner = { ...context, generation };
   const socketFile = socketPath(generation);
   const receiptPath = path.join(dir, `dora-${generation}-receipt.json`);
-  const guardPackage = protectedPackageGuard(profiles);
-  if (bundle) guardPackage(bundle);
+  const approveInstall = androidInstallGuard(profiles);
   return withLeaseOwner('Dora lease owner stopped or exited', async assertRunning => {
     const checkCandidate = row => candidateGuard(root, row);
     const { serial, model, sdk } = await select(profile, opts, row => { checkCandidate(row); requireNoQuarantine(root, row.serial); });
@@ -355,15 +376,16 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     return await lock(deviceLock, assertRunning, async () => {
       requireNoQuarantine(root, serial);
       await checkCard();
-      const guard = appGuard(root, serial, context.project, guardPackage);
+      const guard = appGuard(root, serial, context.project);
       if (bundle) await guard(bundle);
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
-      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordLease: pending.recordLease, serve: async ops => {
+      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
+        recordLease: pending.recordLease, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
-        const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, ops });
+        const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, approveInstall, ops });
         const execute = (action, options) => action === 'record'
           ? doraObserveRecord(options, { dir, ops, assertRunning }) : actions(action, options);
         if (operate) return operate(execute, leaseEvidence(owner, ops));

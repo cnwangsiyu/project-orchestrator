@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { recordExclusionEvidence } from './lib/route-exclusions.mjs';
 import { scanLogFindings } from './lib/nightly-audit.mjs';
 import { checkedLogStat, readLogText, redactLogFile } from './lib/log-redaction.mjs';
 import { computeNightly, nightlyBrief, nightlyReport, metricTable } from './lib/nightly-metrics.mjs';
@@ -528,6 +529,7 @@ async function review() {
     const excludeAccounts = (process.env.NIGHTLY_EXCLUDE || '').split(',').filter(Boolean);
     const excludeModels = (process.env.NIGHTLY_EXCLUDE_MODEL || '').split(',').filter(Boolean);
     let data, computed, rateRetry = false;
+    const exclusionRefs = (process.env.NIGHTLY_EXCLUDE_REASON || '').split(',').filter(Boolean);
     for (let i = 0; i < 3; i++) {
       newAttempt();
       if (!data) data = await gather();
@@ -541,7 +543,8 @@ async function review() {
       const r = await route('analysis',
         ['--stakes', 'high',mode==='dry'?'--read-only':'--writes',
           ...([...new Set([...excludeAccounts,...forceClaude])].length ? ['--exclude-account',[...new Set([...excludeAccounts,...forceClaude])].join(',')] : []),
-          ...(excludeModels.length ? ['--exclude-model', excludeModels.join(',')] : []), ...(userOK?['--urgent','--user-ok',userOK]:[])],
+          ...(excludeModels.length ? ['--exclude-model', [...new Set(excludeModels)].join(',')] : []),
+          ...(exclusionRefs.length ? ['--exclude-reason', exclusionRefs.join(',')] : []), ...(userOK?['--urgent','--user-ok',userOK]:[])],
         `routing-nightly-review-${day}-attempt-${status.attempt}`);
       atomic(path.join(attemptDir, 'route.json'), r);
       const pick = r.pick;
@@ -572,9 +575,13 @@ async function review() {
         update('review', 'blocked', 'policy block：需要 --adversarial 人工重路由，不重试 GPT'); return 1;
       }
       if (kind === 'ttadk' && /rate-limited:/.test(result.text) && !rateRetry) { rateRetry = true; continue; }
-      if (/quota-exhausted:|proxy-unavailable:|not logged in|unauthori[sz]ed|login (required|expired)|\b401\b/i.test(result.text) ||
-          (kind === 'ttadk' && /rate-limited:/.test(result.text))) excludeAccounts.push(pick.account);
+      const accountWide = (/quota-exhausted:|proxy-unavailable:|not logged in|unauthori[sz]ed|login (required|expired)|\b401\b/i.test(result.text) ||
+          (kind === 'ttadk' && /rate-limited:/.test(result.text)));
+      if (accountWide) excludeAccounts.push(pick.account);
       else excludeModels.push(pick.model.toLowerCase());
+      const selectors = accountWide ? [`exclude-account:${pick.account}`] : [`exclude-model:${pick.model.toLowerCase()}`];
+      exclusionRefs.push(recordExclusionEvidence('turn',{selectors,project:'routing',account:pick.account,model:pick.model,
+        thread:status.worker?.thread,reason:'nightly-attempt-failed'}));
       // The hub already records provider failures with the concrete model; do not record it twice.
       log(`re-route: exclude models=${excludeModels.join(',')} accounts=${excludeAccounts.join(',')}`);
     }
@@ -618,7 +625,9 @@ function logCommand() {
   return redactLogFile(file, { force: args.includes('--force') });
 }
 
-if (cmd === 'scan-log' || cmd === 'redact-log') {
+if (cmd === '--help' || cmd === '-h') {
+  console.log('Usage: node scripts/nightly-review.mjs [--deadline-check] | scan-log|redact-log --file FILE [--force] | ack --file FILE | progress --attempt-dir DIR --stage review|report --note TEXT');
+} else if (cmd === 'scan-log' || cmd === 'redact-log') {
   try { console.log(JSON.stringify(logCommand())); }
   catch (e) { console.error(e.code ? 'worker log I/O failed' : e.message); process.exitCode = 1; }
 } else if (cmd === 'ack') {

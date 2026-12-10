@@ -64,10 +64,23 @@ def stage(source, destination, pin):
                       version=plist['CFBundleShortVersionString'], build=plist['CFBundleVersion'], executable=executable)
         if any(not isinstance(value, str) or not 0 < len(value) <= 255 or not value.isprintable() for value in result.values()):
             raise ValueError('invalid app metadata')
+        url_types = plist.get('CFBundleURLTypes')
+        if isinstance(url_types, list):
+            schemes = {
+                scheme.lower()
+                for kind in url_types if isinstance(kind, dict) and isinstance(kind.get('CFBundleURLSchemes'), list)
+                for scheme in kind['CFBundleURLSchemes']
+                if isinstance(scheme, str) and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9+.-]{0,63}', scheme)
+            }
+            if 0 < len(schemes) <= 128:
+                result['urlSchemes'] = sorted(schemes)
         return result
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] in (['--help'], ['-h']):
+        print('Usage: dora-ios-ipa.py SOURCE DESTINATION PIN  (internal helper for res device dora-ios)')
+        sys.exit(0)
     os.umask(0o077)
     try:
         print(json.dumps(stage(*sys.argv[1:])))

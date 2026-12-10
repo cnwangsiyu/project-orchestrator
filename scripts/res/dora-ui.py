@@ -32,15 +32,52 @@ def main():
         text, buttons = observation['text'], observation['buttons']
         if not text:
             return {'none': True}
+        title, *body = text.splitlines()
+        verification = {
+            'Apple账户验证': ('以后', '设置'),
+            'Apple Account Verification': ('Later', 'Settings'),
+        }.get(title)
+        if verification:
+            dismiss, settings = verification
+            if sorted(buttons) != sorted([dismiss, settings]) or observation.get('button') not in (None, dismiss):
+                return {'blocked': 'apple-verification-unverified'}
+            return {'button': dismiss, 'dismissOnly': 'apple-account-verification'}
         kind = blocked(text)
         if kind:
             return {'blocked': kind}
-        if name not in text and not (len(buttons) == 1 and buttons[0] in ('OK', '好', '确定')):
+        if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'blocked': 'unverified-app-prompt'}
+        normalized_title = title.replace('“', '"').replace('”', '"')
+        wireless_choice = {
+            f'允许"{name}"使用无线数据？': '无线局域网与蜂窝网络',
+            f'Allow "{name}" to Use Wireless Data?': 'WLAN & Cellular',
+            f'Allow {name} to Use Wireless Data?': 'WLAN & Cellular',
+        }.get(normalized_title)
+        if wireless_choice:
+            if blocked('\n'.join(buttons)) or buttons.count(wireless_choice) != 1 \
+                    or observation.get('button') not in (None, wireless_choice):
+                return {'blocked': 'unverified-button'}
+            return {'button': wireless_choice}
+        kind, _ = policy['classify_alert'](title, buttons, name, body=body)
+        permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
+        local_network_zh = normalized_title == f'允许"{name}"查找本地网络中的设备？'
+        if kind == 'unrecognized' and local_network_zh:
+            kind = 'local-network'
+        name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'
+        action = r'(?:would like|wants? to|is requesting)'
+        normal_prompt = re.match(r'^"?' + name_pattern + r'"?\s+' + action + r'\b', normalized_title, re.I)
+        ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
+        exact_title = any(normalized_title == template.format(app=name).replace('“', '"').replace('”', '"')
+                          for _, template in policy['titles'].get(kind, ()))
+        if kind not in permission_kinds or not (exact_title or local_network_zh or normal_prompt or ask_prompt):
+            return {'blocked': 'unrecognized-prompt'}
+        grant_choices = tuple(choice for choice in choices if choice not in
+                              ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
+                               'Allow Access to All Contacts', 'Allow Full Calendar Access', 'Allow Add Events Only'))
         selected = observation.get('button')
-        if selected and (selected not in buttons or blocked(selected)):
+        if selected and (buttons.count(selected) != 1 or selected not in grant_choices):
             return {'blocked': 'unverified-button'}
-        selected = selected or next((choice for choice in choices if buttons.count(choice) == 1), None)
+        selected = selected or next((choice for choice in grant_choices if buttons.count(choice) == 1), None)
         return {'button': selected} if selected else {'blocked': 'unrecognized-prompt'}
     parser = runpy.run_path(str(here / 'device-debug-dialog.py'))
     root = parser['read_dump']()
@@ -88,6 +125,9 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] in (['--help'], ['-h']):
+        print('Usage: dora-ui.py MODE BUNDLE NAME ...  (internal helper for res device dora-ios)')
+        sys.exit(0)
     try:
         print(json.dumps(main()))
     except Exception:

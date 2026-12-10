@@ -85,7 +85,7 @@ export const BROWSER_ORIGINS = ['*.bytedance.net', '*.byted.org', '*.larkoffice.
 export function taskContext(env = process.env) {
   return { taskId: 'unnamed-task', requestId: env.ROUTE_REQUEST_ID || randomUUID(), sandboxCeiling: 'danger-full-access' };
 }
-export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE_NOW ?? Date.now()), root, readAccount = readRoutingAccount, readClaude = readRoutingClaude, readBrowserRuntime = probeBrowserRuntime, prior } = {}) {
+export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE_NOW ?? Date.now()), root, readAccount = readRoutingAccount, readClaude = readRoutingClaude, readBrowserRuntime = probeBrowserRuntime, prior, refreshExclusions = false } = {}) {
   if (!nonnegative(now)) throw Error('ROUTE_NOW must be a finite epoch timestamp');
   const shared = env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
   const cachePath = env.QUOTA_CACHE || path.join(shared, 'quota.json'), routeLog = env.ROUTE_LOG_FILE || path.join(shared, 'route-log.jsonl');
@@ -118,7 +118,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     if (!object(p)) continue;
     const reset=a.quotaOut?.resetsAt??a.usage?.resetsAt;
     const deniedUntilReset=a.kind==='ttadk' && reset>now && (!!a.quotaOut || /quota|daily token/i.test(a.reason??''));
-    if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
+    if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || refreshExclusions || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
       try {
         const observed = readAccount(a.name, p);
         const problem = loginToolProblem(observed?.companyLoginProblem);
@@ -165,7 +165,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       a.browserRuntime = { ready, why: `${a.name}: ${detail}`, checkedAt: Date.now() };
     }
   }
-  if (live && !prior && (parsed.flags.fresh || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
+  if (live && !prior && (parsed.flags.fresh || refreshExclusions || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
     try { const observed=readClaude(); if(!Array.isArray(observed)||!observed.length) throw Error('Claude usage incomplete');
       data.claude = observed; data.claudeSeenAt = Date.now(); data.claudeObservationStale=false;
     } catch { data.claudeObservationStale=true; }
@@ -688,19 +688,20 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
 // Only probe when immediate evidence could change the actual primary choice;
 // the tentative snapshot goes through the same floors, exclusions and gates.
 export async function acquireDispatchRoute(parsed, options = {}) {
-  const { env = process.env, runProbe = probeLowPriorityModel, ...acquireOptions } = options;
-  const acquire = prior => acquireRoute(parsed,{...acquireOptions,env,prior});
+  const { env = process.env, runProbe = probeLowPriorityModel, probeTasks, refreshExclusions = false, ...acquireOptions } = options;
+  const acquire = prior => acquireRoute(parsed,{...acquireOptions,env,prior,refreshExclusions});
   let context = acquire();
   if (env.ROUTE_NOW !== undefined || env.ROUTE_SNAPSHOT_FILE || env.TRAE_PROBE === '0' || env.TRAE_LOW_PRIORITY_PROBE === '0') return context;
   const deadline = performance.now() + ROUTE_PROBE_BUDGET_MS, tried = new Set();
   const primary = plan => (plan.primary ?? plan.primaryProposal)?.candidate.laneId;
   while (performance.now() < deadline) {
     const { task, snapshot, profiles, now } = context;
-    const baseline = routePure(task,snapshot);
+    const tasks = [...(probeTasks?.(task) ?? []), task];
+    const current = tasks.map(t => primary(routePure(t,snapshot)));
     const eligible = new Map();
     for (const lane of snapshot.lanes) {
       const profile = profiles[lane.accountId];
-      if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub || primary(baseline) === lane.id) continue;
+      if (tried.has(lane.id) || profile?.kind !== 'trae' || !profile.home || !profile.hub) continue;
       const account = snapshot.accounts.find(a => a.id === lane.accountId);
       if (account.hubDrain) continue;
       const resetsAt = dayExhaustion(account,lane,now)?.until;
@@ -714,8 +715,9 @@ export async function acquireDispatchRoute(parsed, options = {}) {
     const immediate = {status:'KNOWN',value:{state:'started',startMs:0,sawQueue:false},sampledAt:now,receivedAt:now,
       maxAgeMs:TRAE_QUEUE_FRESH_MS,source:'hypothetical-probe'};
     const tentative = createSnapshot({...snapshot,lanes:snapshot.lanes.map(lane => eligible.has(lane.id) ? {...lane,lowProbe:immediate} : lane)},{now});
-    const preferred = primary(routePure(task,tentative));
-    if (!eligible.has(preferred)) break;
+    const preferred = tasks.map((t,i) => [primary(routePure(t,tentative)), current[i]])
+      .find(([next, current]) => next !== current && eligible.has(next))?.[0];
+    if (!preferred) break;
     const routeBudgetMs = Math.floor(deadline - performance.now());
     if (routeBudgetMs <= 0) break;
     tried.add(preferred);

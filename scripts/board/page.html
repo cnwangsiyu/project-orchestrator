@@ -271,7 +271,9 @@ function releaseDetails(value) {
 }
 function renderTasks(tasks, releases) {
   const groups = new Map(Object.keys(projects).map((p) => [p, []]));
-  for (const task of tasks) (groups.get(task.project) ?? groups.get('general') ?? groups.set('general', []).get('general')).push(task);
+  // Rules-owner workers register as project-orchestrator; show them under 全局规则.
+  const laneOf = (project) => project === 'project-orchestrator' ? 'orchestrator' : project;
+  for (const task of tasks) (groups.get(laneOf(task.project)) ?? groups.get('general') ?? groups.set('general', []).get('general')).push(task);
   const keep = new Set(tasks.map((t) => t.id));
   for (const id of taskNodes.keys()) if (!keep.has(id)) taskNodes.delete(id);
   const visible = [];

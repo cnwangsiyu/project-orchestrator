@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Pure telemetry plus isolated real entry points. No live login, locks, hubs or host installation.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -143,7 +144,7 @@ try {
   const fixtureEnv = { PATH: process.env.PATH, HOME: tmp, RULES_SHARED: tmp, ROUTE_NOW: String(now), CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache, QUOTA_LOG_FILE: historyFile,
     ROUTE_LOG_FILE: path.join(tmp, 'no-routes.jsonl'), QUOTA_LOG: '0', ROUTE_LOG: '0', TRAE_PROBE: '0' };
   const writeCache = (tt = ttadk) => fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [tt, trae], errors: {}, history: {} }));
-  const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...args, '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+  const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...fixtureExclusions(args,tmp,now), '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
   writeCache();
   for (const args of [['analysis', '--background'], ['lookup'], ['review', '--background']]) {
     const r = route(reviewArgs([...args, '--exclude-account', 'trae'])); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));

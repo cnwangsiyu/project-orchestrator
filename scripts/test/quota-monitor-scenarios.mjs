@@ -52,6 +52,7 @@ try {
   const skill = path.join(tmp, 'skill'), bin = path.join(tmp, 'bin'), shared = path.join(tmp, '.claude/orchestrator/_shared');
   fs.mkdirSync(path.join(skill, 'scripts'), { recursive: true }); fs.mkdirSync(bin); fs.mkdirSync(path.join(shared, 'hub-launchd'), { recursive: true });
   fs.cpSync(path.join(scripts, 'lib'), path.join(skill, 'scripts/lib'), { recursive: true });
+  fs.cpSync(path.join(scripts, 'board'), path.join(skill, 'scripts/board'), { recursive: true });
   fs.cpSync(path.join(scripts, '../references'), path.join(skill, 'references'), { recursive: true });
   fs.copyFileSync(path.join(scripts, 'resource-policy.json'), path.join(skill, 'scripts/resource-policy.json'));
   fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nprintf "Current week (all models): 10%% used\\n"\n', { mode: 0o755 });

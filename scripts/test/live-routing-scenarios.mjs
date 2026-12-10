@@ -2,6 +2,7 @@
 import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Public observations captured on the live machine. No credentials or provider calls.
 import fs from 'node:fs';
 import { parseRouteJSON } from './helpers/route-fixture.mjs';
@@ -27,7 +28,7 @@ const cli = (args, raw=startable, approve=false) => {
       lane.lowQueue = {position:lane.position.value,drainPerMin:lane.drainPerMin.value};
   }
   fs.writeFileSync(file, JSON.stringify(input));
-  return parseRouteJSON(execFileSync(process.execPath,[route,...reviewArgs(args),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
+  return parseRouteJSON(execFileSync(process.execPath,[route,...fixtureExclusions(reviewArgs(args),tmp,Number(env.ROUTE_NOW)),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 // The CLI controls below exercise independent capabilities and gates on a startable lane.
 const startable = structuredClone(captured);

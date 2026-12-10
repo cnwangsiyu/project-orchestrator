@@ -67,6 +67,10 @@ export function pUserRules(t, s, c) {
   if (t.requirements.credentialAccess) return deny('pUserRules', 'CREDENTIAL_ACCESS_FORBIDDEN', 'Credential/session access is not available to this pipeline.', c);
   return pass('pUserRules');
 }
+export const exclusionMatches = (e, account, c) => (!e.companyOnly || company(account))
+  && (!e.accountId || e.accountId === c.accountId)
+  && (e.scope === 'account' ? e.value === c.accountId : e.scope === 'family' ? e.value === c.family : matchesModel(e.value, c.modelId));
+
 export function pExclusions(t, s, c) {
   const { account } = candidateParts(s, c);
   if (s.personalPriority?.mode === 'exclusive' && (!company(account) && account.kind !== 'claude'
@@ -77,8 +81,7 @@ export function pExclusions(t, s, c) {
     a.taskId === t.taskId && (a.role ?? 'primary') === t.role && ['failed','completed','succeeded'].includes(a.state) && a.failureKind === 'tool'
     && a.actualStatus === 'KNOWN' && (a.browserChannel ?? s.accounts.find(p => p.id === a.actual?.accountId)?.kind) === account.kind);
   if (toolChannelFailed) return deny('pExclusions', 'TOOL_CHANNEL_FAILED', 'Browser/desktop tool failure excludes this channel; select the next capable channel.', c);
-  const excluded = t.exclusions.some((e) => (!e.companyOnly || company(account)) && (e.accountId === null || !e.accountId || e.accountId === c.accountId)
-    && (e.scope === 'account' ? e.value === c.accountId : e.scope === 'family' ? e.value === c.family : matchesModel(e.value, c.modelId)));
+  const excluded = t.exclusions.some(e => exclusionMatches(e, account, c));
   return excluded ? deny('pExclusions', 'EXCLUDED', 'Candidate matches an explicit exclusion.', c) : pass('pExclusions');
 }
 export function pAvailable(t, s, c, context = {}) {

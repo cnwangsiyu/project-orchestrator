@@ -11,6 +11,7 @@ import { parseTaskSpec, routePure } from '../lib/pipeline/index.mjs';
 import { probeLowPriorityModel, readLowPriorityProbe } from '../lib/trae-low-priority-probe.mjs';
 import { readHubDrain, tryHubDrain } from '../lib/hub-admission.mjs';
 import { hubDirectory } from '../lib/hub-revision.mjs';
+import { checkExclusionEvidence, exclusionCounterfactuals, assertExclusionsJustified } from '../lib/route-exclusions.mjs';
 import { nextRouteArgs } from '../lib/worker-reroute.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'trae-probe-admission-'));
@@ -20,7 +21,7 @@ const SOL = 'gpt-6.2-sol', FLASH = 'deepseek-v4.1-flash', TERRA = 'gpt-5.6-terra
 const write = (file,data) => fs.writeFileSync(file,JSON.stringify(data));
 
 async function route({ readyAt, staleProbe = false, queued = false, freshWaiter = false, model = SOL,
-  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0 } = {}) {
+  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0, guard = false } = {}) {
   const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
   const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
     PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
@@ -47,8 +48,9 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   const task = parseTaskSpec(reroute ? nextRouteArgs(args,from,0) : args,{taskId:'fixture',requestId:'fixture'});
   if (reroute) write(path.join(home,'reroute.json'),{project:task.project,category:task.category,name:task.taskId,
     depth:1,cancellationEvidenceId:'cancelled-no-work:fixture',reason:'queue-too-slow',from});
+  const evidence = guard ? checkExclusionEvidence(task,{now,shared:home}) : [];
   const context = await acquireDispatchRoute(task,{
-    env,root,readClaude:() => { throw Error('unexpected live Claude refresh'); },
+    env,root,...(guard && {probeTasks:current=>exclusionCounterfactuals(current,evidence)}),readClaude:() => { throw Error('unexpected live Claude refresh'); },
     readAccount:() => { throw Error('unexpected live account refresh'); },
     runProbe: options => {
       probed++;
@@ -84,7 +86,7 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
     },
   });
   const plan = routePure(context.task,context.snapshot);
-  return {plan,pick:plan.primary?.candidate,estimate:plan.trace?.candidates.find(r => r.candidate.accountId === 'trae'
+  return {plan,context,evidence,pick:plan.primary?.candidate,estimate:plan.trace?.candidates.find(r => r.candidate.accountId === 'trae'
     && r.candidate.modelId === SOL)?.estimate,probed,requests,durations,sample:readLowPriorityProbe(home,SOL,resetsAt,Date.now())};
 }
 const expectSol = r => {
@@ -129,6 +131,11 @@ try {
     assert.ok([FLASH,TERRA].includes(r.pick?.modelId));
     assert.equal(r.probed,0);
   }
+  const guarded = await route({flags:['--exclude-lane',`trae:${SOL}`],guard:true});
+  assert.equal(guarded.probed,1,'an excluded would-be winner must be eligible for the real bounded probe');
+  const [restored] = exclusionCounterfactuals(guarded.context.task,guarded.evidence);
+  assert.throws(()=>assertExclusionsJustified(routePure(restored,guarded.context.snapshot),guarded.context.snapshot,
+    guarded.evidence,argv=>argv.join(' ')), {code:'EXCLUSION_UNJUSTIFIED'});
   console.log('PASS depleted TRAE Sol uses exact-model ready evidence or a bounded tiny probe before a company downgrade');
 
   const previousHome = process.env.HOME;

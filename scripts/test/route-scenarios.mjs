@@ -299,6 +299,46 @@ const run = (sc, args0, overrides = {}) => {
   return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env:{...env,NODE_OPTIONS:[env.NODE_OPTIONS,...clock].filter(Boolean).join(' ')},dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
 };
 {
+  const file = path.join(tmp,'exclusion-guard-quota.json'), log = path.join(tmp,'exclusion-guard-log.jsonl');
+  const notice = 'a2cb7b2b-15d3-40c4-91c1-f68a33283eb7';
+  const ref = `queue:${notice}`, dir = path.join(tmp,'queue-decisions'), card = 'C-20261209-guard';
+  fs.mkdirSync(dir,{recursive:true});
+  const writeCatalog = (healthy = true) => fs.writeFileSync(file,JSON.stringify({checkedAt:now,codexAccounts:[tt(),tr({healthy})]}));
+  const writeNotice = (at, account = 'ttadk') => fs.writeFileSync(path.join(dir,'exclusion-guard.json'),JSON.stringify({noticeId:notice,lastNoticeAt:at,row:{account,model:'gpt-6.1-sol',project:'exclusion-guard',name:'guard'}}));
+  const run = (args, options = {}) => routeFixture(ROUTE,['implement','--impact','service','--project','exclusion-guard','--name','guard',...args,'--json'],
+    {env:{...process.env,RULES_SHARED:tmp,QUOTA_CACHE:file,CODEX_ACCOUNTS:path.join(tmp,'none.json'),ROUTE_LOG_FILE:log,
+      ROUTE_LOG:options.record?'1':'0',ROUTE_NOW:String(now)},dir:tmp,seedExclusions:false});
+  writeCatalog();
+  const selected = JSON.parse(run([])).pick, lane = `${selected.account}:${selected.model}`;
+  const reject = args => assert.throws(() => run(args), error => error.status === 2
+    && error.stderr.includes('EXCLUSION_UNJUSTIFIED') && error.stderr.includes(lane)
+    && /fresh queue estimate 0 min/.test(error.stderr) && /Retry without the unjustified exclusions:/.test(error.stderr));
+  reject(['--exclude-account',selected.account]);
+  reject(['--exclude-model',selected.model,'--exclude-reason','my-observation']);
+  reject(['--exclude-lane',lane,'--exclude-reason',ref]);
+  writeNotice(now,selected.account);
+  const honored = JSON.parse(run(['--exclude-lane',lane,'--exclude-reason',ref],{record:true}));
+  assert.notEqual(`${honored.pick.account}:${honored.pick.model}`,lane);
+  assert.deepEqual(honored.exclusions,[{selector:`exclude-lane:${lane}`,ref,suppliedRefs:[ref],status:'verified'}]);
+  assert.ok(honored.why.some(line => line.includes(ref)));
+  assert.deepEqual(JSON.parse(honored.pick.workerArgs[honored.pick.workerArgs.indexOf('--routed-seat')+1]).exclusions,honored.exclusions);
+  assert.deepEqual(JSON.parse(fs.readFileSync(log,'utf8').trim()).exclusions,honored.exclusions);
+  reject(['--exclude-account',selected.account,'--exclude-reason',ref]);
+  writeNotice(now-60*60000,selected.account);
+  assert.equal(JSON.parse(run(['--exclude-lane',lane,'--exclude-reason',ref])).exclusions[0].status,'verified');
+  writeNotice(now-60*60000-1,selected.account);
+  reject(['--exclude-lane',lane,'--exclude-reason',ref]);
+  const warned = JSON.parse(run(['--exclude-account','not-in-the-catalog']));
+  assert.equal(warned.exclusions[0].status,'warned');
+  assert.ok(warned.why.some(line => line.startsWith('WARN exclusion ')));
+  const cardLog = path.join(tmp,'board','cards.ndjson');
+  fs.mkdirSync(path.dirname(cardLog),{recursive:true});
+  fs.writeFileSync(cardLog,[{id:card,event:'asked',project:'exclusion-guard',at:new Date(now-1000).toISOString(),routeExclusions:[`exclude-account:${selected.account}`]},
+    {id:card,event:'answered',at:new Date(now).toISOString(),approved:true}].map(row=>JSON.stringify(row)).join('\n')+'\n');
+  assert.equal(JSON.parse(run(['--exclude-account',selected.account,'--exclude-reason',card])).exclusions[0].ref,card);
+  console.log('PASS exclusion guard rejects healthy manual exclusions, verifies matching evidence, rechecks stale evidence, and audits warnings');
+}
+{
   const deniedHome = path.join(tmp, 'model-denied');
   fs.mkdirSync(deniedHome);
   const record = path.join(deniedHome, 'model-unavailable.json');

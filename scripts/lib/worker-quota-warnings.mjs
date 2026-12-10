@@ -50,7 +50,7 @@ const alertText = (bucket, threshold, burn, turns) => {
     + `running turns: ${turns.map(row => `${row.name ?? row.task ?? '?'} ${row.thread ?? 'launching'}/${row.turn ?? '?'}`).join(', ')}. `
     + (bucket.kind === 'trae'
       ? `When priority units run out, subsequent requests can re-enter the provider's non-priority queue; useful work can pause mid-turn. `
-        + `Check live queue/progress, preserve active work, and choose a checkpointed continuation on the next admitted company lane with --exclude-lane ${bucket.account}:${bucket.model}; mid-turn requeues require the owner's choice and confirmed cancellation before handoff.`
+        + `Check live queue/progress, preserve active work, and choose a checkpointed continuation on the next admitted company lane with --exclude-lane ${bucket.account}:${bucket.model} --exclude-reason REF from the queue notice; mid-turn requeues require the owner's choice and confirmed cancellation before handoff.`
       : 'When the account quota runs out, requests can be denied until reset. Check live progress and replan against the next admitted company lane; preserve active work and confirm cancellation before handoff.');
 };
 export function checkQuotaWarnings({ data = cachedWorkerQuota(), rows = readEvents(), now = Date.now(),

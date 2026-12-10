@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // Replay sanitized route evidence and exercise real route decisions with fixed clocks and fixture accounts.
 // No provider calls, login files, live profiles or worker launches.
 import assert from 'node:assert/strict';
@@ -49,7 +50,7 @@ const run = (args, { t = now, daily = { [SOL]: bucket(0), [ASTRA]: bucket(.6), [
   const cache = path.join(tmp, 'cache.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: t, claude: null, codexAccounts: [...(company ? [tt] : []), trae], errors: {}, history: {} }));
   const routeLog = path.join(tmp, 'routes.jsonl');
-  const result = JSON.parse(execFileSync(process.execPath, ['--import', clock, path.join(root, 'route.mjs'), ...a, '--json', '--mode', 'default'], {
+  const result = JSON.parse(execFileSync(process.execPath, ['--import', clock, path.join(root, 'route.mjs'), ...fixtureExclusions(a,path.join(tmp,'rules'),t), '--json', '--mode', 'default'], {
     encoding: 'utf8', timeout: 5000, env: { ...process.env, BALANCE_FIXTURE_TIME: String(t), ROUTE_NOW:String(t), CODEX_ACCOUNTS: profiles,
       QUOTA_CACHE: cache, QUOTA_LOG: '0', QUOTA_LOG_FILE: history, ROUTE_LOG: logged ? '1' : '0', ROUTE_LOG_FILE: routeLog,
       HOME: tmp, ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', RULES_SHARED: path.join(tmp, 'rules') },
