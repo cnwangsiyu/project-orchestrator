@@ -48,7 +48,7 @@ const initial = Array.from({length: 20}, (_, i) => `line ${i}`).join('\n') + '\n
 const parallelSuites = ['pipeline-invariants.mjs', 'land-scenarios.mjs', 'run-all-scenarios.mjs', 'resource-scenarios.mjs'];
 const g = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const log = (base, file) => fs.existsSync(path.join(base, file)) ? fs.readFileSync(path.join(base, file), 'utf8') : '';
-function fixture(name, behavior = '', location = 'task.txt', content) {
+function fixture(name, behavior = '', location = 'task.txt', content, extraFiles = {}) {
   const dir = path.join(root, name);
   fs.mkdirSync(dir);
   const remote = path.join(dir, 'bare.git'), live = path.join(dir, 'live'), shared = path.join(dir, 'shared');
@@ -140,6 +140,7 @@ if (results.some(row=>!row.pass)) process.exit(1);
   fs.mkdirSync(task);
   g(dir, 'clone', remote, w);
   write(w, location, content ?? (location === 'task.txt' ? initial.replace('line 0', 'changed 0') : '#!/usr/bin/env node\nthrow new ReferenceError("fixture smoke crash");\n'));
+  for (const [file, text] of Object.entries(extraFiles)) write(w, file, text);
   const sha = commit(w, 'fixture change');
   fs.writeFileSync(path.join(dir, 'behavior'), behavior);
   g(dir, 'clone', remote, advance);
@@ -191,8 +192,18 @@ finally { dispose(); }`;
       assert.equal(interrupted.remoteHead(), interrupted.previous, 'interrupted gate must not push');
     } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); }
   }
-  const normal = fixture('R-short-sha');
+  const normal = fixture('R-short-sha', '', 'task.txt', undefined, { 'scripts/good.mjs': `#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import path from 'node:path';
+assert.equal(process.argv[2], '--help');
+assert.equal(process.env.LAND_FIXTURE_ROOT, undefined);
+assert.equal(process.env.HOME, process.env.TMPDIR);
+assert.equal(process.env.ORCH_ROOT, path.join(process.env.HOME, 'orch'));
+assert.equal(process.env.RULES_SHARED, path.join(process.env.ORCH_ROOT, '_shared'));
+console.log('usage: good');
+` });
   const plan = await normal.invoke({'dry-run':true});
+  assert.match(plan.lines, /^INTEGRATE PLAN .*\nSMOKE_PRECHECK PLAN /m);
   assert.match(plan.lines, /GATE PLAN/);
   assert.equal(fs.existsSync(normal.shared), false);
   const submitted = { event: 'finished', owner: 'landing-fixture', account: 'fixture', project: 'orchestrator', task: 'R-short-sha', t: Date.now() - 1000 };
@@ -203,6 +214,7 @@ finally { dispose(); }`;
   const done = await normal.invoke();
   assert.equal(done.error, undefined, done.lines);
   assert.match(done.lines, new RegExp(`RESOLVE OK ${normal.sha}`));
+  assert.match(done.lines, /^INTEGRATE OK .*\nSMOKE_PRECHECK OK scripts\/good\.mjs --help\n[\s\S]*^SUITES RUN /m);
   assert.match(done.lines, /--shards 1 --parallel 1/);
   assert.ok(JSON.parse(log(normal.dir,'gate-args').trim()).includes('--stop-on-failure'));
   assert.equal(normal.remoteHead(), normal.sha);
@@ -214,6 +226,7 @@ finally { dispose(); }`;
   const disposition = await readWorkerItems({ shared: normal.shared, includeDisposed: true });
   assert.equal(disposition.find(row => row.id === landedItem).disposition.sha, normal.sha);
   assert.equal(disposition.find(row => row.id === otherItem).disposition, undefined);
+  assert.match(done.lines, /SMOKE OK scripts\/good\.mjs --help/);
   assert.match(done.lines, /SMOKE OK scripts\/res\/res place-devboxes/);
   assert.match(done.lines, /HUBS SKIP not reloaded/);
   assert.equal(log(normal.dir, 'lint-log'), '', 'unchanged legacy findings do not dispatch lint');
@@ -389,15 +402,33 @@ finally { dispose(); }`;
   assert.match(movingChecked.lines, /no overlap; checking suite receipts/);
   assert.equal(log(movingRules.dir, 'lint-log'), 'lint\nlint\n', 'advancing candidate is checked even when suites are reused');
   assert.equal(log(movingRules.dir, 'gate-log'), 'gate\n');
-  const broken = fixture('R-smoke', '', 'scripts/crash.mjs');
+  const broken = fixture('R-smoke-precheck', '', 'scripts/crash.mjs', undefined, {
+    'scripts/exit.mjs': '#!/usr/bin/env node\nconsole.error("fixture exit");\nprocess.exitCode = 3;\n',
+  });
   const failure = await broken.invoke();
-  assert.match(failure.lines, /SMOKE FAIL smoke failed: scripts\/crash.mjs --help/);
-  assert.match(failure.lines, /ROLLBACK OK live unchanged.*candidate never exposed/);
-  assert.match(failure.lines, /ORIGIN_MAIN PUBLISHED/);
-  assert.equal(broken.remoteHead(), broken.sha);
+  assert.equal(failure.error?.message, 'landing stopped at SMOKE_PRECHECK');
+  assert.match(failure.lines, /^SMOKE_PRECHECK FAIL smoke failed: scripts\/crash\.mjs --help \(1\)\n[\s\S]*^smoke failed: scripts\/exit\.mjs --help \(3\)\nfixture exit$/m);
+  assert.doesNotMatch(failure.lines, /^(?:SUITES|GATE|PUSH|ROLLBACK|ORIGIN_MAIN) /m);
+  assert.equal(log(broken.dir, 'gate-log'), '');
+  assert.equal(broken.remoteHead(), broken.previous);
   assert.equal(g(broken.live, 'rev-parse', 'HEAD'), broken.previous);
-  assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(broken.shared, broken.live))).revision, broken.sha);
   assert.equal(log(broken.dir, 'board-log'), '');
+
+  const brokenReadbacks = fixture('R-smoke-readbacks', '', 'scripts/res/res', String.raw`#!/bin/sh
+if [ "$1" = --help ]; then exit 0; fi
+printf 'usage: fixture readback %s\n' "$1"
+exit 1
+`);
+  const rollback = await brokenReadbacks.invoke();
+  assert.equal(rollback.error?.message, 'landing stopped at SMOKE');
+  assert.match(rollback.lines, /^SMOKE_PRECHECK OK scripts\/res\/res --help$/m);
+  assert.match(rollback.lines, /^SMOKE FAIL smoke failed: scripts\/res\/res status \(1\)\nusage: fixture readback status\nsmoke failed: scripts\/res\/res place-devboxes .* \(1\)\nusage: fixture readback place-devboxes$/m);
+  assert.match(rollback.lines, /ROLLBACK OK live unchanged.*candidate never exposed/);
+  assert.match(rollback.lines, /ORIGIN_MAIN PUBLISHED/);
+  assert.equal(brokenReadbacks.remoteHead(), brokenReadbacks.sha);
+  assert.equal(g(brokenReadbacks.live, 'rev-parse', 'HEAD'), brokenReadbacks.previous);
+  assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(brokenReadbacks.shared, brokenReadbacks.live))).revision, brokenReadbacks.sha);
+  assert.equal(log(brokenReadbacks.dir, 'board-log'), '');
   const manual = spawnSync(path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings'))[0], 'hooks/pre-push'), ['origin'], {
     input: 'HEAD abc refs/heads/main def\n', env: { ...process.env, KIT_LAND: '' }, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8',
   });

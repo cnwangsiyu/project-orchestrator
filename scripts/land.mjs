@@ -401,18 +401,20 @@ function command(live, file, argv, { shell = false, liveState = false, timeout =
   return spawnSync(exe, args, { cwd: live, env, timeout, encoding: 'utf8', maxBuffer: 2 * 2 ** 20, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function smoke(live, files, run) {
+function smoke(tree, files, run, stage) {
+  const probes = smokeEntries(tree, files);
+  if (stage === 'SMOKE') probes.push(...resReadbacks.map(argv => ({ file: 'scripts/res/res', argv, liveState: true })));
+  if (!probes.length) return result(stage, 'SKIP', 'no changed entries');
   const home = fs.mkdtempSync(path.join(run, 'smoke-'));
-  const probes = smokeEntries(live, files);
-  probes.push(...resReadbacks.map(argv => ({ file: 'scripts/res/res', argv, liveState: true })));
+  const failures = [];
   for (const { file, argv, shell, liveState } of probes) {
-    const r = command(live, file, argv, { shell, liveState, run: home });
+    const r = command(tree, file, argv, { shell, liveState, run: home });
     if ((liveState && r.status !== 0) || !confirmsUsage(r)) {
       const detail = `${r.stderr ?? ''}\n${r.stdout ?? ''}`.trim().split('\n').slice(0, 12).map(masked).join('\n');
-      throw Error(`smoke failed: ${file} ${argv.join(' ')} (${r.error?.code || r.status || r.signal})${detail ? '\n' + detail : ''}`);
-    }
-    result('SMOKE', 'OK', `${file} ${argv.join(' ')}`);
+      failures.push(`smoke failed: ${file} ${argv.join(' ')} (${r.error?.code || r.status || r.signal})${detail ? '\n' + detail : ''}`);
+    } else result(stage, 'OK', `${file} ${argv.join(' ')}`);
   }
+  if (failures.length) throw Error(failures.join('\n'));
 }
 
 function publishSkillsPin(parent, live, tip, integration, run, hooks, message) {
@@ -481,7 +483,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     }
   }
   if (opts['dry-run']) {
-    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
+    for (const [step, detail] of Object.entries({ LOCK: 'register all members first; batch compatible ready landings; hold only integration and publication', INTEGRATE: 'fetch origin/main; merge the pinned commits in an isolated checkout', SMOKE_PRECHECK: 'probe changed entries in the integrated checkout', ASSERTIONS: 'print removed assertion lines', RULES_LINT: `${rulesMode}; check changed digest on initial and advancing candidates`, SUITES: `run-all.mjs --on devbox ${mode} (explicit placement-sized shards/parallelism; remote receipts only)`, GATE: 'require test receipts and a clean diff', RECHECK: 're-merge moving main; validate each suite input before reusing receipts', PUSH: 'non-force push to origin main', SWITCH: opts['no-switch'] ? 'skip' : `smoke a new immutable release, atomically switch ${live}, then publish the skills pin`, RULES_PUSH: opts['rules-push'] ? 'push the live rules digest' : 'skip', HUBS: opts['reload-hubs'] ? 'tell VAK first; request reload' : 'skip', LEDGER: 'append one landing line per passing member', BOARD: `mark ${resolved.map(item => `${item.project}/${item.taskId}`).join(', ')} done with SHA`, DISPOSITION: 'close pending items for each accepted project/task' })) result(step, 'PLAN', detail);
     return;
   }
   fs.mkdirSync(shared, { recursive: true });
@@ -572,8 +574,11 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       tip = qualifiedTip ? integrate(integration, base, qualifiedTip) : mergeItems(group);
       const comparisonBase = base === tip && previous !== tip && ancestor(integration, previous, tip) ? previous : base;
       result(step, 'OK', `${tip} on ${base}; ${integration}`);
+      step = 'SMOKE_PRECHECK';
+      const changed = delta(integration, comparisonBase, tip);
+      smoke(integration, changed, run, step);
       step = 'ASSERTIONS'; auditAssertions(integration, comparisonBase, tip);
-      step = 'RULES_LINT'; checkLandingRules(integration, delta(integration, comparisonBase, tip), shared, rulesMode);
+      step = 'RULES_LINT'; checkLandingRules(integration, changed, shared, rulesMode);
       unlockGate();
       step = 'GATE';
       warnBatch(group);
@@ -645,7 +650,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       if (!ancestor(live, pushed, head(live, mainRef)) || !ancestor(live, previous, pushed)) throw Error('refusing a live rewind or unpinned switch');
       const candidate = prepareRelease(install, integration, pushed);
       step = 'SMOKE';
-      try { smoke(candidate, delta(integration, previous, pushed), run); }
+      try { smoke(candidate, delta(integration, previous, pushed), run, step); }
       catch (error) {
         result('ROLLBACK', 'OK', `live unchanged at ${previous}; candidate never exposed; origin/main was not reverted; updater hold: ${hold}`);
         throw error;
