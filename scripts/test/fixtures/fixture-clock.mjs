@@ -5,7 +5,8 @@ export const realTime = () => Math.floor(performance.timeOrigin + performance.no
 
 export function setFixtureClock(at, startedAt = null) {
   const NativeDate = Date;
-  const now = startedAt === null ? () => at : () => at + realTime() - startedAt;
+  const anchor = startedAt === 'process' ? realTime() : startedAt;
+  const now = anchor === null ? () => at : () => at + realTime() - anchor;
   globalThis.Date = new Proxy(NativeDate, {
     get: (target, property, receiver) => property === 'now' ? now : Reflect.get(target, property, receiver),
     apply: () => new NativeDate(now()).toString(),
@@ -14,7 +15,7 @@ export function setFixtureClock(at, startedAt = null) {
 }
 
 export function clockSource(at = DAYTIME, startedAt = null) {
-  return `import { setFixtureClock } from ${JSON.stringify(import.meta.url)}; setFixtureClock(${at}, ${startedAt});`;
+  return `import { setFixtureClock } from ${JSON.stringify(import.meta.url)}; setFixtureClock(${at}, ${JSON.stringify(startedAt)});`;
 }
 
 export const clockArgs = (...args) => ['--import', `data:text/javascript,${encodeURIComponent(clockSource(...args))}`];
