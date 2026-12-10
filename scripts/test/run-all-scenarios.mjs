@@ -123,7 +123,7 @@ const once = file => {
   fs.writeFileSync(file, '');
   return true;
 };
-if (process.env.FAKE_MINI2_BUSY || once(process.env.FAKE_MINI2_RACE)) {
+if (process.env.FAKE_MINI2_BUSY || once(process.env.FAKE_MINI2_RACE) || once(process.env.FAKE_MINI2_HELD_ONCE)) {
   console.error('mini2-run: mini2 admission closed: mini2-not-idle');
   console.error('mini2-run: NOT RUN reason=resource-busy');
   process.exit(75);
@@ -382,7 +382,7 @@ assert.deepEqual(JSON.parse(fs.readFileSync(placementsReport, 'utf8')).results.m
 const nativeCalls = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').map(JSON.parse);
 assert.equal(nativeCalls.length, 1);
 assert.match(nativeCalls[0].args.join(' '), /--profile light --need cmake-native --cores 1 --mem-gib 0\.250000000 --disk-gib 2/);
-assert.ok(!nativeCalls[0].args.includes('--idle-only'), 'ordinary native suites use weighted claims');
+assert.ok(!nativeCalls[0].args.includes('--idle-only'), 'suite runs use queued capacity admission, not an exclusive idle-only claim');
 assert.match(nativeCalls[0].args.at(-1), /SUITE_REMOTE_CHILD=1 SUITE_LOCATION=mini2/);
 assert.ok(nativeCalls[0].allowed > 0);
 const placementCommand = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1);
@@ -391,12 +391,13 @@ assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
 
 const simSuite = 'mini2-isolated-sim-scenarios.mjs';
 const policyCalls = fs.readFileSync(mini2Calls, 'utf8').length;
-result = run(['--on', 'devbox', '--files', `mini2-scenarios.mjs,${simSuite}`, '--no-local-retry'], {
+result = run(['--on', 'devbox', '--priority', '--files', `mini2-scenarios.mjs,${simSuite}`, '--no-local-retry'], {
   FAKE_MINI2_MATCH_COMMAND: '1',
 });
 assert.equal(result.status, 0, result.stderr + result.stdout);
 const policies = fs.readFileSync(mini2Calls, 'utf8').slice(policyCalls).trim().split('\n').map(line => JSON.parse(line).args);
 assert.equal(policies.length, 2);
+assert.ok(policies.every(args => args.includes('--priority') && !args.includes('--idle-only')));
 const [isolated] = policies.filter(args => args.includes('--isolated-simulators'));
 assert.match(isolated.at(-1), new RegExp(simSuite));
 assert.ok(!isolated.at(-1).includes('mini2-scenarios.mjs'));
@@ -488,7 +489,18 @@ for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:
     'advisory held/pending/queued status does not veto a weighted atomic claim');
   assert.equal(JSON.parse(fs.readFileSync(report)).results[0].pass, true);
 }
+{
+  const report = path.join(tmp, 'busy-native.json');
+  result = run(['--on','devbox','--priority','--files','mini2-scenarios.mjs','--no-local-retry','--report',report], { FAKE_MINI2_BUSY: '1' });
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stdout, /INFRA RETRYABLE \[mini2\].*reason=resource-busy/);
+  const call = JSON.parse(fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').at(-1));
+  assert.ok(call.args.includes('--priority'), 'priority reaches the native admission controller');
+  const [row] = JSON.parse(fs.readFileSync(report)).results;
+  assert.equal(row.status,'INFRA RETRYABLE'); assert.equal(row.reason,'resource-busy'); assert.equal(row.pass,false);
+}
 for (const [name, variable, reason, starts] of [
+  ['held', 'FAKE_MINI2_HELD_ONCE', 'resource-busy', 2],
   ['race', 'FAKE_MINI2_RACE', 'resource-busy', 2],
   ['transient-link', 'FAKE_MINI2_LINK_ONCE', 'host-unreachable', 2],
 ]) {

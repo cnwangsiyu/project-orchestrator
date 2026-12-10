@@ -25,9 +25,9 @@ FIFO; a merely held slot is not a reason to skip an atomic claim.
 The Darwin device-kit suites use fixture phone identifiers and tool shims;
 `mini2-scenarios.mjs` uses real Darwin sandbox/process tools, not simulators.
 Neither uses a fixed host listener, WDA, shared DerivedData or host defaults.
-No current landing suite needs idle-only. A machine-wide performance suite
-can explicitly declare `mini2Mode: 'idle'` in the registry and gets its own
-idle-only lease, separate from ordinary suites. The targeted
+Landing suites always use queued capacity admission, including priority
+landings. A standalone machine-wide performance test can request
+`mini2-run.mjs --idle-only` explicitly, outside `run-all`. The targeted
 `mini2-isolated-sim-scenarios.mjs` declares `mini2Mode: 'simulator'` and boots
 one blank device in a separate, capacity-admitted private simulator lease;
 it is not part of the routine landing gate.

@@ -1023,7 +1023,7 @@ res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [-
 res wait <id> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--maintenance] [take options]
                                       retry held resources; heavy-* waits also enforce the gate
                                       --pid names the long-lived holder (default: caller PID)
-res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [take options]
+res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [--priority] [take options]
 res slot-host <id>                    resolve a current or legacy devbox lease as JSON
 res devbox-registry                   expanded devbox host/lease catalog as JSON
                                       FIFO wait for a compatible remote lease; prints slot=<id>
@@ -2865,14 +2865,14 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority = sys.argv[1:]
 aliases = dict(line.split('\t', 1) for line in os.environ.get('PROJECT_ALIASES', '').splitlines())
 def project_names(project):
     canonical = aliases.get(project, project)
@@ -3778,7 +3778,7 @@ try:
                 if values:
                     print('\nWaiting ' + label + ':')
                     print('%-24s %-24s %-16s %s' % ('HOLDER', 'PROJECT/TASK', 'SINCE', 'BLOCKED'))
-                    for value in sorted(values, key=lambda v: v.get('order', '')):
+                    for value in sorted(values, key=lambda v: (v.get('priority') != '1', v.get('order', ''))):
                         blocked = value.get('blocked', '?'); blocked = ('blocked=load' + (' waiting for load, head override 20 min after %s' % time.strftime('%H:%M', time.localtime(int(value['head_since']))) if label == 'builds' and value.get('head_since', '0').isdigit() and value.get('head_since', '0') != '0' else '')) if blocked == 'load' else blocked
                         if value.get('self_restricted'):
                             blocked += ' self_restricted reason=%s free_hosts=%s' % (
@@ -3828,7 +3828,7 @@ try:
                        since=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'), start=str(int(stamp)),
                        started_at=str(stamp), order='%020d' % time.time_ns(), gate_streak='0', lane='', lane3='CLOSED', controller_pid=controller)
             log('waiter-start', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'pid=' + str(pid))
-        own.update(pool_controller=controller_key, heartbeat=str(int(stamp)), blocked='slot', need=need,
+        own.update(pool_controller=controller_key, heartbeat=str(int(stamp)), blocked='slot', need=need, priority=priority,
                    claim_kind='LIGHT' if request == 'devbox-cn-light' else 'HEAVY', claim_cores=claim_cores, claim_mem=claim_mem, claim_disk=disk_gib,
                    exclude_slots=','.join(sorted(excluded)), exclude_hosts=','.join(sorted(excluded_boxes)),
                    exclude_reason=exclude_reason, worker_thread=os.environ.get('CODEX_WORKER_THREAD') or os.environ.get('CODEX_THREAD_ID') or os.environ.get('TRAECLI_THREAD_ID', ''),
@@ -3937,7 +3937,7 @@ try:
                     continue
                 try: streak = int(value.get('gate_streak', '0'))
                 except ValueError: streak = 0
-                if host_rows or streak < 3: heads.append((value.get('order', value.get('start', '')), directory, value))
+                if host_rows or streak < 3: heads.append(((value.get('priority') != '1', value.get('order', value.get('start', ''))), directory, value))
         return sorted(heads)
     def waiting():
         global queue
@@ -4543,7 +4543,7 @@ try:
                 if rejected or not permitted or inject == 'all':
                     rollbacks += int(rollback())
                     if rollbacks >= 3:
-                        last_order = max((int(order) for order, _, _ in waiting() if order.isdecimal()), default=0)
+                        last_order = max((int(order) for (_, order), _, _ in waiting() if order.isdecimal()), default=0)
                         own['order'] = '%020d' % max(time.time_ns(), last_order + 1)
                         own['blocked'] = 'rollback'; refresh_waiter()
                         log('waiter-yield', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'rollbacks=3')
@@ -4637,7 +4637,7 @@ cmd_wait_pool() {
   [[ "$pool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "wait-pool needs a resource prefix"
   local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= batch_file= delay=1 rc POOL_CHILD_PID=
   local POOL_EPISODE="$RANDOM.$RANDOM.$RANDOM"
-  local POOL_PENDING_SIGNAL=0
+  local POOL_PENDING_SIGNAL=0 pool_priority=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family|--expected-seconds|--batch-file)
@@ -4662,6 +4662,7 @@ cmd_wait_pool() {
         esac; shift 2 ;;
       --by|--project|--for|--task|--until|--note|--pid|--disk-gib|--disk-gib-file|--placement-file|--extra-disk-gib|--cores|--mem-gib)
         [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift 2 ;;
+      --priority) pool_priority=1; shift ;;
       --force|--offline|--maintenance) args+=("$1"); shift ;;
       *) die "unknown option '$1'" ;;
     esac

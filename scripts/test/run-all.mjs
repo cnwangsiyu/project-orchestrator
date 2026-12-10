@@ -8,10 +8,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
-import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
 import { suiteTarget, mini2SuiteSource, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
-import { selectChangedSuites } from '../lib/suite-selection.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
@@ -23,9 +22,10 @@ const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
 const base = path.join(root, 'scripts/test');
 const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
+const priority = args.includes('--priority');
 const registry = suiteRegistry(root, RES_SUITE_TIMEOUTS);
 if (args.length === 1 && args[0] === '--list-suites') { console.log(registry.map(s => s.name).join('\n')); process.exit(0); }
 const noClaim = args.includes('--no-claim');
@@ -51,7 +51,7 @@ if (receiptAt >= 0 && (!receiptDir || receiptDir.startsWith('--'))) throw Error(
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -104,7 +104,7 @@ if (changed) {
   const fork = git('merge-base', base, 'HEAD');
   const files = [...git('diff', '--name-only', '-z', fork, '--').split('\0'),
     ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0')].filter(Boolean);
-  selected = selectChangedSuites(fs.realpathSync(root), suites.map(suite => suite.name), files);
+  selected = landingSuites(registry, files, root) ?? suites.map(suite => suite.name);
   console.log(`Changed-suite selection (${fork.slice(0, 12)}): ${selected.join(', ') || 'none'}`);
 }
 if (selected) {
@@ -257,52 +257,41 @@ const mini2Contention = new Set(['held', 'held-or-pending', 'fifo', 'mini2-not-i
   'simulator-boot-exclusive', 'cleanup-pending', 'dynamic-leases-draining', 'load', 'load5', 'memory', 'disk', 'pressure']);
 
 async function runMini2(names, out, command, mode) {
-  const idleOnly = mode === 'idle', isolated = mode === 'simulator';
+  const isolated = mode === 'simulator';
   const timeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 30 * 60_000);
   if (!Number.isFinite(timeout) || timeout < 0 || timeout > 60 * 60_000) throw Error('invalid Mini2 admission timeout');
   const deadline = performance.now() + timeout;
-  const busy = async () => {
-    const probe = await execute(res, ['status', 'mini2', '--json'], { cwd: root, signal, timeout: 2000, maxBuffer: 1024 * 1024 });
-    if (probe.status !== 0) return false;
-    // Status is advisory: only the runner's atomic idle-only claim can admit work.
-    try {
-      const state = JSON.parse(probe.stdout);
-      return mini2Contention.has(state?.reason) || ['held', 'pending', 'queued'].some(field => state?.[field] > 0);
-    } catch { return false; }
-  };
   const unavailable = (reason, run = {}) => ({ ...run, infrastructure: reason });
   const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(coordinator, 'scripts/mini2-run.mjs');
   let attempts = 0, linkFailures = 0, waiting = false, reason, attemptOut = out;
   for (;;) {
     signal.throwIfAborted();
-    if (idleOnly && await busy()) reason = 'resource-busy';
+    const source = await (mini2Source ??= mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source')));
+    signal.throwIfAborted();
+    attemptOut = ++attempts === 1 ? out : `${out}-attempt-${attempts}`;
+    const by = `suite-mini2-${process.pid}-${Date.now()}-${attempts}`;
+    console.log(`mini2 fixture evidence: ${attemptOut}`);
+    const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
+      '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
+      '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', isolated ? '16' : '2',
+      '--timeout', '120', '--claim-timeout', String(Math.max(0, deadline - performance.now()) / 60_000),
+      ...(priority ? ['--priority'] : []), ...(isolated ? ['--isolated-simulators'] : []),
+      '--watch-pid', String(process.pid), '--', command],
+      { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place: 'mini2', out: attemptOut, by });
+    signal.throwIfAborted();
+    const refusal = run.stderr?.match(/mini2 admission closed: ([a-z0-9-]+)/)?.[1];
+    if (run.status === 75 && !fs.existsSync(path.join(attemptOut, 'intent.json')) &&
+        (!refusal || mini2Contention.has(refusal))) reason = 'resource-busy';
     else {
-      signal.throwIfAborted();
-      const source = await (mini2Source ??= mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source')));
-      attemptOut = ++attempts === 1 ? out : `${out}-attempt-${attempts}`;
-      const by = `suite-mini2-${process.pid}-${Date.now()}-${attempts}`;
-      console.log(`mini2 fixture evidence: ${attemptOut}`);
-      const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
-        '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
-        '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', isolated ? '16' : '2',
-        '--timeout', '120', '--claim-timeout', idleOnly ? '0' : String(Math.max(0, deadline - performance.now()) / 60_000),
-        ...(idleOnly ? ['--idle-only'] : isolated ? ['--isolated-simulators'] : []), '--watch-pid', String(process.pid), '--', command],
-        { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place: 'mini2', out: attemptOut, by });
-      signal.throwIfAborted();
-      const refusal = run.stderr?.match(/mini2 admission closed: ([a-z0-9-]+)/)?.[1];
-      if (run.status === 75 && !fs.existsSync(path.join(attemptOut, 'intent.json')) &&
-          (!refusal || mini2Contention.has(refusal))) reason = 'resource-busy';
-      else {
-        const summaryFile = path.join(attemptOut, 'summary.json');
-        const summary = fs.existsSync(summaryFile) ? JSON.parse(fs.readFileSync(summaryFile, 'utf8')) : null;
-        if (run.status !== 0 && summary?.recoveryReason === 'host-unreachable') {
-          reason = 'host-unreachable';
-          // A failed preflight did not touch the remote tree. Do not rerun an
-          // already dispatched command or hide an unconfirmed cleanup.
-          if (fs.existsSync(path.join(attemptOut, 'intent.json')) || ++linkFailures >= 3 || performance.now() >= deadline)
-            return { out: attemptOut, run: unavailable(reason, run) };
-        } else return { out: attemptOut, run: run.status === 75 ? unavailable(refusal ?? 'admission-refused', run) : run };
-      }
+      const summaryFile = path.join(attemptOut, 'summary.json');
+      const summary = fs.existsSync(summaryFile) ? JSON.parse(fs.readFileSync(summaryFile, 'utf8')) : null;
+      if (run.status !== 0 && summary?.recoveryReason === 'host-unreachable') {
+        reason = 'host-unreachable';
+        // A failed preflight did not touch the remote tree. Do not rerun an
+        // already dispatched command or hide an unconfirmed cleanup.
+        if (fs.existsSync(path.join(attemptOut, 'intent.json')) || ++linkFailures >= 3 || performance.now() >= deadline)
+          return { out: attemptOut, run: unavailable(reason, run) };
+      } else return { out: attemptOut, run: run.status === 75 ? unavailable(refusal ?? 'admission-refused', run) : run };
     }
     if (performance.now() >= deadline) return { out: attemptOut, run: unavailable(reason) };
     if (!waiting || reason === 'host-unreachable') console.log(`mini2 fixture wait: ${reason}; retrying admission`);
@@ -325,7 +314,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
         '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, cores), '--disk-gib', '2', '--out', out,
-        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', '--watch-pid', String(process.pid), '--', command];
+        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority'] : []), '--watch-pid', String(process.pid), '--', command];
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out });
@@ -389,7 +378,7 @@ async function runAll() {
   if (chosenOn === 'devbox' && suites.length) {
     remoteHead = git('rev-parse', '--verify', 'HEAD');
     const places = [['devbox', suites.filter(suite => suiteTarget(suite.name) === 'devbox')],
-      ...['shared', 'simulator', 'idle'].map(mode => ['mini2', suites.filter(suite =>
+      ...['shared', 'simulator'].map(mode => ['mini2', suites.filter(suite =>
         suiteTarget(suite.name) === 'mini2' && (suite.mini2Mode ?? 'shared') === mode), mode])];
     let batches;
     if (stopOnFailure) {

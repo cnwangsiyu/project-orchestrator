@@ -502,6 +502,16 @@ export function androidResolvedComponent(output, bundle) {
   return components.length === 1 && components[0].startsWith(bundle + '/') ? components[0] : null;
 }
 
+// Apps with several MAIN/LAUNCHER entries (splash plus activity-aliases) make
+// resolve-activity return the system chooser. query-activities lists them in
+// priority order; launch the first one owned by the bundle. The post-launch
+// foreground check still proves the right app came up.
+export function androidLauncherComponent(output, bundle) {
+  const components = output.split(/\r?\n/).map(line => line.trim())
+    .filter(line => /^[A-Za-z0-9_.]+\/[A-Za-z_.][A-Za-z0-9_.$]*$/.test(line) && line.startsWith(bundle + '/'));
+  return components[0] ?? null;
+}
+
 const numeric = value => /^[0-9]+$/.test(String(value)) ? Number(value) : UNKNOWN;
 const binary = value => value === '0' ? false : value === '1' ? true : UNKNOWN;
 export const ANDROID_USER_NULL = -10000;
