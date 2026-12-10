@@ -17,7 +17,7 @@ import { normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
   mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongRetry,
   traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision } from './policy.mjs';
-import { flagArgs } from '../route-args.mjs';
+import { addExclusionRefs, exclusionRefs, exclusionSelectors, flagArgs, queueExclusionRefPlaceholder } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
 import { supportsLegacyLargeContext } from '../trae-context.mjs';
@@ -78,8 +78,14 @@ export function presentRoute(plan, view, context) {
     (hasSigning||!line.startsWith('- Allowed with'))&&(phones.length||!line.startsWith('- On registered shared test phones'))
     &&(hasTrae||!line.startsWith('- A queued TRAE'))).map(line=>line.replaceAll('iphone8/iphone11/s21',phones.join('/'))).join('\n')};
   const t = plan.task, f = t.flags, seat = plan.primary ?? plan.primaryProposal, c = seat?.candidate;
+  const exclusions = context.exclusions ?? exclusionSelectors(f).map(selector => ({ selector,
+    ref: null, suppliedRefs:exclusionRefs(f['exclude-reason']), status:'preview' }));
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
+  for (const {selector, ref, suppliedRefs, status} of exclusions) {
+    if (status === 'warned') why.push(`WARN exclusion ${selector}: REF ${suppliedRefs.join(',') || '(missing)'} is unverified; no restored lane was selected with a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} min.`);
+    else if (ref) why.push(`Honoured exclusion ${selector}; REF ${ref}.`);
+  }
   if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
   if (plan.kind==='launch' && t.tier==='normal' && t.category!=='image-read' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
     why.push(seat.estimate.balance?.admission?.highPriority
@@ -283,9 +289,12 @@ export function presentRoute(plan, view, context) {
   const alternative = altRows.sort((a,b)=>Number(!!a.estimate.stalled)-Number(!!b.estimate.stalled)
     || (a.estimate.completionMin??Infinity)-(b.estimate.completionMin??Infinity))[0];
   if(!strongDeadline&&low&&alternative?.estimate.startDelayMin>0) patience=Math.min(patience,alternative.estimate.startDelayMin*.25);
-  const altArgs = [...routeArgs];
+  let altArgs = [...routeArgs];
   for(const key of ['--fresh','--exclude-lane']) { const i=altArgs.indexOf(key); if(i>=0) altArgs.splice(i,key==='--fresh'?1:2); }
-  if(c) altArgs.push('--exclude-lane',[f['exclude-lane'],`${c.accountId}:${c.modelId}`].filter(Boolean).join(','));
+  if(c) {
+    altArgs.push('--exclude-lane',[f['exclude-lane'],`${c.accountId}:${c.modelId}`].filter(Boolean).join(','));
+    altArgs = addExclusionRefs(altArgs, queueExclusionRefPlaceholder);
+  }
   const queueAlternative = low ? { model:alternative?.candidate.modelId??null,account:alternative?.candidate.accountId??null,
     basis:alternative?.estimate.basis??null,startDelayMin:alternative?.estimate.startDelayMin??null,routeArgs:altArgs,
     ...(strongDeadline ? { decision: traeStrongDecision } : {}),
@@ -321,7 +330,7 @@ export function presentRoute(plan, view, context) {
     if(!executable) return out;
     const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${isBrowserLane(task.category) && task.readOnlyByInstruction ? ` ${browserReadOnly}` : ''}${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
     const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
-      company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,
+      company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,exclusions,
       ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
     const audit=command([process.execPath,`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
       '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),
@@ -562,7 +571,7 @@ export function presentRoute(plan, view, context) {
     background:t.background,tier:t.tier,kind:plan.kind,blocked,executable:plan.kind==='launch',routeId:plan.routeId,planHash:plan.planHash,
     deferred:plan.kind==='defer'?plan.reason.text:(!pick&&blocked?plan.reasons.map((r)=>r.text).join('; '):null),
     deferUntil:plan.deferUntil??null,deferReason:plan.reason?.text??null,deferRunnerUp:plan.runnerUp?{model:plan.runnerUp.modelId,account:plan.runnerUp.accountId}:null,
-    eta,queuePatienceMin:patience,queueMode:strongDeadline?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
+    exclusions,eta,queuePatienceMin:patience,queueMode:strongDeadline?'automatic':ownerQueue?'owner':'legacy',queueNoticeAfterMin:ownerQueue?0:null,
     queueAlt,queueAlternative,pick,queueFallbackPolicy:snapshot.personalFallback?.enabled?snapshot.personalFallback:null,secondOpinion:plan.reviewers[0]?launch(plan.reviewers[0],plan.kind==='launch'):plan.reviewerProposals?.[0]?launch(plan.reviewerProposals[0],false):null,
     needsUserOK:[...new Set(needsUserOK)],tellUser:[...new Set(tellUser)],why,shortWhy,notes,shortNotes,fixedNotes,workerRulesVersion:sourceDigest.version,
     redeemFirst:card ? { ...card, account:c.accountId, approvalRef:redemption.approvalRef ?? null, message:redemption.reason.text } : null,balance,quota,quotaSummary,quotaHeadroom,plan };

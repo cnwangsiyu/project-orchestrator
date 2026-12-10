@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +14,7 @@ import { doraDeviceLock, readDoraGrant } from './dora-lease-common.mjs';
 import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
+import { pinnedIpaUrl } from './dora-ios-url.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -21,6 +23,12 @@ export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const unknown = 'UNVERIFIED';
 export const installTimeout = 122_000;
+export const maxInstallTimeout = 20 * 60_000;
+export const viewportTimeout = 5_000;
+// Upload plus server-side re-sign scales with the IPA: 122 s base plus 0.6 s
+// per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
+export const installTimeoutFor = bytes => Math.min(maxInstallTimeout,
+  installTimeout + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 600);
 
 function address(data) {
   const value = data.address;
@@ -89,6 +97,16 @@ export function iosElementTree(value) {
   return value;
 }
 
+function elementRect(node) {
+  let rect = node.rect ?? node.frame;
+  if (typeof rect === 'string') {
+    const frame = /^\{\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\},\s*\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\}\}$/.exec(rect);
+    if (frame) rect = Object.fromEntries(['x', 'y', 'width', 'height'].map((field, index) => [field, Number(frame[index + 1])]));
+  }
+  return rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0
+    ? rect : undefined;
+}
+
 function alertShape(value, depth = 0) {
   const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
   if (type === 'string') {
@@ -141,6 +159,30 @@ export function classifyInstallReply({ code, output, stderr }) {
       : code !== 0 ? 'COMMAND_FAILED' : success ? 'ACKNOWLEDGED' : 'NOT_CONFIRMED', evidence };
 }
 
+function diagnosticSink(file) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  const streams = Object.fromEntries(['stdout', 'stderr'].map(stream =>
+    [stream, { decoder: new StringDecoder('utf8'), pending: '' }]));
+  const event = (source, text) => fs.writeSync(fd, `${new Date().toISOString()} ${source} ${text}\n`);
+  return {
+    event: text => event('controller', text),
+    append(stream, chunk) {
+      const state = streams[stream];
+      const lines = (state.pending + state.decoder.write(chunk)).split(/[\r\n]+/);
+      state.pending = lines.pop();
+      for (const line of lines) if (line) event(stream, line);
+    },
+    close() {
+      try {
+        for (const [stream, state] of Object.entries(streams)) {
+          const line = state.pending + state.decoder.end();
+          if (line) event(stream, line);
+        }
+      } finally { fs.closeSync(fd); }
+    },
+  };
+}
+
 export function privateBdc(profile) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
@@ -166,6 +208,23 @@ export function privateBdc(profile) {
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
+  async function viewport(bundle, timeout) {
+    const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
+    const frames = new Map();
+    const findApp = node => {
+      if (!node || typeof node !== 'object') return;
+      if (/Application$/.test(node.type ?? node.elementType ?? '')) {
+        const rect = elementRect(node);
+        if (rect) frames.set(JSON.stringify([rect.x, rect.y, rect.width, rect.height]), rect);
+      }
+      for (const child of Object.values(node)) if (child && typeof child === 'object') findApp(child);
+    };
+    findApp(tree);
+    const rect = frames.values().next().value;
+    need(frames.size === 1 && rect.x === 0 && rect.y === 0 && rect.height > rect.width,
+      'BDC did not verify one full-screen portrait application viewport');
+    return { width: rect.width, height: rect.height };
+  }
   return {
     alertEvidence,
     async connect(target, serial, timeout) {
@@ -222,12 +281,35 @@ export function privateBdc(profile) {
         throw error;
       }
     },
-    async installStaged(ipa, timeout) {
-      return classifyInstallReply(await command(profile.bdc.path, ['install', ipa, '--resign', ...flags(timeout - 2000)],
-        'BDC app install', { env, timeout, captureStderr: true }));
+    async installStaged(ipa, timeout, debugLog, url) {
+      const installFlags = flags(timeout - 2000);
+      const source = url ? [pinnedIpaUrl(url), '--url'] : [ipa];
+      const debug = debugLog && diagnosticSink(debugLog);
+      const started = performance.now();
+      const timing = () => ({ commandElapsedMs: Math.round(performance.now() - started),
+        watchdogMs: timeout, bdcTimeoutSeconds: Number(installFlags.at(-1)) });
+      try {
+        debug?.event('BDC install dispatch');
+        const reply = await command(profile.bdc.path,
+          ['install', ...source, '--resign', ...installFlags, ...(debug ? ['--log', 'DEBUG'] : [])],
+          'BDC app install', { env, timeout, captureStderr: true, onOutput: debug?.append,
+            timeoutEvidence: output => {
+              const { evidence } = classifyInstallReply(output);
+              return { ...evidence, categories: [...new Set([...evidence.categories, 'timeout'])],
+                deadlineSource: 'local-watchdog', ...timing() };
+            } });
+        const result = classifyInstallReply(reply);
+        debug?.event('BDC install reply');
+        return { ...result, evidence: { ...result.evidence, ...timing() } };
+      } catch (error) {
+        try { debug?.event(error.code === 'TIMEOUT' ? 'BDC install watchdog expired' : 'BDC install failed'); } catch { /* Keep the original error. */ }
+        throw error;
+      } finally { debug?.close(); }
     },
     async processExists(bundle, timeout) {
-      const observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      let observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
+      if (observed && typeof observed === 'object' && Object.keys(observed).length === 1 && Object.hasOwn(observed, 'result'))
+        observed = observed.result;
       const exists = observed === 'true' ? true : observed === 'false' ? false : observed;
       need(typeof exists === 'boolean', 'BDC process state is unverified');
       return exists;
@@ -237,6 +319,9 @@ export function privateBdc(profile) {
     },
     async launch(bundle, timeout) {
       await run(['launch', '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async openUrl(bundle, url, timeout) {
+      await run(['open-scheme', '--bundleId', bundle, '--url', url, '--option', 'json', ...flags(timeout)], timeout);
     },
     async foreground(bundle, timeout, record) {
       const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
@@ -292,7 +377,25 @@ export function privateBdc(profile) {
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
     },
-    async point(bundle, opts, timeout) {
+    viewport,
+    async point(bundle, opts, timeout, verifiedScreenshot, evidence = () => {}) {
+      if (opts['x-fraction'] !== undefined || opts['y-fraction'] !== undefined) {
+        const fractions = [opts['x-fraction'], opts['y-fraction']];
+        need(fractions.every(value => /^0\.\d{1,6}$/.test(value ?? '') && Number(value) > 0)
+          && !['x', 'y', 'element-id', 'element-text', 'element-desc'].some(field => opts[field] !== undefined),
+        'fractional tap needs only x/y fractions strictly inside the app viewport');
+        const started = performance.now();
+        let size, source = 'live-viewport';
+        try { size = await viewport(bundle, Math.min(timeout, viewportTimeout)); }
+        catch (error) {
+          evidence({ viewportMs: Math.round(performance.now() - started), viewportResult: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'FAILED' });
+          if (error.code !== 'TIMEOUT' || !verifiedScreenshot) throw error;
+          size = verifiedScreenshot;
+          source = 'verified-screenshot';
+        }
+        evidence({ viewportMs: Math.round(performance.now() - started), viewportSource: source });
+        return fractions.map((value, index) => String(Math.floor(Number(value) * (index ? size.height : size.width))));
+      }
       if (opts.x !== undefined || opts.y !== undefined) {
         need([opts.x, opts.y].every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid tap coordinates');
         return [opts.x, opts.y];
@@ -306,12 +409,8 @@ export function privateBdc(profile) {
         if (Array.isArray(node)) { node.forEach(visit); return; }
         const label = kind === 'id' ? node.identifier : kind === 'desc' ? node.label : node.text ?? node.label ?? node.name;
         if (label === value && node.enabled !== false) {
-          let rect = node.rect ?? node.frame;
-          if (typeof rect === 'string') {
-            const frame = /^\{\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\},\s*\{(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\}\}$/.exec(rect);
-            if (frame) rect = Object.fromEntries(['x', 'y', 'width', 'height'].map((field, index) => [field, Number(frame[index + 1])]));
-          }
-          if (rect && ['x', 'y', 'width', 'height'].every(field => Number.isFinite(rect[field])) && rect.width > 0 && rect.height > 0)
+          const rect = elementRect(node);
+          if (rect)
             found.push([String(Math.round(rect.x + rect.width / 2)), String(Math.round(rect.y + rect.height / 2))]);
         }
         for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child);

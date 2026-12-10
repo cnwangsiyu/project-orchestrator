@@ -47,6 +47,10 @@ if (config.authGuard) {
   for (const key of ['readFile', 'open']) fs.promises[key] = guarded(fs.promises[key]);
   syncBuiltinESMExports();
 }
+// Live fixture handoffs issue receipts after the episode snapshot was captured.
+// Keep its provider facts but evaluate evidence at the subprocess's current time.
+if (process.argv[1]?.endsWith('/route.mjs') && process.env.ROUTE_SNAPSHOT_FILE && process.argv.includes('--exclude-reason'))
+  process.env.ROUTE_NOW = String(Date.now());
 if (process.argv[1]?.endsWith('/route.mjs') && config.routeFailure) {
   if (config.routeFailure === 'json') { process.stdout.write('{invalid'); process.exit(0); }
   process.exit(Number(config.routeFailure));

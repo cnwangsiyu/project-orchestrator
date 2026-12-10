@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -130,8 +131,8 @@ try {
   const snapshotFile = path.join(tmp, 'snapshot.json'); fs.writeFileSync(snapshotFile, JSON.stringify(raw));
   const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, ROUTE_SNAPSHOT_FILE: snapshotFile, ROUTE_NOW: String(now),
     ROUTE_LOG: '0', QUOTA_LOG: '0', CODEX_ACCOUNTS: path.join(tmp, 'accounts.json') };
-  const output = spawnSync(process.execPath, [path.join(root, 'scripts/route.mjs'), 'implement-hard', '--exclude-account',
-    'trae,cursor', '--impact', 'service', '--project', 'video-agent', '--failures', '1', '--dry', '--json'],
+  const output = spawnSync(process.execPath, [path.join(root, 'scripts/route.mjs'), ...fixtureExclusions(['implement-hard', '--exclude-account',
+    'trae,cursor', '--impact', 'service', '--project', 'video-agent', '--failures', '1', '--dry', '--json'],tmp,now)],
   { env, encoding: 'utf8', timeout: 10000 });
   assert.equal(output.status, 0, output.stderr);
   const rendered = JSON.parse(output.stdout);

@@ -1,6 +1,7 @@
 import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,7 +21,7 @@ const write = (name, value) => fs.writeFileSync(file(name), JSON.stringify(value
 const read = name => JSON.parse(fs.readFileSync(file(name), 'utf8'));
 const env = { ...process.env, RULES_SHARED: task, CODEX_ACCOUNTS: file('accounts.json'), QUOTA_CACHE: file('quota.json'),
   ROUTE_LOG_FILE: file('route-log.jsonl'), ROUTE_LOG: '1', ROUTE_RR: file('rotation'), ORCHESTRATOR_OWNER: owner };
-const call = (script, args, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, path.join(here, '..', script), ...args],
+const call = (script, args, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, path.join(here, '..', script), ...(script === 'route.mjs' ? fixtureExclusions(args,task) : args)],
   { env, cwd: task, encoding: 'utf8', maxBuffer: 16 << 20, timeout: 20000 });
 const cached = accounts => {
   const now = Date.now();

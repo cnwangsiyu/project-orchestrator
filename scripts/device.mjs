@@ -3756,7 +3756,8 @@ async function netrouteLease(id, [phase, by, project, task]) {
 async function main() {
   const [verb, id, ...args] = process.argv.slice(2);
   if (verb === 'netroute-lease') return netrouteLease(id, args);
-  if (!verb || verb === '--help' || id === '--help') {
+  if (!verb || verb === '--help' || id === '--help' || args.length === 1 && args[0] === '--help'
+    && (id === 'dora-ios' || id === 'dora-android')) {
     console.log('res device VERB ID [options]');
     console.log('  Set RES_DEVICE_BY/PROJECT/TASK, use launcher identity, or pass --by/--project/--task.');
     console.log('  artifact-digest PATH (local artifact, no lease required)');

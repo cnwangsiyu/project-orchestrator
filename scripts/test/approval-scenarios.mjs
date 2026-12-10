@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
+import { fixtureExclusions } from './helpers/route-fixture.mjs';
 // approval.mjs: add from a route gate, route LAUNCHes with --user-ok, revoke blocks again, expiry enforced.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,7 +30,7 @@ const run = (script, args) => {
   raw.approvals = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
   raw.decisionAt = Date.now(); env.ROUTE_NOW = String(raw.decisionAt);
   fs.writeFileSync(snapshot, JSON.stringify(raw));
-  return spawnSync(process.execPath, [path.join(scripts, script), ...args], { env, encoding: 'utf8', timeout: 120000 });
+  return spawnSync(process.execPath, [path.join(scripts, script), ...fixtureExclusions(args,tmp,raw.decisionAt)], { env, encoding: 'utf8', timeout: 120000 });
 };
 const owner = '0586c8c4-46fd-41ac-8ccb-7fc8c56cb660';
 const A = ['implement', '--name', 'approval-probe', '--project', 'approval-test', '--cwd', tmp, '--task-dir', tmp, '--writes', '--impact', 'service',

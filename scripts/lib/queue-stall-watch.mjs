@@ -12,7 +12,8 @@ import { personalFallbackPolicy } from './pipeline/personal-fallback.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 import { parseTaskSpec } from './pipeline/taskspec.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
-import { flagArgs, scopedFlags } from './route-args.mjs';
+import { addExclusionRefs, flagArgs, scopedFlags } from './route-args.mjs';
+import { recordExclusionEvidence } from './route-exclusions.mjs';
 import { followerAlive } from './worker-events.mjs';
 import { notifyQueueOwner,queueOwnerNotice } from './queue-decision.mjs';
 import { queueHasNotMoved, QUEUE_NO_MOVEMENT_MIN } from './queue-patience.mjs';
@@ -114,6 +115,10 @@ export function queueStallText(row, queue, { launch, quota = {}, notes = [], hol
   const laneIx = route.args.indexOf('--exclude-lane');
   const lanes = laneIx < 0 ? [] : route.args.splice(laneIx, 2)[1].split(',');
   route.args.push('--exclude-lane', [...new Set([...lanes, `${row.account}:${row.model}`])].join(','));
+  const selectors = [`exclude-lane:${row.account}:${row.model}`, ...(ttNearLimit ? ['exclude-account:ttadk'] : [])];
+  const ref = recordExclusionEvidence('stall',{selectors,project:row.project,owner:row.owner,name:row.name,
+    account:row.account,model:row.model,thread:row.thread,turn:row.turn,reason:'queue-stalled'},now);
+  route.args = addExclusionRefs(route.args,ref);
   const cmd = args => args.map(shellQuote).join(' ');
   const interrupt = cmd(['node', `${root}/scripts/codex-worker.mjs`, '--account', row.account, 'interrupt', '--thread', row.thread]);
   const approval = cmd(['node', `${root}/scripts/approval.mjs`, 'add', '--account', 'main', ...(route.tier === 'hard' ? ['--astra'] : []),
