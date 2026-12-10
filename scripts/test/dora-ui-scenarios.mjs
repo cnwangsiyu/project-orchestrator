@@ -19,6 +19,8 @@ assert.equal(ios('"Fixture" Would Like to Send You Notifications', ["Don’t All
 assert.equal(ios('Allow "Fixture" to use your location?', ['Allow Once', 'Allow While Using App', "Don't Allow"]).button,
   'Allow While Using App');
 assert.equal(ios('"Fixture" Would Like to Find and Connect to Devices on Your Local Network', ['OK']).button, 'OK');
+assert.equal(ios('允许“Fixture”查找本地网络中的设备？\n应用将能发现并连接设备。', ['不允许', '允许']).button, '允许');
+assert(ios('允许“Other”查找本地网络中的设备？\nFixture', ['不允许', '允许']).blocked);
 assert.equal(ios('"Fixture" Would Like to Access the Camera', ['OK']).button, 'OK');
 assert.equal(ios('"Fixture" Would Like to Access the Microphone', ['OK']).button, 'OK');
 assert.equal(ios('', []).none, true);

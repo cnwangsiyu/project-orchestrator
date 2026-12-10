@@ -41,13 +41,16 @@ def main():
         kind, _ = policy['classify_alert'](title, buttons, name, body=body)
         permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
         normalized_title = title.replace('“', '"').replace('”', '"')
+        local_network_zh = normalized_title == f'允许"{name}"查找本地网络中的设备？'
+        if kind == 'unrecognized' and local_network_zh:
+            kind = 'local-network'
         name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'
         action = r'(?:would like|wants? to|is requesting)'
         normal_prompt = re.match(r'^"?' + name_pattern + r'"?\s+' + action + r'\b', normalized_title, re.I)
         ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
         exact_title = any(normalized_title == template.format(app=name).replace('“', '"').replace('”', '"')
                           for _, template in policy['titles'].get(kind, ()))
-        if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
+        if kind not in permission_kinds or not (exact_title or local_network_zh or normal_prompt or ask_prompt):
             return {'blocked': 'unrecognized-prompt'}
         grant_choices = tuple(choice for choice in choices if choice not in
                               ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
