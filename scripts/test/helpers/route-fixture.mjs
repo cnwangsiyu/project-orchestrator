@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { addExclusionRefs, exclusionFlags, exclusionSelectors } from '../../lib/route-args.mjs';
 
 // Legacy selector cases test ranking after the exclusion is accepted, not
@@ -14,7 +14,9 @@ export function fixtureExclusions(args, shared, now = Date.now()) {
   }));
   const selectors = exclusionSelectors(flags);
   if (!selectors.length || args.includes('--exclude-reason')) return args;
-  const ref = `turn:${randomUUID()}`, dir = path.join(shared, 'route-exclusion-evidence');
+  const hash = createHash('sha256').update(JSON.stringify(selectors)).digest('hex');
+  const ref = `turn:${[hash.slice(0,8),hash.slice(8,12),hash.slice(12,16),hash.slice(16,20),hash.slice(20,32)].join('-')}`;
+  const dir = path.join(shared, 'route-exclusion-evidence');
   fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,`${ref}.json`),JSON.stringify({t:now,ref,selectors,reason:'synthetic failure fixture'}));
   return addExclusionRefs(args,ref);

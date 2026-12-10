@@ -26,7 +26,7 @@ import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQu
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
 import { exclusionRefs, flagArgs } from './route-args.mjs';
-import { checkExclusionEvidence } from './route-exclusions.mjs';
+import { checkExclusionEvidence, exclusionCounterfactuals, assertExclusionsJustified } from './route-exclusions.mjs';
 import { nextRouteArgs, routeFlag, setRouteFlag, turnHasWork, turnHasRunningTools } from './worker-reroute.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { readQueue, queueHome, queueDecisionKey as key, queueDecisionFile, readQueueDecision,
@@ -189,12 +189,23 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   const plan=makePlan(blocked?'blocked':'launch',task,snapshot,{trace:base.trace,rejected:base.rejected,
     ...(blocked?{primaryProposal:seat,reasons:failed.map(p=>p.reason)}:{primary:seat}),
     reviewers:base.reviewers,gates:[...gates,...reviewGates]});
-  const exclusions = checkExclusionEvidence(task,{now:context.now}).map(({selector,ref,suppliedRefs}) => ({selector,ref,suppliedRefs,status:ref?'verified':'preview'}));
-  const sourceExclusion = exclusions.find(e => e.selector === sourceSelector);
-  if (sourceExclusion) Object.assign(sourceExclusion,{ref,status:'verified'});
+  const evidence = checkExclusionEvidence(task,{now:context.now});
+  // The controller already checked this queue; the notice may not have been
+  // persisted yet when rendering the options for that very notice.
+  const sourceExclusion = evidence.find(e => e.selector === sourceSelector);
+  if (sourceExclusion) sourceExclusion.ref = ref;
+  const exclusions = evidence.map(({selector,ref,suppliedRefs}) => ({selector,ref,suppliedRefs,status:ref?'verified':'warned'}));
   const view=renderPlan(plan,{...context,snapshot,exclusions,owner:row.owner,digest:loadDigest()});
   const resumedReview = REVIEW_CATEGORIES.includes(task.category) ? reviewRetrySource(task, snapshot.reviewHistory) : null;
   if (resumedReview) view.reviewResumeOf = resumedReview.auditId;
+  for (const alternate of exclusionCounterfactuals(task,evidence)) {
+    try { assertExclusionsJustified(routePure(alternate,snapshot),snapshot,evidence,
+      argv => command([process.execPath,`${root}/scripts/route.mjs`,...argv])); }
+    catch (error) {
+      if (error.code !== 'EXCLUSION_UNJUSTIFIED') throw error;
+      return {...view,blocked:true,executable:false,pick:{...view.pick,command:null},needsUserOK:[`${error.code}: ${error.message}`]};
+    }
+  }
   const validation=validatePlan(plan,snapshot);
   if (plan.kind==='launch'&&!validation.ok) return {...view,blocked:true,needsUserOK:['Selected option fails current scope/review checks.'],validation};
   return {...view, belowTier, candidateAudit:candidateAudit(plan,snapshot)};

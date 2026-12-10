@@ -30,7 +30,7 @@ const scopeMatches = (row, task) => (!row.project || sameProject(row.project, ta
 
 // Only controllers that observed a stall or a failed turn issue receipts. The
 // opaque ID, timestamp and exact exclusion selectors are persisted before use.
-export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason }, now = Date.now()) {
+export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason }, now = new Date().getTime()) {
   if (!['stall', 'turn'].includes(kind) || !selectors?.length) throw Error('Exclusion receipt needs a kind and selectors.');
   const ref = `${kind}:${randomUUID()}`, dir = path.join(rulesShared(), 'route-exclusion-evidence');
   fs.mkdirSync(dir, { recursive: true });
