@@ -125,8 +125,29 @@ try {
   assert.ok(deviceRoute.fixedNotes.some(n=>/iphone11.*Allow\/Authorize/.test(n)));
   fs.writeFileSync(snapshot,JSON.stringify(raw));
   console.log('PASS lean text, verbose diagnostics, JSON separation and unchanged choice');
-  // This normal CLI hook deliberately skips workers. The append prompt must be sufficient by itself.
-  fs.writeFileSync(path.join(bin,'claude'),`#!${process.execPath}\nconst fs=require('node:fs');fs.writeFileSync(process.env.CAPTURE,JSON.stringify(process.argv.slice(2)));\n`,{mode:0o755});
+  // Capture the CLI arguments and complete the browser worker's local proof.
+  // The real launcher must keep serving it while this fixture CLI is running.
+  fs.writeFileSync(path.join(bin,'claude'),`#!${process.execPath}\n` + String.raw`
+const fs = require('node:fs'), http = require('node:http');
+const args = process.argv.slice(2), prompt = args.at(-1);
+const capture = () => fs.writeFileSync(process.env.CAPTURE, JSON.stringify(args));
+if (!args.includes('--chrome')) capture();
+else {
+  const url = /Browser machine proof: (http:\/\/127\.0\.0\.1:\d+\/identity)/.exec(prompt)?.[1];
+  const expected = /Expected marker: ([a-f0-9]+)/.exec(prompt)?.[1];
+  if (!url || !expected) process.exit(2);
+  const request = http.get(url, res => {
+    let body = ''; res.on('data', chunk => body += chunk);
+    res.on('end', () => {
+      if (res.statusCode !== 200 || body.trim() !== expected) process.exit(3);
+      fs.writeFileSync(process.env.CAPTURE + '.proof', JSON.stringify({ matched: true }));
+      capture();
+    });
+  });
+  request.on('error', () => process.exit(4));
+  request.setTimeout(2000, () => request.destroy(Error('fixture proof timed out')));
+}
+`,{mode:0o755});
   for(const category of ['claude-tools','browser']) {
     const state=structuredClone(raw);
     if(category==='browser') {
@@ -149,6 +170,8 @@ try {
     const auditSeat=JSON.parse(auditArgs[auditArgs.indexOf('--routed-seat')+1]);
     seedFixtureWorkerRoute(['start','--name',auditSeat.name,'--project',auditSeat.project,'--account',auditSeat.account,'--model',auditSeat.model,'--effort',auditSeat.effort,'--sandbox',auditSeat.sandbox,'--routed-seat',JSON.stringify(auditSeat)],env);
     execFileSync('/bin/sh',['-c',r.pick.command],{env:{...env,RULES_DIGEST:digestFile},encoding:'utf8',stdio:['ignore','pipe','pipe']});
+    if (category === 'browser') assert.equal(JSON.parse(fs.readFileSync(capture + '.proof')).matched, true,
+      'the browser fixture completes the real launcher proof before checking its captured arguments');
     const argv=JSON.parse(fs.readFileSync(capture)),prompt=argv[argv.indexOf('--append-system-prompt')+1],digest=parseDigest(latest);
     assert.match(prompt,/Fixture launch-time marker/);
     assert.ok(prompt===workerInstructions(digest,{vendor:'claude'}),'Claude receives the vendor-specific launch digest');
