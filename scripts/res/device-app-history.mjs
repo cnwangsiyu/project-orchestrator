@@ -6,6 +6,14 @@ import readline from 'node:readline';
 const event = 'device-app-version';
 const versionPattern = /^\d+(?:\.\d+)*\/\d+$/;
 
+export function logDeviceAppLoanSettlement(root, device, bundle, project, row, reason) {
+  const loan = row.replacement;
+  const detail = { bundle, borrower: row.project, borrowerTask: row.task, owner: loan.owner,
+    ownerTask: loan.task, reason, appActions: false, installedName: row.name, installedVersion: row.version };
+  fs.appendFileSync(path.join(root, 'log.tsv'), [new Date().toISOString(), 'device-app-loan-settle', device,
+    project, JSON.stringify(detail)].join('\t') + '\n', { mode: 0o600 });
+}
+
 export function logDeviceAppVersion(root, device, bundle, project, version) {
   if (!versionPattern.test(version)) return;
   const line = [new Date().toISOString(), event, device, project, JSON.stringify({ bundle, version })].join('\t');
