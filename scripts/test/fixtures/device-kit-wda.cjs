@@ -70,7 +70,9 @@ module.exports = ({ port, bundle, s }) => {
       }
       if (scene && !scene.appOwned) value = scene.activeApps ?? [springboard, ...value];
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
-    } else if (route === '/wda/locked') value = s.wdaLocked ?? false;
+      if (s.wdaBackgroundApps) value.unshift(...s.wdaBackgroundApps);
+    } else if (route === '/wda/activeAppInfo' && s.wdaActiveAppInfo !== undefined) value = s.wdaActiveAppInfo;
+    else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
       if (scene) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;

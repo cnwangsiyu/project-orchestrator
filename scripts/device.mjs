@@ -1400,12 +1400,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
         if (launchReadback) {
           let mismatch;
+          const expired = () => {
+            if (mismatch) refuseForeground(mismatch);
+            refuseReadback({ status: 'FOREGROUND_SETTLE_TIMEOUT' }, 'foreground');
+          };
           for (;;) {
             const remaining = Math.ceil(launchReadback.deadline - performance.now());
-            if (mismatch && remaining <= 0) refuseForeground(mismatch);
-            const probe = await wda('alert', { ...base, foregroundOnly: true }, mismatch ? remaining : undefined);
+            if (remaining <= 0) expired();
+            const probe = await wda('alert', { ...base, foregroundOnly: true }, remaining);
+            if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') expired();
             if (probe.status === 'FOREGROUND_READY') break;
-            if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') refuseForeground(mismatch);
             if (probe.status !== 'FOREGROUND_MISMATCH') refuseReadback(probe, 'foreground');
             mismatch = probe;
             // Let a just-launched app settle without opening or handling any alert.
@@ -1418,7 +1422,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             openInTargetVerified: false });
           // A transient WDA read error gets one fresh probe before refusal.
           if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
-          if (probe.status === 'CLEAR') return;
+          if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
           if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
@@ -2026,14 +2030,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
     const launchedAtMs = Date.parse(timestamp().executedAt);
-    const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 15_000 - (Date.now() - launchedAtMs)) };
+    // An intentional console attachment can outlast the foreground wait.
+    const elapsed = opts.out ? 0 : Math.max(0, Date.now() - launchedAtMs);
+    const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 40_000 - elapsed) };
     if (launched.pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids: launched.pids });
     const alertOpts = readOnly ? { ...opts, 'check-alerts-only': true } : opts;
     let alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
-    let alertRecovery;
+    let foregroundEvidence, alertRecovery;
     try {
-      await alerts.drain();
+      foregroundEvidence = await alerts.drain();
     } catch (error) {
+      error.details = { ...error.details, pids: launched.pids };
       const readback = error.details?.lastReadback;
       if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
         || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
@@ -2042,14 +2049,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       try {
         wda = await wda.rebind(opts, app.bundle);
         alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
-        await alerts.drain();
+        foregroundEvidence = await alerts.drain();
       } catch (retryError) {
-        retryError.details = { ...retryError.details, alertRecovery };
+        retryError.details = { ...retryError.details, pids: launched.pids, alertRecovery };
         throw retryError;
       }
     }
-    return { ...launched, foreground: true, alerts: alerts.handled, ...(readOnly && { alertReadback: 'CLEAR' }),
-      ...(alertRecovery && { alertRecovery }) };
+    return { ...launched, foreground: true, ...foregroundEvidence, alerts: alerts.handled,
+      ...(readOnly && { alertReadback: 'CLEAR' }), ...(alertRecovery && { alertRecovery }) };
   }
 
   async function wake(opts, unlock, guardedApp) {

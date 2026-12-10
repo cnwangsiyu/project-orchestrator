@@ -354,6 +354,7 @@ class TestTap(BoundWda):
                 or conf.get('autoClickAlertSelector') != ''
                 or conf.get('defaultAlertAction') != ''):
             raise TapRefused('IOS_TAP_UNAVAILABLE')
+        return conf['defaultActiveApplication']
 
     def buttons(self):
         try:
@@ -532,36 +533,65 @@ def run_tap(target, session, request, width, height):
 
 
 class SystemAlert(TestTap):
-    def check_foreground(self, req, *, allow_overlay):
+    def check_foreground(self, req, *, allow_overlay, active_application, alert_clear=False):
         bundle, pid = req['bundle'], req['pid']
         apps = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
-        if locked is False and isinstance(apps, list) and all(isinstance(app, dict) for app in apps):
-            owned = [app for app in apps if app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid]
-            springboard = [app for app in apps if app.get('bundleId') == 'com.apple.springboard'
-                           and type(app.get('pid')) is int and app['pid'] > 0]
-            if len(owned) == len(apps) == 1 or allow_overlay and len(apps) == 2 and len(owned) == len(springboard) == 1:
-                return
-        # Diagnostic only: do not read the UI tree or resolve an alert button on a mismatch.
-        alert = dict(present='UNVERIFIED')
-        try:
-            text = self.call('/alert/text', no_alert_ok=True)
-            alert = dict(present=text is not no_alert)
-            if text is not no_alert:
-                labels = self.buttons()
-                lines = text.splitlines() if isinstance(text, str) else []
-                alert.update(kind=alert_summary(lines, req['name'])['alertKind'], buttons=labels)
-        except wda_errors:
-            pass
-        raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(bundle, apps, locked, alert, req.get('launchedAtMs')))
+        evidence = self.foreground_evidence(bundle, apps, locked,
+                                            dict(present=False if alert_clear else 'UNVERIFIED'), req.get('launchedAtMs'))
+        readback = evidence['foregroundReadback']
+        candidates = readback['activeApps']
+        if readback['frontmost'] is not None:
+            readback['source'] = 'wda-apps-list'
+        if locked is False and isinstance(apps, list) and len(apps) == len(candidates):
+            owned = [app for app in candidates if app['bundle'] == bundle or app['pid'] == pid]
+            if owned == [dict(bundle=bundle, pid=pid, kind='target')]:
+                if len(candidates) == 1:
+                    return evidence
+                if active_application == 'auto' and all(app['pid'] is not None for app in candidates):
+                    # The active list is not ordered front-to-back. Ask WDA's
+                    # automatic display selector and corroborate its answer with the list.
+                    try:
+                        active = self.call('/wda/activeAppInfo')
+                        selected_bundle = active.get('bundleId') if isinstance(active, dict) else None
+                        selected_pid = active.get('pid') if isinstance(active, dict) else None
+                        if (isinstance(selected_bundle, str) and len(selected_bundle) <= 254
+                                and re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+', selected_bundle)
+                                and type(selected_pid) is int and selected_pid > 0):
+                            readback['activeAppInfo'] = dict(bundleId=selected_bundle, pid=selected_pid)
+                            matches = [app for app in candidates if app['bundle'] == selected_bundle and app['pid'] == selected_pid]
+                            if len(matches) == 1:
+                                readback.update(frontmost=matches[0], source='wda-active-app-info')
+                                if matches == owned:
+                                    return evidence
+                        else:
+                            readback['activeAppInfo'] = None
+                    except wda_errors as exc:
+                        readback['activeAppInfoStatus'] = readback_failure(exc, 'active-app-info')['reasonCode']
+                # This only admits a prompt to the existing system-alert proof;
+                # the clear readback never grants foreground from overlay membership.
+                if allow_overlay and len(candidates) == 2 and any(app['kind'] == 'springboard' and app['pid'] for app in candidates):
+                    return evidence
+        if not alert_clear:
+            # Diagnostic only: do not read the UI tree or resolve an alert button on a mismatch.
+            try:
+                text = self.call('/alert/text', no_alert_ok=True)
+                readback['alert'] = dict(present=text is not no_alert)
+                if text is not no_alert:
+                    labels = self.buttons()
+                    lines = text.splitlines() if isinstance(text, str) else []
+                    readback['alert'].update(kind=alert_summary(lines, req['name'])['alertKind'], buttons=labels)
+            except wda_errors:
+                pass
+        raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
     def sample_alert(self, req):
-        self.binding(req['bundle'])
+        active_application = self.binding(req['bundle'])
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
-            if req.get('verifyForeground'):
-                self.check_foreground(req, allow_overlay=False)
-            return None
+            evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
+                                             alert_clear=True) if req.get('verifyForeground') else {}
+            return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
         lines = alert.splitlines() if isinstance(alert, str) else []
@@ -639,12 +669,12 @@ def run_alert(target, session, request, width, height):
     try:
         with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
             if request.get('foregroundOnly'):
-                client.binding(request['bundle'])
-                client.check_foreground(request, allow_overlay=True)
+                active_application = client.binding(request['bundle'])
+                client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
             first = client.sample_alert(request)
-            if first is None:
-                return dict(status='CLEAR')
+            if first.get('status') == 'CLEAR':
+                return first
             time.sleep(0.3)
             second = client.sample_alert(request)
             if first != second or request.get('proof', first['proof']) != first['proof']:
