@@ -261,9 +261,29 @@ const passiveHardwareDecoration = row => row.systemTitle === 'ScreenDecorHwcOver
   && row.package === 'com.android.systemui' && row.type === 'NAVIGATION_BAR_PANEL'
   && row.notTouchable === true && row.notFocusable === true && row.trustedOverlay === true;
 
+const rectOverlap = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+const visibleWindow = row => row.visible || row.onScreen || row.hasSurface
+  || row.hasSurface !== false && row.onScreen !== false;
+const systemEdgeBar = (row, display) => ['android', 'systemui', 'com.android.systemui'].includes(row.package)
+  && (['STATUS_BAR', 'NAVIGATION_BAR', '2000', '2019'].includes(row.type)
+    || row.type === 'NAVIGATION_BAR_PANEL' && /^ScreenDecorOverlay(?:Top|Bottom)?$/.test(row.systemTitle ?? '')) && row.frame
+  && (row.frame[0] <= display[0] && row.frame[2] >= display[2]
+    && (row.frame[1] <= display[1] || row.frame[3] >= display[3])
+    || row.frame[1] <= display[1] && row.frame[3] >= display[3]
+    && (row.frame[0] <= display[0] || row.frame[2] >= display[2]));
+function clipEdgeBar(rect, bar, display) {
+  if (bar[0] <= display[0] && bar[2] >= display[2]) {
+    if (bar[1] <= display[1]) rect[1] = Math.max(rect[1], bar[3]);
+    if (bar[3] >= display[3]) rect[3] = Math.min(rect[3], bar[1]);
+  } else {
+    if (bar[0] <= display[0]) rect[0] = Math.max(rect[0], bar[2]);
+    if (bar[2] >= display[2]) rect[2] = Math.min(rect[2], bar[0]);
+  }
+}
+
 // AOSP lists windows top first. An input requires both display insets and an
 // unbroken window order through the focused app on that display.
-function androidUiPoint(output, bundle, windowId, point, displaysOutput = output) {
+function androidUiPoint(output, bundle, windowId, point, displaysOutput = output, bounds) {
   const sections = windowSections(output);
   const displayed = windowSections(displaysOutput);
   const windows = windowsSections(sections);
@@ -304,7 +324,7 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
     if (!type) return unknown('inset-source-unverified');
     if (type === 'other' || visible === 'false') continue;
     if (!inset || visible !== 'true') return unknown('inset-geometry');
-    if (rectContains(inset, point)) return occluded('visible-inset');
+    if (!bounds && rectContains(inset, point)) return occluded('visible-inset');
     if (type === 'ime' || inset[0] === inset[2] || inset[1] === inset[3]) continue;
     // Clamp full-width or full-height edge sources. Partial sources
     // (cutouts, bubbles and floating IMEs) are handled by point containment.
@@ -314,6 +334,40 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
     } else if (inset[1] <= safe[1] && inset[3] >= safe[3]) {
       if (inset[0] <= safe[0]) safe[0] = Math.max(safe[0], inset[2]);
       if (inset[2] >= safe[2]) safe[2] = Math.min(safe[2], inset[0]);
+    }
+  }
+  let clipping;
+  if (bounds) {
+    const visibleBounds = [Math.max(bounds[0], safe[0]), Math.max(bounds[1], safe[1]),
+      Math.min(bounds[2], safe[2]), Math.min(bounds[3], safe[3])];
+    const edgeBars = preceding.filter(row => row.display === 0 && visibleWindow(row) && systemEdgeBar(row, displayFrame));
+    // Full-width/height edge bars leave a single rectangular region, so its
+    // center is also the center of the largest remaining rectangle.
+    for (const row of edgeBars) clipEdgeBar(visibleBounds, row.frame, displayFrame);
+    clipping = { bounds, safeFrame: safe, visibleBounds, edgeBars: safeWindowRows(edgeBars, windowId) };
+    evidence.tapTarget = { point, clipping };
+    const clipped = visibleBounds.some((value, index) => value !== bounds[index]);
+    // Require a large enough remnant when relocating a covered target. Small,
+    // fully visible controls retain their existing center-point behavior.
+    if (clipped && (visibleBounds[2] - visibleBounds[0] < 24 || visibleBounds[3] - visibleBounds[1] < 24)) {
+      return occluded('insufficient-visible-target');
+    }
+    // Relocation is only for edge bars/insets. Do not move around an app or
+    // arbitrary overlay that covers part of the original target.
+    if (clipped) {
+      const covering = preceding.find(row => row.display === 0 && visibleWindow(row) && row.frame
+        && !edgeBars.includes(row) && !passiveHardwareDecoration(row)
+        && row.type !== 'INPUT_METHOD' && row.type !== '2011' && rectOverlap(row.frame, bounds));
+      if (covering) return occluded('covering-window', covering);
+    }
+    // Preserve an already visible center; relocate only when edge clipping
+    // excludes it. This keeps established tap coordinates stable.
+    if (!rectContains(visibleBounds, point)) {
+      point = [Math.floor((visibleBounds[0] + visibleBounds[2]) / 2), Math.floor((visibleBounds[1] + visibleBounds[3]) / 2)];
+    }
+    evidence.tapTarget.point = point;
+    for (const { type, frame, visible } of sources) {
+      if (type !== 'other' && visible === 'true' && rectContains(frame, point)) return occluded('visible-inset');
     }
   }
   if (!rectContains(safe, point)) return occluded('outside-safe-frame');
@@ -331,7 +385,7 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
     }
     if (rectContains(row.frame, point) && !passiveHardwareDecoration(row)) return occluded('covering-window', row);
   }
-  return null;
+  return bounds ? { point, clipping } : null;
 }
 
 function androidFocusObservation(windowOutput, activityOutput, detailed = false) {
@@ -1175,13 +1229,13 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
         return dialog;
       }
     },
-    uiPoint: async (bundle, window, point) => {
+    uiPoint: async (bundle, window, point, bounds) => {
       const read = async (...args) => {
         const result = await shellResult(['dumpsys', 'window', ...args], { timeout: 2500 });
         if (!androidDumpRejected(result)) return result.stdout.toString().trimEnd();
       };
       const detailed = await read('-a');
-      const initial = detailed ? androidUiPoint(detailed, bundle, window, point)
+      const initial = detailed ? androidUiPoint(detailed, bundle, window, point, detailed, bounds)
         : { code: 'UI_WINDOW_UNVERIFIED', reason: 'window-dump-unavailable', evidence: { available: false } };
       if (initial?.code !== 'UI_WINDOW_UNVERIFIED') return initial;
       const displays = await read('displays');
@@ -1193,17 +1247,17 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
           windows: safeWindowRows(androidWindowGeometry(windowsSections(windowSections(windows ?? ''))[0] ?? ''), window) };
         return { ...initial, evidence: { detailed: detailedEvidence, split } };
       }
-      const issue = androidUiPoint(windows, bundle, window, point, displays);
-      if (issue) return issue.evidence ? { ...issue, evidence: { detailed: detailedEvidence, split: issue.evidence } } : issue;
+      const issue = androidUiPoint(windows, bundle, window, point, displays, bounds);
+      if (issue?.code) return issue.evidence ? { ...issue, evidence: { detailed: detailedEvidence, split: issue.evidence } } : issue;
 
       // Each split read holds its own WM lock. Check the same display geometry
       // and focus again after the window list before allowing input.
       const confirmed = await read('displays');
-      const confirmedIssue = confirmed && androidUiPoint(windows, bundle, window, point, confirmed);
-      if (confirmedIssue && !confirmedIssue.evidence) return confirmedIssue;
+      const confirmedIssue = confirmed && androidUiPoint(windows, bundle, window, point, confirmed, bounds);
+      if (confirmedIssue?.code && !confirmedIssue.evidence) return confirmedIssue;
       const before = androidDisplayGeometry(windowSections(displays));
       const after = androidDisplayGeometry(windowSections(confirmed ?? ''));
-      if (confirmed && !confirmedIssue && JSON.stringify(before) === JSON.stringify(after)) return null;
+      if (confirmed && !confirmedIssue?.code && JSON.stringify(before) === JSON.stringify(after)) return confirmedIssue;
       const reason = confirmed ? 'display-changed' : 'display-readback-unavailable';
       return { code: confirmedIssue?.code ?? 'UI_WINDOW_UNVERIFIED', reason: confirmedIssue?.reason ?? reason,
         evidence: { detailed: detailedEvidence, split: {
