@@ -6,6 +6,9 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1:] in (['--help'], ['-h'], []):
+    print('Usage: suite-measure.py COMMAND [ARGS...]  (runs COMMAND, reports CPU and peak RSS; internal suite helper)')
+    sys.exit(0)
 started = time.monotonic()
 with subprocess.Popen(sys.argv[1:]) as child:
     def forward(signum, _frame):
