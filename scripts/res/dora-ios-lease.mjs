@@ -94,7 +94,7 @@ const definiteRejection = ({ outcome, evidence }) => ['RESIGN_FAILED', 'INSTALL_
   && Number.isInteger(evidence?.exitCode) && !evidence.inconsistent && !evidence.categories?.includes('timeout')
   && evidence.categories?.some(item => ['resign-failed', 'install-failed'].includes(item));
 
-export function leaseActions(io, { root, serial, context, stop, assertRunning, now = Date.now,
+export function leaseActions(io, { root, serial, context, taskDir, stop, assertRunning, now = Date.now,
   authorize = approveInstall, guard = guardDoraIosApp } = {}) {
   const { bdc, phone, gate, budget, renew, deadline, receipt, setCleanup } = io;
   const installed = new Map();
@@ -173,7 +173,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     async install(opts) {
       const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
-      if (debugLog) taskOutput(root, context, debugLog, '.log');
+      if (debugLog) taskOutput(root, context, debugLog, '.log', taskDir);
       const installTimeout = debugLog ? maxInstallTimeout : installTimeoutFor(fs.statSync(artifact, { throwIfNoEntry: false })?.size);
       timeFor(installTimeout + 90_000, 180_000);
       await authorize(root, context.project, opts);
@@ -229,7 +229,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       return { bundle, foreground: true, evidence };
     },
     async screenshot({ bundle, out }) {
-      taskOutput(root, context, out, '.png');
+      taskOutput(root, context, out, '.png', taskDir);
       timeFor(120_000);
       await own(bundle);
       const png = await observe(async timeout => {
@@ -244,7 +244,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       return { bundle, screenshot: { path: out, sha256: createHash('sha256').update(png).digest('hex'), bytes: png.length } };
     },
     async logs({ bundle, out, seconds = '10' }) {
-      taskOutput(root, context, out, '.log');
+      taskOutput(root, context, out, '.log', taskDir);
       need(/^\d{1,3}$/.test(seconds) && Number(seconds) > 0 && Number(seconds) <= 300, 'logs require 1..300 seconds');
       timeFor(Number(seconds) * 1000 + 60_000);
       const app = await own(bundle);
@@ -313,8 +313,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
 const failure = error => ({ status: 'FAILED', failure: safeMessage(error) });
 
-async function serve(io, { root, serial, context, stop, assertRunning, readyFile, receiptFile, emit = () => {} }) {
-  const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning });
+async function serve(io, { root, serial, context, taskDir, stop, assertRunning, readyFile, receiptFile, emit = () => {} }) {
+  const { actions, reserve } = leaseActions(io, { root, serial, context, taskDir, stop, assertRunning });
   const session = randomUUID(), dir = socketDir(session), endpoint = path.join(dir, 's');
   fs.mkdirSync(dir, { mode: 0o700 });
   const clients = new Set();
@@ -466,11 +466,11 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
           return true;
         }
         if (oneShot) {
-          const { actions } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
+          const { actions } = leaseActions(io, { root, serial: target.serial, context, taskDir: dir, stop, assertRunning });
           await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context });
           return true;
         }
-        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, readyFile, receiptFile, emit });
+        const result = await serve(io, { root, serial: target.serial, context, taskDir: dir, stop, assertRunning, readyFile, receiptFile, emit });
         releaseClient = result.releaseClient;
         return result.clean;
       };
