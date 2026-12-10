@@ -31,6 +31,9 @@ then publishes its final text without delivery. `plan` prints a dry route and th
 collecting data or launching a model. `claude` requests a routed Claude analysis after the same threshold gate;
 its personal-quota approval still comes from the router. `NIGHTLY_USER_OK` is a real scoped approval reference,
 never a boolean override of a blocked route. The launcher never opens automatic quota-approval sessions.
+Use `NIGHTLY_EXCLUDE_REASON=REF[,REF]` with operator-provided `NIGHTLY_EXCLUDE`,
+`NIGHTLY_EXCLUDE_MODEL`, or when `claude` mode would otherwise suppress a startable lane.
+Automatic retries record their own failure receipts; mode selection is not evidence.
 
 ## Thresholds and metric definitions
 

@@ -6,6 +6,7 @@ import { canonicalPath } from './launch-paths.mjs';
 import { readRegularFile } from './shared-file.mjs';
 import { needsGitWrite } from './cursor-lane.mjs';
 import { modelId } from './pipeline/common.mjs';
+import { addExclusionRefs, cursorTaskDirRepair } from './route-args.mjs';
 
 const launch = fileURLToPath(new URL('../launch', import.meta.url));
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -17,6 +18,9 @@ export const contractError = (code, message, fix) => Object.assign(
 export function repairLaunch({ routeArgs, category = 'implement', project, name, cwd, taskDir, owner } = {}, changes = {}) {
   let args = [...(routeArgs ?? [category, ...(category.startsWith('implement') ? ['--impact', 'service'] : [])])];
   const supplied = { project, name, cwd, 'task-dir': taskDir, owner, ...changes };
+  const priorExclusion = args.indexOf('--exclude-account');
+  if (changes['exclude-account'] && priorExclusion >= 0)
+    supplied['exclude-account'] = [...new Set([...args[priorExclusion + 1].split(','), changes['exclude-account']])].join(',');
   for (const [flag, value] of Object.entries(supplied)) {
     if (value === undefined) continue;
     for (let i = args.length - 1; i >= 0; i--) {
@@ -25,6 +29,7 @@ export function repairLaunch({ routeArgs, category = 'implement', project, name,
     }
     if (value !== null) args.push(`--${flag}`, ...(value === true ? [] : [value]));
   }
+  if (changes['exclude-account'] === 'cursor') args = addExclusionRefs(args,cursorTaskDirRepair);
   args = args.filter(arg => !['--dry', '--json'].includes(arg));
   return [launch, '--route', ...args].map(quote).join(' ');
 }
@@ -46,6 +51,14 @@ export function readBriefContract(taskDir) {
   return { tuple: result, text };
 }
 
+export function cursorTaskDirProblem(sandbox, cwd, taskDir) {
+  if (!cwd || !taskDir || !bounded(sandbox)) return null;
+  const dir = canonicalPath(taskDir), workspace = canonicalPath(cwd);
+  if (dir !== workspace && !dir.startsWith(workspace + path.sep)) return 'Cursor cannot grant the task directory outside its workspace';
+  if (sandbox === 'read-only') return 'Cursor read-only cannot write task artifacts';
+  return null;
+}
+
 export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskDir, account, vendor = 'codex', role = 'primary', routeArgs, owner, name, project } = {}) {
   const context = { category, routeArgs, cwd, taskDir, owner, name, project };
   const brief = readBriefContract(taskDir);
@@ -64,13 +77,8 @@ export function validateTaskContract({ category, flags = {}, sandbox, cwd, taskD
     if (workspace === dir || workspace.startsWith(dir + path.sep))
       throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', 'a writable task directory would cover the read-only source workspace; place task artifacts outside that workspace or explicitly request workspace-write', repairLaunch(context, { sandbox: 'workspace-write' }));
   }
-  if (account === 'cursor' && taskDir && bounded(sandbox)) {
-    const dir = canonicalPath(taskDir), workspace = canonicalPath(cwd);
-    if (dir !== workspace && !dir.startsWith(workspace + path.sep))
-      throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', 'Cursor cannot grant the task directory outside its workspace', repairLaunch(context, { 'exclude-account': 'cursor' }));
-    if (sandbox === 'read-only')
-      throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', 'Cursor read-only cannot write task artifacts', repairLaunch(context, { 'exclude-account': 'cursor' }));
-  }
+  const cursorProblem = account === 'cursor' && cursorTaskDirProblem(sandbox,cwd,taskDir);
+  if (cursorProblem) throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', cursorProblem, repairLaunch(context, { 'exclude-account': 'cursor' }));
   return { gitWrite, brief };
 }
 

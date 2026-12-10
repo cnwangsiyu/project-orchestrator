@@ -25,6 +25,8 @@ import { resLaunchOutputDir } from './launch-paths.mjs';
 import { MODEL_NOT_FOUND } from './model-availability.mjs';
 import { validWorkerIdentifier, workerContext } from './worker-events.mjs';
 import { linkTask, readBoard, resolveProject } from './task-board.mjs';
+import { addExclusionRefs, exclusionRefs, queueExclusionRefPlaceholder } from './route-args.mjs';
+import { recordExclusionEvidence } from './route-exclusions.mjs';
 
 export const REROUTE_EXIT = { stopped: 7, needsUser: 8, deferred: 9, limit: 10 };
 export const routeFlag = (args, key) => {
@@ -55,6 +57,7 @@ export const nextRouteArgs = (args, from, depth, policy = false, alternative = n
     if (key === 'exclude-lane') excluded.push(`${from.account}:${from.model.toLowerCase()}`);
     next = setRouteFlag(next, key, excluded.length ? [...new Set(excluded)].join(',') : null);
   }
+  next = addExclusionRefs(next, ...exclusionRefs(routeFlag(alternative?.routeArgs ?? [], 'exclude-reason')).filter(ref => ref !== queueExclusionRefPlaceholder));
   next = setRouteFlag(next, 'auto-reroute-depth', depth + 1);
   if (!from.queueSourceFromReceipt && from.model && from.effort && from.account)
     next = setRouteFlag(next, 'actual', `codex:${from.model}:${from.effort}@${from.account}`);
@@ -178,7 +181,8 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
 export async function queueParkRelaunch({args, depth, from, opts, turn, prompt}) {
   const cwd=path.resolve(opts.cwd??routeFlag(args,'cwd')??'.');
   const taskDir=checkedMaskPath(queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd,name:opts.name}));
-  let routeArgs=nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth);
+  let routeArgs=addExclusionRefs(nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth),
+    exclusionEvidence(args,opts,from,'queue-too-slow'));
   for(const [name,value] of Object.entries({cwd,name:opts.name,owner:opts.owner,'task-dir':taskDir}))
     if(value)routeArgs=setRouteFlag(routeArgs,name,value);
   const reason='queue-too-slow';
@@ -203,6 +207,15 @@ if(child.error)throw child.error; process.exitCode=child.status??1;`;
     cancellationEvidenceId:`${from.workStarted?'interrupted-mid-turn':'cancelled-no-work'}:${randomUUID()}`,
     recovery:{routeCommand,relaunchCommand,continuationPrompt,cwd}},null,2)+'\n');
   return relaunchCommand;
+}
+
+export function exclusionEvidence(args, opts, from, reason, accountWide = false) {
+  const selectors = [`exclude-lane:${from.account}:${from.model.toLowerCase()}`];
+  if (accountWide) selectors.push(`exclude-account:${from.account}`);
+  return recordExclusionEvidence(reason === 'queue-too-slow' ? 'stall' : 'turn', {selectors,
+    project:routeFlag(args,'project') || undefined, owner:opts.owner || routeFlag(args,'owner') || undefined,
+    name:opts.name || routeFlag(args,'name') || undefined, account:from.account, model:from.model,
+    thread:from.threadId, turn:from.turnId, reason});
 }
 
 // Queue hops require cancellation evidence. Terminal handoffs can carry completed work forward.
@@ -251,6 +264,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if(cutover&&!dispatch){console.log('reroute-blocked: another controller holds this task dispatch claim');return REROUTE_EXIT.stopped;}
   try {
   next=setRouteFlag(next,'task-dir',taskDir);
+  if (!sizeHandoff) next=addExclusionRefs(next, selection?.noticeId ? `queue:${selection.noticeId}`
+    : opts.queueExclusionRef ?? exclusionEvidence(args,opts,from,reason,usageLimit));
   const routeCommand = sizeHandoff ? freshThreadRoute(next, scripts, { argv: true })
     : [process.execPath, path.join(scripts, 'route.mjs'), ...(companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || modelDenial ? infraRouteArgs(next) : next)];
   const [, routeScript, ...routeArgs] = routeCommand;
@@ -324,7 +339,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         ...(route.reviewResumeOf && { reviewResumeOf: route.reviewResumeOf, reviewBriefHash: route.plan.task.briefHash,
           reviewScope: route.plan.task.reviewScope, reviewClass: route.plan.task.reviewClass, reviewReason: route.plan.task.reviewReason,
           userRequestedReview: route.plan.task.userRequestedReview, artifactRevision: route.plan.task.artifactRevision }),
-        routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner,
+        why:route.why,exclusions:route.exclusions,routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner,
         candidates:route.candidateAudit ?? []})+'\n');
     }
     persist();

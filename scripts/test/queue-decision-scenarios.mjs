@@ -976,7 +976,7 @@ try {
       assert.equal(calls.filter(c=>c.method==='turn/start').length,1);
       const relaunchRpc=rpc+'.park-relaunch';
       const relaunched=spawnSync('/bin/sh',['-c',receipt.relaunchCommand],{encoding:'utf8',timeout:20000,
-        env:{...process.env,NODE_OPTIONS:`--import=${transport}`,REROUTE_FIXTURE:JSON.stringify({source:'no-original',rpc:relaunchRpc})}});
+        env:{...process.env,ROUTE_NOW:String(Date.now()),NODE_OPTIONS:`--import=${transport}`,REROUTE_FIXTURE:JSON.stringify({source:'no-original',rpc:relaunchRpc})}});
       assert.equal(relaunched.error,undefined);assert.equal(relaunched.status,0,relaunched.stderr+relaunched.stdout);
       const runs=fs.readFileSync(relaunchRpc,'utf8').trim().split('\n').map(JSON.parse).filter(c=>c.method==='turn/start');
       assert.equal(runs.length,1,'the parked receipt launches exactly one replacement');
