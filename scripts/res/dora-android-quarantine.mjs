@@ -4,6 +4,7 @@ import path from 'node:path';
 import { snapshot, assertSame, clearJournalMarker as clear, replaceJournal } from './dora-journal.mjs';
 import { bundlePattern, shaPattern } from './dora-project-actions.mjs';
 import { need } from './dora-common.mjs';
+import { androidStagePattern } from './dora-android-transfer.mjs';
 import { writeNew, taskDirectory } from './dora-lease-common.mjs';
 
 const json = value => JSON.stringify(value, null, 2) + '\n';
@@ -40,6 +41,12 @@ export function beginAndroidQuarantine(root, receipt, { generation, project, tas
   const save = () => { currentJournal = replaceJournal(journal, state, () => { assertSame(marker, initial); assertSame(journal, currentJournal); }); };
   return {
     recordLease(lease) { Object.assign(state, lease); save(); },
+    recordStage(dir) {
+      const stages = state.stages ??= [];
+      need(stages.length < limit && androidStagePattern.test(dir) && !stages.includes(dir), 'invalid Dora staging inventory');
+      stages.push(dir);
+      save();
+    },
     record({ bundle, sha256 }) {
       need(state.packages.length < limit, 'Dora install inventory limit reached');
       state.packages.push({ bundle, sha256 });
@@ -60,6 +67,9 @@ export function openAndroidQuarantine(root, dir, context, prior) {
   need(row.journalVersion === undefined || row.journalVersion === 1, 'Dora Android quarantine version is not supported');
   const source = row.journalVersion === 1 ? journalFor(prior) : prior;
   const evidence = snapshot(source), record = JSON.parse(evidence.text);
+  const stages = record?.stages === undefined ? [] : record.stages;
+  need(Array.isArray(stages) && stages.length <= limit && stages.every(dir => typeof dir === 'string' && androidStagePattern.test(dir))
+    && new Set(stages).size === stages.length, 'invalid Dora prior staging inventory');
   need(record?.kind === 'dora-android' && sameProject(record.project, row.project, root) && record.task === row.task
     && record.generation === row.generation && (row.journalVersion === 1 || record.leaseVerified === true)
     && Array.isArray(record.packages) && record.packages.length <= limit

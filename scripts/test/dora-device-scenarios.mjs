@@ -27,6 +27,8 @@ async function scenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-'));
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
   const calls = [], fixtureReads = [], profileReads = [];
+  const largeBytes = 16 * 2 ** 20 + 1, largeApk = path.join(root, 'large.apk');
+  let stageDir, stagePresent = false, pushedBytes = 0;
   const manufacturer = Object.hasOwn(options, 'manufacturer') ? options.manufacturer : 'samsung';
   const deviceSdk = options.legacyInventory ? 32 : options.sdk ?? sdk;
   const deviceModel = options.model ?? model;
@@ -122,6 +124,7 @@ async function scenario(options = {}) {
         return reply();
       }
       if (command[0] === 'install') {
+        assert(!options.large, 'large installs must never use direct ADB install');
         assert.deepEqual(command, ['install', ...(options.projectLease ? ['-g'] : []), '--user', '0', '/task/fixture.apk']);
         add('install');
         installed = !options.absentAfterInstall;
@@ -138,6 +141,41 @@ async function scenario(options = {}) {
       const boundedDump = command[1]?.startsWith("'dumpsys' '-t' '5' ");
       if (boundedDump) assert.equal(_timeout, 12_000);
       const shell = command[1]?.replaceAll("'", '').replace(/^dumpsys -t 5 /, 'dumpsys ');
+      if (options.large) {
+        if (command[0] === 'push') {
+          assert(stagePresent && command[3].startsWith(`${stageDir}/part.`));
+          assert.equal(command[1], '-Z');
+          add('pushPart');
+          pushedBytes += fs.statSync(command[2]).size;
+          if (options.pushFails && command[3].endsWith('part.00')) throw new DoraError('push failed');
+          return answer('pushed');
+        }
+        if (shell?.startsWith('if [ ! -e /data/local/tmp/res-dora-apk-')) return answer(stagePresent ? '' : 'absent');
+        if (shell === `mkdir -m 700 -- ${stageDir}`) { add('mkdirStage'); stagePresent = true; return answer(''); }
+        if (shell?.startsWith('umask 077; cat')) {
+          assert.equal(pushedBytes, largeBytes);
+          add('assembleStage'); return answer('');
+        }
+        if (shell === `sha256sum ${stageDir}/app.apk`) {
+          if (options.appearedDuringTransfer) installed = true;
+          add('hashStage'); return answer(`${options.stageHashMismatch ? 'b'.repeat(64) : fingerprint}  ${stageDir}/app.apk`);
+        }
+        if (shell?.startsWith(`rm -f -- ${stageDir}/part.00`)) {
+          assert(shell.split(' ').slice(3).every(file => file.startsWith(`${stageDir}/`)));
+          return answer('');
+        }
+        if (shell === `test -d ${stageDir} && test ! -L ${stageDir}`) { assert(stagePresent); return answer(''); }
+        if (shell === `rmdir -- ${stageDir}`) {
+          if (options.stageCleanupFails) throw new DoraError('staging directory could not be removed');
+          add('removeStage'); stagePresent = false; return answer('');
+        }
+        if (shell === `pm install -g --user 0 ${stageDir}/app.apk`) {
+          assert(stagePresent);
+          add('pmInstall');
+          installed = !options.absentAfterInstall;
+          return reply(options.installReply);
+        }
+      }
       if (shell === 'getprop ro.serialno') return answer(options.serialMismatch ? 'OTHER' : serial);
       if (shell === 'getprop ro.product.model') return answer(deviceModel);
       if (shell === 'getprop ro.build.version.sdk') return answer(String(deviceSdk));
@@ -250,9 +288,14 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     async close() { add('close'); return !options.adbStuck; },
   });
   try {
+    if (options.large) {
+      fs.writeFileSync(largeApk, '');
+      fs.truncateSync(largeApk, largeBytes);
+    }
     const session = options.projectLease || options.recovery ? {
       resume: options.resume ? 'our-generation' : undefined,
       checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
+      recordStage: dir => { stageDir = dir; add('journalStage'); },
       recordInstall: ({ bundle: app, sha256 }) => {
         if (options.checkJournal) {
           assert.equal(sha256, app === bundle ? fingerprint : 'd'.repeat(64));
@@ -261,8 +304,9 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       },
       serve: async ops => {
         if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
-        await ops.install({ bundle, sha256: fingerprint, artifact: '/task/fixture.apk' });
+        await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk' });
         await ops.verify(bundle);
+        if (options.large) return;
         await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
         if (options.leaseStolen) {
           await ops.device(['shell', `'am' 'start' '-W' '--user' '0' '-n' '${bundle}/${activity}'`], 6000, { operation: true });
@@ -317,6 +361,34 @@ for (const failure of ['leaseStolen', 'lostOnRenew']) {
 const journaled = await scenario({ projectLease: true, checkJournal: true });
 assert.equal(journaled.result.status, 'PASS');
 assert.deepEqual(journaled.calls.filter(step => /^(journal|install)/.test(step)), ['journal', 'install', 'journalSecond', 'installSecond']);
+
+const large = { projectLease: true, large: true, checkJournal: true };
+const staged = await scenario(large);
+assert.equal(staged.result.status, 'PASS', JSON.stringify(staged.result));
+assert.deepEqual(staged.calls.filter(step => /journal|Stage|pushPart|pmInstall|uninstall/.test(step)), [
+  'journalStage', 'mkdirStage', ...Array(5).fill('pushPart'), 'assembleStage', 'hashStage',
+  'journal', 'pmInstall', 'removeStage', 'uninstall',
+]);
+assert.equal(staged.result.transfers[0].transport, 'parallel-adb-push');
+assert.equal(staged.result.cleanup.staging, 'all absent');
+assert.deepEqual(staged.fixtureReads, ['absent', 'absent', 'present', 'hash', 'present', 'hash', 'present', 'present', 'hash', 'absent']);
+for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appearedDuringTransfer: true }]) {
+  const rejected = await scenario({ ...large, ...options });
+  assert.equal(rejected.result.status, 'FAILED');
+  assert(!rejected.calls.some(step => ['journal', 'pmInstall', 'uninstall'].includes(step)));
+  assert.equal(rejected.calls.filter(step => step === 'pushPart').length, 5);
+  assert.equal(rejected.result.cleanup.staging, 'all absent');
+}
+const uncertain = await scenario({ ...large, absentAfterInstall: true, installReply: { timeout: true } });
+assert.equal(uncertain.result.status, 'UNVERIFIED');
+assert.equal(uncertain.result.cleanup.packageInstall, 'UNVERIFIED');
+assert.equal(uncertain.result.cleanup.release, 'generation absent');
+assert(!uncertain.calls.includes('uninstall'));
+const pendingStage = await scenario({ ...large, stageCleanupFails: true });
+assert.equal(pendingStage.result.status, 'UNVERIFIED');
+assert.equal(pendingStage.result.cleanup.staging, 'UNVERIFIED');
+assert.equal(pendingStage.result.packages[0].cleanup, 'ABSENCE_VERIFIED');
+
 for (const options of [{}, { present: true }, { present: true, resume: true },
   { present: true, installReadbackMismatch: true }, { user: 'managed', profileBefore: true }]) {
   const recovery = await scenario({ ...options, recovery: true });
