@@ -162,6 +162,10 @@ export async function createBoardServer({ data = defaultData, tokenFile = path.j
 }
 
 async function main() {
+  if (process.argv.includes('--help') || process.argv.includes('-h')) {
+    console.log('Usage: node scripts/board/serve.mjs [--host 127.0.0.1] [--port 8765] [--data DIR] --token-file FILE');
+    return;
+  }
   const { values } = parseArgs({ options: { host: { type: 'string', default: '127.0.0.1' },
     port: { type: 'string', default: '8765' }, data: { type: 'string', default: defaultData }, 'token-file': { type: 'string' } } });
   const port = Number(values.port);

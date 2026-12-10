@@ -28,7 +28,7 @@ const cases = [
   ['fleet-report.mjs', 0, /usage: fleet-report\.mjs/],
   ['user-queue.mjs', 0, /usage: user-queue\.mjs/],
   ['board/collect.mjs', 1, /usage: collect\.mjs/],
-  ['board/serve.mjs', 1, /board server:/],
+  ['board/serve.mjs', 0, /Usage: node scripts\/board\/serve\.mjs/],
   ['devbox-run.mjs', 0, /Usage: devbox-run\.mjs/],
   ['browser-identity.mjs', 0, /usage:.*browser-identity\.mjs/],
   ['devbox-host-migrate.mjs', 1, /unknown option|usage:/],
