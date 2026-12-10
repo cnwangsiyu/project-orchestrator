@@ -691,6 +691,11 @@ def acquire(root, args):
     declared = weights(args)
     cost = declared
     idle_only = getattr(args, "idle_only", False)
+    priority = getattr(args, "priority", False)
+    cancel_file = getattr(args, "cancel_file", None)
+    def check_cancel():
+        if cancel_file and Path(cancel_file).exists(): raise ValueError("mini2 admission cancelled")
+    if priority and idle_only: raise ValueError("--priority and --idle-only are mutually exclusive")
     kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if SIM_CAP in args.need.split(",") else "none")
     sim_limit = 1 if SIM_CAP in args.need.split(",") and kind!='none' else 0
     pid_start = process_start(args.pid)
@@ -709,12 +714,13 @@ def acquire(root, args):
     ticket = queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
     deadline = time.monotonic()+args.timeout*60
     atomic(ticket, dict(pid=args.pid, controller=os.getpid(), host=os.uname().nodename, at=time.time(),
-                        cost=cost, need=args.need, bypasses=0))
+                        cost=cost, need=args.need, bypasses=0, priority=priority))
     required = args.need.split(",") if args.need else []
     refresh_attempted = False
     refresh_error = None
     try:
         while True:
+            check_cancel()
             if process_start(args.pid)!=pid_start: raise ValueError("holder exited or changed")
             if not refresh_attempted:
                 now=time.time()
@@ -723,6 +729,7 @@ def acquire(root, args):
                         refresh_attempted=True
                         refresh_error=refresh_metrics(root)
             with guard(root):
+                check_cancel()
                 if process_start(args.pid)!=pid_start: raise ValueError("holder exited or changed")
                 if qualification:
                     q=read(Path(args.qualification),{})
@@ -752,11 +759,13 @@ def acquire(root, args):
                     if value is None: continue
                     try: os.kill(value["controller"], 0); os.kill(value["pid"], 0)
                     except ProcessLookupError: file.unlink()
-                earlier = sorted(file for file in queue.glob("*.json") if file < ticket)
+                order = (not priority, ticket)
+                waiters = {file: read(file) for file in queue.glob("*.json") if file != ticket}
+                def rank(file): return (not waiters[file].get("priority", False), file)
+                earlier = sorted((file for file, value in waiters.items() if value is not None and rank(file) < order), key=rank)
                 bypass = []
                 for file in earlier:
-                    older = read(file)
-                    if older is None: continue
+                    older = waiters[file]
                     if not dynamic:
                         reason = "fifo"; break
                     old_cost = older["cost"]
@@ -894,6 +903,8 @@ def main():
     parser.add_argument("--maintenance", choices=("on", "off"))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--idle-only", action="store_true")
+    parser.add_argument("--cancel-file", help=argparse.SUPPRESS)
+    parser.add_argument("--priority", action="store_true", help="rank this queued lease before normal waiters")
     args = parser.parse_args()
     root = root_dir()
     if args.action in ("sim-boot-start","sim-boot-complete"):

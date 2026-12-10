@@ -772,3 +772,7 @@ Once an interrupt is sent, poll to the deadline even if the source starts work. 
 When an info note has been handled, `codex-worker ack --note <id> --owner <session-id>` dismisses just that note without acknowledging other inbox items.
 
 For paused mid-turn switches, confirm interruption with no tools running before launching a fresh thread in the same worktree. The successor receives recent assistant context and a Git status/diff summary; a safety-checked park returns an exact relaunch command. Verified failed legacy handoffs release their exact claim and use the same 2/4/8/16/30-minute retry backoff. Approval/deferral/hop-limit gates keep following the live source. Reconciliation makes accepted orphan turns visible and sends an owner alert with exact reattach commands; completed orphan results are delivered in that alert. Queue-choice commands pin RULES_SHARED. Refusal exits distinguish stale (12), ended (13), wrong owner (14), and no eligible alternative (15), with candidate reasons. A waiting notice is labelled stalled only after five minutes without movement; no alternative means no best command.
+
+For a project-orchestrator kit change, `DONE` requires a passing `land.mjs --preflight`
+receipt for the final committed patch. Include the commit and receipt path in the
+worker report. See [worker preflight](landing.md#worker-preflight-and-priority-requests).

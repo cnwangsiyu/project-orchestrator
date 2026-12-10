@@ -14,7 +14,7 @@ export function registerLanding(state, item, options) {
     switch: !options.opts['no-switch'], rulesPush: Boolean(options.opts['rules-push']),
     reload: Boolean(options.opts['reload-hubs']), keepGoing: Boolean(options.opts['keep-going']),
     explain: !options.opts['no-explain-failures'] && options.opts['explain-failures'] !== false,
-    freshGate: Boolean(options.opts['fresh-gate']),
+    freshGate: Boolean(options.opts['fresh-gate']), priority: Boolean(options.opts.priority),
     accepted: [...new Set((options.opts['accept-not-run'] ?? '').split(',').filter(Boolean))].sort() };
   replaceRegularFile(file, JSON.stringify({ ...item, opts: options.opts, policy, status: 'ready',
     owner: processIdentity(process.pid), createdAt: Date.now() }) + '\n', { exclusive: true });
@@ -23,7 +23,7 @@ export function registerLanding(state, item, options) {
 
 const policyFlags = { live: 'installation', rulesMode: 'rulesLint', switch: '--no-switch',
   rulesPush: '--rules-push', reload: '--reload-hubs', keepGoing: '--keep-going',
-  explain: '--explain-failures', freshGate: '--retry', accepted: '--accept-not-run' };
+  explain: '--explain-failures', freshGate: '--retry', priority: '--priority', accepted: '--accept-not-run' };
 function policyDifference(a, b) {
   const value = v => Array.isArray(v) ? v.join(',') || '(none)' : String(v);
   const differences = Object.keys(policyFlags).filter(key => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
@@ -52,6 +52,26 @@ export function markLandingBatchGating(items, gating) {
     const current = read(item.file);
     replaceRegularFile(item.file, JSON.stringify({ ...current, gating }) + '\n');
   }
+}
+
+export function markLandingPublication(submission, ready) {
+  submission.write({ ...submission.read(), publicationAt: ready ? Date.now() : null });
+}
+
+// FIFO among publishable candidates, priority first. Work still gating does
+// not reserve the publication lock, and an admitted publisher is not preempted.
+export function landingTurn(state, own, publish = false) {
+  const waiting = fs.readdirSync(path.join(state, 'ready')).filter(name => /^[a-f0-9-]+\.json$/.test(name))
+    .map(name => { const file = path.join(state, 'ready', name); return { ...read(file), file }; })
+    .filter(row => (row.status === 'claimed' && row.publicationAt && processIdentityActive(row.leader)) ||
+      (!publish && row.status === 'ready' && processIdentityActive(row.owner)));
+  waiting.sort((a, b) => Number(!a.publicationAt) - Number(!b.publicationAt) ||
+    Number(!a.policy.priority) - Number(!b.policy.priority) ||
+    (a.publicationAt ?? a.createdAt) - (b.publicationAt ?? b.createdAt) || a.file.localeCompare(b.file));
+  if (!waiting.length) return true;
+  if (publish) return waiting[0].file === own.file;
+  return !waiting[0].publicationAt && (waiting[0].file === own.file ||
+    JSON.stringify(waiting[0].policy) === JSON.stringify(own.read().policy));
 }
 
 // Call only while holding the landing lock. The oldest compatible ready
