@@ -4,8 +4,8 @@
 import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
-import { logDeviceAppVersion, logDeviceAppLoanSettlement } from './device-app-history.mjs';
-import { appProjectView, deviceAppState, loanWindowInstant } from './device-app-state.mjs';
+import { logDeviceAppVersion, logDeviceAppLoanSettlement, logDeviceAppLoanRefresh } from './device-app-history.mjs';
+import { appProjectView, deviceAppState, loanWindowInstant, defaultLoanDurationMs, outstandingLoanMessage } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
 const fail = (message, code = 1) => { console.error(`res: ${message}`); process.exit(code); };
@@ -47,7 +47,9 @@ if (action === 'loan-settle') {
   const reason = text(reasonValue, 'settlement reason');
   if (reason.trim().length < 12) fail('loan settlement needs a reason of at least 12 characters');
   withLock(() => {
-    const state = readState(), old = record(state, device, id), loan = old?.replacement;
+    const state = readState(), old = record(state, device, id), loan = old?.replacement?.borrowedLoan ?? old?.replacement;
+    if (!loan && old?.returnedLoan?.expiresAt && old.project === old.returnedLoan.owner
+      && [old.project, old.returnedLoan.borrower].includes(caller)) return;
     if (loan?.phase !== 'active' || !loan.owner || loan.owner === old.project) {
       fail('loan settlement requires an active cross-project loan');
     }
@@ -61,7 +63,7 @@ if (action === 'loan-settle') {
         borrowerTask: old.task, task: loan.task, settledBy: caller, reason, returnedAt: new Date().toISOString(),
         ...(loan.original && { original: loan.original }) } };
     writeState(state);
-    try { logDeviceAppLoanSettlement(root, device, id, caller, old, reason); }
+    try { logDeviceAppLoanSettlement(root, device, id, caller, { ...old, replacement: loan }, reason); }
     catch { console.error('res: loan settled, but loan history could not be recorded'); }
   });
   console.log(`SETTLED ${device} ${id} (metadata only; no app actions)`);
@@ -91,8 +93,10 @@ if (action === 'loan-settle') {
   const expected = view(JSON.parse(expectedValue)), loan = view(JSON.parse(loanValue));
   withLock(() => {
     const state = readState(), old = record(state, device, id);
-    if (!old || old.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))
-      || old.project !== loan.owner || old.project !== loan.project || old.task !== loan.task) {
+    const borrowed = old?.replacement?.phase === 'active' && old.replacement.owner !== old.project;
+    if (!old || old.reclaim || old.replacement && !borrowed || JSON.stringify(old) !== JSON.stringify(view(expected))
+      || old.project !== loan.owner || old.project !== loan.project || loan.approvedBy !== old.project || !loan.approvedCard
+      || (borrowed ? JSON.stringify(loan.borrowedLoan) !== JSON.stringify(old.replacement) : old.task !== loan.task)) {
       fail('same-project replacement requires the unchanged owner project and task');
     }
     state.devices[device][id] = { ...old, replacement: loan };
@@ -109,7 +113,7 @@ if (action === 'loan-settle') {
     const loan = old?.replacement;
     if (loan?.phase !== 'pending' || !loan.approvedCard || !loan.original
       || loan.owner !== old.project || loan.project !== old.project || loan.approvedBy !== old.project
-      || loan.task !== old.task || JSON.stringify(old) !== JSON.stringify(view(expected))) {
+      || !loan.borrowedLoan && loan.task !== old.task || JSON.stringify(old) !== JSON.stringify(view(expected))) {
       fail('completion requires the unchanged same-project pending replacement');
     }
     if (restoring) {
@@ -120,7 +124,8 @@ if (action === 'loan-settle') {
       old.version = version;
       old.at = Math.floor(Date.now() / 1000);
     }
-    delete old.replacement;
+    if (loan.borrowedLoan) old.replacement = loan.borrowedLoan;
+    else delete old.replacement;
     state.devices[device][id] = old;
     writeState(state);
   });
@@ -147,14 +152,24 @@ if (action === 'loan-settle') {
     const state = readState(), old = record(state, device, id);
     let replacement;
     if (prepareHash) {
-      if (!old || old.replacement || old.project !== transfer || old.project === caller
-        || !/^[a-f0-9]{64}$/.test(prepareHash) || !reason) {
-        fail('replacement preparation requires the current owner, recipient, reason and SHA-256');
+      const outstanding = outstandingLoanMessage(device, id, old, { task, name, version, sha256: prepareHash });
+      if (outstanding) fail(outstanding);
+      if (!old) fail('replacement preparation requires a registered installed owner');
+      if (old.project !== transfer) fail('replacement preparation approver does not match the registered owner');
+      if (old.project === caller) fail('cross-project replacement preparation requires a different recipient project');
+      if (!digest(prepareHash) || !reason) fail('replacement preparation needs a reason and SHA-256 digest');
+      if (old.reclaim) fail('replacement preparation cannot supersede a prepared reclaim');
+      const pending = old.replacement;
+      if (pending && (pending.phase !== 'pending' || pending.project !== caller || pending.task !== task || pending.approvedBy !== transfer)) {
+        fail('pending replacement refresh requires the recorded recipient project/task and owner approver');
       }
+      const loanWindowEndsAt = windowEnd ? new Date(windowEnd).toISOString() : pending?.loanWindowEndsAt;
+      const loanExpiresAt = loanWindowEndsAt ?? pending?.loanExpiresAt ?? new Date(Date.now() + defaultLoanDurationMs).toISOString();
       replacement = { phase: 'pending', project: caller, task, name, version, sha256: prepareHash,
         approvedBy: transfer, reason, ...(loanArtifact && { artifact: loanArtifact }),
         ...(swaps.length && { swapShas: [...new Set([prepareHash, ...swaps])] }),
-        ...(windowEnd && { loanWindowEndsAt: new Date(windowEnd).toISOString() }) };
+        loanStartedAt: pending?.loanStartedAt ?? new Date().toISOString(), loanExpiresAt,
+        ...(loanWindowEndsAt && { loanWindowEndsAt }) };
     } else if (finishValue) {
       const { expected, previousName, reclaiming, approvedCard, sha256, original, apkSigners, artifact, swapping } = JSON.parse(finishValue);
       if (!old?.replacement || JSON.stringify(old) !== JSON.stringify(view(expected))) {
@@ -168,11 +183,16 @@ if (action === 'loan-settle') {
           || old.reclaim.approvedCard !== approvedCard) fail('owner reclaim readback does not match preparation');
       } else if (loan.phase === 'pending' && loan.project === caller && loan.task === task
         && loan.name === name && loan.version === version) {
+        if (loan.approvedCard && (approvedCard !== loan.approvedCard || sha256 !== loan.sha256)) {
+          fail('replacement readback does not match the prepared card and artifact pin');
+        }
         if ((artifact || loan.artifact || loan.swapShas) && (sha256 !== loan.sha256 || loan.artifact && artifact !== loan.artifact)) {
           fail('replacement readback does not match the prepared artifact pin');
         }
         replacement = { phase: 'active', owner: old.project, task: old.task, name: text(previousName, 'previous display name'),
           approvedBy: loan.approvedBy, reason: loan.reason,
+          ...(loan.loanStartedAt && { loanStartedAt: loan.loanStartedAt }),
+          ...(loan.loanExpiresAt && { loanExpiresAt: loan.loanExpiresAt }),
           ...(loan.loanWindowEndsAt && { loanWindowEndsAt: loan.loanWindowEndsAt }),
           ...(sha256 === loan.sha256 && Array.isArray(apkSigners) && apkSigners.length
             && apkSigners.every(signer => /^[a-f0-9]{64}$/.test(signer)) && { apkSigners }),
@@ -180,6 +200,16 @@ if (action === 'loan-settle') {
           ...(loan.approvedCard && { approvedCard: loan.approvedCard, original: loan.original, sha256: loan.sha256 }),
           ...(approvedCard && { approvedCard, original: loan.original ?? original, sha256 }),
           ...(artifact && { artifact }), ...(!approvedCard && loan.swapShas && { swapShas: loan.swapShas }) };
+        if (loan.borrowedLoan) {
+          replacement = { ...loan.borrowedLoan, sha256: loan.sha256, approvedCard: loan.approvedCard,
+            borrowerReplacedAt: new Date().toISOString(), ...(apkSigners && { apkSigners }),
+            loanStartedAt: loan.borrowedLoan.loanStartedAt ?? new Date(old.at * 1000).toISOString(),
+            loanExpiresAt: loan.borrowedLoan.loanExpiresAt ?? loan.borrowedLoan.loanWindowEndsAt
+              ?? new Date(old.at * 1000 + defaultLoanDurationMs).toISOString() };
+          if (artifact) replacement.artifact = artifact;
+          else delete replacement.artifact;
+          delete replacement.swapShas;
+        }
       } else if (swapping) {
         if (loan.phase !== 'active' || old.project !== caller || old.task !== task || old.reclaim
           || loan.approvedCard || approvedCard || !loan.original || !digest(sha256) || !Array.isArray(loan.swapShas) || !loan.swapShas.includes(sha256)) {
@@ -193,6 +223,8 @@ if (action === 'loan-settle') {
         fail('replacement readback does not match the recorded transfer');
       }
     } else if (old?.replacement || (old && old.project !== caller && !transfer)) {
+      const outstanding = outstandingLoanMessage(device, id, old, { task, name, version });
+      if (outstanding) fail(outstanding, 4);
       conflict = old;
       return;
     }
@@ -205,7 +237,10 @@ if (action === 'loan-settle') {
         ...(transfer ? { transferApprovedBy: transfer, transferReason: reason } : {}),
         ...(replacement && { replacement }) };
     writeState(state);
-    if (!prepareHash) {
+    if (prepareHash && old.replacement) {
+      try { logDeviceAppLoanRefresh(root, device, id, old.replacement, replacement); }
+      catch { console.error('res: replacement refreshed, but loan history could not be recorded'); }
+    } else if (!prepareHash) {
       try { logDeviceAppVersion(root, device, id, caller, version); }
       catch { console.error('res: app claim saved, but version history could not be recorded'); }
     }

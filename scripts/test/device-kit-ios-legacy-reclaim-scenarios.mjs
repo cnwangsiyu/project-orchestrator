@@ -16,7 +16,7 @@ withDeviceFixture(({ res, dir, env, context, bundle, label, lease, update, read,
   context[3] = owner;
   context[5] = ownerTask;
   lease(id, { project: owner, task: ownerTask });
-  const legacyLoan = { project: borrower, task: 'T493c', name: borrowerName, version: '48.1.0/481000', at: 1796650000,
+  const legacyLoan = { project: borrower, task: 'T493c', name: borrowerName, version: '48.1.0/481000', at: Math.floor(Date.now() / 1000),
     replacement: { phase: 'active', owner, task: 'W1375', name: ownerName,
       approvedBy: owner, reason: 'Fixture pre-proof loan' } };
   fs.writeFileSync(registryPath, JSON.stringify({ schema: 1, devices: { [id]: { [accountBundle]: legacyLoan } } }));
