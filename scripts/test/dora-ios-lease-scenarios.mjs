@@ -12,6 +12,7 @@ import { iosQuarantines } from '../res/dora-ios-quarantine.mjs';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
+import { urlFetchMs } from '../res/dora-ios-url.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
 const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
@@ -32,7 +33,7 @@ const installReply = (text, code = 0) => classifyInstallReply({ code, output: Bu
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
   denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
-  downloadIpa } = {}) {
+  downloadIpa, leaseMs = 1_800_000 } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -41,7 +42,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     staged.push(ipa);
     return { ...identity, bundle: id, ipa };
   };
-  let clean, foreground = false, live = true, deadlineAt = 1_800_001_800_000, foregroundReads = 0;
+  let clean, foreground = false, live = true, deadlineAt = 1_800_000_000_000 + leaseMs, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
     async devices() { await gate(); },
@@ -104,7 +105,7 @@ try {
     const artifact = path.join(dir, 'remote.ipa');
     const debugLog = path.join(dir, 'remote.log');
     const verification = { bytes: 1024, sha256 };
-    const f = fixture({ downloadIpa: async (...args) => {
+    const f = fixture({ leaseMs: 2_700_000, downloadIpa: async (...args) => {
       assert.deepEqual(args, [url, artifact, sha256]);
       f.trace.push('download-pin');
       return verification;
@@ -125,9 +126,13 @@ try {
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
     assert(f.trace.includes('uninstall'));
-    const wrong = fixture({ downloadIpa: async () => { throw new Error('pin mismatch'); } });
+    const wrong = fixture({ leaseMs: 2_700_000, downloadIpa: async () => { throw new Error('pin mismatch'); } });
     await assert.rejects(wrong.actions.install(opts), /pin mismatch/);
     assert(!wrong.trace.includes('stage') && !wrong.trace.includes('quarantine') && !wrong.trace.includes('install'));
+    const shortLease = fixture({ downloadIpa: async () => assert.fail('must not download without time for cleanup') });
+    await assert.rejects(shortLease.actions.install(opts), /not enough verified lease time/);
+    assert(!shortLease.trace.includes('stage') && !shortLease.trace.includes('install'));
+    assert.equal(urlFetchMs, 900_000);
   }
   const approve = (opts = appOpts, leaseProject = project) => approveInstall(root, leaseProject, opts);
   for (const rows of [[asked], [asked, { ...answered, approved: false }],

@@ -4,7 +4,8 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { DoraError, need } from './dora-common.mjs';
 
-export const urlFetchMs = 300_000;
+// This independent budget covers the local hash-verification fetch, not BDC.
+export const urlFetchMs = 15 * 60_000;
 const maxBytes = 2 * 1024 ** 3;
 
 export function pinnedIpaUrl(input) {
