@@ -10,7 +10,7 @@ import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from '
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
-import { checkBdc, idPattern, installTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
+import { checkBdc, idPattern, installTimeoutFor, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
@@ -173,6 +173,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     async install(opts) {
       const { bundle, artifact, sha256, 'approved-card': card } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
+      const installTimeout = installTimeoutFor(fs.statSync(artifact, { throwIfNoEntry: false })?.size);
       timeFor(installTimeout + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });

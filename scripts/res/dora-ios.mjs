@@ -21,6 +21,10 @@ export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const unknown = 'UNVERIFIED';
 export const installTimeout = 122_000;
+// Upload plus server-side re-sign scales with the IPA: 122 s base plus 0.6 s
+// per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
+export const installTimeoutFor = bytes => Math.min(20 * 60_000,
+  installTimeout + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 600);
 
 function address(data) {
   const value = data.address;
