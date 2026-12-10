@@ -33,7 +33,7 @@ const installReply = (text, code = 0) => classifyInstallReply({ code, output: Bu
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
   denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
-  downloadIpa, leaseMs = 1_800_000 } = {}) {
+  leaseMs = 1_800_000 } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -85,7 +85,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
     setCleanup: fn => { clean = fn; },
   };
-  const { actions } = leaseActions(io, { root, serial, context, downloadIpa, now: () => 1_800_000_000_000,
+  const { actions } = leaseActions(io, { root, serial, context, now: () => 1_800_000_000_000,
     assertRunning: () => {}, authorize: async () => {
       trace.push('card');
       if (denied || revokedAfterStage && staged.length) throw Error('scope refused');
@@ -104,35 +104,54 @@ try {
     const url = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
     const artifact = path.join(dir, 'remote.ipa');
     const debugLog = path.join(dir, 'remote.log');
-    const verification = { bytes: 1024, sha256 };
-    const f = fixture({ leaseMs: 2_700_000, downloadIpa: async (...args) => {
-      assert.deepEqual(args, [url, artifact, sha256]);
-      f.trace.push('download-pin');
-      return verification;
-    } });
+    const urlReceipt = path.join(dir, 'remote.json');
+    const verification = { bytes: 1024, sha256, urlSha256: createHash('sha256').update(url).digest('hex'),
+      elapsedMs: 1000, startedAt: new Date(1_799_999_998_000).toISOString(), finishedAt: new Date(1_799_999_999_000).toISOString() };
+    const record = { version: 1, artifact, ...verification };
+    fs.writeFileSync(urlReceipt, JSON.stringify(record), { mode: 0o600 });
+    const f = fixture();
     const installStaged = f.bdc.installStaged;
     f.bdc.installStaged = (ipa, timeout, debug, remote) => {
       assert.deepEqual([timeout, debug, remote], [1_200_000, debugLog, url]);
       f.trace.push('remote-install-args');
       return installStaged(ipa);
     };
-    const opts = { ...appOpts, url, artifact, 'diagnostic-log': debugLog };
+    const opts = { ...appOpts, url, artifact, 'diagnostic-log': debugLog, 'url-receipt': urlReceipt };
     const result = await f.actions.install(opts);
     assert.equal(result.install.transport, 'dora-url-resign');
     assert.deepEqual(f.receipt.urlVerification, verification);
-    assert(f.trace.indexOf('download-pin') < f.trace.indexOf('stage'));
     assert(f.trace.indexOf('inventory') < f.trace.indexOf('quarantine'));
     assert(f.trace.indexOf('quarantine') < f.trace.indexOf('install'));
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
     assert(f.trace.includes('uninstall'));
-    const wrong = fixture({ leaseMs: 2_700_000, downloadIpa: async () => { throw new Error('pin mismatch'); } });
-    await assert.rejects(wrong.actions.install(opts), /pin mismatch/);
-    assert(!wrong.trace.includes('stage') && !wrong.trace.includes('quarantine') && !wrong.trace.includes('install'));
-    const shortLease = fixture({ downloadIpa: async () => assert.fail('must not download without time for cleanup') });
+    for (const override of [{ sha256: 'b'.repeat(64) }, { urlSha256: 'b'.repeat(64) },
+      { artifact: '/wrong.ipa' }, { startedAt: new Date(1_799_996_399_000).toISOString(), finishedAt: new Date(1_799_996_399_999).toISOString() },
+      { finishedAt: new Date(1_800_000_000_001).toISOString() }]) {
+      fs.writeFileSync(urlReceipt, JSON.stringify({ ...record, ...override }));
+      const wrong = fixture();
+      await assert.rejects(wrong.actions.install(opts), /stale or does not match/);
+      assert(!wrong.trace.includes('stage') && !wrong.trace.includes('quarantine') && !wrong.trace.includes('install'));
+    }
+    fs.writeFileSync(urlReceipt, JSON.stringify(record));
+    const noReceipt = fixture();
+    await assert.rejects(noReceipt.actions.install({ ...opts, 'url-receipt': undefined }), /pre-verified URL receipt/);
+    fs.chmodSync(urlReceipt, 0o644);
+    await assert.rejects(noReceipt.actions.install(opts), /private and bounded/);
+    fs.chmodSync(urlReceipt, 0o600);
+    const changed = fixture();
+    const stage = changed.bdc.stage;
+    changed.bdc.stage = async (...args) => {
+      fs.writeFileSync(urlReceipt, JSON.stringify({ ...record, bytes: 1234 }));
+      return stage(...args);
+    };
+    await assert.rejects(changed.actions.install(opts), /receipt changed/);
+    assert(!changed.trace.includes('quarantine') && !changed.trace.includes('install'));
+    fs.writeFileSync(urlReceipt, JSON.stringify(record));
+    const shortLease = fixture({ leaseMs: 1_400_000 });
     await assert.rejects(shortLease.actions.install(opts), /not enough verified lease time/);
     assert(!shortLease.trace.includes('stage') && !shortLease.trace.includes('install'));
-    assert.equal(urlFetchMs, 900_000);
+    assert.equal(urlFetchMs, 1_800_000);
   }
   const approve = (opts = appOpts, leaseProject = project) => approveInstall(root, leaseProject, opts);
   for (const rows of [[asked], [asked, { ...answered, approved: false }],

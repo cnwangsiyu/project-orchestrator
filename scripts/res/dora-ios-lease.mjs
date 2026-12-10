@@ -11,11 +11,11 @@ import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from '.
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern } from './dora-ios.mjs';
-import { downloadPinnedIpa, pinnedIpaUrl, urlFetchMs } from './dora-ios-url.mjs';
+import { pinnedIpaUrl, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
-  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL]
+  install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
   screenshot --bundle BUNDLE --out /task/screen.png
   reboot | renew --minutes 1..240 | release`;
@@ -53,7 +53,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -67,6 +67,7 @@ function parse(verb, args, client = true) {
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
+  need(Boolean(opts.url) === Boolean(opts['url-receipt']), 'Dora URL install requires a pre-verified URL receipt');
   if (opts.url) pinnedIpaUrl(opts.url);
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
   if (opts.model) need(validModel(opts.model), 'Dora iOS requires a supported iPhone other than iPhone 15 Pro Max');
@@ -74,13 +75,19 @@ function parse(verb, args, client = true) {
   return opts;
 }
 
-function taskOutput(root, context, file, extension, supplied) {
-  safeOutput(file, extension);
+function taskMember(root, context, file, extension, supplied) {
+  need(path.isAbsolute(file) && path.normalize(file) === file && file.endsWith(extension),
+    'Dora iOS evidence needs a canonical path with the expected extension');
   const taskDir = root === path.join(os.homedir(), '.claude/orchestrator/_shared')
     ? taskDirectory(root, context, { supplied }) : path.join(root, 'tasks', context.task);
   const relative = path.relative(taskDir, file);
   need(relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative),
     'Dora iOS evidence must be written inside the current task directory');
+}
+
+function taskOutput(root, context, file, extension, supplied) {
+  safeOutput(file, extension);
+  taskMember(root, context, file, extension, supplied);
 }
 
 export async function approveInstall(root, project, { bundle, sha256, 'approved-card': cardId }) {
@@ -97,7 +104,6 @@ const definiteRejection = ({ outcome, evidence }) => ['RESIGN_FAILED', 'INSTALL_
   && evidence.categories?.some(item => ['resign-failed', 'install-failed'].includes(item));
 
 export function leaseActions(io, { root, serial, context, taskDir, stop, assertRunning, now = Date.now,
-  downloadIpa = downloadPinnedIpa,
   authorize = approveInstall, guard = guardDoraIosApp } = {}) {
   const { bdc, phone, gate, budget, renew, deadline, receipt, setCleanup } = io;
   const installed = new Map();
@@ -174,22 +180,21 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       return { ...result, ready: true };
     },
     async install(opts) {
-      const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog, url } = opts;
+      const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog, url, 'url-receipt': urlReceipt } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
       if (debugLog) taskOutput(root, context, debugLog, '.log', taskDir);
+      need(Boolean(url) === Boolean(urlReceipt), 'Dora URL install requires a pre-verified URL receipt');
+      let urlVerification;
       if (url) {
-        pinnedIpaUrl(url);
-        taskOutput(root, context, artifact, '.ipa', taskDir);
+        taskMember(root, context, artifact, '.ipa', taskDir);
+        taskMember(root, context, urlReceipt, '.json', taskDir);
+        urlVerification = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
       }
-      let installTimeout = debugLog || url ? maxInstallTimeout : installTimeoutFor(fs.statSync(artifact, { throwIfNoEntry: false })?.size);
-      timeFor(installTimeout + 90_000 + (url ? urlFetchMs : 0), 180_000);
+      const installTimeout = debugLog ? maxInstallTimeout : installTimeoutFor(urlVerification?.bytes
+        ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size);
+      timeFor(installTimeout + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
-      const urlVerification = url && await downloadIpa(url, artifact, sha256);
-      if (urlVerification) {
-        receipt.urlVerification = urlVerification;
-        if (!debugLog) installTimeout = installTimeoutFor(urlVerification.bytes);
-      }
       const { ipa, ...metadata } = await bdc.stage(artifact, sha256);
       const record = { ...metadata, card, inputSha256: sha256, transport: url ? 'dora-url-resign' : 'dora-resign', baselineAbsent: true, outcome: unknown };
       try {
@@ -200,6 +205,11 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
           await guardApp(record);
           await gate();
           timeFor(installTimeout, 180_000);
+          if (url) {
+            const latest = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
+            need(JSON.stringify(latest) === JSON.stringify(urlVerification), 'IPA verification receipt changed after staging');
+            receipt.urlVerification = latest;
+          }
           stop.recordInstall?.(record);
           stop.mark();
           installed.set(bundle, record); receipt.installs.push(record);
@@ -425,8 +435,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       const socket = net.createConnection(endpoint);
       let output = '';
       socket.setEncoding('utf8');
-      socket.setTimeout(opts.url ? maxInstallTimeout + urlFetchMs + 180_000
-        : opts['diagnostic-log'] ? maxInstallTimeout + 180_000 : 16 * 60_000, () => socket.destroy());
+      socket.setTimeout(opts['diagnostic-log'] ? maxInstallTimeout + 180_000 : 16 * 60_000, () => socket.destroy());
       socket.on('connect', () => socket.write(JSON.stringify({ action: verb, args: send }) + '\n'));
       socket.on('data', chunk => { output += chunk; if (output.length > 128_000) socket.destroy(); });
       socket.on('error', () => {});
