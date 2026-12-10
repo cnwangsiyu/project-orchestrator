@@ -33,8 +33,10 @@ const scopeMatches = (row, task) => (!row.project || sameProject(row.project, ta
   && (!row.name || row.name === (task.flags.name ?? task.taskId));
 
 // Only controllers that observed a stall or a failed/blocked turn issue receipts.
-// Persist the opaque ID, timestamp and exact selectors before use.
-export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason, category }, now = Date.now()) {
+// Persist the opaque ID, wall-clock timestamp and exact selectors before use.
+// The queue controller can evaluate a projected time; the router verifies
+// receipt freshness against the real clock in its own process.
+export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason, category }, now = new Date().getTime()) {
   if (!['stall', 'turn', 'capability'].includes(kind) || !selectors?.length) throw Error('Exclusion receipt needs a kind and selectors.');
   const ref = `${kind}:${randomUUID()}`, dir = path.join(rulesShared(), 'route-exclusion-evidence');
   fs.mkdirSync(dir, { recursive: true });
