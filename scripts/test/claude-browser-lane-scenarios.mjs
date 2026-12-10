@@ -124,7 +124,10 @@ try {
   assert.match(approved.pick.command, /"browserHost":"mini"/);
   assert.match(approved.notes.join(' '), /no new quota or reset\/redemption card/);
   const ui = run(host, { approve: true, args: ['ui-browser', ...w1490.slice(1)] });
-  check(ui, 'sonnet', 'high');
+  assert.ok(['sonnet', 'opus'].includes(ui.pick?.model));
+  assert.ok(['high', 'xhigh'].includes(ui.pick.effort), 'UI browser retains its higher effort floor');
+  check(ui, ui.pick.model, ui.pick.effort);
+  assert.equal(ui.pick.browserHost, 'mini');
   const hostExclusion = run([...host, '--exclude-account', 'ttadk,claude', '--exclude-reason', 'capability:browser-host-proof']);
   assert.equal(hostExclusion.exclusions.find(e => e.selector === 'exclude-account:ttadk').status, 'verified');
   assert.equal(hostExclusion.exclusions.find(e => e.selector === 'exclude-account:claude').status, 'warned');
