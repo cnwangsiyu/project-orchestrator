@@ -18,10 +18,11 @@ export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by 
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   launch | terminate | get-current-app --bundle BUNDLE
+  terminate --bundle BUNDLE --diagnostic true
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
-  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--cold-start true] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json]
+  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--cold-start true|diagnostic] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json]
   screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -58,7 +59,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof', 'cold-start'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -130,6 +131,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
   const verifiedScreens = new Map();
   const terminatedApps = new Map();
+  const terminationAttempts = new Map();
   function saveScreenshot(out, png) {
     need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
       && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
@@ -279,6 +281,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       timeFor(100_000);
       const app = await own(bundle);
       terminatedApps.delete(bundle);
+      terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
       if (proof) alertPaths(proof);
       await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
@@ -293,7 +296,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     async 'open-url'({ bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart }) {
       timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0));
       const app = await own(bundle);
-      need(coldStart === undefined || coldStart === 'true' && !fallback && proof,
+      need(coldStart === undefined || ['true', 'diagnostic'].includes(coldStart) && !fallback && proof,
         'cold URL dispatch requires alert proof and cannot fall back');
       if (proof) alertPaths(proof);
       verifiedScreens.delete(bundle);
@@ -308,23 +311,48 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       if (fallback) need(parsed.search && fallback === url.split('?')[0],
         'Dora fallback must be the same custom URL route without its query');
       let cold;
+      const diagnosticCold = coldStart === 'diagnostic';
       const dispatch = target => observe(async timeout => {
         if (!coldStart) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
         await gate();
         await guardApp(app);
         await gate();
         if (coldStart) {
-          const stoppedAt = terminatedApps.get(bundle);
+          const attempt = terminationAttempts.get(bundle);
+          const stoppedAt = diagnosticCold ? attempt?.at : terminatedApps.get(bundle);
           terminatedApps.delete(bundle);
+          terminationAttempts.delete(bundle);
           need(stoppedAt !== undefined && now() - stoppedAt >= 0 && now() - stoppedAt <= 120_000,
-            'cold URL dispatch requires a recent verified termination from this lease');
-          need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold URL dispatch');
+            diagnosticCold ? 'diagnostic URL dispatch requires a recent owned termination attempt from this lease'
+              : 'cold URL dispatch requires a recent verified termination from this lease');
+          let processAbsent;
+          if (diagnosticCold) {
+            try {
+              const running = await bdc.processExists(bundle, Math.min(timeout, 8_000));
+              processAbsent = typeof running === 'boolean' ? !running : unknown;
+            } catch { processAbsent = unknown; }
+          } else {
+            need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold URL dispatch');
+            processAbsent = true;
+          }
           await gate();
-          cold = { bundle, terminatedAt: new Date(stoppedAt).toISOString(), processAbsent: true };
+          cold = diagnosticCold ? { bundle, terminationAttemptAt: new Date(stoppedAt).toISOString(),
+            terminationReadback: attempt.running, processAbsent }
+            : { bundle, terminatedAt: new Date(stoppedAt).toISOString(), processAbsent };
           (receipt.coldUrlDispatches ??= []).push(cold);
-        } else terminatedApps.delete(bundle);
-        await bdc.openUrl(bundle, target, budget(35_000));
-        if (cold) cold.dispatchAcknowledged = true;
+        } else {
+          terminatedApps.delete(bundle);
+          terminationAttempts.delete(bundle);
+        }
+        const dispatchBudget = budget(35_000);
+        try {
+          await bdc.openUrl(bundle, target, dispatchBudget);
+          if (cold) cold.dispatchAcknowledged = true;
+        } catch (error) {
+          if (!diagnosticCold) throw error;
+          cold.dispatchAcknowledged = false;
+          cold.dispatchDiagnostic = safeMessage(error);
+        }
       });
       let fallbackUsed = false;
       try { await dispatch(url); } catch (error) {
@@ -359,11 +387,32 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
         ...(alerts && { alerts }), ...(fallback && { fallbackUsed }), ...(cold && { coldStart: cold }) };
     },
-    async terminate({ bundle }) {
+    async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
       const app = await own(bundle);
+      need(diagnostic === undefined || diagnostic === 'true', 'invalid terminate diagnostic option');
       terminatedApps.delete(bundle);
+      terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
+      if (diagnostic) {
+        const outcome = { bundle, at: now(), dispatched: false, running: unknown };
+        await observe(async timeout => {
+          await guardApp(app);
+          await gate();
+          const dispatchBudget = budget(35_000);
+          try { await bdc.terminate(bundle, dispatchBudget); outcome.dispatched = true; }
+          catch (error) { outcome.dispatchDiagnostic = safeMessage(error); }
+          await gate();
+          try {
+            const running = await bdc.processExists(bundle, Math.min(timeout, 8_000));
+            if (typeof running === 'boolean') outcome.running = running;
+          } catch (error) { outcome.readbackDiagnostic = safeMessage(error); }
+        });
+        terminationAttempts.set(bundle, outcome);
+        if (outcome.running === false) terminatedApps.set(bundle, now());
+        (receipt.terminationDiagnostics ??= []).push(outcome);
+        return { ...outcome, outcome: outcome.running === false ? 'PROCESS_ABSENT' : 'DIAGNOSTIC' };
+      }
       await observe(async () => { await guardApp(app); await gate(); await bdc.terminate(bundle, budget(35_000)); });
       need(await observe(timeout => bdc.processExists(bundle, timeout)) === false, 'terminated app process absence unverified');
       terminatedApps.set(bundle, now());
@@ -430,8 +479,9 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         : await iosAlerts(bdc, bundle, app.name, observe, button) };
     },
     async tap(opts) {
-      const { bundle, 'alert-proof': proof } = opts;
+      const { bundle, 'alert-proof': proof, diagnostic } = opts;
       const app = await own(bundle);
+      need(diagnostic === undefined || diagnostic === 'true' && proof, 'tap diagnostics require alert proof');
       timeFor(150_000);
       if (proof) {
         alertPaths(proof);
@@ -445,20 +495,31 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       const cached = prior && now() - prior.at >= 0 && now() - prior.at <= 120_000 ? prior : undefined;
       const timing = {};
       (receipt.tapEvidence ??= []).push(timing);
-      const point = await observe(timeout => bdc.point(bundle, opts, timeout, cached, e => Object.assign(timing, e)));
+      let point;
+      try { point = await observe(timeout => bdc.point(bundle, opts, timeout, cached, e => Object.assign(timing, e))); }
+      catch (error) {
+        if (!diagnostic || error.code !== 'TIMEOUT' && error.message !== 'BDC did not verify one full-screen portrait application viewport'
+          || !await foreground(bundle)) throw error;
+        return { bundle, tapped: false, diagnostic: 'target geometry unverified; no tap sent' };
+      }
       if (timing.viewportSource === 'verified-screenshot') timing.screenshotSha256 = cached.sha256;
       need(await foreground(bundle), 'test app left the foreground before tap');
       await observe(async timeout => {
         const started = performance.now();
         try { await bdc.tap(bundle, point, timeout); }
+        catch (error) {
+          if (!diagnostic) throw error;
+          timing.tapDiagnostic = safeMessage(error);
+        }
         finally { timing.bdcTapMs = Math.round(performance.now() - started); }
       });
       if (proof) {
         const after = await observe(timeout => bdc.alert(bundle, timeout));
-        if (after.text) return { bundle, tapped: true, point, prompt: await captureAlert(bundle, proof, after, 0) };
+        if (after.text) return { bundle, tapped: !timing.tapDiagnostic, point,
+          ...(timing.tapDiagnostic && { diagnostic: timing.tapDiagnostic }), prompt: await captureAlert(bundle, proof, after, 0) };
         need(!after.probe, 'Dora iOS could not verify the post-tap alert state');
         need(await foreground(bundle), 'test app left the foreground after tap');
-        return { bundle, tapped: true, point };
+        return { bundle, tapped: !timing.tapDiagnostic, point, ...(timing.tapDiagnostic && { diagnostic: timing.tapDiagnostic }) };
       }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       need(await foreground(bundle), 'test app left the foreground after tap');

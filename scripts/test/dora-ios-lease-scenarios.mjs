@@ -134,6 +134,32 @@ try {
   }
   {
     const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    let dispatches = 0, inForeground = false;
+    f.bdc.processExists = async () => { throw new Error('unverified'); };
+    f.bdc.openUrl = async () => { dispatches++; inForeground = true; };
+    f.bdc.foreground = async () => inForeground;
+    const outcome = await f.actions.terminate({ bundle, diagnostic: 'true' });
+    assert.equal(outcome.running, 'UNVERIFIED');
+    const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'diagnostic',
+      'alert-proof': path.join(dir, 'diagnostic-cold-prompt.json') };
+    const result = await f.actions['open-url'](opts);
+    assert(result.foreground);
+    assert.equal(result.coldStart.processAbsent, 'UNVERIFIED');
+    assert.equal(result.coldStart.terminationReadback, 'UNVERIFIED');
+    assert.equal(dispatches, 1);
+    await assert.rejects(f.actions['open-url'](opts), /recent owned termination/);
+    f.bdc.point = async () => { throw Object.assign(new Error('fixture deadline'), { code: 'TIMEOUT' }); };
+    f.bdc.tap = async () => assert.fail('unsafe coordinate must not be tapped');
+    const tap = await f.actions.tap({ bundle, diagnostic: 'true', 'alert-proof': path.join(dir, 'diagnostic-tap.json') });
+    assert.equal(tap.tapped, false);
+    assert.match(tap.diagnostic, /no tap sent/);
+    await f.clean();
+  }
+  {
+    const f = fixture();
     await f.actions.install(appOpts);
     const proof = path.join(dir, 'apple-verification.json');
     let before = { text: 'Apple账户验证\nfixture account body', buttons: ['设置', '以后'] };
