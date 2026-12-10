@@ -1076,6 +1076,7 @@ res device artifact-digest <path>    print the local artifact SHA-256; no lease 
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
 res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--artifact <absolute.ipa>] [--loan-swap-sha256 <sha256> (repeatable)] [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card>]
 res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> [--approved-card <account-card>] --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
+res device-app loan-settle --device <id> --bundle <bundle-id> --project <owner-or-borrower> --reason <text>  # registry only; no lease or app actions
 res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered
 res log [<n>]                         last n history lines (default 20)
 Devices show their live link (usbmux / devicectl / adb). take refuses a device that is not connected
@@ -5150,7 +5151,7 @@ cmd_device_app() {
   local action="${1:-}"; shift || true
   local device_id= bundle_id= app_project= expect_name= app_name= app_version= app_task= holder= transfer= reason= prepare= finish= card= reclaim= release= release_seen= ended= window_end= loan_artifact= swap_pins=
   local -a schemes=()
-  case "$action" in check|claim|list) ;; *) die 'device-app needs check, claim, or list' ;; esac
+  case "$action" in check|claim|list|loan-settle) ;; *) die 'device-app needs check, claim, list, or loan-settle' ;; esac
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || die "device-app $action needs a value for $1"
     case "$1" in
@@ -5201,6 +5202,13 @@ cmd_device_app() {
   helper="$(dirname "$(realpath "$RES_SELF_COMMAND")")/device-apps.mjs"
   [ -f "$helper" ] || die 'device-app registry helper unavailable'
   case "$action" in
+    loan-settle)
+      [ -n "$device_id" ] && [ -n "$bundle_id" ] && [ -n "$app_project" ] && [ -n "$reason" ] ||
+        die 'device-app loan-settle needs --device, --bundle, --project and --reason'
+      [ -z "$expect_name$app_name$app_version$app_task$holder$transfer$prepare$finish$card$reclaim$release$ended$window_end$loan_artifact$swap_pins" ] && [ ${#schemes[@]} -eq 0 ] ||
+        die 'device-app loan-settle accepts only --device, --bundle, --project and --reason'
+      node "$helper" loan-settle "$RES_DIR" "$device_id" "$bundle_id" "$app_project" "$reason"
+      ;;
     check)
       [ -n "$bundle_id$app_project" ] || die 'device-app check needs --device, --bundle and --project'
       [ -z "$app_name$app_version$app_task$holder$transfer$reason$prepare$finish$card" ] || die 'device-app check accepts only --device, --bundle, --project and --expect-name'

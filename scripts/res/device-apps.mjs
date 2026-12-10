@@ -4,7 +4,7 @@
 import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
-import { logDeviceAppVersion } from './device-app-history.mjs';
+import { logDeviceAppVersion, logDeviceAppLoanSettlement } from './device-app-history.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant } from './device-app-state.mjs';
 
 const [action, root, ...args] = process.argv.slice(2);
@@ -40,7 +40,32 @@ function outputCheck(value, caller, expected) {
   process.exitCode = 4;
 }
 
-if (action === 'check') {
+if (action === 'loan-settle') {
+  const [deviceValue, idValue, callerValue, reasonValue] = args;
+  if (args.length !== 4) fail('device-app loan settlement arguments invalid');
+  const device = deviceId(deviceValue), id = bundle(idValue), caller = project(callerValue);
+  const reason = text(reasonValue, 'settlement reason');
+  if (reason.trim().length < 12) fail('loan settlement needs a reason of at least 12 characters');
+  withLock(() => {
+    const state = readState(), old = record(state, device, id), loan = old?.replacement;
+    if (loan?.phase !== 'active' || !loan.owner || loan.owner === old.project) {
+      fail('loan settlement requires an active cross-project loan');
+    }
+    if (caller !== old.project && caller !== loan.owner) {
+      fail(`loan settlement requires current borrower ${old.project} or original owner ${loan.owner}`);
+    }
+    // Ownership returns; the installed name/version remain true. Never restore an app or carry its approval to the owner.
+    const { replacement, reclaim, installProof, unattendedInstallProof, ...installed } = old;
+    state.devices[device][id] = { ...installed, project: loan.owner, task: loan.task,
+      at: Math.floor(Date.now() / 1000), returnedLoan: { owner: loan.owner, borrower: old.project,
+        borrowerTask: old.task, task: loan.task, settledBy: caller, reason, returnedAt: new Date().toISOString(),
+        ...(loan.original && { original: loan.original }) } };
+    writeState(state);
+    try { logDeviceAppLoanSettlement(root, device, id, caller, old, reason); }
+    catch { console.error('res: loan settled, but loan history could not be recorded'); }
+  });
+  console.log(`SETTLED ${device} ${id} (metadata only; no app actions)`);
+} else if (action === 'check') {
   const [device, id, caller, expected = ''] = args;
   if (args.length < 3 || args.length > 4) fail('device-app check internal arguments invalid');
   outputCheck(record(readState(), deviceId(device), bundle(id)), project(caller), expected && text(expected, 'expected app name'));
