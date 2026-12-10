@@ -3,7 +3,7 @@ import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { candidateGuard, discover, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
+import { androidInstallGuard, candidateGuard, discover, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
 import { doraObserveGeneration } from '../lib/device-observe-dora.mjs';
 import { DoraError } from '../res/dora-common.mjs';
@@ -66,6 +66,7 @@ try {
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
+  let stopLeavesProcess = true;
   const ops = {
     assertBudget() {},
     async verify(app) { assert.equal(app, bundle); assert(installed); return installed; },
@@ -80,6 +81,10 @@ try {
     },
     async shell(...args) {
       if (args[0] === 'date') return '1796400000.000000000';
+      if (args[0] === 'ps') {
+        assert.deepEqual(args, ['ps', '-A', '-o', 'PID,NAME']);
+        return `PID NAME\n111 org.example.foreign${stopLeavesProcess ? `\n1234 ${bundle}:service` : ''}`;
+      }
       assert.deepEqual(args, ['pidof', '-s', bundle]); return '1234';
     },
     async device(args, timeout, { operation, packageReply, beforeDispatch } = {}) {
@@ -114,6 +119,7 @@ try {
       }
       assert(operation, 'native app dispatch must request the provider lease gate');
       if (args[1].startsWith("'am' 'start'")) return answer('Status: ok');
+      if (args[1] === `'am' 'force-stop' '--user' '0' '${bundle}'`) return answer('');
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
       if (args[1].startsWith("'input'")) return answer('');
       assert.fail('unrouted transport');
@@ -131,7 +137,7 @@ try {
     '    Frames: frame=[0,0][400,700]', '    isVisible=true', '  mTopFocusedDisplayId=0',
   ].join('\n');
   let staged = 0;
-  const run = projectActions({ profile, context, board: root, dir: root, ops,
+  const run = projectActions({ profile, context, board: root, dir: root, ops, approveInstall: androidInstallGuard({}),
     stage: async (_, sha) => {
       staged++;
       return { bundle, name, sha256: sha, signers: ['signer'], artifact: '/private/test.apk', dispose() {} };
@@ -237,6 +243,9 @@ try {
   assert.doesNotMatch(fs.readFileSync(logFile, 'utf8'), /must not be returned/);
   await run('dumpsys', { ...scope, service: 'package', out: path.join(root, 'dump.txt') });
   await assert.rejects(run('dumpsys', { ...scope, service: 'audio', out: path.join(root, 'audio.txt') }), /package-scoped/);
+  await assert.rejects(run('terminate', scope), /process still present/);
+  stopLeavesProcess = false;
+  assert.deepEqual((await run('terminate', scope)).pids, []);
   removed = true;
   const blocked = path.join(root, 'lease-lost.png');
   await assert.rejects(run('screenshot', { ...scope, out: blocked }), /lease generation changed/);

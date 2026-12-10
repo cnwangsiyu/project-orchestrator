@@ -8,8 +8,13 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DoraError, quotaError } from '../res/dora-common.mjs';
-import { doraCli, runDoraLease } from '../res/dora-device.mjs';
+import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
+
+// Large APKs over private ADB get a size-scaled install timeout (T386: a ~300 MB APK timed out at a fixed 35 s).
+assert.equal(androidInstallTimeoutFor(0), 60_000);
+assert.equal(androidInstallTimeoutFor(300 * 2 ** 20), 360_000);
+assert.equal(androidInstallTimeoutFor(5 * 2 ** 30), 20 * 60_000);
 
 const profile = leaseProfiles['dora-android'];
 const { bundle, activity, marker, tag } = profile.fixture;

@@ -8,6 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { TikTokPipeline } from '../tiktok-unattended.mjs';
 import { fileDigest } from '../lib/tiktok-unattended-proof.mjs';
+import { androidInstallGuard, stageApk } from '../res/dora-project.mjs';
+import { projectActions } from '../res/dora-project-actions.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unattended-verification-'));
 const script = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url));
@@ -96,7 +98,7 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   if d['frameworkCoverage']: z.writestr('Payload/Test.app/Frameworks/Other.framework/Other.debug',bytes.fromhex('cffaedfe')+bytes(28)+b'__llvm_prf_cnts')
   if d['resourceMarker']: z.writestr('Payload/Test.app/marker.txt',b'TTK_UNATTENDED_TEST')
  else:
-  z.writestr('AndroidManifest.xml','<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.fixture" android:versionName="1.2.3"/>')
+  z.writestr('AndroidManifest.xml','<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="'+d['bundle']+'" android:versionName="1.2.3"/>')
   z.writestr('classes.dex',base64.b64decode(d['code']))
   for name, options in d['native'].items(): z.writestr('lib/' + name, elf(**options))`, file, platform], input);
   return file;
@@ -126,6 +128,40 @@ try {
   }
   const androidCoverage = verify(artifact('android-coverage', 'android', dex({ coverage: true })), 'android');
   assert.equal(androidCoverage.androidBuildConfig.passed, true); assert.equal(androidCoverage.coverage.passed, false);
+
+  const protectedBundle = 'com.zhiliaoapp.musically.ep';
+  const accountBundle = 'org.example.account';
+  const patternedBundle = 'org.example.lynx';
+  const approveInstall = androidInstallGuard({ local: { platform: 'android', protectedApps: [protectedBundle],
+    accountBundleNames: [accountBundle], protectedBundlePatterns: ['[.]lynx$'] } });
+  const installed = [];
+  const installFixture = async (apk, bundle, pin = fileDigest(apk), stage = stageApk) => {
+    const install = projectActions({ profile: { fixture: {} }, context: {}, dir: root, approveInstall,
+      stage: (file, sha) => stage(file, sha, async () => ({ bundle, name: 'Fixture' })),
+      ops: { async checkpoint() {}, async install(candidate) {
+        assert.notEqual(candidate.artifact, apk, 'install must use the private staged file');
+        assert.equal(fileDigest(candidate.artifact), pin);
+        installed.push(candidate.bundle);
+      } } });
+    return install('install', { bundle, artifact: apk, sha256: pin });
+  };
+  const markerApk = artifact('dora-marker', 'android', dex(), { bundle: protectedBundle });
+  const noMarkerApk = artifact('dora-no-marker', 'android', dex({ field: false }), { bundle: protectedBundle });
+  await installFixture(markerApk, protectedBundle);
+  await assert.rejects(installFixture(noMarkerApk, protectedBundle), /without a verified unattended BuildConfig marker/);
+  for (const bundle of [accountBundle, patternedBundle]) {
+    const apk = artifact(bundle, 'android', dex({ enabled: false }), { bundle });
+    await assert.rejects(installFixture(apk, bundle), /without a verified unattended BuildConfig marker/);
+  }
+  for (const bundle of ['com.android.settings', 'com.google.android.gms', 'com.samsung.android.settings', 'com.miui.securitycenter']) {
+    const apk = artifact(bundle, 'android', dex(), { bundle });
+    await assert.rejects(installFixture(apk, bundle), /refuses Android system packages/);
+  }
+  await assert.rejects(installFixture(noMarkerApk, protectedBundle, fileDigest(markerApk)), /expected SHA-256/);
+  await assert.rejects(installFixture(markerApk, protectedBundle, fileDigest(noMarkerApk), async (file, sha, inspect) => ({
+    ...await stageApk(file, undefined, inspect), sha256: sha,
+  })), /without a verified unattended BuildConfig marker for this APK SHA-256/);
+  assert.deepEqual(installed, [protectedBundle]);
 
   const weakHooks = [ ['__gcov_dump', 2, 0], ['__gcov_flush', 2, 0] ];
   const weak = artifact('android-weak-undefined', 'android', dex(), { native: {

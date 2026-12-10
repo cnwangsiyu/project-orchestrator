@@ -333,9 +333,11 @@ res device run-test dora-android --artifact /absolute/build.apk --tap 120,240 --
 res device run-test dora-ios --artifact /absolute/App.ipa --tap 120,240 --screenshot /absolute/task/screen.png
 ```
 
-The command selects an idle public physical phone, occupies it, infers the app identity and SHA-256, installs, launches, handles supported permission alerts with the strongest offered grant, performs optional actions, removes its app and releases the occupation. Its JSON receipt contains completed actions, the first failed step and cleanup readbacks. Failure cancels later actions; cleanup runs before the controller exits. `--model`, `--os` (Android also `--sdk`) and `--minutes` are optional; the default duration is 30 minutes and the maximum is 240 minutes (14,400 seconds). `--record-out /absolute/task/video.mp4` names the Android recording; otherwise the command chooses a new task-local MP4. Tap accepts `X,Y`, `id:VALUE`, `text:VALUE` or `desc:VALUE`.
+The command selects an idle public physical phone, occupies it, infers the app identity and SHA-256, installs, launches, handles supported permission alerts with the strongest offered grant, performs optional actions, verifies termination on Android, removes its app and releases the occupation. Its JSON receipt contains completed actions, the first failed step and cleanup readbacks. Failure cancels later actions; cleanup runs before the controller exits. `--model`, `--os` (Android also `--sdk`) and `--minutes` are optional; the default duration is 30 minutes and the maximum is 240 minutes (14,400 seconds). `--record-out /absolute/task/video.mp4` names the Android recording; otherwise the command chooses a new task-local MP4. Tap accepts `X,Y`, `id:VALUE`, `text:VALUE` or `desc:VALUE`.
 
 No approval card or per-card package/hash/device list is required. A legacy `--approved-card` is accepted and ignored. An explicit `--bundle`, `--name` or `--sha256` on `run-test` must match the artifact. Existing apps are never replaced: installation must prove absence first. Only the lease project's test apps can be operated or removed. Android uses an already-signed APK; iOS uses Dora's server-side `--resign` exclusively.
+
+Locally protected/account packages are eligible only as unattended, no-login test builds. On Android, both `run-test` and lease `install` require the staged APK to contain the compiled `feedbacker.BuildConfig.TTK_UNATTENDED_TEST=true` marker and match the install SHA-256. Android system and vendor system packages and Apple system bundles remain refused.
 
 Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
 
@@ -344,6 +346,7 @@ res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK
 res device install dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --artifact /absolute/build.apk --sha256 SHA256
 res device launch dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE
 res device record dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --seconds 5 --out /absolute/task/video.mp4
+res device terminate dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE
 res device dora-release dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK
 
 res device dora-lease dora-ios --by HOLDER --project PROJECT --task TASK --minutes 15 \
