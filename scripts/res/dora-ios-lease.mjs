@@ -20,7 +20,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   launch | terminate | get-current-app --bundle BUNDLE
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
-  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--fallback-url SAME_ROUTE_WITHOUT_QUERY]
+  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json]
   screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -57,7 +57,7 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -157,6 +157,10 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       buttons: before.buttons.map(mask), screenshot }));
     return { proof, screenshot };
   }
+  const capturePermissions = (app, proof, button) =>
+    iosAlerts(bdc, app.bundle, app.name, observe, button,
+      (before, _choice, index) => captureAlert(app.bundle, proof, before, index),
+      grant => (receipt.permissionGrants ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant }));
   receipt.installs = [];
   setCleanup(async () => {
     for (const app of Array.from(installed.values()).reverse()) {
@@ -279,9 +283,10 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
       return { bundle, outcome: 'ACKNOWLEDGED', alerts };
     },
-    async 'open-url'({ bundle, url, 'fallback-url': fallback }) {
-      timeFor(fallback ? 210_000 : 120_000);
+    async 'open-url'({ bundle, url, 'fallback-url': fallback, 'alert-proof': proof }) {
+      timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0));
       const app = await own(bundle);
+      if (proof) alertPaths(proof);
       verifiedScreens.delete(bundle);
       let parsed;
       if (typeof url === 'string' && /^[a-z][a-z0-9+.-]{0,63}:\/\/[^\s\\]+$/i.test(url)) {
@@ -309,8 +314,28 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         await dispatch(fallback);
       }
       let evidence;
-      need(await foreground(bundle, value => { evidence = value; }), 'the owned app was not verified in the foreground after URL dispatch');
-      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence, ...(fallback && { fallbackUsed }) };
+      let inForeground = false, initialProbeError;
+      try { inForeground = await foreground(bundle, value => { evidence = value; }); }
+      catch (error) {
+        if (!proof) throw error;
+        initialProbeError = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'UNVERIFIED';
+      }
+      let alerts;
+      if (!inForeground && proof) {
+        const recovery = { bundle, initialForeground: false, ...(evidence && { initialEvidence: evidence }),
+          ...(initialProbeError && { initialProbeError }) };
+        (receipt.openUrlPermissionRecovery ??= []).push(recovery);
+        await own(bundle);
+        alerts = await capturePermissions(app, proof);
+        need(alerts.length > 0, 'the owned app was not verified in the foreground after URL dispatch; no approved permission prompt');
+        evidence = undefined;
+        inForeground = await foreground(bundle, value => { evidence = value; });
+        recovery.finalForeground = inForeground;
+        if (evidence) recovery.finalEvidence = evidence;
+      }
+      need(inForeground, 'the owned app was not verified in the foreground after URL dispatch');
+      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
+        ...(alerts && { alerts }), ...(fallback && { fallbackUsed }) };
     },
     async terminate({ bundle }) {
       timeFor(100_000);
@@ -374,10 +399,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         need(!before.probe, 'Dora iOS could not verify the alert state');
         return { bundle, ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0) }) };
       }
-      return { bundle, alerts: await iosAlerts(bdc, bundle, app.name, observe, button,
-        proof ? (before, _choice, index) => captureAlert(bundle, proof, before, index) : undefined,
-        proof ? grant => (receipt.permissionGrants ??= []).push({ bundle, at: new Date(now()).toISOString(), ...grant })
-          : undefined) };
+      return { bundle, alerts: proof ? await capturePermissions(app, proof, button)
+        : await iosAlerts(bdc, bundle, app.name, observe, button) };
     },
     async tap(opts) {
       const { bundle, 'alert-proof': proof } = opts;

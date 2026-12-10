@@ -100,6 +100,47 @@ try {
   fs.mkdirSync(path.dirname(cardLog));
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  for (const scenario of ['camera', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    const noAlert = { text: '', buttons: [] };
+    let before = noAlert, inForeground = true, dispatches = 0, grants = 0;
+    f.bdc.foreground = async (id, _timeout, evidence) => {
+      assert.equal(id, bundle);
+      evidence?.({ bundleMatches: Number(inForeground) });
+      return inForeground;
+    };
+    f.bdc.openUrl = async () => {
+      dispatches++;
+      inForeground = false;
+      if (scenario === 'unknown') before = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
+      else if (scenario !== 'no-prompt') before = { text: '"Fixture" Would Like to Access the Camera', buttons: ["Don't Allow", 'Allow'] };
+    };
+    const proof = path.join(dir, scenario + '-url-prompt.json');
+    f.bdc.alert = async () => before;
+    f.bdc.acceptAlert = async (id, button) => {
+      assert.deepEqual([id, button], [bundle, 'Allow']);
+      assert(fs.existsSync(proof) && fs.existsSync(proof.replace(/\.json$/, '.png')));
+      grants++;
+      before = noAlert;
+      inForeground = scenario === 'camera';
+    };
+    const action = () => f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot', 'alert-proof': proof });
+    if (scenario === 'camera') {
+      const result = await action();
+      assert(result.foreground && result.evidence.bundleMatches === 1);
+      assert.deepEqual(result.alerts, [{ button: 'Allow' }]);
+      assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
+    } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|not verified in the foreground/);
+    assert.equal(dispatches, 1);
+    assert.equal(grants, Number(['camera', 'still-out-of-foreground'].includes(scenario)));
+    assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');
+    if (grants) assert.equal(f.receipt.permissionGrants[0].button, 'Allow');
+    await f.clean();
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+  }
   {
     const url = 'fixturescheme://openShoot?sticker_id=123';
     const f = fixture();
