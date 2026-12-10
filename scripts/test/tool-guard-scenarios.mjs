@@ -6,16 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { isNightMode } from '../lib/night-mode.mjs';
 import { evaluate, defaults } from '../lib/tool-guard-rules.mjs';
 import { sharedCliEnv, kitSuitePreamble } from '../lib/worker-launch.mjs';
 import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { clockSource, DAYTIME, realTime } from './fixtures/fixture-clock.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-guard-'))), home = path.join(temp, 'home'), shared = path.join(home, '_shared');
 const cli = path.join(root, 'scripts/hooks/tool-guard.mjs'), shims = path.join(root, 'scripts/hooks/shims');
 const fakeClock = path.join(temp, 'day-clock.mjs');
-fs.writeFileSync(fakeClock, `const real = Date.now; const offset = Date.parse('2026-12-09T17:00:00Z') - real(); Date.now = () => real() + offset;`);
+fs.writeFileSync(fakeClock, clockSource(DAYTIME, realTime()));
 const env = { NODE_OPTIONS: `--import=${fakeClock}`, PATH: process.env.PATH, TMPDIR: temp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
 const config = { ...defaults, H2: true };
 const input = { tool: 'Bash', host: 'Bytedances-Mac-mini-main.local', cwd: root, background: false };
@@ -69,10 +69,11 @@ try {
   const card = event('', { tool_name: 'AskUserQuestion', session_title: 'Video Agent Kit 主对话', tool_input: { questions }, tool_use_id: 'u-1' });
   const bun = path.join(path.dirname(process.execPath), 'bun');
   if (fs.existsSync(bun)) {
-    const run = obj => spawnSync(bun, [cli], { input: JSON.stringify(obj), env, encoding: 'utf8' });
+    const run = obj => spawnSync(bun, ['--preload', fakeClock, cli], { input: JSON.stringify(obj), env, encoding: 'utf8' });
     assert.equal(run(event('pkill fixture')).status, 2);
     const bunCard = run(card);
-    assert.ok(/additionalContext/.test(bunCard.stdout) || isNightMode() && bunCard.status === 2 && /Night mode/.test(bunCard.stderr));
+    assert.equal(bunCard.status, 0, bunCard.stderr);
+    assert.match(bunCard.stdout, /additionalContext/);
   }
   const lint = call([], card); assert.equal(lint.status, 0); const out = JSON.parse(lint.stdout).hookSpecificOutput;
   assert.match(out.additionalContext, /中文.*推荐.*时间/); assert.equal(out.permissionDecision, undefined);

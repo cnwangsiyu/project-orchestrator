@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readCardApproval } from '../board/card-approval.mjs';
+import { clockArgs } from './fixtures/fixture-clock.mjs';
 
 const data = await fs.mkdtemp(path.join(os.tmpdir(), 'card-approval-'));
 const file = path.join(data, 'cards.ndjson');
@@ -166,7 +167,7 @@ try {
   const board = path.join(data, 'board');
   await fs.mkdir(board);
   const cli = fileURLToPath(new URL('../user-queue.mjs', import.meta.url));
-  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, RULES_SHARED: data } });
+  const run = (...args) => spawnSync(process.execPath, [...clockArgs(), cli, ...args], { encoding: 'utf8', env: { ...process.env, RULES_SHARED: data } });
   const queue = run('add', '--project', project, '--question', 'Install?', '--option', 'Yes', '--option', 'No',
     '--default', 'Wait', '--deadline', '2099-01-01T00:00:00Z');
   assert.equal(queue.status, 0, queue.stderr);

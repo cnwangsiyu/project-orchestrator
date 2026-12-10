@@ -15,6 +15,7 @@ import { continuationIssues, nudgeContinuation, waitForContinuation } from '../l
 import { readBoard, setTask } from '../lib/task-board.mjs';
 import { typedBlocker } from '../lib/board-blocker.mjs';
 import { statusMismatches } from '../lib/task-status.mjs';
+import { clockArgs } from './fixtures/fixture-clock.mjs';
 
 const at = Date.parse, iso = time => new Date(time).toISOString();
 const night = at('2026-12-09T07:00:00Z'), morning = at('2026-12-09T15:00:00Z');
@@ -32,12 +33,10 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-night-'));
 const root = fileURLToPath(new URL('../../', import.meta.url)), shared = path.join(temp, '_shared'), data = path.join(shared, 'board');
 process.env.RULES_SHARED = shared;
 process.env.ORCH_ROOT = temp;
-const clockFile = path.join(temp, 'clock.mjs');
 // Each hook has an explicit logical time. Adding its startup duration can put
 // the recorded post at a later time than the next pre, which advances only 1 ms.
-fs.writeFileSync(clockFile, `Date.now = () => Number(process.env.FIXTURE_CLOCK);`);
-const spawn = (script, args, clock, input) => spawnSync(process.execPath, ['--import', clockFile, path.join(root, script), ...args], {
-  env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', FIXTURE_CLOCK: `${clock}` },
+const spawn = (script, args, clock, input, project = 'vak') => spawnSync(process.execPath, [...clockArgs(clock), path.join(root, script), ...args], {
+  env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: project },
   input: input == null ? undefined : JSON.stringify(input), encoding: 'utf8',
 });
 const hook = (input, clock = night) => spawn('scripts/hooks/tool-guard.mjs', [], clock, input);
@@ -97,10 +96,7 @@ try {
   // Bind the fixture to a different owner project, as the installed hook does.
   const lynxTime = morning + 2000;
   const lynxInput = { ...lynxCard, hook_event_name: 'PostToolUse', tool_response: { answers: {} } };
-  assert.equal(spawnSync(process.execPath, ['--import', clockFile, path.join(root, 'scripts/hooks/tool-guard.mjs')], {
-    env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'lynx', FIXTURE_CLOCK: `${lynxTime}` },
-    input: JSON.stringify(lynxInput), encoding: 'utf8',
-  }).status, 0);
+  assert.equal(spawn('scripts/hooks/tool-guard.mjs', [], lynxTime, lynxInput, 'lynx').status, 0);
   assert.equal(summarizeCards(await readCardLog(data, lynxTime + 1000), lynxTime + 1000).open[0].project, 'lynx-view');
   const source = makeSources({ data, now: morning - 1 }).cards;
   assert.equal((await source()).nightDeferred.length, 3);

@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { isNightMode } from '../lib/night-mode.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -16,6 +15,7 @@ import { iso, maskSecrets } from '../lib/task-storage.mjs';
 import { saveLaunch, inheritedLaunch } from '../lib/worker-launch.mjs';
 import { appendEvent } from '../lib/worker-events.mjs';
 import { parseTaskSpec } from '../lib/pipeline/taskspec.mjs';
+import { clockArgs, DAYTIME, realTime } from './fixtures/fixture-clock.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'task-board-scenarios-'));
@@ -27,7 +27,8 @@ fs.mkdirSync(shared, { recursive: true }); fs.writeFileSync(process.env.CODEX_AC
 const env = { ...process.env, CODEX_WORKER_THREAD: '', CODEX_WORKER_ACCOUNT: '', CODEX_WORKER_OWNER: '', CLAUDECODE: '',
   CLAUDE_JOB_DIR: '', CLAUDE_SESSION_ID: '', WORKER_EVENTS_FIXTURE: '{}' };
 const cli = (script, args, extra = {}) => {
-  const result = spawnSync(process.execPath, [path.join(scripts, script), ...args], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 20000 });
+  const clock = script === 'status.mjs' ? clockArgs() : [];
+  const result = spawnSync(process.execPath, [...clock, path.join(scripts, script), ...args], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 20000 });
   assert.equal(result.error, undefined, `${script}: ${result.error?.message}`);
   assert.equal(result.status, 0, `${script}: ${result.stderr}`); return result.stdout;
 };
@@ -46,8 +47,7 @@ const until = async (test, label) => {
   while (!test()) { if (Date.now() >= deadline) throw Error(`timeout: ${label}`); await new Promise(resolve => setTimeout(resolve, 20)); }
 };
 const asyncCli = (script, args) => {
-  const clock = script === 'user-queue.mjs' ? ['--import', 'data:text/javascript,' + encodeURIComponent(
-    `const real = Date.now; const offset = ${Date.parse('2026-12-09T17:00:00Z')} - real(); Date.now = () => real() + offset;`)] : [];
+  const clock = script === 'user-queue.mjs' ? clockArgs(DAYTIME, realTime()) : [];
   const child = spawn(process.execPath, [...clock, path.join(scripts, script), ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child); let stderr = '';
   child.stderr.on('data', bytes => { stderr += bytes; }); child.stdout.resume();
@@ -318,26 +318,24 @@ try {
   assert.equal(runHook(hookInput), null);
   console.log('PASS Stop/SessionStart hook delivery once, output format and stop-cycle guard');
 
-  const stale = now - 2 * 86400000;
+  const stale = DAYTIME - 2 * 86400000;
   setTask('status-project', 'S-running', { state: 'running' }, stale);
   setTask('status-project', 'S-review', { state: 'review', blocker: 'external:review' }, stale);
   setTask('status-project', 'S-wait', { state: 'waiting-user' }, stale);
-  setTask('status-project', 'S-overdue', { deadline: iso(now - 10000) });
-  const live = [{ name: 'orphan', thread: 'orphan-thread', account: 'fixture', startedAt: now, lastActivityAt: now }];
-  const mismatches = statusMismatches({ board: readBoard('status-project'), live, queue: [], now });
-  const night = isNightMode(now);
-  assert.deepEqual(new Set(mismatches.map(row => row.kind)), new Set(['running-without-worker', 'old-review', 'overdue', 'unlinked-worker',
-    ...(night ? [] : ['waiting-without-question'])]));
-  assert.equal(statusMismatches({ board: { tasks: [{ id: 'fresh', state: 'running', stateUpdatedAt: iso(now - 1000), auto: { workers: [] } }] }, live: [], queue: [], now }).length, 0);
+  setTask('status-project', 'S-overdue', { deadline: iso(DAYTIME - 10000) }, DAYTIME);
+  const live = [{ name: 'orphan', thread: 'orphan-thread', account: 'fixture', startedAt: DAYTIME, lastActivityAt: DAYTIME }];
+  const mismatches = statusMismatches({ board: readBoard('status-project'), live, queue: [], now: DAYTIME });
+  assert.deepEqual(new Set(mismatches.map(row => row.kind)), new Set(['running-without-worker', 'old-review', 'overdue', 'unlinked-worker', 'waiting-without-question']));
+  assert.equal(statusMismatches({ board: { tasks: [{ id: 'fresh', state: 'running', stateUpdatedAt: iso(DAYTIME - 1000), auto: { workers: [] } }] }, live: [], queue: [], now: DAYTIME }).length, 0);
   const holdText = 'heavy-lane-1 slot manual - owner (status-project/S-running) 2026-11-16 10:00 - test\niphone11 device allow connected somebody (other) 2026-11-16 10:00\n';
   assert.equal(parseResourceHolds(holdText, 'status-project').length, 1); assert.equal(parseResourceHolds(holdText, 'status').length, 0);
   assert.equal(parseResourceHolds(holdText.replace('owner (status-project', 'owner (session) (status-project'), 'status-project').length, 1);
-  const page = await projectStatus('status-project', { facts: facts([], [], []), queue: [], resources: { state: 'KNOWN', holds: parseResourceHolds(holdText, 'status-project') }, now });
-  assert.equal(page.mismatches.length, night ? 3 : 4); assert.equal(page.resources.holds[0].id, 'heavy-lane-1');
+  const page = await projectStatus('status-project', { facts: facts([], [], []), queue: [], resources: { state: 'KNOWN', holds: parseResourceHolds(holdText, 'status-project') }, now: DAYTIME });
+  assert.equal(page.mismatches.length, 4); assert.equal(page.resources.holds[0].id, 'heavy-lane-1');
   const status = JSON.parse(cli('status.mjs', ['--project', 'status-project', '--json']));
   assert.equal(status.continuation.readyNotStarted, 1);
-  assert.equal(status.continuation.waitingUserUncarded, night ? 0 : 1);
-  assert.equal(status.project, 'status-project'); assert.equal(status.resources.state, 'UNKNOWN'); assert.equal(status.mismatches.length, night ? 3 : 4);
+  assert.equal(status.continuation.waitingUserUncarded, 1);
+  assert.equal(status.project, 'status-project'); assert.equal(status.resources.state, 'UNKNOWN'); assert.equal(status.mismatches.length, 4);
   assert.match(cli('status.mjs', ['--project', 'status-project']), /Live Workers:[\s\S]*User Queue:[\s\S]*Resource Holds[\s\S]*Mismatches:/);
   const resBin = path.join(tmp, 'res-fixture'), calls = path.join(tmp, 'res-calls');
   fs.writeFileSync(path.join(shared, 'resources.tsv'), 'fixture\n');
@@ -352,7 +350,7 @@ try {
   await Promise.all([asyncCli('board.mjs', ['set', 'C1', '--project', 'concurrent', '--next', 'one']),
     asyncCli('board.mjs', ['set', 'C2', '--project', 'concurrent', '--next', 'two'])]);
   assert.deepEqual(new Set(readBoard('concurrent').tasks.map(task => task.id)), new Set(['C1', 'C2']));
-  const args = ['add', '--project', 'concurrent', '--question', 'Choose', '--option', 'A', '--option', 'B', '--default', 'Wait', '--deadline', iso(now + 86400000)];
+  const args = ['add', '--project', 'concurrent', '--question', 'Choose', '--option', 'A', '--option', 'B', '--default', 'Wait', '--deadline', iso(DAYTIME + 86400000)];
   await Promise.all([asyncCli('user-queue.mjs', args), asyncCli('user-queue.mjs', args)]);
   assert.equal(readQueue().filter(item => item.project === 'concurrent').length, 2);
   console.log('PASS concurrent board and queue writers preserve both updates');
