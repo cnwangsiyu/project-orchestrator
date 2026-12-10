@@ -90,6 +90,12 @@ withDeviceFixture(async ({ env, project, task, dir, setupAndroidAccount, addCard
     assert.equal(receipt.clipping.edgeBars.some(row => row.systemTitle === 'NavigationBar0'), true);
     assert.equal(await device.uiPoint(bundle, 'f00', receipt.point), null);
   }
+  // The minimum applies to clipped remnants, not fully visible small controls
+  // such as the 20 px song label in the unchanged Android UI text fixture.
+  configure([20, 180, 180, 200]);
+  expectPoint(pass(...args), [20, 180, 180, 200], [100, 190]);
+  configure([366, 180, 389, 200]);
+  expectPoint(pass(...args), [366, 180, 389, 200], [377, 190]);
   noTap([366, 2265, 714, 2333]); // fully covered
   noTap([366, 2242, 714, 2333]); // 23 px high
   noTap([366, 2198, 389, 2333]); // 23 px wide
@@ -120,6 +126,10 @@ withDeviceFixture(async ({ env, project, task, dir, setupAndroidAccount, addCard
   configure([366, 50, 714, 150]);
   expectPoint(pass(...args), [366, 109, 714, 150], [540, 129]);
   configure([366, 2198, 714, 2333], hidden);
-  expectPoint(pass(...args), [366, 2198, 714, 2310], [540, 2254]);
+  const preservedCenter = pass(...args);
+  expectPoint(preservedCenter, [366, 2198, 714, 2310], [540, 2265]);
+  const insetDevice = platform({ platform: 'android' }, 'fixture', async () => ({ code: 0,
+    stdout: Buffer.from(displays(bundle) + '\n' + windows(hidden)), stderr: Buffer.alloc(0) }));
+  assert.equal(await insetDevice.uiPoint(bundle, 'f00', preservedCenter.point), null);
   console.log('device-kit android-ui-navbar scenarios passed');
 });

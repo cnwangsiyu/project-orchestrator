@@ -346,18 +346,25 @@ function androidUiPoint(output, bundle, windowId, point, displaysOutput = output
     for (const row of edgeBars) clipEdgeBar(visibleBounds, row.frame, displayFrame);
     clipping = { bounds, safeFrame: safe, visibleBounds, edgeBars: safeWindowRows(edgeBars, windowId) };
     evidence.tapTarget = { point, clipping };
-    if (visibleBounds[2] - visibleBounds[0] < 24 || visibleBounds[3] - visibleBounds[1] < 24) {
+    const clipped = visibleBounds.some((value, index) => value !== bounds[index]);
+    // Require a large enough remnant when relocating a covered target. Small,
+    // fully visible controls retain their existing center-point behavior.
+    if (clipped && (visibleBounds[2] - visibleBounds[0] < 24 || visibleBounds[3] - visibleBounds[1] < 24)) {
       return occluded('insufficient-visible-target');
     }
     // Relocation is only for edge bars/insets. Do not move around an app or
     // arbitrary overlay that covers part of the original target.
-    if (visibleBounds.some((value, index) => value !== bounds[index])) {
+    if (clipped) {
       const covering = preceding.find(row => row.display === 0 && visibleWindow(row) && row.frame
         && !edgeBars.includes(row) && !passiveHardwareDecoration(row)
         && row.type !== 'INPUT_METHOD' && row.type !== '2011' && rectOverlap(row.frame, bounds));
       if (covering) return occluded('covering-window', covering);
     }
-    point = [Math.floor((visibleBounds[0] + visibleBounds[2]) / 2), Math.floor((visibleBounds[1] + visibleBounds[3]) / 2)];
+    // Preserve an already visible center; relocate only when edge clipping
+    // excludes it. This keeps established tap coordinates stable.
+    if (!rectContains(visibleBounds, point)) {
+      point = [Math.floor((visibleBounds[0] + visibleBounds[2]) / 2), Math.floor((visibleBounds[1] + visibleBounds[3]) / 2)];
+    }
     evidence.tapTarget.point = point;
     for (const { type, frame, visible } of sources) {
       if (type !== 'other' && visible === 'true' && rectContains(frame, point)) return occluded('visible-inset');
