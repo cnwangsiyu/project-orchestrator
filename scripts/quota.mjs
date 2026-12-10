@@ -25,6 +25,10 @@ import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 
 const args = process.argv.slice(2);
+if (args.includes('--help') || args.includes('-h')) {
+  console.log('Usage: quota [--fresh] [--json] [--running]');
+  process.exit(0);
+}
 let profiles = {}; try { profiles = readProfiles(); } catch {}
 const running = await runningWorkers({ profiles });
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
