@@ -10,6 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { DoraError, quotaError } from '../res/dora-common.mjs';
 import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
+import { androidLauncherComponent, androidResolvedComponent } from '../res/device-platform.mjs';
+// T386: TikTok exposes several MAIN/LAUNCHER entries; resolve-activity returns the chooser, query-activities lists the app's own.
+assert.equal(androidResolvedComponent('priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\nandroid/com.android.internal.app.ResolverActivity\n', 'com.zhiliaoapp.musically'), null);
+assert.equal(androidLauncherComponent('priority=0 preferredOrder=0\ncom.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity\npriority=0\ncom.zhiliaoapp.musically/.AliasLauncher\n', 'com.zhiliaoapp.musically'),
+  'com.zhiliaoapp.musically/com.ss.android.ugc.aweme.splash.SplashActivity');
+assert.equal(androidLauncherComponent('com.other.app/.Main\n', 'com.zhiliaoapp.musically'), null);
 
 // Large APKs over private ADB get a size-scaled install timeout (T386: a ~300 MB APK timed out at a fixed 35 s).
 assert.equal(androidInstallTimeoutFor(0), 60_000);

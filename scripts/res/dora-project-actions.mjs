@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector } from '../board/card-approval.mjs';
 import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 
@@ -250,8 +250,12 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
       const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
       const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
-      const component = fixture ? `${bundle}/${profile.fixture.activity}`
+      let component = fixture ? `${bundle}/${profile.fixture.activity}`
         : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+      if (!component && !fixture && action === 'launch') {
+        const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
+        component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
+      }
       need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
       await ops.prepareScreen();
       const since = await ops.shell('date', '+%s.%N');
