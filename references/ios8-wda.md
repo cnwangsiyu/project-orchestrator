@@ -1,7 +1,7 @@
 # iPhone 8: DVT WDA enablement
 
-`iphone8` remains disabled in the shipped device profiles. Enable only after
-approving and qualifying a separate iOS 16-compatible XCTest WDA runner. The
+The shipped `iphone8` profile does not enable the pinned DVT flow. Enable it
+only after approving and qualifying a separate iOS 16-compatible XCTest runner. The
 existing iPhone 11 artifact is built for iOS 18 and is not reusable.
 
 ## Owner deployment
