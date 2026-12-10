@@ -331,13 +331,22 @@ else if (tool === 'xcrun') {
     s.rebootDetach = 'FAKEIOS8'; save();
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
+    if (s.wdaDvt) {
+      const marker = args.find(arg => arg.startsWith('WDA_PRODUCT_BUNDLE_IDENTIFIER='));
+      if (!args.includes('FAKEIOS8') || !args.includes('--no-mobdev2') || args.includes('--userspace')
+        || !args.includes('USE_IP=127.0.0.1') || !args.includes('USE_PORT=8100') || !marker
+        || process.env.PYMOBILEDEVICE3_TUNNEL || process.env.USBMUXD_SOCKET_ADDRESS) error('incorrect classic DVT runner dispatch');
+      if (s.wdaBootExit) error('fixture classic DDI unavailable');
+      s.wdaBootMarker = marker.split('=')[1]; s.wdaConfigured = false;
+    }
     if (s.wdaXCTestUnavailable) error('fixture tunnel unavailable');
     if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
     if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
     s.wdaRunnerPid = 201; s.wdaUnhealthy = s.wdaRecoveryFails ?? false; s.wdaStaleSession = false; s.wdaCreated = false;
     s.wdaResetStatus = false; save();
     const stop = () => {
-      if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), wdaRunnerPid: s.wdaReplacementPid ?? 0 }));
+      if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)),
+        wdaBootMarker: null, wdaRunnerPid: s.wdaStuck ? 201 : s.wdaReplacementPid ?? 0 }));
       process.exit(0);
     };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);
@@ -346,11 +355,11 @@ else if (tool === 'xcrun') {
   } else if (args[1] === 'list') {
     if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
     const [short, build] = s.legacyVersion.split('/');
-    const apps = s.legacyMissing || s.legacyInventoryAfterTimeout === 'absent' ? {} : { [bundle]: {
+    const apps = s.legacyMissing || s.legacyInventoryAfterTimeout === 'absent' || (s.wdaDvt && bundle === s.wdaBundle) ? {} : { [bundle]: {
       CFBundleDisplayName: label, CFBundleShortVersionString: short === '-' ? undefined : short,
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } };
-    if (s.wdaLegacy && !s.wdaMissing) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
-      CFBundleVersion: '1', Path: '/Runner.app' };
+    if ((s.wdaLegacy && !s.wdaMissing) || (s.wdaDvt && s.wdaRunnerInstalled)) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
+      CFBundleVersion: '1', Path: s.wdaRunnerPath ?? '/Runner.app' };
     json(apps);
   }
   else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
@@ -364,6 +373,7 @@ else if (tool === 'xcrun') {
     s.legacyMissing = true; s.legacyPID = 0; save();
   } else if (args[1] === 'install') {
     if (after('--udid') !== 'FAKEIOS8') error('unexpected legacy install target');
+    if (s.wdaDvt && bundle === s.wdaBundle) { s.wdaRunnerInstalled = true; save(); console.error('Installation succeed'); return; }
     if (s.enforceTeam && !s.legacyMissing && s.iosTeam !== s.candidateTeam) error('application-identifier differs from installed build');
     const finish = () => { if (s.enforceTeam) s.iosTeam = s.iosPrefix = s.candidateTeam; s.legacyMissing = false; s.legacyVersion = '2.0/2'; save(); console.error('Installation succeed'); };
     if (!s.legacyInstallFlow) finish();
@@ -390,7 +400,10 @@ else if (tool === 'xcrun') {
     s.legacyPID = s.legacyLaunchReadback ?? 120; save();
     out(s.legacyLaunchOutput ?? 'Process launched with pid 120');
     console.error('legacy stderr receipt');
-  } else if (args[2] === 'process-id-for-bundle-id') out(s.wdaLegacy && args[3] === s.wdaBundle ? (s.wdaRunnerPid ?? 0) : s.legacyPID);
+  } else if (args[2] === 'process-id-for-bundle-id') {
+    if (s.wdaDvt && s.wdaDdiMissing) error('fixture classic DDI unavailable');
+    out((s.wdaLegacy || s.wdaDvt) && args[3] === s.wdaBundle ? (s.wdaRunnerPid ?? 0) : s.legacyPID);
+  }
   else if (args[2] === 'kill') { if (args[3] === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0; else s.legacyPID = 0; save(); }
   else if (args[2] === 'screenshot') {
     s.captureBlack = s.dvtBlack || after('--udid') === 'FAKEIOS8' && s.legacyBlack;

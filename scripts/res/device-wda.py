@@ -91,15 +91,18 @@ class BoundWda:
         finally:
             conn.close()
 
-    def verify_runner(self, bundle):
+    def verify_runner(self, bundle, marker=None):
         try:
             status = self.request('/status', envelope=True)
             build = status['value']['build']
-            identifiers = [build[field] for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
+            identifiers = [(field, build[field]) for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
                            if field in build] if isinstance(build, dict) else []
         except (ReadbackError, ValueError, KeyError, TypeError) as exc:
             raise WdaUnavailable('WDA runner identity unavailable', getattr(exc, 'reason_code', None) or 'WDA_INVALID_STATUS') from None
-        if not identifiers or any(identifier != bundle for identifier in identifiers):
+        if (not identifiers or any(identifier != (marker if marker and field == 'productBundleIdentifier' else bundle)
+                                   for field, identifier in identifiers)
+                or marker and (build.get('productBundleIdentifier') != marker
+                               or not re.fullmatch(r'16(?:\.\d+){1,2}', status['value'].get('os', {}).get('version', '')))):
             raise RunnerMismatch('WDA status does not match the registered runner bundle')
         return status
 
@@ -233,7 +236,7 @@ def owns_listener(proxy, port):
 
 
 @contextmanager
-def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, bootstrap=False, tool_lookup=None):
+def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, runner_marker=None, bootstrap=False, tool_lookup=None):
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
@@ -266,7 +269,7 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                 try:
                     phase = 'runner-status'
                     if runner is not None:
-                        client.verify_runner(runner)
+                        client.verify_runner(runner, runner_marker)
                     phase = 'display-calibration' if calibrate else 'session-settings'
                     match = client.call('/window/size' if calibrate else '/appium/settings')
                     break
@@ -294,7 +297,8 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
 
 def run(target, session, request, width, height):
     desired = request['desired']
-    with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+    with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle'],
+                     runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
         before = client.read_radios()
         final = dict(before)
         changed = []
@@ -348,9 +352,9 @@ def alert_summary(lines, app):
 class TestTap(BoundWda):
     strict_session = True
 
-    def binding(self, bundle):
+    def binding(self, bundle, managed_dvt=False):
         conf = self.call('/appium/settings')
-        if (conf.get('defaultActiveApplication') not in (bundle, 'auto')
+        if (conf.get('defaultActiveApplication') not in (('auto',) if managed_dvt else (bundle, 'auto'))
                 or conf.get('autoClickAlertSelector') != ''
                 or conf.get('defaultAlertAction') != ''):
             raise TapRefused('IOS_TAP_UNAVAILABLE')
@@ -362,8 +366,8 @@ class TestTap(BoundWda):
         except ReadbackError:
             return []  # Older WDA: use verified SpringBoard source for the actual decision.
 
-    def guard(self, bundle, pid, name):
-        self.binding(bundle)
+    def guard(self, bundle, pid, name, managed_dvt=False):
+        self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
@@ -374,6 +378,10 @@ class TestTap(BoundWda):
                 or on_screen[0].get('bundleId') != bundle or on_screen[0].get('pid') != pid
                 or locked is not False):
             raise TapRefused('FOREGROUND_MISMATCH')
+        if managed_dvt:
+            selected = self.call('/wda/activeAppInfo')
+            if not isinstance(selected, dict) or selected.get('bundleId') != bundle or selected.get('pid') != pid:
+                raise TapRefused('FOREGROUND_MISMATCH')
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -429,10 +437,12 @@ wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, Key
 
 
 def run_tap(target, session, request, width, height):
+    marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         try:
-            with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
-                client.binding(request['bundle'])
+            with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'],
+                     runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
+                client.binding(request['bundle'], bool(marker))
                 return dict(status='PASS')
         except TapRefused as exc:
             return exc.result
@@ -444,8 +454,9 @@ def run_tap(target, session, request, width, height):
     phase = 'tap-dispatch'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     try:
-        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
-            client.guard(bundle, pid, name)
+        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'],
+                     runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
+            client.guard(bundle, pid, name, bool(marker))
             if request.get('readOnly') is True:
                 return dict(status='PASS')
             if kind == 'point':
@@ -468,11 +479,11 @@ def run_tap(target, session, request, width, height):
                 try:
                     first = client.sample(kind, value)
                 except TapRefused as exc:
-                    if not exc.result.get('ocrEligible') or not request.get('ocrHelper'):
+                    if request.get('pinnedDvt') or not exc.result.get('ocrEligible') or not request.get('ocrHelper'):
                         raise
-                    client.guard(bundle, pid, name)
+                    client.guard(bundle, pid, name, bool(marker))
                     first = client.text_ocr(value, request['ocrHelper'])
-                    client.guard(bundle, pid, name)
+                    client.guard(bundle, pid, name, bool(marker))
                     time.sleep(0.3)
                     # Require the tree still to have no match before the second
                     # fresh screenshot; do not combine two different UI states.
@@ -491,17 +502,17 @@ def run_tap(target, session, request, width, height):
                     resolution = 'screenshot-vision'
                 else:
                     time.sleep(0.3)
-                    client.guard(bundle, pid, name)
+                    client.guard(bundle, pid, name, bool(marker))
                     second = client.sample(kind, value)
                     if first != second:
                         raise TapRefused('UI_TARGET_CHANGED')
                     route, payload = '/element/' + second[1] + '/click', {}
-            client.guard(bundle, pid, name)
+            client.guard(bundle, pid, name, bool(marker))
             status = 'TAP_UNVERIFIED'
             client.call(route, payload)
             tapped = True
             phase = 'post-tap-readback'
-            client.guard(bundle, pid, name)
+            client.guard(bundle, pid, name, bool(marker))
         return dict(status='PASS', resolution=resolution, point=payload if route == coordinate_tap_route else None)
     except TapRefused as exc:
         return dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
@@ -514,11 +525,11 @@ def run_tap(target, session, request, width, height):
 
 class SystemAlert(TestTap):
     def sample_alert(self, req):
-        self.binding(req['bundle'])
+        self.binding(req['bundle'], bool(req.get('runnerMarker')))
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
             if req.get('verifyForeground'):
-                self.guard(req['bundle'], req['pid'], req['name'])
+                self.guard(req['bundle'], req['pid'], req['name'], bool(req.get('runnerMarker')))
             return None
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
@@ -541,9 +552,12 @@ class SystemAlert(TestTap):
         springboard = 'com.apple.springboard'
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
             refuse()
-        if not any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps):
+        front = any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps)
+        # Classic WDA can report SpringBoard alone. Any non-system entry still
+        # has to be the exact leased app and PID, as on the modern route.
+        if not front and not (req.get('pinnedDvt') and len(apps) == 1):
             refuse(summary['alertKind'], reason='approved app not frontmost')
-        if (len(apps) != 2
+        if (len(apps) != (2 if front else 1)
                 or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
                 or self.call('/wda/locked') is not False):
             refuse()
@@ -567,6 +581,16 @@ class SystemAlert(TestTap):
         precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
                    and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
         kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
+        if req.get('pinnedDvt'):
+            declared = req.get('grant')
+            default_kinds = ('microphone', 'camera', 'photos', 'photos-full-access', 'local-network',
+                             'notifications', 'tracking', 'contacts', 'location', 'open-in', 'paste')
+            granted = default_kinds if declared is True else declared if isinstance(declared, list) else ()
+            quoted = r'["“「]([^"”」]+)["”」]'
+            if (kind not in granted or any(quoted_app != name for line in body for quoted_app in re.findall(quoted, line))
+                    or (kind in ('open-in', 'paste') and any(line.strip() for line in body))
+                    or (kind == 'photos' and button in ('Allow Full Access', '允许完全访问') and 'photos-full-access' not in granted)):
+                refuse(kind, reason='outside the pinned iOS 16 alert scope')
         control = 'XCUIElementTypeButton'
         if kind == 'location' and precise and not req.get('button') and not req['dismiss']:
             if len(precise) != 1:
@@ -594,7 +618,8 @@ class SystemAlert(TestTap):
 def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     try:
-        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'],
+                     runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
             first = client.sample_alert(request)
             if first is None:
                 return dict(status='CLEAR')
@@ -627,7 +652,7 @@ def observe_bound(target, session, request, width, height):
         # creation or settings write is permitted on this path.
         with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
             stage = 'runner-status'
-            status = client.verify_runner(request['runnerBundle'])
+            status = client.verify_runner(request['runnerBundle'], request.get('runnerMarker'))
             issue, stage = 'WDA_SESSION_UNAVAILABLE', 'session-readback'
             if op == 'status' and not session:
                 session = status.get('sessionId')
@@ -717,6 +742,16 @@ def manage_session(tool, target, override, config, width, height):
     runner = config['runner']
     import tempfile
     with tempfile.TemporaryFile() as errors, usb_wda(BoundWda, target, '', width, height, bootstrap=True, tool_lookup=config.get('toolLookup')) as client:
+        if config.get('pinnedDvt'):
+            if not config['legacy'] or not config['cold'] or override:
+                raise SessionFailure('IOS_WDA_DVT_START_FAILED', 'runner-bind', 'managed iOS 16 runner must start cold')
+            try:
+                with dvt_wda_session(client, tool, target, runner) as (session, marker):
+                    print(json.dumps(dict(session=session, marker=marker)), flush=True)
+                    sys.stdin.read(1)
+            except TapRefused as exc:
+                raise SessionFailure(exc.result['status'], 'runner-bind', 'pinned iOS 16 XCTest session could not be verified') from None
+            return
         process = None
         try:
             if config['cold']:
