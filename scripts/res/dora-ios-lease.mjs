@@ -566,11 +566,11 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       const app = await step('ownedApp', () => tapApp === bundle ? installed.get(bundle) : ownedApp(bundle));
       need(app?.verified, 'bundle has no verified install from this lease');
       const tapLease = io.tapLease ?? gate;
-      const recover = async (error, tapped = false, point) => {
+      const recover = async (error, point) => {
         tapApp = undefined;
         timing.tapDiagnostic = safeMessage(error);
         const before = await step('alertRecovery', () => observe(timeout => bdc.alert(bundle, timeout)));
-        const result = { bundle, tapped, ...(point && { point }), diagnostic: timing.tapDiagnostic };
+        const result = { bundle, tapped: false, ...(point && { point, dispatch: unknown }), diagnostic: timing.tapDiagnostic };
         if (before.text && proof) return { ...result, prompt: await captureAlert(bundle, proof, before, 0) };
         if (before.text) return { ...result, alerts: await iosAlerts(bdc, bundle, app.name, observe) };
         if (diagnostic) return result;
@@ -601,11 +601,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       if (!await exactForeground('foregroundDispatch')) return recover(new DoraError('test app is not in the foreground'));
       assertRunning();
       try { await step('bdcTap', () => bdc.tap(bundle, point, budget(20_000))); }
-      catch (error) { return recover(error, false, point); }
+      catch (error) { return recover(error, point); }
       finally { timing.bdcTapMs = timing.stagesMs.bdcTap; }
-      if (!await exactForeground('foregroundAfter')) return recover(new DoraError('test app left the foreground after tap'), true, point);
       assertRunning();
-      return { bundle, tapped: true, point, foreground: true, ...(proof ? {} : { alerts: [] }) };
+      return { bundle, tapped: true, point, foregroundBefore: true, ...(proof ? {} : { alerts: [] }) };
     },
     async text({ bundle, value }) {
       const app = await own(bundle);

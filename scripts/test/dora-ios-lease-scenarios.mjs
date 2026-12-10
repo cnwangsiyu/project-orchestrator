@@ -314,9 +314,10 @@ try {
     f.bdc.acceptAlert = async () => assert.fail('capture-only tap must not accept alerts');
     const step = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'tap-proof.json') });
     assert(step.tapped && afterTap);
-    assert.equal(JSON.parse(fs.readFileSync(step.prompt.proof)).title, modal.text);
+    assert.equal(step.prompt, undefined);
     const pre = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'pre-tap-proof.json') });
     assert.equal(pre.tapped, false);
+    assert.equal(JSON.parse(fs.readFileSync(pre.prompt.proof)).title, modal.text);
     assert(fs.existsSync(pre.prompt.screenshot.path));
     await f.clean();
   }
@@ -333,7 +334,7 @@ try {
     const opts = { bundle, x: '12', y: '34' };
     assert((await f.actions.tap(opts)).tapped);
     assert((await f.actions.tap(opts)).tapped);
-    assert.deepEqual(phases, ['app', 'foreground', 'tap', 'foreground', 'foreground', 'tap', 'foreground']);
+    assert.deepEqual(phases, ['app', 'foreground', 'tap', 'foreground', 'tap']);
     await f.clean();
   }
   {
