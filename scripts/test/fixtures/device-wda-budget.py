@@ -9,7 +9,7 @@ wda = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wda)
 
 
-def scenario(listener_after=0, failures=0, bootstrap=False):
+def scenario(listener_after=0, failures=0, bootstrap=False, verify_fails=False):
     clock = [0.0]
     probes, requests = [], []
     proxy = Mock(pid=123)
@@ -25,6 +25,9 @@ def scenario(listener_after=0, failures=0, bootstrap=False):
     class Client(wda.BoundWda):
         def verify_runner(self, bundle):
             assert bundle == 'fixture.runner'
+            if verify_fails:
+                advance(4)
+                raise ConnectionResetError(54, 'peer reset')
 
         def call(self, route):
             assert route == '/window/size'
@@ -65,7 +68,16 @@ result, probes, requests, elapsed = scenario(failures=100)
 assert result['reasonCode'] == 'WDA_CALIBRATION_TIMEOUT', result
 assert result['reason'] == 'WDA display calibration timed out'
 assert result['stage'] == 'tap-readback'
+assert result['lastReadback']['stage'] == 'display-calibration'
+assert result['lastReadback']['reasonCode'] == 'ENDPOINT_TIMEOUT'
 assert len(probes) == 1 and len(requests) == 3 and 12 <= elapsed < 13
+
+result, probes, requests, elapsed = scenario(verify_fails=True)
+assert result['reasonCode'] == 'WDA_RUNNER_STATUS_TIMEOUT', result
+assert result['lastReadback']['stage'] == 'runner-status'
+assert result['lastReadback']['reasonCode'] == 'ENDPOINT_UNREACHABLE'
+assert result['lastReadback']['osErrno'] == 54
+assert not requests and 12 <= elapsed < 13
 
 result, probes, requests, elapsed = scenario(bootstrap=True)
 assert result['status'] == 'PASS' and not requests

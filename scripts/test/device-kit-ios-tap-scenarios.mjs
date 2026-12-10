@@ -136,7 +136,7 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(pass('tap', id, '--bundle', bundle, '--x', '20', '--y', '40').tapped, true);
   assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args.includes('xcuitest')));
   assert.ok(rows().some(row => row.args.join(' ') === 'POST /session'));
-  assert.equal(rows().filter(row => row.args[1] === '/wda/tap/0').length, 1);
+  assert.equal(rows().filter(row => row.args[1] === '/wda/tap').length, 1);
   update({ wdaRunnerPid: 201, wdaStaleSession: true });
   const sessions = () => rows().filter(row => row.args.join(' ') === 'POST /session').length;
   const beforeRecovery = sessions();

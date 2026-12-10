@@ -40,7 +40,10 @@ module.exports = ({ port, bundle, s }) => {
       if (state.wdaSessionRejected) return response.writeHead(500).end(JSON.stringify({ value: { error: 'session not created' } }));
       update({ wdaCreated: true, wdaStaleSession: false });
       value = { sessionId };
-    } else if (route === '/wda/tap/0' || route === '/element/field/value') {
+    } else if (route === '/wda/tap/0') {
+      response.statusCode = 404;
+      value = { error: 'unknown command' };
+    } else if (route === '/wda/tap' || route === '/element/field/value') {
       value = null;
     } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';

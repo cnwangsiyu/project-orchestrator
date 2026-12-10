@@ -1165,7 +1165,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
       if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
         { ...failure, recovery, nextCommand });
-      recovery = { restarted: true, attempts: 1, cause: failure.lastReadback?.reasonCode ?? failure.reasonCode ?? failure.status, stage: failure.stage };
+      recovery = { restarted: true, attempts: 1,
+        cause: (failure.stage === 'runner-status' ? failure.lastReadback?.reasonCode : undefined) ?? failure.reasonCode ?? failure.status,
+        stage: failure.stage, ...(failure.lastReadback && { lastReadback: failure.lastReadback }) };
       if (closeRunner) { await closeRunner(); closeRunner = undefined; }
       checkLease();
       const current = registeredRunners().find(row => row.bundle === runner.bundle);
@@ -1306,6 +1308,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
+          ...(view.lastReadback && { lastReadback: view.lastReadback }),
           ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
         });
@@ -2142,7 +2145,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const session = opts['wda-session'];
         if (session !== undefined && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
         const selected = await selectIosRunner(opts);
-        const { session: active } = await observeWda(wdaHelper(selected, session ?? ''), 'status', 'auto');
+        const runnerProcessCount = (await device.pids(selected.wda.bundle, selected.wda)).length;
+        const view = await wdaHelper(selected, session ?? '', { runnerProcessCount })('observe', { op: 'status', bundle: 'auto' });
+        if (view.status !== 'PASS') fail(view.status, view.reason ?? 'could not verify the existing WDA session', { ...view, runnerProcessCount });
+        const { session: active } = view;
         if (!namePattern.test(active ?? '')) fail('WDA_SESSION_UNAVAILABLE', 'WDA did not return a reusable session');
         return { status: 'PASS', sessionBound: true, reusableSession: { session: active, bundle: selected.wda.bundle } };
       }

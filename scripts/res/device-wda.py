@@ -14,9 +14,10 @@ import xml.etree.ElementTree as ET
 
 
 class ReadbackError(Exception):
-    def __init__(self, reason, reason_code=None):
+    def __init__(self, reason, reason_code=None, *, last_readback=None):
         super().__init__(reason)
         self.reason_code = reason_code
+        self.last_readback = last_readback
 
 
 class WdaUnavailable(ReadbackError):
@@ -43,6 +44,7 @@ class TapRefused(ReadbackError):
 
 
 no_alert = object()
+coordinate_tap_route = '/wda/tap'
 
 
 class BoundWda:
@@ -119,7 +121,7 @@ class Settings(BoundWda):
         x, y, width, height = (float(row[field]) for field in ('x', 'y', 'width', 'height'))
         if not (width > 0 and height > 0 and 0 <= x < x + width <= self.width and 0 <= y < y + height <= self.height):
             raise ReadbackError('observed control is outside the calibrated display')
-        self.call('/wda/tap/0', {'x': x + width / 2, 'y': y + height / 2})
+        self.call(coordinate_tap_route, {'x': x + width / 2, 'y': y + height / 2})
 
     def root(self):
         self.call('/wda/apps/launch', {'bundleId': 'com.apple.Preferences'})
@@ -262,16 +264,21 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
                 if proxy.poll() is not None:
                     raise ReadbackError('owned USB WDA forward failed')
                 try:
+                    phase = 'runner-status'
                     if runner is not None:
                         client.verify_runner(runner)
+                    phase = 'display-calibration' if calibrate else 'session-settings'
                     match = client.call('/window/size' if calibrate else '/appium/settings')
                     break
-                except (OSError, http.client.HTTPException):
+                except (OSError, http.client.HTTPException) as error:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        if calibrate:
-                            raise ReadbackError('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT') from None
-                        raise ReadbackError('WDA USB endpoint unavailable') from None
+                        reason, code = {
+                            'runner-status': ('WDA runner identity readback timed out', 'WDA_RUNNER_STATUS_TIMEOUT'),
+                            'display-calibration': ('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT'),
+                            'session-settings': ('WDA session settings readback timed out', 'WDA_SESSION_SETTINGS_TIMEOUT'),
+                        }[phase]
+                        raise ReadbackError(reason, code, last_readback=readback_failure(error, phase)) from None
                     time.sleep(min(0.2, remaining))
         if (calibrate and not bootstrap and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
             raise ReadbackError('WDA display differs from calibrated profile')
@@ -434,6 +441,7 @@ def run_tap(target, session, request, width, height):
     bundle, pid, name, kind, value = (request[field] for field in ('bundle', 'pid', 'name', 'kind', 'value'))
     status = 'IOS_TAP_UNAVAILABLE'
     tapped = False
+    phase = 'tap-dispatch'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     try:
         with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
@@ -444,7 +452,7 @@ def run_tap(target, session, request, width, height):
                 x, y = map(int, value.split(','))
                 if not (0 <= x < width and 0 <= y < height):
                     raise TapRefused('UI_TARGET_UNRESOLVED')
-                route, payload = '/wda/tap/0', dict(x=x, y=y)
+                route, payload = coordinate_tap_route, dict(x=x, y=y)
             elif kind == 'type':
                 field = element_id(client.call('/element/active'))
                 base = '/element/' + field
@@ -479,7 +487,7 @@ def run_tap(target, session, request, width, height):
                     if first != second:
                         raise TapRefused('UI_TARGET_CHANGED')
                     x, y, w, h = second
-                    route, payload = '/wda/tap/0', dict(x=x + w / 2, y=y + h / 2)
+                    route, payload = coordinate_tap_route, dict(x=x + w / 2, y=y + h / 2)
                     resolution = 'screenshot-vision'
                 else:
                     time.sleep(0.3)
@@ -492,15 +500,16 @@ def run_tap(target, session, request, width, height):
             status = 'TAP_UNVERIFIED'
             client.call(route, payload)
             tapped = True
+            phase = 'post-tap-readback'
             client.guard(bundle, pid, name)
-        return dict(status='PASS', resolution=resolution, point=payload if route == '/wda/tap/0' else None)
+        return dict(status='PASS', resolution=resolution, point=payload if route == coordinate_tap_route else None)
     except TapRefused as exc:
         return dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
-                    point=payload if tapped and route == '/wda/tap/0' else None)
+                    point=payload if tapped and route == coordinate_tap_route else None)
     except wda_errors as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
             return dict(readback_failure(exc, 'tap-readback'), tapped=False)
-        return dict(status=status, tapped=tapped)
+        return dict(status=status, tapped=tapped, lastReadback=readback_failure(exc, phase))
 
 
 class SystemAlert(TestTap):
@@ -660,7 +669,9 @@ def observe_bound(target, session, request, width, height):
         return dict(status='RUNNER_IDENTITY_MISMATCH')
     except InvalidSession:
         return dict(status='WDA_SESSION_UNAVAILABLE')
-    except wda_errors + (ET.ParseError, RecursionError):
+    except wda_errors + (ET.ParseError, RecursionError) as error:
+        if op == 'status':
+            return dict(readback_failure(error, 'runner-status' if issue == 'WDA_UNAVAILABLE' else 'bound-readback'), status=issue)
         return dict(status=issue, reason='bound WDA observation unavailable')
 
 
@@ -688,8 +699,11 @@ def readback_failure(error, stage):
     else:
         code = 'BOUND_READBACK_FAILED'
     reason = str(error) if isinstance(error, ReadbackError) else code
-    return dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason,
-                exceptionType=type(error).__name__, osErrno=getattr(error, 'errno', None))
+    result = dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason,
+                  exceptionType=type(error).__name__, osErrno=getattr(error, 'errno', None))
+    if getattr(error, 'last_readback', None):
+        result['lastReadback'] = error.last_readback
+    return result
 
 
 def manage_session(tool, target, override, config, width, height):

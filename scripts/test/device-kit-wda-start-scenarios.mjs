@@ -36,6 +36,12 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   registry.devices[id][runner] = { project: 'vesdk-mainline', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
   update({ wdaBundle: runner, wdaTap: true, wdaRunnerPid: 0, wdaRequireUserspace: true, iosPID: 200 });
+  const idleStart = calls().length;
+  const idle = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only').stdout);
+  assert.equal(idle.details.stage, 'runner-status');
+  assert.equal(idle.details.runnerProcessCount, 0);
+  assert.ok(!calls().slice(idleStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('xcuitest')
+    || tool === 'wda' && args[0] === 'POST'), 'idle diagnostics do not start a runner or write WDA state');
   const result = pass('wda-status', id);
   assert.equal(result.sessionBound, true);
   assert.deepEqual(transportArgs(calls()), ['--udid', 'FAKEIOS11', '--no-mobdev2', '--userspace']);
