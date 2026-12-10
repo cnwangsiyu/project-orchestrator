@@ -927,7 +927,7 @@ export function platform(profile, target, invoke, cache) {
       source: deviceSha256 ? 'device-sha256' : cached ? 'fingerprint' : 'unverified', inspection };
   }
 
-  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false,
+  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false,
     knownApks = [], requireSigners = true, includeInspection = false } = {}) {
     if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
@@ -983,7 +983,7 @@ export function platform(profile, target, invoke, cache) {
       return app ? appMetadata(bundle, app.CFBundleDisplayName || app.CFBundleName,
         app.CFBundleShortVersionString, app.CFBundleVersion, app.Path, allowMissingVersion) : null;
     }
-    const { apps } = await coreInfo('apps', ['--filter', `bundleIdentifier == "${bundle}"`]);
+    const { apps } = await coreInfo('apps', [...(includeSystemApp ? ['--include-all-apps'] : []), '--filter', `bundleIdentifier == "${bundle}"`]);
     if (!Array.isArray(apps) || apps.some(app => typeof app?.bundleIdentifier !== 'string')) throw Error('unknown CoreDevice app inventory shape');
     const matches = apps.filter(app => app.bundleIdentifier === bundle);
     if (matches.length > 1) throw Error('ambiguous installed app');

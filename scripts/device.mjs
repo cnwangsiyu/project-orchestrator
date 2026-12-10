@@ -985,8 +985,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const accountHost = isAccountHost(bundle, name);
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
-    const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
-      || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
+    // The registered kit diagnostic target permits lifecycle checks only, not Settings input or package operations.
+    const settingsLifecycle = id === 'iphone11' && bundle === 'com.apple.Preferences' && name === 'Settings'
+      && context.project === 'orchestrator' && ['launch', 'terminate'].includes(action)
+      && !opts.arg && !opts.env && !opts.out && !opts['approved-card'] && !opts['auto-alerts']
+      && registryRow(bundle)?.project === 'orchestrator';
+    const separatelyProtected = !settingsLifecycle && (profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
+      || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle));
     const protectedApp = accountHost || separatelyProtected;
     const leaseUi = interactive && accountHost && !opts['approved-card'];
     const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi)
@@ -1085,7 +1090,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
     const app = await device.installed(bundle, { fresh: !!launchOnly || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
-      knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
+      includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -1111,6 +1116,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         { expectedUser: 0, installedUsers, foreground: UNKNOWN });
     }
     let actualVersion = app?.version ?? '-';
+    // This system-app registration records CFBundleShortVersionString only.
+    if (settingsLifecycle && /^file:\/\/\/Applications\/Preferences\.app\/?$/.test(app?.url ?? '')) {
+      actualVersion = actualVersion.split('/')[0];
+    }
     if (app?.incomplete) {
       if (row?.project !== context.project || row.name !== name || app.name !== name
         || !(row.version === actualVersion || row.version === 'unknown' && actualVersion === '-/-')) {
@@ -1384,40 +1393,38 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return {
       handled,
       async drain(once = false) {
-        let mismatch;
         const refuseForeground = view => fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', {
           handled, ...iosForegroundEvidence(view),
         });
-        for (let unreadable = 0; ;) {
-          const remaining = mismatch && Math.ceil(launchReadback.deadline - performance.now());
-          if (mismatch && remaining <= 0) refuseForeground(mismatch);
-          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < alertLimit,
-            openInTargetVerified: false }, remaining);
-          if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') refuseForeground(mismatch);
-          // A transient WDA read error (busy app UI, slow accessibility tree)
-          // gets one fresh probe before the launch is refused.
-          if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) {
-            if (mismatch && launchReadback.deadline - performance.now() <= 1000) refuseForeground(mismatch);
-            await delay(1000);
-            continue;
-          }
-          if (probe.status === 'CLEAR') return;
-          if (probe.status === 'FOREGROUND_MISMATCH') {
+        const refuseReadback = (probe, phase) => fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`,
+          { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
+        if (launchReadback) {
+          let mismatch;
+          for (;;) {
+            const remaining = Math.ceil(launchReadback.deadline - performance.now());
+            if (mismatch && remaining <= 0) refuseForeground(mismatch);
+            const probe = await wda('alert', { ...base, foregroundOnly: true }, mismatch ? remaining : undefined);
+            if (probe.status === 'FOREGROUND_READY') break;
+            if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') refuseForeground(mismatch);
+            if (probe.status !== 'FOREGROUND_MISMATCH') refuseReadback(probe, 'foreground');
             mismatch = probe;
-            const left = launchReadback ? launchReadback.deadline - performance.now() : 0;
-            if (left <= 500 || probe.foregroundReadback?.locked !== false
-              || probe.foregroundReadback.alert?.present !== false) refuseForeground(probe);
-            // Let a just-launched app settle without re-launching or sending input.
+            // Let a just-launched app settle without opening or handling any alert.
+            if (launchReadback.deadline - performance.now() <= 500 || probe.foregroundReadback?.locked !== false) refuseForeground(probe);
             await delay(500);
-            continue;
           }
-          mismatch = undefined;
+        }
+        for (let unreadable = 0; ;) {
+          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < alertLimit,
+            openInTargetVerified: false });
+          // A transient WDA read error gets one fresh probe before refusal.
+          if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
+          if (probe.status === 'CLEAR') return;
+          if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
             && (handled.length >= alertLimit || handledProofs.has(probe.proof))) refuse(probe);
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
-            fail('IOS_TAP_UNAVAILABLE', 'could not verify the bound SpringBoard alert readback',
-              { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
+            refuseReadback(probe, 'alert');
           }
           if (probe.kind === 'open-in' && !await verifyOpenIn()) refuse({ ...probe, reason: 'open-in destination not verified by installed-app inventory' });
           const screenshot = paths?.[handled.length];
@@ -1987,7 +1994,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
-    const readOnly = opts['check-alerts-only'];
+    const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const app = await owned(opts, action);
     await trustPreflight(app, action, opts);
@@ -2021,7 +2028,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const launchedAtMs = Date.parse(timestamp().executedAt);
     const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 15_000 - (Date.now() - launchedAtMs)) };
     if (launched.pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids: launched.pids });
-    let alerts = iosAlerts(opts, app, launched.pids[0], wda, launchReadback);
+    const alertOpts = readOnly ? { ...opts, 'check-alerts-only': true } : opts;
+    let alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
     let alertRecovery;
     try {
       await alerts.drain();
@@ -2033,7 +2041,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       alertRecovery = { lastReadback: readback };
       try {
         wda = await wda.rebind(opts, app.bundle);
-        alerts = iosAlerts(opts, app, launched.pids[0], wda, launchReadback);
+        alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
         await alerts.drain();
       } catch (retryError) {
         retryError.details = { ...retryError.details, alertRecovery };

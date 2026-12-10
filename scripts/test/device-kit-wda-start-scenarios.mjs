@@ -9,7 +9,7 @@ const budgets = spawnSync('python3', ['-B', fileURLToPath(new URL('./fixtures/de
   { encoding: 'utf8', timeout: 10_000 });
 assert.equal(budgets.status, 0, budgets.stderr || budgets.error?.message);
 
-function withWdaFixture(run) {
+function withWdaFixture(run, options) {
   withDeviceFixture(fixture => {
     // Keep the real listener probe on macOS. On Linux only this fixture
     // translates the same probe to /proc; production still uses Darwin lsof.
@@ -18,7 +18,7 @@ function withWdaFixture(run) {
       fixture.env.PYTHONDONTWRITEBYTECODE = '1';
     }
     run(fixture);
-  });
+  }, options);
 }
 
 function transportArgs(calls) {
@@ -76,7 +76,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   assert.ok(!launchTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
   assert.equal(read().wdaRunnerPid, 0);
 
-  update({ wdaResetAfterLaunch: false, wdaAlert: 'Unrecognized alert' });
+  update({ wdaResetAfterLaunch: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
   const blockedStart = calls().length;
   blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
@@ -87,7 +87,9 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
     assert.equal(settled.foreground, true);
     const settleTrace = calls().slice(settleStart);
     assert.equal(settleTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
-    assert.equal(settleTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/apps/list').length, 2);
+    const probes = settleTrace.filter(({ tool, args }) => tool === 'wda' && ['/wda/apps/list', '/alert/text'].includes(args[1]));
+    assert.deepEqual(probes.map(({ args }) => args[1]), ['/wda/apps/list', '/alert/text', '/wda/apps/list', '/alert/text', '/wda/apps/list'],
+      'foreground first, one mismatch diagnostic, then alert readback after the foreground gate');
     assert.ok(!settleTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
   }
   update({ wdaForeground: 'com.example.other', wdaForegroundPid: 444 });
@@ -100,16 +102,16 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   const checks = expiryTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/apps/list').length;
   assert.ok(checks >= 2 && checks <= 8, `bounded foreground rechecks: ${checks}`);
   assert.equal(expiryTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
-  update({ wdaForeground: undefined, wdaForegroundPid: undefined, wdaSystemAlerts: [{
+  update({ wdaForeground: undefined, wdaForegroundPid: undefined, wdaLocked: true, wdaSystemAlerts: [{
     title: 'Fixture alert', buttons: ['OK'], activeApps: [{ bundleId: 'com.apple.springboard', pid: 150 }],
   }] });
   const foreignAlertStart = calls().length;
-  const foreignAlert = JSON.parse(blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle).stdout);
+  const foreignAlert = JSON.parse(blocked('FOREGROUND_MISMATCH', 'launch', id, '--bundle', bundle).stdout);
   assert.deepEqual(foreignAlert.details.foregroundReadback.frontmost, { bundle: 'com.apple.springboard', pid: 150, kind: 'springboard' });
-  assert.deepEqual(foreignAlert.details.foregroundReadback.alert, { present: true, kind: foreignAlert.details.alertKind, buttons: ['OK'] });
+  assert.deepEqual(foreignAlert.details.foregroundReadback.alert, { present: true, kind: 'unrecognized', buttons: ['OK'] });
   assert.ok(Number.isFinite(foreignAlert.details.elapsedSinceLaunchMs));
-  assert.ok(!calls().slice(foreignAlertStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
-  update({ wdaSystemAlerts: undefined });
+  assert.ok(!calls().slice(foreignAlertStart).some(({ tool, args }) => tool === 'wda' && /source|elements|tap|click/.test(args[1])));
+  update({ wdaLocked: false, wdaSystemAlerts: undefined });
   const warmStart = calls().length;
   update({ wdaRunnerPid: 201 });
   assert.equal(pass('wda-status', id).sessionBound, true);
@@ -248,5 +250,23 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   fs.unlinkSync(dir + '/bin/iproxy');
   assert.equal(pass('wda-status', id).sessionBound, true);
 });
+
+withWdaFixture(({ lease, register, update, pass, blocked, calls, registryPath, app, bundle }) => {
+  const id = 'iphone11', runner = 'org.example.shared.wda';
+  lease(id); register(id, 'orchestrator', '1');
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ coreMissing: true, coreAllApps: [{ bundleIdentifier: bundle, name: 'Settings', version: '1', bundleVersion: '1308.4.4',
+    url: 'file:///Applications/Preferences.app/', isDeveloperApp: false }], coreAppURL: 'file:///Applications/Preferences.app/',
+    wdaBundle: runner, wdaTap: true, wdaRunnerPid: 201, wdaCreated: true, iosPID: 0 });
+  blocked('PROTECTED_APP', 'launch', id, ...app, '--arg', 'fixture');
+  blocked('PROTECTED_APP', 'tap', id, ...app, '--x', '20', '--y', '40');
+  blocked('UNINSTALL_FORBIDDEN', 'uninstall', id, ...app);
+  assert.equal(pass('launch', id, ...app).alertReadback, 'CLEAR');
+  assert.ok(calls().some(({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' && args.includes('--include-all-apps')));
+  assert.ok(!calls().some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  assert.deepEqual(pass('terminate', id, ...app).pids, []);
+}, { project: 'orchestrator', bundle: 'com.apple.Preferences', label: 'Settings' });
 
 console.log('device kit WDA startup scenarios passed');

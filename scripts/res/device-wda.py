@@ -378,24 +378,21 @@ class TestTap(BoundWda):
         elapsed = max(0, time.time_ns() // 1_000_000 - launched_at_ms) if type(launched_at_ms) is int else 'UNVERIFIED'
         return dict(foregroundReadback=readback, elapsedSinceLaunchMs=elapsed)
 
-    def guard(self, bundle, pid, name, *, launched_at_ms=None, check_only=False):
+    def guard(self, bundle, pid, name):
         self.binding(bundle)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
         front = on_screen[0] if isinstance(on_screen, list) and len(on_screen) == 1 else None
         if alert is not no_alert:
-            if check_only:
-                raise TapRefused('ALERT_PRESENT', alertKind='not-inspected', **self.foreground_evidence(
-                    bundle, on_screen, locked, dict(present=True, kind='not-inspected'), launched_at_ms))
             summary = alert_summary(alert.splitlines() if isinstance(alert, str) else [], name)
             labels = self.buttons()
             raise TapRefused('ALERT_PRESENT', buttons=labels, **summary, **self.foreground_evidence(
-                bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), launched_at_ms))
+                bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
         if (not isinstance(front, dict) or front.get('bundleId') != bundle
                 or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
             raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(
-                bundle, on_screen, locked, dict(present=False), launched_at_ms))
+                bundle, on_screen, locked, dict(present=False), None))
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -535,13 +532,35 @@ def run_tap(target, session, request, width, height):
 
 
 class SystemAlert(TestTap):
+    def check_foreground(self, req, *, allow_overlay):
+        bundle, pid = req['bundle'], req['pid']
+        apps = self.call('/wda/apps/list')
+        locked = self.call('/wda/locked')
+        if locked is False and isinstance(apps, list) and all(isinstance(app, dict) for app in apps):
+            owned = [app for app in apps if app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid]
+            springboard = [app for app in apps if app.get('bundleId') == 'com.apple.springboard'
+                           and type(app.get('pid')) is int and app['pid'] > 0]
+            if len(owned) == len(apps) == 1 or allow_overlay and len(apps) == 2 and len(owned) == len(springboard) == 1:
+                return
+        # Diagnostic only: do not read the UI tree or resolve an alert button on a mismatch.
+        alert = dict(present='UNVERIFIED')
+        try:
+            text = self.call('/alert/text', no_alert_ok=True)
+            alert = dict(present=text is not no_alert)
+            if text is not no_alert:
+                labels = self.buttons()
+                lines = text.splitlines() if isinstance(text, str) else []
+                alert.update(kind=alert_summary(lines, req['name'])['alertKind'], buttons=labels)
+        except wda_errors:
+            pass
+        raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(bundle, apps, locked, alert, req.get('launchedAtMs')))
+
     def sample_alert(self, req):
         self.binding(req['bundle'])
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
             if req.get('verifyForeground'):
-                self.guard(req['bundle'], req['pid'], req['name'], launched_at_ms=req.get('launchedAtMs'),
-                           check_only=req.get('checkOnly') is True)
+                self.check_foreground(req, allow_overlay=False)
             return None
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
@@ -619,6 +638,10 @@ def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     try:
         with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+            if request.get('foregroundOnly'):
+                client.binding(request['bundle'])
+                client.check_foreground(request, allow_overlay=True)
+                return dict(status='FOREGROUND_READY')
             first = client.sample_alert(request)
             if first is None:
                 return dict(status='CLEAR')
