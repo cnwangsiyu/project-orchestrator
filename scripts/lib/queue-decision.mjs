@@ -203,7 +203,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
       argv => command([process.execPath,`${root}/scripts/route.mjs`,...argv])); }
     catch (error) {
       if (error.code !== 'EXCLUSION_UNJUSTIFIED') throw error;
-      return {...view,blocked:true,executable:false,pick:{...view.pick,command:null},needsUserOK:[`${error.code}: ${error.message}`]};
+      return {...view,blocked:true,executable:false,exclusionError:error.message,pick:{...view.pick,command:null}};
     }
   }
   const validation=validatePlan(plan,snapshot);
@@ -212,7 +212,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
 }
 
 export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => !!route
-  && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
+  && !route.exclusionError && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
   && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
