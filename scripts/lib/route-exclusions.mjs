@@ -7,14 +7,18 @@ import { cursorTaskDirProblem } from './launch-contract.mjs';
 import { sameProject } from './project-aliases.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { exclusionMatches } from './pipeline/filters.mjs';
-import { candidateParts } from './pipeline/candidates.mjs';
+import { candidateParts, enumerateCandidates } from './pipeline/candidates.mjs';
+import { idOK, known, modelId } from './pipeline/common.mjs';
+import { browserCategories, supportsBrowserHostProof } from './browser-host.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
 import { exclusionFlags, exclusionSelectors, flagArgs, exclusionRefs, cursorTaskDirRepair } from './route-args.mjs';
 
 const HOUR_MS = 60 * 60000;
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
-const receiptId = new RegExp(`^(?:stall|turn):${uuid}$`, 'i');
+const receiptId = new RegExp(`^(?:stall|turn|capability):${uuid}$`, 'i');
+const hostProofRef = 'capability:browser-host-proof';
+const browserRuntimeRef = 'capability:browser-runtime';
 const noticeId = new RegExp(`^(?:queue:)?${uuid}$`, 'i');
 const read = file => { try { return JSON.parse(readRegularFile(file).toString('utf8')); } catch { return null; } };
 const records = file => {
@@ -28,17 +32,30 @@ const scopeMatches = (row, task) => (!row.project || sameProject(row.project, ta
   && (!row.owner || row.owner === task.owner)
   && (!row.name || row.name === (task.flags.name ?? task.taskId));
 
-// Only controllers that observed a stall or a failed turn issue receipts. The
-// opaque ID, timestamp and exact exclusion selectors are persisted before use.
-export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason }, now = new Date().getTime()) {
-  if (!['stall', 'turn'].includes(kind) || !selectors?.length) throw Error('Exclusion receipt needs a kind and selectors.');
+// Only controllers that observed a stall or a failed/blocked turn issue receipts.
+// Persist the opaque ID, wall-clock timestamp and exact selectors before use.
+// The queue controller can evaluate a projected time; the router verifies
+// receipt freshness against the real clock in its own process.
+export function recordExclusionEvidence(kind, { selectors, project, owner, name, account, model, thread, turn, reason, category }, now = new Date().getTime()) {
+  if (!['stall', 'turn', 'capability'].includes(kind) || !selectors?.length) throw Error('Exclusion receipt needs a kind and selectors.');
   const ref = `${kind}:${randomUUID()}`, dir = path.join(rulesShared(), 'route-exclusion-evidence');
   fs.mkdirSync(dir, { recursive: true });
-  replaceRegularFile(path.join(fs.realpathSync.native(dir), `${ref}.json`), JSON.stringify({ ref, t: now, selectors, project, owner, name, account, model, thread, turn, reason }) + '\n', {exclusive:true});
+  replaceRegularFile(path.join(fs.realpathSync.native(dir), `${ref}.json`), JSON.stringify({ ref, t: now, selectors, project, owner, name, account, model, thread, turn, reason, category }) + '\n', {exclusive:true});
   return ref;
 }
 
-export function checkExclusionEvidence(task, { now, shared = rulesShared() }) {
+const identified = value => typeof value === 'string' && value.length > 0 && value !== 'UNKNOWN';
+const scopedBrowserBlock = row => browserCategories.includes(row.category)
+  && [row.project, row.owner, row.name, row.thread, row.turn, row.account, row.model].every(identified)
+  && idOK(row.account) && idOK(row.model) && row.model !== 'unknown' && row.reason === 'blocked-environment';
+
+export function recordBrowserBlock(row) {
+  if (!scopedBrowserBlock(row)) return null;
+  const model = modelId(row.model);
+  return recordExclusionEvidence('capability', { ...row, model, selectors: [laneOf({ ...row, model })] });
+}
+
+export function checkExclusionEvidence(task, { now, shared = rulesShared(), snapshot }) {
   const refs = exclusionRefs(task.flags['exclude-reason']);
   const selectors = exclusionSelectors(task.flags);
   if (!selectors.length) return [];
@@ -67,7 +84,20 @@ export function checkExclusionEvidence(task, { now, shared = rulesShared() }) {
   }
   for (const ref of refs.filter(ref => receiptId.test(ref))) {
     const row = read(path.join(shared, 'route-exclusion-evidence', `${ref}.json`));
-    if (row?.ref === ref && fresh(row.t, now) && scopeMatches(row, task) && Array.isArray(row.selectors)) accept(ref, row.selectors);
+    if (row?.ref !== ref || !fresh(row.t, now) || !scopeMatches(row, task) || !Array.isArray(row.selectors)) continue;
+    if (!ref.toLowerCase().startsWith('capability:')) accept(ref, row.selectors);
+    else if (row.category === task.category && scopedBrowserBlock(row) && row.selectors.includes(laneOf(row))) accept(ref, [laneOf(row)]);
+  }
+  if (snapshot && browserCategories.includes(task.category) && refs.some(ref => [hostProofRef, browserRuntimeRef].includes(ref))) {
+    const { candidates } = enumerateCandidates(task, snapshot);
+    for (const { selector, exclusion } of matches.values()) {
+      if (!exclusion || selector.startsWith('exclude-model:')) continue;
+      const affected = candidates.map(candidate => ({ candidate, account: candidateParts(snapshot, candidate).account }))
+        .filter(({ candidate, account }) => exclusionMatches(exclusion, account, candidate));
+      if (!affected.length) continue;
+      if (task.browserHost && refs.includes(hostProofRef) && affected.every(({ candidate, account }) => !supportsBrowserHostProof(task.browserHost, account, candidate))) accept(hostProofRef, [selector]);
+      if (refs.includes(browserRuntimeRef) && affected.every(({ account }) => known(account.browserRuntime)?.ready === false)) accept(browserRuntimeRef, [selector]);
+    }
   }
   if (refs.includes(cursorTaskDirRepair) && matches.has('exclude-account:cursor')) {
     const sandbox = task.sandbox === 'danger-full-access' ? (task.writes || task.runsTests ? 'workspace-write' : 'read-only') : task.sandbox;

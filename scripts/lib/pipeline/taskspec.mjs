@@ -1,3 +1,4 @@
+import { browserCategories, isBrowserHost } from '../browser-host.mjs';
 import { scopedFlags } from '../route-args.mjs';
 import { CONTEXT_MODES } from '../trae-context.mjs';
 import { transportOutcome } from '../worker-completion.mjs';
@@ -11,7 +12,7 @@ export const isBrowserLane = category => ['browser', 'ui-browser', 'computer-use
 const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'read-only', 'runs-tests', 'signing', 'fresh', 'json', 'verbose', 'table', 'no-redeem', 'dry',
   'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
-  'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
+  'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'browser-host', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
   'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'exclude-reason', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'user-requested-review', 'needs-cli', 'context']);
 const CODE = new Set(['implement', 'implement-hard', 'debug', 'science']);
 export class TaskInputError extends Error {
@@ -92,6 +93,9 @@ export function createTaskSpec(input) {
   if (f['browser-kind'] && cat !== 'browser') fail('BROWSER_KIND_CATEGORY', '--browser-kind is for the browser category.');
   const browserKind = cat === 'browser' ? (f['browser-kind'] ?? input.browserKind ?? 'page') : null;
   if (browserKind !== null && !['page', 'poll'].includes(browserKind)) fail('INVALID_BROWSER_KIND', '--browser-kind takes page or poll.');
+  const browserHost = f['browser-host'] ?? input.browserHost ?? null;
+  if (browserHost !== null && !browserCategories.includes(cat)) fail('BROWSER_HOST_CATEGORY', '--browser-host is for browser and ui-browser tasks.');
+  if (browserHost !== null && !isBrowserHost(browserHost)) fail('INVALID_BROWSER_HOST', '--browser-host takes mini.');
   const stakes = enumValue('stakes', 'normal', ['low', 'normal', 'high']);
   let impact = enumValue('impact', null, [null, 'release', 'service', 'throwaway']);
   const project=f.project??input.project??'UNKNOWN', profile=projectReviewPolicy(project,input.projectProfiles??{});
@@ -141,6 +145,7 @@ export function createTaskSpec(input) {
   if (appScope && cat !== 'computer-use') fail('APPS_CATEGORY', 'Apps scope is for computer-use.');
   if (originScope && !['browser', 'ui-browser'].includes(cat)) fail('ORIGINS_CATEGORY', 'Origins scope is for browser tasks.');
   const allowedOrigins = origins(input.allowedOrigins ?? list(originScope));
+  if (browserHost && allowedOrigins.some(origin => origin.startsWith('*.'))) fail('BROWSER_HOST_EXACT_ORIGINS', '--browser-host requires exact origins, not wildcard hosts.');
   const priorTurns = clone(array(input.previousAttempts));
   const transportFailures = priorTurns.filter(a => transportOutcome(a) && a.taskId === (input.taskId ?? f.name)
     && (a.role ?? 'primary') === (input.role ?? 'primary'));
@@ -201,6 +206,7 @@ export function createTaskSpec(input) {
   const task = { schemaVersion: VERSION, taskId, requestId, project: f.project ?? input.project ?? 'UNKNOWN', owner: f.owner ?? input.owner ?? 'UNKNOWN', category: cat,
     role: input.role ?? 'primary', parentTaskId: input.parentTaskId ?? null, briefHash: input.briefHash ?? 'UNKNOWN', flags: f,
     ...(browserKind && (f['browser-kind'] !== undefined || input.browserKind !== undefined) ? { browserKind } : {}),
+    ...(browserHost ? { browserHost } : {}),
     reviewClass,reviewReason,reviewScope,userRequestedReview,policyNotes:unique([...array(input.policyNotes),...policyNotes]), tier, stakes, impact, env, execution, writes, runsTests: f['runs-tests'] ?? input.runsTests ?? false, background,
     contentLabels: unique([...labels]), capabilitiesNeeded: unique([...caps]), exclusions: unique(exclusions.map(stable)).map(JSON.parse),
     failures, failureKind, qualityFailures, infraRetry, environmentFailures, transportFailures: transportFailures.length ? transportFailures : clone(array(input.transportFailures)),
@@ -230,8 +236,8 @@ export function taskConstraintHash({ requestId, previousAttempts, approvalRefs, 
 export function deriveReview(task, { role = 'second', authorAttemptId = null, artifactRevision = task.artifactRevision } = {}) {
   const flags = { ...task.flags, 'read-only': true };
   for (const k of ['writes', 'signing', 'runs-tests', 'author', 'against', 'apps', 'origins', 'failures', 'previous-attempt', 'actual', 'auto-reroute-depth', 'failure-kind', 'no-browser-preflight']) delete flags[k];
-  for (const scope of ['browser-kind', 'browser-origins', 'computer-use-apps']) delete flags[scope];
-  return createTaskSpec({ ...task, category: task.category==='review-high'||['A','D'].includes(task.reviewClass)?'review-high':'review', flags, role, writes: false, runsTests: false,
+  for (const scope of ['browser-kind', 'browser-host', 'browser-origins', 'computer-use-apps']) delete flags[scope];
+  return createTaskSpec({ ...task, browserHost: undefined, category: task.category==='review-high'||['A','D'].includes(task.reviewClass)?'review-high':'review', flags, role, writes: false, runsTests: false,
     ...(isBrowserLane(task.category) ? { sandbox: 'read-only' } : {}),
     previousAttempts: [], failures: 0, autoRerouteDepth: 0, floor: { profileIds: [], previousAttemptIds: [], relationVersion: task.floor.relationVersion, historyStatus: 'KNOWN' },
     authorAttemptId, againstAttemptId: null, artifactRevision, selectionCause: 'initial', qualityEscalation: null });
